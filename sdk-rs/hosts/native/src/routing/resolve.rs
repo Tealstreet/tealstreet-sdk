@@ -73,6 +73,8 @@ struct Strategy {
     initial_silent_connects: Option<usize>,
     ignored_messages: Option<Vec<String>>,
     direct_urls: Option<Vec<String>>,
+    #[serde(default)]
+    mainnet_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +442,8 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
         ),
         "woo" => pick("https://api.woox.io", "https://api.staging.woox.io"),
         "bitunix" => "https://fapi.bitunix.com",
+        // Bitrue futures has no sandbox; never use its live origin for a hosted testnet account.
+        "bitrue" if !testnet => "https://fapi.bitrue.com",
         // MEXC has no sandbox; never use its live origin for a hosted testnet account.
         "mexc" if !testnet => "https://api.mexc.com",
         // The legacy Futures demo is retired; no supported hosted sandbox is mapped.
@@ -600,6 +604,12 @@ fn resolve_ws(strategy: Option<&Strategy>, o: &RoutingInputs, egress: &str) -> R
     resolved.initial_silent_connects = strategy.initial_silent_connects;
     resolved.ignored_messages = strategy.ignored_messages.clone();
     resolved.direct_urls = strategy.direct_urls.clone();
+    // These passthroughs and relays reach only the mainnet venue, while testnet dials its
+    // own host: walking to one would stream production data, so testnet keeps retrying.
+    if strategy.mainnet_only && o.testnet.unwrap_or(false) {
+        resolved.fallback = None;
+        return resolved;
+    }
     if resolved.fallback.is_none() {
         resolved.fallback = strategy.fallback.clone();
     }

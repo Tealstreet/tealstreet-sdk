@@ -867,6 +867,15 @@ struct Pending {
     /// Every (symbol, client id) its receipts named, to match a batch's
     /// proven legs by identity.
     sent: Vec<crate::own_placements::Key>,
+    /// A placement's `OwnPlacements::held_rows` at dispatch: rows it may join
+    /// (an OKX full-position TP/SL) but never claims.
+    held: Vec<String>,
+    /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
+    /// join, whose new leg is then its own.
+    joinable: Vec<String>,
+    /// A placement's `own_placements::leg_kinds`: the legs each id it records
+    /// may carry. `None` for an amend.
+    leg_kinds: Option<crate::own_placements::LegKinds>,
 }
 
 struct StartupFailure {
@@ -943,6 +952,8 @@ struct Account<V: Venue, T: Transport> {
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
     placements: crate::own_placements::Placements,
+    /// The store's order revision `observe_legs` last looked at.
+    legs_revision: Option<u64>,
 }
 
 impl<V: Venue, T: Transport> Account<V, T> {
@@ -961,6 +972,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             books: HashMap::new(),
             candles: HashMap::new(),
             pending: HashMap::new(),
+            legs_revision: None,
             next_command: 0,
             startup_failure: None,
             mirrored: HashMap::new(),
@@ -1155,6 +1167,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.host.execute(&mut |notice| notices.push(notice));
         self.host
             .report_terminal(&mut |notice| notices.push(notice));
+        // Before this turn's completions settle the commands in flight.
+        self.observe_legs(false);
+        let mut completed = false;
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
@@ -1162,11 +1177,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = &pending
                         && let Some(symbols) = &pending.own
                     {
-                        crate::own_placements::lock(&self.placements).record_completion(
+                        let mut placements = crate::own_placements::lock(&self.placements);
+                        placements.record_completion(
                             symbols,
                             &pending.legs,
                             &result,
+                            &pending.held,
+                            pending.leg_kinds.as_ref(),
                         );
+                        placements.settle(symbols, Some(&result), &pending.joinable);
+                        completed = true;
                     }
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
@@ -1190,8 +1210,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         if definitively_refused(&error) {
                             placements.forget(&pending.recorded);
                         } else if let Some(elements) = &error.elements {
-                            placements.record_proven_legs(&pending.sent, &pending.legs, elements);
+                            placements.record_proven_legs(
+                                &pending.sent,
+                                &pending.legs,
+                                elements,
+                                pending.leg_kinds.as_ref(),
+                            );
                         }
+                        if let Some(symbols) = &pending.own {
+                            placements.settle(symbols, None, &[]);
+                        }
+                        completed = true;
                     }
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
@@ -1214,6 +1243,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             symbols,
                             &pending.legs,
                             &receipts,
+                            pending.leg_kinds.as_ref(),
                         );
                         pending.recorded.extend(added);
                         pending.sent.extend(
@@ -1247,6 +1277,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &symbol,
                             &client_order_id,
                             &native_id,
+                            pending.leg_kinds.as_ref(),
                         );
                     }
                 }
@@ -1417,6 +1448,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
         }
+        // Ids a completion just recorded get their first look at once.
+        self.observe_legs(completed);
         if let Some(error) = self.host.terminal.clone() {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
@@ -1437,6 +1470,26 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
         }
+    }
+
+    /// AGT-333: note new leg rows on this account's own orders when any order
+    /// row changed (`OwnPlacements::observe_legs`), or when `force`d.
+    fn observe_legs(&mut self, force: bool) {
+        let revision = self.host.engine.store().orders_revision();
+        if !force && self.legs_revision == Some(revision) {
+            return;
+        }
+        self.legs_revision = Some(revision);
+        let in_flight: Vec<&String> = self
+            .pending
+            .values()
+            .filter_map(|pending| pending.own.as_ref())
+            .flatten()
+            .collect();
+        crate::own_placements::lock(&self.placements)
+            .observe_legs(self.host.engine.store().orders(), |symbol| {
+                in_flight.iter().any(|own| *own == symbol)
+            });
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
@@ -1919,6 +1972,20 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .collect(),
             _ => Vec::new(),
         };
+        let leg_kinds = match &command {
+            Command::PlaceOrders { orders, .. } => Some(crate::own_placements::leg_kinds(orders)),
+            _ => None,
+        };
+        let (held, joinable) = match (&command, &own) {
+            (Command::PlaceOrders { .. }, Some(symbols)) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                (
+                    placements.held_rows(symbols, self.host.engine.store().orders()),
+                    placements.joinable(symbols),
+                )
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         self.pending.insert(
             internal,
             Pending {
@@ -1928,6 +1995,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 recorded: Vec::new(),
                 legs,
                 sent: Vec::new(),
+                held,
+                joinable,
+                leg_kinds,
             },
         );
         self.handle(command);
@@ -2073,6 +2143,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
+        | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
         | Command::AmendOrderWithSymbol { command, .. }
         | Command::CancelSymbolOrders { command, .. }

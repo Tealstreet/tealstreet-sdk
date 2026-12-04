@@ -63,10 +63,6 @@ fn no_cancel_or_placement(h: &Harness) {
     );
 }
 
-fn seed_limit(h: &mut Harness, id: &str, extra: &str) {
-    h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"{extra}}}]}}"#));
-}
-
 #[test]
 fn an_internal_error_on_a_stop_edit_says_its_outcome_is_unknown() {
     let mut h = Harness::new();
@@ -119,29 +115,35 @@ fn a_documented_refusal_on_a_stop_edit_leaves_the_stop_unchanged() {
     no_cancel_or_placement(&h);
 }
 
+/// A plain limit's edits are native, so a trigger with an attached stop (which
+/// BloFin cannot edit in place) carries the order replacement here.
 #[test]
 fn an_internal_error_on_an_order_replacement_says_it_may_be_gone() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_limit(&mut h, "12", "");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","attachAlgoOrders":[{"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last"}]}]}"#);
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.last = 60000.0;
+        ticker.index = 60000.0;
+    });
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
             command: 7,
-            id: "12".into(),
-            price: Some(61000.0),
+            id: "500".into(),
+            price: Some(61500.0),
             amount: None,
         }),
     );
     h.collect();
     h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"500","code":"0","msg":null}]}"#,
     );
     fire_next_timer(&mut h);
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
-    let r = h.take("batch-orders");
+    let r = h.take("order-algo");
     h.respond(r, r#"{"code":"103013","msg":"Internal error; unable to process your request. Please try again.","data":null}"#);
     let e = failure(&h).unwrap();
     assert!(

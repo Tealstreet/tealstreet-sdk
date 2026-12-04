@@ -233,6 +233,12 @@ dispatch handles never retain it. Reconfiguration shares that authority between
 accounts, and the last account owner drop erases retained engine handles.
 Confirmed joins and upgrades publish `account-signing-mode` to each confirmed
 registration's label/instanceId. Refusals have attached=false and no actualMode.
+An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
+(`Account.link.is_some()`): true means a Cosigned choice returns the account in place
+with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
+confirmations omit it; clients treat absence (older boxes) as false.
+A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
+resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified
 resident public-key join uses the local key proof, not an unsigned startup read.
 Coinbase COSIGNED proves its opaque CDP key through native JWT/private startup,
@@ -404,7 +410,8 @@ Permission failures and the Binance -2015/-2014, Bybit 10003/10010 and OKX
 keys use `key_invalid`. Network, timeout, rate-limit and venue-unavailable errors
 use `venue_unavailable`; missing/unrelated evidence stays `unknown`. Numeric
 namespaces are scoped to exact venue families, not prefixes. HyroTrader's
-ambiguous 10003 stays `unknown`: a disabled challenge can reject an unchanged
+ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
+no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
 recovery guidance, never proof of a specific IP or permission defect. Raw venue
 text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration
@@ -471,7 +478,8 @@ before the venue. A numeric WOO ID needs NX router and SDK outbox outcome checks
 to accept it before the box emits one. The router UUID/fingerprint ledger
 remains primary dedupe in every case. Backpack and GRVT also omit the caller ID: their numeric fields cannot carry
 the UUID losslessly. HyroTrader omits it because the native codec supports no
-caller IDs. Those native validators are unchanged; explicit unsupported caller
+caller IDs. Bitrue omits it because its adapter caps caller IDs at 31 characters,
+below both lossless forms. Those native validators are unchanged; explicit unsupported caller
 IDs still refuse. Bybit protection also omits its unsupported caller ID and
 reports null, as do orders whose adapter refuses a caller ID by shape
 (`trigger_refuses_caller_id`: BloFin, Phemex, OKX, Bitget, KuCoin, Bitunix, ApeX Omni,
@@ -606,7 +614,13 @@ record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
-a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+a replay reaches the joiner, not whoever signs. A same-socket re-init under
+another `instanceId` (each NX reload, or a bare COSIGNED resume named by its init)
+sends `Joined` with `replaces`, moving the socket out of only that record: another
+label joining the same socket moves nothing. A record left with no socket was
+replaced, not gone, so it is dropped with no bare departure or cap overflow, and
+later ends are not owed to it. Its debts and earlier sends, proved through the
+socket's own `Delivery`, are unchanged (#3864). Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
 account, with no bare client gone recently, leaves one any joiner may take and
 then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,
@@ -707,7 +721,8 @@ timer. Retention arms `delegated.shutdownWarning` in its own task and emits
 emits `fill` (every fill, with a venue-account-scoped, user-independent `fillKey` and `placedHere`
 from the native host's `own_placements` ledger, so the gateway can withhold a
 fill another user's resident placed on a shared venue account; the box never
-withholds, AGT-196), `orderRejected` (chase/TWAP placements only, through
+withholds, AGT-196, and `fillTokens`, hashes of the user, the init's exchange and account names and each framed fill the
+push covers, so the phone can pair it with its own fill toast, TEAL-160), `orderRejected` (chase/TWAP placements only, through
 `RejectTap`) and `algoStopped`; it holds the signer weakly, so it never extends
 the key owner's life. The gateway only logs the drain's `serverRestart`
 shutdown, so a box stop (drain, SIGTERM, forced user drain) marks its

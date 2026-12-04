@@ -678,16 +678,12 @@ impl Flow {
         if !self.unproven && (self.terminal.is_none() || !self.history_done) {
             return Err(VenueError::new("The old stop’s cancellation hasn’t been confirmed. Check your open orders before adding protection.").outcome(Outcome::NotSent));
         }
+        // TEALSTREET-NEXT-EVZ: the put-back is the stop Bybit already held, so it is tried on
+        // a best-effort basis and Bybit judges its trigger; a local price, possibly stale,
+        // must not leave the position with no stop untried.
         let validation = self.validate_order(store).and_then(|()| {
             if restoring {
-                let mut guard = self.guard.clone();
-                guard.kind = guard.original.kind;
-                guard.price = guard.original.price;
-                guard.reference = guard
-                    .original
-                    .trigger_type
-                    .expect("native proof required reference");
-                guard.validate_after_cancel(store)
+                Ok(())
             } else {
                 self.guard.validate_after_cancel(store)
             }
@@ -695,8 +691,31 @@ impl Flow {
         validation.map_err(|mut error| {
             error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;
-            error.message = format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false));
+            error.message = if self.guard.position_open(store) {
+                format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false))
+            } else {
+                // ETD: with no position left, "has no stop" misreads what happened.
+                self.position_closed_text()
+            };
             error
         })
+    }
+
+    fn position_closed_text(&self) -> String {
+        let order = &self.guard.original;
+        let position = if order.side == super::OrderSide::Sell {
+            "long"
+        } else {
+            "short"
+        };
+        let what = if order.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop"
+        };
+        format!(
+            "Your {} {position} position appears closed: its {what} was cancelled and no replacement was placed. Check your positions on Bybit.",
+            order.symbol
+        )
     }
 }

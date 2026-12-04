@@ -2970,17 +2970,29 @@ impl BitgetFutures {
 
     /// TP/SL legs preset on an order do not outlive it on the venue.
     fn end_preset_children(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
+        let of_parent = |o: &Order| is_preset_child(o) && o.parent_id.as_deref() == Some(parent);
         let children: Vec<_> = cx
             .store
             .orders()
             .iter()
-            .filter(|o| is_preset_child(o) && o.parent_id.as_deref() == Some(parent))
+            .filter(|o| of_parent(o))
             .map(|o| o.id.clone())
+            .collect();
+        // A snapshot-dropped leg's kept copy, proven by its derived id and its parent.
+        let kept: Vec<_> = ["__stop_loss", "__take_profit"]
+            .into_iter()
+            .map(|suffix| format!("{parent}{suffix}"))
+            .filter(|id| cx.store.lost_order(id).is_some_and(of_parent))
             .collect();
         for id in children {
             self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
             self.account.opened.remove(&id);
             cx.store.set_order_status(&id, OrderStatus::Canceled);
+        }
+        for id in kept {
+            self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
+            self.account.opened.remove(&id);
+            cx.store.forget_lost_orders(&[id.as_str()]);
         }
     }
 
@@ -3761,7 +3773,7 @@ fn order_row_symbol(store: &safe_cex_engine::Store, item: &str) -> String {
 }
 
 /// A leg mapped from a limit row's preset TP/SL, unlike a strategy order's legs, which set a trigger.
-fn is_preset_child(order: &Order) -> bool {
+pub(crate) fn is_preset_child(order: &Order) -> bool {
     order.parent_id.is_some() && order.trigger_type.is_none()
 }
 

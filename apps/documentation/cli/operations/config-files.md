@@ -85,6 +85,7 @@ on login. Pre-upgrade files with no ownership evidence still require re-entry.
 | `audit.log.1`          | Single rotated backup of `audit.log` (the previous ~5 MB). Replaced on each rotation. `audit tail` dips into it when the live log is short after a roll.                                                                                                                                                                                                                                                                     | Overwritten on each rotation.                                                                                                                        |
 | `cli-export.json`      | `{ version: 1, vars: {...}, aliases: {...}, binds: {} }`                                                                                                                                                                                                                                                                                                                                                                     | Written by the REPL `export` command.                                                                                                                |
 | `listener.json`        | `{ listenerId, createdAt }`                                                                                                                                                                                                                                                                                                                                                                                                  | Persistent. Identity for the loopback listener.                                                                                                      |
+| `pairing.json`         | `{ pairingSecret, createdAt }` &nbsp; **— secret, owner-only**                                                                                                                                                                                                                                                                                                                                                               | Persistent. Answers the browser's pairing challenge; registered by check-in.                                                                         |
 | `trusted-clients.json` | `{ clients: TrustedClient[] }`                                                                                                                                                                                                                                                                                                                                                                                               | Persistent. Paired web clients.                                                                                                                      |
 | `hooks.json`           | `{ hooks: Hook[] }` &nbsp; **— contains plaintext secrets**                                                                                                                                                                                                                                                                                                                                                                  | Persistent.                                                                                                                                          |
 | `cli.log`              | Log lines                                                                                                                                                                                                                                                                                                                                                                                                                    | Appended across CLI startups; `logs --clear` clears the active user's log.                                                                           |
@@ -175,10 +176,11 @@ path.
 
 ## Backing up
 
-`config.json` and `hooks.json` are the sensitive ones — `config.json`
-contains exchange API credentials, `hooks.json` contains webhook
-secrets. Treat both like credentials. Don't sync them through anything
-unencrypted. The CLI writes both, and `account export` output, as owner-only
+`config.json`, `hooks.json` and `pairing.json` are the sensitive ones —
+`config.json` contains exchange API credentials, `hooks.json` contains webhook
+secrets, and `pairing.json` holds the secret your browser's pairing check
+relies on. Treat all three like credentials. Don't sync them through anything
+unencrypted. The CLI writes all three, and `account export` output, as owner-only
 (`0600`).
 
 Back up the root only to a trusted location: profiles, legacy backups, history
@@ -189,6 +191,7 @@ the nested user directories:
 tar -czf tealstreet-backup.tar.gz \
   --exclude='cli.log' \
   --exclude='hooks.json' \
+  --exclude='pairing.json' \
   --exclude='config.json' \
   ~/.tealstreet
 ```

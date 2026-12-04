@@ -54,7 +54,6 @@ fn amend_trace_failure(
     Vec<safe_cex_engine::log::LogEvent>,
     safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>,
 ) {
-    let (mut engine, socket) = ready("disabled");
     let source = if protective {
         json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
             "origSz":"0","sz":"0","reduceOnly":true,"orderType":"Stop Market",
@@ -63,6 +62,31 @@ fn amend_trace_failure(
         json!({"coin":"BTC","oid":9,"side":"B","limitPx":"100","origSz":"3","sz":"3",
             "reduceOnly":false,"orderType":"Limit"})
     };
+    let price = if protective { 75. } else { 110. };
+    amend_source_trace_failure(
+        source,
+        price,
+        cancel_status,
+        replacement_status,
+        expected,
+        unknown,
+    )
+}
+
+/// `amend_trace_failure` for any source order row, amended to `price`.
+fn amend_source_trace_failure(
+    source: Value,
+    price: f64,
+    cancel_status: Value,
+    replacement_status: Value,
+    expected: &[&str],
+    unknown: bool,
+) -> (
+    Option<Value>,
+    Vec<safe_cex_engine::log::LogEvent>,
+    safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>,
+) {
+    let (mut engine, socket) = ready("disabled");
     message(
         &mut engine,
         socket,
@@ -75,7 +99,7 @@ fn amend_trace_failure(
         Event::Command(Command::AmendOrder {
             command: 77,
             id: "9".into(),
-            price: Some(if protective { 75. } else { 110. }),
+            price: Some(price),
             amount: None,
         }),
     );
@@ -101,7 +125,13 @@ fn amend_trace_failure(
                     } else {
                         replacement_status.clone()
                     };
-                    reply(&mut engine, request, 200, &json!({"status":"ok","response":{"type":kind,"data":{"statuses":[status]}}}).to_string());
+                    // A top-level `status: "err"` reply is sent as the whole body.
+                    let body = if status["status"] == "err" {
+                        status
+                    } else {
+                        json!({"status":"ok","response":{"type":kind,"data":{"statuses":[status]}}})
+                    };
+                    reply(&mut engine, request, 200, &body.to_string());
                 }
                 Action::Http(request) if support::kind(request) == "orderStatus" => {
                     reply(
@@ -271,4 +301,64 @@ fn unknown_replacement_reply_stops_without_retry_or_protective_put_back() {
             true,
         );
     }
+}
+
+#[test]
+fn terminal_cancel_miss_then_failed_replacement_never_says_cancelled() {
+    // TEAL-58: HL's terminal-miss text cannot tell filled from cancelled, so neither
+    // the wording nor the journal may claim a confirmed cancel. Routing is unchanged.
+    let miss = "Order was never placed, already canceled, or filled. asset=0";
+    for cancel in [
+        json!({"error": miss}),
+        json!({"status":"err","response": miss}),
+    ] {
+        let (failure, events, _) = amend_trace_failure(
+            false,
+            cancel,
+            json!({"error":"Order has invalid price. asset=0"}),
+            &["cancel", "order"],
+            false,
+        );
+        let failure = failure.expect("terminal failure");
+        let message = failure["message"].as_str().expect("message");
+        assert!(
+            message.contains(
+                "Your BTC-PERP order was already closed (filled or cancelled) and its replacement was declined"
+            ),
+            "{failure}"
+        );
+        assert!(!message.contains("was cancelled"), "{failure}");
+        assert_ne!(failure["outcome"], "unknown", "{failure}");
+        assert!(!events.iter().any(|e| e.code == "order.outcome_unknown"));
+        let cancel = &failure["elements"][0];
+        assert_eq!(cancel["status"], "notSent", "{failure}");
+        assert_eq!(cancel["error"]["outcome"], "rejected", "{failure}");
+        assert_eq!(cancel["error"]["message"], miss, "{failure}");
+    }
+}
+
+#[test]
+fn terminal_cancel_miss_then_declined_sized_stop_replacement_never_says_removed() {
+    // TEAL-58: on a stop this miss most likely means it triggered; never claim "removed".
+    let source = json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
+        "origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market",
+        "isTrigger":true,"isPositionTpsl":false,"cloid":"0x11111111111111111111111111111111"});
+    let (failure, _, _) = amend_source_trace_failure(
+        source,
+        75.,
+        json!({"error":"Order was never placed, already canceled, or filled. asset=0"}),
+        json!({"error":"Insufficient margin to place order. asset=0"}),
+        &["cancel", "order"],
+        false,
+    );
+    let failure = failure.expect("terminal failure");
+    let message = failure["message"].as_str().expect("message");
+    assert!(
+        message.starts_with(
+            "Your BTC-PERP stop was already closed (filled or cancelled) and its replacement was declined"
+        ),
+        "{failure}"
+    );
+    assert!(!message.contains("was removed"), "{failure}");
+    assert_eq!(failure["elements"][0]["status"], "notSent", "{failure}");
 }

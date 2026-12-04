@@ -617,6 +617,8 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
+                            // The verified init's own choice, not a later init's.
+                            probe.init.server_notices_per_device == Some(true),
                         );
                         if let Some(kept) = self.registry.take_notice(
                             self.user(),
@@ -651,7 +653,12 @@ impl Session {
                                 &completed.account_name,
                                 reason,
                                 requested_mode,
-                                envelope::AccountSigningMode::Cosigned,
+                                // An in-place-only release left the DELEGATED resident as it was.
+                                if reason == envelope::ModeTransitionRefusal::Changed {
+                                    envelope::AccountSigningMode::Delegated
+                                } else {
+                                    envelope::AccountSigningMode::Cosigned
+                                },
                             ),
                             None => envelope::init_unverified(
                                 &completed.account_name,
@@ -787,6 +794,7 @@ impl Session {
                 self.user(),
                 &init.account_name,
                 &self.handover_out(&init.account_name),
+                init.server_notices_per_device == Some(true),
             );
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
@@ -1231,9 +1239,12 @@ impl Session {
             &out,
             crate::interruption::DelegatedKeyStatus::KeyAvailable,
         );
-        self.registry
-            .interruptions
-            .deliver(self.user(), &name, &out);
+        self.registry.interruptions.deliver(
+            self.user(),
+            &name,
+            &out,
+            init.server_notices_per_device == Some(true),
+        );
         if let Some(kept) = self.registry.take_notice(
             self.user(),
             account.registry_name(),
@@ -1727,6 +1738,21 @@ impl Session {
             previous.finish_registration(&out);
             self.resnapshot(&init.account_name, Some(interval.clone()))
                 .await;
+            // An NX reload re-inits on this socket under a new `instanceId` (#3864):
+            // the algo host must attribute this socket's sends and Pongs to it.
+            if previous.instance_id() != out.instance_id()
+                && let Some(algos) = &account.algos
+            {
+                let _ = algos.send(crate::algos::AlgoInput::Joined {
+                    socket: self.socket,
+                    device: out.instance_id().map(Arc::from),
+                    replaces: Some(crate::algos::Reinit {
+                        previous: previous.instance_id().map(Arc::from),
+                    }),
+                    outbox: out.outbox(),
+                    delivery: out.delivery(),
+                });
+            }
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,
@@ -1734,6 +1760,13 @@ impl Session {
                     envelope::AccountSigningMode::requested(&init),
                     out.outbox(),
                     out.instance_id(),
+                );
+                // A resumed socket's re-init: a notice lost with the old socket still reaches it.
+                self.registry.interruptions.deliver(
+                    self.user(),
+                    &init.account_name,
+                    &out,
+                    init.server_notices_per_device == Some(true),
                 );
             }
             return Ok(());
@@ -1792,9 +1825,12 @@ impl Session {
                 self.join(account, out.clone(), requested_mode, interval)
                     .await;
                 if private && self.joined.contains_key(&init.account_name) {
-                    self.registry
-                        .interruptions
-                        .deliver(self.user(), &init.account_name, &out);
+                    self.registry.interruptions.deliver(
+                        self.user(),
+                        &init.account_name,
+                        &out,
+                        init.server_notices_per_device == Some(true),
+                    );
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.
@@ -1841,6 +1877,7 @@ impl Session {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
                         device: out.instance_id().map(Arc::from),
+                        replaces: None,
                         outbox: out.outbox(),
                         delivery: out.delivery(),
                     });
@@ -5423,6 +5460,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 7,
                         device: None,
+                        replaces: None,
                         outbox: tab.outbox(),
                         delivery: tab.delivery(),
                     })
@@ -5489,6 +5527,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 99,
                         device: None,
+                        replaces: None,
                         outbox: Arc::new(move |frame| {
                             record.lock().unwrap().push(frame);
                             true
@@ -5510,6 +5549,7 @@ mod tests {
                         .send(crate::algos::AlgoInput::Joined {
                             socket: session.socket,
                             device: None,
+                            replaces: None,
                             outbox: session.out.outbox(),
                             delivery: session.out.delivery(),
                         })
@@ -5825,6 +5865,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 8,
                         device: None,
+                        replaces: None,
                         outbox: outbox.clone(),
                         delivery: Default::default(),
                     })

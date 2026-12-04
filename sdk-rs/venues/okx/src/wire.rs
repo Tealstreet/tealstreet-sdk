@@ -272,6 +272,7 @@ pub struct OrderRow<'a> {
     pub fill_sz: &'a str,
     pub fill_time: &'a str,
     pub u_time: &'a str,
+    pub c_time: &'a str,
     pub trade_id: &'a str,
     pub trigger_px: &'a str,
     pub trigger_px_type: &'a str,

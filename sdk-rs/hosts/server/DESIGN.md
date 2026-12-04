@@ -363,6 +363,39 @@ admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
 
+### Live Activity position read (TEAL-268)
+
+`POST /proof/live-activity/position {userId,exchange,accountName,symbol}` serves
+the router's Live Activity read (NX TEAL-267) behind the same fail-closed Access
+verifier and request limits as every `/proof/*` route. It answers
+`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`
+or `{status:"unavailable"}`, never `flat`, with `Cache-Control: no-store`, and
+logs nothing about the user or position.
+
+**It is a pure read.** It never admits a client, holds or parks an account,
+touches the DELEGATED 48 h retention clock, or starts, revives or restores
+anything: it finds an existing account with `Registry::delegated_by_label` and
+reads its store through the engine handle, with a one-second deadline.
+
+**`open` is answered only for a DELEGATED account this box holds**, under that
+exact user, venue and label, whose markets and positions have loaded, when a
+non-zero net leg exists for the symbol. The label is resolved again in the
+account's engine turn, at the same moment as the store read, so a label that
+moved to another account while the read queued, and back, never answers for it.
+A label naming two accounts of any signing mode is ambiguous, so a COSIGNED twin
+never yields its DELEGATED namesake's position. Each label scan snapshots the
+membership, holder-label and signing-mode generations before reading labels,
+then verifies all of them after reading. Mutations advance their generation
+under the corresponding lock. Resolution tries at most three scans;
+continued mutation or any poisoned scan lock answers `unavailable` without
+panicking on the engine task. Owner and venue filtering is unchanged. Everything
+else is `unavailable`, including no open leg: `loaded.positions` does not prove every
+venue row was kept (a rejected or dropped row leaves it set, TEAL-294), so the
+route never infers `flat`, and a card with no position shows price only. A row
+that cannot prove its size (non-finite contracts, or zero contracts with
+notional left) is `unavailable` too. Account names are counted
+in characters (at most 128), as the router and news-gateway count them.
+
 Both timestamps are Unix wall-clock milliseconds, captured once with
 `expiresAt = checkedAt + TEALSTREET_IDLE_RELEASE_TTL_MS`. A repeat of the same
 `(userId,requestId)` while the idle latch lives returns the exact original proof,
@@ -530,6 +563,17 @@ private account init it sends one #8699 forced notice for that user, saying the
 previous server's algos stopped and must be checked. Missing, malformed or
 unauthenticated markers do nothing. Repeated upgrades with the same marker do
 not duplicate the notice; failed enqueue preserves it for the next account init.
+That is once per user for an init without `serverNoticesPerDevice` (older web,
+mobile). An init that sets it (TEAL-206) hears the notice on every private join
+for as long as the marker lives, whether or not another join already did, and
+the frame carries `noticeId` (the marker's `at`) so each device shows it once.
+Otherwise a fresh browser with no algos took the notice, and the device that ran
+them never heard. Any delivery still ends the once-per-user notice for inits
+that do not opt in, so an older client never sees more than before. A resumed
+socket's snapshot-only re-init delivers too, so a notice lost with the old socket
+still reaches the device. The field is connection-local: never a setting or
+fingerprint field, and each delivery reads it from the init it answers (a proof
+completion from its own verified init), never from per-socket state.
 `fromBox` is a bounded opaque router ID, with no validation against the display
 name. When it matches this box's router ID, the notice uses the configured
 `TEALSTREET_BOX` display name; otherwise it displays the router ID as-is.
@@ -776,6 +820,14 @@ An attached session receives `msg/op=account-signing-mode` with data
 `{version:1, requestedMode, actualMode, attached:true, reason}`. Modes are
 `cosigned`/`delegated`; reason is `requested` when they match, otherwise
 `delegated-enabled-elsewhere` (another session, not proof of another device).
+When actualMode is `delegated` the data also carries boolean `returnsInPlace`: true
+when the account kept its browser signer link (built COSIGNED, upgraded), so a
+`releaseDelegated` join returns it in place and its algos keep running; false when
+it was built DELEGATED and a release stops and rebuilds it. It is read-only metadata
+for the client's confirm; it grants nothing and changes no dispatch.
+A client that relied on it sends `releaseInPlaceOnly: true` with the release; the
+join then refuses a resident with no link (transient `mode_transition_changed`,
+residentMode `delegated`) instead of stopping its algos, and nothing changes.
 An upgrade broadcasts to all confirmed live registrations with their own labels
 and instance IDs. Pending proofs and retired registrations get no confirmation.
 A refused handover uses the existing error envelope with initRefused=true,

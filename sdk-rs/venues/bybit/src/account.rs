@@ -26,9 +26,9 @@ const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
 const RECONCILE_INTERVAL_MS: f64 = 5_000.0;
-/// While the private topics are live, positions (with no position open) and the
+/// While the private topics are live and no position is open, positions and the
 /// wallet come from them; REST re-reads them only this often as a safety
-/// reconcile (TS polled every tick).
+/// reconcile (TS polled every tick). An open position keeps both per-tick reads.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
 /// /v5/position/list lags the private stream: a read issued this soon after a
 /// symbol's frame may omit it, so the frame wins (TS merges for the same 1 s).
@@ -36,10 +36,45 @@ const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
 /// How long the per-tick position read outlives the last open position, so a
 /// lagging read that wrongly showed flat is repaired before the safety reconcile.
 const POSITION_READ_TAIL_MS: f64 = 30_000.0;
+/// A wallet read sent this close to a positions read counts as read alongside it.
+const CONCURRENT_READ_MS: f64 = 1_000.0;
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// Consecutive Hyro reads the private stream may overtake before one is admitted.
 const HYRO_OVERTAKEN_READS: u8 = 2;
+/// A HyroTrader private-auth key denial: the key is wrong, or its challenge was disabled.
+const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key. Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
+
+/// Which code fields a Hyro reply has, even as `null`: `OpFrame` reads a null as absent.
+#[derive(serde::Deserialize)]
+struct HyroCodeFields {
+    #[serde(default, deserialize_with = "field_present")]
+    ret_code: bool,
+    #[serde(default, rename = "retCode", deserialize_with = "field_present")]
+    camel_ret_code: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(value).map(|_| true)
+}
+
+/// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code field
+/// and exactly "invalid api key". A null, malformed or conflicting code, or any other
+/// denial, stays an uncertain stream failure.
+fn hyro_key_refused(frame: &OpFrame<'_>, text: &str) -> bool {
+    let Ok(fields) = serde_json::from_str::<HyroCodeFields>(text) else {
+        return false;
+    };
+    if fields.ret_code || fields.camel_ret_code {
+        let null = (fields.ret_code && frame.ret_code.is_none())
+            || (fields.camel_ret_code && frame.camel_ret_code.is_none());
+        return !null && frame.venue_code().as_deref() == Some("10003");
+    }
+    frame
+        .ret_msg
+        .as_deref()
+        .is_some_and(|text| text.eq_ignore_ascii_case("invalid api key"))
+}
 const FILL_REPAIR_GRACE_MS: f64 = 8_000.0;
 /// A failed order snapshot is retried this often until one succeeds.
 const ORDERS_RETRY_MS: f64 = 15_000.0;
@@ -53,6 +88,8 @@ const EXECUTION_CACHE_LIMIT: usize = 4096;
 const TERMINAL_ORDER_CACHE_LIMIT: usize = 4096;
 /// Reject reasons that are the user's own cancel, not an error.
 const QUIET_REJECT_REASONS: [&str; 2] = ["EC_PerCancelRequest", "EC_NoError"];
+/// The reject reason of a post-only order Bybit cancelled because it would have taken liquidity.
+const POST_ONLY_REJECT_REASON: &str = "EC_PostOnlyWillTakeLiquidity";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +205,10 @@ pub struct Mapped {
 
 pub struct MappedPosition {
     pub position: Position,
+    /// The mark its unrealized PnL was valued at, when the row says.
+    mark: Option<f64>,
+    /// Valued at the store's ticker when mapped (USDC rows), not at the read's send.
+    marked_on_arrival: bool,
     greeks: Option<OptionGreeks>,
     /// Placeholder rows repeat a symbol; the most informative one wins.
     score: u32,
@@ -276,6 +317,11 @@ pub struct AccountState {
     info_retry_timer: Option<TimerId>,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
+    /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
+    amend_census: Option<TimerId>,
+    /// The one confirming census after an amend burst, for a replica that lagged
+    /// past the first (TEAL-226).
+    amend_confirm: Option<TimerId>,
     position_version: u32,
     /// When each symbol's latest position frame landed.
     position_frames_at: HashMap<String, f64>,
@@ -792,14 +838,16 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra = (inverse || reject == Some("EC_PostOnlyWillTakeLiquidity") || stop_limit.is_some())
-        .then(|| OrderExtra {
-            remaining_native: inverse.then_some(remaining),
-            remaining_notional: inverse.then_some(remaining),
-            reject_reason: (reject == Some("EC_PostOnlyWillTakeLiquidity"))
-                .then_some(RejectReason::PostOnly),
-            conditional_order_price: stop_limit,
-            ..OrderExtra::default()
+    let extra =
+        (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some()).then(|| {
+            OrderExtra {
+                remaining_native: inverse.then_some(remaining),
+                remaining_notional: inverse.then_some(remaining),
+                reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                    .then_some(RejectReason::PostOnly),
+                conditional_order_price: stop_limit,
+                ..OrderExtra::default()
+            }
         });
     let id = o.order_id.to_string();
     let parent = Order {
@@ -963,8 +1011,13 @@ pub fn map_position(
         }
     });
     let mut unrealized = or_zero(&p.unrealised_pnl);
+    let mut valued_at = present(&p.mark_price)
+        .map(float)
+        .filter(|mark| mark.is_finite() && *mark > 0.0);
+    let mut marked_on_arrival = false;
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
+        && valued_at.is_some()
         && !p.symbol.ends_with("USDT")
         && store.market(&p.symbol).is_some_and(|m| m.quote == "USDC")
         && let Some(ticker) = store.ticker(&p.symbol)
@@ -977,6 +1030,8 @@ pub fn map_position(
             -1.0
         };
         unrealized = direction * (ticker.mark * contracts - entry_price * contracts);
+        valued_at = Some(ticker.mark);
+        marked_on_arrival = true;
     }
     let margin = or_zero(&p.position_im);
     let updated = or_zero(&p.updated_time);
@@ -1020,6 +1075,8 @@ pub fn map_position(
             margin_size: (margin > 0.0).then_some(margin),
             last_update: Some(now),
         },
+        mark: valued_at,
+        marked_on_arrival,
         score,
         updated,
     }
@@ -1084,19 +1141,27 @@ impl Wallet {
     /// The account balance against `upnl`, the open positions' unrealized
     /// PnL. Demo accounts can leave the aggregate margin fields blank; the
     /// coin rows stand in for them.
-    fn balance(&self, upnl: f64) -> Balance {
+    /// `base` is the open positions' PnL as this wallet saw it, so `total` never
+    /// subtracts a later figure; `moved` is what marks have moved them since.
+    fn balance(&self, upnl: f64, base: Option<f64>, moved: f64) -> Balance {
         let used_top = (self.initial_margin.is_some() || self.maintenance_margin.is_some())
             .then(|| self.maintenance_margin.unwrap_or(0.0) + self.initial_margin.unwrap_or(0.0));
+        // The unified margin balance carries unrealized PnL one for one, so the
+        // aggregate free figures follow the marks; coin and classic figures do not.
         let available_top = self.margin_balance.map(|margin| match self.initial_margin {
-            Some(initial) => (margin - initial).max(0.0),
-            None => margin,
+            Some(initial) => (margin + moved - initial).max(0.0),
+            None => (margin + moved).max(0.0),
         });
         Balance {
-            total: subtract(self.equity.or(self.wallet_balance).unwrap_or(0.0), upnl),
+            total: subtract(
+                self.equity.or(self.wallet_balance).unwrap_or(0.0),
+                base.unwrap_or(upnl),
+            ),
             upnl,
             used: used_top.or(self.used_from_coins).unwrap_or(0.0),
             free: self
                 .available
+                .map(|available| (available + moved).max(0.0))
                 .or(available_top)
                 .or(self.available_from_coins)
                 .or(self.wallet_balance)
@@ -1114,18 +1179,65 @@ fn inverse_remaining(native: f64, price: f64) -> f64 {
     }
 }
 
-fn open_upnl(store: &Store) -> f64 {
+/// Open positions' unrealized PnL at the current mark: Bybit pushes neither wallet
+/// nor position frames on mark moves. A linear row moves from the mark it was
+/// valued at to a ticker mark seen since; inverse, option and unanchored rows keep
+/// the venue's figure.
+fn open_upnl(store: &Store, valued_at: &HashMap<String, (f64, f64)>) -> f64 {
     store
         .positions()
         .iter()
-        .map(|p| {
-            if is_inverse_symbol(&p.symbol) && p.contracts > 0.0 {
-                p.unrealized_pnl * p.notional / p.contracts
-            } else {
-                p.unrealized_pnl
-            }
-        })
+        .map(|p| position_upnl(store, p, valued_at))
         .sum()
+}
+
+fn position_upnl(store: &Store, p: &Position, valued_at: &HashMap<String, (f64, f64)>) -> f64 {
+    if is_inverse_symbol(&p.symbol) {
+        if p.contracts > 0.0 {
+            p.unrealized_pnl * p.notional / p.contracts
+        } else {
+            p.unrealized_pnl
+        }
+    } else if let Some(&(anchor, _)) = valued_at.get(&p.id)
+        && let Some(mark) = latest_mark(store, p, valued_at)
+    {
+        p.unrealized_pnl + direction(p) * (mark - anchor) * p.contracts
+    } else {
+        p.unrealized_pnl
+    }
+}
+
+fn direction(p: &Position) -> f64 {
+    if p.side == PositionSide::Long {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The newer of an open linear row's own valuation mark and a ticker mark observed
+/// strictly after it (hosts can share a millisecond); `None` for other rows.
+fn latest_mark(
+    store: &Store,
+    p: &Position,
+    valued_at: &HashMap<String, (f64, f64)>,
+) -> Option<f64> {
+    if p.contracts <= 0.0
+        || is_inverse_symbol(&p.symbol)
+        || Category::for_symbol(&p.symbol) == Category::Option
+    {
+        return None;
+    }
+    let &(anchor, at) = valued_at.get(&p.id)?;
+    let ticker = store
+        .ticker(&p.symbol)
+        .map(|ticker| ticker.mark)
+        .filter(|mark| mark.is_finite() && *mark > 0.0)
+        .zip(store.reference_seen_at(&p.symbol, StopTriggerType::MarkPrice));
+    match ticker {
+        Some((mark, seen)) if seen > at => Some(mark),
+        _ => Some(anchor),
+    }
 }
 
 impl BybitLinear {
@@ -1244,6 +1356,24 @@ impl BybitLinear {
             cx.clear_timer(timer);
         }
         self.account.partial_stop_refresh = Some(cx.set_timer(250.0));
+    }
+
+    /// The order censuses an amend ack asks for. Its row moves only through a census
+    /// or a frame, so the first waits out the replica lag a write can leave, and a
+    /// confirming one at 2 s catches a replica that lagged past it (frames never remove
+    /// a cleared leg). A burst of acks shares both: two reads (TEAL-226).
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(250.0));
+        self.account.amend_confirm = Some(cx.set_timer(2_000.0));
     }
 
     /// A fresh order read after the venue changed orders no row of ours names.
@@ -1449,16 +1579,20 @@ impl BybitLinear {
     }
 
     fn fail_hyro(&mut self, cx: &mut Cx<'_, Pending>, message: &str) {
-        self.fail_hyro_error(cx, VenueError::new(format!("HyroTrader {message}")));
+        self.fail_hyro_error(
+            cx,
+            code::STREAM_UNAVAILABLE,
+            VenueError::new(format!("HyroTrader {message}")),
+        );
     }
 
-    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
+    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, code: &'static str, error: VenueError) {
         self.account.hyro_transient = false;
         self.account.hyro_transient_streak = 0;
         if error.kind.is_some() {
-            cx.notice_error(Level::Error, code::STREAM_UNAVAILABLE, &error);
+            cx.notice_error(Level::Error, code, &error);
         } else {
-            cx.notice(Level::Error, code::STREAM_UNAVAILABLE, error.message);
+            cx.notice(Level::Error, code, error.message);
         }
         if let Some(feed) = self.private.feed {
             cx.retire_socket(
@@ -1483,17 +1617,19 @@ impl BybitLinear {
             cx.clear_timer(timer);
         }
         if frame.success != Some(true) {
-            // An explicit auth denial refuses this admission without diagnosing
-            // why 10003 occurred or declaring the key invalid for another route.
-            if expected == "auth"
-                && frame.success == Some(false)
-                && frame.venue_code().as_deref() == Some("10003")
+            // An explicit key denial is HyroTrader refusing the user's key (or its
+            // disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure, as
+            // REST 10003 already is. Credentials are kept; Hyro may re-enable them.
+            if expected == "auth" && frame.success == Some(false) && hyro_key_refused(&frame, text)
             {
                 self.fail_hyro_error(
                     cx,
-                    VenueError::new("HyroTrader private handshake rejected")
-                        .kind(ErrorKind::Rejected)
-                        .venue_code("10003"),
+                    code::AUTH_REJECTED,
+                    match frame.venue_code() {
+                        Some(code) => VenueError::new(HYRO_KEY_REJECTED).venue_code(code),
+                        None => VenueError::new(HYRO_KEY_REJECTED),
+                    }
+                    .kind(ErrorKind::AuthInvalid),
                 );
             } else {
                 self.fail_hyro(cx, "private handshake rejected");
@@ -1959,6 +2095,7 @@ impl BybitLinear {
                 epoch: self.account.wallet_epoch,
             }),
         );
+        self.wallet_read_sent_at = cx.now;
     }
 
     /// TS repairs Demo's dropped order frames for reduce-only limits by asking for
@@ -2121,6 +2258,16 @@ impl BybitLinear {
             self.refresh_order_source(cx);
             return;
         }
+        if self.account.amend_census == Some(timer) {
+            self.account.amend_census = None;
+            self.refresh_order_source(cx);
+            return;
+        }
+        if self.account.amend_confirm == Some(timer) {
+            self.account.amend_confirm = None;
+            self.refresh_order_source(cx);
+            return;
+        }
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
@@ -2152,8 +2299,8 @@ impl BybitLinear {
             self.fetch_orders(cx);
         }
         let reconcile = self.account_reads_due(now);
-        // Position unrealized PnL is venue-reported and the position topic may push
-        // only on position changes, so an open position keeps its per-tick read.
+        // Position unrealized PnL is venue-reported and neither the position nor the
+        // wallet topic pushes on mark moves, so an open position keeps both per-tick reads.
         if cx
             .store
             .positions()
@@ -2169,6 +2316,8 @@ impl BybitLinear {
         }
         if reconcile {
             self.account.last_account_read_at = now;
+        }
+        if reconcile || recently_open {
             self.fetch_wallet(cx);
         }
     }
@@ -2409,7 +2558,13 @@ impl BybitLinear {
                         self.fail_hyro(cx, "malformed private wallet event");
                         return;
                     }
+                    // A read sent before this push may land after it: drop it, the next tick reads again.
+                    if !self.variant.is_hyro() && self.account.wallet_in_flight {
+                        self.account.wallet_in_flight = false;
+                        self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
+                    }
                     self.account.wallet = Some(Wallet::from_wire(account));
+                    self.mark_wallet(cx, None);
                     // A push may list only changed coins; merge, keeping explicit zeros.
                     let mut coins = self.account.coins.take().unwrap_or_default();
                     for coin in coin_balances(account) {
@@ -2548,7 +2703,12 @@ impl BybitLinear {
                     && status != "Filled"
                     && !QUIET_REJECT_REASONS.contains(&reason)
                 {
-                    cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    if reason == POST_ONLY_REJECT_REASON {
+                        let error = VenueError::post_only_refused(reason, reason);
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    } else {
+                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    }
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
@@ -2674,6 +2834,8 @@ impl BybitLinear {
             if position.contracts > 0.0 {
                 self.account.last_open_position_at = cx.now;
             }
+            self.resize_wallet_mark(cx.store, &position, mapped.mark);
+            self.value_at(&position.id, mapped.mark, cx.now);
             cx.store.upsert_position(position);
             if self.category == Category::Option {
                 cx.store.set_position_greeks(greek_rows);
@@ -2685,13 +2847,179 @@ impl BybitLinear {
         }
         cx.store.set_hedged(self.any_hedged());
         self.account.position_version += 1;
-        // Only the PnL follows the stream; the total waits for the wallet.
-        if cx.store.loaded().balance {
+        self.admit_new_rows(cx.store);
+        // A wallet with its own PnL base keeps its total; otherwise only the PnL follows.
+        if let Some(wallet) = self.wallet
+            && self.wallet_values.is_some()
+        {
+            self.publish_balance(cx, wallet);
+        } else if cx.store.loaded().balance {
             let balance = Balance {
-                upnl: open_upnl(cx.store),
+                upnl: open_upnl(cx.store, &self.valued_at),
                 ..cx.store.balance().clone()
             };
             cx.store.set_balance(balance);
+        }
+    }
+
+    /// New contracts start at their row's mark; a reduction retains only the
+    /// remaining contracts' share. Neither carries realized PnL ahead of its wallet.
+    fn resize_wallet_mark(&mut self, store: &Store, position: &Position, mark: Option<f64>) {
+        let mark = mark.filter(|_| {
+            self.wallet_values.is_some()
+                && !self.variant.is_hyro()
+                && position.contracts > 0.0
+                && !is_inverse_symbol(&position.symbol)
+                && Category::for_symbol(&position.symbol) != Category::Option
+        });
+        let Some(mark) = mark else {
+            self.wallet_marks.remove(&position.id);
+            return;
+        };
+        let base = self.wallet_marks.entry(position.id.clone()).or_insert(mark);
+        match store
+            .position(&position.id)
+            .filter(|old| old.contracts > 0.0 && old.side == position.side)
+        {
+            Some(old) if position.contracts > old.contracts => {
+                *base = mark - (mark - *base) * old.contracts / position.contracts;
+            }
+            None => *base = mark,
+            _ => {}
+        }
+    }
+
+    fn value_at(&mut self, id: &str, mark: Option<f64>, now: f64) {
+        // HyroTrader snapshots replace rows without anchors: it keeps the venue's PnL.
+        match mark.filter(|_| !self.variant.is_hyro()) {
+            Some(mark) => {
+                self.valued_at.insert(id.to_owned(), (mark, now));
+            }
+            None => {
+                self.valued_at.remove(id);
+            }
+        }
+    }
+
+    /// A wallet just arrived, from a REST read sent at `sent_at` (a push: `None`).
+    fn mark_wallet(&mut self, cx: &mut Cx<'_, Pending>, sent_at: Option<f64>) {
+        self.wallet_arrived_at = cx.now;
+        self.wallet_sent_at = sent_at.unwrap_or(f64::INFINITY);
+        self.capture_wallet_base(cx.store);
+    }
+
+    /// Each open position's mark and PnL as the current wallet saw them. Without
+    /// loaded positions there is no base yet: `total` keeps `equity − PnL`.
+    fn capture_wallet_base(&mut self, store: &Store) {
+        self.wallet_marks.clear();
+        self.wallet_values = None;
+        if self.variant.is_hyro() || !store.loaded().positions {
+            return;
+        }
+        let mut values = HashMap::new();
+        for position in store.positions() {
+            if let Some(mark) = latest_mark(store, position, &self.valued_at) {
+                self.wallet_marks.insert(position.id.clone(), mark);
+            }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &self.valued_at),
+            );
+        }
+        self.wallet_values = Some(values);
+    }
+
+    fn recapture_from_read(&mut self, store: &Store, sent_at: f64, category: Category, spot: bool) {
+        if self.variant.is_hyro() || !store.loaded().positions {
+            return;
+        }
+        let unrevalued = HashMap::new();
+        let values = self.wallet_values.get_or_insert_with(HashMap::new);
+        // A row a flat snapshot removed carries no PnL into the base.
+        values.retain(|id, _| store.position(id).is_some());
+        self.wallet_marks
+            .retain(|id, _| store.position(id).is_some());
+        for position in store.positions() {
+            let valued = self.valued_at.get(&position.id).copied();
+            let from_read = valued.is_some_and(|(_, at)| at == sent_at)
+                || (position.contracts <= 0.0
+                    && (spot || Category::for_symbol(&position.symbol) == category));
+            if !from_read {
+                continue;
+            }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &unrevalued),
+            );
+            match valued.filter(|_| position.contracts > 0.0) {
+                Some((mark, _)) => {
+                    self.wallet_marks.insert(position.id.clone(), mark);
+                }
+                None => {
+                    self.wallet_marks.remove(&position.id);
+                }
+            }
+        }
+    }
+
+    /// A position the current wallet never saw (opened after its push) joins the
+    /// base at its first mark and PnL, so later refreshes cannot move that base.
+    fn admit_new_rows(&mut self, store: &Store) {
+        let Some(values) = &mut self.wallet_values else {
+            return;
+        };
+        for position in store.positions() {
+            if position.contracts <= 0.0 || values.contains_key(&position.id) {
+                continue;
+            }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &self.valued_at),
+            );
+            if let Some(mark) = latest_mark(store, position, &self.valued_at) {
+                self.wallet_marks.insert(position.id.clone(), mark);
+            }
+        }
+    }
+
+    /// What marks have moved the open linear positions since the wallet arrived.
+    /// Size increases have already rebased their new contracts at the row's mark.
+    fn wallet_moved(&self, store: &Store) -> f64 {
+        if self.variant.is_hyro() {
+            return 0.0;
+        }
+        store
+            .positions()
+            .iter()
+            .filter_map(|p| {
+                let now = latest_mark(store, p, &self.valued_at)?;
+                let then = self.wallet_marks.get(&p.id)?;
+                Some(direction(p) * (now - then) * p.contracts)
+            })
+            .sum()
+    }
+
+    fn publish_balance(&self, cx: &mut Cx<'_, Pending>, wallet: Wallet) {
+        let upnl = open_upnl(cx.store, &self.valued_at);
+        let base = self
+            .wallet_values
+            .as_ref()
+            .map(|values| values.values().sum());
+        let moved = self.wallet_moved(cx.store);
+        cx.store.set_balance(wallet.balance(upnl, base, moved));
+    }
+
+    /// A mark move on an open position revalues the balance between wallet reads.
+    pub(crate) fn on_mark(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if let Some(wallet) = self.wallet
+            && !self.variant.is_hyro()
+            && cx
+                .store
+                .positions()
+                .iter()
+                .any(|position| position.contracts > 0.0 && position.symbol == symbol)
+        {
+            self.publish_balance(cx, wallet);
         }
     }
 
@@ -2703,7 +3031,7 @@ impl BybitLinear {
             }
         }
         if let Some(wallet) = self.wallet {
-            cx.store.set_balance(wallet.balance(open_upnl(cx.store)));
+            self.publish_balance(cx, wallet);
         }
     }
 
@@ -3150,6 +3478,8 @@ impl BybitLinear {
                     return;
                 }
                 self.account.wallet_in_flight = false;
+                // A follow-up read below re-dates the in-flight send; this reply keeps its own.
+                let sent_at = self.wallet_read_sent_at;
                 // Stale account info can call a migrated account classic; TS retries UNIFIED once.
                 let retired = self.account.classic
                     && outcome
@@ -3202,6 +3532,7 @@ impl BybitLinear {
                             self.finish_hyro_snapshot(cx);
                         } else {
                             self.account.wallet = Some(wallet);
+                            self.mark_wallet(cx, Some(sent_at));
                             self.account.coins = Some(coins);
                             self.commit_balance(cx);
                         }
@@ -3580,6 +3911,9 @@ impl BybitLinear {
         }
         let category = self.category;
         let spot = self.variant.is_spot();
+        for row in &best {
+            self.resize_wallet_mark(cx.store, &row.position, row.mark);
+        }
         cx.store.update_positions(|position| {
             if (spot || Category::for_symbol(&position.symbol) == category)
                 && !join.rejected.holds(&position.symbol)
@@ -3588,7 +3922,14 @@ impl BybitLinear {
                 position.contracts = 0.0;
             }
         });
+        // A read's rows were valued when it was sent: a ticker seen since is newer.
         for row in best {
+            let at = if row.marked_on_arrival {
+                cx.now
+            } else {
+                join.issued_at
+            };
+            self.value_at(&row.position.id, row.mark, at);
             cx.store.upsert_position(row.position);
         }
         if self.category_enabled(Category::Option) {
@@ -3602,6 +3943,17 @@ impl BybitLinear {
         {
             cx.store.set_positions(cx.store.positions().to_vec());
         }
+        // A REST wallet read sent with this read and landing while it was out saw
+        // these rows as the read did: they are its base, at the read's own marks and
+        // PnL, never a later tick. A push is newer than both and keeps its own.
+        // A wallet without a base yet (one pushed before positions loaded) takes it here.
+        if self.wallet_values.is_none()
+            || self.wallet_arrived_at >= join.issued_at
+                && (self.wallet_sent_at - join.issued_at).abs() <= CONCURRENT_READ_MS
+        {
+            self.recapture_from_read(cx.store, join.issued_at, category, spot);
+        }
+        self.admit_new_rows(cx.store);
         self.commit_balance(cx);
         let key = category_code(self.category);
         if join.rejected.any() {
@@ -3790,6 +4142,22 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wallet_without_unified_aggregates_keeps_coin_free_until_the_next_wallet() {
+        // Classic (CONTRACT) wallets carry coin rows only; their free excludes PnL.
+        let account: WalletAccount<'_> = serde_json::from_str(
+            r#"{"accountType":"CONTRACT","coin":[{"coin":"USDT","equity":"1010","walletBalance":"1000","totalPositionIM":"95","totalOrderIM":"0","locked":"0","bonus":"0"}]}"#,
+        )
+        .unwrap();
+        let wallet = Wallet::from_wire(&account);
+        let (read, moved) = (
+            wallet.balance(10.0, Some(10.0), 0.0),
+            wallet.balance(30.0, Some(10.0), 20.0),
+        );
+        assert_eq!((moved.free, moved.used), (read.free, read.used));
+        assert_eq!((read.free, moved.upnl), (905.0, 30.0));
+    }
 
     #[test]
     fn hyro_failure_retries_transients_until_the_streak_and_never_counts_local_refusals() {

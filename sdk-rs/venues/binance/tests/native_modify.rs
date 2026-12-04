@@ -493,8 +493,15 @@ fn an_order_binance_no_longer_has_is_reported_and_its_row_is_read_again() {
             (-4000, "Invalid order status."),
         ] {
             let mut h = ready(variant);
+            // The refresh re-reads the row as post-only, so its quote is read first.
             settle_startup_refresh(&mut h, variant);
-            amend(&mut h, 91, Some(base(variant) + 1.0), None);
+            amend(&mut h, 91, Some(base(variant) + 0.5), None);
+            answer_book(
+                &mut h,
+                variant,
+                200,
+                &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+            );
             let modify = take_modify(&mut h, variant);
             h.reply(
                 modify.id,
@@ -685,13 +692,211 @@ fn a_rate_limited_answer_never_counts_as_nothing_to_change() {
     }
 }
 
+fn book_path(variant: Variant) -> &'static str {
+    if variant == Variant::CoinM {
+        "/dapi/v1/ticker/bookTicker"
+    } else {
+        "/fapi/v1/ticker/bookTicker"
+    }
+}
+/// The live best bid and ask, as `ticker/bookTicker?symbol=` answers: COIN-M wraps its row in an array.
+fn book(variant: Variant, bid: f64, ask: f64) -> String {
+    let row = format!(
+        r#"{{"symbol":"{}","bidPrice":"{bid}","bidQty":"1","askPrice":"{ask}","askQty":"1","time":1}}"#,
+        symbol(variant)
+    );
+    if variant == Variant::CoinM {
+        format!("[{row}]")
+    } else {
+        row
+    }
+}
+/// A post-only amend's live quote read: unsigned, for this symbol only.
+fn answer_book(h: &mut Harness, variant: Variant, status: u16, body: &str) {
+    let read = h.take(book_path(variant));
+    assert_eq!(read.method, Method::Get, "{variant:?}");
+    assert_eq!(param(&read.url, "symbol"), Some(symbol(variant)));
+    assert_eq!(param(&read.url, "signature"), None, "{variant:?}");
+    assert!(writes(h).is_empty(), "{variant:?}: {:?}", writes(h));
+    h.reply(read.id, status, "", body);
+}
+
+#[test]
+fn a_post_only_amend_that_would_cross_the_live_book_is_refused_before_the_modify() {
+    // Binance cancels a GTX order whose modified price would execute (TEALSTREET-NEXT-DZG),
+    // so a buy at or above the live ask never reaches the modify.
+    for variant in BOTH {
+        let mut h = ready_with(variant, "GTX", false);
+        settle_startup_refresh(&mut h, variant);
+        let ask = base(variant) + 1.0;
+        amend(&mut h, 91, Some(ask), None);
+        assert!(
+            !h.has_request(path(variant)),
+            "{variant:?}: {:?}",
+            h.paths()
+        );
+        answer_book(
+            &mut h,
+            variant,
+            200,
+            &book(variant, base(variant) - 1.0, ask),
+        );
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        let error = failure(&h, 91);
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{variant:?}");
+        assert_eq!(
+            error.message,
+            format!(
+                "Your {} order was not changed: as post-only, a buy at {ask} would fill against the best ask {ask} right now, and Binance would cancel it",
+                symbol(variant)
+            ),
+            "{variant:?}"
+        );
+        let order = row(&h);
+        assert_eq!(order.status, OrderStatus::Open);
+        assert_eq!(order.price, base(variant));
+    }
+}
+
+#[test]
+fn a_post_only_amend_whose_quote_cannot_be_read_is_refused_unsent() {
+    for variant in BOTH {
+        for (status, body) in [
+            (200, "{}".to_owned()),
+            (200, "[]".to_owned()),
+            (500, "<html>gateway</html>".to_owned()),
+            (200, book(variant, 0.0, 0.0)),
+            (
+                200,
+                book(variant, base(variant) - 1.0, base(variant) + 1.0)
+                    .replace(symbol(variant), "ETHUSDT"),
+            ),
+        ] {
+            let mut h = ready_with(variant, "GTX", false);
+            settle_startup_refresh(&mut h, variant);
+            amend(&mut h, 91, Some(base(variant) + 0.5), None);
+            answer_book(&mut h, variant, status, &body);
+            assert!(
+                writes(&h).is_empty(),
+                "{variant:?} {body}: {:?}",
+                writes(&h)
+            );
+            let error = failure(&h, 91);
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{variant:?} {body}");
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("Your {} order was not changed: ", symbol(variant))),
+                "{}",
+                error.message
+            );
+            assert_eq!(row(&h).status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
+fn a_post_only_amend_clear_of_the_live_book_is_one_modify() {
+    for variant in BOTH {
+        let mut h = ready_with(variant, "GTX", false);
+        settle_startup_refresh(&mut h, variant);
+        let price = base(variant) + 0.5;
+        amend(&mut h, 91, Some(price), None);
+        answer_book(
+            &mut h,
+            variant,
+            200,
+            &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+        );
+        let modify = take_modify(&mut h, variant);
+        assert_eq!(
+            param(&modify.url, "price"),
+            Some(price.to_string().as_str())
+        );
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "NEW", price, "7", "2"),
+        );
+        assert_eq!(
+            h.result(91),
+            Some(&Ok(r#"["12"]"#.to_owned())),
+            "{variant:?}"
+        );
+        assert_eq!(row(&h).price, price);
+    }
+}
+
+#[test]
+fn a_post_only_order_binance_cancels_after_a_clear_quote_says_why() {
+    // The book can move between the read and the modify; Binance then answers 200 CANCELED.
+    for variant in BOTH {
+        let mut h = ready_with(variant, "GTX", false);
+        settle_startup_refresh(&mut h, variant);
+        let price = base(variant) + 0.5;
+        amend(&mut h, 91, Some(price), None);
+        answer_book(
+            &mut h,
+            variant,
+            200,
+            &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+        );
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "CANCELED", price, "7", "2"),
+        );
+        assert!(writes(&h).is_empty(), "{variant:?}");
+        let error = failure(&h, 91);
+        assert_eq!(
+            error.message,
+            format!(
+                "Your {} post-only order was cancelled: its new price would have filled immediately",
+                symbol(variant)
+            ),
+            "{variant:?}"
+        );
+        assert_ne!(error.outcome, Some(Outcome::Rejected));
+        assert_ne!(error.outcome, Some(Outcome::Unknown));
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+        );
+        assert_eq!(row(&h).status, OrderStatus::Canceled);
+    }
+}
+
+#[test]
+fn an_ordinary_limit_amend_reads_no_quote() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) + 1.0), None);
+        assert!(
+            !h.has_request(book_path(variant)),
+            "{variant:?}: {:?}",
+            h.paths()
+        );
+        take_modify(&mut h, variant);
+    }
+}
+
 #[test]
 fn a_post_only_refusal_says_binance_cancelled_the_order() {
     // Binance cancels a GTX order whose new price would execute immediately.
     for variant in BOTH {
         let mut h = ready_with(variant, "GTX", false);
         settle_startup_refresh(&mut h, variant);
-        amend(&mut h, 91, Some(base(variant) * 1.05), None);
+        amend(&mut h, 91, Some(base(variant) + 0.5), None);
+        answer_book(
+            &mut h,
+            variant,
+            200,
+            &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+        );
         let modify = take_modify(&mut h, variant);
         assert_eq!(modify.method, Method::Put);
         h.reply(
@@ -712,6 +917,12 @@ fn a_post_only_refusal_says_binance_cancelled_the_order() {
             "{variant:?}"
         );
         assert_ne!(error.outcome, Some(Outcome::Rejected));
+        // The resting order is gone, so it carries no harmless post-only reason (TEAL-209).
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+        );
         // No row proof came back: the open-orders snapshot settles it.
         h.requests.clear();
         h.advance(10_001.0);
@@ -739,6 +950,12 @@ fn a_post_only_code_on_an_ordinary_limit_is_a_plain_refusal() {
                 .starts_with(&format!("Your {} order was not changed: ", symbol(variant))),
             "{}",
             error.message
+        );
+        // Not a post-only order, so it carries no post-only reason.
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
         );
     }
 }

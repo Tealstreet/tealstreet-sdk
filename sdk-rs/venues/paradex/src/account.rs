@@ -2201,7 +2201,13 @@ impl Account {
             self.native.remove(&row.id);
         }
         // The user's own cancel is not a rejection.
-        if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
+        if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+            let error = VenueError::post_only_refused(
+                format!("Paradex order rejected: {}", row.cancel_reason),
+                row.cancel_reason.as_str(),
+            );
+            cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+        } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
             cx.notice(
                 Level::Error,
                 code::ORDER_REJECTED,

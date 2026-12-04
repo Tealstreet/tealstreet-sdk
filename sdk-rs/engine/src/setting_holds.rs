@@ -167,16 +167,37 @@ impl SettingHolds {
                 continue;
             }
             self.dispute(&key);
-            store.update_setting(symbol, |setting| match key {
-                SettingKey::MarginType(_) => setting.margin_type = mine.margin_type,
-                _ => {
-                    setting.leverage = mine.leverage;
-                    setting.buy_leverage = mine.buy_leverage;
-                    setting.sell_leverage = mine.sell_leverage;
-                }
-            });
+            put_back(store, &key, symbol, &mine);
         }
     }
+
+    /// After a refused frame, which may have applied sections past its failing one:
+    /// every held value is put back. The hold stays as it was, neither released nor
+    /// disputed, since a refused frame proves nothing about the source.
+    pub fn reimpose(store: &mut Store, kept: Kept) {
+        if let Some(mine) = kept.hedged {
+            store.set_hedged(mine);
+        }
+        for (key, mine) in kept.settings {
+            let (Some(mine), SettingKey::MarginType(symbol) | SettingKey::Leverage(symbol)) =
+                (mine, &key)
+            else {
+                continue;
+            };
+            put_back(store, &key, symbol, &mine);
+        }
+    }
+}
+
+fn put_back(store: &mut Store, key: &SettingKey, symbol: &str, mine: &MarketSetting) {
+    store.update_setting(symbol, |setting| match key {
+        SettingKey::MarginType(_) => setting.margin_type = mine.margin_type,
+        _ => {
+            setting.leverage = mine.leverage;
+            setting.buy_leverage = mine.buy_leverage;
+            setting.sell_leverage = mine.sell_leverage;
+        }
+    });
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+#[path = "trading/lost_row_cancel.rs"]
+mod lost_row_cancel;
 mod support;
 #[path = "support/unknown_exceptions.rs"]
 mod unknown_exceptions;
@@ -262,6 +264,11 @@ fn ack(
         for row in &mut rows {
             row["sCode"] = "0".into();
             row["sMsg"] = "".into();
+            // TEAL-19: OKX cancel rows carry `clOrdId`; without it an ID-less entry
+            // is read back by ordId.
+            if row.get("ordId").is_some() {
+                row["clOrdId"] = "".into();
+            }
         }
         serde_json::json!({ "code": "0", "data": rows }).to_string()
     } else {
@@ -470,6 +477,8 @@ fn oco_amend_keeps_sibling_stop_and_amends_only_selected_native_leg() {
     assert!(!body(a).contains("newSl"));
     let out = ack(&mut e, a, true);
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(terminals(&out, 2), [Ok(r#"["91_tp"]"#.to_string())]);
     assert_eq!(e.store().orders().len(), 2);
     assert_eq!(e.store().order("91_sl").unwrap().status, OrderStatus::Open);
 }
@@ -726,7 +735,9 @@ fn standalone_cancel_logs_item_errors_and_continues_regular_and_algo_batches() {
     );
     let out = prepared(&mut e, 5.0);
     let mut rows: Vec<_> = (0..19)
-        .map(|id| format!(r#"{{"ordId":"{id}","sCode":"0","sMsg":""}}"#))
+        // TEAL-19: OKX cancel rows carry `clOrdId` (empty without one); an ID-less
+        // entry whose cancel row omitted it is now read back by ordId.
+        .map(|id| format!(r#"{{"ordId":"{id}","clOrdId":"","sCode":"0","sMsg":""}}"#))
         .collect();
     rows.push(r#"{"ordId":"19","sCode":"51000","sMsg":"Parameter error"}"#.into());
     let mixed = format!(r#"{{"code":"0","msg":"","data":[{}]}}"#, rows.join(","));
@@ -850,6 +861,50 @@ fn terminal_ws_status_survives_a_late_amend_error() {
     );
     prepared(&mut e, 6.0);
     assert_eq!(e.store().order("91").unwrap().status, OrderStatus::Closed);
+}
+
+#[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    use safe_cex_engine::model::*;
+    // docs-v5 "Error Code": 51503 "Your order has already been filled or canceled.",
+    // as a refused row and as a whole-envelope refusal.
+    for body in [
+        r#"{"code":"1","msg":"","data":[{"ordId":"91","sCode":"51503","sMsg":"Your order has already been filled or canceled."}]}"#,
+        r#"{"code":"51503","msg":"Your order has already been filled or canceled.","data":[]}"#,
+    ] {
+        let mut e = trading_engine();
+        e.store_mut().upsert_order(stored("91", OrderType::Limit));
+        e.handle(
+            5.0,
+            Event::Command(Command::AmendOrder {
+                command: 2,
+                id: "91".into(),
+                price: Some(37000.0),
+                amount: None,
+            }),
+        );
+        let out = prepared(&mut e, 5.0);
+        reply(&mut e, http(&out), body, 6.0);
+        let out = prepared(&mut e, 6.0);
+        let error = out
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+                _ => None,
+            })
+            .expect("a failed amend");
+        // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{body}"
+        );
+        assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::error::ErrorCause::OrderGone),
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -1178,8 +1233,13 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
             r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":38000,"stopLoss":36000,"takeProfit":42000}"#,
         )],
     );
+    let mut entry_client = String::new();
     for (id, algo) in [("entry", false), ("stop", true), ("profit", true)] {
         let request = out.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
+        if !algo {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(body(request)).unwrap();
+            entry_client = rows[0]["clOrdId"].as_str().unwrap().to_owned();
+        }
         let ack = if algo {
             format!(r#"{{"algoId":"{id}","sCode":"0"}}"#)
         } else {
@@ -1226,7 +1286,38 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
         &serde_json::json!({ "code": "0", "data": acks }).to_string(),
         9.0,
     );
-    assert!(prepared(&mut e, 9.0).iter().any(|a| matches!(
+    // TEAL-19: the entry is read back, and legs this command already cancels stay untouched.
+    let mut out = prepared(&mut e, 9.0);
+    let link = entry_client.strip_suffix('B').unwrap().to_owned();
+    for (path, row) in [
+        (
+            "/api/v5/trade/order?",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","ordId":"entry","clOrdId":"{entry_client}","state":"canceled","accFillSz":"0"}}"#
+            ),
+        ),
+        (
+            "algoClOrdId=",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"stop","algoClOrdId":"{link}s","state":"live","side":"sell","reduceOnly":"true"}}"#
+            ),
+        ),
+        (
+            "algoClOrdId=",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"profit","algoClOrdId":"{link}t","state":"live","side":"sell","reduceOnly":"true"}}"#
+            ),
+        ),
+    ] {
+        let request = out.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
+        assert!(
+            matches!(request, Action::Http(r) if r.method == safe_cex_engine::Method::Get && r.url.contains(path)),
+            "{request:?}"
+        );
+        reply(&mut e, request, &envelope(&row), 9.5);
+        out = prepared(&mut e, 9.5);
+    }
+    assert!(out.iter().any(|a| matches!(
         a,
         Action::Notice(Notice::CommandDone {
             command: 2,
@@ -1569,7 +1660,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -2796,7 +2887,8 @@ fn review_cancel_two_rows(data: &str) -> Vec<Action> {
 #[test]
 fn review_cancel_51400_cannot_hide_a_wrong_success_sibling_echo() {
     let correct = review_cancel_two_rows(
-        r#"[{"ordId":"1","sCode":"51400","sMsg":"localized"},{"ordId":"2","sCode":"0"}]"#,
+        // TEAL-19: a cancel row carries `clOrdId`, so the ID-less entry 2 isn't read back.
+        r#"[{"ordId":"1","sCode":"51400","sMsg":"localized"},{"ordId":"2","clOrdId":"","sCode":"0"}]"#,
     );
     assert!(
         terminals(&correct, 2)[0].is_ok(),

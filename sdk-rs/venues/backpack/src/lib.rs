@@ -63,6 +63,7 @@ pub enum Pending {
     Markets {
         context: Context,
         rows: Vec<Market>,
+        price_limits: HashMap<String, PriceFilter>,
         skipped: Vec<String>,
     },
     Daily {
@@ -220,6 +221,7 @@ impl Backpack {
                 Pending::Markets {
                     context: context.clone(),
                     rows: vec![],
+                    price_limits: HashMap::new(),
                     skipped: vec![],
                 },
             ),
@@ -308,6 +310,7 @@ impl Backpack {
             Pending::Markets {
                 context,
                 rows,
+                price_limits,
                 skipped,
             } => {
                 if rows.is_empty() {
@@ -322,6 +325,7 @@ impl Backpack {
                     rows
                 };
                 cx.store.set_markets(rows);
+                self.trading.price_limits.extend(price_limits);
                 let previous = std::mem::take(&mut self.skipped_markets);
                 self.skipped_markets = skipped
                     .into_iter()
@@ -923,7 +927,12 @@ impl Venue for Backpack {
                 self.account_item(cx, request, item);
                 return;
             }
-            Pending::Markets { rows, skipped, .. } => {
+            Pending::Markets {
+                rows,
+                price_limits,
+                skipped,
+                ..
+            } => {
                 let r = serde_json::from_str::<MarketRow<'_>>(item).map(|r| {
                     if r.visible == Some(false)
                         || r.market_type != "PERP"
@@ -982,6 +991,7 @@ impl Venue for Backpack {
                     };
                     let tradable = market.precision.is_tradable();
                     if tradable {
+                        price_limits.insert(market.symbol.clone(), r.filters.price);
                         rows.push(market);
                     }
                     tradable

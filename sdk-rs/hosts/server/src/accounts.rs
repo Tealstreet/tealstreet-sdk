@@ -19,6 +19,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 mod admission;
+mod label_state;
+use label_state::LabelState;
 mod settings;
 mod signing;
 pub(crate) use settings::SettingsConflict;
@@ -105,7 +107,7 @@ pub struct Account {
     proxy_authority_required: bool,
     pub fingerprint: String,
     /// Live sockets carry their outbox and token; park holders carry none.
-    holders: Mutex<Holders>,
+    holders: LabelState<Holders>,
     /// Private accounts' algo host (chaser, TWAP, exec); it also owns disposal.
     pub algos: Option<mpsc::UnboundedSender<crate::algos::AlgoInput>>,
     /// Lets algo replies reach the account's signing socket without a cycle.
@@ -416,6 +418,15 @@ struct Holders {
 }
 
 impl Holders {
+    fn has_label(&self, name: &str) -> bool {
+        self.departed_labels.contains(name)
+            || self.labels.values().any(|labels| labels.contains_key(name))
+            || self
+                .retention
+                .as_ref()
+                .is_some_and(|retention| retention.labels.contains(name))
+    }
+
     fn insert(&mut self, id: u64, live: Option<Live>) {
         self.init_order.retain(|holder| *holder != id);
         if live.is_some() {
@@ -655,7 +666,11 @@ impl Account {
             (requested, outbox.clone(), registration.map(Arc::from)),
         );
         outbox(crate::envelope::account_signing_mode(
-            label, requested, actual,
+            label,
+            requested,
+            actual,
+            // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
+            self.link.is_some(),
         ));
         true
     }
@@ -676,7 +691,10 @@ impl Account {
                 })
             {
                 outbox(crate::envelope::account_signing_mode(
-                    label, *requested, actual,
+                    label,
+                    *requested,
+                    actual,
+                    self.link.is_some(),
                 ));
             }
         }
@@ -845,15 +863,7 @@ impl Account {
             return true;
         }
         let holders = self.holders.lock().unwrap();
-        holders.departed_labels.contains(name)
-            || holders
-                .labels
-                .values()
-                .any(|labels| labels.contains_key(name))
-            || holders
-                .retention
-                .as_ref()
-                .is_some_and(|retention| retention.labels.contains(name))
+        holders.has_label(name)
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1105,7 +1115,7 @@ impl InitAttempt<'_> {
 
     fn publish(
         &mut self,
-        accounts: &Mutex<HashMap<(String, String), Arc<Account>>>,
+        accounts: &LabelState<AccountEntries>,
         account: &Arc<Account>,
     ) -> Result<Option<Arc<Account>>, String> {
         // Serialize the final check and insertion with a newer init's admission.
@@ -1175,7 +1185,7 @@ pub struct Registry {
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
     pub interruptions: Arc<crate::interruption::Notices>,
-    accounts: Arc<Mutex<AccountEntries>>,
+    accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
     parked: Mutex<HashMap<String, Parked>>,
@@ -2237,6 +2247,12 @@ impl Registry {
                             )? {
                                 return Ok(account);
                             }
+                        } else if init.release_in_place_only == Some(true) {
+                            // The page promised these algos keep running (TEAL-26); a resident
+                            // that would stop them is not the one it confirmed.
+                            return Err(crate::envelope::ModeTransitionRefusal::Changed
+                                .reason()
+                                .into());
                         } else if self.release_delegated(&account, holder, outbox.clone())? {
                             break 'existing;
                         }
@@ -2626,7 +2642,8 @@ impl Registry {
                 let signing = Arc::downgrade(&signing);
                 crate::algo_notify::AlgoNotify::new(
                     notifier,
-                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account),
+                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account)
+                        .with_push_account(&init.exchange_name, &init.account_name),
                     Arc::new(move || {
                         signing
                             .upgrade()
@@ -2737,7 +2754,7 @@ impl Registry {
             token: proxy_token,
             proxy_authority_required,
             fingerprint,
-            holders: Mutex::default(),
+            holders: LabelState::default(),
             algos,
             algo_owner,
             placed: placed_symbols,
@@ -3678,6 +3695,76 @@ impl Registry {
             })
     }
 
+    /// The one account `user` has on `venue` under `label` (its registry name,
+    /// or a label a live, parked, departed or retained client used), for the
+    /// Live Activity position read (TEAL-268), when it is DELEGATED. `None` when
+    /// there is none here, the label names more than one account of any mode
+    /// (never guess between two), or the one it names is not DELEGATED.
+    pub fn delegated_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
+        self.scan_delegated_label(user, venue, label, |_, _| {})
+    }
+
+    fn scan_delegated_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+        mut after_candidate: impl FnMut(usize, &Arc<Account>),
+    ) -> Option<Arc<Account>> {
+        for _ in 0..3 {
+            let membership = self.accounts.version();
+            let candidates: Vec<_> = self
+                .accounts
+                .lock()
+                .ok()?
+                .values()
+                .filter(|account| account.user == user && account.venue == venue)
+                .cloned()
+                .collect();
+            // Capture every version before reading any label: the unchanged
+            // intervals must overlap across the entire owner-scoped scan.
+            let versions: Vec<_> = candidates
+                .iter()
+                .map(|account| (account.holders.version(), account.signing.label_version()))
+                .collect();
+            if !membership.is_multiple_of(2)
+                || versions
+                    .iter()
+                    .any(|(h, s)| !h.is_multiple_of(2) || !s.is_multiple_of(2))
+            {
+                continue;
+            }
+            let mut found = None;
+            let mut ambiguous = false;
+            for (index, account) in candidates.iter().enumerate() {
+                let holders = account.holders.lock().ok()?;
+                let matches = account.name == label || holders.has_label(label);
+                drop(holders);
+                if matches {
+                    ambiguous |= found.is_some();
+                    found = Some(account.clone());
+                }
+                after_candidate(index, account);
+            }
+            let delegated = match &found {
+                Some(account) => account.signing.live_activity_delegated()?,
+                None => false,
+            };
+            if membership == self.accounts.version()
+                && candidates
+                    .iter()
+                    .zip(&versions)
+                    .all(|(account, (holders, signing))| {
+                        *holders == account.holders.version()
+                            && *signing == account.signing.label_version()
+                    })
+            {
+                return found.filter(|_| !ambiguous && delegated);
+            }
+        }
+        None
+    }
+
     /// Whether `user` holds any private account here, live or parked.
     pub fn live_here(&self, user: &str) -> bool {
         self.accounts
@@ -4301,7 +4388,7 @@ pub mod testing {
             token: ProxyToken::new(),
             proxy_authority_required: false,
             fingerprint,
-            holders: Mutex::default(),
+            holders: LabelState::default(),
             algos: Some(algos),
             algo_owner: Arc::default(),
             placed: PlacedSymbols::default(),
@@ -5588,15 +5675,17 @@ pub(crate) mod tests {
                     ends_with_an_unheard_error(|stopped| dispose(Some(stopped))).await;
                 assert_eq!(kept, 1);
                 assert_eq!(notice.expect("kept for the next init").notices.len(), 1);
-                // A router fence keeps it after its own notice, as a dispose does.
+                // A router fence keeps it as a dispose does. With no chase or TWAP to stop,
+                // the fence adds no notice of its own.
                 let (kept, notice) = ends_with_an_unheard_error(|stopped| {
                     crate::algos::AlgoInput::RouterFence { stopped }
                 })
                 .await;
                 assert_eq!(kept, 1);
-                let notices = notice.expect("the fence's notice").notices;
-                assert_eq!(notices.len(), 2, "{notices:?}");
-                assert!(notices[0].text.starts_with("The server connection expired"));
+                let notices = notice.expect("the fence's kept outcomes").notices;
+                assert_eq!(notices.len(), 1, "{notices:?}");
+                assert!(!notices[0].text.starts_with("The server connection expired"));
+                assert_eq!(notices[0].code, None);
             })
             .await;
     }

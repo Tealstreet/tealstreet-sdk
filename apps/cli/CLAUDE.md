@@ -237,6 +237,13 @@ Load-bearing details:
   is a `bun build --compile` binary; `@sentry/node`'s OpenTelemetry
   auto-instrumentation is not reliable there.
 - Same 2-per-5-minutes throttle as the web/mobile clients.
+- **No diagnostics-channel integrations, and no `tracesSampleRate`.** `@sentry/bun`
+  11.21 warns on stderr at every command when a channel-based integration is
+  installed without a Bun preload or bundler plugin. The CLI drops the
+  web-framework error integrations (Express, Fastify, Hapi, Hono, Koa, Nitro), and
+  leaves `tracesSampleRate` unset because even `0` installs the channel-based
+  database tracing integrations. `src/sentry.test.ts` runs these options under Bun
+  and fails if stderr carries a `[Sentry]` line.
 
 User-facing doc: [`cli/operations/config-files.md`](../documentation/cli/operations/config-files.md) → "Crash reporting".
 
@@ -252,8 +259,9 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `aliases-sync.json` — alias changes queued for the server plus its revision cursor (`src/alias-sync.ts`, shared logic in cli-core `aliasSync`). The SERVER orders changes (`supabase/cli_aliases.sql`); never add device timestamps. Only user changes through `FilePreprocessStore`'s overrides are queued — `applyRemoteAliases` and construction-time loading must not be, or every pull echoes back as a push.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
-- `listener.json` — Persistent `listenerId` UUID (web clients pin this on first approval)
-- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
+- `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
+- `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
+- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
@@ -356,10 +364,12 @@ Contract:
 - `src/checkin.ts:fireCheckin()` — module-level latch (at most one
   POST per CLI process). It never throws and never prints: it runs for
   every subcommand. `checkinOutcome()` resolves to `ok`,
-  `not-logged-in`, `rejected-login` (HTTP 401: an expired token, which a
-  restart would only resend, so the warning says to run `login`),
-  `unsupported-platform` or `failed` (any other non-2xx status or network
-  error, with the reason).
+  `not-logged-in`, `rejected-login` (HTTP 401, an expired token, or 403, a
+  token the CLI's own `login` did not mint; a restart would only resend it,
+  so the warning says to run `login`), `too-many-installs` (HTTP 409: the
+  account already pairs the most installs allowed on this platform in 30
+  days), `unsupported-platform` or `failed` (any other non-2xx status or
+  network error, with the reason).
 - **A bad outcome is printed by the REPL listener** (`listener/index.ts`,
   via `describeCheckinProblem`) as a warning naming the cause and the way
   out. It used to be swallowed, and the server answered 500 to every
@@ -370,6 +380,17 @@ Contract:
   counterpart via `apps/web/src/app/api/utils/verifyProxyToken.ts`
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
+- **The body carries `pairingSecret` (`listener/state.ts:getPairingSecret()`)
+  as well as `platform`.** Every browser `hello` carries a random
+  `challenge`, and `welcome` answers with `pairingProof`
+  (`listener/pairing.ts:computePairingProof`, HMAC-SHA256 under the secret).
+  NX's `/api/cli/pairing/verify` checks it, and the web trusts the listener
+  (even an already-pinned listener id) only if it passes. The secret never goes over the socket. Older CLIs wrote
+  `listener.json` and `trusted-clients.json` world-readable (and profile
+  migration keeps legacy copies), so anything sent to a "trusted" client
+  could be fetched by replaying a copied client id. An HMAC answer to one
+  challenge is useless for the next. The proof formula is pinned by a shared
+  test vector on both sides; change both or neither.
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
 `apps/web/src/app/api/cli/checkin/route.ts` and
@@ -527,6 +548,15 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
+- **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.
+- **`margin` is the balance command; margin MODE is `marginmode`** (TEAL-191). It calls
+  the same `changeMarginType(isolated, symbol)` as the web selector. Only metadata
+  `marginTypes` is checked locally. Whether an open position or order blocks the switch
+  is the venue's rule, surfaced from the engine error, so don't restate per-venue lists in
+  cli-core. BloFin is the exception that accepts and then leaves open-position symbols on
+  their old mode, so it alone gets a warning. The account-wide label is a local set
+  (Bybit, BloFin), because metadata `marginTypeIsGlobal` is also true for per-market Lighter.
+  There is no Rust `exec` handler, so the web CLI cannot run it yet (`web-cli.md`).
 - **One scroll region, two surfaces, both at the BOTTOM.** A terminal has a
   single DECSTBM scroll region. The alert bar (`status-line.ts`) and the
   footer (`footer.ts`) MUST NOT each call `ESC[...r` directly — they'd
@@ -626,7 +656,9 @@ name}` footer segment auto-runs the named script ~1×/sec
   logged too. `recordWriteOp` (in `audit-log.ts`, where it's unit-
   tested) owns the gating: no-op unless audit on + `result.handled` +
   head in `AUDIT_WRITE_HEADS` (which includes aliases like `mv`/`lev`
-  so the same op can't slip the audit). The log is strictly
+  so the same op can't slip the audit). `marginmode`/`mmode` is the one
+  head whose read form is filtered out there: only `marginmode cross|isolated`
+  is a write. The log is strictly
   **append-only** — never rotate/rewrite it from the CLI; `readAuditTail`
   reads the whole file (fine for now; bounded read + rotation deferred).
   **Script-driven writes are also captured** (slice 2): `script:<name>`

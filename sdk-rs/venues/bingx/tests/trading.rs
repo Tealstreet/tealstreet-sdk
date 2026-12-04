@@ -30,6 +30,7 @@ const ENGINE_UNKNOWN_TEXT: &str =
 pub enum Pending {
     Trade(trading::Request),
     ProtectiveReference(Box<trading::ReferenceRead>),
+    PriceBand(Box<trading::BandRead>),
 }
 impl Pending {
     fn into_trade(self) -> Option<trading::Request> {
@@ -47,6 +48,7 @@ struct TestVenue {
     admitted_entries: usize,
     original: Option<trading::protection::Original>,
     reconciles: usize,
+    band: Option<trading::PriceBand>,
 }
 impl Venue for TestVenue {
     type Pending = Pending;
@@ -79,9 +81,16 @@ impl Venue for TestVenue {
             mark: 100.0,
             ..Ticker::default()
         }]);
-        for source in [StopTriggerType::LastPrice, StopTriggerType::MarkPrice] {
+        for source in [
+            StopTriggerType::LastPrice,
+            StopTriggerType::MarkPrice,
+            StopTriggerType::IndexPrice,
+        ] {
             self.trading
                 .observe_reference("BTCUSDT", source, 100.0, cx.now);
+        }
+        if let Some(band) = self.band.take() {
+            self.trading.observe_price_band("BTC-USDT", band, cx.now);
         }
         if let Some((order, raw, status)) = self.initial.take() {
             self.trading
@@ -96,18 +105,20 @@ impl Venue for TestVenue {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, text: &str) {
-        let [last, mark]: [Option<f64>; 2] = serde_json::from_str(text).unwrap();
-        for (source, value) in [
-            (StopTriggerType::LastPrice, last),
-            (StopTriggerType::MarkPrice, mark),
-        ] {
+        let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
+        let sources = [
+            StopTriggerType::LastPrice,
+            StopTriggerType::MarkPrice,
+            StopTriggerType::IndexPrice,
+        ];
+        for (source, value) in sources.into_iter().zip(quotes) {
             if let Some(value) = value {
                 self.trading
                     .observe_reference("BTCUSDT", source, value, cx.now);
                 cx.store.update_ticker("BTCUSDT", |t| match source {
                     StopTriggerType::LastPrice => t.last = value,
                     StopTriggerType::MarkPrice => t.mark = value,
-                    StopTriggerType::IndexPrice => unreachable!(),
+                    StopTriggerType::IndexPrice => t.index = value,
                 });
             }
         }
@@ -129,6 +140,11 @@ impl Venue for TestVenue {
                     .ok_or_else(|| "refused public reference".to_string());
                 self.trading
                     .reference_response(cx, Some(&self.credentials), *read, accepted);
+                return;
+            }
+            Pending::PriceBand(read) => {
+                self.trading
+                    .band_response(cx, Some(&self.credentials), *read, response);
                 return;
             }
         };
@@ -182,6 +198,7 @@ impl Venue for TestVenue {
                     .on_sign_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
+            Pending::PriceBand(read) => read.reject(cx, &error.message),
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -191,6 +208,7 @@ impl Venue for TestVenue {
                     .on_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, error),
+            Pending::PriceBand(read) => read.reject(cx, error),
         }
     }
     fn on_sign_error(
@@ -205,6 +223,7 @@ impl Venue for TestVenue {
                     .on_sign_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
+            Pending::PriceBand(read) => read.reject(cx, &error.message),
         }
     }
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
@@ -241,6 +260,10 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
+#[path = "trading/price_band.rs"]
+mod price_band;
 #[path = "trading/shape.rs"]
 mod shape;
 
@@ -265,6 +288,14 @@ impl Harness {
         status: &str,
         original: Option<trading::protection::Original>,
     ) -> Self {
+        Self::with_band(initial, status, original, Some(btc_band()))
+    }
+    fn with_band(
+        initial: Option<(Order, &str)>,
+        status: &str,
+        original: Option<trading::protection::Original>,
+        band: Option<trading::PriceBand>,
+    ) -> Self {
         let (local, identities) =
             safe_cex_crypto::signer::LocalSigner::from_setup(safe_cex_crypto::signer::LocalSetup {
                 primary: Some(safe_cex_crypto::signer::LocalIdentity {
@@ -282,6 +313,7 @@ impl Harness {
             admitted_entries: 0,
             original,
             reconciles: 0,
+            band,
             credentials: Credentials {
                 read: None,
                 primary: identities.primary.unwrap(),
@@ -353,11 +385,14 @@ impl Harness {
         self.collect();
     }
     fn quote(&mut self, last: Option<f64>, mark: Option<f64>) {
+        self.quote_all(last, mark, None);
+    }
+    fn quote_all(&mut self, last: Option<f64>, mark: Option<f64>, index: Option<f64>) {
         self.engine.handle(
             self.now,
             Event::WsMessage {
                 socket: SocketId(1),
-                text: &serde_json::to_string(&[last, mark]).unwrap(),
+                text: &serde_json::to_string(&[last, mark, index]).unwrap(),
             },
         );
     }
@@ -397,6 +432,15 @@ impl Harness {
     }
     fn body(&self) -> &str {
         self.requests[0].body.as_deref().unwrap()
+    }
+}
+/// BTC-USDT's tradingRules ratios as BingX returned them on 2026-11-30.
+fn btc_band() -> trading::PriceBand {
+    trading::PriceBand {
+        buy_min: 0.2,
+        buy_max: 1.1,
+        sell_min: 0.9,
+        sell_max: 5.0,
     }
 }
 fn market() -> Market {
@@ -558,7 +602,9 @@ fn placements_are_sequential_and_an_ambiguous_write_is_never_retried() {
     assert!(h.done[0].is_err());
 }
 #[test]
-fn brackets_have_no_client_id_and_use_opposite_side() {
+// TEAL-179 changed this pin: legs used to carry no client ID; a single-lot bracket's
+// legs now carry its link stem (`entry_cancel_cascade.rs` pins the link itself).
+fn brackets_carry_their_link_and_use_opposite_side() {
     let mut h = Harness::new(None);
     h.engine.store_mut().set_hedged(true);
     h.place(vec![PlaceOrderOpts {
@@ -572,11 +618,49 @@ fn brackets_have_no_client_id_and_use_opposite_side() {
         assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
         assert!(h.body().contains("\"side\":\"SELL\""));
         assert!(h.body().contains("\"positionSide\":\"LONG\""));
-        assert!(!h.body().contains("clientOrderId"));
+        assert!(h.body().contains("\"clientOrderId\":\"tslk"));
         assert!(!h.body().contains("reduceOnly"));
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
     assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
+}
+#[test]
+fn close_market_order_reduces_the_held_position_in_either_mode() {
+    // `close` only reduces (engine `order_minimum::closing`); a hedged close sent
+    // as LONG opens a second position and BingX answers 101204 for its margin.
+    for (hedged, side, native) in [
+        (true, OrderSide::Sell, "LONG"),
+        (true, OrderSide::Buy, "SHORT"),
+        (false, OrderSide::Sell, "BOTH"),
+    ] {
+        let mut h = Harness::new(None);
+        h.engine.store_mut().set_hedged(hedged);
+        let mut held = position();
+        held.side = if side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        h.engine.store_mut().set_positions(vec![held]);
+        h.place(vec![PlaceOrderOpts {
+            kind: OrderType::Market,
+            side,
+            amount: 2.0,
+            price: None,
+            close: Some(true),
+            ..opts()
+        }]);
+        let body: serde_json::Value = serde_json::from_str(h.body()).expect("payload");
+        assert_eq!(body["type"], "MARKET", "{hedged}");
+        assert_eq!(body["positionSide"], native, "{hedged} {side:?}");
+        assert_eq!(body["quantity"], 2.0);
+        assert!(body.get("closePosition").is_none());
+        if hedged {
+            assert!(body.get("reduceOnly").is_none(), "{body}");
+        } else {
+            assert_eq!(body["reduceOnly"], true, "{body}");
+        }
+    }
 }
 #[test]
 fn full_position_stop_has_reconciled_quantity_and_close_flag_without_reduce_only() {
@@ -623,7 +707,8 @@ fn quantity_amend_keeps_id_and_requires_matching_acknowledgement() {
     h.reply(
         r#"{"code":0,"data":{"orderId":"9223372036854775806","symbol":"BTC-USDT","quantity":"2"}}"#,
     );
-    assert!(h.done[0].is_ok());
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(h.done[0].as_ref().unwrap(), r#"["9223372036854775806"]"#);
     assert_eq!(h.engine.store().orders()[0].amount, 1.0);
     let mut h = Harness::new(Some((order(), "LIMIT")));
     h.command(Command::AmendOrder {
@@ -3098,6 +3183,8 @@ fn a_limit_price_move_below_the_minimum_value_is_refused_before_cancelling() {
     );
 
     let mut h = Harness::new(Some((order(), "LIMIT")));
+    // Keep 2.0 inside the tradingRules band so only the minimum is under test.
+    h.quote(Some(2.0), None);
     h.command(Command::AmendOrder {
         command: 1,
         id: order().id,
@@ -4041,6 +4128,12 @@ fn missing_order_edits_never_place_without_cancel_proof() {
             );
             assert_ne!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
             assert_eq!(error.protection, None);
+            // Only a proven refusal is an expected one (TEALSTREET-NEXT-ENQ).
+            assert_eq!(
+                error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                error.outcome == Some(safe_cex_engine::Outcome::Rejected),
+                "shape {shape}: {error:?}"
+            );
             assert_eq!(h.engine.store().order(&original.id), Some(&original));
         }
     }
@@ -4055,6 +4148,7 @@ fn missing_order_text_on_placement_keeps_the_generic_parameter_classification() 
         h.failures[0].kind,
         Some(safe_cex_engine::ErrorKind::InvalidInput)
     );
+    assert_eq!(h.failures[0].cause_code, None);
     assert_eq!(
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Rejected)

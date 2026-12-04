@@ -391,10 +391,25 @@ fn native_amend_backfills_quantity_and_never_rewrites_client_id() {
         },
     );
     let r = h.http("private/amend-order");
-    let body = r.body.unwrap();
+    let body = r.body.clone().unwrap();
     assert!(body.contains(r#""new_quantity":"1""#));
     assert!(body.contains(r#""new_price":"95""#));
     assert!(!body.contains("client_oid"));
+    h.respond(
+        &r,
+        r#"{"code":0,"result":{"client_oid":"caller","order_id":"9007199254740993"}}"#,
+    );
+    pace(&mut h);
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    let results: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 1, result }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["9007199254740993"]"#], "{:?}", h.actions);
 }
 #[test]
 fn leverage_uses_account_identity_and_global_numeric_leverage() {
@@ -570,7 +585,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );

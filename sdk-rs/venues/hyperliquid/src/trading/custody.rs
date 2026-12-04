@@ -11,6 +11,7 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use std::borrow::Cow;
 
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
@@ -580,12 +581,13 @@ const fn place_refusal(message: &'static str) -> safe_cex_engine::classify::Row 
     }
 }
 /// The user's words for a row refusal. A reduce-only refusal reads as the engine's
-/// one text on every venue; Hyperliquid's own words stay the venue message.
-pub(super) fn refusal_text(error: &str) -> &str {
-    if table_message(error) == REDUCE_ONLY {
-        safe_cex_engine::error::REDUCE_ONLY_REFUSED
-    } else {
-        error
+/// one text on every venue; Hyperliquid's own words stay the venue message. A post-only
+/// refusal keeps its words and ends with the engine's post-only reason.
+pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
+    match table_message(error) {
+        REDUCE_ONLY => Cow::Borrowed(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
+        POST_ONLY => Cow::Owned(safe_cex_engine::error::post_only_refused_text(error)),
+        _ => Cow::Borrowed(error),
     }
 }
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
@@ -690,6 +692,9 @@ impl Hyperliquid {
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {
             error.outcome = Some(Outcome::Unknown);
+        }
+        if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
+            self.release_client_ids(&request.effect, |_| true);
         }
         if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
@@ -810,6 +815,11 @@ impl Hyperliquid {
             target_order_id,
             position_key,
         };
+        let amending = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.amend_source.is_some());
         let mut results = Vec::new();
         for row in 0..count {
             let status = if let Effect::Place(_) = &request.effect
@@ -828,9 +838,23 @@ impl Hyperliquid {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
                 (Effect::Cancel(orders), Some(Status::Error { error }))
-                    if idempotent_cancel && only_terminal_cancel(error) =>
+                    if idempotent_cancel && only_terminal_cancel(error) && !amending =>
                 {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
+                }
+                // An amend's original already ended, filled or cancelled; HL cannot say
+                // which, so its journal claims no cancel. Plain cancels keep `applied`.
+                (Effect::Cancel(_), Some(Status::Error { error }))
+                    if idempotent_cancel && only_terminal_cancel(error) =>
+                {
+                    ElementResult::NotSent {
+                        error: Some(Box::new(
+                            VenueError::new(error.as_str())
+                                .kind(ErrorKind::Rejected)
+                                .outcome(Outcome::Rejected)
+                                .venue_message(table_message(error)),
+                        )),
+                    }
                 }
                 (_, Some(Status::Error { error })) => {
                     let native = Native {
@@ -893,6 +917,11 @@ impl Hyperliquid {
             };
             results.push(result);
         }
+        let refused: Vec<bool> = results
+            .iter()
+            .map(|result| matches!(result, ElementResult::NotSent { .. }))
+            .collect();
+        self.release_client_ids(&request.effect, |row| refused[row]);
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.settle(results);
         }
@@ -1117,7 +1146,7 @@ impl Hyperliquid {
                 if message.is_empty() {
                     refusal_text(error)
                 } else {
-                    message
+                    Cow::Borrowed(message)
                 },
             )?;
             let unknown = matches!(fact.verdict(), Verdict::Unknown(_));

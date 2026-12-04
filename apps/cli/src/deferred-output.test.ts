@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import ts from 'typescript';
-import { deferred, evaluate, parsedSource, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  parsedSource,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 import type { RelaySocket } from '@tealstreet/cli-core';
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -17,10 +23,11 @@ vi.mock('./auth', () => ({ getProxyTokenFromConfig: () => 'synthetic-fixture' })
 vi.mock('./updater', () => ({ getCurrentVersion: () => '0.0.0' }));
 beforeEach(() => {
   vi.resetModules();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-output-'));
+  const root = tempConfigRoot('cli-owner-output-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   const { stopWebhookRelay } = await import('./listener/webhook-relay');
   stopWebhookRelay();

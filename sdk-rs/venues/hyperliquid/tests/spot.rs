@@ -707,7 +707,9 @@ fn a_rowless_id_another_caller_names_is_refused_unsent() {
         })
         .expect("a refusal");
     assert!(
-        error.message.contains("Order 101 not found"),
+        error
+            .message
+            .contains("Order 101 isn’t among your open orders"),
         "{}",
         error.message
     );
@@ -2266,4 +2268,44 @@ fn spot_unrecognized_or_empty_statuses_keep_unknown_fence_after_accepted_prefix(
         &["placed", "unknown", "placed"],
         &["91", "93"],
     );
+}
+
+#[test]
+fn a_spot_client_id_frees_after_its_record_expires_without_any_order_frame() {
+    // Standalone spot reads no orderUpdates, so no terminal frame ever releases a cloid.
+    let (mut e, _) = ready(true);
+    e.drain_plain().for_each(drop);
+    let place = |e: &mut Engine<Hyperliquid>, at: f64, command| {
+        e.handle(
+            at,
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![order("HFUN/USDC")],
+            }),
+        );
+        e.drain_plain().collect::<Vec<_>>()
+    };
+    let write = |actions: &[Action]| {
+        actions.iter().find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/exchange") => Some(request.clone()),
+            _ => None,
+        })
+    };
+    let first = write(&place(&mut e, 2000., 91)).expect("first placement");
+    support::reply(
+        &mut e,
+        &first,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":12,"totalSz":"6208","avgPx":"0.00093722"}}]}}}"#,
+    );
+    e.drain_plain().for_each(drop);
+    let actions = place(&mut e, 2000. + 31. * 60_000., 92);
+    assert!(
+        !actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 92, .. })
+        )),
+        "{actions:?}"
+    );
+    assert!(write(&actions).is_some(), "{actions:?}");
 }
