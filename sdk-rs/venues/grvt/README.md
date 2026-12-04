@@ -175,22 +175,33 @@ contradicts them: the oldest naming it goes, so at most two name any ID and
 the records stay proportional to held orders. Any held ID the dropped report
 alone named becomes doubted: a cascade on that order can't rule its fill out,
 whatever a census or read-back reports, since neither proves an execution GRVT
-already sent did not happen. When the native-ID map forgets a possible
-entry's identity (a linked or unreadable client ID; a plain order or leg can't
-be one), the pair moves to an unmapped list, one per client ID. Its native ID
-stays held while the entry's client ID is, so a report naming only that native
-ID, received before or after, keeps naming the entry, and a cancel of the
-entry reads it back by that native ID, as it would with the mapping. So losing a
-representation never turns a received fill into proof of none. The pair goes
-when the mapping returns, as each census that lists the entry restores it, and
-when a new lifecycle reuses the client ID, so its read-back never uses the
-previous native ID. The list is pruned to held entries past 1,024 and twice
-its size after the last prune, so it stays proportional to the orders the
-session holds and never doubts one by count: a busy account still cancels an
-unfilled entry's legs. A doubted ID clears only when a retained report names
-it again, or once nothing holds it. The set is pruned of such IDs at each
-cascade's start and whenever it passes 1,024 and twice its size after the last
-prune. A running cascade keeps its own copy of both.
+already sent did not happen. Every native ID GRVT reports for a possible entry (a
+linked or unreadable client ID; a plain order or leg can't be one) is
+associated with its client ID, from every source: a placement's answer, an
+order frame, and each census row as it arrives, whether that census commits,
+is stale or fails, since GRVT reported the pair either way. An association is
+never trimmed by count; it stays while the entry's client ID is held, so a
+report naming only its native ID, received before or after, keeps naming the
+entry, and a cancel of an entry no longer stored reads it back by that native
+ID. It goes only once nothing holds the entry, or when a new lifecycle reuses
+the client ID, so its read-back never uses the previous native ID.
+Associations, reports and doubt are pruned together of what nothing holds,
+past 1,024 and twice their size after the last prune, so they stay
+proportional to the orders the session holds and never doubt one by count: a
+busy account still cancels an unfilled entry's legs. A doubted ID clears only
+when a retained report names it again, or once nothing holds it. A running
+cascade keeps its own copy of the reports and doubt.
+
+**Lost, never forgotten.** A report or doubt pruned because nothing held its
+order then is evidence lost, not proof of none: the session keeps the latest
+GRVT time of what it lost. Any association that nothing holds goes with it, so
+an entry associated afterwards, by a census, frame, placement answer or the
+cascade's own read-back, checks whether it existed by then: created no later
+than that time (or at an unknown time), or placed before the loss. If so, that
+entry's cancel can't rule its fill out and keeps its legs, naming them. An
+entry created after the loss, or associated before it (its reports were held
+all along), is unaffected, so this doubt is per order and never follows from a
+structure's size.
 
 **After the command.** A fill GRVT reports only after the command ended
 cannot change its result. The last check runs as the final leg cancel's

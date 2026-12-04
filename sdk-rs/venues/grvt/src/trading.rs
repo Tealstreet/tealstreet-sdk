@@ -1506,7 +1506,7 @@ impl Grvt {
                 self.trading.busy = true;
                 self.account.orders_revision += 1;
                 self.account
-                    .watch_cascade(cx.store, plan.cascade.as_ref().map(|c| c.scope()));
+                    .watch_cascade(plan.cascade.as_ref().map(|c| c.scope()));
                 self.trade_step(cx, plan);
             }
             Err(error) => {
@@ -1641,7 +1641,7 @@ impl Grvt {
         if let Some(cascade) = &mut plan.cascade {
             cascade.finish(self, cx);
         }
-        self.account.watch_cascade(cx.store, None);
+        self.account.watch_cascade(None);
         let mut error = error;
         if let Some(cascade) = &plan.cascade {
             let skipped = error

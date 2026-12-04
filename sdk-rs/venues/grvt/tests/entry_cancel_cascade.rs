@@ -2638,3 +2638,188 @@ fn a_first_census_never_forgets_the_entry_it_learns() {
         assert_legs_kept(&mut e, &http(&actions, "v1/order"), case);
     }
 }
+
+/// How the census in the round 12 probes ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Delivery {
+    /// Rows arrive in parts; the entry's fill and the order frame between them.
+    Chunked,
+    /// The rows arrive in parts and then the response fails.
+    Failed,
+    /// One complete response, after the order frame.
+    Complete,
+}
+/// A `v1.order` frame carrying `row`.
+fn order_frame(row: &str) -> String {
+    format!(r#"{{"s":"v1.order","f":{row}}}"#)
+}
+/// A routine cancel succeeds; returns the account census it issues.
+fn issue_census(e: &mut Engine<Grvt>) -> HttpRequest {
+    seed_plain(e, "42");
+    let actions = cancel(e, &["42"]);
+    let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+    http(&actions, "open_orders")
+}
+/// Cancels the entry, whose read-back reports it cancelled unfilled while both
+/// legs are open, and returns how the command ended. No leg cancel is sent.
+fn cancel_keeping_legs(e: &mut Engine<Grvt>, case: &str) -> Result<String, String> {
+    let actions = cancel(e, &[ENTRY]);
+    let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
+    let mut actions = reply(
+        e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(ENTRY, "CANCELLED", "0"),
+    );
+    while finished(&actions).is_none() {
+        assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+        actions = answer_legs(e, &actions);
+    }
+    assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+    match finished(&actions) {
+        Some(Ok(result)) => Ok(result),
+        Some(Err(error)) => {
+            assert_nx_keeps(&error.message);
+            Err(error.message)
+        }
+        None => unreachable!(),
+    }
+}
+
+/// Codex #3989 round 12: both legs arrive as `v1.order` frames before the
+/// entry's native ID is known. A census listing the entry and its native ID is
+/// then made stale by another order's frame, or fails after listing it. The
+/// entry's fill arrives under client ID `0`, then unattributed fills. GRVT
+/// reported that pair whatever became of the census, and the legs hold the
+/// entry, so the fill keeps both legs. Controls: a census nothing made stale,
+/// and a stale one without the flood.
+#[test]
+fn a_stale_or_failed_census_keeps_the_association_it_reported() {
+    const OTHER: &str = "7112345678901234613";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    let other = order_frame(&linked_row(
+        OTHER,
+        OTHER_NATIVE,
+        "BTC_USDT_Perp",
+        "OPEN",
+        "0",
+    ));
+    for (delivery, stale, flood) in [
+        (Delivery::Chunked, true, true),
+        (Delivery::Complete, true, true),
+        (Delivery::Failed, false, true),
+        (Delivery::Chunked, false, true),
+        (Delivery::Complete, false, true),
+        (Delivery::Chunked, true, false),
+    ] {
+        let case = format!("{delivery:?}, stale {stale}, flood {flood}");
+        let (mut e, socket) = authenticated();
+        frame(&mut e, socket, &order_frame(&leg(&sl_leg())));
+        frame(&mut e, socket, &order_frame(&leg(&tp_leg())));
+        assert!(e.store().order(SL).is_some() && e.store().order(TP).is_some());
+        let read = issue_census(&mut e);
+        let [entry, sl, tp] = entry_and_legs();
+        if delivery == Delivery::Complete {
+            if stale {
+                frame(&mut e, socket, &other);
+            }
+            reply(
+                &mut e,
+                &read,
+                200,
+                &format!(r#"{{"r":[{entry},{sl},{tp}]}}"#),
+            );
+            entry_fill(&mut e, socket, "0");
+        } else {
+            e.handle(
+                NOW + 3.,
+                Event::HttpStart {
+                    request: read.id,
+                    status: 200,
+                    headers: "",
+                },
+            );
+            e.handle(
+                NOW + 3.,
+                Event::HttpChunk {
+                    request: read.id,
+                    data: format!(r#"{{"r":[{entry},{sl},{tp}"#).as_bytes(),
+                },
+            );
+            drain(&mut e);
+            entry_fill(&mut e, socket, "0");
+            if stale {
+                frame(&mut e, socket, &other);
+            }
+            if delivery == Delivery::Failed {
+                e.handle(
+                    NOW + 3.,
+                    Event::HttpFailed {
+                        request: read.id,
+                        error: "connection reset",
+                    },
+                );
+            } else {
+                e.handle(
+                    NOW + 3.,
+                    Event::HttpChunk {
+                        request: read.id,
+                        data: b"]}",
+                    },
+                );
+                e.handle(NOW + 3., Event::HttpEnd { request: read.id });
+            }
+            drain(&mut e);
+        }
+        assert_eq!(
+            e.store().order(ENTRY).is_some(),
+            !stale && delivery != Delivery::Failed,
+            "{case}"
+        );
+        if flood {
+            unrelated_fills(&mut e, socket, "0");
+        }
+        let _ = cancel_keeping_legs(&mut e, &case);
+    }
+}
+
+/// The same fill when no association exists yet: it arrives under client ID
+/// `0` and unattributed fills prune it before the first census lists the entry
+/// and both legs. The entry existed when that evidence was lost, so its
+/// cancel can't rule the fill out and keeps both legs. Controls: no flood (the
+/// fill is kept), and an unfilled entry created after the loss, whose legs are
+/// still cancelled.
+#[test]
+fn a_fill_lost_before_its_entry_is_known_keeps_the_legs() {
+    for (case, fill, created) in [
+        ("fill lost before the census", true, "1699999999000000000"),
+        ("no flood", true, ""),
+        ("created after the loss", false, "1700000000003000000"),
+    ] {
+        let (mut e, socket) = authenticated();
+        if fill {
+            entry_fill(&mut e, socket, "0");
+        }
+        if !created.is_empty() {
+            unrelated_fills(&mut e, socket, "0");
+        }
+        let [entry, sl, tp] = entry_and_legs();
+        let entry = if created.is_empty() {
+            entry
+        } else {
+            entry.replace("1699999999000000000", created)
+        };
+        census(&mut e, &[entry, sl, tp]);
+        if fill {
+            let ended = cancel_keeping_legs(&mut e, case);
+            assert_eq!(ended.is_err(), !created.is_empty(), "{case}: {ended:?}");
+        } else {
+            let actions = cascade_with(&mut e, |row| row, case);
+            assert!(
+                matches!(finished(&actions), Some(Ok(_))),
+                "{case}: {actions:?}"
+            );
+        }
+    }
+}

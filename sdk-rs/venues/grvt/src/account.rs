@@ -110,21 +110,29 @@ pub(crate) struct Account {
     entry_fills: Vec<crate::trading::cascade::Evidence>,
     entry_fills_bound: usize,
     /// IDs of known orders whose retained execution was dropped for contradicting
-    /// reports: a cascade on one can't rule its fill out, whatever a census says.
-    /// Each stays until a retained report names it again or nothing holds it
-    /// (`holder`).
-    doubted: HashSet<String>,
+    /// reports, with its GRVT time: a cascade on one can't rule its fill out,
+    /// whatever a census says. Each stays until a retained report names it again
+    /// or nothing holds it (`holder`), which `lose`s it.
+    doubted: HashMap<String, u64>,
     doubted_bound: usize,
-    /// The native ID of each possible entry whose native-ID mapping was
-    /// forgotten, by client ID: `holder` keeps it held while the entry or its
-    /// legs are, so a later report naming only it still counts. A returning
-    /// mapping or a new lifecycle removes it.
-    unmapped: HashMap<String, String>,
-    unmapped_bound: usize,
+    /// The native ID GRVT last reported for each possible entry, by client ID,
+    /// from every source: a placement's answer, an order frame, and each census
+    /// row as it arrives, whether that census commits, is stale or fails. Kept
+    /// while `holder` holds the entry or its legs, never by count, so a report
+    /// naming only that native ID still names the entry. A new lifecycle removes it.
+    associations: HashMap<String, String>,
+    associations_bound: usize,
     /// Client and native IDs of the rows the census in flight has listed so far.
     /// GRVT holds those orders before the census commits them to the store, so
     /// no prune meanwhile may forget them. Cleared as each census ends.
     censused: HashSet<String>,
+    /// The latest GRVT time of evidence dropped while nothing held its order,
+    /// and how many times that happened: an entry associated only afterwards
+    /// can't rule its fill out unless created later (`associate`).
+    dropped_through: u64,
+    drops: u64,
+    /// The latest GRVT time a retained report carried, for one carrying none.
+    latest_report: u64,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
     /// Why execution reports may be missing that no order census has read since;
@@ -144,7 +152,8 @@ pub(crate) struct Account {
     sequences: HashMap<(String, String), u64>,
     first_sequence: HashMap<(String, String), u64>,
     placement_created: HashMap<String, u64>,
-    pending_placements: HashSet<String>,
+    /// Placements in flight, with `drops` when each was sent.
+    pending_placements: HashMap<String, u64>,
     prior_lifecycle: HashMap<String, (u64, Option<String>)>,
     /// Lifecycles (native id, creation ns) whose cancel GRVT acknowledged while an
     /// execution was pending (TEAL-278): a census tombstone never drops their frames.
@@ -176,19 +185,16 @@ impl Account {
     /// A cascade starts with every retained entry execution, in doubt unless the
     /// private stream is live and missed nothing since a census; a command
     /// without one ends any watch.
-    pub(crate) fn watch_cascade(&mut self, store: &Store, scope: Option<(HashSet<String>, bool)>) {
+    pub(crate) fn watch_cascade(&mut self, scope: Option<(HashSet<String>, bool)>) {
         let doubt = if self.authenticated {
             self.missed
         } else {
             Some(crate::trading::cascade::OFFLINE)
         };
-        if scope.is_some() {
-            self.prune_doubted(store);
-        }
         self.watch = scope.map(|(ids, open)| {
             crate::trading::cascade::Watch::new(
                 self.entry_fills.clone(),
-                self.doubted.clone(),
+                self.doubted.keys().cloned().collect(),
                 ids,
                 open,
                 doubt,
@@ -215,7 +221,7 @@ impl Account {
                     || self.native_ids.iter().any(|(id, known)| {
                         known == native && crate::trading::cascade::entry_fill(id)
                     })
-                    || self.unmapped.values().any(|known| known == native);
+                    || self.associations.values().any(|known| known == native);
                 if names_entry {
                     self.record_entry_fill(store, evidence);
                 }
@@ -237,7 +243,15 @@ impl Account {
         self.authenticated = false;
         self.miss(crate::trading::cascade::BLIND);
     }
-    fn record_entry_fill(&mut self, store: &Store, evidence: crate::trading::cascade::Evidence) {
+    fn record_entry_fill(
+        &mut self,
+        store: &Store,
+        mut evidence: crate::trading::cascade::Evidence,
+    ) {
+        if evidence.at == 0 {
+            evidence.at = self.latest_report;
+        }
+        self.latest_report = self.latest_report.max(evidence.at);
         // A retained report speaks for the IDs it names again.
         self.doubted.remove(&evidence.client);
         self.doubted.remove(&evidence.native);
@@ -247,6 +261,7 @@ impl Account {
             .find(|kept| kept.client == evidence.client && kept.native == evidence.native)
         {
             kept.proven |= evidence.proven;
+            kept.at = kept.at.max(evidence.at);
             return;
         }
         let ids = [evidence.client.clone(), evidence.native.clone()];
@@ -260,76 +275,162 @@ impl Account {
                 self.doubt_dropped(store, dropped);
             }
         }
-        if self.entry_fills.len() > self.entry_fills_bound.max(PRUNE_FLOOR) {
-            let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
-            self.entry_fills.retain(
-                |crate::trading::cascade::Evidence { client, native, .. }| {
-                    crate::trading::cascade::names_held(client, &held)
-                        || (!native.is_empty() && held(native))
-                },
-            );
-            drop(held);
-            self.entry_fills_bound = 2 * self.entry_fills.len();
-        }
-        self.bound_doubted(store);
+        self.bound_evidence(store);
     }
     /// A report dropped for contradicting ones may have been the only one naming
     /// an order a cascade can still act on; doubt scoped to its IDs stands in.
+    /// One nothing holds is lost.
     fn doubt_dropped(&mut self, store: &Store, dropped: crate::trading::cascade::Evidence) {
         let kept = &self.entry_fills;
-        let unnamed = |id: &str| !kept.iter().any(|k| k.client == id || k.native == id);
-        let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
-        if unnamed(&dropped.client) && crate::trading::cascade::names_held(&dropped.client, &held) {
-            self.doubted.insert(dropped.client);
+        let unnamed =
+            |id: &str| !id.is_empty() && !kept.iter().any(|k| k.client == id || k.native == id);
+        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let mut lost = false;
+        if unnamed(&dropped.client) {
+            if crate::trading::cascade::names_held(&dropped.client, &held) {
+                self.doubted.insert(dropped.client.clone(), dropped.at);
+            } else {
+                lost = true;
+            }
         }
-        let native = dropped.native;
-        if !native.is_empty() && unnamed(&native) && held(&native) {
-            self.doubted.extend(
-                self.native_ids
-                    .iter()
-                    .chain(&self.unmapped)
-                    .filter(|(_, known)| **known == native)
-                    .map(|(id, _)| id.clone()),
-            );
-            self.doubted.insert(native);
+        let native = &dropped.native;
+        if unnamed(native) {
+            if held(native) {
+                self.doubted.extend(
+                    self.native_ids
+                        .iter()
+                        .chain(&self.associations)
+                        .filter(|(_, known)| *known == native)
+                        .map(|(id, _)| (id.clone(), dropped.at)),
+                );
+                self.doubted.insert(native.clone(), dropped.at);
+            } else {
+                lost = true;
+            }
+        }
+        drop(held);
+        if lost {
+            self.lose(store, dropped.at);
         }
     }
-    fn bound_doubted(&mut self, store: &Store) {
-        if self.doubted.len() > self.doubted_bound.max(PRUNE_FLOOR) {
-            self.prune_doubted(store);
+    /// Evidence was dropped while nothing held its order. No association
+    /// nothing holds survives it, so an entry associated again checks its
+    /// creation against it (`associate`).
+    fn lose(&mut self, store: &Store, at: u64) {
+        // A report that carried no time may be as late as any.
+        self.dropped_through = self
+            .dropped_through
+            .max(if at == 0 { u64::MAX } else { at });
+        self.drops += 1;
+        self.prune_associations(store);
+    }
+    fn prune_associations(&mut self, store: &Store) {
+        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let unheld: Vec<String> = self
+            .associations
+            .keys()
+            .filter(|client| !crate::trading::cascade::names_held(client, &held))
+            .cloned()
+            .collect();
+        drop(held);
+        for client in unheld {
+            self.associations.remove(&client);
+        }
+        self.associations_bound = 2 * self.associations.len();
+    }
+    fn bound_evidence(&mut self, store: &Store) {
+        if self.entry_fills.len() > self.entry_fills_bound.max(PRUNE_FLOOR)
+            || self.doubted.len() > self.doubted_bound.max(PRUNE_FLOOR)
+            || self.associations.len() > self.associations_bound.max(PRUNE_FLOOR)
+        {
+            self.prune(store);
         }
     }
-    /// Drops doubt over IDs nothing holds any more (`holder`): no cascade can act
-    /// on that lifecycle.
-    fn prune_doubted(&mut self, store: &Store) {
-        let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
-        self.doubted
-            .retain(|id| crate::trading::cascade::names_held(id, &held));
+    /// Drops retained reports, doubt and associations over IDs nothing holds
+    /// (`holder`): no cascade can act on that lifecycle. Dropped evidence is
+    /// `lose`t, never forgotten.
+    fn prune(&mut self, store: &Store) {
+        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let mut lost: Option<u64> = None;
+        self.entry_fills.retain(
+            |crate::trading::cascade::Evidence {
+                 client, native, at, ..
+             }| {
+                let keep = crate::trading::cascade::names_held(client, &held)
+                    || (!native.is_empty() && held(native));
+                if !keep {
+                    lost = Some(lost.unwrap_or(0).max(*at));
+                }
+                keep
+            },
+        );
+        self.doubted.retain(|id, at| {
+            let keep = crate::trading::cascade::names_held(id, &held);
+            if !keep {
+                lost = Some(lost.unwrap_or(0).max(*at));
+            }
+            keep
+        });
+        drop(held);
+        match lost {
+            Some(at) => self.lose(store, at),
+            None => self.prune_associations(store),
+        }
+        self.entry_fills_bound = 2 * self.entry_fills.len();
         self.doubted_bound = 2 * self.doubted.len();
     }
-    /// Sets or clears a client's native-ID mapping. Either way a forgotten one no
-    /// longer speaks for it: the mapping returned, or a new lifecycle began.
-    fn map_native(&mut self, client: &str, native: Option<&str>) {
-        self.unmapped.remove(client);
-        match native {
-            Some(native) => self.native_ids.insert(client.to_owned(), native.to_owned()),
-            None => self.native_ids.remove(client),
-        };
+    /// Associates a possible entry with the native ID GRVT reported for it. A
+    /// new association whose entry existed when evidence was last lost (created
+    /// by then, or placed before it) can't rule that fill out, so it is doubted.
+    fn associate(&mut self, store: &Store, client: &str, native: &str, since: Since) {
+        if client == native
+            || !crate::trading::cascade::entry_fill(client)
+            || self
+                .associations
+                .get(client)
+                .is_some_and(|known| known == native)
+        {
+            return;
+        }
+        if self.lost_since(since) {
+            self.doubted.insert(client.to_owned(), self.dropped_through);
+            self.doubted.insert(native.to_owned(), self.dropped_through);
+        }
+        self.associations
+            .insert(client.to_owned(), native.to_owned());
+        self.bound_evidence(store);
     }
-    /// Forgets the oldest identities past `RECENT_LIMIT`. A possible entry's
-    /// mapping moves to `unmapped`, so a report naming only its native ID, before
-    /// or after, still names it while anything holds it.
-    fn trim_identities(&mut self, store: &Store) {
+    fn lost_since(&self, since: Since) -> bool {
+        match since {
+            Since::Created(created) => {
+                self.drops > 0 && (created == 0 || created <= self.dropped_through)
+            }
+            Since::Sent(drops) => self.drops != drops,
+        }
+    }
+    /// A cascade's read-back named `native` for `client`, created at `created`:
+    /// unless already associated, evidence lost meanwhile may have been its fill.
+    pub(crate) fn lost_for(&self, client: &str, native: &str, created: u64) -> bool {
+        self.associations.get(client).map(String::as_str) != Some(native)
+            && self.lost_since(Since::Created(created))
+    }
+    fn map_native(&mut self, store: &Store, client: &str, native: &str, since: Since) {
+        self.associate(store, client, native, since);
+        self.native_ids.insert(client.to_owned(), native.to_owned());
+    }
+    /// A new lifecycle: no mapping or association of the last one speaks for it.
+    fn unmap_native(&mut self, client: &str) {
+        self.associations.remove(client);
+        self.native_ids.remove(client);
+    }
+    /// Forgets the oldest identities past `RECENT_LIMIT`; a possible entry's
+    /// association outlives its mapping while anything holds it.
+    fn trim_identities(&mut self) {
         while self.identity_queue.len() > RECENT_LIMIT {
             let Some(id) = self.identity_queue.pop_front() else {
                 break;
             };
-            if let Some(native) = self.native_ids.remove(&id)
-                && native != id
-                && crate::trading::cascade::entry_fill(&id)
-            {
-                self.unmapped.insert(id.clone(), native);
-            }
+            self.native_ids.remove(&id);
             self.progress.remove(&id);
             self.order_times.remove(&id);
             self.order_created.remove(&id);
@@ -337,24 +438,10 @@ impl Account {
             self.pending_placements.remove(&id);
             self.prior_lifecycle.remove(&id);
         }
-        self.bound_unmapped(store);
     }
-    /// Prunes forgotten mappings nothing holds. Each held one names a stored or
-    /// lost order or a held leg, so the rest stay proportional to those.
-    fn bound_unmapped(&mut self, store: &Store) {
-        if self.unmapped.len() <= self.unmapped_bound.max(PRUNE_FLOOR) {
-            return;
-        }
-        let none = HashMap::new();
-        let held = holder(&self.native_ids, &none, &self.censused, store);
-        self.unmapped
-            .retain(|client, _| crate::trading::cascade::names_held(client, &held));
-        drop(held);
-        self.unmapped_bound = 2 * self.unmapped.len();
-    }
-    /// The native ID last known for a possible entry whose mapping was forgotten.
-    pub(crate) fn unmapped_native(&self, client: &str) -> Option<&str> {
-        self.unmapped.get(client).map(String::as_str)
+    /// The native ID GRVT last reported for a possible entry.
+    pub(crate) fn associated_native(&self, client: &str) -> Option<&str> {
+        self.associations.get(client).map(String::as_str)
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -395,13 +482,14 @@ impl Account {
             self.terminal.remove(client);
             self.terminal_queue.retain(|id| id != client);
             self.acked_cancels.remove(client);
-            self.map_native(client, None);
+            self.unmap_native(client);
             self.progress.remove(client);
             self.order_times.remove(client);
             self.order_created.remove(client);
             self.identity_queue.retain(|id| id != client);
             self.placement_created.insert(client.to_owned(), created);
-            self.pending_placements.insert(client.to_owned());
+            self.pending_placements
+                .insert(client.to_owned(), self.drops);
         }
         if !self.order_times.contains_key(client) {
             self.identity_queue.push_back(client.to_owned());
@@ -409,10 +497,23 @@ impl Account {
         self.order_created.entry(client.to_owned()).or_insert(0);
         self.order_times.entry(client.to_owned()).or_insert(0);
         if let Some(native) = native {
-            self.map_native(client, Some(native));
+            // Answered before any frame or census: it was placed when sent.
+            let since = self
+                .pending_placements
+                .get(client)
+                .map_or(Since::Created(0), |drops| Since::Sent(*drops));
+            self.map_native(store, client, native, since);
         }
-        self.trim_identities(store);
+        self.trim_identities();
     }
+}
+/// When a possible entry may first have existed, against lost evidence.
+#[derive(Clone, Copy)]
+enum Since {
+    /// GRVT's creation time; 0 when unknown.
+    Created(u64),
+    /// This session sent it when `drops` stood here.
+    Sent(u64),
 }
 /// Logs a skipped row once per `key` until it maps again; polls would otherwise repeat it.
 fn log_skip(
@@ -1049,8 +1150,8 @@ struct SightedOrder<'a> {
     native: Text<'a>,
     #[serde(borrow, rename = "m", alias = "metadata", default)]
     metadata: Option<RowClient<'a>>,
-    #[serde(rename = "s1", alias = "state", default)]
-    state: Option<Traded>,
+    #[serde(borrow, rename = "s1", alias = "state", default)]
+    state: Option<Traded<'a>>,
 }
 #[derive(Deserialize)]
 struct SightedState<'a> {
@@ -1058,8 +1159,8 @@ struct SightedState<'a> {
     native: Text<'a>,
     #[serde(borrow, rename = "co", alias = "client_order_id", default)]
     client: Text<'a>,
-    #[serde(rename = "os", alias = "order_state", default)]
-    state: Option<Traded>,
+    #[serde(borrow, rename = "os", alias = "order_state", default)]
+    state: Option<Traded<'a>>,
 }
 #[derive(Deserialize)]
 struct SightedFill<'a> {
@@ -1071,29 +1172,46 @@ struct SightedFill<'a> {
     client: Text<'a>,
     #[serde(rename = "s", alias = "size", default)]
     size: Option<Number>,
+    #[serde(borrow, rename = "et", alias = "event_time", default)]
+    time: Text<'a>,
 }
 #[derive(Deserialize)]
-struct Traded {
+struct Traded<'a> {
     #[serde(rename = "ts", alias = "traded_size")]
     traded: Vec<Number>,
+    #[serde(borrow, rename = "ut", alias = "update_time", default)]
+    time: Text<'a>,
 }
-impl Traded {
+impl Traded<'_> {
     fn executed(&self) -> bool {
         self.traded.iter().any(|traded| traded.0 > 0.)
     }
 }
-/// A row's account, native and client IDs, and whether it reports an execution.
-type Report<'a> = (Text<'a>, Text<'a>, Text<'a>, Option<bool>);
+/// A row's account, native and client IDs, whether it reports an execution,
+/// and its GRVT time (0 when unreadable).
+type Report<'a> = (Text<'a>, Text<'a>, Text<'a>, Option<bool>, u64);
 fn report(row: &str, kind: Row) -> Option<Report<'_>> {
+    let time = |state: &Option<Traded<'_>>| {
+        state
+            .as_ref()
+            .and_then(|state| state.time.parse().ok())
+            .unwrap_or(0)
+    };
     match kind {
         Row::Order => serde_json::from_str::<SightedOrder<'_>>(row).ok().map(|r| {
             let client = r.metadata.map(|m| m.client_id).unwrap_or_default();
             let executed = r.state.as_ref().map(Traded::executed);
-            (r.account, r.native, client, executed)
+            (r.account, r.native, client, executed, time(&r.state))
         }),
         Row::State => serde_json::from_str::<SightedState<'_>>(row).ok().map(|r| {
             let executed = r.state.as_ref().map(Traded::executed);
-            (Text::default(), r.native, r.client, executed)
+            (
+                Text::default(),
+                r.native,
+                r.client,
+                executed,
+                time(&r.state),
+            )
         }),
         Row::Fill => serde_json::from_str::<SightedFill<'_>>(row).ok().map(|r| {
             (
@@ -1101,18 +1219,19 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
                 r.native,
                 r.client,
                 r.size.map(|size| size.0 > 0.),
+                r.time.parse().unwrap_or(0),
             )
         }),
     }
 }
 /// Whether an entry-cancel cascade may still act on an ID: a stored order's, a
 /// lost copy's, a row's the census in flight listed, either side of an identity
-/// the native map keeps, or an unmapped entry's native ID while its client ID is
-/// held. The store and census track open orders, and lost copies (64) and
+/// the native map keeps, or a possible entry's associated native ID while its
+/// client ID is held. The store and census track open orders, and lost copies (64) and
 /// identities (1,000) are capped; `names_held` adds an entry's legs.
 fn holder<'a>(
     native_ids: &'a HashMap<String, String>,
-    unmapped: &'a HashMap<String, String>,
+    associations: &'a HashMap<String, String>,
     censused: &'a HashSet<String>,
     store: &'a Store,
 ) -> impl Fn(&str) -> bool + 'a {
@@ -1125,8 +1244,8 @@ fn holder<'a>(
             || natives.contains(id)
             || store.lost_order(id).is_some()
     };
-    let unmapped: HashMap<&str, Vec<&str>> =
-        unmapped
+    let associated: HashMap<&str, Vec<&str>> =
+        associations
             .iter()
             .fold(HashMap::new(), |mut by_native, (client, native)| {
                 by_native
@@ -1137,7 +1256,7 @@ fn holder<'a>(
             });
     move |id| {
         mapped(id)
-            || unmapped.get(id).is_some_and(|clients| {
+            || associated.get(id).is_some_and(|clients| {
                 clients
                     .iter()
                     .any(|client| crate::trading::cascade::names_held(client, &mapped))
@@ -1701,6 +1820,11 @@ impl Grvt {
                 Ok(o) => {
                     self.account.censused.insert(o.order.id.clone());
                     self.account.censused.extend(o.native_id.clone());
+                    // GRVT reported this pair whatever becomes of the census.
+                    if let Some(native) = &o.native_id {
+                        let since = Since::Created(o.created_ns);
+                        self.account.associate(cx.store, &o.order.id, native, since);
+                    }
                     if o.order.filled > 0. {
                         let sighting = self.sight(item, Row::Order, || true, None, true);
                         self.account.sighted(cx.store, sighting);
@@ -1854,13 +1978,18 @@ impl Grvt {
                 .insert(decoded.order.id.clone(), decoded.created_ns);
         }
         if let Some(native) = &decoded.native_id {
-            self.account.map_native(&decoded.order.id, Some(native));
+            self.account.map_native(
+                store,
+                &decoded.order.id,
+                native,
+                Since::Created(decoded.created_ns),
+            );
         }
-        self.account.trim_identities(store);
+        self.account.trim_identities();
     }
     fn accept_order(&mut self, store: &Store, decoded: &DecodedOrder) -> bool {
         let id = &decoded.order.id;
-        if self.account.pending_placements.contains(id)
+        if self.account.pending_placements.contains_key(id)
             && self
                 .account
                 .prior_lifecycle
@@ -1902,7 +2031,7 @@ impl Grvt {
             self.account.terminal_queue.retain(|old| old != id);
             self.account.acked_cancels.remove(id);
             self.account.order_times.remove(id);
-            self.account.map_native(id, None);
+            self.account.unmap_native(id);
             self.account.identity_queue.retain(|old| old != id);
         } else {
             if self
@@ -1930,7 +2059,10 @@ impl Grvt {
     }
     fn preserve_local_order_fields(&self, store: &Store, decoded: &mut DecodedOrder) {
         if let Some(previous) = store.order(&decoded.order.id)
-            && (self.account.pending_placements.contains(&decoded.order.id)
+            && (self
+                .account
+                .pending_placements
+                .contains_key(&decoded.order.id)
                 || self
                     .account
                     .order_created
@@ -2847,7 +2979,7 @@ impl Grvt {
         selector: Option<&str>,
         scoped: bool,
     ) -> Sighting {
-        let Some((account, native, client, executed)) = report(row, kind) else {
+        let Some((account, native, client, executed, at)) = report(row, kind) else {
             return Sighting::Unreadable;
         };
         if executed == Some(false) {
@@ -2891,12 +3023,14 @@ impl Grvt {
                 client: client.to_owned(),
                 native: native.to_owned(),
                 proven: false,
+                at,
             });
         }
         Sighting::Execution(crate::trading::cascade::Evidence {
             client: client.to_owned(),
             native: native.to_owned(),
             proven: proven && executed == Some(true) && valid(),
+            at,
         })
     }
     fn private_gap(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {

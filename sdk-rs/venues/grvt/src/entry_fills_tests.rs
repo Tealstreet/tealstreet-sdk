@@ -1,12 +1,15 @@
 //! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), one
 //! dropped for contradicting reports leaves doubt scoped to its order (round 7),
-//! and a forgotten native-ID mapping still names a held entry (round 9) without
-//! ever doubting one by count (Claude, after round 9).
+//! a forgotten native-ID mapping still names a held entry (round 9) without
+//! ever doubting one by count (Claude, after round 9), and evidence lost while
+//! nothing held its order doubts only an entry associated after it (round 12).
 use super::*;
 use crate::trading::cascade::Evidence;
 
 const ENTRY: &str = "7112345678901234513";
 const NATIVE: &str = "0x01010104037b0e3a0000000137dc9494";
+/// The GRVT time every report here carries; entries created by then may own one.
+const AT: u64 = 1_700_000_000_002_000_000;
 
 /// One live linked order, mapped to its native ID.
 fn live() -> (Account, Store) {
@@ -34,6 +37,7 @@ fn live() -> (Account, Store) {
     });
     let mut account = Account::default();
     account.native_ids.insert(ENTRY.into(), NATIVE.into());
+    account.associations.insert(ENTRY.into(), NATIVE.into());
     (account, store)
 }
 fn report(client: String, native: String) -> Sighting {
@@ -41,6 +45,7 @@ fn report(client: String, native: String) -> Sighting {
         client,
         native,
         proven: true,
+        at: AT,
     })
 }
 
@@ -86,20 +91,23 @@ fn contradicted_doubt_ends_only_by_report_or_order_gone() {
 
     account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
     contradict(&mut account, &store, 0);
-    assert!(account.doubted.contains(NATIVE));
-    assert!(account.doubted.contains(ENTRY));
+    assert!(account.doubted.contains_key(NATIVE));
+    assert!(account.doubted.contains_key(ENTRY));
     account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
     assert!(account.doubted.is_empty());
 
     contradict(&mut account, &store, 10);
-    assert!(account.doubted.contains(NATIVE));
+    assert!(account.doubted.contains_key(NATIVE));
     store.remove_orders(&[ENTRY]);
-    account.prune_doubted(&store);
-    assert!(account.doubted.contains(NATIVE));
+    account.prune(&store);
+    assert!(account.doubted.contains_key(NATIVE));
     account.native_ids.remove(ENTRY);
-    account.prune_doubted(&store);
+    account.prune(&store);
     assert!(account.doubted.is_empty());
     assert_eq!(account.missed, None);
+    // Lost, not forgotten: the entry associated again can't rule its fill out.
+    assert_eq!(account.associated_native(ENTRY), None);
+    assert!(account.lost_for(ENTRY, NATIVE, AT - 1));
 }
 
 /// Codex #3989 round 7, finding 1 without its count cap: fills for more held
@@ -136,6 +144,7 @@ fn unheld_reports_are_pruned_without_doubt() {
         client: ENTRY.into(),
         native: NATIVE.into(),
         proven: true,
+        at: AT,
     }));
     assert_eq!(account.missed, None);
     assert!(account.doubted.is_empty());
@@ -149,6 +158,7 @@ fn a_repeated_report_keeps_one_record() {
         client: ENTRY.into(),
         native: NATIVE.into(),
         proven: false,
+        at: AT,
     };
     account.sighted(&store, Sighting::Execution(unproven.clone()));
     account.sighted(&store, Sighting::Execution(unproven));
@@ -159,12 +169,12 @@ fn a_repeated_report_keeps_one_record() {
 }
 
 /// Forgets `ENTRY`'s native-ID mapping behind `RECENT_LIMIT` newer identities.
-fn evict_mapping(account: &mut Account, store: &Store) {
+fn evict_mapping(account: &mut Account) {
     account.identity_queue.push_back(ENTRY.into());
     for n in 0..RECENT_LIMIT {
         account.identity_queue.push_back(format!("{n}"));
     }
-    account.trim_identities(store);
+    account.trim_identities();
     assert!(!account.native_ids.contains_key(ENTRY));
 }
 
@@ -178,14 +188,15 @@ fn an_unmapped_entry_keeps_its_native_only_report() {
         client: String::new(),
         native: NATIVE.into(),
         proven: true,
+        at: AT,
     };
     for before in [true, false] {
         let (mut account, mut store) = live();
         if before {
             account.sighted(&store, report(String::new(), NATIVE.into()));
         }
-        evict_mapping(&mut account, &store);
-        assert_eq!(account.unmapped_native(ENTRY), Some(NATIVE));
+        evict_mapping(&mut account);
+        assert_eq!(account.associated_native(ENTRY), Some(NATIVE));
         if !before {
             account.sighted(&store, report(String::new(), NATIVE.into()));
         }
@@ -205,10 +216,10 @@ fn an_unmapped_entry_keeps_its_native_only_report() {
     }
 }
 
-/// Unmapped entries are pruned only once nothing holds them, never by count
-/// and never into doubt (Claude, after round 9: 1,025 held, unfilled entries).
+/// Associations are pruned only once nothing holds them, never by count and
+/// never into doubt (Claude, after round 9: 1,025 held, unfilled entries).
 #[test]
-fn unmapped_entries_are_pruned_only_once_unheld() {
+fn associations_are_pruned_only_once_unheld() {
     for held in [false, true] {
         let (mut account, mut store) = live();
         let template = store.order(ENTRY).unwrap().clone();
@@ -221,35 +232,70 @@ fn unmapped_entries_are_pruned_only_once_unheld() {
                     ..template.clone()
                 });
             }
-            account.native_ids.insert(id.clone(), format!("0x{n:032x}"));
-            account.identity_queue.push_back(id.clone());
-            account.trim_identities(&store);
+            account.associate(&store, id, &format!("0x{n:032x}"), Since::Created(0));
             if !held {
-                assert!(account.unmapped.len() <= 2 * PRUNE_FLOOR);
+                assert!(account.associations.len() <= 2 * PRUNE_FLOOR);
             }
         }
-        assert!(account.unmapped_native(&ids[2_999]).is_some());
-        assert_eq!(account.unmapped_native(&ids[0]).is_some(), held);
-        assert_eq!(account.unmapped.len() == 3_000, held);
+        assert!(account.associated_native(&ids[3_999]).is_some());
+        assert_eq!(account.associated_native(&ids[0]).is_some(), held);
+        assert_eq!(account.associations.len() == 4_001, held);
         assert!(account.doubted.is_empty());
+        assert_eq!(account.drops, 0);
     }
 }
 
-/// A forgotten mapping goes once the mapping returns, so a census rotating every
-/// identity never accumulates it, and once a new lifecycle reuses the client ID,
-/// so its read-back never uses the previous lifecycle's native ID.
+/// An association outlives its mapping's return, so a census rotating every
+/// identity never re-checks it, and goes once a new lifecycle reuses the client
+/// ID, so its read-back never uses the previous lifecycle's native ID.
 #[test]
-fn a_returning_mapping_or_new_lifecycle_clears_the_forgotten_one() {
+fn only_a_new_lifecycle_clears_an_association() {
     let (mut account, store) = live();
     for _ in 0..3 {
-        evict_mapping(&mut account, &store);
-        assert_eq!(account.unmapped_native(ENTRY), Some(NATIVE));
+        evict_mapping(&mut account);
+        assert_eq!(account.associated_native(ENTRY), Some(NATIVE));
         account.record_identity(&store, ENTRY, Some(NATIVE), 0.);
-        assert_eq!(account.unmapped_native(ENTRY), None);
-        assert!(account.unmapped.is_empty());
+        assert_eq!(account.associated_native(ENTRY), Some(NATIVE));
     }
-    evict_mapping(&mut account, &store);
     account.record_identity(&store, ENTRY, None, 1.);
-    assert_eq!(account.unmapped_native(ENTRY), None);
+    assert_eq!(account.associated_native(ENTRY), None);
     assert!(!account.native_ids.contains_key(ENTRY));
+}
+
+/// Codex #3989 round 12, as a structure: reports nothing holds are pruned, so
+/// their loss is dated. An entry associated only afterwards and created by
+/// then, or placed before it, is doubted; one created later, placed after it,
+/// or associated before it (its reports were held) is not.
+#[test]
+fn lost_evidence_doubts_only_an_entry_associated_after_it() {
+    let (mut account, store) = live();
+    let lose = |account: &mut Account| {
+        for n in 0..PRUNE_FLOOR + 1 {
+            account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
+        }
+    };
+    let placed_before = account.drops;
+    lose(&mut account);
+    assert_eq!((account.drops, account.dropped_through), (1, AT));
+    assert!(account.doubted.is_empty());
+    assert!(!account.lost_for(ENTRY, NATIVE, AT - 1));
+
+    let cases = [
+        ("created by the loss", Since::Created(AT), true),
+        ("creation unknown", Since::Created(0), true),
+        ("created after", Since::Created(AT + 1), false),
+        ("placed before", Since::Sent(placed_before), true),
+        ("placed after", Since::Sent(account.drops), false),
+    ];
+    for (n, (case, since, doubted)) in cases.into_iter().enumerate() {
+        let client = format!("71{n:015}13");
+        let native = format!("0x0b{n:030}");
+        account.associate(&store, &client, &native, since);
+        assert_eq!(account.doubted.contains_key(&client), doubted, "{case}");
+        assert_eq!(account.doubted.contains_key(&native), doubted, "{case}");
+        // Associated again, it was held all along: nothing more is doubted.
+        account.doubted.clear();
+        account.associate(&store, &client, &native, since);
+        assert!(account.doubted.is_empty(), "{case}");
+    }
 }

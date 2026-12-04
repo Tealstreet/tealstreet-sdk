@@ -106,12 +106,19 @@ pub(crate) const UNREADABLE: &str = "GRVT sent an execution update that couldnâ€
 const AMBIGUOUS: &str = "GRVT reported a fill that couldnâ€™t be matched to it for certain";
 
 /// An execution GRVT reported for an order that could be an entry, read before any gate.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct Evidence {
     pub(crate) client: String,
     pub(crate) native: String,
     /// Read in full and proven this account's; anything less only raises doubt.
     pub(crate) proven: bool,
+    /// Its GRVT time, which only dates evidence lost later; 0 when unreadable.
+    pub(crate) at: u64,
+}
+impl PartialEq for Evidence {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.client, &self.native, self.proven) == (&other.client, &other.native, other.proven)
+    }
 }
 
 /// A running cascade's execution evidence: the retained entry executions and
@@ -426,7 +433,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             .native_ids
             .get(id)
             .cloned()
-            .or_else(|| grvt.account.unmapped_native(id).map(str::to_owned))
+            .or_else(|| grvt.account.associated_native(id).map(str::to_owned))
             .or_else(|| id.starts_with("0x").then(|| id.clone()));
         let link = match client {
             Some(client) if entry_link(&client).is_some() => Some(client),
@@ -718,7 +725,15 @@ impl Cascade {
         if entry.native.is_none() {
             entry.native = decoded.native_id.clone();
         }
-        let execution = execution(grvt, cx, entry);
+        let execution = match (execution(grvt, cx, entry), &entry.link, &entry.native) {
+            // Evidence lost before the session associated them may be its fill.
+            (Execution::None, Some(link), Some(native))
+                if grvt.account.lost_for(link, native, decoded.created_ns) =>
+            {
+                Execution::Doubt(AMBIGUOUS)
+            }
+            (execution, ..) => execution,
+        };
         if order.filled > 0. || matches!(execution, Execution::Filled) {
             // A partly filled entry keeps its legs for the filled part.
             return Ok(false);
