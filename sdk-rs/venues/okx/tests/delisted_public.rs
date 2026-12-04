@@ -77,9 +77,14 @@ fn has_topic(out: &[Action], op: &str, channel: &str, id: &str) -> bool {
 }
 
 fn reconnect(e: &mut Engine<Okx>, socket: SocketId) -> Vec<Action> {
-    e.handle(10.0, Event::WsClosed { socket, code: 1006 });
-    let out = prepared(e, 10.0);
-    let out = release_paced(e, 10.0, out);
+    reconnect_at(e, socket, 10.0).1
+}
+
+/// The replacement public socket and what it subscribes.
+fn reconnect_at(e: &mut Engine<Okx>, socket: SocketId, now: f64) -> (SocketId, Vec<Action>) {
+    e.handle(now, Event::WsClosed { socket, code: 1006 });
+    let out = prepared(e, now);
+    let out = release_paced(e, now, out);
     let socket = out
         .iter()
         .find_map(|a| match a {
@@ -87,8 +92,8 @@ fn reconnect(e: &mut Engine<Okx>, socket: SocketId) -> Vec<Action> {
             _ => None,
         })
         .expect("replacement public socket");
-    e.handle(6_000.0, Event::WsOpened { socket });
-    prepared(e, 6_000.0)
+    e.handle(now + 5_990.0, Event::WsOpened { socket });
+    (socket, prepared(e, now + 5_990.0))
 }
 
 fn missing_topic_refreshes_and_stays_retired(error: &str) {
@@ -232,6 +237,10 @@ fn an_unlisted_instrument_the_account_holds_stays_in_the_catalogue() {
     reply(&mut e, &request, &envelope(MARKET), 5.0);
     prepared(&mut e, 5.0);
     assert!(e.store().market_by_id(RVN).is_some());
+    // Still in the catalogue, so its refused channel stays retired.
+    let replay = reconnect(&mut e, public);
+    assert!(!has_topic(&replay, "subscribe", "open-interest", RVN));
+    assert!(has_topic(&replay, "subscribe", "tickers", RVN));
 }
 
 #[test]
@@ -283,4 +292,70 @@ fn business_error_cannot_retire_a_public_topic() {
         "funding-rate",
         RVN
     ));
+}
+
+/// Refuse `channel` for `inst_id`, then answer the refresh it asks for with `markets`.
+fn refuse_and_refresh(
+    e: &mut Engine<Okx>,
+    public: SocketId,
+    channel: &str,
+    inst_id: &str,
+    markets: &str,
+    now: f64,
+) -> Vec<Action> {
+    let text = native_refusal(channel).replace(RVN, inst_id);
+    e.handle(
+        now,
+        Event::WsMessage {
+            socket: public,
+            text: &text,
+        },
+    );
+    let mut out = prepared(e, now);
+    assert!(markets_refresh(&out), "{channel} {inst_id}: {out:?}");
+    let request = take_http(&mut out);
+    reply(e, &request, &envelope(markets), now + 1.0);
+    let settled = prepared(e, now + 1.0);
+    release_paced(e, now + 1.0, settled)
+}
+
+#[test]
+fn a_relisted_instrument_subscribes_its_retired_channels_again() {
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    // The control's first refresh comes from an unrelated refusal; both must recover.
+    for refused in [false, true] {
+        let (mut e, public, _) = subscribed();
+        let first = if refused { RVN } else { "BTC-USDT-SWAP" };
+        let removal = refuse_and_refresh(&mut e, public, "open-interest", first, MARKET, 4.0);
+        assert!(e.store().market_by_id(RVN).is_none(), "{refused}");
+        assert!(!has_topic(&removal, "subscribe", "open-interest", RVN));
+        let (public, replay) = reconnect_at(&mut e, public, 60_000.0);
+        assert!(!has_topic(&replay, "subscribe", "open-interest", RVN));
+        // A later delisting elsewhere refreshes the catalogue, which lists RVN again.
+        let relisting = refuse_and_refresh(
+            &mut e,
+            public,
+            "funding-rate",
+            "BTC-USDT-SWAP",
+            &listed,
+            70_000.0,
+        );
+        assert!(e.store().market_by_id(RVN).is_some(), "{refused}");
+        assert!(
+            has_topic(&relisting, "subscribe", "open-interest", RVN),
+            "{refused}: {relisting:?}"
+        );
+        let (_, replay) = reconnect_at(&mut e, public, 80_000.0);
+        assert!(
+            has_topic(&replay, "subscribe", "open-interest", RVN),
+            "{refused}: {replay:?}"
+        );
+        // BTC stays listed, so its refused channel stays retired.
+        assert!(!has_topic(
+            &replay,
+            "subscribe",
+            "funding-rate",
+            "BTC-USDT-SWAP"
+        ));
+    }
 }

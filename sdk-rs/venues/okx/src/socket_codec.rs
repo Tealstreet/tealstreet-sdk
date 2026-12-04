@@ -54,8 +54,8 @@ fn refused_topic(msg: &str) -> Option<(&str, &str)> {
     (token(channel) && token(id)).then_some((channel, id))
 }
 impl Okx {
-    /// A native 60018 refusal of a desired public topic retires it for this
-    /// engine's lifetime. `None`: not such a refusal, reported as before.
+    /// A native 60018 refusal of a desired public topic retires it while the
+    /// catalogue keeps its instrument. `None`: not such a refusal, reported as before.
     pub(super) fn retire_missing_public_topic(
         &mut self,
         cx: &Cx<'_, Pending>,
@@ -72,7 +72,7 @@ impl Okx {
             return None;
         };
         let key = interest_key(&Topic::instrument(channel, id));
-        if self.refused_public_topics.contains(&key) {
+        if self.refused_public_topics.contains_key(&key) {
             return Some(MissingTopic::Repeat);
         }
         // Bind the refusal to a real desired interest, never arbitrary wire input.
@@ -80,7 +80,7 @@ impl Okx {
             .iter()
             .any(|interest| interest.key.as_ref() == key)
             .then(|| {
-                self.refused_public_topics.insert(key);
+                self.refused_public_topics.insert(key, id.to_owned());
                 MissingTopic::Retired
             })
     }
@@ -116,7 +116,7 @@ impl Okx {
         let mut values = Vec::new();
         let mut add = |topic: Topic<'_>| {
             let key = interest_key(&topic);
-            if channel != PUBLIC || !self.refused_public_topics.contains(&key) {
+            if channel != PUBLIC || !self.refused_public_topics.contains_key(&key) {
                 values.push(Interest::from_wire_args(key));
             }
         };

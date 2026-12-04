@@ -111,11 +111,17 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 
 A public `success:false` frame whose `ret_msg` reads `handler not found, topic:<topic>`
 (an expired dated contract's ticker still in the catalogue, TEALSTREET-NEXT-EW1)
-retires each named topic the feed currently wants: it is unsubscribed, never
+retires each named topic the feed currently wants: it is unsubscribed, not
 replayed on that category's reconnects, and reported once as a warning. A repeat
 refusal of a retired topic is not reported. A refusal naming no wanted topic stays
-an error. The market itself leaves on the next market refresh, which replaces the
-catalogue.
+an error.
+
+A retired topic lasts as long as the catalogue keeps its market. When a completed
+market refresh drops the market, its retired topics go with it, so a later
+refresh that lists it again (a relisted perpetual) subscribes afresh. While it
+stays listed, its retired topics stay retired rather than being refused again on
+each refresh. The retired set is therefore bounded by the current catalogue's
+topics.
 
 ## Balance between wallet events
 

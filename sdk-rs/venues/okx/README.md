@@ -6,13 +6,19 @@ Native public WS `60018` refusals retire only an exact currently desired topic,
 bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
 exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
 `<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
-from reconnect replay for this engine's lifetime and reported once, as a
-warning; a repeat refusal of it (a reconnect race, the unsubscribe's own
-refusal) is not reported again. Retirement refreshes instruments at most once a
-minute. A complete refreshed catalogue drops instruments OKX no longer lists
-unless the account holds a position or order in them; a partial one only adds
-and updates. Private/business errors, unbound refusals and other public topics
-are unchanged, and stay errors.
+from reconnect replay and reported once, as a warning; a repeat refusal of it
+(a reconnect race, the unsubscribe's own refusal) is not reported again.
+Retirement refreshes instruments at most once a minute. A complete refreshed
+catalogue drops instruments OKX no longer lists unless the account holds a
+position or order in them; a partial one only adds and updates.
+
+A retired topic lasts as long as the catalogue keeps its instrument (or, for
+`index-tickers`, a market on that underlying). When a catalogue drops the
+instrument, its retired topics go with it, so a later catalogue that lists it
+again subscribes every channel afresh. While it stays listed, its retired topics
+stay retired rather than being refused again on each refresh. The retired set is
+therefore bounded by the current catalogue's topics. Private/business errors,
+unbound refusals and other public topics are unchanged, and stay errors.
 
 ## Historical fill fees
 

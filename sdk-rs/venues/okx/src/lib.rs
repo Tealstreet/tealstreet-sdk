@@ -137,8 +137,9 @@ pub struct Okx {
     history: history::HistoryState,
     closed: closed::ClosedState,
     connections: [Connection; 3],
-    /// Exact missing public topics stay retired across socket reconnections.
-    refused_public_topics: HashSet<String>,
+    /// Exact missing public topics stay retired across socket reconnections
+    /// while the catalogue keeps their instrument: interest key to the `instId`.
+    refused_public_topics: HashMap<String, String>,
     /// When a retired topic last asked for a catalogue refresh.
     retired_refresh_at: Option<f64>,
     books: HashMap<String, BookState>,
@@ -264,7 +265,7 @@ impl Okx {
             ticker_refresh_pending: false,
             live_tickers: Default::default(),
             skipped_instruments: HashSet::new(),
-            refused_public_topics: HashSet::new(),
+            refused_public_topics: HashMap::new(),
             retired_refresh_at: None,
             skipping_instruments: HashSet::new(),
             catalogue_partial: false,
@@ -1691,6 +1692,12 @@ impl Venue for Okx {
                             .push(market.id.clone());
                     }
                 }
+                // A dropped instrument takes its retired topics with it, so a
+                // relisting subscribes afresh; a still-listed one stays retired.
+                let underlying_products = &self.underlying_products;
+                self.refused_public_topics.retain(|_, id| {
+                    cx.store.market_by_id(id).is_some() || underlying_products.contains_key(id)
+                });
                 let authenticated = match self.finish_eea_config(cx) {
                     Some(Ok(())) => true,
                     Some(Err(())) => break 'settle,

@@ -236,7 +236,8 @@ struct Connection {
     /// Reference values established by this socket's ticker snapshot lineage.
     ticker_references: HashMap<String, [Option<f64>; 3]>,
     /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
-    /// dated contract): never replayed on this feed's reconnects.
+    /// dated contract): not replayed on this feed's reconnects while the
+    /// catalogue keeps their market.
     refused_topics: HashSet<String>,
 }
 

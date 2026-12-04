@@ -1,10 +1,11 @@
 //! A topic Bybit no longer knows (an expired dated contract still in the
-//! catalogue) is retired on its refusal: reported once as a warning and never
-//! replayed on reconnect (TEALSTREET-NEXT-EW1).
+//! catalogue) is retired on its refusal: reported once as a warning and not
+//! replayed on reconnect while the catalogue keeps the market
+//! (TEALSTREET-NEXT-EW1).
 mod support;
 
 use safe_cex_engine::log::code;
-use safe_cex_engine::{Event, Level, Notice};
+use safe_cex_engine::{Command, Event, Level, Notice, VenueAction};
 use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
 
 const PUBLIC: &str = "/v5/public/linear";
@@ -113,4 +114,67 @@ fn a_refusal_naming_no_desired_topic_is_still_an_error() {
         assert_eq!(reported[0].0, Level::Error, "{message}");
         assert!(subscribes(&reconnect(&mut h), &format!("tickers.{DATED}")));
     }
+}
+
+/// The catalogue rows with the dated contract listed or dropped.
+fn catalogue(listed: bool) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(INSTRUMENTS).unwrap();
+    let list = body["result"]["list"].as_array_mut().unwrap();
+    if listed {
+        list[1]["symbol"] = DATED.into();
+    } else {
+        list.truncate(1);
+    }
+    body.to_string()
+}
+
+/// Complete a market refresh and return what it sent on the public socket.
+fn refresh(h: &mut Harness, command: u32, listed: bool) -> Vec<String> {
+    let sent = h.sent_on(PUBLIC).len();
+    h.command(Command::Venue {
+        command,
+        action: VenueAction::RefreshMarkets,
+    });
+    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond("/v5/market/instruments-info", 200, &catalogue(listed));
+    assert!(h.result(command).unwrap().is_ok());
+    h.flush_subscriptions();
+    h.sent_on(PUBLIC)[sent..].to_vec()
+}
+
+#[test]
+fn a_relisted_contract_subscribes_again_after_its_refusal() {
+    let ticker = format!("tickers.{DATED}");
+    // The control never sees a refusal; both must recover identically.
+    for refused in [false, true] {
+        let mut h = subscribed();
+        if refused {
+            h.message(PUBLIC, &refusal("subscribe", &ticker));
+            h.flush_subscriptions();
+            assert!(!subscribes(&reconnect(&mut h), &ticker));
+        }
+        let removal = refresh(&mut h, 40, false);
+        assert!(h.engine.store().market(DATED).is_none());
+        assert!(!subscribes(&removal, &ticker), "{refused}: {removal:?}");
+        let relisting = refresh(&mut h, 41, true);
+        assert!(subscribes(&relisting, &ticker), "{refused}: {relisting:?}");
+        let replay = reconnect(&mut h);
+        assert!(subscribes(&replay, &ticker), "{refused}: {replay:?}");
+    }
+}
+
+#[test]
+fn a_refresh_still_listing_a_refused_contract_keeps_it_retired() {
+    let mut h = subscribed();
+    let ticker = format!("tickers.{DATED}");
+    h.message(PUBLIC, &refusal("subscribe", &ticker));
+    h.flush_subscriptions();
+    let notices = h.notices.len();
+    let refreshed = refresh(&mut h, 40, true);
+    assert!(h.engine.store().market(DATED).is_some());
+    assert!(!subscribes(&refreshed, &ticker), "{refreshed:?}");
+    let replay = reconnect(&mut h);
+    assert!(!subscribes(&replay, &ticker), "{replay:?}");
+    assert!(subscribes(&replay, "tickers.BTCUSDT"), "{replay:?}");
+    assert!(rejections(&h, notices).is_empty());
 }
