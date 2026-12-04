@@ -1610,3 +1610,62 @@ fn total_and_pnl_cover_the_same_rows_with_options_and_inverse_open() {
         "{balance:?}"
     );
 }
+
+/// An inverse frame between a refused auth and its clock read's answer selects
+/// inverse; the verified read still belongs to the private socket's primary
+/// category, so the refused re-auth on Bybit's clock is the key's refusal.
+#[test]
+fn a_clock_read_settled_after_other_product_traffic_verifies_the_private_auth() {
+    use safe_cex_engine::log::{Level, code};
+    const REFUSED: &str = r#"{"success":false,"ret_msg":"Params Error","op":"auth"}"#;
+    let events = |h: &Harness, wanted: &str| {
+        h.notices
+            .iter()
+            .filter_map(|notice| match notice {
+                safe_cex_engine::Notice::Event(event) if event.code == wanted => {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut h = ready(true);
+    let mut refused = h.socket("/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: refused,
+        code: 1006,
+    });
+    for attempt in 1..=2 {
+        for _ in 0..60 {
+            if h.socket("/private") != Some(refused) {
+                break;
+            }
+            h.advance(1_000.0);
+        }
+        refused = h.socket("/private").unwrap();
+        h.event(Event::WsOpened { socket: refused });
+        h.message("/private", REFUSED);
+        if attempt == 2 {
+            break;
+        }
+        assert!(events(&h, code::AUTH_REJECTED).is_empty());
+        let read = h.take("/v5/market/time");
+        h.message(
+            "public/inverse",
+            r#"{"topic":"tickers.BTCUSD","type":"delta","data":{"symbol":"BTCUSD","lastPrice":"70001"}}"#,
+        );
+        h.reply(
+            read.id,
+            200,
+            &format!(
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"timeSecond":"{}"}},"retExtInfo":{{}},"time":{}}}"#,
+                (h.now / 1000.0).floor(),
+                h.now
+            ),
+        );
+    }
+    let rejected = events(&h, code::AUTH_REJECTED);
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].level, Level::Error);
+    assert_eq!(events(&h, code::STREAM_UNAVAILABLE).len(), 1);
+}

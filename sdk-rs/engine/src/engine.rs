@@ -6070,6 +6070,16 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
+    /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
+    pub fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        self.venue.order_minimum(market, kind)
+    }
+
     /// Whether the venue start boundary has already run.
     pub fn has_started(&self) -> bool {
         self.started

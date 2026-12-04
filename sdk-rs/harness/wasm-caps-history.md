@@ -3187,6 +3187,38 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
 
+## 2026-12-01 — #3882 venue order minimum on the algo store raises the asterdex cap
+
+#3882 lends each venue's `order_minimum` to the TWAP start gate through
+`Engine::order_minimum`. At PR head `1613c9371fa`, Rust SDK run 46531840127 fails
+`wasm family (asterdex)` (job 142248562878) and the asterdex replay measurement:
+`venue wasm 2470720 exceeds 2469888 bytes`. `combined consumers` passes, and every
+other family fits. Rule 17 gives ceil((2470720 + 10 KiB) / 1 KiB) KiB = 2481152.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2470720 | 2469888 | 2481152 |
+
+## 2026-12-04 — #3882 raises caps at 3d3db067
+
+order-minimum follow-ups (#3882) At #3882 head `3d3db067`, Rust SDK run 47260883655 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18704163 (job 144800271378) | 18703360 | 18714624 |
+| bitget | 3070909 (job 144800272211) | 3068928 | 3081216 |
+
+## 2026-12-04 — #3882 raises caps at ab35c768
+
+order-minimum-follow-ups (#3882) At #3882 head `ab35c768`, Rust SDK run 47280186136 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18720252 (job 144864258546) | 18719744 | 18731008 |
+| lighter | 2519299 (job 144864259192) | 2518016 | 2530304 |
+
 ## 2026-12-03 — #4068 raises the combined cap for positions completeness
 
 At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures
