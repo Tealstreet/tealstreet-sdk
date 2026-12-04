@@ -1623,3 +1623,5 @@ Expired action fences end the activity through a read-only observation; they
 never resume a command or weaken the trading fence.
 Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
 connected clients; `algo:orders` associates acknowledged TWAP slice identities.
+
+Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.

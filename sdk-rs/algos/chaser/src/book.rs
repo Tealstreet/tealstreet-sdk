@@ -317,6 +317,7 @@ impl ChaserBook {
             self.cx.now_ms(),
         ));
         self.chases.borrow_mut().push(chase.clone());
+        #[cfg(not(target_arch = "wasm32"))]
         self.cx.port.emit(
             "algo:start",
             serde_json::to_string(&chase.active()).expect("chaser row serializes"),
@@ -348,6 +349,7 @@ impl ChaserBook {
     }
 
     /// Measured placement-unit progress for a Live Activity reader.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn live_activity_rows(&self) -> Vec<serde_json::Value> {
         self.chases
             .borrow()

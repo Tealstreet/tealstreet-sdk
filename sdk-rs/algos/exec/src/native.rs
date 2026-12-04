@@ -82,6 +82,7 @@ impl ExecFactory {
         }
         let guard = nuke::NukeGuard(self.nuking.clone());
         let adapter = Adapter {
+            #[cfg(not(target_arch = "wasm32"))]
             activity_prefix: activity_prefix(cx),
             cx: cx.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +134,7 @@ impl ExecFactory {
         let payload: Value = serde_json::from_str(data).map_err(|_| "Invalid command payload.")?;
         let exec = Rc::new(RefCell::new(Exec::default()));
         let mut host = Adapter {
+            #[cfg(not(target_arch = "wasm32"))]
             activity_prefix: activity_prefix(account_cx),
             cx: AlgoCx::new(command_port, account_cx.scope.clone()),
             action_fence: Some(action_fence),
@@ -173,6 +175,7 @@ impl AlgoFactory for ExecFactory {
         let payload: Value = serde_json::from_str(data).map_err(|_| "Invalid command payload.")?;
         let exec = Rc::new(RefCell::new(Exec::default()));
         let mut host = Adapter {
+            #[cfg(not(target_arch = "wasm32"))]
             activity_prefix: activity_prefix(cx),
             cx: cx.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +196,7 @@ impl AlgoFactory for ExecFactory {
 #[derive(Clone)]
 struct Adapter {
     cx: AlgoCx,
+    #[cfg(not(target_arch = "wasm32"))]
     activity_prefix: String,
     #[cfg(not(target_arch = "wasm32"))]
     action_fence: Option<ActionFence>,
@@ -220,6 +224,7 @@ impl Adapter {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn activity_prefix(cx: &AlgoCx) -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     format!(
@@ -230,6 +235,7 @@ fn activity_prefix(cx: &AlgoCx) -> String {
 }
 
 impl Host for Adapter {
+    #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, state: Value) {
         let side = state["currentStepSide"]
             .as_str()
@@ -361,6 +367,7 @@ impl Host for Adapter {
             let reservation = reservation;
             let nuke_guard = nuke_guard;
             if adapter.cx.scope.is_disposed() {
+                #[cfg(not(target_arch = "wasm32"))]
                 exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
@@ -408,6 +415,7 @@ impl Host for Adapter {
             if !adapter.cx.scope.is_disposed() {
                 exec.borrow_mut().complete(token, result, &mut adapter);
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
                 exec.borrow_mut().abandon_activity(&mut adapter);
             }
         });
