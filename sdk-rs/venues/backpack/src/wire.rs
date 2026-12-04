@@ -405,6 +405,8 @@ impl OrderRow<'_> {
 }
 #[derive(Deserialize)]
 pub struct OrderEvent<'a> {
+    #[serde(rename = "R", default, borrow)]
+    pub expiry_reason: Str<'a>,
     #[serde(borrow)]
     pub e: Str<'a>,
     #[serde(borrow)]

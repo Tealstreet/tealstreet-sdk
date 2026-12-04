@@ -245,6 +245,8 @@ const REDUCE_ONLY_MESSAGE: &str = "No open positions to close.";
 /// Only the exact captured pair: HTTP 200 with string `code` 300009 and exactly this
 /// `msg`. Anything else, including another message under 300009, keeps its classification.
 /// The TS reference shows KuCoin's own `msg`; here it stays in `venue_message`, as for WOO (#3920).
+// 300009: current position size is zero; exact captured wording retained.
+// https://www.kucoin.com/docs-new/error-code/futures
 fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -252,8 +254,13 @@ fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
         msg: String,
     }
     let refusal = serde_json::from_str::<Refusal>(body).ok()?;
-    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE)
-        .then(|| VenueError::reduce_only_refused(refusal.msg).venue_code(REDUCE_ONLY_CODE))
+    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE).then(
+        || {
+            VenueError::reduce_only_refused(refusal.msg)
+                .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+                .venue_code(REDUCE_ONLY_CODE)
+        },
+    )
 }
 
 fn advanced(kind: OrderType) -> bool {
@@ -1602,5 +1609,23 @@ impl Kucoin {
         self.trading.active = false;
         self.trading.queue.push_front(request.command);
         self.trading.timer = Some(cx.set_timer(delay));
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":"300009","msg":"No open positions to close."}"#,
+        };
+        let error = reduce_only_refusal(response.status, response.body).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
     }
 }

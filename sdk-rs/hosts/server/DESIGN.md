@@ -1606,3 +1606,42 @@ unchanged. All private section payloads/string references and their relative ord
 remain original; source ticker observations are remapped, never replaced with a
 receipt timestamp. Unreadable financial state uses the existing resnapshot path
 instead of guessing which ticker rows can be removed. No wire or input limit changes.
+
+### Algo Live Activity reads (TEAL-322)
+
+The same `/proof/live-activity/position` route accepts `kind: "algo"`, `jobId`
+and `algoType` (`twap`, `chaser`, `exec`). It resolves one unambiguous hosted
+account label under the user and venue, including COSIGNED accounts. Reads
+return `{status:"algo",algo:{jobId,algoType,symbol,side,status,target,filled,
+averagePrice,endsAt,updatedAt}}` or `unavailable`; they never restore or run a job.
+The account actor retains bounded recent job snapshots for the gateway after
+completion. TWAP/chaser progress uses measured fills; submitted slices do not count.
+Every EXEC instead reports `completedSteps`, `totalSteps`, `currentStepSymbol`
+and `currentStepSide`, including parallel, zero-step and non-order commands.
+The registration symbol stays `EXEC` while the current command's market changes.
+Expired action fences end the activity through a read-only observation; they
+never resume a command or weaken the trading fence.
+Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
+connected clients; `algo:orders` associates acknowledged TWAP slice identities.
+
+Only a completion event reports `completed`, `stopped` or `failed`, and no later
+snapshot replaces those. Terminal `unknown` (with null `endsAt`) marks a TWAP
+halted by a typed `twap:outcome`, which no later snapshot revives; a running job
+missing from the account's complete chaser/TWAP lists, which may run again if a
+restore lists it; a chase whose `isStopped` is set while its cancel settles; and
+any non-terminal row when its algo host stops, whether by dispose, feed end or
+router fence. Once the host stops, later progress or listings cannot make a row
+live again; completions emitted while it settles still refine them.
+
+Each job's order journal is bounded: at most 64 unmeasured owned ids and 1024
+held (measured) orders. Overflow drops the id and withholds `averagePrice`, leaving
+measured fills as a lower bound. A held order retires into cumulative totals once
+the venue closes it, or once it has left both the book and its job's current ids. The
+last 256 retired ids are remembered so a re-listed one is never counted twice.
+A filled order that ends before its executions arrive waits, up to 64 per job,
+for them to price it; overflow folds the oldest in unpriced. The account keeps
+at most 8192 executions from every batch, rejoins included: unmatched ones are
+evicted first, and tracked evidence over half that budget is dropped and marks
+its jobs incomplete. A completion confirming the measured quantity keeps its average.
+
+Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.
