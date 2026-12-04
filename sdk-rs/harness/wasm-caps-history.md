@@ -3356,3 +3356,18 @@ Master already sat 1654 B under the cap, short of the 10 KiB reserve, so the gro
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitunix | 2236987 (job 144904697261) | 2236416 | 2247680 |
+
+## 2026-12-04 — #3870 raises caps at b597ef66
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of e2979bc4. At #3870 head `b597ef66`, Rust SDK run 47303730061 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +13670 B (master 18745975 B), kucoin +5938 B (master 2107121 B), okx +2017 B (master 2347550 B).
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and the okx, kucoin, blofin, weex and bitunix venue crates.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18759645 (job 144942146807) | 18749440 | 18769920 |
+| kucoin | 2113059 (job 144942147435) | 2110464 | 2123776 |
+| okx | 2349567 (job 144942147522) | 2348032 | 2360320 |
