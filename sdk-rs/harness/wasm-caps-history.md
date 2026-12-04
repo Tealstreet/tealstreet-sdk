@@ -3949,3 +3949,16 @@ Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18964400 (job 145245513307) | 18954240 | 18974720 |
+
+## 2026-12-04 — #4068 position completeness composed with Aster cascade
+
+CI [47402124427](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47402124427/job/145284140680)
+at `ad3d737eac5acb47fd9ccc52d6ebc50b43463e09` measured optimized combined web
+and Node modules at 19,014,244 bytes (SHA256
+`f9a7eaa0322b7d862037285eeee492e68cc8c13cad75a5e02c0e285253e78a60`).
+All 52 combined-consumer tests passed before the byte ceiling failed.
+Completeness composed with master's AsterDEX cascade adds 21,325 bytes over
+the previous 18,992,919-byte GRVT composition and exceeds the retained
+19,003,392-byte ceiling by 10,852 bytes. Rule 17 restores the 10 KiB reserve,
+rounded up to KiB: 19,024,896 bytes, leaving 10,652 bytes above this measurement.
+Family ceilings and build flags remain unchanged.
