@@ -15,3 +15,7 @@ move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-ackn
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
 diagnostics. They add no pagination, retry or write authority.
+
+Balance between wallet events (Bybit never pushes wallet/position on mark moves): 5 s
+wallet+position reads while open, mark-anchored live PnL, `total` against the PnL each
+wallet saw, `free` moved only by marks. See [`sdk-rs/venues/bybit/README.md`](README.md#balance-between-wallet-events).

@@ -12,10 +12,12 @@ import { venueOf } from './venues.mjs';
 const { values } = parseArgs({ options: {
   out: { type: 'string' },
   venue: { type: 'string', default: 'okx' },
+  'legs-only': { type: 'boolean', default: false },
 } });
 venueOf(values.venue);
 if (!['okx', 'okxeu', 'okxdemo', 'okxeudemo'].includes(values.venue)) throw new Error('Expected an OKX venue');
-const out = values.out ?? `sdk-rs/harness/tapes/${values.venue}-private.jsonl`;
+const legsOnly = values['legs-only'];
+const out = values.out ?? `sdk-rs/harness/tapes/${values.venue}${legsOnly ? '-legs' : ''}-private.jsonl`;
 const eea = values.venue.startsWith('okxeu');
 const demo = values.venue.endsWith('demo');
 const REST = eea ? 'https://eea.okx.com' : demo ? 'https://openapi.okx.com' : 'https://www.okx.com';
@@ -125,6 +127,80 @@ const oco = algo({ algoId: '201', ordType: 'oco', tpTriggerPx: '3200', slTrigger
 const stop = algo({ algoId: '202', slTriggerPx: '2850' });
 const trigger = algo({ algoId: '203', ordType: 'trigger', side: 'buy', reduceOnly: 'false', triggerPx: '3100', triggerPxType: 'last', ordPx: '-1' });
 const trailing = algo({ algoId: '204', ordType: 'move_order_stop', callbackSpread: '100', moveTriggerPx: '100' });
+
+if (legsOnly) {
+  // TEAL-231: joining a lone full-position TP to the held full SL, and deleting one
+  // leg of the result, both go through amend-algos, whose ack moves no row. The
+  // private socket stays silent, so only the census each ack asks for (250 ms, then
+  // 2 s) moves the legs: without the join's census the SL cancel would not be a leg
+  // deletion, and without the deletion's census the SL would stay. The TS reference
+  // never joined or deleted a leg (AGT-68/AGT-98), so Rust replays alone.
+  const held = algo({ instId: BTC, algoId: '501', algoClOrdId: '', sz: '', closeFraction: '1', lever: '10', ccy: 'USDT', last: '40000', slTriggerPx: '36000' });
+  const joined = { ...held, ordType: 'oco', tpTriggerPx: '42000', tpTriggerPxType: 'last', uTime: '1760880001000' };
+  const kept = { ...joined, ordType: 'conditional', slTriggerPx: '', slOrdPx: '', uTime: '1760880002000' };
+  const legsCensus = (rows, metadata) => {
+    http('GET', '/api/v5/trade/orders-pending?instType=SWAP', [], undefined, metadata);
+    for (const kind of ['oco', 'conditional', 'trigger', 'move_order_stop'])
+      http('GET', `/api/v5/trade/orders-algo-pending?instType=SWAP&ordType=${kind}`, rows.filter((row) => row.ordType === kind), undefined, metadata);
+  };
+  legsCensus([held]);
+  ws('private', { event: 'login', code: '0', msg: '' });
+  ws('business', { event: 'login', code: '0', msg: '' });
+  let stage = command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'take_profit_market', side: 'sell', amount: 0, price: 42000 }] });
+  http('POST', '/api/v5/trade/amend-algos', [{ algoId: '501', algoClOrdId: '', sCode: '0', sMsg: '' }],
+    { instId: BTC, algoId: '501', cxlOnFail: false, newTpTriggerPx: '42000', newTpOrdPx: '-1', newTpTriggerPxType: 'last' });
+  legsCensus([joined], { afterCommand: stage });
+  clock += 2400;
+  stage = command({ op: 'cancelOrders', ids: ['501_sl'] });
+  http('POST', '/api/v5/trade/amend-algos', [{ algoId: '501', algoClOrdId: '', sCode: '0', sMsg: '' }],
+    { instId: BTC, algoId: '501', cxlOnFail: false, newSlTriggerPx: '0', newSlOrdPx: '0' });
+  legsCensus([kept], { afterCommand: stage });
+  records.push({ t: clock += 2400, type: 'wait' });
+  records[0].oracle = 'rust-only';
+  // Balance, positions and settings are the shared startup seed's; only the TP leg
+  // stays, and only because both censuses landed.
+  const long = (symbol, entryPrice, contracts, notional, leverage, unrealizedPnl) => ({
+    symbol, side: 'long', entryPrice, contracts, notional, leverage, unrealizedPnl, realizedPnl: null,
+    liquidationPrice: symbol === 'ETHUSDC' ? 2000 : 30000, marginType: 'cross', positionMode: 'oneway', marginSize: null,
+  });
+  records[0].expected = {
+    commands: [{ ok: ['501'] }, { ok: [] }],
+    account: {
+      hedged: false,
+      balance: {
+        currencies: {
+          USDT: { free: 3800, used: 200, total: 3950, upnl: 50 },
+          USDC: { free: 850, used: 150, total: 900, upnl: 100 },
+          BTC: { free: 0.99875, used: 0.00125, total: 0.9996794871794872, upnl: 0.0003205128205128205 },
+        },
+        free: 44600, total: 44837.18, upnl: 162.82, used: 400,
+      },
+      orders: [{
+        id: '501_tp', clientOrderId: null, symbol: 'BTCUSDT', status: 'open', type: 'take_profit_market', side: 'sell',
+        price: 42000, takeProfit: null, stopLoss: null, conditionalOrderPrice: null, parentId: null,
+        amount: 0, filled: 0, remaining: 0, reduceOnly: true, close: false,
+        trigger: 'last_price', takeProfitTrigger: 'last_price', stopLossTrigger: null, rejectReason: null,
+      }],
+      positions: [
+        long('BTCUSD', 39000, 0.0125, 500, 10, 12.8),
+        long('BTCUSDT', 39000, 0.05, 2000, 10, 50),
+        long('ETHUSDC', 2900, 1, 3000, 20, 100),
+      ],
+      flatPositionPnl: [],
+      settings: [
+        { symbol: 'BTCUSD', marginType: 'cross', leverage: 10 },
+        { symbol: 'BTCUSDT', marginType: 'cross', leverage: 10 },
+        { symbol: 'ETHUSDC', marginType: 'cross', leverage: 20 },
+      ],
+      fills: [],
+    },
+  };
+  records.sort((a, b) => a.t - b.t);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, `${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  console.log(JSON.stringify({ out, venue: values.venue, records: records.length }));
+  process.exit(0);
+}
 const inverseOrder = order({ instId: INVERSE, ordId: 'inverse-101', clOrdId: 'inverse101', sz: '4', accFillSz: '1', px: '40000', avgPx: '40000', ccy: 'BTC' });
 const xperpOrder = order({ instType: 'FUTURES', instId: XPERP, ordId: 'xperp-101', clOrdId: 'xperp101', sz: '10', accFillSz: '2', px: '40000', avgPx: '40000', ccy: 'USD' });
 const productOrders = [inverseOrder, ...(eea ? [xperpOrder] : [])];

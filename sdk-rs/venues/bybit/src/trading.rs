@@ -518,29 +518,36 @@ impl BybitLinear {
     fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, String>> {
         Some(match command {
             Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders),
+            // A row a snapshot dropped may still rest: its kept copy names its symbol
+            // (AGT-394, TEAL-289).
             Command::CancelOrders { ids, .. } => ids
                 .iter()
                 .map(|id| {
-                    cx.store.order(id).cloned().ok_or_else(|| {
-                        format!("Order {id} not found; cancellation requires its symbol")
-                    })
+                    cx.store
+                        .order(id)
+                        .or_else(|| cx.store.lost_order(id))
+                        .cloned()
+                        .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders)),
             // An algo's own lost order is still cancelled by its id and symbol. Any other
-            // caller's rowless id needs its row: 110001 on the wrong symbol would read as
-            // cancelled while the order rests on its real one (TEAL-25).
+            // caller's rowless id needs its row or kept copy: 110001 on the wrong symbol
+            // would read as cancelled while the order rests on its real one (TEAL-25).
             Command::CancelOrdersWithSymbols {
                 orders, own_orders, ..
             } => orders
                 .iter()
-                .map(|named| match cx.store.order(&named.id) {
-                    Some(order) => Ok(order.clone()),
-                    None if *own_orders => Ok(named.limit_stand_in()),
-                    None => Err(format!(
-                        "Order {} not found; cancellation requires its row",
-                        named.id
-                    )),
+                .map(|named| {
+                    match cx
+                        .store
+                        .order(&named.id)
+                        .or_else(|| cx.store.lost_order(&named.id))
+                    {
+                        Some(order) => Ok(order.clone()),
+                        None if *own_orders => Ok(named.limit_stand_in()),
+                        None => Err(unreconciled_cancel(cx.store, &named.id)),
+                    }
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders)),
@@ -1848,6 +1855,41 @@ fn plan_leverage(
     ))
 }
 
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
+
+/// Bybit answered these orders absent: their kept copies end, with each one's attached
+/// legs' copies, proven by the derived id and its parent. A listed row stays for the read.
+fn forget_lost_trees(cx: &mut Cx<'_, Pending>, ids: &[&str]) {
+    for id in ids {
+        let legs = [
+            format!("{id}{STOP_LOSS_SUFFIX}"),
+            format!("{id}{TAKE_PROFIT_SUFFIX}"),
+        ];
+        let kept_legs: Vec<&str> = legs
+            .iter()
+            .map(String::as_str)
+            .filter(|leg| {
+                cx.store
+                    .lost_order(leg)
+                    .is_some_and(|o| o.parent_id.as_deref() == Some(*id))
+            })
+            .collect();
+        cx.store.forget_lost_orders(&[id]);
+        cx.store.forget_lost_orders(&kept_legs);
+    }
+}
+
 /// Mark accepted cancels; an order that already finished keeps its status.
 fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
     if retire {
@@ -1867,6 +1909,8 @@ fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
             format!("{id}{STOP_LOSS_SUFFIX}"),
             format!("{id}{TAKE_PROFIT_SUFFIX}"),
         ] {
+            // A dropped row's kept copy has no row to end: the venue's answer ends it.
+            cx.store.forget_lost_orders(&[id.as_str()]);
             if cx
                 .store
                 .order(&id)

@@ -36,6 +36,15 @@ The five exact top-level Sentry `tags.passphrase_*` shape fields retain only
 master's closed string formats (length, boolean, autofill and entry mode).
 The exact `key_check_path` and `signing_mode` tags likewise retain only the
 existing add/engine/hosted and local/hosted_cosign/hosted_delegated enums.
+The exact top-level `sign_refusal_source`, `sign_refusal_reason` and `sign_kind`
+tags keep only NX's hosted-sign telemetry literals: source `host`/`page`, kind
+`ws-auth`/`rest`/`other`, and reasons `no_account`, `undeliverable`,
+`unsupported_type`, `delegated`, `stale_registration`, `engine_disposed`, `no_key`,
+`sign_failed`, `page_sign_slow`, `worker_sign_slow`, `other` (the producer fallback).
+Only a complete top-level three-part `fingerprint` with family `hosted-sign-slow`
+or `hosted-sign-refused`, one of those sources and one of those reasons is exempt
+from credential header/value-pair detection. All parts still cross text, value-shape
+and parser-provenance scrubbing; other arrays retain credential-pair detection.
 Nested copies, alternate spellings and credential-shaped values remain redacted.
 Encoded aliases cannot overwrite an exact safe tag. Structured Sentry
 `contexts.request.url` keeps master's query-free request-location projection.

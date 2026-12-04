@@ -2,6 +2,7 @@
 // @vitest-environment node
 import type { Transport, VenueErrorDetail, WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
+import type { CancelTelemetry } from '../../telemetry';
 import type { ExchangeName, ExchangeOptions } from '../../types';
 
 import { afterEach, expect, it, vi } from 'vitest';
@@ -11,7 +12,7 @@ import { isErrorReported, markErrorReported, serializeCommandError } from '../..
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { setTelemetrySink } from '../../telemetry';
+import { createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType } from '../../types';
 import { consumerFrame } from '../cutover/consumerFrame';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
@@ -43,7 +44,7 @@ afterEach(() => {
   setTelemetrySink({});
 });
 
-async function fixture(name: ExchangeName = 'bybit', options: Partial<ExchangeOptions> = {}) {
+async function fixture(name: ExchangeName = 'bybit', options: Partial<ExchangeOptions> = {}, allowHttp = false) {
   vi.useFakeTimers();
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'trace').mockImplementation(() => {});
@@ -53,6 +54,7 @@ async function fixture(name: ExchangeName = 'bybit', options: Partial<ExchangeOp
   let inbound: Action[] = [];
   let socket!: Parameters<Transport['connect']>[1];
   const commands: NativeCommand[] = [];
+  const requests: Parameters<Transport['request']>[0][] = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
     capabilities: () => engineCapabilities(name),
@@ -90,7 +92,9 @@ async function fixture(name: ExchangeName = 'bybit', options: Partial<ExchangeOp
       socket = callbacks;
       return { send() {}, close() {} };
     },
-    async request() {
+    async request(packet) {
+      requests.push(packet);
+      if (allowHttp) return new Promise<never>(() => {});
       throw new Error('Controlled ABI must not perform HTTP');
     },
     setTimeout,
@@ -116,6 +120,7 @@ async function fixture(name: ExchangeName = 'bybit', options: Partial<ExchangeOp
     errors,
     logs,
     commands,
+    requests,
     onCommand: (next: typeof handler) => {
       handler = next;
     },
@@ -144,6 +149,122 @@ it('reports pure native DoneErr once and preserves the original host rejection a
   expect(r.errors).toHaveBeenCalledTimes(1);
   expect(serializeCommandError(error)).toMatchObject({ message: 'venue rejected', errorReported: true, commandId: 1 });
 });
+
+it.each(['same-order', 'another-order'])(
+  'correlates overlapping cancel batches to their own engine command (ordinary target %s)',
+  async (ordinaryId) => {
+    const r = await fixture();
+    const captureException = vi.fn();
+    const cleanupTelemetry = createCancelTelemetry();
+    const ordinaryTelemetry = createCancelTelemetry();
+    setTelemetrySink({ captureException });
+    r.onCommand(() => []);
+    const target = {
+      ...order,
+      id: 'same-order',
+      status: OrderStatus.Open,
+      filled: 0,
+      remaining: 1,
+      reduceOnly: false,
+      lastUpdate: 0,
+    };
+    const cleanup = r.exchange.cancelOrders([target], cleanupTelemetry).catch((error: unknown) => error);
+    const ordinary = r.exchange
+      .cancelOrders([{ ...target, id: ordinaryId }], ordinaryTelemetry)
+      .catch((error: unknown) => error);
+    const commands = r.commands.filter(({ op }) => op === 'cancelOrders');
+    expect(commands).toHaveLength(2);
+    const [cleanupCommand, ordinaryCommand] = commands;
+    expect(cleanupCommand.command).not.toBe(ordinaryCommand.command);
+    expect(captureException).not.toHaveBeenCalled();
+    const detail: VenueErrorDetail = { message: 'order already gone', kind: 'rejected', outcome: 'notSent' };
+
+    r.deliver([{ op: 'done', command: ordinaryCommand.command, error: detail.message, detail }]);
+    const ordinaryError = await ordinary;
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException.mock.calls[0][1].engine).toEqual({
+      instanceId: r.exchange.engineInstanceId,
+      commandId: ordinaryCommand.command,
+      requestId: ordinaryTelemetry.requestId,
+    });
+    expect(captureException.mock.calls[0][1].engine.requestId).not.toBe(cleanupTelemetry.requestId);
+    expect(ordinaryError).toMatchObject({ commandId: ordinaryCommand.command, outcome: 'notSent' });
+
+    r.deliver([{ op: 'done', command: cleanupCommand.command, error: detail.message, detail }]);
+    const cleanupError = await cleanup;
+    expect(captureException).toHaveBeenCalledTimes(2);
+    expect(captureException.mock.calls[1][1].engine).toEqual({
+      instanceId: r.exchange.engineInstanceId,
+      commandId: cleanupCommand.command,
+      requestId: cleanupTelemetry.requestId,
+    });
+    expect(cleanupError).toMatchObject({ commandId: cleanupCommand.command, outcome: 'notSent' });
+  },
+);
+
+it('uses the caller-known request identity for synchronous refusal without changing native payloads', async () => {
+  const r = await fixture();
+  const telemetry = createCancelTelemetry();
+  const captureException = vi.fn();
+  setTelemetrySink({ captureException });
+  r.onCommand(({ command }) => {
+    return [{ op: 'done', command, error: 'venue refused' }];
+  });
+  const error = await r.exchange.cancelOrders([], telemetry).catch((error: unknown) => error);
+  expect(error).toMatchObject({ message: 'venue refused', commandId: 1 });
+  expect(captureException).toHaveBeenCalledTimes(1);
+  expect(captureException.mock.calls[0][1].engine).toEqual({
+    instanceId: r.exchange.engineInstanceId,
+    commandId: 1,
+    requestId: telemetry.requestId,
+  });
+  expect(r.commands.find(({ op }) => op === 'cancelOrders')).toEqual({ op: 'cancelOrders', orders: [], ids: [], command: 1, timeoutMs: 120000 });
+  expect(captureException.mock.calls[0][1].extra).not.toHaveProperty('cancelRequestId');
+  expect(captureException.mock.calls[0][1].tags).not.toHaveProperty('cancelRequestId');
+});
+
+it.each(['none', 'token', 'throws', 'blocks', 'reenters'] as const)(
+  'preserves a pending cancel with telemetry input: %s',
+  async (behavior) => {
+    const r = await fixture('bybit', {}, true);
+    const callback = vi.fn(() => {
+      if (behavior === 'throws') throw new Error('telemetry failed');
+      if (behavior === 'blocks') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+      if (behavior === 'reenters') {
+        void r.exchange.cancelOrders([]);
+        r.exchange.dispose();
+      }
+    });
+    r.onCommand(({ command }) => [
+      {
+        op: 'http',
+        request: command,
+        method: 'DELETE',
+        url: 'https://fixture.test/cancel',
+        headers: [],
+        body: '',
+      },
+    ]);
+    // Functions are no longer part of the API; tolerate a stale JS caller without running its code.
+    const input =
+      behavior === 'none'
+        ? undefined
+        : behavior === 'token'
+          ? createCancelTelemetry()
+          : (callback as unknown as CancelTelemetry);
+    const pending = r.exchange.cancelOrders([], input).catch((error: unknown) => error);
+    await Promise.resolve();
+    expect(callback).not.toHaveBeenCalled();
+    const commands = r.commands.filter(({ op }) => op === 'cancelOrders');
+    expect(commands).toEqual([{ op: 'cancelOrders', orders: [], ids: [], command: 1, timeoutMs: 120000 }]);
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0]).toMatchObject({ method: 'DELETE', url: 'https://fixture.test/cancel' });
+    expect(r.requests[0].signal?.aborted).toBe(false);
+    expect(r.exchange.isDisposed).toBe(false);
+    r.deliver([{ op: 'done', command: commands[0].command, result: 'null' }]);
+    await expect(pending).resolves.toBeUndefined();
+  },
+);
 
 it('retains applied cancel batch counts and the unknown index without created order IDs', async () => {
   const r = await fixture();

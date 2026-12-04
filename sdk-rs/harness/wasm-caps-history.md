@@ -3009,6 +3009,119 @@ carrying their own combined raise merge master and re-measure against this value
 | --- | ---: | ---: | ---: |
 | combined | 18545990 | 18541568 | 18556928 |
 
+## 2026-12-03 — #4039 raises the WOO family cap
+
+At #4039 head `2f5650a8`, Rust SDK run 47064902903 fails `wasm family (woo)` (job
+144110453585) and `replay measurement (woo)` (job 144110454239) with
+`venue wasm 3045393 exceeds 3045376 bytes`. The growth is TEAL-249's trailing-stop
+fresh read and edit (`GET` then `PUT /v3/algo/order/{id}`). Combined consumers pass, so
+combined keeps its cap. Rule 17 gives ceil((3045393 + 10 KiB) / 1 KiB) KiB = 3056640.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 3045393 | 3045376 | 3056640 |
+
+## 2026-12-03 — #4073 restores the master combined cap at `242fd0f1`
+
+Merged PRs each fit the previous headroom but together exceed it. Master Rust SDK runs fail
+`combined consumers` from `82c320e8` (18565686) through `e3a99c86` (job 144358567971,
+18571234). Without the combined package, the WASM caps and beta wasm release runs cannot
+download `replay-combined-package`. #4054 then merged with its own cap (18573312). At #4073
+head `87b90574` (master `242fd0f1` plus this PR), `combined consumers` measures 18577572
+(job 144383728629), and every venue family passes. Rule 17 gives
+ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18577572 | 18573312 | 18588672 |
+
+## 2026-12-03 — #4070 raises the combined cap
+
+At #4070 head `c8bd563a` (merged onto master `78f64546`), Rust SDK run 47124519704
+fails `combined consumers` (job 144318676329) and `replay combined consumers` (job
+144318676188) with `combined wasm 18581797 exceeds 18562048 bytes`. Master `78f64546`
+alone measures 18561815 in its own run 47123560729 (jobs 144314861647 and
+144314861587), so all 19982 B of growth is #4070's TEAL-302 lost-order copy
+retention in `engine/src/store.rs`; master contributes none. Every family job passes
+and keeps its cap. Rule 17 gives ceil((18581797 + 10 KiB) / 1 KiB) KiB = 18592768.
+
+Re-measured at head `0e52d75a` merged onto master `df48f8ce`: 18590862 B against
+master's own 18570866 (run 47132091147, job 144345416335), so #4070 grows combined
+by 19996 B.
+
+Re-measured at head `57e02a2b` (TEAL-307 added) merged onto master `242fd0f1`: Rust SDK
+run 47152602047, `combined consumers` job 144419031036 measures 18597881 B. Master
+`242fd0f1` alone measures 18577572 (run 47141914967, job 144380581108), and master
+`3890c746` (#4073, caps only) measures the same 18577572 (run 47159112079, `replay
+combined consumers` job 144442453875), so #4070 grows combined by 20309 B. #4073 set
+master's combined to 18588672; rule 17 on that base gives
+ceil((18577572 + 20309 + 10 KiB) / 1 KiB) KiB = 18608128.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18597881 (18577572 + 20309) | 18588672 | 18608128 |
+
+## 2026-12-03 — #4042 raises the Phemex and combined caps at ad9f4993
+
+The Phemex replace-ack census (TEAL-275) adds bounded re-reads and frame-fed amend
+tracking. At #4042 head `ad9f4993`, the Phemex family measures 2347801 and
+`combined consumers` measures 18592417 (job 144506039136). Rule 17 gives
+
+## 2026-12-03 — #4082 raises the combined cap at 83f82f9e
+
+The Bitget/BloFin lone-leg cancel fix adds preset-leg clears to the Bitget module. At #4082
+head `83f82f9e`, `replay combined consumers` measures 18589192 (job 144506651967) and every
+venue family passes. Rule 17 gives ceil((18589192 + 10 KiB) / 1 KiB) KiB = 18599936.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18589192 | 18588672 | 18599936 |
+
+## 2026-12-03 — #4082 raises the Bitget and combined caps at 05effdae
+
+After merging master `7c304680` (#4070 and #4078), #4082 head `05effdae` measures the Bitget
+family at 3031209 (`wasm family (bitget)` job 144535016870; bitgetusdc shares the module) and
+`replay combined consumers` at 18608536 (job 144535016787). Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2347801 | 2343936 | 2358272 |
+| combined | 18592417 | 18588672 | 18603008 |
+
+## 2026-12-03 — #4042 raises the combined cap at 69544ac6
+
+After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measures
+`replay combined consumers` at 18613252 (job 144538209930); the Phemex family passes its
+2358272 cap. Rule 17 gives ceil((18613252 + 10 KiB) / 1 KiB) KiB = 18624512.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18613252 | 18608128 | 18624512 |
+
+| bitget | 3031209 | 3024896 | 3042304 |
+| combined | 18608536 | 18608128 | 18619392 |
+
+## 2026-12-03 — #4082 raises the combined cap at 495362c8
+
+After merging master `9e458bbf` (#4042), #4082 head `495362c8` measures `replay combined consumers` at
+18627041 (job 144584396242); every venue family passes. Rule 17 gives
+ceil((18627041 + 10 KiB) / 1 KiB) KiB = 18637824.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18627041 | 18624512 | 18637824 |
+
+## 2026-12-03 — #4084 raises the combined cap at 7e86ddba
+
+TEAL-239 adds Backpack's limit-amend price-band check. After merging master `9e458bbf`, #4084 head `7e86ddba`
+measures `replay combined consumers` at 18626113 (job 144588840621); every venue family passes. Rule 17 gives
+ceil((18626113 + 10 KiB) / 1 KiB) KiB = 18636800.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18626113 | 18624512 | 18636800 |
+
 ## 2026-12-03 — #3962 raises the Binance family cap
 
 At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`

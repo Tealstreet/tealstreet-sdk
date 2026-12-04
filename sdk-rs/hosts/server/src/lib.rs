@@ -16,6 +16,7 @@ mod full_writes;
 pub mod host_notify;
 pub mod http;
 pub mod interruption;
+pub mod live_position;
 pub mod methods;
 pub mod order_actions;
 pub mod order_contract;

@@ -1,4 +1,4 @@
-use crate::account::{clean, first, is_algo, is_hedged, margin, plan_type};
+use crate::account::{clean, first, is_algo, is_hedged, is_preset_child, margin, plan_type};
 use crate::wire::{Envelope, Identifier, Number, SymbolConfig, UtaSettings};
 use crate::{BitgetFutures, Pending, paths, sign};
 use safe_cex_engine::Level;
@@ -303,6 +303,8 @@ enum Effect {
     ProtectiveAmend {
         sources: Vec<Order>,
         updated: Vec<Order>,
+        /// Preset legs the accepted amend removed from their entry.
+        cleared: Vec<String>,
     },
     ResolveAmend {
         id: String,
@@ -1420,6 +1422,176 @@ impl BitgetFutures {
         true
     }
 
+    /// A dropped row's kept copy, when its cancel route is still proven: a trigger
+    /// order routes by its plan entry (`cancel_calls`), which a later source frame
+    /// may no longer carry, and a guessed plan type or endpoint could read 25204 as done.
+    fn routable_lost_order<'s>(
+        &self,
+        store: &'s safe_cex_engine::Store,
+        id: &str,
+    ) -> Option<&'s Order> {
+        store.lost_order(id).filter(|order| {
+            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+                return true;
+            }
+            // UTA routes by the entry itself; Classic needs a plan type it can name.
+            self.account
+                .plans
+                .get(&order.id)
+                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
+        })
+    }
+
+    /// A preset TP/SL lives on its entry and shares the entry's native id, which a
+    /// cancel would end. Named without its entry, a leg is removed alone by Classic
+    /// `modify-order` with that preset at "0"; every case it cannot prove refuses unsent.
+    fn preset_leg_clears<'a>(
+        &self,
+        cx: &Cx<'_, Pending>,
+        ids: &[&'a str],
+    ) -> Result<(Vec<Planned>, HashSet<&'a str>), String> {
+        let mut by_parent: Vec<(&str, Vec<&Order>)> = Vec::new();
+        let mut legs = HashSet::new();
+        for &id in ids {
+            let Some(leg) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) else {
+                continue;
+            };
+            let Some(parent) = leg.parent_id.as_deref() else {
+                continue;
+            };
+            if !is_algo(leg.kind)
+                || !is_preset_child(leg)
+                || self.account.plans.get(id).is_some_and(|p| p == "uta_tpsl")
+                || ids.contains(&parent)
+            {
+                continue;
+            }
+            legs.insert(id);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, rows)) => rows.push(leg),
+                None => by_parent.push((parent, vec![leg])),
+            }
+        }
+        let mut calls = Vec::new();
+        for (parent_id, rows) in by_parent {
+            let clear_sl = rows.iter().any(|r| r.kind == OrderType::StopLoss);
+            let clear_tp = rows.iter().any(|r| r.kind == OrderType::TakeProfit);
+            let named = match (clear_sl, clear_tp) {
+                (true, true) => "take-profit and stop-loss",
+                (true, false) => "stop-loss",
+                _ => "take-profit",
+            };
+            let Some(parent) = cx
+                .store
+                .order(parent_id)
+                .filter(|_| rows.iter().all(|r| cx.store.order(&r.id).is_some()))
+            else {
+                return Err(format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: that entry isn’t listed. Refresh Open Orders and try again."
+                ));
+            };
+            // UTA modify-order needs a qty or price beside the preset: not a preset-only edit.
+            if self.account.uta {
+                return Err(format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: Bitget can’t remove it from a unified-account entry on its own. Edit it, or cancel the entry with it."
+                ));
+            }
+            if parent.kind != OrderType::Limit
+                || parent.status != OrderStatus::Open
+                || parent.filled != 0.0
+                || rows
+                    .iter()
+                    .any(|r| r.status != OrderStatus::Open || self.order_terminal(&r.id))
+            {
+                return Err(format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: Bitget removes it on its own only while that entry is an open, unfilled limit order."
+                ));
+            }
+            let linked: Vec<_> = cx
+                .store
+                .orders()
+                .iter()
+                .filter(|o| native_id(o) == parent.id)
+                .cloned()
+                .collect();
+            let unproven = || {
+                format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: its other TP/SL isn’t confirmed. Refresh Open Orders and try again."
+                )
+            };
+            let mut payload = self.classic(cx, &parent.symbol)?;
+            payload.order_id = Some(parent.id.clone());
+            payload.new_client_oid = Some(mint(cx)?);
+            // Classic drops a preset the request omits, so a live sibling is restated.
+            payload.new_preset_stop_loss_price = if clear_sl {
+                Some("0".into())
+            } else {
+                self.live_preset(parent, &linked, OrderType::StopLoss)
+                    .ok_or_else(unproven)?
+                    .map(num::format)
+            };
+            payload.new_preset_stop_surplus_price = if clear_tp {
+                Some("0".into())
+            } else {
+                self.live_preset(parent, &linked, OrderType::TakeProfit)
+                    .ok_or_else(unproven)?
+                    .map(num::format)
+            };
+            let cleared: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
+            let updated = linked
+                .iter()
+                .filter(|o| !cleared.contains(&o.id))
+                .map(|o| {
+                    let mut row = o.clone();
+                    if clear_sl {
+                        row.stop_loss = None;
+                    }
+                    if clear_tp {
+                        row.take_profit = None;
+                    }
+                    row
+                })
+                .collect();
+            calls.push(Planned {
+                path: paths::MODIFY_ORDER,
+                payload,
+                effect: Effect::ProtectiveAmend {
+                    sources: linked,
+                    updated,
+                    cleared,
+                },
+            });
+        }
+        Ok((calls, legs))
+    }
+
+    /// A preset leg is present only while the entry's latest state carries it and a live
+    /// child agrees: an entry without it wins over a retained child. `None` means unproven.
+    fn live_preset(
+        &self,
+        parent: &Order,
+        linked: &[Order],
+        kind: OrderType,
+    ) -> Option<Option<f64>> {
+        let preset = match kind {
+            OrderType::StopLoss => parent.stop_loss,
+            _ => parent.take_profit,
+        };
+        let Some(preset) = preset else {
+            return Some(None);
+        };
+        linked
+            .iter()
+            .find(|o| {
+                is_preset_child(o)
+                    && o.kind == kind
+                    && o.status == OrderStatus::Open
+                    && !self.order_terminal(&o.id)
+            })
+            .filter(|child| child.price == preset)
+            .map(|_| Some(preset))
+    }
+
     fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
         match &job.intent {
             Command::PlaceOrders { orders, .. } => {
@@ -1434,32 +1606,35 @@ impl BitgetFutures {
                 job.batch_error = below_lot;
             }
             Command::CancelOrders { ids, .. } => {
+                let named: Vec<_> = ids.iter().map(String::as_str).collect();
+                let (clears, legs) = self.preset_leg_clears(cx, &named)?;
+                // A row a snapshot dropped may still rest: its kept copy names its
+                // symbol and plan type (AGT-394, TEALSTREET-NEXT-DZG).
+                let mut lost = Vec::new();
                 let native = ids
                     .iter()
+                    .filter(|id| !legs.contains(id.as_str()))
                     .map(|id| {
-                        cx.store
-                            .order(id)
-                            .map(native_id)
-                            .or_else(|| {
-                                self.trading
-                                    .acknowledged
-                                    .contains_key(id)
-                                    .then(|| id.clone())
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "Order {id} not found; cancellation requires a reconciled order"
-                                )
-                            })
+                        if let Some(order) = cx.store.order(id) {
+                            Ok(native_id(order))
+                        } else if self.trading.acknowledged.contains_key(id) {
+                            Ok(id.clone())
+                        } else if let Some(order) = self.routable_lost_order(cx.store, id) {
+                            lost.push(order.clone());
+                            Ok(native_id(order))
+                        } else {
+                            Err(unreconciled_cancel(cx.store, id))
+                        }
                     })
                     .collect::<Result<HashSet<_>, String>>()?;
-                let orders: Vec<_> = cx
+                let mut orders: Vec<_> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|o| native.contains(&native_id(o)))
                     .cloned()
                     .collect();
+                orders.extend(lost);
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
                 for (_, call) in ids
                     .iter()
@@ -1473,6 +1648,7 @@ impl BitgetFutures {
                     }
                     job.calls.push_back(call.clone());
                 }
+                job.calls.extend(clears);
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row: 24056 on the wrong symbol would read as
@@ -1480,18 +1656,28 @@ impl BitgetFutures {
             Command::CancelOrdersWithSymbols {
                 orders, own_orders, ..
             } => {
+                let ids: Vec<_> = orders.iter().map(|named| named.id.as_str()).collect();
+                let (clears, legs) = self.preset_leg_clears(cx, &ids)?;
                 let orders = orders
                     .iter()
-                    .map(|named| match cx.store.order(&named.id) {
-                        Some(order) => Ok(order.clone()),
-                        None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                    .filter(|named| !legs.contains(named.id.as_str()))
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| self.routable_lost_order(cx.store, &named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if *own_orders => Ok(named.limit_stand_in()),
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
+                job.calls.extend(clears);
             }
             Command::CancelSymbolOrders { symbol, .. } => {
                 let orders: Vec<_> = cx
@@ -2635,29 +2821,33 @@ impl BitgetFutures {
             && amount.is_none()
             && attached.is_some_and(|parent| parent.filled == 0.0)
         {
+            let parent = attached.expect("an attached entry");
+            let mut presets = [OrderType::StopLoss, OrderType::TakeProfit].map(|kind| {
+                self.live_preset(parent, &linked, kind).ok_or(
+                    "Bitget TP/SL wasn’t changed: the entry’s TP/SL isn’t confirmed. Refresh Open Orders and try again.",
+                )
+            });
+            let edited = usize::from(order.kind == OrderType::TakeProfit);
+            match presets[edited] {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("Bitget TP/SL wasn’t changed: the entry no longer carries it. Refresh Open Orders and try again.".into()),
+                Err(unproven) => return Err(unproven.into()),
+            }
+            presets[edited] = Ok(Some(next_price));
+            let [stop_loss, take_profit] = presets;
+            let (stop_loss, take_profit) = (stop_loss?, take_profit?);
             let mut payload = self.classic(cx, &order.symbol)?;
             payload.order_id = Some(native_id(&order));
             payload.new_client_oid = Some(mint(cx)?);
-            payload.new_preset_stop_loss_price = attached
-                .and_then(|parent| parent.stop_loss)
-                .map(num::format);
-            payload.new_preset_stop_surplus_price = attached
-                .and_then(|parent| parent.take_profit)
-                .map(num::format);
+            payload.new_preset_stop_loss_price = stop_loss.map(num::format);
+            payload.new_preset_stop_surplus_price = take_profit.map(num::format);
             let mut updated = linked.clone();
             for row in &mut updated {
                 if row.id == id {
                     row.price = next_price;
                 }
-                match row.kind {
-                    OrderType::StopLoss => {
-                        payload.new_preset_stop_loss_price = Some(num::format(row.price))
-                    }
-                    OrderType::TakeProfit => {
-                        payload.new_preset_stop_surplus_price = Some(num::format(row.price))
-                    }
-                    _ => {}
-                }
+                row.stop_loss = stop_loss;
+                row.take_profit = take_profit;
             }
             job.calls.push_back(Planned {
                 path: paths::MODIFY_ORDER,
@@ -2665,6 +2855,7 @@ impl BitgetFutures {
                 effect: Effect::ProtectiveAmend {
                     sources: linked,
                     updated,
+                    cleared: Vec::new(),
                 },
             });
             return Ok(());
@@ -2702,6 +2893,7 @@ impl BitgetFutures {
                 effect: Effect::ProtectiveAmend {
                     sources: linked,
                     updated,
+                    cleared: Vec::new(),
                 },
             });
             return Ok(());
@@ -3774,7 +3966,12 @@ impl BitgetFutures {
             return;
         }
         match &request.call.effect {
-            Effect::ProtectiveAmend { updated, .. } => {
+            Effect::ProtectiveAmend {
+                updated, cleared, ..
+            } => {
+                for id in cleared {
+                    self.mark_canceled(cx, id);
+                }
                 for row in updated {
                     if self.order_revision(&row.id) <= request.stream_revision
                         && !self.order_terminal(&row.id)
@@ -4365,11 +4562,7 @@ impl BitgetFutures {
         order: &Order,
         unproven: String,
     ) {
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
         self.check_unknown_cancels(cx, std::slice::from_ref(order));
         // The cancel's fact is Accepted (Bitget answered it); the plan's fate is not.
         if let Some(plan) = &job.plan {
@@ -4597,6 +4790,18 @@ fn floor_lot(v: f64, step: f64) -> f64 {
         clean(((v / step) + 1e-10).floor() * step)
     } else {
         v
+    }
+}
+/// Why a cancel of `id` with no row, acknowledgement or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn native_id(order: &Order) -> String {
@@ -4907,12 +5112,21 @@ fn restore_canceling(cx: &mut Cx<'_, Pending>, call: &Planned) {
         _ => &[],
     };
     for order in orders {
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
     }
+}
+
+/// Puts a listed row back from Canceling. A dropped row's kept copy was never
+/// marked and needs no restoration; only venue evidence should change its copy.
+fn restore_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_none() {
+        return;
+    }
+    cx.store.update_order(&order.id, |current| {
+        if current.status == OrderStatus::Canceling {
+            current.status = order.status;
+        }
+    });
 }
 
 /// A failed protection rollback keeps the original refusal and returns the

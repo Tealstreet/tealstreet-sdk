@@ -1245,31 +1245,6 @@ fn amendments_reject_rounded_zero_prices_and_sized_algo_invalid_lots_without_wri
     }
 }
 #[test]
-fn trailing_amend_refreshes_full_position_quantity_after_cancel_ack() {
-    let mut e = engine();
-    e.store_mut().set_positions(vec![position()]);
-    let mut trailing = order("12", OrderType::TrailingStopLoss);
-    trailing.price = 59000.0;
-    e.store_mut().set_orders(vec![trailing]);
-    e.handle(
-        1000.0,
-        Event::Command(Command::AmendOrder {
-            command: 1,
-            id: "12".into(),
-            price: Some(59500.0),
-            amount: None,
-        }),
-    );
-    let a: Vec<_> = e.drain_actions().collect();
-    let r = req(&a, Method::Delete, "/v3/algo/order/12");
-    e.store_mut().update_positions(|p| p.contracts = 0.03);
-    let a = reply(&mut e, &r, 1010.0, r#"{"success":true}"#);
-    let a = tick(&mut e, &a);
-    let r = req(&a, Method::Post, "/v3/algo/order");
-    assert!(r.body.as_ref().unwrap().contains(r#""quantity":"0.03""#));
-}
-
-#[test]
 fn ordinary_write_rate_limits_are_unknown_without_resigning_or_resending() {
     assert_write_rate_limits_are_unknown(false);
 }

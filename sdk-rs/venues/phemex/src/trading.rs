@@ -1175,6 +1175,12 @@ impl PhemexPerpetuals {
         if parent.status != OrderStatus::Open {
             return Err("Phemex replacement requires an open parent order".into());
         }
+        if (price.is_none() || id != base) && self.amend_price_unproven(parent) {
+            return Err(
+                "Phemex is still confirming this order's last price change; wait before amending"
+                    .into(),
+            );
+        }
         if matches!(parent.kind, OrderType::StopLoss | OrderType::TakeProfit)
             && parent
                 .extra
@@ -2732,17 +2738,11 @@ impl PhemexPerpetuals {
                     {
                         return Err("Phemex replace acknowledgement does not prove the edit".into());
                     }
-                    // The proven ack carries the new price. A REST read keeps a stored row
-                    // as it is, so only this write or a later Replace/ReAdded frame moves it.
-                    // PendingReplace is not applied yet: a fill frame that closed the order
-                    // first keeps the price it filled at.
                     known_effects = true;
-                    cx.store.update_order(&before.id, |order| {
-                        if order.status == OrderStatus::Open {
-                            order.price = *price;
-                        }
-                    });
                     cx.store.invalidate_order_snapshots();
+                    // PendingReplace is accepted, not applied: the ack moves no row, and
+                    // its censuses or the ReAdded frame (frame-fed, the source's) do (TEAL-226).
+                    self.schedule_amend_census(cx, &before.symbol, &before.id, *price);
                     // The edited order keeps its id; a DELEGATED receipt settles an
                     // ID-less ordinary amend as Unknown (TEAL-212).
                     if let Some(job) = request

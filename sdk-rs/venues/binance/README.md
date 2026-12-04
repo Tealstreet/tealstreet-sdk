@@ -232,9 +232,16 @@ did in Sentry TEALSTREET-NEXT-ENF.
   it ended instead of moving and mark the row. Anything else, a row for another
   order or symbol, a 408/5xx, a 429 or no answer stays Unknown and is never resent.
 - Binance cancels the order instead of modifying it in two cases. A size at or
-  below the filled amount is refused locally before any request. A post-only
-  (GTX) order whose new price would execute immediately cannot be checked
-  locally; its -5022 answer reports the order cancelled and refreshes open orders.
+  below the filled amount is refused locally before any request. For a post-only
+  (GTX) order, Binance cancels it if the new price would execute immediately, and
+  answers 200 `CANCELED` (Sentry TEALSTREET-NEXT-DZG). The
+  `!bookTicker` stream is sampled every 5s, so the modify first reads the symbol's
+  live `ticker/bookTicker`, unsigned. A buy at or above the ask, or a sell at or
+  below the bid, is refused NotSent (`Your <symbol> order was not changed: as
+  post-only, …`), and so is a quote that cannot be read. The order keeps resting.
+  If the book moves between that read and the modify, a 200 `CANCELED` or -5022
+  says `Your <symbol> post-only order was cancelled: its new price would have
+  filled immediately`. The modify is never resent.
 - A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
   minimum as it does at placement. COIN-M documents no such parameter, and hedge
   mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends

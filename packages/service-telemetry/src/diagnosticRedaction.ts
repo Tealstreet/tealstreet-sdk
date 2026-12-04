@@ -132,10 +132,24 @@ const serializedFragmentEnd = (value: string, start: number): number | undefined
   return undefined;
 };
 
-// ebf3138bff's closed Sentry shape tags stay in the common policy after cutover.
+// Closed literals emitted by NX hostedSignRefusalTelemetry.ts, including its fallback.
+const signRefusalReasons = new Set([
+  'no_account', 'undeliverable', 'unsupported_type', 'delegated', 'stale_registration',
+  'engine_disposed', 'no_key', 'sign_failed', 'page_sign_slow', 'worker_sign_slow', 'other',
+]);
+
+const isSignRefusalSource = (value: unknown): boolean => value === 'host' || value === 'page';
+
+// Closed Sentry shape tags stay in the common policy after cutover.
 const safeSentryShapeTag = (key: string, value: unknown): boolean => {
   if (typeof value !== 'string') return false;
   switch (key) {
+    case 'sign_refusal_source':
+      return isSignRefusalSource(value);
+    case 'sign_refusal_reason':
+      return signRefusalReasons.has(value);
+    case 'sign_kind':
+      return value === 'ws-auth' || value === 'rest' || value === 'other';
     case 'key_check_path':
       return value === 'add' || value === 'engine' || value === 'hosted';
     case 'signing_mode':
@@ -347,6 +361,11 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
     const entries = Object.entries(
       value instanceof Error ? { ...value, name: value.name, message: value.message, stack: value.stack } : value,
     );
+    // Validate the same snapshot we copy: getters must not swap in uninspected values.
+    const signRefusalFingerprint = path.length === 1 && path[0] === 'fingerprint' &&
+      Array.isArray(value) && entries.length === 3 && entries.every(([key], index) => key === String(index)) &&
+      (entries[0][1] === 'hosted-sign-slow' || entries[0][1] === 'hosted-sign-refused') &&
+      isSignRefusalSource(entries[1][1]) && typeof entries[2][1] === 'string' && signRefusalReasons.has(entries[2][1]);
     const auth = entries.some(
       ([key, operation]) => /^(?:op|method|event|action|type)$/i.test(key) && isAuthOperation(operation),
     );
@@ -362,7 +381,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       const shapeRole = path.length === 1 && path[0] === 'tags' && safeSentryShapeTag(key, child);
       // Diagnostic argument vectors may prepend context before a header/value pair.
       const previous = Array.isArray(value) ? value[Number(key) - 1] : undefined;
-      const positionalCredential = typeof previous === 'string' && isCredentialKey(previous);
+      const positionalCredential = !signRefusalFingerprint && typeof previous === 'string' && isCredentialKey(previous);
+      const headerCredential = !signRefusalFingerprint && header && key === '1';
       const credential =
         isCredentialKey(key) || ((authTiming || path.at(-1) === 'headers') && isDiagnosticSecretKey(key, true));
       // Omit changed credential-shaped keys entirely: renaming several keys to
@@ -374,7 +394,7 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
           !countRole &&
           !correlationRole &&
           !shapeRole &&
-          ((header && key === '1') || positionalCredential || credential || (auth && /^(?:args|params)$/i.test(key)))
+          (headerCredential || positionalCredential || credential || (auth && /^(?:args|params)$/i.test(key)))
             ? '[REDACTED]'
             : visit(child, [...path, key], authTiming || (breadcrumb && key === 'data')),
         enumerable: true,

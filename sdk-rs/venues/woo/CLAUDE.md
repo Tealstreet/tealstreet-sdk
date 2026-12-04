@@ -95,6 +95,12 @@ The auth frame's `timestamp` is a JSON integer. WOO refuses the f64 form
 private stream sent it, so no WOO account received live order updates. Tests
 compare the raw frame, because parsed `Value`s can't tell the two forms apart.
 
+# Trailing-stop amends
+
+A WOO trailing-stop amend is one native `PUT /v3/algo/order/{id}` (TEAL-249): a refused edit
+leaves the stop working. The edit keeps WOO's high-water mark, so the callback is measured from
+it, not from last. See `sdk-rs/venues/woo/README.md` "Trailing-stop amends".
+
 # Entry-cancel TP/SL cascade
 
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
