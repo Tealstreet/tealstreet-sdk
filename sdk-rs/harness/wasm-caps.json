@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 18719744,
+  "combined": 18828288,
   "families": {
     "apexomni": 2343936,
     "asterdex": 2506752,
     "backpack": 2355200,
-    "binance": 2564096,
+    "binance": 2659328,
     "bingx": 2481152,
     "bitget": 3068928,
     "bitrue": 2142208,

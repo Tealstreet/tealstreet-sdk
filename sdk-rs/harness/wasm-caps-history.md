@@ -3229,3 +3229,13 @@ ceil((18573973 + 10 KiB) / 1 KiB) KiB = 18584576; every family keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18573973 | 18564096 | 18584576 |
+
+## 2026-12-04 — #3962 raises caps at ea287a44
+
+TEAL-178 (#3962) At #3962 head `ea287a44`, Rust SDK run 47280916873 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18817049 (job 144866772574) | 18719744 | 18828288 |
+| binance | 2648411 (job 144866773026) | 2564096 | 2659328 |
