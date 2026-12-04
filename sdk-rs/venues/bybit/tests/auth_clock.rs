@@ -2,6 +2,7 @@
 mod support;
 use safe_cex_crypto::{Encoding, hmac_sha256};
 use safe_cex_engine::Event;
+use safe_cex_engine::log::{Level, LogEvent, code};
 use safe_cex_venue_bybit::{Endpoints, Variant};
 use support::{Harness, Options, untimed};
 
@@ -22,22 +23,21 @@ fn an_auth_notice_preserves_a_supplied_integer_code_and_leaves_missing_codes_abs
         (r#", "ret_code":10003,"retCode":10004"#, None),
     ] {
         let mut h = startup(Variant::Linear, None);
-        open_private(&mut h);
+        let socket = open_private(&mut h);
         let frame =
             format!(r#"{{"success":false,"ret_msg":"Params Error","op":"auth"{metadata}}}"#);
         h.message("/v5/private", &frame);
-        let notice = h
-            .notices
-            .iter()
-            .find_map(|notice| match notice {
-                safe_cex_engine::Notice::Event(event)
-                    if event.code == safe_cex_engine::log::code::AUTH_REJECTED =>
-                {
-                    Some(event)
-                }
-                _ => None,
-            })
-            .expect("auth failure remains visible");
+        assert_eq!(time_reads(&h), 1, "existing clock repair remains");
+        if expected.is_none() {
+            // A code-less refusal is a key refusal only once the re-auth is refused too.
+            assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{metadata}");
+            let read = h.take("/v5/market/time");
+            h.reply(read.id, 200, &market_time(h.now));
+            reconnect(&mut h, socket);
+            h.message("/v5/private", &frame);
+        }
+        let rejected = notices(&h, code::AUTH_REJECTED);
+        let notice = rejected.first().expect("auth failure remains visible");
         let code = notice
             .fields
             .iter()
@@ -47,8 +47,83 @@ fn an_auth_notice_preserves_a_supplied_integer_code_and_leaves_missing_codes_abs
             });
         assert_eq!(code, expected, "{notice:?}");
         assert_eq!(notice.message, "[WS]auth:Params Error");
-        assert_eq!(time_reads(&h), 1, "existing clock repair remains");
     }
+}
+
+/// The engine events under `code`, oldest first.
+fn notices(h: &Harness, code: &str) -> Vec<LogEvent> {
+    h.notices
+        .iter()
+        .filter_map(|notice| match notice {
+            safe_cex_engine::Notice::Event(event) if event.code == code => Some(event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// TEALSTREET-NEXT-ERM: an auth signed before a frozen page or a stalled relay
+/// reaches Bybit after its `expires` and is refused with no code. That is not
+/// the key's refusal until the re-auth on Bybit's clock is refused as well.
+#[test]
+fn a_codeless_auth_refusal_reauths_before_it_is_reported_as_a_key_refusal() {
+    for variant in [
+        Variant::Linear,
+        Variant::Demo,
+        Variant::Inverse,
+        Variant::Spot,
+    ] {
+        let mut h = startup(variant, None);
+        let refused = refuse_first_auth(&mut h);
+        assert!(
+            notices(&h, code::AUTH_REJECTED).is_empty(),
+            "{variant:?}: one lapsed auth is not the key's refusal"
+        );
+        let retrying = notices(&h, code::STREAM_UNAVAILABLE);
+        assert_eq!(retrying.len(), 1, "{variant:?}");
+        assert_eq!(retrying[0].level, Level::Warn, "{variant:?}");
+        assert_eq!(retrying[0].message, "[WS]auth:Params Error", "{variant:?}");
+        let read = h.take("/v5/market/time");
+        h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
+        reconnect(&mut h, refused);
+        assert_eq!(auth_expires(&h), h.now + HOST_SLOW_MS + 10_000.0, "{variant:?}");
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+        );
+        assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{variant:?}");
+
+        // An accepted auth restarts the count: a later lone refusal re-auths first too.
+        let socket = h.socket("/v5/private").expect("private socket");
+        h.event(Event::WsClosed { socket, code: 1006 });
+        h.advance(1_000.0);
+        open_private(&mut h);
+        h.message("/v5/private", REFUSED);
+        assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{variant:?}");
+        assert_eq!(notices(&h, code::STREAM_UNAVAILABLE).len(), 2, "{variant:?}");
+    }
+}
+
+#[test]
+fn a_refused_reauth_on_bybit_clock_is_the_key_refusal() {
+    let mut h = startup(Variant::Linear, None);
+    let refused = refuse_first_auth(&mut h);
+    let read = h.take("/v5/market/time");
+    h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
+    reconnect(&mut h, refused);
+    h.message("/v5/private", REFUSED);
+    let rejected = notices(&h, code::AUTH_REJECTED);
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].level, Level::Error);
+    assert_eq!(rejected[0].message, "[WS]auth:Params Error");
+    assert!(
+        !rejected[0].fields.iter().any(|(name, _)| *name == "venueCode"),
+        "no code was sent"
+    );
+    assert_eq!(
+        notices(&h, code::STREAM_UNAVAILABLE).len(),
+        1,
+        "only the first refusal re-auths"
+    );
 }
 
 fn stamped(body: &str, time: f64) -> String {
