@@ -3714,12 +3714,23 @@ impl Registry {
         self.scan_live_label(user, venue, label, false, after_candidate)
     }
 
-    pub(crate) fn hosted_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
+    pub(crate) fn hosted_by_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+    ) -> Option<Arc<Account>> {
         self.scan_live_label(user, venue, label, true, |_, _| {})
     }
 
-    fn scan_live_label(&self, user: &str, venue: &str, label: &str, hosted: bool,
-        mut after_candidate: impl FnMut(usize, &Arc<Account>)) -> Option<Arc<Account>> {
+    fn scan_live_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+        hosted: bool,
+        mut after_candidate: impl FnMut(usize, &Arc<Account>),
+    ) -> Option<Arc<Account>> {
         for _ in 0..3 {
             let membership = self.accounts.version();
             let candidates: Vec<_> = self

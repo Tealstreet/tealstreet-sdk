@@ -152,7 +152,11 @@ async fn b_still_works(port: &Rc<FakePort>, factory: &ChaserFactory, cx: &AlgoCx
     assert_eq!(starts.len(), 1, "only B's own start may be published");
     let started: serde_json::Value = serde_json::from_str(&starts[0].1).unwrap();
     assert_eq!(started["id"], "shared-chase");
-    assert!(events.iter().all(|(op, _)| op == "log" || op == "algo:start"));
+    assert!(
+        events
+            .iter()
+            .all(|(op, _)| op == "log" || op == "algo:start")
+    );
     drop(events);
     assert!(
         port.commands

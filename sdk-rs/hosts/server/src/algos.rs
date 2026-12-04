@@ -969,7 +969,11 @@ impl AccountPort for Port {
         })
     }
     fn emit(&self, op: &str, data: String) {
-        self.running.live_activities.lock().unwrap().observe(op, &data);
+        self.running
+            .live_activities
+            .lock()
+            .unwrap()
+            .observe(op, &data);
         if let Some(tap) = &self.tap {
             tap.observe(op, &data);
         }
@@ -1267,7 +1271,13 @@ impl Port {
     }
 
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
-        if !rejoined { self.running.live_activities.lock().unwrap().note_fills(&fills); }
+        if !rejoined {
+            self.running
+                .live_activities
+                .lock()
+                .unwrap()
+                .note_fills(&fills);
+        }
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
@@ -1674,13 +1684,21 @@ pub(crate) async fn run_with_identity(
     let published_activities = RefCell::new(std::collections::HashMap::<String, Value>::new());
     let publish = || {
         let rows = running.live_activities.lock().unwrap().update(
-            serde_json::json!(book.live_activity_rows()), serde_json::json!(twap.active_twaps(&name)), &port.store.borrow().orders);
+            serde_json::json!(book.live_activity_rows()),
+            serde_json::json!(twap.active_twaps(&name)),
+            &port.store.borrow().orders,
+        );
         let mut published = published_activities.borrow_mut();
-        published.retain(|id, _| rows.iter().any(|row| row["jobId"].as_str() == Some(id.as_str())));
+        published.retain(|id, _| {
+            rows.iter()
+                .any(|row| row["jobId"].as_str() == Some(id.as_str()))
+        });
         for row in rows {
             let id = row["jobId"].as_str().unwrap_or_default().to_owned();
             let mut fields = row.clone();
-            if let Some(object) = fields.as_object_mut() { object.remove("updatedAt"); }
+            if let Some(object) = fields.as_object_mut() {
+                object.remove("updatedAt");
+            }
             if published.get(&id) != Some(&fields) {
                 published.insert(id, fields);
                 (port.broadcast)(Some(algo_msg(&name, "algo:activity", row.to_string())));
