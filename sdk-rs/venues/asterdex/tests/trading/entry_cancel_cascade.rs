@@ -893,6 +893,57 @@ fn a_leg_known_only_from_its_acknowledgement_stays_cancellable_while_it_may_be_o
 }
 
 #[test]
+fn a_reopened_leg_this_client_never_routed_takes_no_placement_capacity() {
+    let mut h = Harness::new();
+    // Another client's brackets: each entry is known, its leg is not, and the
+    // caller cancels both by symbol. The leg reads live and its cancel proves nothing.
+    for i in 0..3u32 {
+        let stem = format!("tslk{:024x}", i + 1);
+        let (entry_native, leg_native) = ((1000 + i).to_string(), (2000 + i).to_string());
+        let client = format!("{stem}es");
+        (h.engine.store_mut()).set_orders(vec![entry(&entry_native, Some(client.clone()), 0.0)]);
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 10 + i,
+            orders: [&entry_native, &leg_native]
+                .map(|id| CancelOrderRef {
+                    id: id.clone(),
+                    symbol: "BTCUSDT".into(),
+                })
+                .into(),
+            own_orders: false,
+        });
+        let cancel = h.take_cancel(&entry_native);
+        h.reply(
+            cancel,
+            &row(&entry_native, &client, "LIMIT", "BUY", "CANCELED", "0"),
+        );
+        let own = h.take_cancel(&leg_native);
+        h.reply(own, "{}");
+        let read = h.expect_read();
+        let leg = format!("{stem}s");
+        h.reply(
+            read,
+            &row(&leg_native, &leg, "STOP_MARKET", "SELL", "NEW", "0"),
+        );
+        let again = h.take_cancel(&leg_native);
+        h.reply_status(again, 502, "Bad Gateway");
+        assert!(h.failure(10 + i).contains("may still be open"));
+    }
+    // None of those legs holds a placement route: the whole bound is still free.
+    let value: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    h.command(Command::PlaceOrders {
+        command: 20,
+        orders: vec![value; 10_000],
+    });
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 20),
+        "{:?}",
+        h.result(20)
+    );
+    h.take(Method::Post);
+}
+
+#[test]
 fn a_v3_cascade_reads_and_cancels_on_the_v3_routes() {
     let mut h = Harness::options(v3_options());
     h.engine.store_mut().set_orders(vec![

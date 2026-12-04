@@ -386,6 +386,9 @@ struct Job {
     unidentified: Vec<String>,
     /// Cancel-all by symbol: it cancels every order there, legs included.
     cancel_all: bool,
+    /// Routes this command's own cancels removed. Only these are restored, and
+    /// admission reserves them meanwhile, so a reopened leg stays within the bound.
+    unrouted: HashMap<String, String>,
 }
 impl Job {
     /// A cascade call's follow-ups run next among the cascade's calls, after every
@@ -920,7 +923,7 @@ impl AsterDex {
                         .trading
                         .jobs
                         .values()
-                        .map(|job| job.reserved_places)
+                        .map(|job| job.reserved_places + job.unrouted.len())
                         .sum::<usize>();
                     let acknowledged = self.trading.acknowledged.keys().filter(|id| {
                         cx.store.order(id).is_none() && !self.account.terminal.contains_key(*id)
@@ -1258,6 +1261,7 @@ impl AsterDex {
             _ => None,
         };
         let mut cancel_applied = false;
+        let mut unrouted = None;
         // A cascade leg's cancel whose reply doesn't prove the leg ended (TEAL-181).
         let mut leg_unproven = false;
         // A gateway failure is unproven whatever body it carries.
@@ -1409,7 +1413,7 @@ impl AsterDex {
                     Err((0, "Aster didn’t confirm this cancel".into()))
                 } else {
                     cancel_applied = true;
-                    self.trading.acknowledged.remove(&id);
+                    unrouted = self.trading.acknowledged.remove_entry(&id);
                     self.mark_order_canceled(cx, &id);
                     if filled_during_cancel {
                         Err((0,"Aster order filled while cancellation was in flight; replacement was not submitted".into()))
@@ -1663,6 +1667,7 @@ impl AsterDex {
                 .or_else(|| self.trading.placed.get(id).cloned())
         });
         if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.unrouted.extend(unrouted);
             if let (None, Some(id), true, Some(cascade)) = (
                 cancel_link,
                 &cancel_id,
@@ -1897,18 +1902,16 @@ impl AsterDex {
         }
         job.queue_cascade(follow);
         // A reopened order the store hasn't seen keeps the route its cancel removed.
-        let symbol = match link {
-            cascade::Link::Leg(index, _) => {
-                job.cascade.as_ref().map(|c| c.symbol(index).to_owned())
-            }
-            cascade::Link::Entry(_) => None,
-        };
+        let mut unrouted: Vec<_> = (reopened.iter())
+            .filter_map(|id| job.unrouted.remove_entry(id))
+            .collect();
         for id in &reopened {
             if self.revive_order(cx, id)
-                && let Some(symbol) = &symbol
                 && cx.store.order(id).is_none()
+                && let Some(at) = unrouted.iter().position(|(own, _)| own == id)
             {
-                self.trading.acknowledged.insert(id.clone(), symbol.clone());
+                let (id, symbol) = unrouted.swap_remove(at);
+                self.trading.acknowledged.insert(id, symbol);
             }
         }
         let Some(job) = self.trading.jobs.get_mut(&command) else {

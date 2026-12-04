@@ -325,9 +325,6 @@ impl Cascade {
             .find(|own| own.id == id)
             .and_then(|own| own.write)
     }
-    pub(super) fn symbol(&self, index: usize) -> &str {
-        &self.entries[index].symbol
-    }
     fn ended_here(&self, id: &str) -> bool {
         self.own.iter().any(|own| own.ended && own.id == id)
     }
