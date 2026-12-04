@@ -117,6 +117,7 @@ fn edit_with_peer(axis: usize, trigger: Option<serde_json::Value>) {
                 h.result(91)
             );
         }
+        h.refuse_native_amend();
         assert!(h.has_request(PROFILES[0].cancel_path()));
         finish(&mut h, kind, trigger.clone());
     }
@@ -353,6 +354,7 @@ fn live_target_cursor_beside_the_single_row_does_not_refuse_the_edit() {
             cursor_page(&mut h, path, rows);
             assert!(h.result(91).is_none(), "{kind}, {path}: {:?}", h.result(91));
         }
+        h.refuse_native_amend();
         assert!(h.has_request(PROFILES[0].cancel_path()), "{kind}");
         finish(&mut h, kind, None);
     }
