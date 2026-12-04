@@ -2555,6 +2555,7 @@ fn answer_failure(status: u16, message: String) -> VenueError {
 
 /// A definitive 4xx REDUCE_ONLY_NO_POSITION reads as the engine's one reduce-only
 /// reason; the venue's code and words stay on the error.
+// Native code and captured text are pinned below; API error reference: https://docs.paradex.trade/api/prod/orders/new
 fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -2574,7 +2575,11 @@ fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
     } else {
         format!("{}: {}", refusal.error, refusal.message)
     };
-    Some(VenueError::reduce_only_refused(words).venue_code(refusal.error))
+    Some(
+        VenueError::reduce_only_refused(words)
+            .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+            .venue_code(refusal.error),
+    )
 }
 
 /// Legacy dispatched writes do not pass the engine's HTTP proof boundary.
@@ -2649,5 +2654,23 @@ mod tests {
         ] {
             assert!(decode_placement(body, &expected, false).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 400,
+            headers: "",
+            body: r#"{"error":"REDUCE_ONLY_NO_POSITION","message":"no position"}"#,
+        };
+        let error = reduce_only_refusal(response.status, response.body).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
     }
 }

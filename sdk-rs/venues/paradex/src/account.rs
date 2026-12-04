@@ -2201,6 +2201,8 @@ impl Account {
             self.native.remove(&row.id);
         }
         // The user's own cancel is not a rejection.
+        // POST_ONLY_WOULD_CROSS: a post-only order would match immediately.
+        // https://docs.paradex.trade/api/prod/orders/new
         if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
             let error = VenueError::post_only_refused(
                 format!("Paradex order rejected: {}", row.cancel_reason),
