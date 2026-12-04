@@ -509,8 +509,10 @@ fn verification_cannot_start_when_its_window_would_expire_with_the_mutation_root
         command: 7,
         ids: (0..4).map(|i| format!("stop{i}")).collect(),
     }));
+    let mut last_delete = None;
     for i in 0..4 {
         let cancel = cancel(&mut h);
+        last_delete = Some(cancel.id);
         h.advance(16_000.);
         h.reply(cancel.id, 200, "", r#"{"complete":true}"#);
         if i < 3 {
@@ -524,6 +526,7 @@ fn verification_cannot_start_when_its_window_would_expire_with_the_mutation_root
     }
     assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));
     assert_unknown_no_create(&h, "bounded proof read");
+    assert_one_unknown_event(&h, last_delete.unwrap(), 200, "bounded proof read");
 }
 
 #[test]
@@ -627,5 +630,157 @@ fn canceled_stream_requires_explicit_zero_actual_quantity() {
             h.reply(query.id, 200, "", &proof("NEW").to_string());
         }
         assert_unknown_no_create(&h, "stream alone is not cancellation proof");
+    }
+}
+
+fn unknown_events(h: &Harness) -> Vec<&safe_cex_engine::log::LogEvent> {
+    h.events
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .collect()
+}
+/// Exactly one Unknown event, sourced from the given request and status.
+fn assert_one_unknown_event(
+    h: &Harness,
+    request: safe_cex_engine::RequestId,
+    status: u16,
+    case: &str,
+) {
+    let events = unknown_events(h);
+    assert_eq!(events.len(), 1, "{case}: {:?}", h.events);
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", request.0.to_string().into())),
+        "{case}: {fields:?}"
+    );
+    assert!(
+        fields.contains(&("status", status.into())),
+        "{case}: {fields:?}"
+    );
+}
+fn amend_or_cancel(h: &mut Harness, amending: bool) {
+    if amending {
+        amend(h);
+    } else {
+        h.event(Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["stop".into()],
+        }));
+    }
+}
+#[test]
+fn an_unconfirmed_pm_algo_cancel_reports_its_acknowledged_delete_once() {
+    // Every case runs before asserting, so a regression names all it breaks.
+    let mut counts = Vec::new();
+    for amending in [true, false] {
+        for case in [
+            "empty",
+            "500",
+            "network",
+            "foreign",
+            "malformed",
+            "timeout",
+            "sign-timeout",
+        ] {
+            let case = &format!("{case} amending={amending}");
+            let mut h = ready_with(case.starts_with("sign-timeout"));
+            amend_or_cancel(&mut h, amending);
+            let delete = cancel(&mut h);
+            if case.starts_with("sign-timeout") {
+                h.hold_signatures(true);
+            }
+            h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+            if case.starts_with("sign-timeout") {
+                h.advance(20_000.);
+            } else {
+                let query = h.take("/papi/v1/um/algo/algoOrder");
+                match case.split(' ').next().unwrap() {
+                    "empty" => h.reply(query.id, 200, "", "{}"),
+                    "500" => h.reply(query.id, 500, "", "server error"),
+                    "network" => h.event(Event::HttpFailed {
+                        request: query.id,
+                        error: "network failed",
+                    }),
+                    "foreign" => {
+                        let mut p = proof("CANCELED");
+                        p["algoId"] = serde_json::json!(124);
+                        h.reply(query.id, 200, "", &p.to_string());
+                    }
+                    "malformed" => h.reply(query.id, 200, "", "{"),
+                    "timeout" => h.advance(20_000.),
+                    _ => unreachable!(),
+                }
+            }
+            assert_unknown_no_create(&h, case);
+            let count = unknown_events(&h).len();
+            if count == 1 {
+                assert_one_unknown_event(&h, delete.id, 200, case);
+            }
+            counts.push((case.clone(), count));
+        }
+    }
+    assert!(counts.iter().all(|(_, count)| *count == 1), "{counts:?}");
+}
+#[test]
+fn an_engine_unproven_pm_algo_delete_reports_once_from_the_engine() {
+    for amending in [true, false] {
+        let mut h = ready();
+        amend_or_cancel(&mut h, amending);
+        let delete = cancel(&mut h);
+        h.reply(delete.id, 503, "", "Service Unavailable");
+        assert_unknown_no_create(&h, "503");
+        assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));
+        assert_one_unknown_event(&h, delete.id, 503, "503");
+    }
+}
+#[test]
+fn an_unacknowledged_pm_algo_delete_reports_once() {
+    for amending in [true, false] {
+        let mut h = ready();
+        amend_or_cancel(&mut h, amending);
+        let delete = cancel(&mut h);
+        h.reply(delete.id, 200, "", "{}");
+        assert_unknown_no_create(&h, "empty ack");
+        assert_one_unknown_event(&h, delete.id, 200, "empty ack");
+    }
+}
+#[test]
+fn a_pm_algo_cancel_unconfirmed_after_the_bounded_reads_reports_once() {
+    let mut counts = Vec::new();
+    for answer in [(400, NOT_YET.to_owned()), (200, proof("NEW").to_string())] {
+        let mut h = ready();
+        h.event(Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["stop".into()],
+        }));
+        let delete = cancel(&mut h);
+        h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+        while h.result(7).is_none() {
+            let query = h.take("/papi/v1/um/algo/algoOrder");
+            h.reply(query.id, answer.0, "", &answer.1);
+            h.advance(500.);
+        }
+        assert_unknown_no_create(&h, &answer.1);
+        let count = unknown_events(&h).len();
+        if count == 1 {
+            assert_one_unknown_event(&h, delete.id, 200, &answer.1);
+        }
+        counts.push((answer.1, count));
+    }
+    assert!(counts.iter().all(|(_, count)| *count == 1), "{counts:?}");
+}
+#[test]
+fn a_pm_algo_cancel_proven_after_settling_reports_nothing() {
+    for amending in [true, false] {
+        let mut h = ready();
+        amend_or_cancel(&mut h, amending);
+        let delete = cancel(&mut h);
+        h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+        for status in ["NEW", "CANCELED"] {
+            let query = h.take("/papi/v1/um/algo/algoOrder");
+            h.reply(query.id, 200, "", &proof(status).to_string());
+            h.advance(500.);
+        }
+        assert!(unknown_events(&h).is_empty(), "{:?}", h.events);
     }
 }

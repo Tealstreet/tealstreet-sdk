@@ -504,7 +504,7 @@ fn signature_retry_provider_refusal_reports_unknown_exactly_once() {
     assert_eq!(events.len(), 1, "{events:?}");
     // Bitget reports its own Unknown; the engine does not add a second.
     assert!(
-        events[0].fields.contains(&("command", 47u32.into())),
+        events[0].fields.contains(&("command", "command-47".into())),
         "{:?}",
         events[0].fields
     );
