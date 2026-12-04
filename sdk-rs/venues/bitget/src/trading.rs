@@ -1133,33 +1133,15 @@ impl BitgetFutures {
                 None => unknown,
             });
         }
-        // A confirming read that cannot prove its plan gone reports the answered cancel.
-        let source = match job.live.as_ref() {
-            Some(call) if !call.read() => Some((job.telemetry_request, None)),
-            Some(Planned {
-                effect: Effect::ConfirmPlanGone { .. },
-                ..
-            }) => job
-                .plan_cancel_ack
-                .map(|(sent, answered)| (Some(sent), Some(answered))),
-            _ => None,
+        // A refused call seal is the engine's identity budget: it seals Unknown.
+        let seal_refused = match (&job.plan, current) {
+            (Some(plan), Some((slot, context))) => {
+                cx.finish_plan_call(plan, slot, context).is_err()
+            }
+            _ => false,
         };
-        if error.outcome == Some(Outcome::Unknown)
-            && !job.engine_unknown_event
-            && let Some((sent, answered)) = source
-        {
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_TEXT,
-                crate::telemetry::unknown_outcome_fields(
-                    job.id,
-                    sent,
-                    answered,
-                    &job.ids,
-                    error.elements.as_deref(),
-                ),
-            );
+        if error.outcome == Some(Outcome::Unknown) || seal_refused {
+            Self::report_unknown(cx, &job, error.elements.as_deref());
         }
         // The cancel landed and nothing replaced it: lead with what the user must act on.
         if job.effective
@@ -1216,10 +1198,6 @@ impl BitgetFutures {
                 debug_assert!(failed.is_ok(), "Preflight terminal stranded");
             }
             (Some(plan), note) => {
-                if let Some((slot, context)) = current {
-                    let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
-                }
                 // The rollback note is safety text: a protection order may remain.
                 let failed = match note {
                     Some(note) => cx.fail_plan_noted(plan, error, &note),
@@ -1248,18 +1226,53 @@ impl BitgetFutures {
                 debug_assert!(ended.is_ok(), "empty Plan terminal stranded");
             }
             Some(plan) => {
-                if let Some((slot, context)) = current {
-                    let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
-                }
+                // A refused call seal is the engine's identity budget: it seals Unknown.
+                let seal_refused = current.is_some_and(|(slot, context)| {
+                    cx.finish_plan_call(plan, slot, context).is_err()
+                });
                 if cx.done_plan(plan, ids).is_err() {
                     let failed =
                         cx.fail_plan(plan, VenueError::new("Bitget job ended without its call"));
                     debug_assert!(failed.is_ok(), "Plan terminal stranded");
+                    if seal_refused && failed.is_ok() {
+                        Self::report_unknown(cx, &job, None);
+                    }
                 }
             }
         }
         self.next_job(cx);
+    }
+
+    /// One `order.outcome_unknown` for the job unless the engine's seal hook owns
+    /// it. Scrubbing drops an unreportable ID; it never drops the event.
+    fn report_unknown(
+        cx: &mut Cx<'_, Pending>,
+        job: &Job,
+        elements: Option<&safe_cex_engine::write_plan::ElementOutcomes>,
+    ) {
+        // A confirming read that cannot prove its plan gone reports the answered cancel.
+        let source = match job.live.as_ref() {
+            Some(call) if !call.read() => Some((job.telemetry_request, None)),
+            Some(Planned {
+                effect: Effect::ConfirmPlanGone { .. },
+                ..
+            }) => job
+                .plan_cancel_ack
+                .map(|(sent, answered)| (Some(sent), Some(answered))),
+            _ => None,
+        };
+        if !job.engine_unknown_event
+            && let Some((sent, answered)) = source
+        {
+            cx.event(
+                Level::Warn,
+                "order.outcome_unknown",
+                UNKNOWN_TEXT,
+                crate::telemetry::unknown_outcome_fields(
+                    job.id, sent, answered, &job.ids, elements,
+                ),
+            );
+        }
     }
 
     /// The active job ended: wake the oldest queued Preflight (FIFO).

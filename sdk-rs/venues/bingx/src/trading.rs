@@ -285,6 +285,21 @@ impl Run {
         cx.event(event.level, event.code, event.message, event.fields);
     }
 
+    /// An engine-refused proven reply seals here too, so its Unknown reports once
+    /// with the same scrubbed fields; an unreportable field never drops the event.
+    fn fail_reporting(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        if cx.fail_plan(&request.plan, error.clone()).is_ok() && unknown {
+            self.emit_native_unknown(cx, request.command, status, &error);
+        }
+    }
+
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
@@ -1109,6 +1124,27 @@ impl Trading {
             .record_failure(request.write, &request.call, error.clone());
         run.failure(error)
     }
+
+    /// A proven reply the engine refused to record fails like any other terminal.
+    fn fail_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let error = self.journal_failure(request, error);
+        match self
+            .jobs
+            .get(&request.command)
+            .filter(|run| run.plan.owner() == request.plan.owner())
+        {
+            Some(run) => run.fail_reporting(cx, request, status, error),
+            None => {
+                let _ = cx.fail_plan(&request.plan, error);
+            }
+        }
+    }
     pub fn on_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1300,9 +1336,8 @@ impl Trading {
             ) {
                 Ok(_) => Ok(ids),
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             }
@@ -1390,9 +1425,8 @@ impl Trading {
             let fact = match cx.classify_write(&request.context, table, native.as_ref(), message) {
                 Ok(fact) => fact,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1454,9 +1488,8 @@ impl Trading {
             ) {
                 Ok(grant) => grant,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1471,8 +1504,7 @@ impl Trading {
                         self.queue(cx, credentials, request);
                     }
                     Err(error) => {
-                        let error = self.journal_failure(&request, error.venue_error());
-                        let _ = cx.fail_plan(&request.plan, error);
+                        self.fail_response(cx, &request, response.status, error.venue_error());
                     }
                 }
                 return;
@@ -1625,7 +1657,7 @@ impl Trading {
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let error = run.failure(unknown("BingX write settlement refused"));
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);
@@ -1680,7 +1712,7 @@ impl Trading {
             let cause = VenueError::new("BingX follow-up settlement refused");
             run.abandon(&cause);
             let error = run.failure(cause);
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);

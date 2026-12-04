@@ -1728,3 +1728,43 @@ fn unknown_hook_follow_up_read_after_an_accepted_cancel_matches_its_outcome() {
         "{seen:?}"
     );
 }
+
+/// An accepted reply whose order ID overflows the engine's identity budget seals
+/// Unknown and reports once, with the oversized ID scrubbed; boundary IDs succeed.
+#[test]
+fn unknown_hook_oversized_accepted_order_id_reports_once_without_the_id() {
+    for frame_fed in [false, true] {
+        for (length, unknown) in [(32, false), (1024, false), (1025, true), (4096, true)] {
+            let mut e = telemetry_engine(frame_fed);
+            place(&mut e, 1);
+            let first = packet(&collect(&mut e, START));
+            let actions = respond(
+                &mut e,
+                &first,
+                START + 1.,
+                200,
+                &json!({"code": 0, "msg": "", "data": {"orderId": "7".repeat(length)}}).to_string(),
+            );
+            let outcome = failures(&actions).first().and_then(|error| error.outcome);
+            if unknown {
+                assert_eq!(outcome, Some(Outcome::Unknown), "{length}");
+                assert_unknown_event(&actions, None);
+                assert!(
+                    unknown_events(&actions)[0]
+                        .fields
+                        .contains(&("placedOrderIds", "".into())),
+                    "{length}: oversized ID scrubbed"
+                );
+            } else {
+                assert!(failures(&actions).is_empty(), "{length}");
+                assert_eq!(ids(&actions), ["7".repeat(length)], "{length}");
+                assert!(unknown_events(&actions).is_empty(), "{length}");
+            }
+            assert!(writes(&actions).is_empty(), "{length}");
+            assert!(
+                unknown_events(&respond(&mut e, &first, START + 2., 200, "{}")).is_empty(),
+                "{length}: late reply"
+            );
+        }
+    }
+}

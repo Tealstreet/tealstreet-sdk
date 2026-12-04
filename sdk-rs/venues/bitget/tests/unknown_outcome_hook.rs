@@ -376,3 +376,106 @@ fn an_unresolved_amend_reports_each_unknown_seal_once() {
         "{seen:?}"
     );
 }
+
+/// An accepted row whose order ID overflows the engine's identity budget seals
+/// Unknown and reports once, with the oversized ID scrubbed; boundary IDs succeed.
+#[test]
+fn an_oversized_accepted_order_id_reports_once_without_the_id() {
+    for frame_fed in [false, true] {
+        for (length, unknown) in [(32, false), (1024, false), (1025, true), (4096, true)] {
+            let mut h = harness(frame_fed);
+            let request = place(&mut h);
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            let reply = serde_json::json!({"code":"00000","data":{
+                "successList":[{
+                    "orderId": "7".repeat(length),
+                    "clientOid": body["orderList"][0]["clientOid"],
+                }],
+                "failureList":[],
+            }});
+            h.reply(request.id, 200, &reply.to_string());
+            let outcome = h.failures.last().and_then(|error| error.outcome);
+            if unknown {
+                assert_eq!(outcome, Some(Outcome::Unknown), "{length}");
+                assert_eq!(unknowns(&h).len(), 1, "{length}");
+                safe_projection(unknowns(&h)[0], request.id);
+                assert_eq!(field(unknowns(&h)[0], "placedOrderIds"), &Value::from(""));
+            } else {
+                assert!(h.failures.is_empty(), "{length}");
+                assert_eq!(
+                    h.done,
+                    [(71, Ok(serde_json::json!(["7".repeat(length)]).to_string()))],
+                    "{length}"
+                );
+                assert!(unknowns(&h).is_empty(), "{length}");
+            }
+            h.reply(request.id, 200, &reply.to_string());
+            assert_eq!(
+                unknowns(&h).len(),
+                usize::from(unknown),
+                "{length}: late reply"
+            );
+        }
+    }
+}
+
+/// A two-batch placement whose first acknowledgement overflows the identity
+/// budget cannot continue to its second batch; that refusal also reports once.
+#[test]
+fn an_oversized_first_batch_acknowledgement_reports_once_without_the_id() {
+    for frame_fed in [false, true] {
+        for (length, unknown) in [(32, false), (1024, false), (1025, true), (4096, true)] {
+            let mut h = harness(frame_fed);
+            let order =
+                r#"{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.6,"price":110}"#;
+            h.command(Command::PlaceOrders {
+                command: 71,
+                orders: vec![serde_json::from_str(order).unwrap(); 51],
+            });
+            let first = h.take("/batch-place-order");
+            let body: serde_json::Value =
+                serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+            let rows = body["orderList"].as_array().unwrap();
+            assert_eq!(rows.len(), 50);
+            let reply = serde_json::json!({"code":"00000","data":{
+                "successList": rows.iter().enumerate().map(|(index, row)| serde_json::json!({
+                    "orderId": if index == 0 { "7".repeat(length) } else { (index + 1).to_string() },
+                    "clientOid": row["clientOid"],
+                })).collect::<Vec<_>>(),
+                "failureList":[],
+            }});
+            h.reply(first.id, 200, &reply.to_string());
+            let second = h
+                .requests
+                .iter()
+                .any(|request| request.url.contains("/batch-place-order"));
+            if unknown {
+                assert_eq!(
+                    h.failures.last().and_then(|error| error.outcome),
+                    Some(Outcome::Unknown),
+                    "{length}"
+                );
+                assert!(!second, "{length}: no second batch");
+                assert_eq!(unknowns(&h).len(), 1, "{length}");
+                safe_projection(unknowns(&h)[0], first.id);
+                let ids = field(unknowns(&h)[0], "placedOrderIds").as_str().unwrap();
+                assert!(
+                    !ids.contains(&"7".repeat(33)),
+                    "{length}: oversized ID scrubbed"
+                );
+                assert_eq!(ids.split(',').count(), 16, "{length}: other IDs kept");
+            } else {
+                assert!(h.failures.is_empty(), "{length}");
+                assert!(second, "{length}: second batch follows");
+                assert!(unknowns(&h).is_empty(), "{length}");
+            }
+            h.reply(first.id, 200, &reply.to_string());
+            assert_eq!(
+                unknowns(&h).len(),
+                usize::from(unknown),
+                "{length}: late reply"
+            );
+        }
+    }
+}
