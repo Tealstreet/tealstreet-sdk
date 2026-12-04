@@ -140,6 +140,9 @@ pub struct Okx {
     /// Exact missing public topics stay retired across socket reconnections
     /// while the catalogue keeps their instrument: interest key to the `instId`.
     refused_public_topics: HashMap<String, String>,
+    /// Held instruments the last complete catalogue omitted: kept in the store
+    /// for their position or order, but never streamed until OKX lists them.
+    unlisted_instruments: HashSet<String>,
     /// When a retired topic last asked for a catalogue refresh.
     retired_refresh_at: Option<f64>,
     /// A retirement inside the refresh window reads the catalogue at its end.
@@ -268,6 +271,7 @@ impl Okx {
             live_tickers: Default::default(),
             skipped_instruments: HashSet::new(),
             refused_public_topics: HashMap::new(),
+            unlisted_instruments: HashSet::new(),
             retired_refresh_at: None,
             retired_refresh_timer: None,
             skipping_instruments: HashSet::new(),
@@ -1668,8 +1672,8 @@ impl Venue for Okx {
                 let was_loaded = cx.store.loaded().markets;
                 // A complete catalogue drops what OKX no longer lists (a delisting);
                 // an instrument the account still holds a position or order in stays.
-                let listed: Option<HashSet<String>> = (!incomplete && !self.catalogue_partial)
-                    .then(|| rows.iter().map(|row| row.id.clone()).collect());
+                let rows_listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+                let listed = (!incomplete && !self.catalogue_partial).then_some(&rows_listed);
                 let mut merged = cx.store.markets().to_vec();
                 let before = merged.len();
                 if let Some(listed) = &listed {
@@ -1707,12 +1711,34 @@ impl Venue for Okx {
                             .push(market.id.clone());
                     }
                 }
-                // A dropped instrument takes its retired topics with it, so a
-                // relisting subscribes afresh; a still-listed one stays retired.
-                let underlying_products = &self.underlying_products;
-                self.refused_public_topics.retain(|_, id| {
-                    cx.store.market_by_id(id).is_some() || underlying_products.contains_key(id)
-                });
+                // Only OKX's own listing decides what streams and what stays retired;
+                // a row kept for a holding is no proof OKX still lists it.
+                let unlisted_before = self.unlisted_instruments.clone();
+                let refused_before = self.refused_public_topics.len();
+                if let Some(listed) = listed {
+                    self.unlisted_instruments = cx
+                        .store
+                        .markets()
+                        .iter()
+                        .filter(|market| !listed.contains(&market.id))
+                        .map(|market| market.id.clone())
+                        .collect();
+                    // An unlisted instrument takes its retired topics with it, so a
+                    // relisting subscribes afresh; a still-listed one stays retired.
+                    let products = &self.products;
+                    let underlyings: HashSet<&str> = listed
+                        .iter()
+                        .filter_map(|id| products.get(id))
+                        .map(|product| product.underlying.as_str())
+                        .collect();
+                    self.refused_public_topics
+                        .retain(|_, id| listed.contains(id) || underlyings.contains(id.as_str()));
+                } else {
+                    self.unlisted_instruments
+                        .retain(|id| !rows_listed.contains(id));
+                }
+                let streams_changed = self.unlisted_instruments != unlisted_before
+                    || self.refused_public_topics.len() != refused_before;
                 let authenticated = match self.finish_eea_config(cx) {
                     Some(Ok(())) => true,
                     Some(Err(())) => break 'settle,
@@ -1725,7 +1751,7 @@ impl Venue for Okx {
                     if !authenticated {
                         self.account_start(cx);
                     }
-                } else if added || removed {
+                } else if added || removed || streams_changed {
                     if added {
                         self.ticker_seed(cx, true);
                     }

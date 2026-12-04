@@ -105,6 +105,26 @@ impl Okx {
             }
         }
     }
+    /// Markets whose public data streams: a held instrument OKX no longer
+    /// lists keeps its store row but has nothing to stream.
+    fn streamed_markets<'a>(
+        &'a self,
+        store: &'a safe_cex_engine::Store,
+    ) -> impl Iterator<Item = &'a safe_cex_engine::model::Market> {
+        store
+            .markets()
+            .iter()
+            .filter(|market| !self.unlisted_instruments.contains(&market.id))
+    }
+    fn streamed_market<'a>(
+        &self,
+        store: &'a safe_cex_engine::Store,
+        symbol: &str,
+    ) -> Option<&'a safe_cex_engine::model::Market> {
+        store
+            .market(symbol)
+            .filter(|market| !self.unlisted_instruments.contains(&market.id))
+    }
     pub(super) fn feed_channel(&self, feed: FeedId) -> Option<usize> {
         self.connections.iter().position(|c| c.feed == Some(feed))
     }
@@ -129,7 +149,7 @@ impl Okx {
                 "funding-rate",
             ] {
                 let mut seen = HashSet::new();
-                for market in store.markets() {
+                for market in self.streamed_markets(store) {
                     let id = if name == "index-tickers" {
                         self.products
                             .get(&market.id)
@@ -143,7 +163,7 @@ impl Okx {
                 }
             }
             for symbol in self.books.keys() {
-                if let Some(m) = store.market(symbol) {
+                if let Some(m) = self.streamed_market(store, symbol) {
                     add(book_topic(&m.id));
                 }
             }
@@ -172,9 +192,10 @@ impl Okx {
             }
             if channel == BUSINESS {
                 for (symbol, interval) in self.candles.keys() {
-                    if let (Some(m), Some(channel)) =
-                        (store.market(symbol), candle_channel(*interval))
-                    {
+                    if let (Some(m), Some(channel)) = (
+                        self.streamed_market(store, symbol),
+                        candle_channel(*interval),
+                    ) {
                         add(Topic::instrument(&channel, &m.id));
                     }
                 }

@@ -209,6 +209,23 @@ fn a_delisted_instrument_leaves_the_catalogue_on_the_refresh() {
 #[test]
 fn an_unlisted_instrument_the_account_holds_stays_in_the_catalogue() {
     let (mut e, public, _) = subscribed();
+    hold_rvn(&mut e);
+    ws(&mut e, public, &native_refusal("open-interest"));
+    let mut out = prepared(&mut e, 4.0);
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(MARKET), 5.0);
+    prepared(&mut e, 5.0);
+    assert!(e.store().market_by_id(RVN).is_some());
+    // Kept for the order, but OKX no longer lists it: nothing of it streams.
+    let replay = reconnect(&mut e, public);
+    for channel in ["tickers", "mark-price", "open-interest", "funding-rate"] {
+        assert!(!has_topic(&replay, "subscribe", channel, RVN), "{channel}");
+    }
+    assert!(has_topic(&replay, "subscribe", "tickers", "BTC-USDT-SWAP"));
+}
+
+/// An open order on RVN keeps its market row through a delisting.
+fn hold_rvn(e: &mut Engine<Okx>) {
     let symbol = e.store().market_by_id(RVN).unwrap().symbol.clone();
     e.store_mut().set_orders(vec![Order {
         id: "1".into(),
@@ -231,16 +248,6 @@ fn an_unlisted_instrument_the_account_holds_stays_in_the_catalogue() {
         stop_loss: None,
         extra: None,
     }]);
-    ws(&mut e, public, &native_refusal("open-interest"));
-    let mut out = prepared(&mut e, 4.0);
-    let request = take_http(&mut out);
-    reply(&mut e, &request, &envelope(MARKET), 5.0);
-    prepared(&mut e, 5.0);
-    assert!(e.store().market_by_id(RVN).is_some());
-    // Still in the catalogue, so its refused channel stays retired.
-    let replay = reconnect(&mut e, public);
-    assert!(!has_topic(&replay, "subscribe", "open-interest", RVN));
-    assert!(has_topic(&replay, "subscribe", "tickers", RVN));
 }
 
 #[test]
@@ -387,4 +394,53 @@ fn a_refusal_inside_the_refresh_window_refreshes_when_it_ends() {
         .expect("a refresh at the window's end");
     e.handle(at, Event::TimerFired { timer });
     assert!(markets_refresh(&prepared(&mut e, at)));
+}
+
+/// Codex #4089: a held instrument OKX stops listing keeps its store row, yet
+/// its absence still releases its retired topics, so its relisting streams again.
+#[test]
+fn a_held_instrument_relisted_after_its_absence_streams_its_refused_topic() {
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    // The control's absence refresh comes from an unrelated refusal; both recover.
+    for refused in [false, true] {
+        let (mut e, public, _) = subscribed();
+        hold_rvn(&mut e);
+        let first = if refused { RVN } else { "BTC-USDT-SWAP" };
+        let absence = refuse_and_refresh(&mut e, public, "tickers", first, MARKET, 4.0);
+        assert!(e.store().market_by_id(RVN).is_some(), "{refused}");
+        assert!(
+            !has_topic(&absence, "subscribe", "tickers", RVN),
+            "{refused}"
+        );
+        let (public, replay) = reconnect_at(&mut e, public, 60_000.0);
+        assert!(
+            !has_topic(&replay, "subscribe", "tickers", RVN),
+            "{refused}"
+        );
+        e.store_mut().set_orders(Vec::new());
+        let relisting = refuse_and_refresh(
+            &mut e,
+            public,
+            "funding-rate",
+            "BTC-USDT-SWAP",
+            &listed,
+            70_000.0,
+        );
+        assert!(
+            has_topic(&relisting, "subscribe", "tickers", RVN),
+            "{refused}: {relisting:?}"
+        );
+        let (_, replay) = reconnect_at(&mut e, public, 80_000.0);
+        assert!(
+            has_topic(&replay, "subscribe", "tickers", RVN),
+            "{refused}: {replay:?}"
+        );
+        // BTC stays listed, so its refused channel stays retired.
+        assert!(!has_topic(
+            &replay,
+            "subscribe",
+            "funding-rate",
+            "BTC-USDT-SWAP"
+        ));
+    }
 }

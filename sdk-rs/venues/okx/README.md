@@ -13,13 +13,17 @@ window refreshes them when it ends rather than not at all. A complete refreshed
 catalogue drops instruments OKX no longer lists unless the account holds a
 position or order in them; a partial one only adds and updates.
 
-A retired topic lasts as long as the catalogue keeps its instrument (or, for
-`index-tickers`, a market on that underlying). When a catalogue drops the
-instrument, its retired topics go with it, so a later catalogue that lists it
-again subscribes every channel afresh. While it stays listed, its retired topics
-stay retired rather than being refused again on each refresh. The retired set is
-therefore bounded by the current catalogue's topics. Private/business errors,
-unbound refusals and other public topics are unchanged, and stay errors.
+Only OKX's own listing decides what streams. An instrument a complete catalogue
+omits but the store keeps for a position or order streams no public topic (nor
+book or candles) until a catalogue lists it again; a partial catalogue can only
+relist. A retired topic lasts while complete catalogues still list its
+instrument (or, for `index-tickers`, a listed market on that underlying). One
+that omits it releases its retired topics, so a later relisting subscribes every
+channel afresh, whether or not the store kept the row. While OKX lists it, its
+retired topics stay retired rather than being refused again on each refresh. The
+retired set is therefore bounded by the current catalogue's topics.
+Private/business errors, unbound refusals and other public topics are unchanged,
+and stay errors.
 
 ## Historical fill fees
 
