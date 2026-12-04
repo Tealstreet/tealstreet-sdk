@@ -14,3 +14,8 @@ refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.
 Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
+
+Hyperliquid plain placement commands already queued behind a placement's write join
+that `na` action as row-attributed execution observers; each is sealed with only its
+own declared rows, and nothing waits for later arrivals. See
+`sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
