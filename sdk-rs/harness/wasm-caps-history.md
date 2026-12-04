@@ -3207,3 +3207,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | combined | 18710558 (job 144812967548) | 18703360 | 18721792 |
 | bitget | 3071119 (job 144812967612) | 3068928 | 3082240 |
+
+## 2026-12-04 — #3869 raises caps at f3dab01a
+
+unknown-telemetry (#3869) At #3869 head `f3dab01a`, Rust SDK run 47280449860 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18726137 (job 144865108748) | 18721792 | 18737152 |
