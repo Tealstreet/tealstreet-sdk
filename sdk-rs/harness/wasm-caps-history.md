@@ -3406,3 +3406,22 @@ the growth crossed the byte ceiling.
 | --- | ---: | ---: | ---: |
 | backpack | 2357845 (job 144897712638) | 2355200 | 2368512 |
 | bitunix | 2239082 (job 144897712875) | 2236416 | 2249728 |
+
+## 2026-12-04 — #4068 raises caps at 8caa02ad
+
+Positions completeness, after the master merge of e2979bc4. At #4068 head `8caa02ad`, Rust SDK run 47303740980 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): apexomni +3311 B (master 2340705 B), asterdex +1912 B (master 2505309 B), bingx +3580 B (master 2480622 B), bitget +7264 B (master 3081976 B), combined +48627 B (master 18745975 B), okx +4842 B (master 2347550 B), phemex +3598 B (master 2384906 B).
+Cause: #4068's position-completeness reporting in `sdk-rs/engine`, `sdk-rs/safe-cex-types` and every venue crate.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18794602 (job 144942564513) | 18776064 | 18805760 |
+| apexomni | 2344016 (job 144942565423) | 2343936 | 2355200 |
+| asterdex | 2507221 (job 144942565332) | 2506752 | 2518016 |
+| bingx | 2484202 (job 144942565287) | 2481152 | 2494464 |
+| bitget | 3089240 (job 144942565294) | 3086336 | 3099648 |
+| okx | 2352392 (job 144942565606) | 2348032 | 2363392 |
+| phemex | 2388504 (job 144942565730) | 2386944 | 2399232 |
