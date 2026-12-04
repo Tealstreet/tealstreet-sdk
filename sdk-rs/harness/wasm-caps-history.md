@@ -3547,3 +3547,19 @@ Cause: #4068's position-completeness reporting in `sdk-rs/engine`, `sdk-rs/safe-
 | bitget | 3089240 (job 144942565294) | 3086336 | 3099648 |
 | okx | 2352392 (job 144942565606) | 2348032 | 2363392 |
 | phemex | 2388504 (job 144942565730) | 2386944 | 2399232 |
+
+## 2026-12-04 — #4068 raises caps at dfe0ec22
+
+Positions completeness census (TEAL-294). At #4068 head `dfe0ec22`, Rust SDK run 47352768376 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `82f5cbac` (this PR's base; master run 47349860182): bitget +7285 B (master 3095650 B), bitrue +1636 B (master 2140769 B), combined +48545 B (master 18767474 B), kucoin +3047 B (master 2107652 B).
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18816019 (job 145110315572) | 18805760 | 18827264 |
+| bitget | 3102935 (job 145110316927) | 3101696 | 3113984 |
+| bitrue | 2142405 (job 145110317179) | 2142208 | 2153472 |
+| kucoin | 2110699 (job 145110317147) | 2110464 | 2121728 |
