@@ -231,11 +231,13 @@ fn a_post_only_refusal_keeps_its_words_and_ends_with_the_post_only_reason() {
     let error = trace.failed.expect("a refused placement");
     assert_eq!(error["message"], expected, "{error}");
     assert_eq!(error["outcome"], "rejected", "{error}");
+    assert_eq!(error["causeCode"], "POST_ONLY_WOULD_TAKE");
     let elements = error["elements"].as_array().expect("the order's row");
     assert_eq!(elements[0]["status"], "notSent");
     assert_eq!(elements[0]["error"]["message"], expected);
     assert_eq!(elements[0]["error"]["kind"], "rejected");
     assert_eq!(elements[0]["error"]["outcome"], "rejected");
+    assert_eq!(elements[0]["error"]["causeCode"], "POST_ONLY_WOULD_TAKE");
 }
 
 #[test]

@@ -2729,6 +2729,8 @@ impl BybitLinear {
                     && status != "Filled"
                     && !QUIET_REJECT_REASONS.contains(&reason)
                 {
+                    // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
+                    // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
                     if reason == POST_ONLY_REJECT_REASON {
                         let error = VenueError::post_only_refused(reason, reason);
                         cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
