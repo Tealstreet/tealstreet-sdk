@@ -706,3 +706,111 @@ fn a_native_terminal_row_retires_a_visible_cancel_pin() {
         "native terminal evidence wins permanently"
     );
 }
+
+#[test]
+fn symbol_cancel_includes_routable_dropped_rows_only_for_that_symbol() {
+    let mut h = Harness::classic();
+    h.private_message(PLAN);
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 71,
+        symbol: "ETHUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.command(Command::CancelSymbolOrders {
+        command: 72,
+        symbol: "BTCUSDT".into(),
+    });
+    let normal = h.take("/batch-cancel-orders");
+    assert!(normal.body.unwrap().contains(r#""orderId":"1""#));
+    h.reply(normal.id, 200, ACCEPTED);
+    let plan = h.take("/cancel-plan-order");
+    assert!(plan.body.unwrap().contains("pos_loss"));
+}
+
+fn uta() -> Harness {
+    let mut h = Harness::private_started();
+    h.respond(
+        "/account/settings",
+        200,
+        r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+    );
+    h.respond(
+        "/current-position",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    h.respond(
+        "/account/assets",
+        200,
+        r#"{"code":"00000","data":{"accountEquity":"1000","effEquity":"900","unrealisedPnl":"0"}}"#,
+    );
+    h.respond(
+        "/unfilled-orders",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    while h
+        .requests
+        .iter()
+        .any(|r| r.url.contains("/unfilled-strategy-orders"))
+    {
+        h.respond(
+            "/unfilled-strategy-orders",
+            200,
+            r#"{"code":"00000","data":[]}"#,
+        );
+    }
+    h.login();
+    h
+}
+
+#[test]
+fn uta_dropped_presets_named_with_their_entry_use_one_regular_cancel() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
+    assert!(h.engine.store().order("1__stop_loss").is_some());
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    cancel_ids(&mut h, 73, &PRESET_TREE);
+    let request = h.take("/api/v3/trade/cancel-order");
+    assert!(request.body.unwrap().contains(r#""orderId":"1""#));
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"1"}}"#,
+    );
+    assert!(h
+        .done
+        .iter()
+        .any(|(id, result)| *id == 73 && result.is_ok()));
+    for id in PRESET_TREE {
+        assert!(h.engine.store().lost_order(id).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn uta_dropped_presets_need_their_regular_parent_and_never_cancel_it_alone() {
+    for keep_parent in [false, true] {
+        let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
+        let parent = h.engine.store().order("1").unwrap().clone();
+        h.engine.store_mut().set_orders(if keep_parent { vec![parent] } else { vec![] });
+        h.requests.clear();
+        cancel(&mut h, 74, "1__stop_loss");
+        assert!(h.requests.is_empty(), "a leg alone must not end its entry");
+        assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+        if keep_parent {
+            cancel_ids(&mut h, 75, &PRESET_TREE);
+            h.take("/api/v3/trade/cancel-order");
+            assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+        } else {
+            h.engine.store_mut().forget_lost_orders(&["1"]);
+            cancel_ids(&mut h, 76, &PRESET_TREE);
+            assert!(h.requests.is_empty());
+            assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+        }
+    }
+}

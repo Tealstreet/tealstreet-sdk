@@ -1431,6 +1431,21 @@ impl BitgetFutures {
         id: &str,
     ) -> Option<&'s Order> {
         store.lost_order(id).filter(|order| {
+            if self.account.uta && is_preset_child(order) {
+                // Presets share a regular entry's native identity, never a strategy's.
+                return order.parent_id.as_deref().is_some_and(|id| {
+                    store
+                        .order(id)
+                        .or_else(|| store.lost_order(id))
+                        .is_some_and(|parent| {
+                            parent.kind == OrderType::Limit
+                                && parent.parent_id.is_none()
+                                && parent.symbol == order.symbol
+                                && !self.account.plans.contains_key(id)
+                                && !self.account.plans.contains_key(&order.id)
+                        })
+                });
+            }
             if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
                 return true;
             }
@@ -1685,6 +1700,11 @@ impl BitgetFutures {
                     .orders()
                     .iter()
                     .filter(|o| o.symbol == *symbol)
+                    .chain(cx.store.lost_orders().filter_map(|o| {
+                        (o.symbol == *symbol)
+                            .then(|| self.routable_lost_order(cx.store, &o.id))
+                            .flatten()
+                    }))
                     .cloned()
                     .collect();
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();

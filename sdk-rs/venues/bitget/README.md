@@ -125,11 +125,16 @@ own symbol routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
 page engine's later source snapshot) is cancelled from that kept copy, by its own
-symbol and plan type, in `CancelOrders` and `CancelOrdersWithSymbols` alike
+symbol and plan type, in `CancelOrders`, `CancelOrdersWithSymbols` and symbol-wide
+`CancelSymbolOrders` alike
 (AGT-394; Sentry TEALSTREET-NEXT-DZG, where Bitget LOCAL users could not cancel
 orders their Open Orders still showed). A trigger order's copy is used only while
 its plan entry still names its route; a later source frame without it leaves the
-copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
+copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
+also prove its regular cancel route from its listed or kept limit parent on the
+same symbol, when neither has strategy metadata. Naming the entry with its
+dropped presets then sends one regular cancel for their shared native identity;
+a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
