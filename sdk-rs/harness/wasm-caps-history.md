@@ -3211,3 +3211,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18747378 (job 144832686776) | 18703360 | 18757632 |
 | grvt | 2326359 (job 144832686777) | 2291712 | 2336768 |
+
+## 2026-12-04 — #3989 raises caps at a8b760ee
+
+TEAL-183 (#3989) At #3989 head `a8b760ee`, Rust SDK run 47286746876 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18767833 (job 144886157748) | 18757632 | 18778112 |
