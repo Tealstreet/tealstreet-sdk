@@ -2524,7 +2524,7 @@ impl BinanceFutures {
                 None
             }
             (Call::Modify { target, post_only }, Ok(body)) => {
-                match self.apply_modify_answer(cx, &target, post_only, body) {
+                match self.apply_modify_answer(cx, &target, post_only, body, None) {
                     Some(Ok(())) => {
                         modified = Some(target.id);
                         None
@@ -4213,16 +4213,6 @@ impl BinanceFutures {
         read: ModifyRead,
         response: Result<Response<'_>, &str>,
     ) {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct State {
-            #[serde(deserialize_with = "crate::options::native_id")]
-            order_id: u64,
-            symbol: String,
-            status: String,
-            price: String,
-            orig_qty: String,
-        }
         let confirmed = response
             .ok()
             .filter(|response| {
@@ -4231,22 +4221,14 @@ impl BinanceFutures {
                     && self.modify_read_current(cx, &read)
             })
             .is_some_and(|response| {
-                let matches = serde_json::from_str::<State>(response.body).is_ok_and(|state| {
-                    Some(state.order_id) == read.intent.target.native
-                        && state.symbol == read.intent.target.symbol
-                        && matches!(state.status.as_str(), "NEW" | "PARTIALLY_FILLED" | "FILLED")
-                        && state.price.parse::<f64>().ok() == Some(read.intent.price)
-                        && state.orig_qty.parse::<f64>().ok() == Some(read.intent.quantity)
-                });
-                matches
-                    && self
-                        .apply_modify_answer(
-                            cx,
-                            &read.intent.target,
-                            read.intent.post_only,
-                            response.body,
-                        )
-                        .is_some_and(|result| result.is_ok())
+                self.apply_modify_answer(
+                    cx,
+                    &read.intent.target,
+                    read.intent.post_only,
+                    response.body,
+                    Some((read.intent.price, read.intent.quantity)),
+                )
+                .is_some_and(|result| result.is_ok())
             });
         self.modify_read_outcome(cx, &read, confirmed);
     }
@@ -4287,6 +4269,7 @@ impl BinanceFutures {
         target: &CancelTarget,
         post_only: bool,
         body: &str,
+        expected: Option<(f64, f64)>,
     ) -> Option<Result<(), VenueError>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -4308,6 +4291,18 @@ impl BinanceFutures {
             .parse::<f64>()
             .ok()
             .filter(|price| price.is_finite() && *price > 0.0);
+        if let Some((expected_price, quantity)) = expected
+            && (Some(answer.order_id) != target.native
+                || answer.symbol != target.symbol
+                || !matches!(
+                    answer.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "FILLED"
+                )
+                || price != Some(expected_price)
+                || answer.orig_qty.parse::<f64>().ok() != Some(quantity))
+        {
+            return None;
+        }
         let ack = CancelAck {
             order_id: answer.order_id,
             symbol: answer.symbol,
