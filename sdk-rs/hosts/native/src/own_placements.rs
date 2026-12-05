@@ -715,30 +715,7 @@ impl OwnPlacements {
                 .filter(|row| seen.as_ref().is_some_and(|seen| !seen.contains(row)))
                 .cloned()
                 .collect();
-            let mut confirmed = Vec::new();
-            if let Some((expected, expiry)) = self.own_joins.get_mut(&key) {
-                changed.retain(|row| {
-                    if now < *expiry
-                        && let Some(index) = expected
-                            .iter()
-                            .position(|p| now < p.expiry && p.leg.matches(row))
-                    {
-                        let accepted = expected[index].command.clone();
-                        confirmed.push((row.clone(), accepted.clone()));
-                        expected.retain(|price| {
-                            !price.leg.same_leg(row)
-                                || !(price.command.id == accepted.id
-                                    || accepted.supersedes(&price.command))
-                        });
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            for (leg, command) in confirmed {
-                self.confirm_join(&key, leg, command, now);
-            }
+            changed.retain(|row| !self.consume_join(&key, row, now));
             if !changed.is_empty() {
                 if in_flight(&key.0) {
                     let mut pending = self
@@ -858,6 +835,28 @@ impl OwnPlacements {
         }
     }
 
+    fn consume_join(&mut self, key: &Key, row: &LegPrice, now: Instant) -> bool {
+        let Some((expected, expiry)) = self.own_joins.get_mut(key) else {
+            return false;
+        };
+        if now >= *expiry {
+            return false;
+        }
+        let Some(index) = expected
+            .iter()
+            .position(|p| now < p.expiry && p.leg.matches(row))
+        else {
+            return false;
+        };
+        let accepted = expected[index].command.clone();
+        expected.retain(|price| {
+            !price.leg.same_leg(row)
+                || !(price.command.id == accepted.id || accepted.supersedes(&price.command))
+        });
+        self.confirm_join(key, row.clone(), accepted, now);
+        true
+    }
+
     fn confirm_join(&mut self, key: &Key, leg: LegPrice, command: JoinCommand, now: Instant) {
         let mut proven = self
             .confirmed_joins
@@ -905,102 +904,79 @@ impl OwnPlacements {
                     .unwrap_or(id)
             })
             .collect();
-        let settled: Vec<Key> = self
+        let now = Instant::now();
+        if let [symbol] = symbols {
+            for id in named.into_iter().filter(|id| joinable.contains(id)) {
+                let key = (symbol.clone(), id);
+                let mut prices = join_prices(kinds, symbol);
+                let outstanding = self
+                    .own_joins
+                    .get(&key)
+                    .is_some_and(|(expected, expiry)| now < *expiry && !expected.is_empty());
+                // A matching current price can belong to an earlier ack while
+                // intervening own edits still await rows. Keep repeated expectations.
+                prices.retain(|price| {
+                    !self
+                        .confirmed_joins
+                        .get(&key)
+                        .is_some_and(|(known, expiry)| {
+                            now < *expiry
+                                && known.iter().any(|(leg, proof)| {
+                                    leg.same_leg(price)
+                                        && (proof.id == command.id || proof.supersedes(command))
+                                })
+                        })
+                        && (self.provisional.contains_key(&key)
+                            || outstanding
+                            || !command.in_flight.is_empty()
+                            || !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
+                                now < *expiry && rows.iter().any(|row| price.matches(row))
+                            }))
+                });
+                if !self.joint.contains_key(&key) && !prices.is_empty() {
+                    let mut expected = self
+                        .own_joins
+                        .remove(&key)
+                        .filter(|(_, expiry)| now < *expiry)
+                        .map(|(expected, _)| expected)
+                        .unwrap_or_default();
+                    expected.retain(|price| now < price.expiry);
+                    expected.extend(prices.into_iter().map(|leg| ExpectedPrice {
+                        leg,
+                        expiry: now + OWN_JOIN_WINDOW,
+                        command: command.clone(),
+                    }));
+                    expected.sort_by_key(|price| price.command.id);
+                    if expected.len() > CAPACITY {
+                        self.mark_joint(&key, &[], now);
+                        continue;
+                    }
+                    insert_bounded(&mut self.own_joins, key.clone(), expected, now);
+                    if let Some((_, expiry)) = self.own_joins.get_mut(&key) {
+                        *expiry = now + OWN_JOIN_WINDOW;
+                    }
+                }
+            }
+        }
+        let settled: Vec<_> = self
             .provisional
             .keys()
             .filter(|(symbol, _)| symbols.contains(symbol))
             .cloned()
             .collect();
-        let now = Instant::now();
-        let mut confirmed: HashMap<Key, Vec<LegPrice>> = HashMap::new();
         for key in settled {
-            let Some((mut pending, expiry)) = self.provisional.remove(&key) else {
+            if deferred.contains(&key) {
+                continue;
+            }
+            let Some((pending, _)) = self.provisional.remove(&key) else {
                 continue;
             };
-            // Naming it proves the command touched it, not that the command added
-            // the new leg: an algo the command itself created can gain another
-            // login's leg in flight. Only an order joinable at dispatch was joined.
-            let sent = join_prices(kinds, &key.0);
-            if named.contains(&key.1) && joinable.contains(&key.1) {
-                pending.changes.retain(|row| {
-                    if sent.iter().any(|price| price.matches(row)) {
-                        confirmed.entry(key.clone()).or_default().push(row.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            if !pending.changes.is_empty() && deferred.contains(&key) {
-                self.provisional.insert(key, (pending, expiry));
-            } else if !pending.changes.is_empty() {
+            if pending
+                .changes
+                .iter()
+                .any(|row| !self.consume_join(&key, row, now))
+            {
                 self.mark_joint(&key, &pending.aliases, now);
-            }
-        }
-        // A placement completes with an existing id only when it joined it.
-        let [symbol] = symbols else {
-            return;
-        };
-        for id in named.into_iter().filter(|id| joinable.contains(id)) {
-            let key = (symbol.clone(), id);
-            let mut prices = join_prices(kinds, symbol);
-            let proven = confirmed.get(&key).map(Vec::as_slice).unwrap_or_default();
-            for leg in proven {
-                self.confirm_join(&key, leg.clone(), command.clone(), now);
-            }
-            // A proven row-first edit supersedes earlier ack-first expectations.
-            if let Some((expected, _)) = self.own_joins.get_mut(&key) {
-                expected.retain(|price| {
-                    now < price.expiry
-                        && !(command.supersedes(&price.command)
-                            && proven.iter().any(|row| price.leg.same_leg(row)))
-                });
-            }
-            let outstanding = self
-                .own_joins
-                .get(&key)
-                .is_some_and(|(expected, expiry)| now < *expiry && !expected.is_empty());
-            // A matching current price can belong to an earlier ack while
-            // intervening own edits still await rows. Keep repeated expectations.
-            prices.retain(|price| {
-                !self
-                    .confirmed_joins
-                    .get(&key)
-                    .is_some_and(|(known, expiry)| {
-                        now < *expiry
-                            && known.iter().any(|(leg, proof)| {
-                                leg.same_leg(price)
-                                    && (proof.id == command.id || proof.supersedes(command))
-                            })
-                    })
-                    && !proven.iter().any(|row| price.matches(row))
-                    && (outstanding
-                        || !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
-                            now < *expiry && rows.iter().any(|row| price.matches(row))
-                        }))
-            });
-            if !self.joint.contains_key(&key) && !prices.is_empty() {
-                let mut expected = self
-                    .own_joins
-                    .remove(&key)
-                    .filter(|(_, expiry)| now < *expiry)
-                    .map(|(expected, _)| expected)
-                    .unwrap_or_default();
-                expected.retain(|price| now < price.expiry);
-                expected.extend(prices.into_iter().map(|leg| ExpectedPrice {
-                    leg,
-                    expiry: now + OWN_JOIN_WINDOW,
-                    command: command.clone(),
-                }));
-                expected.sort_by_key(|price| price.command.id);
-                if expected.len() > CAPACITY {
-                    self.mark_joint(&key, &[], now);
-                    continue;
-                }
-                insert_bounded(&mut self.own_joins, key.clone(), expected, now);
-                if let Some((_, expiry)) = self.own_joins.get_mut(&key) {
-                    *expiry = now + OWN_JOIN_WINDOW;
-                }
             }
         }
     }
@@ -1023,6 +999,34 @@ impl OwnPlacements {
     /// native ids, and a caller's `desk_sl` is not the leg of another's `desk`.
     pub fn placed(&self, symbol: &str, identity: &str) -> bool {
         self.placed_at(symbol, identity, Instant::now())
+    }
+
+    /// Only a proven full-position SL/TP can own a synthetic leg by suffix.
+    pub fn placed_full_leg(&self, order: &safe_cex_engine::model::Order) -> bool {
+        use safe_cex_engine::model::OrderType;
+        let (suffix, kind) = match order.kind {
+            OrderType::StopLoss => ("_sl", "sl"),
+            OrderType::TakeProfit => ("_tp", "tp"),
+            _ => return false,
+        };
+        let Some(native) = order
+            .id
+            .strip_suffix(suffix)
+            .filter(|_| order.amount == 0.0)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        self.placed_at(&order.symbol, native, now)
+            && self
+                .expected_legs
+                .get(&(order.symbol.clone(), native.into()))
+                .is_some_and(|(groups, expiry)| {
+                    now < *expiry
+                        && groups.iter().any(|group| {
+                            group.full == Some(order.side) && group.kinds.contains(&kind)
+                        })
+                })
     }
 
     pub fn placed_at(&self, symbol: &str, identity: &str, now: Instant) -> bool {
@@ -1878,6 +1882,84 @@ mod tests {
                 assert!(!placements.placed(BTC, "foreign"));
             }
         }
+    }
+
+    #[test]
+    fn three_overlapping_repeated_prices_survive_every_ack_order() {
+        for acks in [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ] {
+            let mut placements = OwnPlacements::default();
+            placements.record(BTC, "77");
+            placements.observe_legs(&[leg("77_sl")], |_| false);
+            let joinable = placements.joinable(&[BTC.into()]);
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| true);
+            for (index, id) in acks.into_iter().enumerate() {
+                let price = if id == 2 { 46000.0 } else { 45000.0 };
+                let kinds = amend_leg_kinds(&priced("77_tp", 44000.0), Some(price));
+                let deferred = if index < 2 {
+                    vec![(BTC.into(), "77".into())]
+                } else {
+                    vec![]
+                };
+                let pending: &[u32] = match id {
+                    1 => &[],
+                    2 => &[1],
+                    _ => &[1, 2],
+                };
+                placements.settle(
+                    &[BTC.into()],
+                    Some(r#"["77"]"#),
+                    &joinable,
+                    Some(&kinds),
+                    &deferred,
+                    &JoinCommand::new(id, pending),
+                );
+            }
+            for (index, price) in [46000.0, 45000.0].into_iter().enumerate() {
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", price)], |_| false);
+                let child = format!("own-{index}");
+                placements.link(BTC, &child, &["77".into()]);
+                assert!(
+                    placements.placed(BTC, &child),
+                    "acks={acks:?}, price={price}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_proven_full_position_leg_can_inherit_its_native_identity() {
+        let mut placements = OwnPlacements::default();
+        placements.record_completion(
+            &[BTC.into()],
+            &[(BTC.into(), Some("desk".into()))],
+            r#"["77"]"#,
+            &[],
+            sent(&format!("[{FULL_SL}]")).as_ref(),
+        );
+        let mut row = leg("77_sl");
+        row.client_order_id = Some("desk".into());
+        assert!(placements.placed_full_leg(&row));
+        row.amount = 1.0;
+        assert!(!placements.placed_full_leg(&row));
+        row.amount = 0.0;
+        row.kind = safe_cex_engine::model::OrderType::Limit;
+        assert!(!placements.placed_full_leg(&row));
+        row.kind = safe_cex_engine::model::OrderType::StopLoss;
+        row.id = "77_foreign".into();
+        assert!(!placements.placed_full_leg(&row));
+        placements.record(BTC, "88");
+        row.id = "88_sl".into();
+        assert!(
+            !placements.placed_full_leg(&row),
+            "no full-position placement proof"
+        );
     }
 
     #[test]

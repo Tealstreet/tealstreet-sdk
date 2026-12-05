@@ -378,6 +378,20 @@ fn an_amend_of_an_unknown_order_records_nothing() {
     }
 }
 
+#[test]
+fn an_ordinary_underscore_id_cannot_inherit_an_own_prefix() {
+    for shape in [AmendShape::Hyperliquid, AmendShape::BingX, AmendShape::Okx] {
+        let mut a = login(shape, "a");
+        place(&mut a, 1, BTC);
+        sees(&mut a, "a1_foreign", "desk");
+        amend(&mut a, 2, "a1_foreign");
+        assert!(claims(&a, "a1"));
+        for id in ["a1_foreign", "a2", "0xa2", "bx-a2"] {
+            assert!(!claims(&a, id), "{shape:?}: foreign amend claimed {id}");
+        }
+    }
+}
+
 /// Review B finding 2: ids are recorded under the placement's symbol only.
 #[test]
 fn a_placement_records_its_ids_under_its_own_symbol() {

@@ -207,7 +207,9 @@ identities its own clients placed, read through `AccountHandle::placements`
   two notifications with two keys. **Coinbase** (`coinbase`, `coinbasespot`) answers a repeated
   client id with the existing order's id, which may be another login's, so no
   caller-id placement claims there at all (`set_idempotent_client_ids`).
-- **Amends** record their receipts and completion ids (Hyperliquid's
+- **Amends** recognize a native-id prefix only for a fixed full-position SL/TP
+  synthetic row whose native placement proved that kind and closing side;
+  ordinary underscore IDs confer no ownership. They record their receipts and completion ids (Hyperliquid's
   `{orderIds, clientOrderId}` replacement, BingX's new id, OKX's unchanged id)
   only when the amended row's id or client id is already recorded; an id-only
   amend whose id names rows on two symbols records nothing.
@@ -236,14 +238,18 @@ identities its own clients placed, read through `AccountHandle::placements`
     price appears before the ack. An explicit own full-leg amend supplies the
     same evidence; command prices use the market's tick adjustment. Another
     pending own command can still prove its changes, so an unrelated completion
-    does not reject them. Ack-first edits retain individually expiring prices;
+    does not reject them. Provisional prices are matched after the last eligible
+    pending command ends, so a same-price ack cannot consume another command's
+    observation. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated
     prices retain separate command expectations, matched in order; a proven
     row-first edit also consumes superseded ack-first expectations. Each command
     retains its actor ID and the commands pending when it was dispatched: a
     proven edit supersedes only commands already completed before its dispatch.
     Overlapping own joins retain evidence in either apply/ack order; a delayed
-    completion cannot revive a causally superseded price.
+    completion cannot revive a causally superseded price. A repeated-price
+    expectation also survives intervening commands still pending at its dispatch,
+    even before those commands have acknowledged.
   - Each placement identity retains what one native order it sent could carry
     (`leg_kinds`): its stop/take-profit/trailing kind and non-zero attached
     SL/TP, or a same-side full-position (`amount: 0`) SL and TP merged as an

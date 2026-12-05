@@ -2122,10 +2122,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         let placements = crate::own_placements::lock(&self.placements);
         let ours = placements.placed(&order.symbol, &order.id)
-            || order
-                .id
-                .split_once('_')
-                .is_some_and(|(native, _)| placements.placed(&order.symbol, native))
+            || placements.placed_full_leg(order)
             || order
                 .client_order_id
                 .as_deref()
