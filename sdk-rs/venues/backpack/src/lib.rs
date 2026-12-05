@@ -1156,6 +1156,18 @@ impl Venue for Backpack {
             ),
         }
     }
+    fn http_release_veto(
+        &self,
+        _store: &safe_cex_engine::Store,
+        pending: &Pending,
+        _release: &safe_cex_engine::request_context::HttpRelease,
+    ) -> Result<(), safe_cex_engine::VenueError> {
+        match pending {
+            Pending::Trade(request) => self.trade_attachment_veto(request),
+            Pending::Repair(request) => self.repair_attachment_veto(request),
+            _ => Ok(()),
+        }
+    }
     fn unproven_http_evidence(
         &self,
         pending: &Pending,

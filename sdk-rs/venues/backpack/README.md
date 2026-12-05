@@ -29,6 +29,22 @@ after a proven refusal; Unknown stops the remaining writes. A failed entry skips
 its own protective children.
 These inherited partial-placement cases remain known issues for Sam.
 
+## Imported native attachments
+
+The [private order stream](https://docs.backpack.exchange/#tag/Streams/Private/Order-update)
+uses `a/b` for attached TP/SL triggers, `d/g` for their price sources, `j/k` for
+execution limits and `I` for a related order ID. REST uses
+`takeProfitTriggerPrice`/`stopLossTriggerPrice`, `takeProfitTriggerBy`/`stopLossTriggerBy`,
+`takeProfitLimitPrice`/`stopLossLimitPrice` and `relatedOrderId`.
+Both decoders admit these fields and expose attached trigger prices and sources.
+
+Cancel-replace and automatic trigger repair cannot recreate these native linked
+contracts faithfully. An observed attachment or related ID fences amendments
+before cancellation with a visible `NotSent` refusal, leaving the native order
+open for editing on Backpack. Later REST or stream omissions do not clear that
+fence during the session. SDK-created standalone limit brackets keep their
+existing client-ID linkage and amend behavior.
+
 ## Limit amends (TEAL-239)
 
 Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
