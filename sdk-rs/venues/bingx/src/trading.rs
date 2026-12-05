@@ -159,6 +159,7 @@ struct Job {
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
     amend_source: Option<String>,
+    attachment_unconfirmed: bool,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
@@ -304,6 +305,18 @@ impl Run {
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
+        if self.job.attachment_unconfirmed {
+            error.message = if !self.native_ids.is_empty() {
+                "Order replaced. Attached protection could not be confirmed; check TP/SL."
+            } else if error.outcome == Some(Outcome::Unknown) {
+                "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
+            } else {
+                "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL."
+            }.into();
+            error.outcome = Some(Outcome::Unknown);
+            error.protection = None;
+            error.presents = true;
+        }
         if let Some(detail) = self.cascade_detail() {
             let stop = if error.message.ends_with('.') {
                 ""
@@ -902,6 +915,11 @@ impl Trading {
         let Some(run) = self.jobs.get_mut(&command) else {
             return;
         };
+        let attachment_unconfirmed = run.job.amend_source.as_ref().is_some_and(|id| {
+            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+        });
+        run.job.attachment_unconfirmed |=
+            attachment_unconfirmed && (run.job.cancelled || !run.native_ids.is_empty());
         if run.error.is_some() && !run.job.continue_on_error && !run.job.continue_after_refusal {
             let plan = run.plan.clone();
             let error = run
@@ -912,17 +930,10 @@ impl Trading {
             let _ = cx.fail_plan(&plan, error);
             return;
         }
-        if run.job.amend_source.as_ref().is_some_and(|id| {
-            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
-        }) {
+        if attachment_unconfirmed && !run.job.cancelled && !run.job.steps.is_empty() {
             let error = not_sent(
                 "BingX order protection became linked or unconfirmed during amendment; pending replacement withheld. Check the order and protection.",
             );
-            let error = if run.job.cancelled {
-                run.job.protection_error(error)
-            } else {
-                error
-            };
             let error = run.failure(error);
             let _ = cx.fail_plan(&run.plan, error);
             return;
@@ -1038,7 +1049,11 @@ impl Trading {
         } else {
             let plan = run.plan.clone();
             let refusal = run.cascade_refusal();
-            if let Some(error) = run.error.clone().or(refusal) {
+            if let Some(error) = run.error.clone().or(refusal).or_else(|| {
+                run.job
+                    .attachment_unconfirmed
+                    .then(|| unknown("Attached protection is unconfirmed"))
+            }) {
                 let error = run.failure(error);
                 let _ = cx.fail_plan(&plan, error);
                 return;
@@ -1129,9 +1144,13 @@ impl Trading {
         {
             cascade.not_sent(*link, "its cancel wasn’t sent");
         }
+        let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
+        run.job.attachment_unconfirmed |= (run.job.cancelled || unclear)
+            && run.job.amend_source.as_ref().is_some_and(|id| {
+                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+            });
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
-        let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
         let error = if unclear && run.job.guard.is_none() {
             present_unknown(error, None)
         } else if run.job.cancelled {
@@ -1286,6 +1305,8 @@ impl Trading {
                     let mut current = o.clone();
                     current.status = g.order.status;
                     current.last_update = g.order.last_update;
+                    // Late linkage changes protection knowledge, not zero-fill cancel proof.
+                    current.parent_id = g.order.parent_id.clone();
                     matches!(o.status, OrderStatus::Open | OrderStatus::Canceled)
                         && o.filled == 0.0
                         && current == g.order
@@ -1615,6 +1636,14 @@ impl Trading {
         {
             run.job.cancelled = true;
         }
+        run.job.attachment_unconfirmed |= run.job.amend_source.as_ref().is_some_and(|id| {
+            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+        }) && (run.job.cancelled
+            || canceled
+            || result.as_ref().is_ok_and(|ids| !ids.is_empty())
+            || result
+                .as_ref()
+                .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
         run.writes.settle(&request, &result, canceled);
         let uncertain = result
             .as_ref()

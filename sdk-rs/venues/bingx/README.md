@@ -25,9 +25,13 @@ The stream omits REST attachment metadata. Its absence is unknown, so a price
 move requires a subsequent readable REST snapshot before cancellation or
 `cancelReplace`. A known native attachment refuses replacement even after later
 omissions. Quantity-only LIMIT edits use native `/amend`, retaining venue
-protection. Pending price edits recheck unknown/linked evidence before each
-write and at final transport release. `VENUE_STATE` v3 carries these fences and
-attachment knowledge to frame-fed consumers; older state cannot prove absence.
+protection. Pending price edits recheck unknown/linked evidence before the first
+write and at final transport release. After a proven cancellation, late linkage
+cannot veto the captured replacement. A placed replacement with unconfirmed
+attachments explicitly asks the user to check TP/SL and retains its accepted IDs
+and write outcomes. `VENUE_STATE` v3 carries these fences and
+attachment knowledge to frame-fed consumers; older state cannot prove absence
+or clear an existing unknown fence by omitting its row.
 
 A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends

@@ -189,6 +189,8 @@ impl Guard {
         let mut expected = self.order.clone();
         expected.status = current.status;
         expected.last_update = current.last_update;
+        // A late link is reported at completion; it cannot veto the captured successor.
+        expected.parent_id = current.parent_id.clone();
         if *current != expected
             || current.status != OrderStatus::Canceled
             || current.filled != 0.0
@@ -300,6 +302,7 @@ impl Trading {
             .filter(|r| r.plan.owner() == request.plan.owner())
             .map(|r| &r.job);
         if job
+            .filter(|job| !job.cancelled)
             .and_then(|job| job.amend_source.as_ref())
             .is_some_and(|id| {
                 self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)

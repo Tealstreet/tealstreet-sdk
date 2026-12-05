@@ -4692,6 +4692,305 @@ fn sparse_stream_cannot_authorize_replacing_a_rest_protected_entry() {
     }
 }
 
+#[test]
+fn atomic_replace_with_late_unknown_keeps_accepted_identity_and_warns_about_protection() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("accepted replacement must warn about attachment uncertainty")
+        .1;
+    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+    assert!(
+        error.message.contains("protection") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(error.presents);
+    assert_eq!(error.protection, None);
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "replacement")),
+        "{error:?}"
+    );
+    assert!(
+        matches!(error.elements.as_ref().unwrap().0.as_slice(), [cancel, placed]
+        if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+        && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["replacement"])),
+        "{error:?}"
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == Method::Post
+                && request.url.contains("/trade/cancelReplace"))
+    );
+}
+
+#[test]
+fn atomic_replace_with_late_unknown_and_lost_response_warns_without_inventing_a_placement() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.event(Event::HttpFailed {
+        request: replacement.id,
+        error: "response lost after dispatch",
+    });
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("lost replacement response must warn about attachment uncertainty")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert!(error.message.contains("may still be open"), "{error:?}");
+    assert!(
+        error.message.contains("protection") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|partial| partial.order_ids.is_empty()),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .elements
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|row| matches!(row.result, ElementResult::Unknown { .. })),
+        "{error:?}"
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == Method::Post
+                && request.url.contains("/trade/cancelReplace"))
+    );
+}
+
+fn complete_source_link_after_sent_cancel(after_bind: bool) {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for filled in [false, true] {
+        let orders = serde_json::json!({"code":0,"data":{"orders":[{
+            "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+            "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+            "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE"
+        }]}})
+        .to_string();
+        let mut h = Harness::ready_with_orders(&orders);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(59100.0),
+            amount: None,
+        }));
+        let cancel = h.take("/trade/order?");
+        assert_eq!(cancel.method, Method::Delete);
+        let late = serde_json::json!({"e":"TRADE_UPDATE","E":h.now + 1.0,"o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET",
+            "X":if filled && after_bind {"CANCELED"} else if filled {"PARTIALLY_FILLED"} else {"NEW"},
+            "q":"0.1","z":if filled {"0.01"} else {"0"},
+            "sp":"59000","p":"0","L":"59000","ps":"BOTH","wt":"MARK_PRICE","R":true,"cp":false,
+            "li":"8389765519993909001"
+        }}).to_string();
+        if !after_bind {
+            h.message(&late);
+            assert_eq!(
+                h.engine
+                    .store()
+                    .order(ORDER_ID)
+                    .unwrap()
+                    .parent_id
+                    .as_deref(),
+                Some("8389765519993909001")
+            );
+            assert_eq!(
+                h.engine.store().order(ORDER_ID).unwrap().filled,
+                if filled { 0.01 } else { 0.0 }
+            );
+        }
+        let cancel_ack = serde_json::json!({"code":0,"data":{
+            "orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"
+        }})
+        .to_string();
+        let replacement = if after_bind {
+            h.engine.handle(
+                h.now,
+                Event::HttpResponse {
+                    request: cancel.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: &cancel_ack,
+                    },
+                },
+            );
+            let (preparation, request) = h
+                .engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.method == Method::Post
+                            && request.url.contains("/trade/order") =>
+                        {
+                            Some((preparation, request))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement prepared after accepted cancellation");
+            h.engine.http_prepared(
+                h.now,
+                preparation,
+                Prepared {
+                    id: request.id.0,
+                    expires_at: None,
+                },
+            );
+            let (permit, bound) = h
+                .engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Bind {
+                            permit, request, ..
+                        } => Some((permit, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement bound before late linkage");
+            h.message(&late);
+            assert_eq!(
+                h.engine.store().order(ORDER_ID).unwrap().filled,
+                if filled { 0.01 } else { 0.0 }
+            );
+            let claim = h.engine.claim_http(h.now, permit);
+            if filled {
+                assert!(claim.is_err(), "new fill must still veto the replacement");
+                h.collect();
+                assert!(
+                    !h.requests
+                        .iter()
+                        .any(|request| request.method == Method::Post
+                            && request.url.contains("/trade/order"))
+                );
+                continue;
+            }
+            assert!(
+                matches!(claim, Ok(Claim::Released(_))),
+                "parent metadata alone cannot veto a captured replacement: {claim:?}"
+            );
+            bound
+        } else {
+            h.reply(cancel.id, 200, &cancel_ack);
+            let replacement = h
+                .requests
+                .iter()
+                .find(|request| {
+                    request.method == Method::Post && request.url.contains("/trade/order")
+                })
+                .cloned();
+            if filled {
+                assert!(
+                    replacement.is_none(),
+                    "contradictory fill cannot authorize a replacement"
+                );
+                assert!(h.failures.iter().any(|(command, _)| *command == 89));
+                continue;
+            }
+            replacement.unwrap_or_else(|| {
+                panic!(
+                    "parent metadata alone invalidated accepted cancellation: {:?}",
+                    h.failures
+                )
+            })
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stopPrice"], 59100.0);
+        assert_eq!(body["reduceOnly"], true);
+        assert_eq!(body["workingType"], "MARK_PRICE");
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"9003","status":"NEW"}}}"#,
+        );
+        let error = &h
+            .failures
+            .iter()
+            .find(|(command, _)| *command == 89)
+            .expect("accepted replacement must retain its attachment warning")
+            .1;
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "9003")),
+            "{error:?}"
+        );
+        assert!(
+            matches!(error.elements.as_ref().unwrap().0.as_slice(), [cancel, placed]
+            if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+            && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["9003"])),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn complete_source_parent_link_before_cancel_ack_preserves_replacement_but_not_fills() {
+    complete_source_link_after_sent_cancel(false);
+}
+
+#[test]
+fn complete_source_parent_link_after_replacement_bind_preserves_claim_but_not_fills() {
+    complete_source_link_after_sent_cancel(true);
+}
+
 fn finish_protection_price_reads(h: &mut Harness) {
     for _ in 0..3 {
         if h.requests.iter().any(|r| r.url.contains("/tradingRules")) {
@@ -4893,7 +5192,7 @@ fn late_unknown_or_linked_evidence_vetoes_a_bound_cancel_replace() {
 }
 
 #[test]
-fn late_protection_after_cancel_preserves_applied_outcome_and_reports_unprotected() {
+fn late_protection_after_cancel_preserves_replacement_refusal_and_warns_about_attachments() {
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
     for linked in [false, true] {
         let orders = serde_json::json!({"code":0,"data":{"orders":[{
@@ -4919,21 +5218,24 @@ fn late_protection_after_cancel_preserves_applied_outcome_and_reports_unprotecte
         }
         h.message(&row.to_string());
         h.reply(cancel.id,200,&serde_json::json!({"code":0,"data":{"orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"}}).to_string());
-        assert!(
-            !h.requests
-                .iter()
-                .any(|r| r.method == Method::Post && r.url.contains("/trade/order"))
+        let replacement = h.take("/trade/order");
+        assert_eq!(replacement.method, Method::Post);
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":110411,"msg":"would immediately trigger"}"#,
         );
         let error = &h.failures.iter().find(|(id, _)| *id == 89).unwrap().1;
-        assert_eq!(
-            error.protection,
-            Some(safe_cex_engine::error::Protection::Unprotected),
+        assert_eq!(error.protection, None, "{error:?}");
+        assert!(error.message.contains("Attached protection"), "{error:?}");
+        assert!(
+            error.message.contains("Check open orders and TP/SL"),
             "{error:?}"
         );
         let elements = error
             .elements
             .as_ref()
-            .expect("issued cancellation and withheld successor");
+            .expect("issued cancellation and refused successor");
         assert!(
             matches!(&elements[0].result, ElementResult::Applied { effect:AppliedEffect::Cancel, target_order_id:Some(id), .. } if id==ORDER_ID)
         );
@@ -4972,5 +5274,93 @@ fn rejected_financial_progress_cannot_let_an_older_rest_read_clear_unknown_prote
                 h.failures
             );
         }
+    }
+}
+
+#[test]
+fn a_sent_cancel_with_late_protection_keeps_its_captured_stop_replacement() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for linked in [true, false] {
+        let orders = serde_json::json!({"code":0,"data":{"orders":[{
+            "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+            "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+            "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE"
+        }]}})
+        .to_string();
+        let mut h = Harness::ready_with_orders(&orders);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(59100.0),
+            amount: None,
+        }));
+        let cancel = h.take("/trade/order?");
+        assert_eq!(cancel.method, Method::Delete);
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","q":"0.1","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
+        if linked {
+            row["o"]["i"] = 8389765519993909001_u64.into();
+            row["o"]["li"] = ORDER_ID.into();
+        }
+        h.message(&row.to_string());
+        h.reply(
+            cancel.id,
+            200,
+            &serde_json::json!({"code":0,"data":{
+                "orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"
+            }})
+            .to_string(),
+        );
+        let replacement = h
+            .requests
+            .iter()
+            .find(|request| request.method == Method::Post && request.url.contains("/trade/order"))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "linked={linked}: sent cancel lost its replacement: {:?}",
+                    h.failures
+                )
+            });
+        let body: serde_json::Value =
+            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stopPrice"], 59100.0);
+        assert_eq!(body["reduceOnly"], true);
+        assert_eq!(body["workingType"], "MARK_PRICE");
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"9002","status":"NEW"}}}"#,
+        );
+        let error = &h
+            .failures
+            .iter()
+            .find(|(command, _)| *command == 89)
+            .expect("accepted replacement must warn about unconfirmed native protection")
+            .1;
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert_eq!(error.protection, None);
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "9002")),
+            "{error:?}"
+        );
+        let rows = &error
+            .elements
+            .as_ref()
+            .expect("known cancellation and placement")
+            .0;
+        assert!(
+            matches!(rows.as_slice(), [cancel, placed]
+            if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+            && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["9002"])),
+            "{error:?}"
+        );
     }
 }

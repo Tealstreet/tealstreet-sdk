@@ -159,7 +159,10 @@ impl Trading {
                 .filter(|row| row.3 == Some(true))
                 .map(|row| row.0.clone()),
         );
-        self.unconfirmed_protection = unknown.into_iter().collect();
+        if bytes[0] == VERSION {
+            self.unconfirmed_protection.clear();
+        }
+        self.unconfirmed_protection.extend(unknown);
         self.unconfirmed_protection.extend(
             rows.iter()
                 .filter(|row| row.3.is_none())
@@ -227,6 +230,36 @@ impl Trading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_frames_cannot_clear_unknown_protection_by_omitting_its_row() {
+        for version in [1, 2] {
+            for include_other in [false, true] {
+                let mut copy = Trading::default();
+                copy.observe_protection_evidence("pending-source".into(), false);
+                let mut legacy = vec![version, MODE_KNOWN];
+                legacy.extend_from_slice(&u32::from(include_other).to_le_bytes());
+                if include_other {
+                    for field in ["other-order", "LIMIT", "BOTH"] {
+                        put_str(&mut legacy, field);
+                    }
+                    legacy.push(0);
+                    put_str(&mut legacy, "NEW");
+                    if version == 2 {
+                        put_str(&mut legacy, "");
+                    }
+                }
+                assert!(copy.apply_venue_state(&legacy, &safe_cex_engine::Store::default()));
+                assert!(
+                    copy.unconfirmed_protection.contains("pending-source"),
+                    "version={version} include_other={include_other}: legacy omission cannot reconcile protection"
+                );
+                if include_other {
+                    assert!(copy.unconfirmed_protection.contains("other-order"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn venue_state_round_trips_against_the_store_and_refuses_other_versions() {
