@@ -241,12 +241,18 @@ impl Bingx {
     }
 
     fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+        for (id, attached) in self.account.drain_protection_evidence() {
+            self.trading.observe_protection_evidence(id, attached);
+        }
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
             self.trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
+        }
+        for id in self.account.drain_terminal_evidence() {
+            self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
     }
@@ -1101,7 +1107,10 @@ impl Venue for Bingx {
                 }
                 self.on_item(cx, &mut signed.inner, item);
             }
-            Pending::Account(request) => self.account.on_item(cx, request, item),
+            Pending::Account(request) => {
+                self.account.on_item(cx, request, item);
+                self.observe_orders(cx);
+            }
             Pending::Trade(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
             Pending::PriceBand(_) => {}

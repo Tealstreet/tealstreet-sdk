@@ -14,6 +14,34 @@ the malformed fields without their values. Degraded rows do not authorize
 amendments or clear uncertainty fences; a clean snapshot restores metadata.
 Private execution frames retain their strict decoder.
 
+The [official private stream schema](https://github.com/bingx-api/api-ai-skills/blob/main/skills/swap-ws-account/api-reference.md)
+uses `li` for a TP/SL child's parent order ID; REST uses `parentOrderId`.
+Both names retain the full string identity. Observed parent/group links and
+attached TP/SL fence replacement of the child and its parent for the session.
+Incomplete stream rows still record positive linkage before financial mapping.
+REST rows likewise retain readable links and TP/SL prices before display recovery,
+snapshot admission or terminal suppression; they grant no amendment authority.
+Unreadable attachment fields retain unknown protection; only readable empty
+metadata can prove absence and release a replacement.
+Missing stream reduce-only and close-position flags retain observed values.
+
+The stream omits REST attachment metadata. Its absence is unknown, so a price
+move requires a subsequent readable REST snapshot before cancellation or
+`cancelReplace`. A known native attachment refuses replacement even after later
+omissions. Quantity-only LIMIT edits use native `/amend`, retaining venue
+protection. Pending price edits recheck unknown/linked evidence before the first
+write and at final transport release. After a proven cancellation, late linkage
+cannot veto the captured replacement. A placed replacement with unconfirmed
+attachments explicitly asks the user to check TP/SL and retains its accepted IDs
+and write outcomes. `VENUE_STATE` v3 carries these fences and
+attachment knowledge to frame-fed consumers; older state cannot prove absence
+or clear an existing unknown fence by omitting its row.
+Confirmed terminal rows retire unknown attachment evidence after any active
+amendment settles; observed native links remain fenced for the session.
+Sparse terminal metadata and suppressed replays follow the same retirement.
+An active frame-fed amend retains its uncertainty and TP/SL warning when its
+independent data source retires the original row; omission is not absence proof.
+
 A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends
 `reduceOnly`. Sending it as opening would open a second position, and BingX
