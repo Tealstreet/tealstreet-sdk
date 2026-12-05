@@ -116,7 +116,13 @@ impl LegPrice {
 #[derive(Debug, Default)]
 struct Provisional {
     aliases: Vec<String>,
-    changes: Vec<LegPrice>,
+    changes: Vec<LegChange>,
+}
+
+#[derive(Debug)]
+struct LegChange {
+    leg: LegPrice,
+    dispatched_through: u32,
 }
 
 #[derive(Debug)]
@@ -635,13 +641,15 @@ impl OwnPlacements {
     /// leg new since the last look was added by this account only if its own
     /// command on that symbol was in flight (`in_flight`), which `settle`
     /// decides; otherwise another client added it and the order is joint.
+    /// `in_flight` returns the highest pending actor command ID on a symbol;
+    /// later dispatches cannot prove an earlier observed change.
     /// The first look at an order sets what it carries, whenever it comes; a
     /// leg its own placement never sent (`expected_legs`) was another client's,
     /// and the order is joint.
     pub fn observe_legs(
         &mut self,
         orders: &[safe_cex_engine::model::Order],
-        in_flight: impl Fn(&str) -> bool,
+        in_flight: impl Fn(&str) -> Option<u32>,
     ) {
         let now = Instant::now();
         let mut current: HashMap<Key, RowLegs> = HashMap::new();
@@ -700,7 +708,7 @@ impl OwnPlacements {
             // the other leg does not invalidate an own join (TEAL-173 4b).
             if self.provisional.get(&key).is_some_and(|(pending, _)| {
                 lost.iter()
-                    .any(|old| pending.changes.iter().any(|p| p.matches(old)))
+                    .any(|old| pending.changes.iter().any(|p| p.leg.matches(old)))
             }) && let Some((pending, _)) = self.provisional.remove(&key)
             {
                 self.mark_joint(&key, &pending.aliases, now);
@@ -715,9 +723,11 @@ impl OwnPlacements {
                 .filter(|row| seen.as_ref().is_some_and(|seen| !seen.contains(row)))
                 .cloned()
                 .collect();
-            changed.retain(|row| !self.consume_join(&key, row, now));
+            if !self.provisional.contains_key(&key) {
+                changed.retain(|row| !self.consume_join(&key, row, now, u32::MAX));
+            }
             if !changed.is_empty() {
-                if in_flight(&key.0) {
+                if let Some(dispatched_through) = in_flight(&key.0) {
                     let mut pending = self
                         .provisional
                         .remove(&key)
@@ -730,9 +740,10 @@ impl OwnPlacements {
                         }
                     }
                     for row in changed {
-                        if !pending.changes.contains(&row) {
-                            pending.changes.push(row);
-                        }
+                        pending.changes.push(LegChange {
+                            leg: row,
+                            dispatched_through,
+                        });
                     }
                     if pending.changes.len() > CAPACITY {
                         self.mark_joint(&key, &pending.aliases, now);
@@ -835,17 +846,22 @@ impl OwnPlacements {
         }
     }
 
-    fn consume_join(&mut self, key: &Key, row: &LegPrice, now: Instant) -> bool {
+    fn consume_join(
+        &mut self,
+        key: &Key,
+        row: &LegPrice,
+        now: Instant,
+        dispatched_through: u32,
+    ) -> bool {
         let Some((expected, expiry)) = self.own_joins.get_mut(key) else {
             return false;
         };
         if now >= *expiry {
             return false;
         }
-        let Some(index) = expected
-            .iter()
-            .position(|p| now < p.expiry && p.leg.matches(row))
-        else {
+        let Some(index) = expected.iter().position(|p| {
+            now < p.expiry && p.command.id <= dispatched_through && p.leg.matches(row)
+        }) else {
             return false;
         };
         let accepted = expected[index].command.clone();
@@ -974,7 +990,7 @@ impl OwnPlacements {
             if pending
                 .changes
                 .iter()
-                .any(|row| !self.consume_join(&key, row, now))
+                .any(|change| !self.consume_join(&key, &change.leg, now, change.dispatched_through))
             {
                 self.mark_joint(&key, &pending.aliases, now);
             }
@@ -1343,16 +1359,16 @@ mod tests {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
         placements.record(BTC, "88");
-        placements.observe_legs(&[leg("77_sl"), leg("88_sl"), leg("88_tp")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("88_sl"), leg("88_tp")], |_| None);
         placements.link(BTC, "child-88", &["88".into()]);
         assert!(
             placements.placed(BTC, "child-88"),
             "a first look is no growth"
         );
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp"), leg("88_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp"), leg("88_sl")], |_| None);
         placements.observe_legs(
             &[leg("77_sl"), leg("77_tp"), leg("88_sl"), leg("88_tp")],
-            |_| false,
+            |_| None,
         );
         for algo in ["77", "88"] {
             let child = format!("child-{algo}-2");
@@ -1377,8 +1393,8 @@ mod tests {
         };
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "algo-client");
-        placements.observe_legs(&[with_client("77_sl")], |_| false);
-        placements.observe_legs(&[with_client("77_sl"), with_client("77_tp")], |_| false);
+        placements.observe_legs(&[with_client("77_sl")], |_| None);
+        placements.observe_legs(&[with_client("77_sl"), with_client("77_tp")], |_| None);
         placements.link(BTC, "child", &["77".into(), "algo-client".into()]);
         assert!(!placements.placed(BTC, "child"));
     }
@@ -1399,11 +1415,11 @@ mod tests {
         }
         placements.observe_legs(
             &[with_client("77_sl", "c77"), with_client("88_sl", "c88")],
-            |_| false,
+            |_| None,
         );
         placements.observe_legs(
             &[with_client("77_sl", "c77"), with_client("77_tp", "c77")],
-            |_| false,
+            |_| None,
         );
         placements.observe_legs(
             &[
@@ -1412,7 +1428,7 @@ mod tests {
                 with_client("88_sl", "c88"),
                 with_client("88_tp", "c88"),
             ],
-            |_| true,
+            |_| Some(u32::MAX),
         );
         placements.link(BTC, "child-77", &[String::new(), "c77".into()]);
         placements.link(BTC, "child-88", &[String::new(), "c88".into()]);
@@ -1440,8 +1456,8 @@ mod tests {
         let start = Instant::now();
         let mut placements = OwnPlacements::default();
         placements.record_at(BTC, "77", start);
-        placements.observe_legs(&[leg("77_sl")], |_| false);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| None);
         let refreshed = start + RETENTION - Duration::from_secs(1);
         placements.record_at(BTC, "77", refreshed);
         let later = start + RETENTION + Duration::from_secs(60);
@@ -1459,7 +1475,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
         placements.record(BTC, "99");
-        placements.observe_legs(&[leg("77_sl"), leg("99_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("99_sl")], |_| None);
         placements.settle(
             &symbols,
             Some(r#"["77"]"#),
@@ -1478,7 +1494,7 @@ mod tests {
         );
         placements.observe_legs(
             &[leg("77_sl"), leg("77_tp"), leg("99_sl"), leg("99_tp")],
-            |_| false,
+            |_| None,
         );
         placements.link(BTC, "c77", &["77".into()]);
         placements.link(BTC, "c99", &["99".into()]);
@@ -1494,9 +1510,9 @@ mod tests {
         let symbols = [BTC.to_owned()];
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
         let joinable = placements.joinable(&symbols);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| Some(u32::MAX));
         placements.settle(
             &symbols,
             Some(r#"["77"]"#),
@@ -1505,8 +1521,8 @@ mod tests {
             &[],
             &JoinCommand::new(1, &[]),
         );
-        placements.observe_legs(&[leg("77_sl")], |_| false);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| None);
         placements.link(BTC, "b-child", &["77".into()]);
         assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
@@ -1520,8 +1536,8 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let joinable = placements.joinable(&symbols);
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| true);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.observe_legs(&[leg("77_sl")], |_| Some(u32::MAX));
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| Some(u32::MAX));
         placements.settle(
             &symbols,
             Some(r#"["77"]"#),
@@ -1584,16 +1600,20 @@ mod tests {
         for row_first in [false, true] {
             let mut placements = OwnPlacements::default();
             placements.record(BTC, "77");
-            placements.observe_legs(&[leg("77_sl")], |_| false);
+            placements.observe_legs(&[leg("77_sl")], |_| None);
             let joinable = placements.joinable(&[BTC.into()]);
             if row_first {
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| true);
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| true);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| {
+                    Some(u32::MAX)
+                });
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| {
+                    Some(u32::MAX)
+                });
             }
             complete_join(&mut placements, &joinable);
-            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| None);
             if !row_first {
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| None);
             }
             placements.link(BTC, "child", &["77".into()]);
             assert!(!placements.placed(BTC, "child"), "row_first={row_first}");
@@ -1604,8 +1624,8 @@ mod tests {
     fn teal_173_same_kind_swap_at_a_foreign_price_is_joint() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| None);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| None);
         placements.link(BTC, "child", &["77".into()]);
         assert!(!placements.placed(BTC, "child"));
     }
@@ -1614,11 +1634,11 @@ mod tests {
     fn teal_173_reprice_then_delete_before_ack_cannot_claim_the_next_tp() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
-        placements.observe_legs(&[leg("77_sl")], |_| true);
+        placements.observe_legs(&[leg("77_sl")], |_| Some(u32::MAX));
         complete_join(&mut placements, &joinable);
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| None);
         placements.link(BTC, "child", &["77".into()]);
         assert!(!placements.placed(BTC, "child"));
     }
@@ -1627,11 +1647,11 @@ mod tests {
     fn teal_173_own_replacement_ack_before_delete_keeps_its_claim() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         complete_join(&mut placements, &joinable);
-        placements.observe_legs(&[leg("77_sl")], |_| false);
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| None);
         placements.link(BTC, "child", &["77".into()]);
         assert!(placements.placed(BTC, "child"));
     }
@@ -1640,11 +1660,11 @@ mod tests {
     fn teal_173_ack_first_join_survives_the_other_legs_deletion() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         complete_join(&mut placements, &joinable);
-        placements.observe_legs(&[], |_| false);
-        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[], |_| None);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| None);
         placements.link(BTC, "child", &["77".into()]);
         assert!(placements.placed(BTC, "child"));
     }
@@ -1655,13 +1675,13 @@ mod tests {
             let mut placements = OwnPlacements::default();
             let original = priced("77_tp", 44000.0);
             placements.record(BTC, "77");
-            placements.observe_legs(&[leg("77_sl"), original.clone()], |_| false);
+            placements.observe_legs(&[leg("77_sl"), original.clone()], |_| None);
             let joinable = placements.joinable(&[BTC.into()]);
             let mut kinds = amend_leg_kinds(&original, Some(45000.14));
             adjust_leg_prices(&mut kinds, |_| Some(0.1));
             let amended = [leg("77_sl"), priced("77_tp", 45000.1)];
             if row_first {
-                placements.observe_legs(&amended, |_| true);
+                placements.observe_legs(&amended, |_| Some(u32::MAX));
             }
             placements.settle(
                 &[BTC.into()],
@@ -1671,10 +1691,10 @@ mod tests {
                 &[],
                 &JoinCommand::new(1, &[]),
             );
-            placements.observe_legs(&amended, |_| false);
+            placements.observe_legs(&amended, |_| None);
             placements.link(BTC, "own-child", &["77".into()]);
             assert!(placements.placed(BTC, "own-child"), "row_first={row_first}");
-            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.2)], |_| false);
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.2)], |_| None);
             placements.link(BTC, "foreign-child", &["77".into()]);
             assert!(!placements.placed(BTC, "foreign-child"));
         }
@@ -1684,7 +1704,7 @@ mod tests {
     fn an_expired_join_price_cannot_accept_a_later_leg() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         complete_join(&mut placements, &joinable);
         placements
@@ -1692,7 +1712,7 @@ mod tests {
             .get_mut(&(BTC.into(), "77".into()))
             .unwrap()
             .1 = Instant::now();
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| None);
         placements.link(BTC, "child", &["77".into()]);
         assert!(!placements.placed(BTC, "child"));
     }
@@ -1702,7 +1722,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| false);
+        placements.observe_legs(&[original.clone()], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         for (index, price) in [45000.0, 46000.0].into_iter().enumerate() {
             placements.settle(
@@ -1715,7 +1735,7 @@ mod tests {
             );
         }
         for price in [45000.0, 46000.0] {
-            placements.observe_legs(&[priced("77_tp", price)], |_| false);
+            placements.observe_legs(&[priced("77_tp", price)], |_| None);
             let child = format!("own-{price}");
             placements.link(BTC, &child, &["77".into()]);
             assert!(placements.placed(BTC, &child));
@@ -1727,7 +1747,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| false);
+        placements.observe_legs(&[original.clone()], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         for (index, price) in [45000.0, 46000.0].into_iter().enumerate() {
             placements.settle(
@@ -1739,10 +1759,10 @@ mod tests {
                 &JoinCommand::new(index as u32 + 1, &[]),
             );
         }
-        placements.observe_legs(&[priced("77_tp", 46000.0)], |_| false);
+        placements.observe_legs(&[priced("77_tp", 46000.0)], |_| None);
         placements.link(BTC, "own", &["77".into()]);
         assert!(placements.placed(BTC, "own"));
-        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| None);
         placements.link(BTC, "foreign", &["77".into()]);
         assert!(!placements.placed(BTC, "foreign"));
     }
@@ -1752,7 +1772,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| false);
+        placements.observe_legs(&[original.clone()], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         placements.settle(
             &[BTC.into()],
@@ -1762,7 +1782,7 @@ mod tests {
             &[],
             &JoinCommand::new(1, &[]),
         );
-        placements.observe_legs(&[priced("77_tp", 46000.0)], |_| true);
+        placements.observe_legs(&[priced("77_tp", 46000.0)], |_| Some(u32::MAX));
         placements.settle(
             &[BTC.into()],
             Some(r#""77_tp""#),
@@ -1773,7 +1793,7 @@ mod tests {
         );
         placements.link(BTC, "own", &["77".into()]);
         assert!(placements.placed(BTC, "own"));
-        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| None);
         placements.link(BTC, "foreign", &["77".into()]);
         assert!(!placements.placed(BTC, "foreign"));
     }
@@ -1784,11 +1804,11 @@ mod tests {
             let mut placements = OwnPlacements::default();
             let original = priced("77_tp", 44000.0);
             placements.record(BTC, "77");
-            placements.observe_legs(&[original.clone()], |_| false);
+            placements.observe_legs(&[original.clone()], |_| None);
             let joinable = placements.joinable(&[BTC.into()]);
             for (index, price) in [45000.0, 46000.0, 45000.0].into_iter().enumerate() {
                 if first_row_before_last_ack && index == 2 {
-                    placements.observe_legs(&[priced("77_tp", 45000.0)], |_| true);
+                    placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(u32::MAX));
                 }
                 placements.settle(
                     &[BTC.into()],
@@ -1805,7 +1825,7 @@ mod tests {
                 &[45000.0, 46000.0, 45000.0]
             };
             for (index, price) in prices.iter().enumerate() {
-                placements.observe_legs(&[priced("77_tp", *price)], |_| false);
+                placements.observe_legs(&[priced("77_tp", *price)], |_| None);
                 let child = format!("own-{index}");
                 placements.link(BTC, &child, &["77".into()]);
                 assert!(
@@ -1820,9 +1840,11 @@ mod tests {
     fn an_older_row_first_completion_preserves_a_newer_ack_first_join() {
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| true);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| {
+            Some(u32::MAX)
+        });
         let newer = sent(&format!("[{}]", FULL_TP.replace("45000", "46000")));
         placements.settle(
             &[BTC.into()],
@@ -1833,7 +1855,7 @@ mod tests {
             &JoinCommand::new(2, &[1]),
         );
         complete_join(&mut placements, &joinable);
-        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| None);
         placements.link(BTC, "own", &["77".into()]);
         assert!(placements.placed(BTC, "own"));
     }
@@ -1844,9 +1866,11 @@ mod tests {
             for acknowledgements in [[1, 2], [2, 1]] {
                 let mut placements = OwnPlacements::default();
                 placements.record(BTC, "77");
-                placements.observe_legs(&[leg("77_sl")], |_| false);
+                placements.observe_legs(&[leg("77_sl")], |_| None);
                 let joinable = placements.joinable(&[BTC.into()]);
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", first_row)], |_| true);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", first_row)], |_| {
+                    Some(u32::MAX)
+                });
                 for (index, id) in acknowledgements.into_iter().enumerate() {
                     let price = if id == 1 { 45000.0 } else { 46000.0 };
                     let kinds = amend_leg_kinds(&priced("77_tp", 44000.0), Some(price));
@@ -1871,13 +1895,13 @@ mod tests {
                 } else {
                     45000.0
                 };
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", second)], |_| false);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", second)], |_| None);
                 placements.link(BTC, "second", &["77".into()]);
                 assert!(
                     placements.placed(BTC, "second"),
                     "first={first_row}, acks={acknowledgements:?}"
                 );
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 47000.0)], |_| false);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 47000.0)], |_| None);
                 placements.link(BTC, "foreign", &["77".into()]);
                 assert!(!placements.placed(BTC, "foreign"));
             }
@@ -1896,9 +1920,11 @@ mod tests {
         ] {
             let mut placements = OwnPlacements::default();
             placements.record(BTC, "77");
-            placements.observe_legs(&[leg("77_sl")], |_| false);
+            placements.observe_legs(&[leg("77_sl")], |_| None);
             let joinable = placements.joinable(&[BTC.into()]);
-            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| true);
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| {
+                Some(u32::MAX)
+            });
             for (index, id) in acks.into_iter().enumerate() {
                 let price = if id == 2 { 46000.0 } else { 45000.0 };
                 let kinds = amend_leg_kinds(&priced("77_tp", 44000.0), Some(price));
@@ -1922,7 +1948,7 @@ mod tests {
                 );
             }
             for (index, price) in [46000.0, 45000.0].into_iter().enumerate() {
-                placements.observe_legs(&[leg("77_sl"), priced("77_tp", price)], |_| false);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", price)], |_| None);
                 let child = format!("own-{index}");
                 placements.link(BTC, &child, &["77".into()]);
                 assert!(
@@ -1931,6 +1957,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_later_dispatch_cannot_prove_an_earlier_foreign_price() {
+        let mut placements = OwnPlacements::default();
+        let original = priced("77_tp", 44000.0);
+        placements.record(BTC, "77");
+        placements.observe_legs(&[original.clone()], |_| None);
+        let joinable = placements.joinable(&[BTC.into()]);
+        // Only unrelated command 1 existed when the foreign change arrived.
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(1));
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""88""#),
+            &[],
+            None,
+            &[(BTC.into(), "77".into())],
+            &JoinCommand::new(1, &[]),
+        );
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""77_tp""#),
+            &joinable,
+            Some(&amend_leg_kinds(&original, Some(45000.0))),
+            &[],
+            &JoinCommand::new(2, &[1]),
+        );
+        placements.link(BTC, "foreign", &["77".into()]);
+        assert!(!placements.placed(BTC, "foreign"));
+    }
+
+    #[test]
+    fn repeated_provisional_transitions_require_separate_command_proofs() {
+        for acks in [[1, 2], [2, 1]] {
+            let mut placements = OwnPlacements::default();
+            placements.record(BTC, "77");
+            placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
+            let joinable = placements.joinable(&[BTC.into()]);
+            for price in [45000.0, 46000.0, 45000.0] {
+                placements.observe_legs(&[priced("77_tp", price)], |_| Some(u32::MAX));
+            }
+            for (index, id) in acks.into_iter().enumerate() {
+                let price = if id == 1 { 45000.0 } else { 46000.0 };
+                let deferred = if index == 0 {
+                    vec![(BTC.into(), "77".into())]
+                } else {
+                    vec![]
+                };
+                placements.settle(
+                    &[BTC.into()],
+                    Some(r#""77_tp""#),
+                    &joinable,
+                    Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(price))),
+                    &deferred,
+                    &JoinCommand::new(id, if id == 1 { &[] } else { &[1] }),
+                );
+            }
+            placements.link(BTC, "foreign", &["77".into()]);
+            assert!(!placements.placed(BTC, "foreign"), "acks={acks:?}");
+        }
+    }
+
+    #[test]
+    fn acknowledgement_between_rows_keeps_proofs_in_observation_order() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
+        let joinable = placements.joinable(&[BTC.into()]);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(2));
+        let key = [(BTC.into(), "77".into())];
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""77_tp""#),
+            &joinable,
+            Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(45000.0))),
+            &key,
+            &JoinCommand::new(1, &[]),
+        );
+        for price in [46000.0, 45000.0] {
+            placements.observe_legs(&[priced("77_tp", price)], |_| Some(3));
+        }
+        for (id, price) in [(2, 46000.0), (3, 45000.0)] {
+            placements.settle(
+                &[BTC.into()],
+                Some(r#""77_tp""#),
+                &joinable,
+                Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(price))),
+                if id == 2 { &key } else { &[] },
+                &JoinCommand::new(id, if id == 2 { &[1] } else { &[2] }),
+            );
+        }
+        placements.link(BTC, "own", &["77".into()]);
+        assert!(placements.placed(BTC, "own"));
     }
 
     #[test]
@@ -1967,11 +2086,11 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = [leg("77_sl"), priced("77_tp", 44000.0)];
         placements.record(BTC, "77");
-        placements.observe_legs(&original, |_| false);
+        placements.observe_legs(&original, |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         placements.observe_legs(
             &[priced("77_sl", 37000.0), priced("77_tp", 45000.0)],
-            |_| true,
+            |_| Some(u32::MAX),
         );
         placements.settle(
             &[BTC.into()],
@@ -2000,9 +2119,9 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| false);
+        placements.observe_legs(&[original.clone()], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
-        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| true);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(u32::MAX));
         placements.settle(
             &[BTC.into()],
             Some(r#"["88"]"#),
@@ -2045,11 +2164,11 @@ mod tests {
         let symbols = [BTC.to_owned()];
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
         let joinable = placements.joinable(&symbols);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
-        placements.observe_legs(&[leg("77_sl")], |_| true);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| Some(u32::MAX));
+        placements.observe_legs(&[leg("77_sl")], |_| Some(u32::MAX));
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| Some(u32::MAX));
         placements.settle(
             &symbols,
             Some(r#"["77"]"#),
@@ -2073,7 +2192,7 @@ mod tests {
         let symbols = [BTC.to_owned()];
         let mut placements = OwnPlacements::default();
         placements.record(BTC, "77");
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| None);
         let joinable = placements.joinable(&symbols);
         placements.settle(
             &symbols,
@@ -2083,8 +2202,8 @@ mod tests {
             &[],
             &JoinCommand::new(1, &[]),
         );
-        placements.observe_legs(&[leg("77_sl")], |_| false);
-        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.observe_legs(&[leg("77_sl")], |_| None);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| None);
         placements.link(BTC, "b-child", &["77".into()]);
         assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
@@ -2121,11 +2240,11 @@ mod tests {
                 &JoinCommand::new(1, &[]),
             );
             if late {
-                placements.observe_legs(&[], |_| false);
+                placements.observe_legs(&[], |_| None);
             }
             // An own amend recording it again expects nothing more.
             placements.record_completion(&symbols, &one, r#"["77"]"#, &[], None);
-            placements.observe_legs(&both, |_| late);
+            placements.observe_legs(&both, |_| late.then_some(u32::MAX));
             placements.link(BTC, "b-child", &["77".into()]);
             assert!(
                 !placements.placed(BTC, "b-child"),
@@ -2138,7 +2257,7 @@ mod tests {
         let kinds = sent(&format!("[{FULL_SL},{SIZED_TP}]"));
         let one = [(BTC.into(), None)];
         placements.record_completion(&symbols, &one, r#"["77","78"]"#, &[], kinds.as_ref());
-        placements.observe_legs(&[leg("77_tp")], |_| false);
+        placements.observe_legs(&[leg("77_tp")], |_| None);
         placements.link(BTC, "b-child", &["77".into()]);
         assert!(!placements.placed(BTC, "b-child"), "A claimed B's lone leg");
     }
@@ -2185,7 +2304,7 @@ mod tests {
             blofin_tp,
             trigger_row,
         ];
-        placements.observe_legs(&rows, |_| true);
+        placements.observe_legs(&rows, |_| Some(u32::MAX));
         for algo in ["88", "66", "55", "T1", "44"] {
             let child = format!("child-{algo}");
             placements.link(BTC, &child, &[algo.into()]);
@@ -2202,7 +2321,7 @@ mod tests {
         for algo in ["1", "2", "3"] {
             placements.record(BTC, algo);
         }
-        placements.observe_legs(&[leg("1_sl"), leg("2_sl"), leg("3_sl")], |_| false);
+        placements.observe_legs(&[leg("1_sl"), leg("2_sl"), leg("3_sl")], |_| None);
         let joined = [
             leg("1_sl"),
             leg("1_tp"),
@@ -2211,7 +2330,7 @@ mod tests {
             leg("3_sl"),
             leg("3_tp"),
         ];
-        placements.observe_legs(&joined, |symbol| symbol == BTC);
+        placements.observe_legs(&joined, |symbol| (symbol == BTC).then_some(u32::MAX));
         placements.link(BTC, "early", &["1".into()]);
         assert!(!placements.placed(BTC, "early"), "unsettled: nobody");
         // Joinable at dispatch: its leg rows were tracked before the command.
@@ -2231,7 +2350,7 @@ mod tests {
             "named by its completion: own join"
         );
         assert!(!placements.placed(BTC, "c2"), "not named: joint");
-        placements.observe_legs(&joined, |_| false);
+        placements.observe_legs(&joined, |_| None);
         placements.link(BTC, "c1-again", &["1".into()]);
         assert!(placements.placed(BTC, "c1-again"), "no growth since");
     }

@@ -1501,16 +1501,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
             return;
         }
         self.legs_revision = Some(revision);
-        let in_flight: Vec<&String> = self
-            .pending
-            .values()
-            .filter_map(|pending| pending.own.as_ref())
-            .flatten()
-            .collect();
-        crate::own_placements::lock(&self.placements)
-            .observe_legs(self.host.engine.store().orders(), |symbol| {
-                in_flight.iter().any(|own| *own == symbol)
-            });
+        crate::own_placements::lock(&self.placements).observe_legs(
+            self.host.engine.store().orders(),
+            |symbol| {
+                self.pending
+                    .iter()
+                    .filter(|(_, pending)| pending.own.iter().flatten().any(|own| own == symbol))
+                    .map(|(id, _)| *id)
+                    .max()
+            },
+        );
     }
 
     /// Algo evidence another pending own command can still prove.

@@ -285,7 +285,7 @@ fn algo_row(e: &mut Engine<Okx>, business: Socket, row: &str) {
 /// What the actor's `observe_legs` sees: this resident's store, with its own
 /// command on the symbol in flight or not.
 fn observe(ledger: &mut OwnPlacements, e: &Engine<Okx>, in_flight: bool) {
-    ledger.observe_legs(e.store().orders(), |_| in_flight);
+    ledger.observe_legs(e.store().orders(), |_| in_flight.then_some(u32::MAX));
 }
 
 /// Login A places full-position stop `77`; it is A's, and its child is A's.

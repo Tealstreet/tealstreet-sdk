@@ -239,7 +239,10 @@ identities its own clients placed, read through `AccountHandle::placements`
     same evidence; command prices use the market's tick adjustment. Another
     pending own command can still prove its changes, so an unrelated completion
     does not reject them. Provisional prices are matched after the last eligible
-    pending command ends, so a same-price ack cannot consume another command's
+    pending command ends. Each transition keeps the highest command ID pending
+    when observed; a later dispatch cannot explain an earlier foreign change.
+    Repeated transitions remain separate, each requiring its own command proof,
+    so a same-price ack cannot consume another command's
     observation. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated
     prices retain separate command expectations, matched in order; a proven
