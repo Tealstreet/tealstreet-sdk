@@ -4304,7 +4304,6 @@ impl BitgetFutures {
                     ),
                     client,
                 );
-                self.commit_amended_presets(cx, id, &next, presets);
                 if !self.order_terminal(&next)
                     && !newer_stream
                     && let Some(data) = parsed.as_ref().ok().and_then(|r| r.data.as_ref())
@@ -4327,6 +4326,7 @@ impl BitgetFutures {
                         self.mark_canceled(cx, &next);
                     }
                 }
+                self.commit_amended_presets(cx, id, &next, presets);
                 job.ids.push(next);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {

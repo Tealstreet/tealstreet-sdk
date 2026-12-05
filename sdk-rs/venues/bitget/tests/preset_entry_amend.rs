@@ -124,7 +124,11 @@ fn native_preset_entry_async_identity_read_keeps_children() {
     );
     let read = h.take("/detail?");
     assert!(read.url.contains("clientOid="));
-    h.reply(read.id, 200, r#"{"code":"00000","data":{"orderId":"2"}}"#);
+    h.reply(
+        read.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"2","status":"partially_filled","baseVolume":"1"}}"#,
+    );
     assert!(
         h.done
             .iter()
@@ -141,6 +145,11 @@ fn native_preset_entry_async_identity_read_keeps_children() {
             .tp_trigger_type,
         Some(StopTriggerType::MarkPrice)
     );
+    for id in ["2", "2__stop_loss", "2__take_profit"] {
+        let row = h.engine.store().order(id).unwrap();
+        assert_eq!(row.filled, 1.0, "{id}");
+        assert_eq!(row.remaining, 2.0, "{id}");
+    }
     assert!(!h.requests.iter().any(|r| r.method == Method::Post));
 }
 
