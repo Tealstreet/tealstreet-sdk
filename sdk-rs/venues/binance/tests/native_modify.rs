@@ -246,15 +246,15 @@ fn frame_fed_engine_sealed_amend_gets_its_own_confirmation() {
 #[test]
 fn frame_fed_rate_limited_amend_skips_confirmation_without_retry() {
     for variant in BOTH {
-        for status in [418, 429] {
+        for headers in ["", "retry-after: 60"] {
             let mut source = ready(variant);
             let mut page = page_from(&mut source, variant);
             amend(&mut page, 91, Some(base(variant)), None);
             let modify = take_modify(&mut page, variant);
             page.reply(
                 modify.id,
-                status,
-                "retry-after: 60",
+                429,
+                headers,
                 &format!(
                     r#"{{"code":{},"msg":"No need to modify the order."}}"#,
                     same_order_code(variant)
