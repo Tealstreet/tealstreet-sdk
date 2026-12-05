@@ -3159,7 +3159,9 @@
     "chat-you": "You",
     "chat-emoji": "Choose emoji",
     "chat-message-as": "Message as {{username}}",
-    "chat-live": "Live"
+    "chat-live": "Live",
+    "mobile-dom-history-unavailable": "Volume history unavailable. Try again later.",
+    "mobile-dom-waiting": "Waiting for order book…"
   },
   "module-draft-marker": "(draft)",
   "module-draft-uncommitted": "A connected app has uncommitted changes to this module. They are not live on any device until it commits them.",
