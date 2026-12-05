@@ -310,6 +310,28 @@ impl Hyperliquid {
                 "Hyperliquid attached TP/SL children were observed during amendment; pending write not sent. Check the order and protection.",
             ));
         }
+        if !job.effective
+            && !job.cancel_missed
+            && let Some(id) = &job.amend_source
+        {
+            let reduce_only = match &trade.effect {
+                Effect::Modify { record, .. } => Some(record.order.reduce_only),
+                Effect::Cancel(_) => job.steps.iter().find_map(|step| match step {
+                    Step::Place(opts) => opts.reduce_only,
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if reduce_only.is_some_and(|reduce_only| {
+                store
+                    .order(id)
+                    .is_none_or(|source| source.reduce_only != reduce_only)
+            }) {
+                return Err(not_sent(
+                    "Hyperliquid reduce-only changed after sizing; order unchanged, retry the edit",
+                ));
+            }
+        }
         let Some(protected) = job.protection.as_ref() else {
             return Ok(());
         };

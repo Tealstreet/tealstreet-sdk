@@ -547,6 +547,25 @@ impl Hyperliquid {
             .validate_plan_delivery(&request.plan, &request.context)
             .is_ok()
     }
+    pub(crate) fn present_linked_amend(&self, cx: &mut Cx<'_, Pending>) {
+        if let Some(job) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
+            .filter(|job| {
+                job.amend_source
+                    .as_ref()
+                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            })
+            && let Some(plan) = job
+                .custody
+                .as_ref()
+                .and_then(|custody| custody.plan.as_ref())
+        {
+            let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+        }
+    }
     pub(super) fn finish_trade_owner(
         &self,
         cx: &mut Cx<'_, Pending>,

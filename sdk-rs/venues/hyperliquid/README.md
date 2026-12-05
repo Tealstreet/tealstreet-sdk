@@ -115,14 +115,17 @@ attached children. REST `frontendOpenOrders` and `orderStatus` include the riche
 Missing stream `reduceOnly` retains an observed value instead of becoming false.
 
 Before any amend write, the fresh status read must confirm the native order type
-and reduce-only value. A plain limit also requires an explicit empty `children`
-array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
+and reduce-only value. The outgoing amendment uses that confirmed reduce-only
+value, and final transport release refuses a later change before the first write.
+A plain limit also requires an explicit empty `children` array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
 Missing evidence, a trigger classified as a plain order, or an observed
 attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
-Once the cancel is sent, late linkage cannot veto its captured replacement.
-If linkage arrives after a sent cancellation or native modify, the accepted
+After a confirmed cancel or supported terminal miss, late linkage cannot veto
+its captured replacement. If a sent cancel's reply is lost, the SDK stops without
+sending a replacement, reports Unknown, and asks the user to check open orders.
+If linkage arrives after a confirmed cancellation or native modify, the accepted
 writes and replacement IDs remain in the result journal, while the command
 reports unconfirmed protection and explicitly asks the user to check replacement
 orders and protection. Known native write outcomes remain applied in the journal;
