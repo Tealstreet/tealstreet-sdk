@@ -510,7 +510,8 @@ impl WeexFutures {
             .is_some_and(|extra| !extra.take_profit_known || !extra.stop_loss_known)
         {
             return Err(
-                "WEEX TP/SL details are not confirmed. Refresh Open Orders before editing.".into(),
+                "WEEX TP/SL details are not confirmed. Check the order on WEEX before editing."
+                    .into(),
             );
         }
         if let Some(types) = self.trading.brackets.get(&order.id) {

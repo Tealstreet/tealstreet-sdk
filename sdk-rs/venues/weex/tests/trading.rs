@@ -1661,6 +1661,23 @@ fn imported_trailing_market_order_cancels_through_the_algo_endpoint() {
     assert!(cancel.url.ends_with("/algoOrder?orderId=66"));
 }
 
+fn observe_no_attachments(e: &mut Engine<WeexFutures>, socket: SocketId) {
+    let order = e.store().order("1").unwrap();
+    let row = json!({"e":"orders","d":[{
+        "id":"1","symbol":"BTCUSDT","orderSide":"SELL","type":"LIMIT",
+        "status":"PARTIALLY_FILLED","size":order.amount,"price":order.price,
+        "cumFillSize":order.filled,"updatedTime":order.last_update,
+        "setOpenTp":false,"setOpenSl":false
+    }]});
+    e.handle(
+        1002.0,
+        Event::WsMessage {
+            socket,
+            text: &row.to_string(),
+        },
+    );
+}
+
 #[test]
 fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update() {
     let mut e = engine_with_private_ws(true);
@@ -1668,6 +1685,7 @@ fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update()
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
@@ -1727,6 +1745,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     let before_fill: Vec<_> = e
         .prepared_actions(1002.)
         .filter_map(|action| match action {
@@ -1799,6 +1818,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
         })
         .collect();
     respond_account_reads(&mut e, fresh, current, json!([]));
+    observe_no_attachments(&mut e, socket);
     let actions = command(
         &mut e,
         Command::AmendOrder {
