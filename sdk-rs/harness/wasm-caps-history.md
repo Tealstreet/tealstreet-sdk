@@ -7,15 +7,6 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-06 — #4112 Backpack protection-preservation fix
-
-The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`
-reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
-2,368,512-byte cap. A direct-field decoder shrink attempt increased the optimized
-module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
-2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
-budget mechanism stay unchanged.
-
 ## 2026-12-04 — #4068 combined position completeness after master merge
 
 CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
@@ -4012,3 +4003,27 @@ shrink: both it and the unchanged local control produced 19,028,059-byte modules
 1,465 bytes above CI. The experiment was discarded. Raise only combined by 12 KiB to
 19,037,184 bytes: ceil((19,026,594 + 10 KiB) / KiB) KiB, leaving 10,590 bytes.
 Rust behavior, family ceilings, build flags and the 10 KiB reserve target are unchanged.
+
+## 2026-12-05 — #4113 EZ4 native amend reconciliation
+
+The Binance reconciliation path now shares the native modify-response decoder.
+This removes its duplicate serde visitor and saves 1,581 bytes against the
+2,663,812-byte family at `aec2dbaffe4f727bd1955f1593581e2d67a8798f`
+(Rust SDK run 47546665086, sealed source `88117aa74c550564e46bbf32bc41c636a3c616f9`).
+The local post-shrink web and Node modules both measure 2,662,231 bytes using
+pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 with the unchanged
+`build.sh --venue binance` profiles and two `-Oz` passes per module.
+
+`planWasmCaps` generates 2,672,640 bytes from that measurement, restoring the
+10 KiB reserve rounded up to KiB: +13 KiB over 2,659,328, with 10,409 bytes
+remaining. The Binance family package, isolation and alias conformance pass.
+Other family caps, the combined cap and build flags remain unchanged.
+
+## 2026-12-06 — #4112 Backpack protection-preservation fix
+
+The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`
+reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
+2,368,512-byte cap. A direct-field decoder shrink attempt increased the optimized
+module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
+2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
+budget mechanism stay unchanged.

@@ -333,6 +333,37 @@ did in Sentry TEALSTREET-NEXT-ENF.
 - An `AMENDMENT` push moves the row's price and size, including on a partly filled
   order, so a lost modify answer still leaves the row right.
 
+### Lost native modify answers (TEALSTREET-NEXT-EZ4)
+
+An Unknown USD-M/COIN-M native limit modify still fails the original command as
+Unknown and is never resent. Previously, the private stream and fenced
+open-orders refresh repaired the order row without resolving the user's amend
+outcome. The venue now also makes one signed, read-only `GET /fapi/v1/order` or
+`GET /dapi/v1/order`, by the original symbol and native order ID. It has its own
+20-second bound and no retry; the existing account reconciliation is unchanged.
+
+A valid native row with the requested price and whole quantity, in NEW,
+PARTIALLY_FILLED or FILLED state, confirms the requested state and updates the
+row. A later local mutation or any intervening Store order revision invalidates
+that read's evidence, so it cannot overwrite a newer stream update or settle an
+older intent. Unreadable, foreign, missing, terminally cancelled or mismatching
+rows, read failures and timeouts leave Unknown. A mismatching immediate query
+cannot prove that the original request will never apply. Frame-fed engines do
+not issue this independent read. PM and stop cancel-replace are outside this path.
+
+The result travels on the existing `engine-event` channel as
+`order.amend_reconciled` at info level, with numeric original `command`, `orderId`,
+`symbol`, `phase: "reconciliation"` and `outcome: "applied" | "unknown"`. The
+original command terminal, journal and audit remain Unknown. Hosts forward the
+follow-up after the original command observer retires. Consumers must match its
+command to the original intent and preserve their account/wake/visibility fences;
+the SDK's generic info log alone does not settle an amend toast.
+
+The tunnel checks readiness before claim: a known disconnected socket sends
+nothing and follows preparation failure/repreparation. Once dispatched, a lost
+tunnel connection cannot prove whether Binance received the write and remains
+Network/Unknown. No exception text grants a resend after handoff.
+
 PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
 order, which the modify endpoint does not accept.
