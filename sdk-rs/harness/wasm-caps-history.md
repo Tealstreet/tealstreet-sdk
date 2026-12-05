@@ -4019,3 +4019,21 @@ required fresh-head CI remains independent evidence.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bingx | 2496355 | 2495488 | 2506752 |
+
+## 2026-12-06 — coordinated protection-preservation batch combined cap
+
+The coordinator authorized one +16 KiB combined raise for the 2026-12-05
+protection-preservation batch: #4113 EZ4, #4114 Hyperliquid and #4115 BingX.
+At #4115 runtime head `ccca1dc1f7a66394d6813593a8421a7bf1da3a0a`, canonical
+optimized local web/Node combined modules both measure 19,038,019 bytes
+(SHA256 `1b990db13a1342d459316aa52eeec91047b936ddcf395d864cb759f630ce2d19`),
+835 bytes over the inherited 19,037,184 ceiling. The generator merges the
+coordinator's explicit 19,053,568 floor, retaining 15,549 bytes over this
+measurement and room for the batch's subsequent compositions. This is a
+coordinated batch ceiling, not a claim that the current measurement alone
+requires the full increase. Family caps, profiles, flags, reserve target and
+the budget mechanism are unchanged. Fresh combined-consumer CI remains required.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19038019 | 19037184 | 19053568 |
