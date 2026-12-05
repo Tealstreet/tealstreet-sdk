@@ -14,6 +14,8 @@ const caps = readWasmCaps(readFileSync(WASM_CAPS_PATH, 'utf8'));
 export const WASM_RESERVE_BYTES = caps.reserveBytes;
 export const WASM_FAMILY_CAPS = Object.freeze({ ...caps.families });
 // `venue` is only the fallback for a name outside the family map; it is not generated.
+// SDK #4110 (TEAL-357/EWR) grows combined to preserve entry TP/SL and early WS children.
+// The cap's 2026-12-05 wasm-caps-history.md entry records the measured 10 KiB reserve.
 export const WASM_BUDGETS = Object.freeze({ venue: 1_343_488, combined: caps.combined });
 
 const familyOf = (venue) => {
