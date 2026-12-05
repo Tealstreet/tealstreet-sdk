@@ -658,6 +658,9 @@ describe('frame-fed main-thread mirror', () => {
       const other = mirrorWith(fakeEngine());
       await other.exchange.frameFedReady;
       try {
+        // Exercise the entire hold burst without serializing thousands of unrelated diagnostic logs.
+        vi.spyOn(mirror.exchange, 'log').mockImplementation(() => {});
+        vi.spyOn(other.exchange, 'log').mockImplementation(() => {});
         for (let i = 0; i < 2_000; i++) {
           (mirror.exchange as any).receiveEvent({
             level: 'info',
