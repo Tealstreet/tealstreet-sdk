@@ -239,7 +239,11 @@ identities its own clients placed, read through `AccountHandle::placements`
     does not reject them. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated
     prices retain separate command expectations, matched in order; a proven
-    row-first edit also consumes superseded ack-first expectations.
+    row-first edit also consumes superseded ack-first expectations. Each command
+    retains its actor ID and the commands pending when it was dispatched: a
+    proven edit supersedes only commands already completed before its dispatch.
+    Overlapping own joins retain evidence in either apply/ack order; a delayed
+    completion cannot revive a causally superseded price.
   - Each placement identity retains what one native order it sent could carry
     (`leg_kinds`): its stop/take-profit/trailing kind and non-zero attached
     SL/TP, or a same-side full-position (`amount: 0`) SL and TP merged as an

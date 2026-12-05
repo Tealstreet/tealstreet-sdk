@@ -861,6 +861,7 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
     /// A placement, or an amend of an order this account placed: the symbols
@@ -1197,6 +1198,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &pending.joinable,
                             pending.leg_kinds.as_ref(),
                             &self.pending_joinable(),
+                            &pending.join_command,
                         );
                         completed = true;
                     }
@@ -1230,7 +1232,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         if let Some(symbols) = &pending.own {
-                            placements.settle(symbols, None, &[], None, &self.pending_joinable());
+                            placements.settle(
+                                symbols,
+                                None,
+                                &[],
+                                None,
+                                &self.pending_joinable(),
+                                &pending.join_command,
+                            );
                         }
                         completed = true;
                     }
@@ -2065,6 +2074,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.pending.insert(
             internal,
             Pending {
+                join_command: crate::own_placements::JoinCommand::new(
+                    internal,
+                    &self.pending.keys().copied().collect::<Vec<_>>(),
+                ),
                 client: Some(client),
                 original,
                 own,

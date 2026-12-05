@@ -18,7 +18,7 @@
 mod support;
 
 use safe_cex_engine::{Action, Command, Engine, Event, Fill, Method, Notice};
-use safe_cex_native::own_placements::{OwnPlacements, leg_kinds};
+use safe_cex_native::own_placements::{JoinCommand, OwnPlacements, leg_kinds};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -156,11 +156,18 @@ fn record_joining(
             }
             Action::Notice(Notice::CommandDone { command: 1, result }) => {
                 ledger.record_completion(&symbols, &legs, result, held, Some(&kinds));
-                ledger.settle(&symbols, Some(result), joinable, Some(&kinds), &[]);
+                ledger.settle(
+                    &symbols,
+                    Some(result),
+                    joinable,
+                    Some(&kinds),
+                    &[],
+                    &JoinCommand::new(1, &[]),
+                );
             }
             // Not a definitive refusal: the receipts stay recorded.
             Action::Notice(Notice::CommandFailed { command: 1, .. }) => {
-                ledger.settle(&symbols, None, &[], None, &[]);
+                ledger.settle(&symbols, None, &[], None, &[], &JoinCommand::new(1, &[]));
             }
             _ => {}
         }
