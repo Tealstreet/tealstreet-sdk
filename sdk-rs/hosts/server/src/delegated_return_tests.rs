@@ -1149,9 +1149,8 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                 refusals.push(frame["d"]["data"].clone());
             }
             assert!(
-                refusals.iter().any(|data| data.as_str() == Some("account stopped")
-                    || data[0] == "account stopped"),
-                "the refusal is told: {refusals:?}"
+                refusals.iter().any(|data| data == &json!(["account stopped", {"reason":"unknown"}])),
+                "the refusal includes its recorded stop reason: {refusals:?}"
             );
         })
         .await;

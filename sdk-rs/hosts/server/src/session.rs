@@ -2061,7 +2061,7 @@ impl Session {
             // The DELEGATED account stopped or lost its key after the join.
             crate::accounts::HoldOutcome::Refused => {
                 self.drop_early(name, "account stopped");
-                envelope::error(Some(name), "account stopped")
+                envelope::account_stopped(name, account.stop_reason())
             }
         };
         self.drop_unconfirmed_join(name, account);
