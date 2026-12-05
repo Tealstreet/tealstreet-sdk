@@ -244,9 +244,12 @@ identities its own clients placed, read through `AccountHandle::placements`
     cannot explain an earlier foreign change.
     Only pending commands within an observation's cutoff defer its settlement.
     Repeated transitions remain separate, each requiring its own command proof.
-    Ambiguous repeated prices are matched across the full sequence before any
-    proof is consumed; the bounded search makes the algo joint if its capacity
-    is exhausted. Ack-first edits retain individually expiring prices;
+    Ambiguous repeated prices are matched across the full sequence. A bounded
+    journal retains acknowledged proofs and accepted observations while any
+    proof window remains live. Expiry is checked at each observation's time:
+    old proofs still explain old rows, and cannot explain new rows after expiry.
+    Later rows can disambiguate a prior equal-price assignment without reusing a
+    proof or admitting a later dispatch. This also covers all-ack-first edits. Search exhaustion makes the algo joint. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated
     prices retain separate command expectations, matched in order; a proven
     row-first edit also consumes superseded ack-first expectations. Each command
