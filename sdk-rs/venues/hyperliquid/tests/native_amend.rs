@@ -1099,6 +1099,50 @@ fn fresh_reduce_only_while_inspecting_is_retained(price: f64) {
 }
 
 #[test]
+fn sparse_same_cloid_update_retains_explicit_reduce_only_after_modify() {
+    let (mut e, socket, request) = boot_and_modify_on_socket();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    prepared_now(&mut e);
+    assert!(!e.store().order("12").unwrap().reduce_only);
+    let mut current = limit("B", "85", "1", "1", "Alo");
+    current["oid"] = 12.into();
+    current["reduceOnly"] = true.into();
+    current["children"] = json!([]);
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    message(
+        &mut e,
+        socket,
+        at,
+        &json!({"channel":"orderUpdates","data":[{
+            "order":current,"status":"open"
+        }]})
+        .to_string(),
+    );
+    prepared_now(&mut e);
+    assert!(e.store().order("12").unwrap().reduce_only);
+    current.as_object_mut().unwrap().remove("reduceOnly");
+    message(
+        &mut e,
+        socket,
+        at + 1.0,
+        &json!({"channel":"orderUpdates","data":[{
+            "order":current,"status":"open"
+        }]})
+        .to_string(),
+    );
+    prepared_now(&mut e);
+    assert!(
+        e.store().order("12").unwrap().reduce_only,
+        "a sparse update must retain observed reduce-only over stale same-cloid placement metadata"
+    );
+}
+
+#[test]
 fn fresh_reduce_only_after_inspection_starts_is_retained_by_passive_modify() {
     fresh_reduce_only_while_inspecting_is_retained(85.0);
 }
@@ -1175,8 +1219,18 @@ fn reduce_only_changed_after_binding_refuses_before_the_first_write() {
             .to_string(),
         );
         assert!(e.store().order("9").unwrap().reduce_only);
+        updated.as_object_mut().unwrap().remove("reduceOnly");
+        message(
+            &mut e,
+            socket,
+            at + 2.0,
+            &json!({"channel":"orderUpdates","data":[{
+                "order":updated,"status":"open"
+            }]})
+            .to_string(),
+        );
         assert!(
-            e.claim_http(at + 1.0, permit).is_err(),
+            e.claim_http(at + 2.0, permit).is_err(),
             "price={price}: changed reduce-only must fence the first destructive Claim"
         );
         let output = prepared_now(&mut e);
