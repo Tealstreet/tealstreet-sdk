@@ -1718,3 +1718,40 @@ fn missing_position_data_revokes_completeness_and_fences_an_older_census() {
     complete(&mut e, &pending, NORMAL, ALGO);
     assert!(!e.store().positions_complete());
 }
+
+#[test]
+fn fresh_rest_omission_cannot_prove_absent_protection() {
+    for websocket_evidence in [false, true] {
+        let (mut e, actions) = started(true);
+        let socket = private_socket(&actions);
+        e.handle(NOW, Event::WsOpened { socket });
+        e.prepared_actions(NOW).for_each(drop);
+        complete(&mut e, &actions, "[]", "[]");
+        if websocket_evidence {
+            e.handle(NOW, Event::WsMessage { socket, text: r#"{"e":"orders","d":[{"id":"702345678901234600","symbol":"BTCUSDT","orderSide":"BUY","type":"LIMIT","status":"NEW","size":"0.02","price":"69500","cumFillSize":"0","setOpenTp":true,"setOpenSl":true,"updatedTime":"1773295700000"}]}"# });
+        }
+        let fresh = next_cycle(&mut e);
+        complete(&mut e, &fresh, NORMAL, "[]");
+        e.handle(
+            NOW + 2001.0,
+            Event::Command(safe_cex_engine::Command::AmendOrder {
+                command: 44,
+                id: "702345678901234600".into(),
+                price: Some(69000.0),
+                amount: None,
+            }),
+        );
+        let actions: Vec<_> = e.prepared_actions(NOW + 2001.0).collect();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get))
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("TP/SL"))));
+        assert_eq!(
+            e.store().order("702345678901234600").unwrap().status,
+            OrderStatus::Open
+        );
+    }
+}
