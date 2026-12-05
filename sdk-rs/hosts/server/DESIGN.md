@@ -1662,7 +1662,9 @@ Each account result has its canonical `accountId`, `exchange`, display
 `accountName`, up to two `algos` in job-ID order and its full active `total`.
 Rows carry job/type/market/side/status, nullable measured fills and average,
 target and market-step display precision; EXEC additionally carries measured
-step progress. Idle TWAPs never started and terminal rows are omitted. A late
+step progress. Precision preserves the shortest decimal step exactly (up to
+twelve digits); relative floating-point tolerances never drop display digits.
+Idle TWAPs never started and terminal rows are omitted. A late
 EXEC progress event cannot revive a terminal row. Quiet active rows are retained;
 evicting any active snapshot makes complete membership unavailable.
 

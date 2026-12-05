@@ -6,24 +6,14 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 
+#[path = "live_algos_precision.rs"]
+mod precision;
+use precision::decimals;
+
 #[derive(Serialize)]
 pub struct Rows {
     algos: Vec<Value>,
     total: usize,
-}
-
-/// Display precision comes from the placement-unit market step, never its contract multiplier.
-fn decimals(step: f64) -> Option<u32> {
-    if !step.is_finite() || step <= 0.0 {
-        return None;
-    }
-    for digits in 0..=12 {
-        let scaled = step * 10_f64.powi(digits);
-        if scaled.round() >= 1.0 && (scaled - scaled.round()).abs() <= 1e-8 * scaled.abs() {
-            return Some(digits as u32);
-        }
-    }
-    None
 }
 
 fn printable(value: &Value, max: usize) -> bool {
@@ -158,17 +148,6 @@ fn lease_revision(registry: &Registry, user: &str) -> Option<(Option<u64>, u64)>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn placement_precision_preserves_fractional_steps() {
-        assert_eq!(decimals(0.25), Some(2));
-        assert_eq!(decimals(0.00001), Some(5));
-        assert_eq!(decimals(0.000000001), Some(9));
-        assert_eq!(decimals(100.0), Some(0));
-        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(decimals(invalid), None);
-        }
-    }
 
     fn exec(id: &str) -> Value {
         json!({"jobId":id,"algoType":"exec","symbol":"EXEC","side":"none",
