@@ -359,6 +359,12 @@ follow-up after the original command observer retires. Consumers must match its
 command to the original intent and preserve their account/wake/visibility fences;
 the SDK's generic info log alone does not settle an amend toast.
 
+For TEALSTREET-NEXT-EZJ, a proven readback also lifts the original command's
+exclusive symbol admission fence, so a fresh user command can proceed. The
+original Unknown is never rewritten or resent. A fence shared with another
+uncertain write, an unattributed/account fence or a newer fence still requires
+the existing complete order reconciliation; a single-order proof cannot clear it.
+
 The tunnel checks readiness before claim: a known disconnected socket sends
 nothing and follows preparation failure/repreparation. Once dispatched, a lost
 tunnel connection cannot prove whether Binance received the write and remains

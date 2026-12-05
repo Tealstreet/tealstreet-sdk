@@ -4019,6 +4019,22 @@ pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 with the unchanged
 remaining. The Binance family package, isolation and alias conformance pass.
 Other family caps, the combined cap and build flags remain unchanged.
 
+## 2026-12-05 — #4122 EZJ confirmed-amend admission fence (EZ4)
+
+At runtime head `29f8c3f92ec895c2d8f9708c3f2e7efc7adf9811`, canonical Rust SDK
+run 47572565383 (sealed source `6b879a36a613e2f6c2c61a4e0b8b9a10c7059cbb`)
+measures Binance at 2,676,834 bytes, 4,194 over the 2,672,640 ceiling. Compact
+command/epoch proof attribution is enabled only by Binance; all 27 family
+artifacts pass the generator's seal validation. A cold-pointer shrink added
+105 bytes against a same-environment local control and was discarded.
+
+`planWasmCaps` raises only Binance to 2,688,000 (+15 KiB), the minimum whole-KiB
+ceiling with the existing 10 KiB reserve: 11,166 bytes remain. No other family
+cap changes. The same CI run's web/Node combined modules are 19,038,339 bytes
+(SHA256 `889b0158c1fccf14c223e9703320ab13f72de0cb7c0e8e01f4e79ae73ae2cc9e`),
+under the unchanged 19,053,568 cap by 15,229 bytes. Profiles, optimizer passes
+and the budget mechanism remain unchanged.
+
 ## 2026-12-06 — #4112 Backpack protection-preservation fix
 
 The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`

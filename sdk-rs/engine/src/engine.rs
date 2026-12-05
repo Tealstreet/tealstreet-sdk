@@ -3549,6 +3549,20 @@ impl<P> Cx<'_, P> {
         let _ = command;
     }
 
+    /// A fresh authoritative single-order read proves the original command's state.
+    /// Lift only its exclusive symbol fence; retain other uncertainty and its journal.
+    pub fn order_command_reconciled(&mut self, command: CommandId, symbol: &str) {
+        #[cfg(feature = "order-command-proofs")]
+        if let Some(token) = self.io.core.order_response_token {
+            self.io
+                .core
+                .order_locks
+                .reconciled_command(command, symbol, token);
+        }
+        #[cfg(not(feature = "order-command-proofs"))]
+        let _ = (command, symbol);
+    }
+
     /// True inside `reconcile_uncertain` when the engine re-asks with backoff and
     /// no write has turned uncertain since its last ask: join any read already
     /// running or owed rather than starting (or owing) another.
@@ -7397,8 +7411,8 @@ impl<V: Venue> Engine<V> {
         if self.io.core.command_entry.is_some() {
             return;
         }
-        // A frame-fed engine never re-reads: its data source's frames carry the
-        // outcome, and only they lift a fence (`apply_frame`).
+        // Frame-fed census reconciliation belongs to the source's read covers.
+        // Owned single-order proofs can lift only their exclusive command fence.
         if self.io.core.frame_fed {
             self.io.core.reconcile_due.clear();
             let token = self.io.core.order_locks.token();
@@ -10483,6 +10497,52 @@ mod streaming_tests {
             scoped: true,
             commands: Vec::new(),
         })
+    }
+
+    #[cfg(feature = "order-command-proofs")]
+    #[test]
+    fn command_fence_lift_requires_a_fresh_read_response() {
+        for frame_fed in [false, true] {
+            let mut engine = frame_engine();
+            if frame_fed {
+                engine.set_frame_fed().unwrap();
+            }
+            let locks = &mut engine.io.core.order_locks;
+            locks
+                .admit_unscoped(
+                    &Command::AmendOrderWithSymbol {
+                        command: 7,
+                        id: "order".into(),
+                        symbol: "A".into(),
+                        price: Some(1.),
+                        amount: None,
+                    },
+                    &engine.store,
+                    false,
+                    false,
+                )
+                .unwrap();
+            locks.settle_mark(7, true);
+            let epoch = locks.token();
+            for token in [None, Some(epoch - 1)] {
+                engine.io.core.order_response_token = token;
+                Cx {
+                    now: 1.,
+                    store: &mut engine.store,
+                    io: &mut engine.io,
+                }
+                .order_command_reconciled(7, "A");
+                assert!(engine.io.core.order_locks.uncertain("A"));
+            }
+            engine.io.core.order_response_token = Some(epoch);
+            Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            }
+            .order_command_reconciled(7, "A");
+            assert!(!engine.io.core.order_locks.uncertain("A"));
+        }
     }
 
     /// This venue holds a command with no retirable phase. A bulk cancel cannot
