@@ -97,7 +97,7 @@ impl Venue for TestVenue {
         }
         if let Some((order, raw, status)) = self.initial.take() {
             self.trading
-                .observe_order(&order, &raw, "BOTH", false, &status);
+                .observe_order(&order, &raw, "BOTH", Some(false), &status);
             self.trading
                 .observe_original(&order.id, self.original.take());
             cx.store.set_orders(vec![order]);

@@ -4059,6 +4059,22 @@ budget mechanism are unchanged; CI still supplies required fresh-head evidence.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2589746 | 2588672 | 2600960 |
 
+## 2026-12-06 — #4115 preserves BingX linked order protection
+
+Canonical optimized local web and Node artifacts for runtime head `750f1efd9eb`
+each measure 2,496,355 bytes (SHA-256
+`d1bb7b47c1ca3298aaff974611345ac05aa355b22d2432ce003257263f0d6712`).
+Native parent aliases, unknown/positive protection evidence and frame-fed write
+fences exceed the previous cap by 867 bytes. Removing redundant native-payload
+cloning saved 491 bytes and is included in the runtime fix. The existing updater
+rounds measured size plus its 10 KiB reserve to 2,506,752 (+11 KiB), leaving
+10,397 bytes reserve. Build flags and the budget mechanism are unchanged;
+required fresh-head CI remains independent evidence.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2496355 | 2495488 | 2506752 |
+
 ## 2026-12-06 — coordinated protection-preservation batch combined cap
 
 The coordinator authorized one +16 KiB combined raise for the 2026-12-05
