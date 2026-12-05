@@ -49,6 +49,12 @@ fn protection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Protection>, D::
     })
 }
 
+pub fn optional_boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    struct Value(#[serde(deserialize_with = "boolean")] bool);
+    Ok(Option::<Value>::deserialize(d)?.map(|value| value.0))
+}
+
 pub fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -222,10 +228,15 @@ pub struct NativeOrder<'a> {
     pub last_price: f64,
     #[serde(default, alias = "ap", deserialize_with = "number_or_zero")]
     pub avg_price: f64,
-    #[serde(default, alias = "R", alias = "ro", deserialize_with = "boolean")]
-    pub reduce_only: bool,
-    #[serde(default, alias = "cp", deserialize_with = "boolean")]
-    pub close_position: bool,
+    #[serde(
+        default,
+        alias = "R",
+        alias = "ro",
+        deserialize_with = "optional_boolean"
+    )]
+    pub reduce_only: Option<bool>,
+    #[serde(default, alias = "cp", deserialize_with = "optional_boolean")]
+    pub close_position: Option<bool>,
     #[serde(default)]
     #[serde(borrow)]
     pub stop_guaranteed: Option<&'a serde_json::value::RawValue>,
@@ -235,7 +246,7 @@ pub struct NativeOrder<'a> {
     #[serde(default)]
     #[serde(borrow)]
     pub position_id: Option<&'a serde_json::value::RawValue>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, alias = "li")]
     pub parent_order_id: Option<Str<'a>>,
     #[serde(default, borrow)]
     pub group_id: Option<Str<'a>>,

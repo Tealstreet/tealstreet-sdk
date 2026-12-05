@@ -3,15 +3,16 @@
 //! the position mode is known, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
-//! Version 2, little-endian: a version byte; a flags byte (mode known); the
+//! Version 3, little-endian: a version byte; a flags byte (mode known); the
 //! observations sorted by order id, each as strings (a u32 length and UTF-8
 //! bytes) plus an attached byte. The observed order itself is the store's: a
 //! frame-fed engine's ingested ORDERS are its reconcile.
-//! Readers also accept v1, which omits the typed native originals.
+//! Attachment byte: 0 absent, 1 present, 2 unknown; native fences follow the rows.
+//! Older rows cannot prove absence; v1 also omits typed native originals.
 use super::{Observation, Trading, protection};
 use safe_cex_engine::model::OrderStatus;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MODE_KNOWN: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -44,24 +45,32 @@ type Row = (
     String,
     String,
     String,
-    bool,
+    Option<bool>,
     String,
     Option<protection::Original>,
 );
 
-fn decode(bytes: &[u8]) -> Option<(bool, Vec<Row>)> {
+type Decoded = (bool, Vec<Row>, Vec<String>, Vec<String>);
+
+fn decode(bytes: &[u8]) -> Option<Decoded> {
     let mut reader = Reader(bytes);
     let version = reader.u8()?;
-    if !matches!(version, 1 | VERSION) {
+    if !matches!(version, 1 | 2 | VERSION) {
         return None;
     }
     let mode_known = reader.u8()? & MODE_KNOWN != 0;
     let mut rows = Vec::new();
     for _ in 0..reader.u32()? {
         let (id, kind, side) = (reader.string()?, reader.string()?, reader.string()?);
-        let attached = reader.u8()? != 0;
+        let attached = match reader.u8()? {
+            0 if version == VERSION => Some(false),
+            0 => None,
+            1 => Some(true),
+            2 if version == VERSION => None,
+            _ => return None,
+        };
         let status = reader.string()?;
-        let original = if version == VERSION {
+        let original = if version >= 2 {
             let original = reader.string()?;
             if original.is_empty() {
                 None
@@ -73,7 +82,22 @@ fn decode(bytes: &[u8]) -> Option<(bool, Vec<Row>)> {
         };
         rows.push((id, kind, side, attached, status, original));
     }
-    reader.0.is_empty().then_some((mode_known, rows))
+    let mut fences = Vec::new();
+    if version == VERSION {
+        for _ in 0..reader.u32()? {
+            fences.push(reader.string()?);
+        }
+    }
+    let mut unknown = Vec::new();
+    if version == VERSION {
+        for _ in 0..reader.u32()? {
+            unknown.push(reader.string()?);
+        }
+    }
+    reader
+        .0
+        .is_empty()
+        .then_some((mode_known, rows, fences, unknown))
 }
 
 impl Trading {
@@ -88,7 +112,11 @@ impl Trading {
             put_str(&mut out, id);
             put_str(&mut out, &seen.native_kind);
             put_str(&mut out, &seen.position_side);
-            out.push(u8::from(seen.attached));
+            out.push(match seen.attached {
+                Some(false) => 0,
+                Some(true) => 1,
+                None => 2,
+            });
             put_str(&mut out, &seen.native_status);
             put_str(
                 &mut out,
@@ -98,6 +126,18 @@ impl Trading {
                     .map(|v| serde_json::to_string(v).expect("native scalar provenance"))
                     .unwrap_or_default(),
             );
+        }
+        let mut fences: Vec<_> = self.native_protection.iter().collect();
+        fences.sort();
+        out.extend_from_slice(&(fences.len() as u32).to_le_bytes());
+        for id in fences {
+            put_str(&mut out, id);
+        }
+        let mut unknown: Vec<_> = self.unconfirmed_protection.iter().collect();
+        unknown.sort();
+        out.extend_from_slice(&(unknown.len() as u32).to_le_bytes());
+        for id in unknown {
+            put_str(&mut out, id);
         }
         out
     }
@@ -109,10 +149,22 @@ impl Trading {
         bytes: &[u8],
         store: &safe_cex_engine::Store,
     ) -> bool {
-        let Some((mode_known, rows)) = decode(bytes) else {
+        let Some((mode_known, rows, fences, unknown)) = decode(bytes) else {
             return false;
         };
         self.mode_known = mode_known;
+        self.native_protection.extend(fences);
+        self.native_protection.extend(
+            rows.iter()
+                .filter(|row| row.3 == Some(true))
+                .map(|row| row.0.clone()),
+        );
+        self.unconfirmed_protection = unknown.into_iter().collect();
+        self.unconfirmed_protection.extend(
+            rows.iter()
+                .filter(|row| row.3.is_none())
+                .map(|row| row.0.clone()),
+        );
         // A frame arrival cannot translate the source's local receipt clock.
         // Drop proof, retaining the monotonic clocks that fence older in-flight rows.
         self.references
@@ -145,6 +197,10 @@ impl Trading {
                 Some(order),
             ) = (self.pending_observed.remove(&id), store.order(&id))
             {
+                if let Some(parent) = order.parent_id.as_ref() {
+                    self.native_protection.insert(parent.clone());
+                    self.native_protection.insert(id.clone());
+                }
                 self.observed.insert(
                     id,
                     Observation {
@@ -199,18 +255,24 @@ mod tests {
         };
         store.set_orders(vec![order.clone()]);
         let mut source = Trading::default();
-        source.observe_order(&order, "LIMIT", "LONG", false, "NEW");
+        source.observe_order(&order, "LIMIT", "LONG", Some(false), "NEW");
         source.observe_original("1", Some(serde_json::from_str(r#"{"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","positionSide":"LONG","quantity":1,"price":100}"#).unwrap()));
         let closed = Order {
             id: "2".into(),
             ..order.clone()
         };
-        source.observe_order(&closed, "STOP_MARKET", "BOTH", true, "NEW");
+        source.observe_order(&closed, "STOP_MARKET", "BOTH", Some(true), "NEW");
+        source.observe_protection_evidence("retired-parent".into(), true);
+        source
+            .unconfirmed_protection
+            .insert("pending-source".into());
         let bytes = source.export_venue_state(true);
 
         let mut copy = Trading::default();
         assert!(copy.apply_venue_state(&bytes, &store));
         assert!(copy.mode_known);
+        assert!(copy.native_protection.contains("retired-parent"));
+        assert!(copy.unconfirmed_protection.contains("pending-source"));
         // Only orders the store holds open are observed; the other waits.
         assert_eq!(copy.observed.len(), 1);
         assert_eq!(copy.pending_observed.len(), 1);
@@ -222,13 +284,13 @@ mod tests {
                 seen.attached,
                 seen.native_status.as_str()
             ),
-            ("LIMIT", "LONG", false, "NEW")
+            ("LIMIT", "LONG", Some(false), "NEW")
         );
         assert!(seen.order == order);
         assert!(seen.original.is_some());
 
         let mut other = bytes.clone();
-        other[0] = 3;
+        other[0] = 4;
         assert!(!copy.apply_venue_state(&other, &store));
         assert!(!copy.apply_venue_state(&bytes[..bytes.len() - 1], &store));
         let mut trailing = bytes.clone();
@@ -260,6 +322,8 @@ mod tests {
         );
         assert!(copy.pending_observed["2"].4.is_none());
         assert_eq!(copy.observed["1"].native_kind, "LIMIT");
+        assert!(copy.unconfirmed_protection.contains("1"));
+        assert!(copy.native_protection.contains("2"));
         assert_eq!(copy.pending_observed["2"].0, "STOP_MARKET");
         assert!(!copy.apply_venue_state(&legacy[..legacy.len() - 1], &store));
         legacy.push(0);

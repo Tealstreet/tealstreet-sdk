@@ -158,6 +158,7 @@ struct Job {
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
+    amend_source: Option<String>,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
@@ -357,10 +358,18 @@ struct Observation {
     order: Order,
     native_kind: String,
     position_side: String,
-    attached: bool,
+    attached: Option<bool>,
     native_status: String,
     original: Option<protection::Original>,
 }
+type NativeMetadata = (
+    String,
+    String,
+    Option<bool>,
+    String,
+    Option<protection::Original>,
+);
+
 #[derive(Default)]
 pub struct Trading {
     replacement_ids: VecDeque<String>,
@@ -369,8 +378,10 @@ pub struct Trading {
     /// Retired settings writes whose metadata custody finishes at the next callback.
     retired_settings: Vec<CommandId>,
     observed: HashMap<String, Observation>,
+    native_protection: HashSet<String>,
+    unconfirmed_protection: HashSet<String>,
     /// Frame-fed: source observations whose order has not been ingested yet.
-    pending_observed: HashMap<String, (String, String, bool, String, Option<protection::Original>)>,
+    pending_observed: HashMap<String, NativeMetadata>,
     /// Frame-fed: the data source knows the position mode (VENUE_STATE).
     mode_known: bool,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
@@ -664,13 +675,30 @@ impl Trading {
         order: &Order,
         native_kind: &str,
         position_side: &str,
-        attached: bool,
+        attached: Option<bool>,
         native_status: &str,
     ) {
+        if let Some(parent) = order.parent_id.as_ref() {
+            self.observe_protection_evidence(parent.clone(), true);
+        }
+        if attached == Some(true) {
+            self.observe_protection_evidence(order.id.clone(), true);
+        }
         if order.status != OrderStatus::Open {
             self.observed.remove(&order.id);
             return;
         }
+        if attached.is_none() {
+            self.observe_protection_evidence(order.id.clone(), false);
+        } else {
+            self.unconfirmed_protection.remove(&order.id);
+        }
+        let attached = if attached == Some(true) || self.native_protection.contains(&order.id) {
+            self.observe_protection_evidence(order.id.clone(), true);
+            Some(true)
+        } else {
+            attached
+        };
         self.observed.insert(
             order.id.clone(),
             Observation {
@@ -682,6 +710,17 @@ impl Trading {
                 original: None,
             },
         );
+    }
+
+    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) {
+        if !attached {
+            self.unconfirmed_protection.insert(id);
+            return;
+        }
+        if let Some(seen) = self.observed.get_mut(&id) {
+            seen.attached = Some(true);
+        }
+        self.native_protection.insert(id);
     }
 
     pub(crate) fn observe_original(&mut self, id: &str, original: Option<protection::Original>) {
@@ -871,6 +910,21 @@ impl Trading {
                 .unwrap_or_else(|| unknown("BingX write failed"));
             let error = run.failure(error);
             let _ = cx.fail_plan(&plan, error);
+            return;
+        }
+        if run.job.amend_source.as_ref().is_some_and(|id| {
+            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+        }) {
+            let error = not_sent(
+                "BingX order protection became linked or unconfirmed during amendment; pending replacement withheld. Check the order and protection.",
+            );
+            let error = if run.job.cancelled {
+                run.job.protection_error(error)
+            } else {
+                error
+            };
+            let error = run.failure(error);
+            let _ = cx.fail_plan(&run.plan, error);
             return;
         }
         if let Some(step) = run.job.steps.pop_front() {
@@ -2113,6 +2167,13 @@ impl Trading {
             return Err("Amend requires an exactly reconciled unfilled order".into());
         }
         let market = cx.store.market(&o.symbol).ok_or("Market not found")?;
+        if price.is_some() && (self.native_protection.contains(id) || o.parent_id.is_some()) {
+            return Err("BingX cannot safely replace an order with native linked protection; order unchanged".into());
+        }
+        if price.is_some() && (meta.attached.is_none() || self.unconfirmed_protection.contains(id))
+        {
+            return Err("BingX order protection is unconfirmed; refresh open orders before changing its price".into());
+        }
         if matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if amount.is_some() {
                 return Err(
@@ -2224,6 +2285,7 @@ impl Trading {
                 replacement[0].params = params.num("stopPrice", next);
             }
             let mut job = self.cancel(cx, &[id.into()])?;
+            job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.continue_on_error = false;
             job.replaces_cancelled = Some((opts.symbol.clone(), opts.side, opts.kind));
@@ -2249,7 +2311,8 @@ impl Trading {
         }
         // As legacy: a size change keeps the order and its TP/SL; a price move replaces the
         // order, and BingX's cancel-replace cannot carry attached TP/SL across.
-        let protected = meta.attached || o.stop_loss.is_some() || o.take_profit.is_some();
+        let protected =
+            meta.attached == Some(true) || o.stop_loss.is_some() || o.take_profit.is_some();
         if amount.is_some() && price.is_some() {
             return Err("BingX changes a limit order's size or its price, not both at once".into());
         }
@@ -2334,6 +2397,7 @@ impl Trading {
                 .map_err(|e| e.message)?;
             let band = band.gate(self, cx.store, cx.now)?;
             let mut job = self.cancel(cx, &[id.into()])?;
+            job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.band = Some(band);
             job.continue_on_error = false;
@@ -2390,6 +2454,7 @@ impl Trading {
             },
         );
         job.steps.front_mut().unwrap().receipts = receipts;
+        job.amend_source = Some(id.into());
         job.replaces_order = Some(o.symbol.clone());
         job.band = Some(band);
         Ok(job)

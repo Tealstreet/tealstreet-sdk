@@ -299,6 +299,16 @@ impl Trading {
             .get(&request.command)
             .filter(|r| r.plan.owner() == request.plan.owner())
             .map(|r| &r.job);
+        if job
+            .and_then(|job| job.amend_source.as_ref())
+            .is_some_and(|id| {
+                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+            })
+        {
+            return Err(not_sent(
+                "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",
+            ));
+        }
         if request.banded {
             job.and_then(|job| job.band.as_ref())
                 .ok_or_else(|| not_sent("Limit price band proof is no longer available"))?

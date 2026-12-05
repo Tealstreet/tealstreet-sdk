@@ -241,6 +241,9 @@ impl Bingx {
     }
 
     fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+        for (id, attached) in self.account.drain_protection_evidence() {
+            self.trading.observe_protection_evidence(id, attached);
+        }
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {

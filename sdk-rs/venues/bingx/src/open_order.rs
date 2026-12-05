@@ -104,9 +104,7 @@ pub fn parse(item: &str, cx: &Cx<'_, crate::Pending>) -> Result<Parsed, Vec<&'st
     if let Ok(native) = serde_json::from_str::<NativeOrder<'_>>(item)
         && let Some(order) = map_order(&native, cx)
     {
-        let meta = native
-            .complete_metadata()
-            .then(|| observation(order.clone(), &native));
+        let meta = Some(observation(order.clone(), &native, true));
         return Ok(Parsed {
             order,
             metadata: meta,
@@ -209,6 +207,8 @@ pub fn parse(item: &str, cx: &Cx<'_, crate::Pending>) -> Result<Parsed, Vec<&'st
         &["time", "T"],
         &["takeProfit"],
         &["stopLoss"],
+        &["parentOrderId", "li"],
+        &["groupId"],
     ] {
         let present: Vec<_> = aliases
             .iter()
@@ -249,7 +249,7 @@ pub fn parse(item: &str, cx: &Cx<'_, crate::Pending>) -> Result<Parsed, Vec<&'st
         order.clone(),
         String::new(),
         String::new(),
-        false,
+        None,
         String::new(),
         None,
     ));
