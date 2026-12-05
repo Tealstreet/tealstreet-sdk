@@ -5757,3 +5757,78 @@ fn stream_attached_price_survives_an_unreadable_peer_field() {
         );
     }
 }
+
+#[test]
+fn unreadable_rest_attachments_cannot_clear_stream_uncertainty() {
+    let mut escaped = Vec::new();
+    for field in ["takeProfit", "stopLoss"] {
+        for attachment in [
+            serde_json::json!({"stopPrice":"not-a-number"}),
+            serde_json::json!({"quantity":{}}),
+            serde_json::json!({"price":[]}),
+            serde_json::json!("not-empty"),
+            serde_json::json!([]),
+            serde_json::json!(false),
+        ] {
+            let mut h = Harness::ready();
+            h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            orders["data"]["orders"][0][field] = attachment.clone();
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, &orders.to_string());
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            if h.requests.iter().any(|r| r.method != Method::Get)
+                || !h.failures.iter().any(|(id, error)| {
+                    *id == 89 && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                })
+            {
+                escaped.push(format!("{field}={attachment}: {:?}", h.failures));
+            }
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "unreadable attachment released replacement: {escaped:?}"
+    );
+}
+
+#[test]
+fn readable_rest_attachment_absence_clears_stream_uncertainty() {
+    for field in ["takeProfit", "stopLoss"] {
+        for attachment in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!({}),
+            serde_json::json!({"stopPrice":"0","price":0,"quantity":"0"}),
+        ] {
+            let mut h = Harness::ready();
+            h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            orders["data"]["orders"][0][field] = attachment.clone();
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, &orders.to_string());
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .any(|r| r.method == Method::Post && r.url.contains("/cancelReplace")),
+                "{field}={attachment}: {:?}",
+                h.failures
+            );
+        }
+    }
+}

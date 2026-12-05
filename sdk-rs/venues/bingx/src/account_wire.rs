@@ -37,16 +37,27 @@ pub fn identifier<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error>
 
 /// Real rows send "" for a protection that is not set.
 fn protection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Protection>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Field {
-        Set(Protection),
-        Other(serde::de::IgnoredAny),
+    struct Field;
+    impl<'de> serde::de::Visitor<'de> for Field {
+        type Value = Option<Protection>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a protection object, empty string or null")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Protection::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Err(E::custom("invalid protection"))
+            }
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
     }
-    Ok(match Field::deserialize(d)? {
-        Field::Set(protection) => Some(protection),
-        Field::Other(_) => None,
-    })
+    d.deserialize_any(Field)
 }
 
 pub fn optional_boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
