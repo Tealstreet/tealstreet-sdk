@@ -3419,7 +3419,10 @@ impl Registry {
             return false;
         }
         accounts.remove(&key);
-        *holders = Holders::default();
+        *holders = Holders {
+            disposed: true,
+            ..Default::default()
+        };
         if let Some(incarnation) = pending.remove(&key) {
             for current in incarnation.attempts.iter().chain(&incarnation.probes) {
                 current.store(false, Ordering::Release);
@@ -3495,7 +3498,10 @@ impl Registry {
         }
         drop(accounts);
         if account.delegated().is_none() {
-            *account.holders.lock().unwrap() = Holders::default();
+            *account.holders.lock().unwrap() = Holders {
+                disposed: true,
+                ..Default::default()
+            };
         }
         let stopped = if stopped.is_none() && !account.running.io_allowed() {
             Some(self.keep_notice(account, "router-lease"))
@@ -3853,7 +3859,7 @@ impl Registry {
 
     /// Moves a closing socket's private accounts under `resume_id` for the grace
     /// window. Their signers suspend: signs already sent wait for a resume.
-    /// Only current live holders may park; disposal clears them in COSIGNED mode.
+    /// COSIGNED retirement stays marked when holders clear, so a late close cannot park it.
     pub fn park(
         self: &Arc<Self>,
         resume_id: String,
@@ -3879,13 +3885,17 @@ impl Registry {
                 {
                     continue;
                 }
-                if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
-                    continue;
-                }
-                if account.delegated().is_some() && holders.disposed {
-                    // Stopped accounts keep live holders only for their final notices.
-                    drop(holders);
-                    self.release(&account, holder, Disposal::SocketClosed);
+                if account.delegated().is_some() {
+                    if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if holders.disposed {
+                        // Stopped accounts keep live holders only for their final notices.
+                        drop(holders);
+                        self.release(&account, holder, Disposal::SocketClosed);
+                        continue;
+                    }
+                } else if holders.disposed || account.handle.disposal_cause().is_some() {
                     continue;
                 }
                 holders.remove(holder);
