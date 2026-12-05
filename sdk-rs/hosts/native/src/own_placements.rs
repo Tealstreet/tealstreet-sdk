@@ -1722,7 +1722,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| None);
+        placements.observe_legs(std::slice::from_ref(&original), |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         for (index, price) in [45000.0, 46000.0].into_iter().enumerate() {
             placements.settle(
@@ -1747,7 +1747,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| None);
+        placements.observe_legs(std::slice::from_ref(&original), |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         for (index, price) in [45000.0, 46000.0].into_iter().enumerate() {
             placements.settle(
@@ -1772,7 +1772,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| None);
+        placements.observe_legs(std::slice::from_ref(&original), |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         placements.settle(
             &[BTC.into()],
@@ -1804,7 +1804,7 @@ mod tests {
             let mut placements = OwnPlacements::default();
             let original = priced("77_tp", 44000.0);
             placements.record(BTC, "77");
-            placements.observe_legs(&[original.clone()], |_| None);
+            placements.observe_legs(std::slice::from_ref(&original), |_| None);
             let joinable = placements.joinable(&[BTC.into()]);
             for (index, price) in [45000.0, 46000.0, 45000.0].into_iter().enumerate() {
                 if first_row_before_last_ack && index == 2 {
@@ -1964,7 +1964,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| None);
+        placements.observe_legs(std::slice::from_ref(&original), |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         // Only unrelated command 1 existed when the foreign change arrived.
         placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(1));
@@ -2119,7 +2119,7 @@ mod tests {
         let mut placements = OwnPlacements::default();
         let original = priced("77_tp", 44000.0);
         placements.record(BTC, "77");
-        placements.observe_legs(&[original.clone()], |_| None);
+        placements.observe_legs(std::slice::from_ref(&original), |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(u32::MAX));
         placements.settle(
