@@ -439,7 +439,7 @@ fn an_unfilled_limit_losing_its_bracket_does_not() {
 fn a_partly_filled_classic_preset_refuses_replacement_before_cancel() {
     let error = edit_bracket_of_limit_filled(0.5, false);
     assert!(
-        error.contains("Classic preset default is unproven"),
+        error.contains("Clear the trigger selection or use position TP/SL"),
         "{error}"
     );
     assert!(!error.contains("has no stop"), "{error}");
