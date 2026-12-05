@@ -227,3 +227,172 @@ describe('proxyTokenClient failure cause', () => {
     );
   });
 });
+
+describe('proxyTokenClient token arrival race', () => {
+  let receive: (data: unknown) => void;
+  let finishFetch: (response: Response) => void;
+  let signal: AbortSignal;
+  const token = (sub = 'user-a', exp = Math.floor(Date.now() / 1000) + 3600) =>
+    jwt.sign({ userId: sub, exp }, 'test-secret');
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'BroadcastChannel',
+      class {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        postMessage = vi.fn();
+        constructor() {
+          receive = (data) => this.onmessage?.({ data });
+        }
+      },
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init: RequestInit) => {
+        signal = init.signal!;
+        // Deliberately ignore abort: a late fetch/body must not overwrite a winner.
+        return new Promise<Response>((resolve) => {
+          finishFetch = resolve;
+        });
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['worker', 'main'])('resolves all %s waiters when a broadcast beats a stalled fetch', async (context) => {
+    if (context === 'worker') {
+      vi.stubGlobal('window', undefined);
+      vi.stubGlobal('document', undefined);
+      vi.stubGlobal('self', { location: { origin: 'https://example.test' } });
+    }
+    const client = await import('./proxyTokenClient');
+    const results: string[] = [];
+    void client.getProxyToken().then((value) => results.push(value));
+    void client.getProxyToken().then((value) => results.push(value));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const winner = token();
+    receive({ type: 'proxyTokenUpdate', token: winner, expiresAt: Date.now() + 3600_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(results).toEqual([winner, winner]);
+    expect(signal.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(client.lastProxyKeyFailure()).toBeUndefined();
+    finishFetch(new Response(JSON.stringify({ token: token('user-b') })));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(client.getCurrentToken()).toBe(winner);
+    expect(client.lastProxyKeyFailure()).toBeUndefined();
+  });
+
+  it.each(['invalid', 'expired'])('does not resolve waiters with an %s broadcast', async (kind) => {
+    const client = await import('./proxyTokenClient');
+    const settled = vi.fn();
+    void client.getProxyToken().then(settled);
+    const invalid = kind === 'invalid' ? 'not-a-jwt' : token('user-a', 1);
+    receive({ type: 'proxyTokenUpdate', token: invalid, expiresAt: Date.now() + 3600_000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).not.toHaveBeenCalled();
+    expect(client.getCurrentToken()).toBe('');
+    const valid = token();
+    receive({ type: 'proxyTokenUpdate', token: valid, expiresAt: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith(valid);
+  });
+
+  it('resolves pending callers on a valid setToken update', async () => {
+    const client = await import('./proxyTokenClient');
+    const settled = vi.fn();
+    void client.getProxyToken().then(settled);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const valid = token();
+    client.setToken(valid);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith(valid);
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('lets a broadcast win while the response body is stalled', async () => {
+    const client = await import('./proxyTokenClient');
+    const settled = vi.fn();
+    let finishBody!: (value: unknown) => void;
+    void client.getProxyToken().then(settled);
+    finishFetch({
+      ok: true,
+      json: () =>
+        new Promise((resolve) => {
+          finishBody = resolve;
+        }),
+    } as Response);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const winner = token();
+    receive({ type: 'proxyTokenUpdate', token: winner, expiresAt: Date.now() + 3600_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith(winner);
+    finishBody({ token: token('user-b') });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getCurrentToken()).toBe(winner);
+  });
+
+  it('does not resolve pending callers on an invalid setToken update', async () => {
+    const client = await import('./proxyTokenClient');
+    const settled = vi.fn();
+    void client.getProxyToken().then(settled);
+    client.setToken('not-a-jwt');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it('ignores broadcast updates after logout until a trusted session token arrives', async () => {
+    const client = await import('./proxyTokenClient');
+    const access = await import('./accessToken');
+    void client.getProxyToken();
+    await vi.advanceTimersByTimeAsync(0);
+    access.setProxyToken('');
+    receive({ type: 'proxyTokenUpdate', token: token(), expiresAt: Date.now() + 3600_000 });
+    expect(client.getCurrentToken()).toBe('');
+  });
+
+  it('rejects another owner while waiting to refresh an expired token', async () => {
+    const client = await import('./proxyTokenClient');
+    client.setToken(token('user-a', Math.floor(Date.now() / 1000) - 1));
+    const settled = vi.fn();
+    void client.getProxyToken().then(settled);
+    receive({ type: 'proxyTokenUpdate', token: token('user-b'), expiresAt: Date.now() + 3600_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    const valid = token();
+    receive({ type: 'proxyTokenUpdate', token: valid, expiresAt: Date.now() + 3600_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith(valid);
+  });
+
+  it('returns a valid cached token immediately even with a refresh in flight', async () => {
+    const client = await import('./proxyTokenClient');
+    const valid = token();
+    client.setToken(valid);
+    void client.refreshProxyToken();
+    await expect(client.getProxyToken()).resolves.toBe(valid);
+  });
+
+  it.each(['user-a', 'user-b'])('fences retired callers when the replacement is %s', async (owner) => {
+    const client = await import('./proxyTokenClient');
+    const access = await import('./accessToken');
+    const oldLookup = access.getProxyToken().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    access.setProxyToken('');
+    const replacement = token(owner);
+    access.setProxyToken(replacement);
+    finishFetch(new Response(JSON.stringify({ token: token('user-a') })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await oldLookup).toMatchObject({ message: 'proxy token session changed' });
+    expect(client.getCurrentToken()).toBe(replacement);
+    receive({ type: 'proxyTokenUpdate', token: token('foreign-user'), expiresAt: Date.now() + 3600_000 });
+    expect(client.getCurrentToken()).toBe(replacement);
+  });
+});
