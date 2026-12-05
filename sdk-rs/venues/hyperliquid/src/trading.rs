@@ -1996,19 +1996,37 @@ impl Hyperliquid {
                     .is_some_and(|id| self.account.native_linked_orders.contains(id))
             {
                 let message = if job.ids.is_empty() {
-                    LINKED_UNKNOWN_TEXT
+                    if job.journal.row_outcomes().last().is_some_and(|row| {
+                        matches!(
+                            row.result,
+                            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+                        )
+                    }) {
+                        format!(
+                            "{} Attached protection could not be confirmed. Check open orders and TP/SL.",
+                            result
+                                .as_ref()
+                                .err()
+                                .map_or("Replacement was not placed.", |error| error
+                                    .message
+                                    .as_str())
+                        )
+                    } else {
+                        LINKED_UNKNOWN_TEXT.into()
+                    }
                 } else if result.as_ref().is_err_and(|error| {
                     error.protection == Some(safe_cex_engine::error::Protection::Restored)
                 }) {
-                    "Order placed after the requested change was declined. Attached protection could not be confirmed; check TP/SL."
+                    "Order placed after the requested change was declined. Attached protection could not be confirmed; check TP/SL.".into()
                 } else {
                     "Order replaced. Attached protection could not be confirmed; check TP/SL."
+                        .into()
                 };
-                let mut error = result.err().unwrap_or_else(|| unproven(message));
+                let mut error = result.err().unwrap_or_else(|| unproven(&message));
                 error.outcome = Some(Outcome::Unknown);
                 error.protection = None;
                 error.presents = true;
-                error.message = message.into();
+                error.message = message;
                 Err(error)
             } else {
                 result

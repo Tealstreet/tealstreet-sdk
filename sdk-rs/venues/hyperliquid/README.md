@@ -122,13 +122,18 @@ Missing evidence, a trigger classified as a plain order, or an observed
 attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
+Frame-fed writers cannot infer an absent entry parent from a child's own empty
+`children` list or `isPositionTpsl: false`. They refuse such protective edits
+before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping remains amendable.
 After a confirmed cancel or supported terminal miss, late linkage cannot veto
 its captured replacement. If a sent cancel's reply is lost, the SDK stops without
 sending a replacement, reports Unknown, and asks the user to check open orders.
 If linkage arrives after a confirmed cancellation or native modify, the accepted
 writes and replacement IDs remain in the result journal, while the command
 reports unconfirmed protection and explicitly asks the user to check replacement
-orders and protection. Known native write outcomes remain applied in the journal;
+orders and protection. A definite replacement refusal retains its native reason
+alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
 contracts must be edited on Hyperliquid until reconstruction can preserve them.
 

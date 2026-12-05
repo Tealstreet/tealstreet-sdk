@@ -1496,6 +1496,7 @@ fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_
         let error = failed(&output).expect("late native protection is explicitly unknown");
         assert_ne!(error.outcome, Some(Outcome::NotSent), "{error:?}");
         assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(error.message.contains("check TP/SL"), "{error:?}");
         assert!(
             error
                 .partial
@@ -1539,6 +1540,7 @@ fn linkage_after_a_native_modify_keeps_accepted_identity_and_warns_about_protect
         failed(&output).expect("accepted write still warns about unknown attached protection");
     assert_ne!(error.outcome, Some(Outcome::NotSent));
     assert!(error.message.starts_with("Order replaced."), "{error:?}");
+    assert!(error.message.contains("check TP/SL"), "{error:?}");
     assert!(
         error
             .partial
@@ -1597,6 +1599,13 @@ fn late_linkage_warning_survives_a_definite_replacement_refusal() {
         ),
         "{error:?}"
     );
+    assert!(
+        error
+            .message
+            .contains("Order must have minimum value of $10."),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("may still be open"), "{error:?}");
     assert_eq!(error.protection, None);
     assert!(e.store().order("9").is_none());
     assert_eq!(exchange_writes(&output), 0);
