@@ -1205,3 +1205,82 @@ fn incomplete_trigger_linkage_evidence_refuses_before_cancellation() {
         assert!(e.store().order("9").is_some());
     }
 }
+
+#[test]
+fn late_linkage_warning_survives_a_successful_protective_put_back() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let row = order("Take Profit Market", "120", "0");
+    let (mut e, socket) = setup(&row);
+    let replacement = fallback_place(&mut e, &row);
+    let mut linked = row.clone();
+    linked["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2335.,
+        &json!({"channel":"orderUpdates","data":[{"order":linked,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &replacement,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2670.);
+    let restore = write(&actions);
+    let restore_cloid = action(restore)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        action(restore)["orders"][0]["t"]["trigger"]["triggerPx"],
+        "120"
+    );
+    reply(
+        &mut e,
+        restore,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+            _ => None,
+        })
+        .expect("accepted put-back still warns about unknown attached protection");
+    assert!(
+        error
+            .message
+            .starts_with("Order placed after the requested change was declined."),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message
+            .contains("Attached protection could not be confirmed; check TP/SL."),
+        "{error:?}"
+    );
+    assert_eq!(error.protection, None);
+    let elements = &error
+        .elements
+        .as_ref()
+        .expect("complete recovery journal")
+        .0;
+    assert!(
+        matches!(elements.as_slice(), [cancel, refusal, restored]
+        if matches!(cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, .. })
+        && matches!(refusal.result, ElementResult::NotSent { .. })
+        && matches!(restored.result, ElementResult::Applied { effect: AppliedEffect::PositionTrigger, .. })),
+        "{error:?}"
+    );
+    assert_eq!(
+        elements[2].element.client_order_id.as_deref(),
+        Some(restore_cloid.as_str())
+    );
+    assert!(!actions.iter().any(
+        |action| matches!(action, Action::Http(request) if request.url.ends_with("/exchange"))
+    ));
+}

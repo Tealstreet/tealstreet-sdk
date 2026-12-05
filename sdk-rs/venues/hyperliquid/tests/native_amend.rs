@@ -1192,3 +1192,189 @@ fn terminal_parent_link_evidence_still_fences_its_live_child() {
     assert_eq!(exchange_writes(&output), 0);
     assert!(failed(&output).unwrap().message.contains("attached"));
 }
+
+#[test]
+fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_protection() {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    for after_bind in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 105.0, None);
+        let cancel = write(&mut e);
+        assert_eq!(body(&cancel)["action"]["type"], "cancel");
+        let late = json!({"channel":"orderUpdates","data":[{"order":{
+            "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
+        },"status":"open"}]}).to_string();
+        if !after_bind {
+            message(&mut e, socket, 2002.0, &late);
+        }
+        reply(
+            &mut e,
+            &cancel,
+            200,
+            r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+        );
+        let replacement = if after_bind {
+            let at = safe_cex_engine::test_support::dispatch_now(&e) + 1000.0;
+            e.prepare_dispatch(at);
+            let (preparation, request) = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement prepared after acknowledged cancellation");
+            e.http_prepared(
+                at,
+                preparation,
+                Prepared {
+                    id: request.id.0,
+                    expires_at: None,
+                },
+            );
+            let (permit, bound) = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        HttpAction::Bind {
+                            permit, request, ..
+                        } => Some((permit, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement bound");
+            message(&mut e, socket, at, &late);
+            match e
+                .claim_http(at, permit)
+                .expect("linkage cannot veto after the source cancel")
+            {
+                Claim::Released(_) => bound,
+                other => panic!("replacement must be released: {other:?}"),
+            }
+        } else {
+            write(&mut e)
+        };
+        assert_eq!(body(&replacement)["action"]["type"], "order");
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            &statuses(json!([{"resting":{"oid":12}}])),
+        );
+        let output = prepared_now(&mut e);
+        let error = failed(&output).expect("late native protection is explicitly unknown");
+        assert_ne!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.contains(&"12".into())),
+            "{error:?}"
+        );
+        assert!(
+            matches!(rows(&error).as_slice(),[ElementResult::Applied {..},ElementResult::Placed {order_ids}] if order_ids==&["12"]),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_none());
+        assert!(e.store().order("12").is_some());
+        assert_eq!(exchange_writes(&output), 0);
+    }
+}
+
+#[test]
+fn linkage_after_a_native_modify_keeps_accepted_identity_and_warns_about_protection() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let modify = write(&mut e);
+    assert_eq!(body(&modify)["action"]["type"], "batchModify");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &modify,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    let output = prepared_now(&mut e);
+    let error =
+        failed(&output).expect("accepted write still warns about unknown attached protection");
+    assert_ne!(error.outcome, Some(Outcome::NotSent));
+    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_some_and(|p| p.order_ids.contains(&"12".into())),
+        "{error:?}"
+    );
+    assert!(
+        matches!(rows(&error).as_slice(),[ElementResult::Applied {target_order_id:Some(id),..}] if id=="9"),
+        "{error:?}"
+    );
+    assert!(e.store().order("12").is_some());
+    assert_eq!(exchange_writes(&output), 0);
+}
+
+#[test]
+fn late_linkage_warning_survives_a_definite_replacement_refusal() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 105.0, None);
+    let cancel = write(&mut e);
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let replacement = write(&mut e);
+    assert_eq!(body(&replacement)["action"]["type"], "order");
+    reply(
+        &mut e,
+        &replacement,
+        200,
+        &statuses(json!([{"error":"Order must have minimum value of $10."}])),
+    );
+    let output = prepared_now(&mut e);
+    let error = failed(&output).expect("late linkage must remain visible after native refusal");
+    assert!(
+        error.message.contains("attached protection")
+            && error.message.contains("Check open orders"),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            rows(&error).as_slice(),
+            [ElementResult::Applied { .. }, ElementResult::NotSent { .. }]
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.protection, None);
+    assert!(e.store().order("9").is_none());
+    assert_eq!(exchange_writes(&output), 0);
+}

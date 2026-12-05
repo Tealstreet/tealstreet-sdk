@@ -120,8 +120,13 @@ array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
 Missing evidence, a trigger classified as a plain order, or an observed
 attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
-later omissions cannot erase the relationship. Dispatch and final transport
-release recheck this fence if linkage arrives during the amend. These linked
+later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
+Once the cancel is sent, late linkage cannot veto its captured replacement.
+If linkage arrives after a sent cancellation or native modify, the accepted
+writes and replacement IDs remain in the result journal, while the command
+reports unconfirmed protection and explicitly asks the user to check replacement
+orders and protection. Known native write outcomes remain applied in the journal;
+it cannot claim native attachments were preserved. Known linked
 contracts must be edited on Hyperliquid until reconstruction can preserve them.
 
 ## Native limit amends

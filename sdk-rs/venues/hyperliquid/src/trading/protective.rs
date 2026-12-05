@@ -299,10 +299,12 @@ impl Hyperliquid {
         else {
             return Ok(());
         };
-        if job
-            .amend_source
-            .as_ref()
-            .is_some_and(|id| self.account.native_linked_orders.contains(id))
+        if !job.effective
+            && !job.cancel_missed
+            && job
+                .amend_source
+                .as_ref()
+                .is_some_and(|id| self.account.native_linked_orders.contains(id))
         {
             return Err(not_sent(
                 "Hyperliquid attached TP/SL children were observed during amendment; pending write not sent. Check the order and protection.",

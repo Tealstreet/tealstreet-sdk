@@ -1272,6 +1272,7 @@ impl Hyperliquid {
             .trading
             .active
             .as_ref()
+            .filter(|job| !job.effective && !job.cancel_missed)
             .and_then(|job| job.amend_source.as_ref())
             .is_some_and(|id| self.account.native_linked_orders.contains(id))
         {
@@ -1973,6 +1974,30 @@ impl Hyperliquid {
                     .as_ref()
                     .and_then(|p| p.restored_error())
                     .map_or(result, Err)
+            } else {
+                result
+            };
+            let result = if job.effective
+                && job
+                    .amend_source
+                    .as_ref()
+                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            {
+                let message = if job.ids.is_empty() {
+                    "Hyperliquid could not confirm the replacement or its attached protection. Check open orders and TP/SL before placing another order."
+                } else if result.as_ref().is_err_and(|error| {
+                    error.protection == Some(safe_cex_engine::error::Protection::Restored)
+                }) {
+                    "Order placed after the requested change was declined. Attached protection could not be confirmed; check TP/SL."
+                } else {
+                    "Order replaced. Attached protection could not be confirmed; check TP/SL."
+                };
+                let mut error = result.err().unwrap_or_else(|| unproven(message));
+                error.outcome = Some(Outcome::Unknown);
+                error.protection = None;
+                error.presents = true;
+                error.message = message.into();
+                Err(error)
             } else {
                 result
             };
