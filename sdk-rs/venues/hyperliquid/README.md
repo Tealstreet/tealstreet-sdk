@@ -106,6 +106,29 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
 
+## Order stream protection evidence
+
+[WS orderUpdates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+uses `WsBasicOrder`, which omits reduce-only, order type, trigger metadata and
+attached children. REST `frontendOpenOrders` and `orderStatus` include the richer
+[order metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
+Missing stream `reduceOnly` retains an observed value instead of becoming false.
+
+Before any amend write, the fresh status read must confirm the native order type
+and reduce-only value. A plain limit also requires an explicit empty `children`
+array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
+Missing evidence, a trigger classified as a plain order, or an observed
+attached child refuses visibly before cancellation or modification. Observing a
+parent's `children` fences edits to both parent and listed legs for the session;
+later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
+Once the cancel is sent, late linkage cannot veto its captured replacement.
+If linkage arrives after a sent cancellation or native modify, the accepted
+writes and replacement IDs remain in the result journal, while the command
+reports unconfirmed protection and explicitly asks the user to check replacement
+orders and protection. Known native write outcomes remain applied in the journal;
+it cannot claim native attachments were preserved. Known linked
+contracts must be edited on Hyperliquid until reconstruction can preserve them.
+
 ## Native limit amends
 
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by

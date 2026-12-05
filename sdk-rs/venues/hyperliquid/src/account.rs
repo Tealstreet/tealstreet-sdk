@@ -275,6 +275,7 @@ pub struct Account {
     state_dirty: HashSet<String>,
     state_refresh_timer: Option<TimerId>,
     pub orders_revision: HashMap<String, u64>,
+    pub native_linked_orders: HashSet<String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -2949,9 +2950,32 @@ impl Hyperliquid {
             .into_iter()
             .find(|price| price.is_finite() && *price > 0.0)
     }
-    pub(crate) fn map_order(&self, cx: &Cx<'_, Pending>, row: &OrderRow<'_>) -> Option<Order> {
+    pub(crate) fn observe_order_links(&mut self, row: &OrderRow<'_>) {
+        if let Some(children) = row
+            .children
+            .as_ref()
+            .filter(|children| !children.is_empty())
+        {
+            self.account
+                .native_linked_orders
+                .insert(row.oid.to_string());
+            #[derive(serde::Deserialize)]
+            struct Child {
+                oid: u64,
+            }
+            for child in children {
+                if let Ok(child) = serde_json::from_str::<Child>(child.get()) {
+                    self.account
+                        .native_linked_orders
+                        .insert(child.oid.to_string());
+                }
+            }
+        }
+    }
+    pub(crate) fn map_order(&mut self, cx: &Cx<'_, Pending>, row: &OrderRow<'_>) -> Option<Order> {
         let symbol = self.symbol(&row.coin)?.to_owned();
         let (kind, price) = infer(row);
+        self.observe_order_links(row);
         Some(Order {
             id: row.oid.to_string(),
             parent_id: None,
@@ -2963,7 +2987,11 @@ impl Hyperliquid {
             amount: row.orig_sz,
             filled: (row.orig_sz - row.sz).max(0.0),
             remaining: row.sz,
-            reduce_only: row.reduce_only,
+            reduce_only: row.reduce_only.unwrap_or_else(|| {
+                cx.store
+                    .order(&row.oid.to_string())
+                    .is_some_and(|old| old.reduce_only)
+            }),
             close: None,
             client_order_id: row
                 .cloid
@@ -3127,12 +3155,13 @@ impl Hyperliquid {
         };
         let dex = self.dex_of(cx, &symbol).to_owned();
         *self.account.orders_revision.entry(dex).or_default() += 1;
+        self.observe_order_links(&row);
         if terminal(&update.status) {
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
                 && !self.account.suppressed.contains_key(&id)
                 && row.oid != 0
-                && row.reduce_only
+                && row.reduce_only == Some(true)
                 && row.is_trigger
                 && matches!(
                     row.order_type.as_ref(),
@@ -3224,7 +3253,7 @@ impl Hyperliquid {
                 order.kind = old.kind;
                 order.price = old.price;
                 order.time_in_force = order.time_in_force.or(old.time_in_force);
-            } else if row.reduce_only && !row.is_trigger && !row.coin.contains(':') {
+            } else if row.reduce_only == Some(true) && !row.is_trigger && !row.coin.contains(':') {
                 self.schedule_orders(cx);
                 return;
             } else if let Some(record) = self.match_preplacement(
