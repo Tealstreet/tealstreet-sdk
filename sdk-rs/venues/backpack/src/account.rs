@@ -107,6 +107,7 @@ pub struct Account {
     fill_timer: Option<TimerId>,
     last_fill_read: f64,
     order_times: HashMap<String, f64>,
+    pub native_attachments: HashSet<String>,
     position_times: HashMap<String, f64>,
     executions: HashSet<String>,
     execution_order: VecDeque<String>,
@@ -133,6 +134,7 @@ impl Default for Account {
             fill_timer: None,
             last_fill_read: f64::NEG_INFINITY,
             order_times: HashMap::new(),
+            native_attachments: HashSet::new(),
             position_times: HashMap::new(),
             executions: HashSet::new(),
             execution_order: VecDeque::new(),
@@ -283,14 +285,34 @@ pub fn order(row: OrderRow<'_>, store: &safe_cex_engine::Store) -> Result<Order,
         }),
         last_update: row.created_at,
         trigger_type: row.trigger_by.as_deref().and_then(trigger_type),
-        take_profit: None,
-        stop_loss: None,
-        extra: (trigger.is_some() && row.order_type.eq_ignore_ascii_case("Limit")).then_some(
-            OrderExtra {
-                conditional_order_price: Some(row.price),
-                ..Default::default()
-            },
-        ),
+        take_profit: row
+            .attachments
+            .take_profit_trigger_price
+            .as_ref()
+            .map(|n| n.0),
+        stop_loss: row
+            .attachments
+            .stop_loss_trigger_price
+            .as_ref()
+            .map(|n| n.0),
+        extra: (trigger.is_some() && row.order_type.eq_ignore_ascii_case("Limit")
+            || row.attachments.linked())
+        .then_some(OrderExtra {
+            tp_trigger_type: row
+                .attachments
+                .take_profit_trigger_by
+                .as_deref()
+                .and_then(trigger_type),
+            sl_trigger_type: row
+                .attachments
+                .stop_loss_trigger_by
+                .as_deref()
+                .and_then(trigger_type),
+            conditional_order_price: (trigger.is_some()
+                && row.order_type.eq_ignore_ascii_case("Limit"))
+            .then_some(row.price),
+            ..Default::default()
+        }),
     })
 }
 
@@ -613,6 +635,9 @@ impl Backpack {
                         self.report_unlisted_market(cx, &r.symbol);
                     }
                 } else {
+                    if r.attachments.linked() {
+                        self.account.native_attachments.insert(r.id.to_string());
+                    }
                     // Prepare a candidate without queuing any side effect. The native
                     // amount still has to pass the shared strict order mapper below.
                     let repair = if r.trigger_price.is_some() && r.trigger_by.is_none() {
@@ -1010,6 +1035,10 @@ impl Backpack {
                 self.report_skipped_market(cx, &d.s);
                 return Ok(());
             }
+            // Older rows cannot update balances, but still prove unsafe native linkage.
+            if d.attachments.linked() {
+                self.account.native_attachments.insert(d.i.to_string());
+            }
             let amount = d.trigger_quantity.map_or(d.q, |n| n.0);
             let trigger = d.trigger_price.map(|n| n.0);
             let side = side(&d.side);
@@ -1066,14 +1095,31 @@ impl Backpack {
                     }),
                     last_update: (d.event_time / 1000.0).floor(),
                     trigger_type: d.trigger_by.as_deref().and_then(trigger_type),
-                    take_profit: None,
-                    stop_loss: None,
-                    extra: (trigger.is_some() && d.o.eq_ignore_ascii_case("Limit")).then_some(
-                        OrderExtra {
-                            conditional_order_price: d.p.as_ref().map(|n| n.0),
-                            ..Default::default()
-                        },
-                    ),
+                    take_profit: d
+                        .attachments
+                        .take_profit_trigger_price
+                        .as_ref()
+                        .map(|n| n.0),
+                    stop_loss: d.attachments.stop_loss_trigger_price.as_ref().map(|n| n.0),
+                    extra: (trigger.is_some() && d.o.eq_ignore_ascii_case("Limit")
+                        || d.attachments.linked())
+                    .then_some(OrderExtra {
+                        tp_trigger_type: d
+                            .attachments
+                            .take_profit_trigger_by
+                            .as_deref()
+                            .and_then(trigger_type),
+                        sl_trigger_type: d
+                            .attachments
+                            .stop_loss_trigger_by
+                            .as_deref()
+                            .and_then(trigger_type),
+                        conditional_order_price: (trigger.is_some()
+                            && d.o.eq_ignore_ascii_case("Limit"))
+                        .then(|| d.p.as_ref().map(|n| n.0))
+                        .flatten(),
+                        ..Default::default()
+                    }),
                 });
             }
             self.retire_unsafe_replacements(cx);

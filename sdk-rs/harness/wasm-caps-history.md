@@ -4018,3 +4018,12 @@ pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 with the unchanged
 10 KiB reserve rounded up to KiB: +13 KiB over 2,659,328, with 10,409 bytes
 remaining. The Binance family package, isolation and alias conformance pass.
 Other family caps, the combined cap and build flags remain unchanged.
+
+## 2026-12-06 — #4112 Backpack protection-preservation fix
+
+The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`
+reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
+2,368,512-byte cap. A direct-field decoder shrink attempt increased the optimized
+module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
+2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
+budget mechanism stay unchanged.
