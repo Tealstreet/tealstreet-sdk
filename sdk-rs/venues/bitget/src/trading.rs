@@ -347,6 +347,7 @@ enum Effect {
         price: f64,
         amount: f64,
         client: String,
+        presets: Vec<Order>,
     },
     Place {
         expected: usize,
@@ -368,6 +369,7 @@ enum Effect {
         client: String,
         /// The fill the fallback replacement was sized from.
         filled: f64,
+        presets: Vec<Order>,
     },
     Leverage {
         symbol: String,
@@ -2222,14 +2224,16 @@ impl BitgetFutures {
         if (is_algo(order.kind) || attached)
             && selections.contains(&Some(StopTriggerType::IndexPrice))
         {
-            return Err("Bitget TP/SL trigger supports Last or Mark, not Index".into());
+            return Err(
+                "Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.".into(),
+            );
         }
         if attached
             && !is_algo(order.kind)
             && selections.iter().any(Option::is_some)
             && !(self.account.detected && self.account.uta)
         {
-            return Err("Bitget entry preset trigger selection requires a detected UTA account; Classic preset default is unproven, omit the selection or use position TP/SL".into());
+            return Err("Bitget cannot choose a trigger price type for this entry’s TP/SL. Clear the trigger selection or use position TP/SL.".into());
         }
         Ok(())
     }
@@ -2786,7 +2790,12 @@ impl BitgetFutures {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
-        if let Effect::ProtectiveAmend { sources, .. } = &request.call.effect {
+        let sources = match &request.call.effect {
+            Effect::ProtectiveAmend { sources, .. } => Some(sources),
+            Effect::Amend { presets, .. } if !presets.is_empty() => Some(presets),
+            _ => None,
+        };
+        if let Some(sources) = sources {
             let unchanged = sources.iter().all(|source| {
                 store.order(&source.id).is_some_and(|current| {
                     let mut expected = source.clone();
@@ -3100,6 +3109,42 @@ impl BitgetFutures {
         {
             return Err(refusal);
         }
+        if !self.account.uta
+            && order.kind == OrderType::Limit
+            && (linked.len() > 1 || order.stop_loss.is_some() || order.take_profit.is_some())
+        {
+            self.live_preset(&order, &linked, OrderType::StopLoss)
+                .ok_or("Bitget TP/SL isn’t confirmed. Refresh Open Orders before editing.")?;
+            self.live_preset(&order, &linked, OrderType::TakeProfit)
+                .ok_or("Bitget TP/SL isn’t confirmed. Refresh Open Orders before editing.")?;
+            if next_amount <= 0.0 {
+                return Err("Bitget amended size must be positive".into());
+            }
+            let client = mint(cx)?;
+            // Price/size edits leave preset fields absent to retain the original values;
+            // Bitget ignores TP/SL changes combined with both price and size.
+            job.calls.push_back(Planned {
+                path: paths::MODIFY_ORDER,
+                payload: Payload {
+                    symbol: Some(order.symbol.clone()),
+                    product_type: Some(self.product().into()),
+                    order_id: Some(order.id.clone()),
+                    new_client_oid: Some(client.clone()),
+                    new_price: Some(num::format(next_price)),
+                    new_size: Some(num::format(next_amount)),
+                    ..Payload::default()
+                },
+                effect: Effect::Amend {
+                    id: order.id,
+                    price: next_price,
+                    amount: next_amount,
+                    client,
+                    filled: order.filled,
+                    presets: linked,
+                },
+            });
+            return Ok(());
+        }
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
@@ -3231,6 +3276,7 @@ impl BitgetFutures {
                     amount: next_amount,
                     client,
                     filled: order.filled,
+                    presets: Vec::new(),
                 },
             });
             job.fallback = Some(fallback);
@@ -4181,6 +4227,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                presets,
                 ..
             } => {
                 let next = parsed
@@ -4202,6 +4249,7 @@ impl BitgetFutures {
                         ),
                         client,
                     );
+                    self.commit_amended_presets(cx, id, &next, presets);
                     answer = Answer::Accepted(vec![next.clone()]);
                     job.ids.push(next);
                 } else {
@@ -4217,6 +4265,7 @@ impl BitgetFutures {
                             price: *price,
                             amount: *amount,
                             client: client.clone(),
+                            presets: presets.clone(),
                         },
                     });
                 }
@@ -4226,6 +4275,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                presets,
             } => {
                 let next = parsed
                     .as_ref()
@@ -4276,6 +4326,7 @@ impl BitgetFutures {
                         self.mark_canceled(cx, &next);
                     }
                 }
+                self.commit_amended_presets(cx, id, &next, presets);
                 job.ids.push(next);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {
@@ -4793,6 +4844,58 @@ impl BitgetFutures {
                 let error = VenueError::new(reason.venue_error().message);
                 self.end(cx, job, None, error);
             }
+        }
+    }
+
+    fn commit_amended_presets(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        old: &str,
+        next: &str,
+        sources: &[Order],
+    ) {
+        if old == next || self.order_terminal(next) {
+            return;
+        }
+        let Some(parent) = cx
+            .store
+            .order(next)
+            .filter(|o| o.status == OrderStatus::Open)
+            .cloned()
+        else {
+            return;
+        };
+        for source in sources.iter().filter(|o| is_preset_child(o)) {
+            let price = if source.kind == OrderType::StopLoss {
+                parent.stop_loss
+            } else {
+                parent.take_profit
+            };
+            if price != Some(source.price) {
+                continue;
+            }
+            let suffix = if source.kind == OrderType::StopLoss {
+                "__stop_loss"
+            } else {
+                "__take_profit"
+            };
+            let id = format!("{next}{suffix}");
+            if cx.store.order(&id).is_some() || self.order_terminal(&id) {
+                continue;
+            }
+            let mut child = source.clone();
+            child.id = id.clone();
+            child.parent_id = Some(next.into());
+            child.amount = parent.amount;
+            child.filled = parent.filled;
+            child.remaining = parent.remaining;
+            child.client_order_id = parent.client_order_id.clone();
+            if let Some(extra) = child.extra.as_mut() {
+                extra.remaining_native = parent.extra.as_ref().and_then(|e| e.remaining_native);
+            }
+            child.last_update = cx.now;
+            self.mark_opened(cx.now, &id);
+            cx.store.upsert_order(child);
         }
     }
 

@@ -661,7 +661,7 @@ pub struct OrderRow<'a> {
     pub preset_stoploss_price: Number,
     #[serde(default, rename = "stopLossTriggerPrice")]
     pub stoploss_trigger_price: Number,
-    #[serde(default, rename = "stopLoss")]
+    #[serde(default, rename = "stopLoss", alias = "stoploss")]
     pub stoploss: Number,
     #[serde(default, rename = "presetStopSurplusPrice")]
     pub preset_stop_surplus_price: Number,
@@ -669,7 +669,7 @@ pub struct OrderRow<'a> {
     pub stop_surplus_trigger_price: Number,
     #[serde(default, rename = "presetTakeProfitPrice")]
     pub preset_take_profit_price: Number,
-    #[serde(default, rename = "takeProfit")]
+    #[serde(default, rename = "takeProfit", alias = "takeprofit")]
     pub take_profit: Number,
     #[serde(default, rename = "priceAvg")]
     pub price_avg: Number,

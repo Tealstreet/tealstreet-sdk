@@ -80,6 +80,10 @@ products, so orders are filtered by category and positions by margin coin and
 known market. Combined standalone TP/SL strategies use separate leg identities
 which resolve to their shared native strategy ID.
 
+UTA order WebSocket pushes spell preset prices `takeprofit` / `stoploss`, while
+REST uses `takeProfit` / `stopLoss`. Both spellings build the same preset tree,
+so an entry amend preserves its TP/SL before the next REST refresh.
+
 - [UTA fill channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Fill-Channel)
 - [UTA order channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Order-Channel)
 - [UTA strategy orders](https://www.bitget.com/legacy-docs/uta/websocket/private/Strategy-Order-Channel)
@@ -183,6 +187,18 @@ UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.
 UTA entries and Classic/UTA position TP/SL honor Last and Mark; Index refuses.
 See [trigger choices and UI integration](../../../../docs/plans/callers/bitget-tpsl-trigger-types.md).
+
+Classic entry price/size edits retain attached presets through native `modify-order`
+(TEALSTREET-NEXT-EWR). They omit preset prices and trigger selectors: observed
+Last/Mark references are read state, not a new explicit selection. The native API
+keeps an unchanged preset when its field is empty and ignores TPSL changes combined
+with both price and size. The source tree must still agree at dispatch; a refusal
+or Unknown never cancels it as a fallback. A confirmed replacement ID carries the
+preset children and their observed references to the new entry. Edits submitted
+before account detection wait for the detected route. Explicit unsupported
+placement selections remain `invalidInput` / `notSent` (the caller's order-rejected
+warning category) with a short action rather than internal account-mode wording.
+See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
 
 A whole-position TP/SL (`pos_loss`/`pos_profit`, or UTA `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it
