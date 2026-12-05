@@ -4230,6 +4230,9 @@ impl BinanceFutures {
                 )
                 .is_some_and(|result| result.is_ok())
             });
+        if confirmed {
+            cx.order_command_reconciled(read.command, &read.intent.target.symbol);
+        }
         self.modify_read_outcome(cx, &read, confirmed);
     }
 
