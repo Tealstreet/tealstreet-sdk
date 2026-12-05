@@ -3853,6 +3853,7 @@ impl Registry {
 
     /// Moves a closing socket's private accounts under `resume_id` for the grace
     /// window. Their signers suspend: signs already sent wait for a resume.
+    /// Only current live holders may park; disposal clears them in COSIGNED mode.
     pub fn park(
         self: &Arc<Self>,
         resume_id: String,
@@ -3878,10 +3879,10 @@ impl Registry {
                 {
                     continue;
                 }
+                if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
+                    continue;
+                }
                 if account.delegated().is_some() {
-                    if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
-                        continue;
-                    }
                     if holders.disposed {
                         // Stopped accounts keep live holders only for their final notices.
                         drop(holders);
