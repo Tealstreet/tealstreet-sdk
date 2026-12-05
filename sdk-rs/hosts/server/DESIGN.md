@@ -1659,7 +1659,7 @@ under the complete owner ID. It never joins, restores, holds, parks or renews
 retention, and never dispatches a trading command.
 
 Each account result has its canonical `accountId`, `exchange`, display
-`accountName`, up to two `algos` in job-ID order and its full active `total`.
+`accountName`, up to two `algos` in Unicode scalar job-ID order and its full active `total`.
 Rows carry job/type/market/side/status, nullable measured fills and average,
 target and market-step display precision; EXEC additionally carries measured
 step progress. Precision preserves the shortest decimal step exactly (up to

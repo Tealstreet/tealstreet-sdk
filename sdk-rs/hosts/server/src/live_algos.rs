@@ -91,8 +91,7 @@ pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
         a["jobId"]
             .as_str()
             .unwrap()
-            .encode_utf16()
-            .cmp(b["jobId"].as_str().unwrap().encode_utf16())
+            .cmp(b["jobId"].as_str().unwrap())
     });
     let total = algos.len();
     algos.truncate(2);
@@ -176,6 +175,17 @@ mod tests {
         assert_eq!(rows(&activities, &AlgoStore::default()).unwrap().total, 2);
         activities.invalidate();
         assert!(rows(&activities, &AlgoStore::default()).is_none());
+    }
+
+    #[test]
+    fn job_order_uses_native_unicode_scalar_order() {
+        let mut activities = Activities::default();
+        for id in ["😀", "\u{e000}"] {
+            activities.observe("algo:activity", &exec(id).to_string());
+        }
+        let answer = rows(&activities, &AlgoStore::default()).unwrap();
+        assert_eq!(answer.algos[0]["jobId"], "\u{e000}");
+        assert_eq!(answer.algos[1]["jobId"], "😀");
     }
 
     #[test]
