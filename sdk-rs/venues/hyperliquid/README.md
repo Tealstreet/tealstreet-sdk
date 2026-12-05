@@ -139,6 +139,15 @@ contracts must be edited on Hyperliquid until reconstruction can preserve them.
 
 ## Native limit amends
 
+Queue custody retains the caller's original deadline (TEALSTREET-NEXT-ENG).
+The five-second amend prerequisite budget begins once the job becomes active
+and starts its first sizing read, bounded by the remaining caller time. Waiting
+behind a prior write cannot consume that read budget. Sizing retries, mark reads
+and the final first-write claim share the captured bound; none restarts it.
+A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
+caller deadline runs out. Once a write is released, its outcome is retained and
+an uncertain send is never retried.
+
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
 cancel-then-replace; this is a deliberate departure. The action never carries
 `always_place`. The row keeps the order's client ID when it has one. An order
