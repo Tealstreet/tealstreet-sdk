@@ -3161,7 +3161,16 @@
     "chat-message-as": "Message as {{username}}",
     "chat-live": "Live",
     "mobile-dom-history-unavailable": "Volume history unavailable. Try again later.",
-    "mobile-dom-waiting": "Waiting for order book…"
+    "mobile-dom-waiting": "Waiting for order book…",
+    "mobile-dom-arm": "Arm DOM",
+    "mobile-dom-disarm": "Disarm",
+    "mobile-dom-trade": "DOM order",
+    "mobile-dom-set-size": "Set the limit order size in the order form first.",
+    "mobile-dom-place-at": "{{side}} limit at {{price}}",
+    "mobile-dom-own-order": "{{side}} orders at {{price}}: {{orders}}. Tap to cancel; hold and drag one order to amend.",
+    "mobile-dom-place-confirm": "{{side}} {{amount}} {{unit}} at {{price}}?",
+    "mobile-dom-cancel-confirm": "Cancel {{count}} order(s)?",
+    "mobile-dom-amend-confirm": "Move the order to {{price}}?"
   },
   "module-draft-marker": "(draft)",
   "module-draft-uncommitted": "A connected app has uncommitted changes to this module. They are not live on any device until it commits them.",
