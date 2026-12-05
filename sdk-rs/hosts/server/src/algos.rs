@@ -18,6 +18,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// What a session asks of an account's algos.
 pub enum AlgoInput {
+    /// Observe current job membership without joining, restoring or retaining the account.
+    ActivitySnapshot {
+        reply: oneshot::Sender<Option<crate::live_algos::Rows>>,
+    },
     Op {
         op: String,
         data: String,
@@ -1751,6 +1755,19 @@ pub(crate) async fn run_with_identity(
                 }
             }
             input = inbox.recv() => match input {
+                Some(AlgoInput::ActivitySnapshot { reply }) => {
+                    if reply.is_closed() { continue; }
+                    let answer = if running.io_allowed() {
+                        let chasers = serde_json::json!(book.live_activity_rows());
+                        let twaps = serde_json::json!(twap.active_twaps(&name));
+                        let store = port.store.borrow();
+                        running.algo_snapshots.lock().ok().and_then(|mut activities| {
+                            activities.update(chasers, twaps, &store.orders);
+                            crate::live_algos::rows(&activities, &store)
+                        })
+                    } else { None };
+                    let _ = reply.send(answer);
+                }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.

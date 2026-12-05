@@ -241,7 +241,18 @@ async fn resident_copy_counts_without_a_live_or_parked_holder() {
 }
 
 fn account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
-    let (mut account, _inbox) = testing::account_on(
+    account_with_inbox(registry, user, init).0
+}
+
+fn account_with_inbox(
+    registry: &Registry,
+    user: &str,
+    init: &InitPayload,
+) -> (
+    Arc<Account>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    let (mut account, inbox) = testing::account_on(
         testing::HeldLoad {
             placed: Arc::default(),
             load_after_ms: Some(0.),
@@ -265,7 +276,7 @@ fn account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> 
         inner.fingerprint = crate::delegated::fingerprint(init);
     }
     testing::register(registry, &account);
-    account
+    (account, inbox)
 }
 
 #[tokio::test]
@@ -972,8 +983,19 @@ async fn equal_labels_keep_distinct_keys_and_users_separate() {
 
 // Label resolution needs a mode, not credentials or Linux-only protected pages.
 fn live_activity_account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
+    live_activity_account_with_inbox(registry, user, init).0
+}
+
+fn live_activity_account_with_inbox(
+    registry: &Registry,
+    user: &str,
+    init: &InitPayload,
+) -> (
+    Arc<Account>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
     use safe_cex_engine::signing::Signer;
-    let account = account(
+    let (account, inbox) = account_with_inbox(
         registry,
         user,
         &InitPayload {
@@ -992,7 +1014,175 @@ fn live_activity_account(registry: &Registry, user: &str, init: &InitPayload) ->
                 Default::default(),
             ));
     }
-    account
+    (account, inbox)
+}
+
+#[tokio::test]
+async fn live_algo_read_observes_each_host_without_renewing_holders_and_detects_replacement() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = live_activity_account_with_inbox(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let holders = account.holders.version();
+            let read = crate::live_algos::read(registry.clone(), "u".into());
+            let answer = async {
+                let Some(crate::algos::AlgoInput::ActivitySnapshot { reply }) = inbox.recv().await
+                else {
+                    panic!("expected pure observation");
+                };
+                reply
+                    .send(crate::live_algos::rows(
+                        &Default::default(),
+                        &Default::default(),
+                    ))
+                    .ok()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(read, answer);
+            assert_eq!(result["status"], "algos");
+            assert_eq!(result["accounts"][0]["accountId"], account.registry_name());
+            assert_eq!(result["accounts"][0]["total"], 0);
+            assert_eq!(account.holders.version(), holders);
+            let read = crate::live_algos::read(registry.clone(), "u".into());
+            let replaced = async {
+                let Some(crate::algos::AlgoInput::ActivitySnapshot { reply }) = inbox.recv().await
+                else {
+                    panic!("expected pure observation");
+                };
+                registry
+                    .accounts
+                    .lock()
+                    .unwrap()
+                    .remove(&("u".into(), account.registry_name().into()));
+                reply
+                    .send(crate::live_algos::rows(
+                        &Default::default(),
+                        &Default::default(),
+                    ))
+                    .ok()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(read, replaced);
+            assert_eq!(result, json!({"status":"unavailable"}));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_algo_slow_host_is_unavailable_within_one_second() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (_account, _inbox) = live_activity_account_with_inbox(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                crate::live_algos::read(registry, "u".into()).await,
+                json!({"status":"unavailable"})
+            );
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn live_algo_membership_is_owner_scoped_and_detects_account_and_mode_changes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let cosigned = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    key: "synthetic-key-C".into(),
+                    account_name: "Cosigned".into(),
+                    ..init()
+                },
+            );
+            live_activity_account(
+                &registry,
+                "disrupt:u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let snapshot = registry.live_algo_accounts("u").unwrap();
+            assert_eq!(snapshot.accounts.len(), 1);
+            assert!(Arc::ptr_eq(&snapshot.accounts[0], &delegated));
+            assert!(snapshot.unchanged(&registry));
+            use safe_cex_engine::signing::Signer;
+            cosigned
+                .signing
+                .set_test_resident(ResidentCopy::test_protected_provider(
+                    Arc::new(safe_cex_crypto::signer::LocalSigner::new())
+                        .protect()
+                        .unwrap(),
+                    Default::default(),
+                ));
+            assert!(!snapshot.unchanged(&registry));
+            let snapshot = registry.live_algo_accounts("u").unwrap();
+            assert_eq!(snapshot.accounts.len(), 2);
+            registry
+                .accounts
+                .lock()
+                .unwrap()
+                .remove(&("u".into(), delegated.registry_name().into()));
+            assert!(!snapshot.unchanged(&registry));
+            assert!(
+                registry
+                    .live_algo_accounts("nobody")
+                    .unwrap()
+                    .accounts
+                    .is_empty()
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn live_algo_complete_read_never_turns_a_missing_host_into_empty() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            assert_eq!(
+                crate::live_algos::read(registry.clone(), "u".into()).await,
+                json!({"status":"unavailable"})
+            );
+            let foreign = crate::live_algos::read(registry.clone(), "disrupt:u".into()).await;
+            assert_eq!(foreign["status"], "algos");
+            assert_eq!(foreign["accounts"], json!([]));
+        })
+        .await;
 }
 
 #[tokio::test]
