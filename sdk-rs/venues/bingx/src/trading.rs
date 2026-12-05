@@ -159,6 +159,7 @@ struct Job {
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
     amend_source: Option<String>,
+    amend_source_terminal: bool,
     attachment_unconfirmed: bool,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
@@ -699,6 +700,16 @@ impl Trading {
         }
         if order.status != OrderStatus::Open {
             self.observed.remove(&order.id);
+            let mut pending = false;
+            for run in self.jobs.values_mut() {
+                if run.job.amend_source.as_deref() == Some(&order.id) {
+                    run.job.amend_source_terminal = true;
+                    pending = true;
+                }
+            }
+            if !pending {
+                self.unconfirmed_protection.remove(&order.id);
+            }
             return;
         }
         if attached.is_none() {
@@ -1239,7 +1250,16 @@ impl Trading {
             .filter_map(|(command, run)| retired.matches_plan(&run.plan).then_some(*command))
             .collect::<Vec<_>>();
         for command in commands {
-            self.jobs.remove(&command);
+            if let Some(run) = self.jobs.remove(&command)
+                && run.job.amend_source_terminal
+                && let Some(source) = run.job.amend_source
+                && !self
+                    .jobs
+                    .values()
+                    .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
+            {
+                self.unconfirmed_protection.remove(&source);
+            }
             self.retired_settings.push(command);
         }
     }

@@ -32,6 +32,8 @@ attachments explicitly asks the user to check TP/SL and retains its accepted IDs
 and write outcomes. `VENUE_STATE` v3 carries these fences and
 attachment knowledge to frame-fed consumers; older state cannot prove absence
 or clear an existing unknown fence by omitting its row.
+Confirmed terminal rows retire unknown attachment evidence after any active
+amendment settles; observed native links remain fenced for the session.
 
 A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends

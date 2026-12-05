@@ -5364,3 +5364,73 @@ fn a_sent_cancel_with_late_protection_keeps_its_captured_stop_replacement() {
         );
     }
 }
+
+#[test]
+fn terminal_stream_orders_retire_unknown_protection_without_erasing_open_or_linked_fences() {
+    use safe_cex_engine::Venue;
+    let mut h = Harness::ready();
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    let before = h.engine.venue().export_venue_state().unwrap();
+    for id in 7000..7100 {
+        h.message(
+            &serde_json::json!({"e":"TRADE_UPDATE","o":{
+                "i":id,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED",
+                "q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+            }})
+            .to_string(),
+        );
+    }
+    assert_eq!(
+        h.engine.venue().export_venue_state().unwrap(),
+        before,
+        "terminal-only IDs must not accumulate while the open unknown source stays fenced"
+    );
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":7100,"li":"retired-linked-parent","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"CANCELED","q":"0.2","z":"0","sp":"58000","ps":"BOTH"}}"#);
+    let state = h.engine.venue().export_venue_state().unwrap();
+    for id in [ORDER_ID, "7100", "retired-linked-parent"] {
+        assert!(
+            state.windows(id.len()).any(|bytes| bytes == id.as_bytes()),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn terminal_unknown_protection_survives_an_active_amend_then_retires_after_settlement() {
+    use safe_cex_engine::Venue;
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    assert!(
+        h.engine
+            .venue()
+            .export_venue_state()
+            .unwrap()
+            .windows(ORDER_ID.len())
+            .any(|bytes| bytes == ORDER_ID.as_bytes()),
+        "active source must stay fenced"
+    );
+    h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    let error = &h.failures.iter().find(|(id, _)| *id == 89).unwrap().1;
+    assert!(
+        error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(
+        !h.engine
+            .venue()
+            .export_venue_state()
+            .unwrap()
+            .windows(ORDER_ID.len())
+            .any(|bytes| bytes == ORDER_ID.as_bytes()),
+        "settled terminal source must retire its unknown fence"
+    );
+}
