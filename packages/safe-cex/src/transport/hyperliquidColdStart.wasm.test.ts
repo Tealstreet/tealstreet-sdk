@@ -160,6 +160,8 @@ it.each([0, 8000])(
               body = state(account, dex);
               break;
             case 'orderStatus':
+              // Full REST orderStatus rows include child/grouping proof, unlike WsBasicOrder:
+              // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status
               body = {
                 status: 'order',
                 order: {
@@ -173,6 +175,9 @@ it.each([0, 8000])(
                     orderType: 'Stop Market',
                     triggerPx: '80',
                     reduceOnly: true,
+                    children: [],
+                    isPositionTpsl: false,
+                    isTrigger: true,
                   },
                   status: 'open',
                 },

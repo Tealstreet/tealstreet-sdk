@@ -563,7 +563,7 @@ impl Hyperliquid {
                         price: (wire.limit_px != 0.0).then_some(wire.limit_px),
                         amount: wire.orig_sz,
                         filled: (wire.orig_sz - wire.sz).max(0.0),
-                        reduce_only: wire.reduce_only,
+                        reduce_only: wire.reduce_only.unwrap_or(false),
                         created_time: wire.timestamp,
                         updated_time: (row.status_timestamp != 0.0).then_some(row.status_timestamp),
                     },

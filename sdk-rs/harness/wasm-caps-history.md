@@ -4027,3 +4027,45 @@ reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
 module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
 2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
 budget mechanism stay unchanged.
+
+## 2026-12-06 — #4114 preserves Hyperliquid order protection
+
+Canonical optimized local web and Node artifacts for runtime head `408e7b03052`
+measure 2,589,746 bytes each (SHA-256
+`777bb1531ae0943e01cbc35f706a1ba03f785e6619d79eee3fb0b23d38e065c3`).
+Sparse WS reduce-only preservation and fail-closed native child/grouping guards
+exceed the prior cap by 1,074 bytes. A typed-child decoder shrink increased size
+and was discarded. The existing updater's measured-size-plus-10-KiB policy rounds
+the cap to 2,600,960 (+12 KiB), leaving 11,214 bytes reserve. Build flags and the
+budget mechanism are unchanged; CI still supplies required fresh-head evidence.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2589746 | 2588672 | 2600960 |
+
+## 2026-12-06 — coordinated protection-preservation batch combined cap
+
+The coordinator authorized one +16 KiB combined raise for the 2026-12-05
+protection-preservation batch: #4113 EZ4, #4114 Hyperliquid and #4115 BingX.
+It is applied in #4114 because that PR now lands first; #4115's identical
+ceiling becomes a no-op when master is merged, with one history entry for
+this coordinated raise.
+
+At #4114 merged runtime head `b604f1c3206378b346e88bf01623651045605643`,
+canonical optimized local web/Node combined modules both measure 19,038,424
+bytes (SHA256 `34f3f46b1b9f934beef341356906f5db6f4b31f461967cfd7d5b369b7e1afcd3`),
+1,240 bytes over the inherited 19,037,184 ceiling. The generator merges the
+coordinator's explicit 19,053,568 floor, leaving 15,144 bytes over this
+measurement and room for the batch's subsequent composition. The measured
+rule-17 target is 19,049,472; the full raise is a coordinated batch ceiling.
+
+The earlier #4115 runtime `ccca1dc1f7a66394d6813593a8421a7bf1da3a0a`
+measured 19,038,019 bytes with identical optimized web/Node modules (SHA256
+`1b990db13a1342d459316aa52eeec91047b936ddcf395d864cb759f630ce2d19`),
+835 bytes over the inherited cap. This same floor covers that composition.
+Family caps, profiles, flags, the reserve target and budget mechanism are
+unchanged. Fresh combined-consumer CI remains required.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19038424 | 19037184 | 19053568 |

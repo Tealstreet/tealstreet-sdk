@@ -482,7 +482,7 @@ pub fn answer_order_status(e: &mut Engine<Hyperliquid>, r: &HttpRequest) {
         "coin":coin,"oid":id.parse::<u64>().unwrap(),"side":side,"limitPx":order.price.to_string(),
         "origSz":order.amount.to_string(),"sz":order.remaining.to_string(),"reduceOnly":order.reduce_only,
         "orderType":native,"triggerPx":trigger.then(||order.price.to_string()),"isTrigger":trigger,
-        "isPositionTpsl":trigger && order.amount == 0.,"cloid":order.client_order_id
+        "isPositionTpsl":trigger && order.amount == 0.,"cloid":order.client_order_id,"children":[]
     },"status":"open"}}).to_string();
     reply(e, r, 200, &reply_body);
 }

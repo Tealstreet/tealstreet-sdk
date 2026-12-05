@@ -27,6 +27,7 @@ impl Hyperliquid {
         id: &str,
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
+        self.observe_order_links(row);
         let old = cx
             .store
             .order(id)
@@ -38,8 +39,26 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
+        if self.account.native_linked_orders.contains(id) {
+            return Err("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged".into());
+        }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+            if row.children.is_none()
+                || row.order_type != "Limit"
+                || row.is_trigger
+                || row.trigger_px.is_some_and(|price| price > 0.0)
+                || row.reduce_only != Some(old.reduce_only)
+            {
+                return Err(
+                    "Hyperliquid original order protection is not proven; order unchanged".into(),
+                );
+            }
             return Ok(());
+        }
+        if row.children.is_none() || row.is_position_tpsl.is_none() {
+            return Err(
+                "Hyperliquid original protection grouping is not proven; order unchanged".into(),
+            );
         }
         let (kind, market) =
             match row.order_type.as_ref() {
@@ -58,7 +77,7 @@ impl Hyperliquid {
             .ok_or("Hyperliquid original trigger is unavailable; order unchanged")?;
         if kind != old.kind
             || trigger != old.price
-            || row.reduce_only != old.reduce_only
+            || row.reduce_only != Some(old.reduce_only)
             || old
                 .client_order_id
                 .as_deref()
@@ -99,7 +118,7 @@ impl Hyperliquid {
             b: old.side == OrderSide::Buy,
             p: float_wire(row.limit_px)?,
             s: float_wire(row.sz)?,
-            r: row.reduce_only,
+            r: old.reduce_only,
             t: WireType::Trigger {
                 trigger: TriggerWire {
                     is_market: market,
@@ -119,8 +138,12 @@ impl Hyperliquid {
         let grouping = (row.is_position_tpsl == Some(true)
             && row.orig_sz == 0.
             && row.sz == 0.
-            && row.reduce_only)
-            .then_some("positionTpsl");
+            && row.reduce_only == Some(true))
+        .then_some("positionTpsl");
+        // A child's empty children list does not prove it has no entry parent.
+        if cx.frame_fed() && grouping.is_none() {
+            return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
+        }
         if !cx.store.loaded().positions || !has_position(cx.store, old) {
             return Err(
                 "Hyperliquid position not loaded or already closed; order unchanged".into(),
@@ -280,6 +303,39 @@ impl Hyperliquid {
         else {
             return Ok(());
         };
+        if !job.effective
+            && !job.cancel_missed
+            && job
+                .amend_source
+                .as_ref()
+                .is_some_and(|id| self.account.native_linked_orders.contains(id))
+        {
+            return Err(not_sent(
+                "Hyperliquid attached TP/SL children were observed during amendment; pending write not sent. Check the order and protection.",
+            ));
+        }
+        if !job.effective
+            && !job.cancel_missed
+            && let Some(id) = &job.amend_source
+        {
+            let reduce_only = match &trade.effect {
+                Effect::Modify { record, .. } => Some(record.order.reduce_only),
+                Effect::Cancel(_) => job.steps.iter().find_map(|step| match step {
+                    Step::Place(opts) => opts.reduce_only,
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if reduce_only.is_some_and(|reduce_only| {
+                store
+                    .order(id)
+                    .is_none_or(|source| source.reduce_only != reduce_only)
+            }) {
+                return Err(not_sent(
+                    "Hyperliquid reduce-only changed after sizing; order unchanged, retry the edit",
+                ));
+            }
+        }
         let Some(protected) = job.protection.as_ref() else {
             return Ok(());
         };
