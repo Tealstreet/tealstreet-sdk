@@ -580,6 +580,7 @@ fn fill_during_cancel_native_unknown_emits_once() {
         e.prepared_actions(1000.0).for_each(drop);
         let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
         e.handle(1002.0, Event::WsOpened { socket });
+        observe_no_attachments(&mut e, socket);
         e.drain_actions().for_each(drop);
         let actions = command(
             &mut e,

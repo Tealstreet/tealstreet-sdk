@@ -3989,6 +3989,21 @@ Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/b
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18786753 (job 145138819687) | 18784256 | 18797568 |
+
+## 2026-12-05 — SDK #4110 Bitget protection preservation (TEAL-357/EWR)
+
+At head `74af6e9a9077e964a7b3c3758604ee2bca8bfa41`, Rust SDK run
+[47543437947, combined consumers job 145747144109](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47543437947/job/145747144109)
+measures optimized web and Node modules at 19,026,594 bytes (SHA256
+`3fce08eec83db5114b6e2a511f0bf363054661e3ab56446308f5cf0d51e71b21`).
+Bitget's native Classic preset preservation and early replacement-child reconciliation,
+plus UTA WS protection decoding, exceed the 19,024,896-byte ceiling by 1,698 bytes.
+A local `inline(never)` experiment on the reconciliation helper gave no measurable
+shrink: both it and the unchanged local control produced 19,028,059-byte modules,
+1,465 bytes above CI. The experiment was discarded. Raise only combined by 12 KiB to
+19,037,184 bytes: ceil((19,026,594 + 10 KiB) / KiB) KiB, leaving 10,590 bytes.
+Rust behavior, family ceilings, build flags and the 10 KiB reserve target are unchanged.
+
 ## 2026-12-05 — #4113 EZ4 native amend reconciliation
 
 The Binance reconciliation path now shares the native modify-response decoder.

@@ -1203,6 +1203,8 @@ fn conditional_amount_replacement_preserves_trigger_and_execution() {
     let mut old = order("1", OrderType::Conditional);
     old.price = 68900.0;
     old.extra = Some(OrderExtra {
+        take_profit_known: true,
+        stop_loss_known: true,
         conditional_order_price: Some(68800.0),
         ..OrderExtra::default()
     });
@@ -1379,6 +1381,51 @@ fn respond_account_reads(
     }
     actions
 }
+#[test]
+fn websocket_protection_flags_refuse_amend_before_cancel_when_prices_are_unknown() {
+    for (tp, sl) in [(true, false), (false, true), (true, true)] {
+        for (price, amount) in [(Some(60000.0), None), (None, Some(0.3))] {
+            let mut e = engine_with_private_ws(true);
+            e.start(1000.0);
+            e.prepared_actions(1000.0).for_each(drop);
+            let socket = import_orders_with_socket(&mut e, json!([]), json!([])).unwrap();
+            e.handle(1001.0, Event::WsOpened { socket });
+            let row = json!({"e":"orders","d":[{
+                "id":"1","symbol":"BTCUSDT","orderSide":"BUY","type":"LIMIT",
+                "status":"NEW","size":"0.2","price":"59000","cumFillSize":"0",
+                "setOpenTp":tp,"setOpenSl":sl,"updatedTime":"1773295700000"
+            }]});
+            e.handle(
+                1002.0,
+                Event::WsMessage {
+                    socket,
+                    text: &row.to_string(),
+                },
+            );
+            assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Open);
+            let actions = command(
+                &mut e,
+                Command::AmendOrder {
+                    command: 1,
+                    id: "1".into(),
+                    price,
+                    amount,
+                },
+            );
+            assert!(
+                writes(&actions).is_empty(),
+                "{tp}/{sl}: {:?}",
+                writes(&actions)
+            );
+            assert!(actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { error, .. })
+                if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("TP/SL"))));
+            assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Open);
+        }
+    }
+}
+
 #[test]
 fn imported_algo_bracket_children_preserve_both_working_types_on_amend() {
     let mut e = engine();
@@ -1614,6 +1661,23 @@ fn imported_trailing_market_order_cancels_through_the_algo_endpoint() {
     assert!(cancel.url.ends_with("/algoOrder?orderId=66"));
 }
 
+fn observe_no_attachments(e: &mut Engine<WeexFutures>, socket: SocketId) {
+    let order = e.store().order("1").unwrap();
+    let row = json!({"e":"orders","d":[{
+        "id":"1","symbol":"BTCUSDT","orderSide":"SELL","type":"LIMIT",
+        "status":"PARTIALLY_FILLED","size":order.amount,"price":order.price,
+        "cumFillSize":order.filled,"updatedTime":order.last_update,
+        "setOpenTp":false,"setOpenSl":false
+    }]});
+    e.handle(
+        1002.0,
+        Event::WsMessage {
+            socket,
+            text: &row.to_string(),
+        },
+    );
+}
+
 #[test]
 fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update() {
     let mut e = engine_with_private_ws(true);
@@ -1621,6 +1685,7 @@ fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update()
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
@@ -1680,6 +1745,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     let before_fill: Vec<_> = e
         .prepared_actions(1002.)
         .filter_map(|action| match action {
@@ -1752,6 +1818,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
         })
         .collect();
     respond_account_reads(&mut e, fresh, current, json!([]));
+    observe_no_attachments(&mut e, socket);
     let actions = command(
         &mut e,
         Command::AmendOrder {
