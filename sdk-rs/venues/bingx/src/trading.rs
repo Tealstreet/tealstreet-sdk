@@ -306,7 +306,11 @@ impl Run {
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
-        if self.job.attachment_unconfirmed {
+        if self.job.attachment_unconfirmed
+            && (self.job.cancelled
+                || !self.native_ids.is_empty()
+                || error.outcome == Some(Outcome::Unknown))
+        {
             error.message = if !self.native_ids.is_empty() {
                 "Order replaced. Attached protection could not be confirmed; check TP/SL."
             } else if error.outcome == Some(Outcome::Unknown) {
@@ -699,17 +703,7 @@ impl Trading {
             self.observe_protection_evidence(order.id.clone(), true);
         }
         if order.status != OrderStatus::Open {
-            self.observed.remove(&order.id);
-            let mut pending = false;
-            for run in self.jobs.values_mut() {
-                if run.job.amend_source.as_deref() == Some(&order.id) {
-                    run.job.amend_source_terminal = true;
-                    pending = true;
-                }
-            }
-            if !pending {
-                self.unconfirmed_protection.remove(&order.id);
-            }
+            self.observe_terminal_order(&order.id);
             return;
         }
         if attached.is_none() {
@@ -737,6 +731,11 @@ impl Trading {
     }
 
     pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) {
+        for run in self.jobs.values_mut() {
+            if run.job.amend_source.as_deref() == Some(id.as_str()) {
+                run.job.attachment_unconfirmed = true;
+            }
+        }
         if !attached {
             self.unconfirmed_protection.insert(id);
             return;
@@ -745,6 +744,20 @@ impl Trading {
             seen.attached = Some(true);
         }
         self.native_protection.insert(id);
+    }
+
+    pub(crate) fn observe_terminal_order(&mut self, id: &str) {
+        self.observed.remove(id);
+        let mut pending = false;
+        for run in self.jobs.values_mut() {
+            if run.job.amend_source.as_deref() == Some(id) {
+                run.job.amend_source_terminal = true;
+                pending = true;
+            }
+        }
+        if !pending {
+            self.unconfirmed_protection.remove(id);
+        }
     }
 
     pub(crate) fn observe_original(&mut self, id: &str, original: Option<protection::Original>) {

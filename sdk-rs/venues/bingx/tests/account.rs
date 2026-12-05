@@ -5434,3 +5434,111 @@ fn terminal_unknown_protection_survives_an_active_amend_then_retires_after_settl
         "settled terminal source must retire its unknown fence"
     );
 }
+
+#[test]
+fn sparse_terminal_and_suppressed_open_replays_do_not_recreate_unknown_fences() {
+    use safe_cex_engine::Venue;
+    for replay in [false, true] {
+        let mut h = Harness::ready();
+        let before = h.engine.venue().export_venue_state().unwrap();
+        for id in 7200..7300 {
+            let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+                "i":id,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED",
+                "q":"0.2","z":"0","p":"59000","f":"GTC"
+            }});
+            if replay {
+                row["o"]["ps"] = "BOTH".into();
+            }
+            h.message(&row.to_string());
+            if replay {
+                row["o"]["X"] = "NEW".into();
+                h.message(&row.to_string());
+            }
+        }
+        let after = h.engine.venue().export_venue_state().unwrap();
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "replay={replay}: retired unknown IDs accumulated"
+        );
+        assert_eq!(after, before, "replay={replay}");
+    }
+}
+
+#[test]
+fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_warning() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for prior_unknown in [false, true] {
+        for sparse in [false, true] {
+            for lost_reply in [false, true] {
+                let mut source = Harness::ready();
+                let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+                page.respond("/quote/contracts", 200, MARKETS);
+                let frame = source.engine.snapshot_frame(source.now).to_vec();
+                page.engine.apply_frame(page.now, &frame, true).unwrap();
+                page.collect();
+                page.requests.clear();
+                page.event(Event::Command(Command::AmendOrder {
+                    command: 89,
+                    id: ORDER_ID.into(),
+                    price: Some(58500.0),
+                    amount: None,
+                }));
+                assert!(
+                    page.failures.is_empty(),
+                    "page amend setup: {:?} {:?}",
+                    page.failures,
+                    page.command_errors
+                );
+                finish_protection_price_reads(&mut page);
+                let replacement = page.take("/trade/cancelReplace");
+                let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+                    "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+                    "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+                }});
+                if prior_unknown {
+                    source.message(&row.to_string());
+                    let frame = source.engine.snapshot_frame(source.now).to_vec();
+                    page.engine.apply_frame(page.now, &frame, true).unwrap();
+                    page.collect();
+                }
+                row["o"]["X"] = "CANCELED".into();
+                if sparse {
+                    row["o"].as_object_mut().unwrap().remove("ps");
+                }
+                source.message(&row.to_string());
+                let frame = source.engine.snapshot_frame(source.now).to_vec();
+                page.engine.apply_frame(page.now, &frame, true).unwrap();
+                page.collect();
+                if lost_reply {
+                    page.event(Event::HttpFailed {
+                        request: replacement.id,
+                        error: "reply lost",
+                    });
+                } else {
+                    page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+                }
+                let error = &page.failures.iter().find(|(id, _)| *id == 89)
+                    .unwrap_or_else(|| panic!("warning lost: prior_unknown={prior_unknown} sparse={sparse} lost_reply={lost_reply}: {:?}", page.done)).1;
+                assert!(
+                    error.message.contains("TP/SL")
+                        && error.message.to_lowercase().contains("check"),
+                    "{error:?}"
+                );
+                let rows = &error.elements.as_ref().unwrap().0;
+                if lost_reply {
+                    assert!(error.message.contains("may still be open"), "{error:?}");
+                    assert!(
+                        rows.iter()
+                            .all(|row| matches!(row.result, ElementResult::Unknown { .. }))
+                    );
+                } else {
+                    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+                    assert!(matches!(rows.as_slice(), [cancel, placed]
+                        if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+                        && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["replacement"])));
+                }
+            }
+        }
+    }
+}

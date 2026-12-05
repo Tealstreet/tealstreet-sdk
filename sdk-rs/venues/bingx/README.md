@@ -34,6 +34,9 @@ attachment knowledge to frame-fed consumers; older state cannot prove absence
 or clear an existing unknown fence by omitting its row.
 Confirmed terminal rows retire unknown attachment evidence after any active
 amendment settles; observed native links remain fenced for the session.
+Sparse terminal metadata and suppressed replays follow the same retirement.
+An active frame-fed amend retains its uncertainty and TP/SL warning when its
+independent data source retires the original row; omission is not absence proof.
 
 A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends

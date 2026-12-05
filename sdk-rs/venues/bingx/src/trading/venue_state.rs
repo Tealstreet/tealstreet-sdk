@@ -159,6 +159,12 @@ impl Trading {
                 .filter(|row| row.3 == Some(true))
                 .map(|row| row.0.clone()),
         );
+        for run in self.jobs.values_mut() {
+            if let Some(source) = run.job.amend_source.as_ref() {
+                run.job.attachment_unconfirmed |= self.unconfirmed_protection.contains(source)
+                    || self.native_protection.contains(source);
+            }
+        }
         if bytes[0] == VERSION {
             self.unconfirmed_protection.clear();
         }
@@ -168,6 +174,22 @@ impl Trading {
                 .filter(|row| row.3.is_none())
                 .map(|row| row.0.clone()),
         );
+        for run in self.jobs.values_mut() {
+            if let Some(source) = run.job.amend_source.as_ref() {
+                // Omission after source retirement is not REST proof of absent protection.
+                if self.unconfirmed_protection.contains(source)
+                    || !rows
+                        .iter()
+                        .any(|row| row.0 == *source && row.3 == Some(false))
+                {
+                    self.unconfirmed_protection.insert(source.clone());
+                    run.job.attachment_unconfirmed = true;
+                }
+                run.job.amend_source_terminal |= store
+                    .order(source)
+                    .is_none_or(|order| order.status != OrderStatus::Open);
+            }
+        }
         // A frame arrival cannot translate the source's local receipt clock.
         // Drop proof, retaining the monotonic clocks that fence older in-flight rows.
         self.references

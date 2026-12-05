@@ -165,6 +165,7 @@ pub struct Account {
     retained_executions: VecDeque<String>,
     observations: Vec<OrderMeta>,
     protection_evidence: HashMap<String, bool>,
+    terminal_evidence: Vec<String>,
     // Markets whose contract rows were malformed; their rows are reported once.
     skipped_markets: HashSet<String>,
     reported_markets: HashSet<String>,
@@ -484,6 +485,10 @@ impl Account {
     }
     pub fn drain_protection_evidence(&mut self) -> impl Iterator<Item = (String, bool)> + '_ {
         self.protection_evidence.drain()
+    }
+
+    pub fn drain_terminal_evidence(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.terminal_evidence.drain(..)
     }
 
     pub fn drain_order_meta(&mut self) -> impl Iterator<Item = OrderMeta> + '_ {
@@ -1755,6 +1760,9 @@ impl Account {
                     if let Some(parent) = linked {
                         self.protection_evidence.insert(parent.to_owned(), true);
                     }
+                    if self.terminal_orders.contains_key(row.o.id.as_ref()) {
+                        self.terminal_evidence.push(row.o.id.to_string());
+                    }
                 } else {
                     for order in cx.store.orders() {
                         self.protection_evidence
@@ -1980,6 +1988,9 @@ impl Account {
                 self.protection_evidence.insert(parent.to_owned(), true);
             }
         }
+        if self.terminal_orders.contains_key(id) {
+            self.terminal_evidence.push(id.to_owned());
+        }
         let symbol = native.symbol.replace('-', "");
         let filled = native.filled.unwrap_or(0.0);
         let previous = self
@@ -2068,6 +2079,7 @@ impl Account {
         ) {
             self.record_cumulative(id, effective_filled);
             self.record_terminal(id);
+            self.terminal_evidence.push(id.to_owned());
         }
         if native.filled.is_some()
             && filled > previous + emitted

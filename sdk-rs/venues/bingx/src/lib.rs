@@ -251,6 +251,9 @@ impl Bingx {
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
+        for id in self.account.drain_terminal_evidence() {
+            self.trading.observe_terminal_order(&id);
+        }
         self.trading.retain_open_orders(cx.store);
     }
 
