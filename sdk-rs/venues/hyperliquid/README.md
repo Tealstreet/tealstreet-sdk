@@ -116,7 +116,8 @@ Missing stream `reduceOnly` retains an observed value instead of becoming false.
 
 Before any amend write, the fresh status read must confirm the native order type
 and reduce-only value. A plain limit also requires an explicit empty `children`
-array. Missing evidence, a trigger classified as a plain order, or an observed
+array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
+Missing evidence, a trigger classified as a plain order, or an observed
 attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport

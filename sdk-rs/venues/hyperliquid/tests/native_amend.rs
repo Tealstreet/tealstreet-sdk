@@ -1167,3 +1167,28 @@ fn late_attached_children_veto_a_prepared_modify_at_final_claim() {
         assert_eq!(e.store().order("9").unwrap().price, 90.0);
     }
 }
+
+#[test]
+fn terminal_parent_link_evidence_still_fences_its_live_child() {
+    let (mut e, socket) = ready("disabled");
+    let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+    resting(&mut e, socket, child);
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    let frame =
+        json!({"channel":"orderUpdates","data":[{"order":parent,"status":"filled"}]}).to_string();
+    message(&mut e, socket, 2000.0, &frame);
+    prepared_now(&mut e);
+    e.handle(
+        2001.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "10".into(),
+            price: Some(75.0),
+            amount: None,
+        }),
+    );
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 0);
+    assert!(failed(&output).unwrap().message.contains("attached"));
+}

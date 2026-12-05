@@ -55,6 +55,11 @@ impl Hyperliquid {
             }
             return Ok(());
         }
+        if row.children.is_none() || row.is_position_tpsl.is_none() {
+            return Err(
+                "Hyperliquid original protection grouping is not proven; order unchanged".into(),
+            );
+        }
         let (kind, market) =
             match row.order_type.as_ref() {
                 "Stop Market" => (OrderType::StopLoss, true),

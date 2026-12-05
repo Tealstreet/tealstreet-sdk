@@ -10,7 +10,7 @@ use support::*;
 fn order(kind: &str, trigger: &str, size: &str) -> Value {
     json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":trigger,
         "origSz":size,"sz":size,"reduceOnly":true,"orderType":kind,
-        "isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
+        "children":[],"isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
 }
 fn setup(row: &Value) -> (Engine<Hyperliquid>, SocketId) {
     let (mut e, s) = ready("disabled");
@@ -1185,4 +1185,23 @@ fn released_cancel_keeps_replacement_and_restored_result_after_original_intent_e
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 90, .. })))
     );
+}
+
+#[test]
+fn incomplete_trigger_linkage_evidence_refuses_before_cancellation() {
+    for field in ["children", "isPositionTpsl"] {
+        let mut row = order("Stop Market", "80", "1");
+        let (mut e, _) = setup(&row);
+        let read = amend(&mut e, 75., None);
+        row.as_object_mut().unwrap().remove(field);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{field}: {actions:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("grouping"))), "{actions:?}");
+        assert!(e.store().order("9").is_some());
+    }
 }

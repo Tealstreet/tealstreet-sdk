@@ -3155,6 +3155,7 @@ impl Hyperliquid {
         };
         let dex = self.dex_of(cx, &symbol).to_owned();
         *self.account.orders_revision.entry(dex).or_default() += 1;
+        self.observe_order_links(&row);
         if terminal(&update.status) {
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()

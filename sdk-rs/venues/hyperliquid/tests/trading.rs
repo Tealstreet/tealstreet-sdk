@@ -1873,7 +1873,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         s,
         2000.0,
         &format!(
-            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
+            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
         ),
     );
     assert_eq!(
@@ -1902,7 +1902,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         read,
         200,
         &format!(
-            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
+            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
         ),
     );
     let cancel = write(&mut e);
