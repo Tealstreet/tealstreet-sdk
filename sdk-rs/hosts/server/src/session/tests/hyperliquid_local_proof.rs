@@ -233,7 +233,10 @@ async fn reconnect_after_retirement(disposed_before_close: bool) {
             let session: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(session["t"], "session");
             assert_eq!(session["d"]["resumed"], false);
-            assert!(reconnect.joined.is_empty(), "retired actors cannot be resumed");
+            assert!(
+                reconnect.joined.is_empty(),
+                "retired actors cannot be resumed"
+            );
             let mut verified = reconnect.take_verified();
             reconnect.init(init("hyperliquid")).await.unwrap();
             let request = challenge(&mut sent).await;
