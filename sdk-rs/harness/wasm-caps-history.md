@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-06 — #4112 Backpack protection-preservation fix
+
+The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`
+reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
+2,368,512-byte cap. A direct-field decoder shrink attempt increased the optimized
+module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
+2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
+budget mechanism stay unchanged.
+
 ## 2026-12-04 — #4068 combined position completeness after master merge
 
 CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
