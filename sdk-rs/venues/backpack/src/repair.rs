@@ -268,6 +268,10 @@ impl Backpack {
             if matches!(current.status, OrderStatus::Closed | OrderStatus::Canceled) {
                 continue;
             }
+            if self.account.native_attachments.contains(&candidate.old_id) {
+                candidate.uncertain = true;
+                continue;
+            }
             candidate.observe(Some(current.filled), false);
             let previous = current.status;
             let binding = Binding {
@@ -346,9 +350,13 @@ impl Backpack {
             .iter()
             .filter_map(|active| {
                 let context = active.successor.as_ref()?;
-                (!active
-                    .candidate
-                    .stable_zero(cx.store.order(&active.candidate.old_id), true))
+                (self
+                    .account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+                    || !active
+                        .candidate
+                        .stable_zero(cx.store.order(&active.candidate.old_id), true))
                 .then_some(context.clone())
             })
             .collect();
@@ -526,9 +534,13 @@ impl Backpack {
             Stage::Cancel => {
                 let active = &mut self.repairs.active[index];
                 active.candidate.observe(fill_proof(response.body), false);
-                let safe = active
-                    .candidate
-                    .stable_zero(cx.store.order(&active.candidate.old_id), false);
+                let safe = !self
+                    .account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+                    && active
+                        .candidate
+                        .stable_zero(cx.store.order(&active.candidate.old_id), false);
                 let old = active.candidate.old_id.clone();
                 cx.store.invalidate_order_snapshots();
                 if self.order_stream_time(&old) == self.repairs.active[index].stream_time {
@@ -579,7 +591,12 @@ impl Backpack {
                 );
                 let mapped = serde_json::from_str::<crate::wire::OrderRow<'_>>(response.body)
                     .ok()
-                    .and_then(|row| account::order(row, cx.store).ok());
+                    .and_then(|row| {
+                        if row.attachments.linked() {
+                            self.account.native_attachments.insert(row.id.to_string());
+                        }
+                        account::order(row, cx.store).ok()
+                    });
                 cx.store.invalidate_order_snapshots();
                 if let Some(order) = mapped {
                     cx.store

@@ -996,6 +996,9 @@ impl Backpack {
                     if matches!(old.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         return Err("Backpack cannot amend a terminal order".into());
                     }
+                    if self.account.native_attachments.contains(&id) {
+                        return Err("Backpack cannot safely amend native attached TP/SL or related orders. Edit this order on Backpack.".into());
+                    }
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
                     }
@@ -2618,6 +2621,11 @@ impl Backpack {
             OrderStatus::Closed | OrderStatus::Canceled
         ) {
             return Err("Backpack repair order is already terminal".into());
+        }
+        if row.attachments.linked() || self.account.native_attachments.contains(row.id.as_ref()) {
+            return Err(
+                "Backpack cannot safely repair native attached TP/SL or related orders".into(),
+            );
         }
         let market = cx
             .store

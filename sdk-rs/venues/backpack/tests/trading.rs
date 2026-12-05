@@ -305,6 +305,74 @@ fn amend_validates_before_cancel_and_never_reuses_the_original_caller_id() {
     );
 }
 #[test]
+fn native_attached_protection_refuses_amend_before_cancel() {
+    for (ws_field, rest_field, value) in [
+        ("a", "takeProfitTriggerPrice", "160"),
+        ("b", "stopLossTriggerPrice", "120"),
+        ("d", "takeProfitTriggerBy", "MarkPrice"),
+        ("g", "stopLossTriggerBy", "IndexPrice"),
+        ("j", "takeProfitLimitPrice", "159"),
+        ("k", "stopLossLimitPrice", "119"),
+        ("I", "relatedOrderId", "related"),
+    ] {
+        for rest in [false, true] {
+            for resize in [false, true] {
+                let mut row: serde_json::Value = serde_json::from_str(ORDER).unwrap();
+                row[rest_field] = value.into();
+                let (mut e, socket) = if rest {
+                    ready_orders(&format!("[{row}]"))
+                } else {
+                    ready()
+                };
+                e.handle(1000.0, Event::WsOpened { socket });
+                actions(&mut e);
+                if !rest {
+                    let mut event = serde_json::json!({"e":"orderAccepted","i":"123","E":2000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"});
+                    event[ws_field] = value.into();
+                    ws(&mut e, socket, "account.orderUpdate", &event.to_string());
+                    actions(&mut e);
+                }
+                if matches!(ws_field, "a" | "b") {
+                    let order = e.store().order("123").unwrap();
+                    assert_eq!(
+                        if ws_field == "a" {
+                            order.take_profit
+                        } else {
+                            order.stop_loss
+                        },
+                        Some(value.parse().unwrap())
+                    );
+                }
+                // A later omission cannot erase observed native linkage.
+                ws(
+                    &mut e,
+                    socket,
+                    "account.orderUpdate",
+                    r#"{"e":"orderModified","i":"123","E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"}"#,
+                );
+                actions(&mut e);
+                e.handle(
+                    2000.0,
+                    Event::Command(Command::AmendOrder {
+                        command: 1,
+                        id: "123".into(),
+                        price: (!resize).then_some(142.0),
+                        amount: resize.then_some(3.0),
+                    }),
+                );
+                let output = actions(&mut e);
+                assert!(
+                    !output.iter().any(|a| matches!(a, Action::Http(_))),
+                    "{rest_field}, rest={rest}, resize={resize}: must leave native protection open"
+                );
+                assert!(output.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("attached") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+                assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
+            }
+        }
+    }
+}
+
+#[test]
 fn no_write_retry_after_lost_response_and_leverage_is_global_patch() {
     let (mut e, _) = ready();
     place(
