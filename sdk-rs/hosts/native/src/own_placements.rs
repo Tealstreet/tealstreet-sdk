@@ -63,12 +63,12 @@ pub struct OwnPlacements {
     fill_native_ids: HashMap<(String, String, String), (String, Instant)>,
     /// The leg suffixes (`_sl`, `_tp`) last seen on rows of this account's own
     /// native orders (`observe_legs`), by (symbol, native id).
-    leg_rows: HashMap<Key, (Vec<String>, Instant)>,
+    leg_rows: HashMap<Key, (Vec<LegPrice>, Instant)>,
     /// Own orders that gained a leg while this account's own command on that
     /// symbol was in flight: theirs or another login's, settled by the command.
     /// Each keeps the client ids and parents its rows carry, which a child may
     /// name instead of the native id.
-    provisional: HashMap<Key, (Vec<String>, Instant)>,
+    provisional: HashMap<Key, (Provisional, Instant)>,
     /// Own orders that gained a leg another client added (AGT-333: another
     /// login's OKX full-position leg joined this one's algo), by native id and
     /// by each of their rows' client ids and parents. Which leg fired is
@@ -77,7 +77,7 @@ pub struct OwnPlacements {
     /// Own orders an own placement just joined before their new leg row was
     /// seen (the ack came first): that leg, seen within `OWN_JOIN_WINDOW`, is
     /// this account's own.
-    own_joins: HashMap<Key, Instant>,
+    own_joins: HashMap<Key, (Vec<LegPrice>, Instant)>,
     /// The leg kinds the placement that recorded each id sent on its symbol
     /// (`leg_kinds`); an order's first look may carry no other.
     expected_legs: HashMap<Key, (Vec<LegGroup>, Instant)>,
@@ -87,10 +87,33 @@ pub struct OwnPlacements {
 /// could carry. `full`: the side of a full-position (`amount: 0`) stop or
 /// take-profit, or of two such legs a venue may merge into one order (an OKX
 /// `oco`); hedged, each side's position has its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LegGroup {
     kinds: Vec<&'static str>,
     full: Option<safe_cex_engine::model::OrderSide>,
+    prices: Vec<LegPrice>,
+}
+
+/// Fixed full-position triggers only: trailing levels can move on their own.
+#[derive(Debug, Clone, PartialEq)]
+struct LegPrice {
+    name: String,
+    price: Option<f64>,
+    side: Option<safe_cex_engine::model::OrderSide>,
+}
+
+impl LegPrice {
+    fn matches(&self, row: &Self) -> bool {
+        leg_kind(&self.name) == leg_kind(&row.name)
+            && self.price == row.price
+            && self.side == row.side
+    }
+}
+
+#[derive(Debug, Default)]
+struct Provisional {
+    aliases: Vec<String>,
+    changes: Vec<LegPrice>,
 }
 
 /// A placement's `LegGroup`s, by symbol.
@@ -124,7 +147,23 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
         .then_some(order.side);
         let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
         if !kinds.is_empty() {
-            groups.push((order.symbol.clone(), LegGroup { kinds, full }));
+            let prices = kind
+                .filter(|_| full.is_some())
+                .map(|kind| LegPrice {
+                    name: kind.into(),
+                    price: order.price,
+                    side: full,
+                })
+                .into_iter()
+                .collect();
+            groups.push((
+                order.symbol.clone(),
+                LegGroup {
+                    kinds,
+                    full,
+                    prices,
+                },
+            ));
         }
         // A reduce-only OKX `trigger` row reads as a stop or take-profit by
         // where its price sits: either one leg, never both.
@@ -135,6 +174,7 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
                     LegGroup {
                         kinds: vec![kind],
                         full: None,
+                        prices: Vec::new(),
                     },
                 ));
             }
@@ -146,25 +186,78 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
         }
     };
     for stop in orders.iter().filter(full(OrderType::StopLoss)) {
-        let merges = orders
-            .iter()
-            .filter(full(OrderType::TakeProfit))
-            .any(|take| take.symbol == stop.symbol && take.side == stop.side);
-        let group = LegGroup {
-            kinds: vec!["sl", "tp"],
-            full: Some(stop.side),
-        };
-        if merges && !groups.contains(&(stop.symbol.clone(), group.clone())) {
-            groups.push((stop.symbol.clone(), group));
+        for take in orders.iter().filter(full(OrderType::TakeProfit)) {
+            let group = LegGroup {
+                kinds: vec!["sl", "tp"],
+                full: Some(stop.side),
+                prices: vec![
+                    LegPrice {
+                        name: "sl".into(),
+                        price: stop.price,
+                        side: Some(stop.side),
+                    },
+                    LegPrice {
+                        name: "tp".into(),
+                        price: take.price,
+                        side: Some(take.side),
+                    },
+                ],
+            };
+            if take.symbol == stop.symbol
+                && take.side == stop.side
+                && !groups.contains(&(stop.symbol.clone(), group.clone()))
+            {
+                groups.push((stop.symbol.clone(), group));
+            }
         }
     }
     groups
 }
 
+/// An own fixed full-position leg edit supplies the same price proof as a join.
+pub fn amend_leg_kinds(order: &safe_cex_engine::model::Order, price: Option<f64>) -> LegKinds {
+    use safe_cex_engine::model::OrderType;
+    let kind = match order.kind {
+        OrderType::StopLoss => "sl",
+        OrderType::TakeProfit => "tp",
+        _ => return Vec::new(),
+    };
+    if order.amount != 0.0 || price.is_none() {
+        return Vec::new();
+    }
+    vec![(
+        order.symbol.clone(),
+        LegGroup {
+            kinds: vec![kind],
+            full: Some(order.side),
+            prices: vec![LegPrice {
+                name: kind.into(),
+                price,
+                side: Some(order.side),
+            }],
+        },
+    )]
+}
+
+/// Match OKX's fixed trigger tick adjustment before comparing stream prices.
+pub fn adjust_leg_prices(kinds: &mut LegKinds, step: impl Fn(&str) -> Option<f64>) {
+    for (symbol, group) in kinds {
+        if let Some(step) = step(symbol).filter(|step| step.is_finite() && *step > 0.0) {
+            for leg in &mut group.prices {
+                leg.price = leg.price.map(|price| {
+                    safe_cex_engine::num::parse(&safe_cex_engine::num::format(
+                        safe_cex_engine::num::adjust(price, step),
+                    ))
+                });
+            }
+        }
+    }
+}
+
 /// An order's leg suffixes, its rows' client ids and parents, and the sides
 /// of its full-position (`amount: 0`) rows, as `observe_legs` gathers them.
 type RowLegs = (
-    Vec<String>,
+    Vec<LegPrice>,
     Vec<String>,
     Vec<safe_cex_engine::model::OrderSide>,
 );
@@ -179,14 +272,7 @@ fn leg_kind(leg: &str) -> &str {
 }
 
 /// How long an own join's acknowledgement waits for its new leg row. OKX
-/// allows one leg of each kind, so once the join lands no other client can
-/// add a leg until one is deleted. Not detected: a join this account sends
-/// while its view lags another client's join of the same algo (at once, or
-/// during a reconnect) also succeeds, re-pricing that leg, and is claimed.
-/// Nor a join applied before this account's own in-flight delete of that
-/// leg kind whose delete is seen before the ack: the leg added next is its.
-/// Failing open instead: an own replacement of a full leg sent while its own
-/// delete is in flight, its ack before that delete's push, is joint.
+/// accepts only the fixed trigger price sent by the joining command.
 const OWN_JOIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A fill's native order id on a client-keyed venue (`OwnPlacements::resolve`).
@@ -500,8 +586,10 @@ impl OwnPlacements {
         let provisional = |algo: &String| {
             self.provisional
                 .iter()
-                .any(|((s, native), (aliases, expiry))| {
-                    s == symbol && now < *expiry && (native == algo || aliases.contains(algo))
+                .any(|((s, native), (pending, expiry))| {
+                    s == symbol
+                        && now < *expiry
+                        && (native == algo || pending.aliases.contains(algo))
                 })
         };
         // A joint (or unsettled) algo's child may be another login's leg.
@@ -549,7 +637,13 @@ impl OwnPlacements {
                 let (legs, known, full) = current
                     .entry((order.symbol.clone(), native.to_owned()))
                     .or_default();
-                legs.push(leg.to_owned());
+                legs.push(LegPrice {
+                    name: leg.to_owned(),
+                    price: (order.amount == 0.0 && matches!(leg_kind(leg), "sl" | "tp"))
+                        .then_some(order.price),
+                    side: (order.amount == 0.0 && matches!(leg_kind(leg), "sl" | "tp"))
+                        .then_some(order.side),
+                });
                 if order.amount == 0.0 {
                     full.push(order.side);
                 }
@@ -558,6 +652,11 @@ impl OwnPlacements {
                         known.push(alias.to_owned());
                     }
                 }
+            }
+        }
+        for (key, (_, expiry)) in &self.leg_rows {
+            if now < *expiry {
+                current.entry(key.clone()).or_default();
             }
         }
         for (key, (legs, aliases, full)) in current {
@@ -569,32 +668,74 @@ impl OwnPlacements {
             if seen.is_none() && self.unsent_leg(&key, &aliases, &legs, &full, now) {
                 self.mark_joint(&key, &aliases, now);
             }
-            // An own join only adds a leg: one lost while provisional was
-            // swapped by another client before this command settled (Review O).
-            let lost = seen
-                .as_ref()
-                .is_some_and(|seen| seen.iter().any(|leg| !legs.contains(leg)));
-            if lost && self.provisional.remove(&key).is_some() {
-                self.mark_joint(&key, &aliases, now);
+            let lost: Vec<_> = seen
+                .iter()
+                .flatten()
+                .filter(|old| !legs.iter().any(|row| row.name == old.name))
+                .collect();
+            // Losing the changed leg invalidates its provisional proof. Losing
+            // the other leg does not invalidate an own join (TEAL-173 4b).
+            if self.provisional.get(&key).is_some_and(|(pending, _)| {
+                lost.iter()
+                    .any(|old| pending.changes.iter().any(|p| p.matches(old)))
+            }) && let Some((pending, _)) = self.provisional.remove(&key)
+            {
+                self.mark_joint(&key, &pending.aliases, now);
             }
-            // Nor does it expect a leg back once one is gone (Review Q).
-            if lost {
-                self.own_joins.remove(&key);
+            if let Some((expected, expiry)) = self.own_joins.get_mut(&key) {
+                expected.retain(|p| now < *expiry && !lost.iter().any(|old| p.matches(old)));
             }
-            let grew = seen.is_some_and(|seen| legs.iter().any(|leg| !seen.contains(leg)));
-            let own_join = grew
-                && self
-                    .own_joins
-                    .remove(&key)
-                    .is_some_and(|expiry| now < expiry);
-            if grew && !own_join {
+            let mut changed: Vec<_> = legs
+                .iter()
+                .filter(|row| seen.as_ref().is_some_and(|seen| !seen.contains(row)))
+                .cloned()
+                .collect();
+            if let Some((expected, expiry)) = self.own_joins.get_mut(&key) {
+                changed.retain(|row| {
+                    if now < *expiry
+                        && let Some(index) = expected.iter().position(|p| p.matches(row))
+                    {
+                        expected.remove(index);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !changed.is_empty() {
                 if in_flight(&key.0) {
-                    insert_bounded(&mut self.provisional, key.clone(), aliases, now);
+                    let mut pending = self
+                        .provisional
+                        .remove(&key)
+                        .filter(|(_, expiry)| now < *expiry)
+                        .map(|(pending, _)| pending)
+                        .unwrap_or_default();
+                    for alias in aliases {
+                        if !pending.aliases.contains(&alias) {
+                            pending.aliases.push(alias);
+                        }
+                    }
+                    for row in changed {
+                        if !pending.changes.contains(&row) {
+                            pending.changes.push(row);
+                        }
+                    }
+                    if pending.changes.len() > CAPACITY {
+                        self.mark_joint(&key, &pending.aliases, now);
+                    } else {
+                        insert_bounded(&mut self.provisional, key.clone(), pending, now);
+                    }
                 } else {
                     self.mark_joint(&key, &aliases, now);
                 }
             }
-            insert_bounded(&mut self.leg_rows, key, legs, now);
+            if legs.is_empty() {
+                if let Some((previous, _)) = self.leg_rows.get_mut(&key) {
+                    previous.clear();
+                }
+            } else {
+                insert_bounded(&mut self.leg_rows, key, legs, now);
+            }
         }
     }
 
@@ -607,7 +748,7 @@ impl OwnPlacements {
         &self,
         (symbol, native): &Key,
         aliases: &[String],
-        legs: &[String],
+        legs: &[LegPrice],
         full: &[safe_cex_engine::model::OrderSide],
         now: Instant,
     ) -> bool {
@@ -625,14 +766,22 @@ impl OwnPlacements {
         };
         // Only a full order's group fits a full stop or take-profit row (Review
         // G): another client can join a full order, never a sized one.
-        let needs_full =
-            !full.is_empty() && legs.iter().any(|leg| matches!(leg_kind(leg), "sl" | "tp"));
+        let needs_full = !full.is_empty()
+            && legs
+                .iter()
+                .any(|leg| matches!(leg_kind(&leg.name), "sl" | "tp"));
         let fits = |group: &&LegGroup| {
             (!needs_full
                 || group
                     .full
                     .is_some_and(|side| full.iter().all(|row| *row == side)))
-                && legs.iter().all(|leg| group.kinds.contains(&leg_kind(leg)))
+                && legs
+                    .iter()
+                    .all(|leg| group.kinds.contains(&leg_kind(&leg.name)))
+                && legs
+                    .iter()
+                    .filter(|leg| leg.price.is_some())
+                    .all(|leg| group.prices.iter().any(|price| price.matches(leg)))
         };
         !groups.iter().any(fits)
     }
@@ -656,6 +805,10 @@ impl OwnPlacements {
             .unwrap_or_default();
         for (_, group) in kinds.iter().filter(|(leg_symbol, _)| leg_symbol == symbol) {
             if !expected.contains(group) {
+                if expected.len() == CAPACITY {
+                    self.mark_joint(&key, &[], now);
+                    return;
+                }
                 expected.push(group.clone());
             }
         }
@@ -674,8 +827,24 @@ impl OwnPlacements {
     /// A placement that completes naming an own order it could join (`joinable`,
     /// its `joinable` at dispatch) joined it; if that new leg has not been seen
     /// yet, it is expected (`OWN_JOIN_WINDOW`).
-    pub fn settle(&mut self, symbols: &[String], result: Option<&str>, joinable: &[String]) {
-        let named = result.map(result_ids).unwrap_or_default();
+    pub fn settle(
+        &mut self,
+        symbols: &[String],
+        result: Option<&str>,
+        joinable: &[String],
+        kinds: Option<&LegKinds>,
+    ) {
+        let named: Vec<_> = result
+            .map(result_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| {
+                id.split_once('_')
+                    .filter(|(native, _)| joinable.iter().any(|id| id == native))
+                    .map(|(native, _)| native.to_owned())
+                    .unwrap_or(id)
+            })
+            .collect();
         let settled: Vec<Key> = self
             .provisional
             .keys()
@@ -685,14 +854,21 @@ impl OwnPlacements {
         let now = Instant::now();
         let mut seen = Vec::new();
         for key in settled {
-            let Some((aliases, _)) = self.provisional.remove(&key) else {
+            let Some((pending, _)) = self.provisional.remove(&key) else {
                 continue;
             };
             // Naming it proves the command touched it, not that the command added
             // the new leg: an algo the command itself created can gain another
             // login's leg in flight. Only an order joinable at dispatch was joined.
-            if !named.contains(&key.1) || !joinable.contains(&key.1) {
-                self.mark_joint(&key, &aliases, now);
+            let sent = join_prices(kinds, &key.0);
+            if !named.contains(&key.1)
+                || !joinable.contains(&key.1)
+                || pending
+                    .changes
+                    .iter()
+                    .any(|row| !sent.iter().any(|price| price.matches(row)))
+            {
+                self.mark_joint(&key, &pending.aliases, now);
             }
             seen.push(key);
         }
@@ -702,21 +878,16 @@ impl OwnPlacements {
         };
         for id in named.into_iter().filter(|id| joinable.contains(id)) {
             let key = (symbol.clone(), id);
-            // A leg already seen in flight was just settled; an expectation left for
-            // it would let the next leg anyone adds count as this account's own.
-            // An order already holding both legs cannot grow: the join only
-            // re-priced a same-kind leg whose delete was in flight (Review Q).
-            let full = self.leg_rows.get(&key).is_some_and(|(legs, _)| {
-                ["sl", "tp"]
-                    .iter()
-                    .all(|kind| legs.iter().any(|leg| leg_kind(leg) == *kind))
+            let mut prices = join_prices(kinds, symbol);
+            prices.retain(|price| {
+                !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
+                    now < *expiry && rows.iter().any(|row| price.matches(row))
+                })
             });
-            if !self.joint.contains_key(&key) && !seen.contains(&key) && !full {
-                if self.own_joins.len() >= CAPACITY {
-                    self.own_joins.retain(|_, expiry| now < *expiry);
-                }
-                if self.own_joins.len() < CAPACITY {
-                    self.own_joins.insert(key, now + OWN_JOIN_WINDOW);
+            if !self.joint.contains_key(&key) && !seen.contains(&key) && !prices.is_empty() {
+                insert_bounded(&mut self.own_joins, key.clone(), prices, now);
+                if let Some((_, expiry)) = self.own_joins.get_mut(&key) {
+                    *expiry = now + OWN_JOIN_WINDOW;
                 }
             }
         }
@@ -728,7 +899,9 @@ impl OwnPlacements {
         let now = Instant::now();
         self.leg_rows
             .iter()
-            .filter(|((symbol, _), (_, expiry))| symbols.contains(symbol) && now < *expiry)
+            .filter(|((symbol, _), (legs, expiry))| {
+                symbols.contains(symbol) && now < *expiry && !legs.is_empty()
+            })
             .map(|((_, native), _)| native.clone())
             .collect()
     }
@@ -753,6 +926,18 @@ impl OwnPlacements {
 fn names_held(held: &[String], id: &str) -> bool {
     held.iter()
         .any(|row| row == id || row.strip_prefix(id).is_some_and(|leg| leg.starts_with('_')))
+}
+
+fn join_prices(kinds: Option<&LegKinds>, symbol: &str) -> Vec<LegPrice> {
+    let mut prices = Vec::new();
+    for (_, group) in kinds.into_iter().flatten().filter(|(s, _)| s == symbol) {
+        for price in &group.prices {
+            if !prices.contains(price) {
+                prices.push(price.clone());
+            }
+        }
+    }
+    prices
 }
 
 fn caller_chosen(legs: &[Leg], identity: &str) -> bool {
@@ -957,9 +1142,17 @@ mod tests {
             parent_id: None,
             status: OrderStatus::Open,
             symbol: symbol.into(),
-            kind: OrderType::StopLoss,
+            kind: if id.ends_with("tp") || id.ends_with("take_profit") {
+                OrderType::TakeProfit
+            } else {
+                OrderType::StopLoss
+            },
             side: OrderSide::Sell,
-            price: 36000.0,
+            price: if id.ends_with("tp") || id.ends_with("take_profit") {
+                45000.0
+            } else {
+                36000.0
+            },
             amount: 0.0,
             filled: 0.0,
             remaining: 0.0,
@@ -999,9 +1192,17 @@ mod tests {
             parent_id: None,
             status: OrderStatus::Open,
             symbol: BTC.into(),
-            kind: OrderType::StopLoss,
+            kind: if id.ends_with("tp") || id.ends_with("take_profit") {
+                OrderType::TakeProfit
+            } else {
+                OrderType::StopLoss
+            },
             side: OrderSide::Sell,
-            price: 36000.0,
+            price: if id.ends_with("tp") || id.ends_with("take_profit") {
+                45000.0
+            } else {
+                36000.0
+            },
             amount: 0.0,
             filled: 0.0,
             remaining: 0.0,
@@ -1101,7 +1302,7 @@ mod tests {
         placements.link(BTC, "child-88", &[String::new(), "c88".into()]);
         assert!(!placements.placed(BTC, "child-77"), "joint");
         assert!(!placements.placed(BTC, "child-88"), "provisional");
-        placements.settle(&[BTC.into()], None, &[]);
+        placements.settle(&[BTC.into()], None, &[], None);
         placements.link(BTC, "child-88-2", &[String::new(), "c88".into()]);
         assert!(
             !placements.placed(BTC, "child-88-2"),
@@ -1136,8 +1337,13 @@ mod tests {
         placements.record(BTC, "77");
         placements.record(BTC, "99");
         placements.observe_legs(&[leg("77_sl"), leg("99_sl")], |_| false);
-        placements.settle(&symbols, Some(r#"["77"]"#), &["77".into()]);
-        placements.settle(&symbols, Some(r#"["99"]"#), &[]);
+        placements.settle(
+            &symbols,
+            Some(r#"["77"]"#),
+            &["77".into()],
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
+        placements.settle(&symbols, Some(r#"["99"]"#), &[], None);
         placements.observe_legs(
             &[leg("77_sl"), leg("77_tp"), leg("99_sl"), leg("99_tp")],
             |_| false,
@@ -1159,7 +1365,12 @@ mod tests {
         placements.observe_legs(&[leg("77_sl")], |_| false);
         let joinable = placements.joinable(&symbols);
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
-        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.settle(
+            &symbols,
+            Some(r#"["77"]"#),
+            &joinable,
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
         placements.observe_legs(&[leg("77_sl")], |_| false);
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
         placements.link(BTC, "b-child", &["77".into()]);
@@ -1177,7 +1388,12 @@ mod tests {
         placements.record(BTC, "77");
         placements.observe_legs(&[leg("77_sl")], |_| true);
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
-        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.settle(
+            &symbols,
+            Some(r#"["77"]"#),
+            &joinable,
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
         placements.link(BTC, "b-child", &["77".into()]);
         assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
@@ -1201,6 +1417,136 @@ mod tests {
     const TRIGGER: &str = r#"{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"price":36000,"triggerPrice":36000,"reduceOnly":true}"#;
     const BRACKET: &str = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":40000,"stopLoss":36000,"takeProfit":45000}"#;
 
+    fn priced(id: &str, price: f64) -> safe_cex_engine::model::Order {
+        let mut row = leg(id);
+        row.price = price;
+        row
+    }
+
+    fn complete_join(placements: &mut OwnPlacements, joinable: &[String]) {
+        let symbols = [BTC.to_owned()];
+        let kinds = sent(&format!("[{FULL_TP}]"));
+        placements.record_completion(
+            &symbols,
+            &[(BTC.into(), None)],
+            r#"["77"]"#,
+            &[],
+            kinds.as_ref(),
+        );
+        placements.settle(&symbols, Some(r#"["77"]"#), joinable, kinds.as_ref());
+    }
+
+    #[test]
+    fn teal_173_lagging_join_cannot_claim_a_foreign_price() {
+        for row_first in [false, true] {
+            let mut placements = OwnPlacements::default();
+            placements.record(BTC, "77");
+            placements.observe_legs(&[leg("77_sl")], |_| false);
+            let joinable = placements.joinable(&[BTC.into()]);
+            if row_first {
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| true);
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| true);
+            }
+            complete_join(&mut placements, &joinable);
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+            if !row_first {
+                placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+            }
+            placements.link(BTC, "child", &["77".into()]);
+            assert!(!placements.placed(BTC, "child"), "row_first={row_first}");
+        }
+    }
+
+    #[test]
+    fn teal_173_same_kind_swap_at_a_foreign_price_is_joint() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+        placements.link(BTC, "child", &["77".into()]);
+        assert!(!placements.placed(BTC, "child"));
+    }
+
+    #[test]
+    fn teal_173_reprice_then_delete_before_ack_cannot_claim_the_next_tp() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| false);
+        let joinable = placements.joinable(&[BTC.into()]);
+        placements.observe_legs(&[leg("77_sl")], |_| true);
+        complete_join(&mut placements, &joinable);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 46000.0)], |_| false);
+        placements.link(BTC, "child", &["77".into()]);
+        assert!(!placements.placed(BTC, "child"));
+    }
+
+    #[test]
+    fn teal_173_own_replacement_ack_before_delete_keeps_its_claim() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 44000.0)], |_| false);
+        let joinable = placements.joinable(&[BTC.into()]);
+        complete_join(&mut placements, &joinable);
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+        placements.link(BTC, "child", &["77".into()]);
+        assert!(placements.placed(BTC, "child"));
+    }
+
+    #[test]
+    fn teal_173_ack_first_join_survives_the_other_legs_deletion() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        let joinable = placements.joinable(&[BTC.into()]);
+        complete_join(&mut placements, &joinable);
+        placements.observe_legs(&[], |_| false);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
+        placements.link(BTC, "child", &["77".into()]);
+        assert!(placements.placed(BTC, "child"));
+    }
+
+    #[test]
+    fn an_own_full_leg_amend_proves_only_its_adjusted_price() {
+        for row_first in [false, true] {
+            let mut placements = OwnPlacements::default();
+            let original = priced("77_tp", 44000.0);
+            placements.record(BTC, "77");
+            placements.observe_legs(&[leg("77_sl"), original.clone()], |_| false);
+            let joinable = placements.joinable(&[BTC.into()]);
+            let mut kinds = amend_leg_kinds(&original, Some(45000.14));
+            adjust_leg_prices(&mut kinds, |_| Some(0.1));
+            let amended = [leg("77_sl"), priced("77_tp", 45000.1)];
+            if row_first {
+                placements.observe_legs(&amended, |_| true);
+            }
+            placements.settle(&[BTC.into()], Some(r#""77_tp""#), &joinable, Some(&kinds));
+            placements.observe_legs(&amended, |_| false);
+            placements.link(BTC, "own-child", &["77".into()]);
+            assert!(placements.placed(BTC, "own-child"), "row_first={row_first}");
+            placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.2)], |_| false);
+            placements.link(BTC, "foreign-child", &["77".into()]);
+            assert!(!placements.placed(BTC, "foreign-child"));
+        }
+    }
+
+    #[test]
+    fn an_expired_join_price_cannot_accept_a_later_leg() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        let joinable = placements.joinable(&[BTC.into()]);
+        complete_join(&mut placements, &joinable);
+        placements
+            .own_joins
+            .get_mut(&(BTC.into(), "77".into()))
+            .unwrap()
+            .1 = Instant::now();
+        placements.observe_legs(&[leg("77_sl"), priced("77_tp", 45000.0)], |_| false);
+        placements.link(BTC, "child", &["77".into()]);
+        assert!(!placements.placed(BTC, "child"));
+    }
+
     /// Review O (ab6be53e): A's own join is provisional (its row came before
     /// its ack) when B deletes that leg and joins its own; A's completion still
     /// names the order, but the lost leg makes it joint.
@@ -1214,7 +1560,12 @@ mod tests {
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
         placements.observe_legs(&[leg("77_sl")], |_| true);
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
-        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.settle(
+            &symbols,
+            Some(r#"["77"]"#),
+            &joinable,
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
         placements.link(BTC, "b-child", &["77".into()]);
         assert!(
             !placements.placed(BTC, "b-child"),
@@ -1232,7 +1583,12 @@ mod tests {
         placements.record(BTC, "77");
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
         let joinable = placements.joinable(&symbols);
-        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.settle(
+            &symbols,
+            Some(r#"["77"]"#),
+            &joinable,
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
         placements.observe_legs(&[leg("77_sl")], |_| false);
         placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
         placements.link(BTC, "b-child", &["77".into()]);
@@ -1262,7 +1618,7 @@ mod tests {
             let one = [(BTC.into(), None)];
             let kinds = sent(command);
             placements.record_completion(&symbols, &one, r#"["77","78"]"#, &[], kinds.as_ref());
-            placements.settle(&symbols, Some(r#"["77","78"]"#), &joinable);
+            placements.settle(&symbols, Some(r#"["77","78"]"#), &joinable, kinds.as_ref());
             if late {
                 placements.observe_legs(&[], |_| false);
             }
@@ -1358,8 +1714,13 @@ mod tests {
         placements.link(BTC, "early", &["1".into()]);
         assert!(!placements.placed(BTC, "early"), "unsettled: nobody");
         // Joinable at dispatch: its leg rows were tracked before the command.
-        placements.settle(&symbols, Some(r#"["1"]"#), &["1".into()]);
-        placements.settle(&symbols, None, &[]);
+        placements.settle(
+            &symbols,
+            Some(r#"["1"]"#),
+            &["1".into()],
+            sent(&format!("[{FULL_TP}]")).as_ref(),
+        );
+        placements.settle(&symbols, None, &[], None);
         placements.link(BTC, "c1", &["1".into()]);
         placements.link(BTC, "c2", &["2".into()]);
         assert!(

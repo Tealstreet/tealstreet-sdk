@@ -1191,7 +1191,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &pending.held,
                             pending.leg_kinds.as_ref(),
                         );
-                        placements.settle(symbols, Some(&result), &pending.joinable);
+                        placements.settle(
+                            symbols,
+                            Some(&result),
+                            &pending.joinable,
+                            pending.leg_kinds.as_ref(),
+                        );
                         completed = true;
                     }
                     if let Some(pending) = pending
@@ -1224,7 +1229,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         if let Some(symbols) = &pending.own {
-                            placements.settle(symbols, None, &[]);
+                            placements.settle(symbols, None, &[], None);
                         }
                         completed = true;
                     }
@@ -1978,10 +1983,36 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .collect(),
             _ => Vec::new(),
         };
-        let leg_kinds = match &command {
+        let mut leg_kinds = match &command {
             Command::PlaceOrders { orders, .. } => Some(crate::own_placements::leg_kinds(orders)),
+            Command::AmendOrder { id, price, .. }
+            | Command::AmendOrderWithSymbol { id, price, .. }
+                if own.is_some() =>
+            {
+                self.host
+                    .engine
+                    .store()
+                    .orders()
+                    .iter()
+                    .find(|order| {
+                        order.id == *id
+                            && own
+                                .as_ref()
+                                .is_some_and(|symbols| symbols.contains(&order.symbol))
+                    })
+                    .map(|order| crate::own_placements::amend_leg_kinds(order, *price))
+            }
             _ => None,
         };
+        if let Some(kinds) = &mut leg_kinds {
+            crate::own_placements::adjust_leg_prices(kinds, |symbol| {
+                self.host
+                    .engine
+                    .store()
+                    .market(symbol)
+                    .map(|market| market.precision.price)
+            });
+        }
         let (held, joinable) = match (&command, &own) {
             (Command::PlaceOrders { .. }, Some(symbols)) => {
                 let placements = crate::own_placements::lock(&self.placements);
@@ -1989,6 +2020,23 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     placements.held_rows(symbols, self.host.engine.store().orders()),
                     placements.joinable(symbols),
                 )
+            }
+            (
+                Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. },
+                Some(symbols),
+            ) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                let joinable = placements
+                    .joinable(symbols)
+                    .into_iter()
+                    .filter(|native| {
+                        id == native
+                            || id
+                                .strip_prefix(native)
+                                .is_some_and(|leg| leg.starts_with('_'))
+                    })
+                    .collect();
+                (Vec::new(), joinable)
             }
             _ => (Vec::new(), Vec::new()),
         };
@@ -2039,6 +2087,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         let placements = crate::own_placements::lock(&self.placements);
         let ours = placements.placed(&order.symbol, &order.id)
+            || order
+                .id
+                .split_once('_')
+                .is_some_and(|(native, _)| placements.placed(&order.symbol, native))
             || order
                 .client_order_id
                 .as_deref()

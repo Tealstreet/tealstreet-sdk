@@ -156,11 +156,11 @@ fn record_joining(
             }
             Action::Notice(Notice::CommandDone { command: 1, result }) => {
                 ledger.record_completion(&symbols, &legs, result, held, Some(&kinds));
-                ledger.settle(&symbols, Some(result), joinable);
+                ledger.settle(&symbols, Some(result), joinable, Some(&kinds));
             }
             // Not a definitive refusal: the receipts stay recorded.
             Action::Notice(Notice::CommandFailed { command: 1, .. }) => {
-                ledger.settle(&symbols, None, &[]);
+                ledger.settle(&symbols, None, &[], None);
             }
             _ => {}
         }
@@ -474,6 +474,55 @@ fn joining_this_logins_own_algo_keeps_it_claimed() {
         fire(&mut e, private, "77", [&mut own, &mut other]);
         assert!(own.placed(SYMBOL, CHILD), "row first: {row_first}");
         assert!(!other.placed(SYMBOL, CHILD));
+    }
+}
+
+/// A dispatches a join before seeing B's join, then receives both prices.
+/// A's successful re-price must not erase the intervening foreign evidence.
+#[test]
+fn a_lagging_join_that_reprices_another_logins_leg_is_claimed_by_neither() {
+    for row_first in [false, true] {
+        let (mut a, a_private, a_business, mut a_ledger) = a_places_the_stop();
+        let (mut b, b_private, b_business) = ready();
+        algo_row(&mut b, b_business, STOP_ONLY);
+        let mut b_ledger = OwnPlacements::default();
+        let held = b_ledger.held_rows(&[SYMBOL.into()], b.store().orders());
+        let out = place(&mut b, FULL_TP);
+        let actions = acknowledge(&mut b, out, &[("/amend-algos", JOIN_ACK)]);
+        record(&mut b_ledger, FULL_TP, &actions, &held);
+
+        let own_tp = FULL_TP.replace("42000", "43000");
+        let joinable = a_ledger.joinable(&[SYMBOL.into()]);
+        let out = place(&mut a, &own_tp);
+        let request = write(&out).clone();
+        assert!(matches!(&request, Action::Http(r) if r.url.contains("/amend-algos")));
+        if row_first {
+            algo_row(&mut a, a_business, JOINED);
+            observe(&mut a_ledger, &a, true);
+            algo_row(&mut a, a_business, &JOINED.replace("42000", "43000"));
+            observe(&mut a_ledger, &a, true);
+        }
+        reply(&mut a, &request, &envelope(JOIN_ACK), 11.0);
+        let mut actions = out;
+        actions.extend(prepared(&mut a, 11.0));
+        record_joining(&mut a_ledger, &own_tp, &actions, &[], &joinable);
+        if !row_first {
+            algo_row(&mut a, a_business, JOINED);
+            observe(&mut a_ledger, &a, false);
+            algo_row(&mut a, a_business, &JOINED.replace("42000", "43000"));
+            observe(&mut a_ledger, &a, false);
+        }
+        let mut nobody = OwnPlacements::default();
+        assert_eq!(
+            fire(&mut a, a_private, "77", [&mut a_ledger, &mut nobody]).len(),
+            1
+        );
+        assert_eq!(
+            fire(&mut b, b_private, "77", [&mut b_ledger, &mut nobody]).len(),
+            1
+        );
+        assert!(!a_ledger.placed(SYMBOL, CHILD), "row_first={row_first}");
+        assert!(!b_ledger.placed(SYMBOL, CHILD));
     }
 }
 
