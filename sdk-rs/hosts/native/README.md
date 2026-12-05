@@ -248,6 +248,8 @@ identities its own clients placed, read through `AccountHandle::placements`
     journal retains acknowledged proofs and accepted observations while any
     proof window remains live. Expiry is checked at each observation's time:
     old proofs still explain old rows, and cannot explain new rows after expiry.
+    Pending batches snapshot in-time proofs and retain their journal through
+    settlement, even when a later acknowledgement outlives those proof windows.
     Later rows can disambiguate a prior equal-price assignment without reusing a
     proof or admitting a later dispatch. This also covers all-ack-first edits. Search exhaustion makes the algo joint. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated

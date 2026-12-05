@@ -125,6 +125,7 @@ struct LegBaseline {
 struct Provisional {
     aliases: Vec<String>,
     changes: Vec<LegChange>,
+    prices: Vec<ExpectedPrice>,
 }
 
 #[derive(Debug, Clone)]
@@ -733,16 +734,15 @@ impl OwnPlacements {
                     now < *expiry && now < p.expiry && !lost.iter().any(|old| p.leg.matches(old))
                 });
             }
-            if let Some((history, expiry)) = self.join_history.get_mut(&key) {
+            if !lost.is_empty()
+                && let Some((history, _)) = self.join_history.get_mut(&key)
+            {
                 history
                     .prices
                     .retain(|price| !lost.iter().any(|old| old.same_leg(&price.leg)));
                 history
                     .changes
                     .retain(|change| !lost.iter().any(|old| old.same_leg(&change.leg)));
-                if let Some(first) = history.prices.iter().map(|price| price.expiry).max() {
-                    *expiry = first;
-                }
                 if history.changes.is_empty() {
                     self.join_history.remove(&key);
                 }
@@ -780,6 +780,7 @@ impl OwnPlacements {
                         self.mark_joint(&key, &pending.aliases, now);
                     } else {
                         insert_bounded(&mut self.provisional, key.clone(), pending, now);
+                        self.remember_pending_prices(&key, now);
                     }
                 } else {
                     self.mark_joint(&key, &aliases, now);
@@ -885,6 +886,36 @@ impl OwnPlacements {
         }
     }
 
+    fn remember_pending_prices(&mut self, key: &Key, now: Instant) {
+        let Some((pending, _)) = self.provisional.get_mut(key) else {
+            return;
+        };
+        if let Some((expected, _)) = self.own_joins.get(key) {
+            for price in expected {
+                if pending.changes.iter().any(|change| {
+                    change.leg.matches(&price.leg)
+                        && change.observed_at < price.expiry
+                        && price.command.id <= change.dispatched_through
+                }) && !pending.prices.iter().any(|known| {
+                    known.command.id == price.command.id && known.leg.matches(&price.leg)
+                }) {
+                    pending.prices.push(price.clone());
+                }
+            }
+        }
+        if pending.prices.len() > CAPACITY {
+            if let Some((pending, _)) = self.provisional.remove(key) {
+                self.mark_joint(key, &pending.aliases, now);
+            }
+            return;
+        }
+        if let Some((_, expiry)) = self.join_history.get_mut(key)
+            && now < *expiry
+        {
+            *expiry = now + RETENTION;
+        }
+    }
+
     fn consume_join(
         &mut self,
         key: &Key,
@@ -914,11 +945,18 @@ impl OwnPlacements {
                 dispatched_through: dispatched_through.unwrap_or(known),
                 observed_at: now,
             }],
+            &[],
             now,
         )
     }
 
-    fn prove_changes(&mut self, key: &Key, changes: &[LegChange], now: Instant) -> bool {
+    fn prove_changes(
+        &mut self,
+        key: &Key,
+        changes: &[LegChange],
+        retained: &[ExpectedPrice],
+        now: Instant,
+    ) -> bool {
         let history = self
             .join_history
             .get(key)
@@ -941,6 +979,14 @@ impl OwnPlacements {
                 }) {
                     prices.push(price.clone());
                 }
+            }
+        }
+        for price in retained {
+            if !prices
+                .iter()
+                .any(|known| known.command.id == price.command.id && known.leg.matches(&price.leg))
+            {
+                prices.push(price.clone());
             }
         }
         observed.extend_from_slice(changes);
@@ -1150,6 +1196,7 @@ impl OwnPlacements {
             .cloned()
             .collect();
         for key in settled {
+            self.remember_pending_prices(&key, now);
             if self.provisional.get(&key).is_some_and(|(pending, _)| {
                 pending.changes.iter().any(|change| {
                     deferred
@@ -1162,7 +1209,7 @@ impl OwnPlacements {
             let Some((pending, _)) = self.provisional.remove(&key) else {
                 continue;
             };
-            if !self.prove_changes(&key, &pending.changes, now) {
+            if !self.prove_changes(&key, &pending.changes, &pending.prices, now) {
                 self.mark_joint(&key, &pending.aliases, now);
             }
         }
@@ -2397,8 +2444,81 @@ mod tests {
                     dispatched_through: 4,
                     observed_at: later,
                 }],
+                &[],
                 later
             ));
+        }
+    }
+
+    #[test]
+    fn a_provisional_row_keeps_its_proof_when_settlement_outlives_the_window() {
+        for prior_history in [false, true] {
+            for observed_in_time in [true, false] {
+                let mut placements = OwnPlacements::default();
+                placements.record(BTC, "77");
+                let original = if prior_history { 43000.0 } else { 44000.0 };
+                placements.observe_legs(&[priced("77_tp", original)], |_| None);
+                let joinable = placements.joinable(&[BTC.into()]);
+                if prior_history {
+                    placements.settle(
+                        &[BTC.into()],
+                        Some(r#""77_tp""#),
+                        &joinable,
+                        Some(&amend_leg_kinds(&priced("77_tp", original), Some(44000.0))),
+                        &[],
+                        &JoinCommand::new(1, &[]),
+                    );
+                    placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
+                }
+                placements.settle(
+                    &[BTC.into()],
+                    Some(r#""77_tp""#),
+                    &joinable,
+                    Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(45000.0))),
+                    &[],
+                    &JoinCommand::new(2, &[]),
+                );
+                for price in [46000.0, 45000.0] {
+                    placements.observe_legs(&[priced("77_tp", price)], |_| Some(3));
+                }
+                let key = (BTC.into(), "77".into());
+                let expires = Instant::now() - Duration::from_secs(1);
+                for change in &mut placements.provisional.get_mut(&key).unwrap().0.changes {
+                    change.observed_at = if observed_in_time {
+                        expires - Duration::from_secs(1)
+                    } else {
+                        expires + Duration::from_secs(1)
+                    };
+                }
+                placements.own_joins.get_mut(&key).unwrap().0[0].expiry = expires;
+                placements.own_joins.get_mut(&key).unwrap().1 = expires;
+                for price in &mut placements.provisional.get_mut(&key).unwrap().0.prices {
+                    price.expiry = expires;
+                }
+                if let Some((history, _)) = placements.join_history.get_mut(&key) {
+                    for proof in &mut history.prices {
+                        proof.expiry = expires;
+                    }
+                    for change in &mut history.changes {
+                        change.observed_at = expires - Duration::from_secs(2);
+                    }
+                }
+                placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(3));
+                placements.settle(
+                    &[BTC.into()],
+                    Some(r#""77_tp""#),
+                    &joinable,
+                    Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(46000.0))),
+                    &[],
+                    &JoinCommand::new(3, &[2]),
+                );
+                placements.link(BTC, "own", &["77".into()]);
+                assert_eq!(
+                    placements.placed(BTC, "own"),
+                    observed_in_time,
+                    "history={prior_history}"
+                );
+            }
         }
     }
 
