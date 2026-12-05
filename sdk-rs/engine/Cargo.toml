@@ -41,6 +41,8 @@ socket-topic-aliases = ["managed-sockets"]
 # Opt-in native receive, initial-payload and stability timing.
 socket-native-timing = ["managed-sockets"]
 order-locks = []
+# Single-order proof attribution is linked only by adopting venue families.
+order-command-proofs = ["order-locks"]
 # Frame-fed ingest applies the source's MARKETS leverage limits; only venues
 # whose limits are private metadata (Binance brackets) link it.
 source-leverage = []

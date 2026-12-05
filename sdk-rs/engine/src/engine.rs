@@ -3552,14 +3552,14 @@ impl<P> Cx<'_, P> {
     /// A fresh authoritative single-order read proves the original command's state.
     /// Lift only its exclusive symbol fence; retain other uncertainty and its journal.
     pub fn order_command_reconciled(&mut self, command: CommandId, symbol: &str) {
-        #[cfg(feature = "order-locks")]
+        #[cfg(feature = "order-command-proofs")]
         if let Some(token) = self.io.core.order_response_token {
             self.io
                 .core
                 .order_locks
                 .reconciled_command(command, symbol, token);
         }
-        #[cfg(not(feature = "order-locks"))]
+        #[cfg(not(feature = "order-command-proofs"))]
         let _ = (command, symbol);
     }
 
@@ -10499,7 +10499,7 @@ mod streaming_tests {
         })
     }
 
-    #[cfg(feature = "order-locks")]
+    #[cfg(feature = "order-command-proofs")]
     #[test]
     fn command_fence_lift_requires_a_fresh_read_response() {
         for frame_fed in [false, true] {

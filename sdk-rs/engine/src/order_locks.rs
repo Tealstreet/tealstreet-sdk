@@ -9,7 +9,10 @@ pub(crate) struct OrderLocks {
     /// caller-wait receipt each carries. Only the fields are kept, so no
     /// whole Command is cloned.
     waiting: Vec<(CommandId, String, bool, Option<u64>)>,
-    uncertain: HashMap<String, Uncertain>,
+    uncertain: HashMap<String, u64>,
+    /// Exclusive Unknown seals, used only by authoritative single-order proofs.
+    #[cfg(feature = "order-command-proofs")]
+    uncertain_commands: Vec<(u64, CommandId)>,
     epoch: u64,
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
@@ -20,12 +23,6 @@ pub(crate) struct OrderLocks {
     /// Scopes held by repair roots, keyed by root rather than any CommandId.
     #[cfg(feature = "repair-mutations")]
     repairs: Vec<(u64, Scope)>,
-}
-
-struct Uncertain {
-    epoch: u64,
-    /// Only a sole command's fence can be lifted by its single-order proof.
-    command: Option<CommandId>,
 }
 
 struct Scope {
@@ -263,7 +260,22 @@ impl OrderLocks {
         let index = self.marks.iter().position(|(id, _)| *id == command)?;
         let (_, symbols) = self.marks.swap_remove(index);
         unknown.then(|| {
-            self.fence_owned(symbols.as_deref(), Some(command));
+            #[cfg(feature = "order-command-proofs")]
+            let exclusive = symbols.as_ref().is_some_and(|symbols| {
+                !symbols.is_empty()
+                    && symbols
+                        .iter()
+                        .all(|symbol| !self.uncertain.contains_key(symbol))
+            });
+            self.fence(symbols.as_deref());
+            #[cfg(feature = "order-command-proofs")]
+            {
+                self.uncertain_commands
+                    .retain(|(epoch, _)| self.uncertain.values().any(|held| held == epoch));
+                if exclusive {
+                    self.uncertain_commands.push((self.epoch, command));
+                }
+            }
             symbols
         })
     }
@@ -419,13 +431,7 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                self.uncertain.insert(
-                    symbol.clone(),
-                    Uncertain {
-                        epoch: self.epoch,
-                        command: None,
-                    },
-                );
+                self.uncertain.insert(symbol.clone(), self.epoch);
             }
             marked.clone_from(&scope.symbols);
             for (_, symbol, failed, _) in &mut self.waiting {
@@ -500,25 +506,16 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == command && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
-            self.uncertain
-                .extend(scope.symbols.iter().cloned().map(|symbol| {
-                    (
-                        symbol,
-                        Uncertain {
-                            epoch: self.epoch,
-                            command: None,
-                        },
-                    )
-                }));
+            self.uncertain.extend(
+                scope
+                    .symbols
+                    .iter()
+                    .cloned()
+                    .map(|symbol| (symbol, self.epoch)),
+            );
             marked.clone_from(&scope.symbols);
             if scope.symbols.is_empty() {
-                self.uncertain.insert(
-                    String::new(),
-                    Uncertain {
-                        epoch: self.epoch,
-                        command: None,
-                    },
-                );
+                self.uncertain.insert(String::new(), self.epoch);
                 marked.push(String::new());
             }
             for (_, symbol, failed, _) in &mut self.waiting {
@@ -535,48 +532,27 @@ impl OrderLocks {
     /// them through `reconciled`: an absent-order answer proved the order is not
     /// open, not that it was cancelled.
     pub fn fence(&mut self, symbols: Option<&[String]>) {
-        self.fence_owned(symbols, None);
-    }
-
-    fn fence_owned(&mut self, symbols: Option<&[String]>, command: Option<CommandId>) {
         self.epoch = self.epoch.saturating_add(1);
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
-                    let command = command.filter(|command| {
-                        self.uncertain.get(symbol).is_none_or(|fence| {
-                            fence.epoch == self.epoch && fence.command == Some(*command)
-                        })
-                    });
-                    self.uncertain.insert(
-                        symbol.clone(),
-                        Uncertain {
-                            epoch: self.epoch,
-                            command,
-                        },
-                    );
+                    self.uncertain.insert(symbol.clone(), self.epoch);
                 }
             }
             None => {
-                self.uncertain.insert(
-                    String::new(),
-                    Uncertain {
-                        epoch: self.epoch,
-                        command: None,
-                    },
-                );
+                self.uncertain.insert(String::new(), self.epoch);
             }
         }
     }
 
     /// A fresh single-order read proves this command, never a coalesced fence.
+    #[cfg(feature = "order-command-proofs")]
     pub fn reconciled_command(&mut self, command: CommandId, symbol: &str, token: u64) {
         if !symbol.is_empty()
             && token != u64::MAX
-            && self
-                .uncertain
-                .get(symbol)
-                .is_some_and(|fence| fence.command == Some(command) && fence.epoch <= token)
+            && self.uncertain.get(symbol).is_some_and(|epoch| {
+                *epoch <= token && self.uncertain_commands.contains(&(*epoch, command))
+            })
         {
             self.uncertain.remove(symbol);
         }
@@ -694,7 +670,7 @@ impl OrderLocks {
     pub fn uncertain_epochs(&self) -> impl Iterator<Item = (&str, u64)> {
         self.uncertain
             .iter()
-            .map(|(symbol, fence)| (symbol.as_str(), fence.epoch))
+            .map(|(symbol, epoch)| (symbol.as_str(), *epoch))
     }
 
     /// A whole-account read cleared every fence up to `token` but `unproven`
@@ -736,18 +712,18 @@ impl OrderLocks {
             if self
                 .uncertain
                 .get(symbol)
-                .is_some_and(|fence| fence.epoch <= token)
+                .is_some_and(|epoch| *epoch <= token)
             {
                 self.uncertain.remove(symbol);
             }
         } else {
-            self.uncertain.retain(|_, fence| fence.epoch > token);
+            self.uncertain.retain(|_, epoch| *epoch > token);
         }
     }
 }
 
-#[cfg(test)]
-mod managed_tests {
+#[cfg(all(test, feature = "order-command-proofs"))]
+mod command_proof_tests {
     use super::*;
 
     fn admit_amend(locks: &mut OrderLocks, command: CommandId, symbol: &str) {
@@ -848,6 +824,11 @@ mod managed_tests {
         locks.reconciled_command(1, "BTCUSDT", locks.token());
         assert!(!locks.uncertain("BTCUSDT"));
     }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
 
     /// A rejected row naming no market could be any uncertain write: the read's
     /// coverage says so with "", and no fence clears from that read.
