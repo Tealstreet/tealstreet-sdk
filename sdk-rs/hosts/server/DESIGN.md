@@ -1649,3 +1649,37 @@ evicted first, and tracked evidence over half that budget is dropped and marks
 its jobs incomplete. A completion confirming the measured quantity keeps its average.
 
 Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.
+
+### Owner algo observations (TEAL-340)
+
+`POST /proof/live-activity/algos {userId}` uses the same Access verifier and
+returns `{status:"algos",accounts,observedAt,ownerEpoch}` or `unavailable`, with
+`Cache-Control: no-store`. It observes only existing private DELEGATED accounts
+under the complete owner ID. It never joins, restores, holds, parks or renews
+retention, and never dispatches a trading command.
+
+Each account result has its canonical `accountId`, `exchange`, display
+`accountName`, up to two `algos` in job-ID order and its full active `total`.
+Rows carry job/type/market/side/status, nullable measured fills and average,
+target and market-step display precision; EXEC additionally carries measured
+step progress. Idle TWAPs never started and terminal rows are omitted. A late
+EXEC progress event cannot revive a terminal row. Quiet active rows are retained;
+evicting any active snapshot makes complete membership unavailable.
+
+All host observations are queued together under one one-second deadline. Each
+host reads its current chaser/TWAP membership and its event-owned EXEC snapshots,
+without publishing or extending account lifetime. Account membership and every
+candidate's signing generation must remain unchanged across the observation,
+including COSIGNED candidates that could become DELEGATED. Router lease fencing
+or a lease revision change refuses the result. `observedAt` is the request's
+initial wall-clock millisecond timestamp; price reads cannot renew it.
+
+At most 64 owner accounts and 64 KiB of encoded response are allowed. Any failed
+host, invalid active row, missing market precision, poisoned lock, changed
+membership/mode/lease or timeout answers `unavailable`, never a partial empty
+list. `ownerEpoch` is the observed router lease epoch, nullable when none exists;
+it is source metadata and grants no authority. The NX router companion must
+reconcile every possible owner, validate this explicit shape, and deduplicate
+canonical accounts by source epoch without guessing between conflicting copies.
+This is the engine prerequisite for the single price activity's bounded algo
+rows; the legacy per-job proof route remains available during native migration.

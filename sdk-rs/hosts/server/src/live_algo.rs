@@ -147,6 +147,7 @@ impl JobOrders {
 pub(crate) struct Activities {
     /// The algo host stopped: only a completion event may change a row's outcome now.
     stopped: bool,
+    incomplete_membership: bool,
     rows: HashMap<String, Value>,
     completions: HashMap<String, (&'static str, Value)>,
     /// Jobs a typed unknown order outcome halted; a later snapshot never revives them.
@@ -200,6 +201,13 @@ impl Activities {
         };
         if op == "algo:activity" && value["algoType"] == "exec" {
             if let Some(id) = value["jobId"].as_str() {
+                if self
+                    .rows
+                    .get(id)
+                    .is_some_and(|old| settled(old) || ended(old) && !ended(&value))
+                {
+                    return;
+                }
                 self.rows.insert(id.into(), value);
             }
             return;
@@ -311,9 +319,10 @@ impl Activities {
     pub fn update(&mut self, chasers: Value, twaps: Value, orders: &[Order]) -> Vec<Value> {
         let now = crate::accounts::now_ms();
         self.rows.retain(|_, row| {
-            row["updatedAt"]
-                .as_f64()
-                .is_some_and(|at| (now as f64) - at < 8.0 * 3_600_000.0)
+            !ended(row)
+                || row["updatedAt"]
+                    .as_f64()
+                    .is_some_and(|at| (now as f64) - at < 8.0 * 3_600_000.0)
         });
         let listed = self.merge(chasers, twaps, now);
         for (id, row) in &mut self.rows {
@@ -538,7 +547,9 @@ impl Activities {
                 .collect();
             by_time.sort_by(|a, b| a.1.total_cmp(&b.1));
             for (id, _) in by_time.into_iter().take(self.rows.len() - 512) {
-                self.rows.remove(&id);
+                if let Some(row) = self.rows.remove(&id) {
+                    self.incomplete_membership |= !ended(&row);
+                }
             }
         }
         if self.completions.len() > 512 {
@@ -555,6 +566,19 @@ impl Activities {
             .filter(|row| row["algoType"] == "exec" && !ended(row))
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn active_rows(&self) -> Option<Vec<Value>> {
+        if self.stopped || self.incomplete_membership {
+            return None;
+        }
+        Some(
+            self.rows
+                .values()
+                .filter(|row| !ended(row))
+                .cloned()
+                .collect(),
+        )
     }
 
     pub fn read(&self, id: &str, symbol: &str, kind: &str) -> Value {

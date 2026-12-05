@@ -126,6 +126,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(live_activity_position).with_state(proof.clone()),
         )
         .route(
+            "/proof/live-activity/algos",
+            post(live_activity_algos)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -432,6 +438,38 @@ struct LivePositionRequest {
     exchange: String,
     account_name: String,
     symbol: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveAlgosRequest {
+    user_id: String,
+}
+
+async fn live_activity_algos(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LiveAlgosRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.user_id.is_empty()
+        || request.user_id.len() > 512
+        || request.user_id.chars().any(char::is_control)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let answer = crate::live_algos::read(proof.registry.clone(), request.user_id).await;
+    let mut response = axum::Json(answer).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// How long the account's engine thread may take to answer the read.
@@ -1592,6 +1630,80 @@ mod tests {
                     assert_eq!(notices, expected, "{user}");
                     socket.close(None).await.unwrap();
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn live_activity_box_proof_returns_running_algo_with_exact_identity() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, _inbox) = crate::accounts::tests::held_account_with(
+                    Some(safe_cex_remote_signer::SignerLink::new(
+                        7,
+                        Arc::new(|_| true),
+                    )),
+                    String::new(),
+                );
+                crate::accounts::testing::register(&registry, &account);
+                account.running.algo_snapshots.lock().unwrap().update(
+                    json!([{"id":"running-chaser","symbol":"BTCUSDT","side":"buy","size":0.04}]),
+                    json!([]),
+                    &[],
+                );
+                let proof = Arc::new(Proof {
+                    registry,
+                    verifier: Arc::new(crate::access::tests::verifier().await),
+                    limiter: crate::access::Limiter::default(),
+                    heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+                    idle_release_ttl: Duration::from_millis(
+                        crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                    ),
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!(
+                    "http://{}/proof/live-activity/position",
+                    listener.local_addr().unwrap()
+                );
+                let route = Router::new().route(
+                    "/proof/live-activity/position",
+                    post(live_activity_position).with_state(proof),
+                );
+                let server = tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        route.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let client = reqwest::Client::new();
+                let body = json!({"userId":"u","exchange":"bitget","accountName":"acct",
+                    "symbol":"BTCUSDT","kind":"algo","jobId":"running-chaser","algoType":"chaser"});
+                assert_eq!(
+                    client.post(&url).json(&body).send().await.unwrap().status(),
+                    StatusCode::FORBIDDEN
+                );
+                let response = client
+                    .post(&url)
+                    .header(
+                        "cf-access-jwt-assertion",
+                        crate::access::tests::token(json!({}), "test"),
+                    )
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let answer: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(answer["status"], "algo", "{answer}");
+                assert_eq!(answer["algo"]["jobId"], body["jobId"]);
+                assert_eq!(answer["algo"]["algoType"], body["algoType"]);
+                assert_eq!(answer["algo"]["symbol"], body["symbol"]);
+                assert_eq!(answer["algo"]["status"], "running");
+                server.abort();
             })
             .await;
     }

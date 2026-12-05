@@ -1232,6 +1232,22 @@ pub struct Registry {
         HashMap<(String, String), Arc<safe_cex_crypto::admission::identity::Projection>>,
 }
 
+pub(crate) struct LiveAlgoAccounts {
+    pub accounts: Vec<Arc<Account>>,
+    membership: u64,
+    candidates: Vec<(Arc<Account>, u64)>,
+}
+
+impl LiveAlgoAccounts {
+    pub fn unchanged(&self, registry: &Registry) -> bool {
+        !registry.stopping.load(Ordering::Acquire)
+            && self.membership == registry.accounts.version()
+            && self.candidates.iter().all(|(account, signing)| {
+                *signing == account.signing.label_version() && account.running.io_allowed()
+            })
+    }
+}
+
 /// A chart's forced reset repairs its upstream stream at most this often per account and topic.
 pub const REPAIR_EVERY: Duration = Duration::from_secs(30);
 
@@ -3721,6 +3737,47 @@ impl Registry {
         label: &str,
     ) -> Option<Arc<Account>> {
         self.scan_live_label(user, venue, label, true, |_, _| {})
+    }
+
+    pub(crate) fn live_algo_accounts(&self, user: &str) -> Option<LiveAlgoAccounts> {
+        let membership = self.accounts.version();
+        if !membership.is_multiple_of(2) || self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        let candidates: Vec<_> = self
+            .accounts
+            .lock()
+            .ok()?
+            .values()
+            .filter(|account| account.user == user && !account.public_only)
+            .cloned()
+            .collect();
+        if candidates.len() > 64 {
+            return None;
+        }
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|account| {
+                let signing = account.signing.label_version();
+                (account, signing)
+            })
+            .collect();
+        let mut accounts = Vec::new();
+        for (account, signing) in &candidates {
+            if !signing.is_multiple_of(2) {
+                return None;
+            }
+            if account.signing.live_activity_delegated()? {
+                accounts.push(account.clone());
+            }
+        }
+        accounts.sort_by(|a, b| (&a.venue, a.registry_name()).cmp(&(&b.venue, b.registry_name())));
+        let snapshot = LiveAlgoAccounts {
+            accounts,
+            membership,
+            candidates,
+        };
+        snapshot.unchanged(self).then_some(snapshot)
     }
 
     fn scan_live_label(
