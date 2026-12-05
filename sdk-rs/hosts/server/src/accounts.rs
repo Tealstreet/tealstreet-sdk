@@ -3882,13 +3882,11 @@ impl Registry {
                 if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
                     continue;
                 }
-                if account.delegated().is_some() {
-                    if holders.disposed {
-                        // Stopped accounts keep live holders only for their final notices.
-                        drop(holders);
-                        self.release(&account, holder, Disposal::SocketClosed);
-                        continue;
-                    }
+                if account.delegated().is_some() && holders.disposed {
+                    // Stopped accounts keep live holders only for their final notices.
+                    drop(holders);
+                    self.release(&account, holder, Disposal::SocketClosed);
+                    continue;
                 }
                 holders.remove(holder);
                 if let Some(mut labels) = holders.labels.remove(&holder) {
