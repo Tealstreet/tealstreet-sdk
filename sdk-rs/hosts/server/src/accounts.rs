@@ -3517,7 +3517,9 @@ impl Registry {
         };
         let cause = match disposal {
             Disposal::NoBrowser => DisposalCause::ResumeExpired,
-            Disposal::PageDisposed | Disposal::Orphaned => DisposalCause::Removed,
+            Disposal::PageDisposed | Disposal::Orphaned | Disposal::ModeReleased => {
+                DisposalCause::Removed
+            }
             Disposal::PublicData | Disposal::SettingsChanged | Disposal::Replaced => {
                 DisposalCause::Replaced
             }

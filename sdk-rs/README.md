@@ -41,7 +41,7 @@ The hosted server's `op:error` keeps `data[0]` as `"account stopped"` and adds
 `data[1].reason`: `resume-expired`, `removed`, `replaced`, `crashed` or `unknown`.
 The actor's first recorded disposal owns the reason, so later cleanup cannot
 relabel it. Resume grace expiry records `resume-expired`; page removal/orphaning
-records `removed`; settings/public-data rebuilds and concurrent replacement
+and explicit DELEGATED release record `removed`; settings/public-data rebuilds and concurrent replacement
 record `replaced`; repeated signer failures and unexpected actor termination
 record `crashed`. An absent or unclassified cause records `unknown`.
 

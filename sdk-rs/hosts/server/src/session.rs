@@ -5000,6 +5000,7 @@ mod tests {
                     (Disposal::NoBrowser, "resume-expired"),
                     (Disposal::PageDisposed, "removed"),
                     (Disposal::Orphaned, "removed"),
+                    (Disposal::ModeReleased, "removed"),
                     (Disposal::SettingsChanged, "replaced"),
                     (Disposal::PublicData, "replaced"),
                     (Disposal::Replaced, "replaced"),
