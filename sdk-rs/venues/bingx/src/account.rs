@@ -7,7 +7,6 @@ mod open_order;
 use crate::Pending;
 use crate::account_wire::*;
 use crate::sign::{Credentials, Params};
-use crate::wire::Str;
 pub use metadata::{Leg as MetadataLeg, fail as fail_metadata_plan};
 use safe_cex_engine::Level;
 use safe_cex_engine::credential_selection::{PrimaryReason, Slots};
@@ -1207,6 +1206,15 @@ impl Account {
                 issues,
                 ..
             } => {
+                if let Some(evidence) = open_order::protection_evidence(item)
+                    && evidence.linked
+                {
+                    self.protection_evidence
+                        .insert(evidence.id.into_owned(), true);
+                    for parent in evidence.parents {
+                        self.protection_evidence.insert(parent, true);
+                    }
+                }
                 let open_order::Parsed {
                     order,
                     metadata: meta,
@@ -1721,6 +1729,28 @@ impl Account {
         if text == "Pong" {
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct Row<'a> {
+            #[serde(borrow)]
+            o: &'a serde_json::value::RawValue,
+        }
+        let evidence = text
+            .contains("TRADE_UPDATE")
+            .then(|| {
+                serde_json::from_str::<Row<'_>>(text)
+                    .ok()
+                    .and_then(|row| open_order::protection_evidence(row.o.get()))
+            })
+            .flatten();
+        if let Some(evidence) = evidence.as_ref()
+            && evidence.linked
+        {
+            self.protection_evidence
+                .insert(evidence.id.to_string(), true);
+            for parent in &evidence.parents {
+                self.protection_evidence.insert(parent.clone(), true);
+            }
+        }
         let Ok(event) = serde_json::from_str::<UserEvent<'_>>(text) else {
             #[derive(serde::Deserialize)]
             struct Kind<'a> {
@@ -1735,37 +1765,12 @@ impl Account {
             // An order event we cannot read may be a fill: only a fresh read shows what changed.
             if text.contains("TRADE_UPDATE") {
                 self.bump_orders(cx.store);
-                #[derive(serde::Deserialize)]
-                struct Identity<'a> {
-                    #[serde(
-                        borrow,
-                        rename = "orderId",
-                        alias = "i",
-                        alias = "orderID",
-                        deserialize_with = "identifier"
-                    )]
-                    id: Str<'a>,
-                    #[serde(default, borrow, rename = "parentOrderId", alias = "li")]
-                    parent: Option<Str<'a>>,
-                    #[serde(default, borrow, rename = "groupId")]
-                    group: Option<Str<'a>>,
-                }
-                #[derive(serde::Deserialize)]
-                struct Row<'a> {
-                    #[serde(borrow)]
-                    o: Identity<'a>,
-                }
-                if let Ok(row) = serde_json::from_str::<Row<'_>>(text) {
-                    let linked = row.o.parent.as_deref().filter(|id| !id.is_empty());
-                    self.protection_evidence.insert(
-                        row.o.id.to_string(),
-                        linked.is_some() || row.o.group.as_deref().is_some_and(|id| !id.is_empty()),
-                    );
-                    if let Some(parent) = linked {
-                        self.protection_evidence.insert(parent.to_owned(), true);
-                    }
-                    if self.terminal_orders.contains_key(row.o.id.as_ref()) {
-                        self.terminal_evidence.push(row.o.id.to_string());
+                if let Some(evidence) = evidence {
+                    self.protection_evidence
+                        .entry(evidence.id.to_string())
+                        .or_insert(false);
+                    if self.terminal_orders.contains_key(evidence.id.as_ref()) {
+                        self.terminal_evidence.push(evidence.id.into_owned());
                     }
                 } else {
                     for order in cx.store.orders() {

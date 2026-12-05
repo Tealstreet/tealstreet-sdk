@@ -5545,7 +5545,7 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
 
 #[test]
 fn malformed_stream_linkage_survives_fresh_rest_omission_before_replacement() {
-    for field in ["li", "parentOrderId", "groupId"] {
+    for field in ["li", "parentOrderId", "groupId", "takeProfit", "stopLoss"] {
         for malformed in [false, true] {
             let mut h = Harness::ready();
             h.poll_late(26000.0);
@@ -5554,7 +5554,11 @@ fn malformed_stream_linkage_survives_fresh_rest_omission_before_replacement() {
                 "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
                 "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
             }});
-            row["o"][field] = "native-link".into();
+            row["o"][field] = if matches!(field, "takeProfit" | "stopLoss") {
+                serde_json::json!({"stopPrice":58000})
+            } else {
+                "native-link".into()
+            };
             if malformed {
                 row["o"]["z"] = "not-a-number".into();
             }
@@ -5607,6 +5611,149 @@ fn malformed_group_links_survive_terminal_retirement_and_suppressed_replay() {
                 .windows(ORDER_ID.len())
                 .any(|bytes| bytes == ORDER_ID.as_bytes()),
             "{status}: terminal unknown cleanup erased a positive native group fence"
+        );
+    }
+}
+
+#[test]
+fn readable_rest_protection_survives_degraded_rows_and_fresh_omission() {
+    for field in ["groupId", "takeProfit", "stopLoss", "parentOrderId", "li"] {
+        for malformed in ["", "executedQty", "origQty", "attachment-peer"] {
+            if malformed == "attachment-peer" && !matches!(field, "takeProfit" | "stopLoss") {
+                continue;
+            }
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            let row = &mut orders["data"]["orders"][0];
+            row[field] = if matches!(field, "takeProfit" | "stopLoss") {
+                serde_json::json!({"stopPrice":58000})
+            } else {
+                "native-link".into()
+            };
+            if malformed == "attachment-peer" {
+                row[field]["quantity"] = "not-a-number".into();
+            } else if !malformed.is_empty() {
+                row[malformed] = "not-a-number".into();
+            }
+            let mut h = Harness::ready_with_orders(&orders.to_string());
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, OPEN);
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|request| request.method == Method::Get),
+                "{field}/{malformed}: fresh omission erased readable positive protection"
+            );
+            assert!(
+                h.failures.iter().any(|(id, error)| *id == 89
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("linked")),
+                "{field}/{malformed}: {:?}",
+                h.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn rest_positive_protection_is_retained_even_when_the_financial_row_is_suppressed() {
+    use safe_cex_engine::Venue;
+    for field in ["groupId", "takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+        let row = &mut orders["data"]["orders"][0];
+        row[field] = if field == "groupId" {
+            "native-group".into()
+        } else {
+            serde_json::json!({"stopPrice":58000})
+        };
+        row["executedQty"] = "not-a-number".into();
+        h.poll_late(26000.0);
+        h.respond(ORDERS, 200, &orders.to_string());
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert!(
+            state
+                .windows(ORDER_ID.len())
+                .any(|bytes| bytes == ORDER_ID.as_bytes()),
+            "{field}: financial suppression erased readable positive protection"
+        );
+    }
+}
+
+#[test]
+fn streamed_rest_protection_is_published_before_snapshot_completion() {
+    use safe_cex_engine::Venue;
+    for field in ["groupId", "takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.poll_late(26000.0);
+        let read = h.take(ORDERS);
+        let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+        let row = &mut orders["data"]["orders"][0];
+        row["orderId"] = "9012".into();
+        row[field] = if field == "groupId" {
+            "native-group".into()
+        } else {
+            serde_json::json!({"stopPrice":58000})
+        };
+        row["executedQty"] = "not-a-number".into();
+        let body = orders.to_string();
+        h.event(Event::HttpStart {
+            request: read.id,
+            status: 200,
+            headers: "",
+        });
+        h.event(Event::HttpChunk {
+            request: read.id,
+            data: body.as_bytes(),
+        });
+        assert!(
+            h.engine.store().order("9012").is_none(),
+            "financial snapshot is still pending"
+        );
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert!(
+            state.windows(4).any(|bytes| bytes == b"9012"),
+            "{field}: known protection must reach write guards before HttpEnd"
+        );
+        h.event(Event::HttpEnd { request: read.id });
+    }
+}
+
+#[test]
+fn stream_attached_price_survives_an_unreadable_peer_field() {
+    for field in ["takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.poll_late(26000.0);
+        let stale = h.take(ORDERS);
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":26001,"o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+            "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+        }});
+        row["o"][field] = serde_json::json!({"stopPrice":58000,"quantity":"not-a-number"});
+        h.message(&row.to_string());
+        h.reply(stale.id, 200, OPEN);
+        h.respond(ORDERS, 200, OPEN);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        assert!(
+            h.requests
+                .iter()
+                .all(|request| request.method == Method::Get),
+            "{field}: unreadable peer erased a readable positive attachment price"
         );
     }
 }

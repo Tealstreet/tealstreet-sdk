@@ -12,6 +12,14 @@ use std::{collections::HashMap, fmt};
 
 #[derive(Default)]
 struct Fields<'a>(HashMap<&'a str, &'a RawValue>);
+
+#[derive(Deserialize)]
+struct Id<'a>(#[serde(borrow, deserialize_with = "identifier")] crate::wire::Str<'a>);
+
+#[derive(Deserialize)]
+struct Qty(
+    #[serde(deserialize_with = "safe_cex_engine::de::optional_number_or_blank")] Option<f64>,
+);
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Object;
@@ -100,6 +108,61 @@ fn decode(fields: &HashMap<&str, &RawValue>, cx: &Cx<'_, crate::Pending>) -> Opt
     map_order(&native, cx)
 }
 
+pub struct ProtectionEvidence<'a> {
+    pub id: crate::wire::Str<'a>,
+    pub parents: Vec<String>,
+    pub linked: bool,
+}
+
+pub fn protection_evidence(item: &str) -> Option<ProtectionEvidence<'_>> {
+    let fields = serde_json::from_str::<Fields<'_>>(item).ok()?;
+    let mut identity = None;
+    for key in ["orderId", "orderID", "i"] {
+        if let Some(raw) = fields.0.get(key) {
+            let Id(id) = serde_json::from_str::<Id<'_>>(raw.get()).ok()?;
+            if !id.is_empty() {
+                if identity.as_ref().is_some_and(|old| old != &id) {
+                    return None;
+                }
+                identity = Some(id);
+            }
+        }
+    }
+    let identity = identity?;
+    let read_id = |key| {
+        fields
+            .0
+            .get(key)
+            .and_then(|raw| serde_json::from_str::<Id<'_>>(raw.get()).ok())
+            .map(|Id(id)| id)
+            .filter(|id| !id.is_empty())
+    };
+    let parents: Vec<String> = ["parentOrderId", "li"]
+        .into_iter()
+        .filter_map(read_id)
+        .map(|id| id.into_owned())
+        .collect();
+    let attached = ["takeProfit", "stopLoss"].into_iter().any(|key| {
+        fields
+            .0
+            .get(key)
+            .and_then(|raw| serde_json::from_str::<Fields<'_>>(raw.get()).ok())
+            .is_some_and(|leg| {
+                ["stopPrice", "price", "quantity"].into_iter().any(|key| {
+                    leg.0.get(key).is_some_and(|raw| {
+                        serde_json::from_str::<Qty>(raw.get())
+                            .is_ok_and(|Qty(value)| value.is_some_and(|value| value > 0.0))
+                    })
+                })
+            })
+    });
+    Some(ProtectionEvidence {
+        id: identity,
+        linked: !parents.is_empty() || read_id("groupId").is_some() || attached,
+        parents,
+    })
+}
+
 pub fn parse(item: &str, cx: &Cx<'_, crate::Pending>) -> Result<Parsed, Vec<&'static str>> {
     if let Ok(native) = serde_json::from_str::<NativeOrder<'_>>(item)
         && let Some(order) = map_order(&native, cx)
@@ -112,12 +175,6 @@ pub fn parse(item: &str, cx: &Cx<'_, crate::Pending>) -> Result<Parsed, Vec<&'st
         });
     }
     let fields: Fields<'_> = serde_json::from_str(item).map_err(|_| vec!["row"])?;
-    #[derive(Deserialize)]
-    struct Id<'a>(#[serde(borrow, deserialize_with = "identifier")] crate::wire::Str<'a>);
-    #[derive(Deserialize)]
-    struct Qty(
-        #[serde(deserialize_with = "safe_cex_engine::de::optional_number_or_blank")] Option<f64>,
-    );
     #[derive(Deserialize)]
     struct Bool(#[serde(deserialize_with = "boolean")] bool);
     let mut bad = Vec::new();

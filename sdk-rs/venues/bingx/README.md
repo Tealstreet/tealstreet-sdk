@@ -19,6 +19,8 @@ uses `li` for a TP/SL child's parent order ID; REST uses `parentOrderId`.
 Both names retain the full string identity. Observed parent/group links and
 attached TP/SL fence replacement of the child and its parent for the session.
 Incomplete stream rows still record positive linkage before financial mapping.
+REST rows likewise retain readable links and TP/SL prices before display recovery,
+snapshot admission or terminal suppression; they grant no amendment authority.
 Missing stream reduce-only and close-position flags retain observed values.
 
 The stream omits REST attachment metadata. Its absence is unknown, so a price

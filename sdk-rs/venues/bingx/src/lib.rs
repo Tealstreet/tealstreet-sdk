@@ -1107,7 +1107,10 @@ impl Venue for Bingx {
                 }
                 self.on_item(cx, &mut signed.inner, item);
             }
-            Pending::Account(request) => self.account.on_item(cx, request, item),
+            Pending::Account(request) => {
+                self.account.on_item(cx, request, item);
+                self.observe_orders(cx);
+            }
             Pending::Trade(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
             Pending::PriceBand(_) => {}
