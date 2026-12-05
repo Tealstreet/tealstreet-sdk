@@ -695,7 +695,7 @@ impl OwnPlacements {
                     if now < *expiry
                         && let Some(index) = expected
                             .iter()
-                            .rposition(|p| now < p.expiry && p.leg.matches(row))
+                            .position(|p| now < p.expiry && p.leg.matches(row))
                     {
                         for prior in (0..=index).rev() {
                             if leg_kind(&expected[prior].leg.name) == leg_kind(&row.name)
@@ -862,6 +862,7 @@ impl OwnPlacements {
             .cloned()
             .collect();
         let now = Instant::now();
+        let mut confirmed: HashMap<Key, Vec<LegPrice>> = HashMap::new();
         for key in settled {
             let Some((mut pending, expiry)) = self.provisional.remove(&key) else {
                 continue;
@@ -871,9 +872,14 @@ impl OwnPlacements {
             // login's leg in flight. Only an order joinable at dispatch was joined.
             let sent = join_prices(kinds, &key.0);
             if named.contains(&key.1) && joinable.contains(&key.1) {
-                pending
-                    .changes
-                    .retain(|row| !sent.iter().any(|price| price.matches(row)));
+                pending.changes.retain(|row| {
+                    if sent.iter().any(|price| price.matches(row)) {
+                        confirmed.entry(key.clone()).or_default().push(row.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
             if !pending.changes.is_empty() && deferred.contains(&key) {
                 self.provisional.insert(key, (pending, expiry));
@@ -888,10 +894,29 @@ impl OwnPlacements {
         for id in named.into_iter().filter(|id| joinable.contains(id)) {
             let key = (symbol.clone(), id);
             let mut prices = join_prices(kinds, symbol);
+            let proven = confirmed.get(&key).map(Vec::as_slice).unwrap_or_default();
+            // A proven row-first edit supersedes earlier ack-first expectations.
+            if let Some((expected, _)) = self.own_joins.get_mut(&key) {
+                expected.retain(|price| {
+                    now < price.expiry
+                        && !proven.iter().any(|row| {
+                            leg_kind(&price.leg.name) == leg_kind(&row.name)
+                                && price.leg.side == row.side
+                        })
+                });
+            }
+            let outstanding = self
+                .own_joins
+                .get(&key)
+                .is_some_and(|(expected, expiry)| now < *expiry && !expected.is_empty());
+            // A matching current price can belong to an earlier ack while
+            // intervening own edits still await rows. Keep repeated expectations.
             prices.retain(|price| {
-                !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
-                    now < *expiry && rows.iter().any(|row| price.matches(row))
-                })
+                !proven.iter().any(|row| price.matches(row))
+                    && (outstanding
+                        || !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
+                            now < *expiry && rows.iter().any(|row| price.matches(row))
+                        }))
             });
             if !self.joint.contains_key(&key) && !prices.is_empty() {
                 let mut expected = self
@@ -900,9 +925,7 @@ impl OwnPlacements {
                     .filter(|(_, expiry)| now < *expiry)
                     .map(|(expected, _)| expected)
                     .unwrap_or_default();
-                expected.retain(|price| {
-                    now < price.expiry && !prices.iter().any(|p| p.matches(&price.leg))
-                });
+                expected.retain(|price| now < price.expiry);
                 expected.extend(prices.into_iter().map(|leg| ExpectedPrice {
                     leg,
                     expiry: now + OWN_JOIN_WINDOW,
@@ -1628,6 +1651,72 @@ mod tests {
         placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
         placements.link(BTC, "foreign", &["77".into()]);
         assert!(!placements.placed(BTC, "foreign"));
+    }
+
+    #[test]
+    fn a_row_first_newer_amend_consumes_the_older_ack_first_expectation() {
+        let mut placements = OwnPlacements::default();
+        let original = priced("77_tp", 44000.0);
+        placements.record(BTC, "77");
+        placements.observe_legs(&[original.clone()], |_| false);
+        let joinable = placements.joinable(&[BTC.into()]);
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""77_tp""#),
+            &joinable,
+            Some(&amend_leg_kinds(&original, Some(45000.0))),
+            &[],
+        );
+        placements.observe_legs(&[priced("77_tp", 46000.0)], |_| true);
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""77_tp""#),
+            &joinable,
+            Some(&amend_leg_kinds(&original, Some(46000.0))),
+            &[],
+        );
+        placements.link(BTC, "own", &["77".into()]);
+        assert!(placements.placed(BTC, "own"));
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| false);
+        placements.link(BTC, "foreign", &["77".into()]);
+        assert!(!placements.placed(BTC, "foreign"));
+    }
+
+    #[test]
+    fn repeated_ack_first_prices_preserve_each_own_transition() {
+        for first_row_before_last_ack in [false, true] {
+            let mut placements = OwnPlacements::default();
+            let original = priced("77_tp", 44000.0);
+            placements.record(BTC, "77");
+            placements.observe_legs(&[original.clone()], |_| false);
+            let joinable = placements.joinable(&[BTC.into()]);
+            for (index, price) in [45000.0, 46000.0, 45000.0].into_iter().enumerate() {
+                if first_row_before_last_ack && index == 2 {
+                    placements.observe_legs(&[priced("77_tp", 45000.0)], |_| true);
+                }
+                placements.settle(
+                    &[BTC.into()],
+                    Some(r#""77_tp""#),
+                    &joinable,
+                    Some(&amend_leg_kinds(&original, Some(price))),
+                    &[],
+                );
+            }
+            let prices: &[f64] = if first_row_before_last_ack {
+                &[46000.0, 45000.0]
+            } else {
+                &[45000.0, 46000.0, 45000.0]
+            };
+            for (index, price) in prices.iter().enumerate() {
+                placements.observe_legs(&[priced("77_tp", *price)], |_| false);
+                let child = format!("own-{index}");
+                placements.link(BTC, &child, &["77".into()]);
+                assert!(
+                    placements.placed(BTC, &child),
+                    "first_row_before_last_ack={first_row_before_last_ack}, price={price}"
+                );
+            }
+        }
     }
 
     #[test]
