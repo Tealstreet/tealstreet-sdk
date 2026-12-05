@@ -80,6 +80,10 @@ products, so orders are filtered by category and positions by margin coin and
 known market. Combined standalone TP/SL strategies use separate leg identities
 which resolve to their shared native strategy ID.
 
+UTA order WebSocket pushes spell preset prices `takeprofit` / `stoploss`, while
+REST uses `takeProfit` / `stopLoss`. Both spellings build the same preset tree,
+so an entry amend preserves its TP/SL before the next REST refresh.
+
 - [UTA fill channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Fill-Channel)
 - [UTA order channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Order-Channel)
 - [UTA strategy orders](https://www.bitget.com/legacy-docs/uta/websocket/private/Strategy-Order-Channel)
