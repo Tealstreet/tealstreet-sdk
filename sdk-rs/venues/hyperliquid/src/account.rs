@@ -3244,7 +3244,9 @@ impl Hyperliquid {
                 order.kind = record.order.kind;
                 order.price = record.order.price;
             }
-            order.reduce_only = row.reduce_only.unwrap_or(record.order.reduce_only);
+            if row.reduce_only.is_none() && cx.store.order(&id).is_none() {
+                order.reduce_only = record.order.reduce_only;
+            }
             order.time_in_force = order.time_in_force.or(record.order.time_in_force);
             self.account
                 .preplacements

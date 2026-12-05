@@ -34,6 +34,49 @@ function rig(prepareHttp) {
   return { host, events, timers, at(value) { now = value; }, wait(value) { until = value; } };
 }
 
+test('a write disconnected before claim is preparation failure; loss after handoff is httpFailed', async () => {
+  for (const beforeSend of [true, false]) {
+    let sent = 0;
+    const disconnect = Object.assign(new Error('TradeTunnel connection lost, reconnecting...'), {
+      name: 'TradeTunnelError', originalError: 'TradeTunnel connection lost, reconnecting...',
+    });
+    const r = rig(() => ({ bind: () => ({
+      ready() { if (beforeSend) throw new HttpPreparationError('stale'); return true; },
+      dispatch() { sent++; return Promise.reject(disconnect); },
+    }) }));
+    const losses = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(sent, beforeSend ? 0 : 1);
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, beforeSend ? 0 : 1);
+    assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), beforeSend ? [['failed', token, 'stale']] : []);
+    assert.deepEqual(losses, beforeSend ? [] : ['HTTP transport request failed (cause: disconnect)']);
+    r.host.dispose();
+  }
+});
+
+test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
+  const r = rig(() => { assert.fail('no transport needed'); });
+  let command;
+  r.host.engine.command = (json) => {
+    command = JSON.parse(json).command;
+    return JSON.stringify([{ op: 'done', command, error: 'unconfirmed',
+      detail: { message: 'unconfirmed', outcome: 'unknown', kind: 'network' } }]);
+  };
+  const seen = [];
+  r.host.handlers.onEvent = (event) => seen.push(event);
+  const failure = await r.host.command({ op: 'amendOrder', id: '12', price: 101 }).catch((error) => error);
+  assert.equal(failure.outcome, 'unknown');
+  assert.equal(failure.commandId, command);
+  assert.equal(r.host.commands.has(command), false);
+  const event = { level: 'info', code: 'order.amend_reconciled', message: 'confirmed',
+    fields: { command, orderId: '12', symbol: 'BTCUSDT', phase: 'reconciliation', outcome: 'applied' } };
+  r.host.execute({ op: 'event', ...event });
+  assert.deepEqual(seen, [event]);
+  assert.equal(failure.outcome, 'unknown');
+  r.host.dispose();
+});
+
 test('command owner fence follows native ownership without timing attribution, including caller timeout', async () => {
   for (const expired of [false, true]) {
     let owner = 'A', command;

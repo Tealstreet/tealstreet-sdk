@@ -252,3 +252,106 @@ fn unrelated_noncanonical_and_post_login_refusals_do_not_sample_the_clock() {
     h.private_message(EXPIRED);
     assert!(h.requests.iter().all(|r| !r.url.contains(TIME)));
 }
+
+fn auth_refusals(h: &Harness) -> Vec<&safe_cex_engine::log::LogEvent> {
+    h.events
+        .iter()
+        .filter(|event| event.code == safe_cex_engine::log::code::AUTH_REJECTED)
+        .collect()
+}
+
+fn venue_code(event: &safe_cex_engine::log::LogEvent) -> Option<&safe_cex_engine::log::Value> {
+    event
+        .fields
+        .iter()
+        .find(|(name, _)| *name == "venueCode")
+        .map(|(_, value)| value)
+}
+
+fn assert_refused_with(h: &Harness, code: &str) {
+    let refusals = auth_refusals(h);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].level, safe_cex_engine::Level::Error);
+    assert_eq!(
+        venue_code(refusals[0]),
+        Some(&safe_cex_engine::log::Value::from(code))
+    );
+}
+
+/// TEALSTREET-NEXT-ES0: a login signed before a sleep lapses, and the clock read
+/// with its reconnect recovers it; nothing reports the key as refused.
+#[test]
+fn an_expired_login_after_a_wake_re_reads_the_clock_before_it_is_reported_as_a_key_refusal() {
+    let mut h = opening(false);
+    h.private_message(EXPIRED);
+    assert!(auth_refusals(&h).is_empty(), "{:?}", h.events);
+    assert!(h.events.iter().any(|event| {
+        event.code == safe_cex_engine::log::code::STREAM_UNAVAILABLE
+            && event.level == safe_cex_engine::Level::Warn
+    }));
+    let request = h.take(TIME);
+    let socket = reconnect(&mut h);
+    let server = (h.now + 90_000.).floor();
+    h.reply(request.id, 200, &time_reply(server));
+    assert_stamp(&h, socket, server);
+    h.private_message(r#"{"event":"login","code":0,"msg":""}"#);
+    assert!(auth_refusals(&h).is_empty());
+
+    // An accepted login resets the streak: a later lapse re-reads again first.
+    h.event(Event::WsClosed { socket, code: 1006 });
+    let _socket = reconnect(&mut h);
+    h.private_message(EXPIRED);
+    assert!(auth_refusals(&h).is_empty(), "{:?}", h.events);
+}
+
+#[test]
+fn an_expired_login_signed_on_bitget_time_is_the_refusal() {
+    let mut h = opening(false);
+    h.private_message(EXPIRED);
+    let request = h.take(TIME);
+    let _socket = reconnect(&mut h);
+    h.reply(request.id, 200, &time_reply((h.now + 90_000.).floor()));
+    assert!(auth_refusals(&h).is_empty());
+    h.private_message(EXPIRED);
+    assert_refused_with(&h, "30014");
+}
+
+#[test]
+fn an_expired_login_after_a_failed_clock_read_is_not_yet_the_refusal() {
+    let mut h = opening(false);
+    h.private_message(EXPIRED);
+    let request = h.take(TIME);
+    let _socket = reconnect(&mut h);
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "synthetic clock transport failure",
+    });
+    h.private_message(EXPIRED);
+    assert!(
+        auth_refusals(&h).is_empty(),
+        "a failed read re-signs on the same clock, which says nothing about the key"
+    );
+    let request = h.take(TIME);
+    let _socket = reconnect(&mut h);
+    h.reply(request.id, 503, "");
+    h.private_message(EXPIRED);
+    assert_refused_with(&h, "30014");
+}
+
+#[test]
+fn any_other_login_refusal_is_reported_at_once_with_its_code() {
+    for (frame, code) in [
+        (
+            r#"{"event":"error","code":30015,"msg":"Invalid sign"}"#,
+            "30015",
+        ),
+        (
+            r#"{"event":"error","code":"30013","msg":"Invalid ACCESS_TIMESTAMP"}"#,
+            "30013",
+        ),
+    ] {
+        let mut h = opening(false);
+        h.private_message(frame);
+        assert_refused_with(&h, code);
+    }
+}

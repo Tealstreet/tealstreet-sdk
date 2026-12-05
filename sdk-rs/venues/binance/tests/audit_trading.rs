@@ -4,6 +4,7 @@
 use support::Options;
 mod support;
 
+use safe_cex_engine::error::Outcome;
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
@@ -258,10 +259,34 @@ fn malformed_or_mismatched_cancellation_fences_amendment() {
         ] {
             let mut h = ready(variant);
             amend(&mut h, variant, 91, None);
-            let cancel = h.take(&format!("{}/order", root(variant)));
-            h.reply(cancel.id, 200, "", &body);
+            let request = h.take(&format!("{}/order", root(variant)));
+            assert_eq!(
+                request.method,
+                if variant == Variant::UsdM {
+                    Method::Put
+                } else {
+                    Method::Delete
+                }
+            );
+            h.reply(request.id, 200, "", &body);
+            if variant == Variant::UsdM {
+                // EZ4 (SDK #4113): native USD-M/COIN-M Unknown permits exactly one
+                // read-only order GET; USD-M uses GET /fapi/v1/order, never a write.
+                let read = h.take("/fapi/v1/order?");
+                assert_eq!(read.method, Method::Get);
+                assert!(read.url.contains("symbol=BTCUSDT&orderId=12&"));
+                assert_eq!(read.timeout_ms, Some(20_000));
+                assert!(read.body.is_none());
+            }
             assert!(h.only_reconcile_reads(), "{variant:?} {body}");
             assert!(h.result(91).unwrap().is_err(), "{variant:?} {body}");
+            assert_eq!(h.failures[0].1.outcome, Some(Outcome::Unknown));
+            let order = h.engine.store().order(id(variant)).unwrap();
+            assert_eq!(order.status, OrderStatus::Open);
+            assert_eq!((order.price, order.amount, order.filled), (100.0, 7.0, 2.0));
+            amend(&mut h, variant, 92, None);
+            assert!(h.result(92).unwrap().is_err());
+            assert!(h.only_reconcile_reads(), "{variant:?} {body}");
         }
     }
 }

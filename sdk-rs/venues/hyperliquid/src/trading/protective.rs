@@ -140,6 +140,10 @@ impl Hyperliquid {
             && row.sz == 0.
             && row.reduce_only == Some(true))
         .then_some("positionTpsl");
+        // A child's empty children list does not prove it has no entry parent.
+        if cx.frame_fed() && grouping.is_none() {
+            return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
+        }
         if !cx.store.loaded().positions || !has_position(cx.store, old) {
             return Err(
                 "Hyperliquid position not loaded or already closed; order unchanged".into(),
