@@ -443,6 +443,10 @@ pub struct AccountHandle {
 pub enum DisposalCause {
     Stopped,
     Moving,
+    ResumeExpired,
+    Removed,
+    Replaced,
+    Crashed,
 }
 
 /// One book's levels, best first, as `(symbol, bids, asks)`.
@@ -766,7 +770,9 @@ impl AccountHandle {
     /// Actor termination or an earlier disposal cannot be relabeled by a later request.
     pub fn begin_disposal(&self, cause: DisposalCause) {
         self.disposal.get_or_init(|| {
-            if self.commands.is_closed() || *self.stop.borrow() {
+            if self.commands.is_closed() {
+                DisposalCause::Crashed
+            } else if *self.stop.borrow() {
                 DisposalCause::Stopped
             } else {
                 cause
@@ -996,7 +1002,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let result = std::panic::AssertUnwindSafe(self.drive(&mut inbox, &mut shutdown))
                 .catch_unwind()
                 .await;
-            self.disposal.get_or_init(|| DisposalCause::Stopped);
+            self.disposal.get_or_init(|| DisposalCause::Crashed);
             self.host.stop();
             let cleanup = self
                 .host
@@ -1109,7 +1115,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             self.execute();
         }
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         for (_, peer) in self.peers.drain() {
             peer.cancel.send_replace(true);
         }
@@ -2117,7 +2123,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
 
 impl<V: Venue, T: Transport> Drop for Account<V, T> {
     fn drop(&mut self) {
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         self.host.stop();
     }
 }
@@ -4009,6 +4015,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn recorded_stop_reasons_survive_cleanup_and_actor_termination() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for cause in [
+                    DisposalCause::ResumeExpired,
+                    DisposalCause::Removed,
+                    DisposalCause::Replaced,
+                    DisposalCause::Crashed,
+                ] {
+                    let (handle, task) = spawn_account(
+                        Host::new(
+                            safe_cex_engine::test_support::seeded_engine(Stub(Rc::default())),
+                            NoTransport,
+                        ),
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    handle.begin_disposal(cause);
+                    assert!(handle.snapshot_frame().await.is_some());
+                    let later = handle.clone();
+                    handle.dispose();
+                    task.await.unwrap().unwrap();
+                    later.begin_disposal(DisposalCause::Moving);
+                    assert_eq!(later.disposal_cause(), Some(cause));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn first_disposal_cause_survives_cloned_handles_cleanup_and_actor_abort() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -4040,7 +4076,7 @@ mod tests {
                         task.abort();
                         assert!(task.await.unwrap_err().is_cancelled());
                         later.begin_disposal(DisposalCause::Moving);
-                        DisposalCause::Stopped
+                        DisposalCause::Crashed
                     };
                     later.begin_disposal(DisposalCause::Moving);
                     later.begin_disposal(DisposalCause::Stopped);

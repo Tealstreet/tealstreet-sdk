@@ -330,6 +330,25 @@ pub fn error(account_name: Option<&str>, message: &str) -> String {
     )
 }
 
+/// Diagnostic stop reasons; these never authorize retries or lifecycle changes.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountStopReason {
+    ResumeExpired,
+    Removed,
+    Replaced,
+    Crashed,
+    Unknown,
+}
+
+pub fn account_stopped(account_name: &str, reason: AccountStopReason) -> String {
+    envelope(
+        "msg",
+        json!({"op":"error", "accountName":account_name,
+        "data":["account stopped", {"reason":reason}]}),
+    )
+}
+
 /// Optional error metadata; old clients still receive the original first argument.
 pub fn moving(account_name: &str, message: &str) -> String {
     envelope(
