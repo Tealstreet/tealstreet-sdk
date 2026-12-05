@@ -120,7 +120,7 @@ struct Job {
     amend_read: bool,
     /// A protective amend is re-reading a mark too old to outlast its cancel release.
     amend_mark_read: bool,
-    /// Exclusive absolute bound from command receipt through the cancel release.
+    /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
     builder_checked: bool,
     /// Optional fee decision captured before the amendment cancels anything.
@@ -1070,6 +1070,8 @@ impl Hyperliquid {
             }
             let job = self.trading.active.as_mut().unwrap();
             job.amend_read = true;
+            // FIFO time uses the caller's bound; only eligible sizing spends this budget.
+            job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
             let amend = job.amend_owner().unwrap();
             self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
             self.trading.amend_issuing = true;
