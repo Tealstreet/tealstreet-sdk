@@ -234,11 +234,15 @@ identities its own clients placed, read through `AccountHandle::placements`
     was joinable at dispatch, and the command's exact kind, side and trigger
     price. Intervening foreign prices remain evidence even if this login's
     price appears before the ack. An explicit own full-leg amend supplies the
-    same evidence; command prices use the market's tick adjustment.
+    same evidence; command prices use the market's tick adjustment. Another
+    pending own command can still prove its changes, so an unrelated completion
+    does not reject them. Ack-first edits retain individually expiring prices;
+    observing a newer price consumes older expectations for that leg.
   - Each placement identity retains what one native order it sent could carry
     (`leg_kinds`): its stop/take-profit/trailing kind and non-zero attached
     SL/TP, or a same-side full-position (`amount: 0`) SL and TP merged as an
-    `oco`. A first look is joint unless all legs fit one group; full SL/TP
+    `oco` (one merged group per symbol and closing side, avoiding a Cartesian
+    expansion of a batch's prices). A first look is joint unless all legs fit one group; full SL/TP
     rows also require that group's side and trigger prices. Full orders with
     attached legs do not fit full rows (BloFin's attached rows have size -1).
     OKX `_sl`/`_tp` and BloFin `__stop_loss`/`__take_profit` read as SL/TP;

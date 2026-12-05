@@ -879,8 +879,8 @@ struct Pending {
     /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
     /// join, whose new leg is then its own.
     joinable: Vec<String>,
-    /// A placement's `own_placements::leg_kinds`: the legs each id it records
-    /// may carry. `None` for an amend.
+    /// Placement leg groups or an own fixed full-leg amend's price evidence.
+    /// Other commands carry none.
     leg_kinds: Option<crate::own_placements::LegKinds>,
 }
 
@@ -1196,6 +1196,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             Some(&result),
                             &pending.joinable,
                             pending.leg_kinds.as_ref(),
+                            &self.pending_joinable(),
                         );
                         completed = true;
                     }
@@ -1229,7 +1230,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         if let Some(symbols) = &pending.own {
-                            placements.settle(symbols, None, &[], None);
+                            placements.settle(symbols, None, &[], None, &self.pending_joinable());
                         }
                         completed = true;
                     }
@@ -1501,6 +1502,27 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .observe_legs(self.host.engine.store().orders(), |symbol| {
                 in_flight.iter().any(|own| *own == symbol)
             });
+    }
+
+    /// Algo evidence another pending own command can still prove.
+    fn pending_joinable(&self) -> Vec<crate::own_placements::Key> {
+        self.pending
+            .values()
+            .filter(|pending| {
+                pending
+                    .leg_kinds
+                    .as_ref()
+                    .is_some_and(|kinds| !kinds.is_empty())
+            })
+            .flat_map(|pending| {
+                pending.own.iter().flatten().flat_map(|symbol| {
+                    pending
+                        .joinable
+                        .iter()
+                        .map(move |native| (symbol.clone(), native.clone()))
+                })
+            })
+            .collect()
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
