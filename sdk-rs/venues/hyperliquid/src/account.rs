@@ -1845,6 +1845,9 @@ impl Hyperliquid {
             match serde_json::from_str::<OrderRow>(item) {
                 Ok(row) => {
                     let id = row.oid.to_string();
+                    // Linkage remains relevant even when a cancelled financial row is suppressed.
+                    self.observe_order_links(&row);
+                    self.present_linked_amend(cx);
                     if !seen.insert(id.clone()) {
                         coverage.reject(Some(id));
                         return;
@@ -2972,10 +2975,15 @@ impl Hyperliquid {
             }
         }
     }
-    pub(crate) fn map_order(&mut self, cx: &Cx<'_, Pending>, row: &OrderRow<'_>) -> Option<Order> {
+    pub(crate) fn map_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+    ) -> Option<Order> {
         let symbol = self.symbol(&row.coin)?.to_owned();
         let (kind, price) = infer(row);
         self.observe_order_links(row);
+        self.present_linked_amend(cx);
         Some(Order {
             id: row.oid.to_string(),
             parent_id: None,
@@ -3156,6 +3164,7 @@ impl Hyperliquid {
         let dex = self.dex_of(cx, &symbol).to_owned();
         *self.account.orders_revision.entry(dex).or_default() += 1;
         self.observe_order_links(&row);
+        self.present_linked_amend(cx);
         if terminal(&update.status) {
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
@@ -3235,7 +3244,7 @@ impl Hyperliquid {
                 order.kind = record.order.kind;
                 order.price = record.order.price;
             }
-            order.reduce_only = record.order.reduce_only;
+            order.reduce_only = row.reduce_only.unwrap_or(record.order.reduce_only);
             order.time_in_force = order.time_in_force.or(record.order.time_in_force);
             self.account
                 .preplacements

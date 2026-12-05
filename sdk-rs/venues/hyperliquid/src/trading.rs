@@ -61,16 +61,27 @@ use std::collections::{HashSet, VecDeque};
 // Canonical engine wording copied under the lead's venue-local literal rule.
 const ENGINE_UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+const LINKED_UNKNOWN_TEXT: &str = "Hyperliquid could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order.";
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
-    if error.elements.as_ref().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            matches!(
-                row.result,
-                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-            )
+    // Projection consumes presents; appended stop notes also strip the final period.
+    // Keep this venue-owned warning through the final formatter.
+    if error
+        .message
+        .starts_with(LINKED_UNKNOWN_TEXT.trim_end_matches('.'))
+    {
+        return error.message.clone();
+    }
+    if !error.presents
+        && error.elements.as_ref().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    row.result,
+                    safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                )
+            })
         })
-    }) {
+    {
         ENGINE_UNKNOWN_TEXT.into()
     } else {
         error.message.clone()
@@ -1280,6 +1291,7 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid attached TP/SL children were observed during amendment; replacement withheld. Check the order and protection.".into());
         }
+        self.present_linked_amend(cx);
         match step {
             Step::ScheduleCancel { time_ms } => {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;
@@ -1986,7 +1998,7 @@ impl Hyperliquid {
                     .is_some_and(|id| self.account.native_linked_orders.contains(id))
             {
                 let message = if job.ids.is_empty() {
-                    "Hyperliquid could not confirm the replacement or its attached protection. Check open orders and TP/SL before placing another order."
+                    LINKED_UNKNOWN_TEXT
                 } else if result.as_ref().is_err_and(|error| {
                     error.protection == Some(safe_cex_engine::error::Protection::Restored)
                 }) {
@@ -2133,13 +2145,19 @@ impl Hyperliquid {
             }
             if total > 0. && left <= 0. { return Err("Hyperliquid amendment source was filled; order unchanged".into()); }
             let filled = (total - left).max(0.0);
+            let reduce_only = cx.store.order(id)
+                .ok_or("Hyperliquid amendment source is no longer open")?.reduce_only;
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
-                Step::Modify { opts, .. } => Some(&mut **opts),
+                Step::Modify { source, opts } => {
+                    source.reduce_only = reduce_only;
+                    Some(&mut **opts)
+                },
                 _ => None,
             }) else {
                 return Err("Hyperliquid amendment has no replacement".into());
             };
+            opts.reduce_only = Some(reduce_only);
             // A full-position stop has no size to carry.
             if total > 0.0 {
                 opts.amount = match job.amend_total {
