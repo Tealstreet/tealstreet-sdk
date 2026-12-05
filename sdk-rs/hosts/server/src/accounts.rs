@@ -3432,7 +3432,10 @@ impl Registry {
             return false;
         }
         accounts.remove(&key);
-        *holders = Holders::default();
+        *holders = Holders {
+            disposed: true,
+            ..Default::default()
+        };
         if let Some(incarnation) = pending.remove(&key) {
             for current in incarnation.attempts.iter().chain(&incarnation.probes) {
                 current.store(false, Ordering::Release);
@@ -3508,7 +3511,10 @@ impl Registry {
         }
         drop(accounts);
         if account.delegated().is_none() {
-            *account.holders.lock().unwrap() = Holders::default();
+            *account.holders.lock().unwrap() = Holders {
+                disposed: true,
+                ..Default::default()
+            };
         }
         let stopped = if stopped.is_none() && !account.running.io_allowed() {
             Some(self.keep_notice(account, "router-lease"))
@@ -3877,6 +3883,7 @@ impl Registry {
 
     /// Moves a closing socket's private accounts under `resume_id` for the grace
     /// window. Their signers suspend: signs already sent wait for a resume.
+    /// COSIGNED retirement stays marked when holders clear, so a late close cannot park it.
     pub fn park(
         self: &Arc<Self>,
         resume_id: String,
@@ -3912,6 +3919,12 @@ impl Registry {
                         self.release(&account, holder, Disposal::SocketClosed);
                         continue;
                     }
+                } else if holders.disposed {
+                    continue;
+                } else if account.handle.disposal_cause().is_some() {
+                    drop(holders);
+                    self.release(&account, holder, Disposal::SocketClosed);
+                    continue;
                 }
                 holders.remove(holder);
                 if let Some(mut labels) = holders.labels.remove(&holder) {
@@ -6316,6 +6329,36 @@ pub(crate) mod tests {
                     }
                     _ => panic!("the window expired without disposing the algos"),
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn native_stopped_cosigned_close_releases_its_holder_without_parking() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let (account, _algos) = held_account_with(Some(link), String::new());
+                testing::register(&registry, &account);
+                account.handle.begin_disposal(DisposalCause::Stopped);
+                assert!(registry.holds(&account, 7));
+
+                registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+
+                assert!(
+                    !registry.holds(&account, 7),
+                    "closed socket releases its hold"
+                );
+                assert_eq!(registry.account_count(), 0, "stopped account is evicted");
+                assert!(
+                    registry
+                        .resume("r1", "u", 8, ("t".into(), u64::MAX), &|_| Arc::new(|_| {
+                            true
+                        }))
+                        .is_empty(),
+                    "stopped account is never resumable"
+                );
             })
             .await;
     }
