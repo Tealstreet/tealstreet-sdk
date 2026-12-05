@@ -1076,3 +1076,84 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
         }
     }
 }
+
+#[test]
+fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
+    for native_type in [
+        "Stop Market",
+        "Stop Limit",
+        "Take Profit Market",
+        "Take Profit Limit",
+    ] {
+        let (mut source, socket) = ready("disabled");
+        let take_profit = native_type.starts_with("Take Profit");
+        let trigger = if take_profit { "120" } else { "80" };
+        let child = serde_json::json!({
+            "coin":"BTC","oid":10,"side":"A","limitPx":trigger,"triggerPx":trigger,
+            "origSz":"1","sz":"1","reduceOnly":true,"orderType":native_type,
+            "children":[],"isPositionTpsl":false,"isTrigger":true
+        });
+        let parent = serde_json::json!({
+            "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
+        });
+        message(
+            &mut source,
+            socket,
+            1200.,
+            &serde_json::json!({
+                "channel":"orderUpdates","data":[
+                    {"order":parent,"status":"open"},{"order":child,"status":"open"}
+                ]
+            })
+            .to_string(),
+        );
+        let frame = source.snapshot_frame(1500.).to_vec();
+        let command = || Command::AmendOrder {
+            command: 90,
+            id: "10".into(),
+            price: Some(if take_profit { 125. } else { 75. }),
+            amount: None,
+        };
+        source.handle(1600., Event::Command(command()));
+        let control = prepared_now(&mut source);
+        assert!(control.iter().any(|a| matches!(a,
+            Action::Notice(Notice::CommandFailed {command:90,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
+        )), "the source already knows the parent-child link: {control:?}");
+        let (mut page, _) = page_engine();
+        page.apply_frame(1500., &frame, true).unwrap();
+        page.handle(2000., Event::Command(command()));
+        let actions = prepared_now(&mut page);
+        let status = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+                _ => None,
+            })
+            .expect("the page reads the child's own status before any write");
+        reply(
+            &mut page,
+            status,
+            200,
+            &serde_json::json!({
+                "status":"order","order":{"order":child,"status":"open"}
+            })
+            .to_string(),
+        );
+        let actions = prepared_now(&mut page);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{native_type}: own-row children[]/isPositionTpsl=false cannot authorize a linked child's cancellation: {actions:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(a,
+            Action::Notice(Notice::CommandFailed {command:90,error})
+                if error.outcome==Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("linkage")
+        )), "{native_type}: unknown linkage must refuse visibly: {actions:?}");
+        assert_eq!(
+            page.store().order("10").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
+    }
+}

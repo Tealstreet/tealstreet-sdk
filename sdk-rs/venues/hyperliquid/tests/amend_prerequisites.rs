@@ -64,7 +64,7 @@ fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
         &mut e,
         socket,
         1500.,
-        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}]}"#,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","children":[],"isPositionTpsl":true},"status":"open"}]}"#,
     );
     fresh_mark(&mut e, socket, NOW);
     e.drain_actions().for_each(drop);
@@ -278,7 +278,7 @@ fn review_sizing_receipt_deadline(delay: f64, may_cancel: bool) {
         request: read.id,
         response: safe_cex_engine::Response {
             status: 200, headers: "",
-            body: r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}}"#,
+            body: r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","children":[],"isPositionTpsl":true},"status":"open"}}"#,
         },
     });
     let actions = prepared_now(&mut e);
@@ -504,7 +504,7 @@ fn review_sizing_owner_response(use_current: bool, status: u16) {
     e.handle(NOW + 5200., Event::HttpResponse {
         request: response,
         response: safe_cex_engine::Response { status, headers: "",
-            body: r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}}"#,
+            body: r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","children":[],"isPositionTpsl":true},"status":"open"}}"#,
         },
     });
     let actions = prepared_now(&mut e);
@@ -525,7 +525,7 @@ fn review_sizing_owner_response(use_current: bool, status: u16) {
             Action::Notice(Notice::CommandFailed { .. })
                 | Action::Notice(Notice::CommandDone { .. })
         )));
-        e.handle(7300., Event::HttpResponse {request: current.id, response: safe_cex_engine::Response {status:200, headers:"", body:r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}}"#}});
+        e.handle(7300., Event::HttpResponse {request: current.id, response: safe_cex_engine::Response {status:200, headers:"", body:r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","children":[],"isPositionTpsl":true},"status":"open"}}"#}});
         assert!(
             prepared_now(&mut e)
                 .iter()

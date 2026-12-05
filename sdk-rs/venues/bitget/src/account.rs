@@ -29,6 +29,8 @@ const REST_PAUSE_MS: f64 = 30_000.0;
 /// How soon `readPositions` tries again after a read the stream's guards overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 1_000.0;
 const FRESH_PAUSED: &str = "Bitget private reads are rate limited";
+/// Expired-timestamp logins in a row that are `auth.rejected` whatever the clock reads did.
+const UNVERIFIED_EXPIRED_LOGINS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OrderSource {
@@ -187,6 +189,10 @@ pub struct Account {
     unanswered_closes: u8,
     /// Every route was refused: the private socket stops, as TS #8093.
     pub route_exhausted: bool,
+    /// `30014` login refusals since the last accepted login.
+    expired_logins: u8,
+    /// The clock read after the last `30014` answered with Bitget's time.
+    login_clock_verified: bool,
     poll: Option<TimerId>,
     /// Backs off the settings probe that gates private startup; transient failures never end it.
     probe: safe_cex_engine::startup::Backoff<()>,
@@ -493,13 +499,16 @@ impl BitgetFutures {
             let _ = cx.finish_http_context(&context);
             return;
         };
+        let mut answered = false;
         if cx
             .validate_background_read_http_delivery(&clock.context)
             .is_ok()
             && let Some(server) = response.and_then(auth_server_time)
         {
             cx.observe_protocol_time(server);
+            answered = true;
         }
+        self.account.login_clock_verified = answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock.waiting.filter(|socket| {
             self.sockets[3].socket == Some(*socket)
@@ -2465,6 +2474,8 @@ impl BitgetFutures {
                 self.account.unanswered_closes = 0;
                 self.account.route_refusals = 0;
                 self.account.route_refused = None;
+                self.account.expired_logins = 0;
+                self.account.login_clock_verified = false;
                 self.account.supervisor.authenticated(cx);
                 self.private_subscribe(cx);
             } else {
@@ -2481,12 +2492,36 @@ impl BitgetFutures {
                         rejection("API key login", code, &header.msg, ErrorKind::AuthInvalid);
                     return self.reject_startup(cx, error, true);
                 }
-                cx.notice(
-                    Level::Error,
-                    code::AUTH_REJECTED,
-                    format!("Bitget private WS login failed: {}", header.msg),
-                );
-                if !self.account.authenticated && expired_login_clock(text) {
+                let expired = !self.account.authenticated && expired_login_clock(text);
+                // A login signed before a sleep or a frozen page lapses (TEALSTREET-NEXT-ES0): it is
+                // `auth.rejected` only once one signed on Bitget's own time lapses too, or the third.
+                let verified = std::mem::take(&mut self.account.login_clock_verified);
+                if expired {
+                    let expired_logins = &mut self.account.expired_logins;
+                    *expired_logins = expired_logins.saturating_add(1);
+                }
+                let expired_logins = self.account.expired_logins;
+                if expired
+                    && !(expired_logins > 1 && verified)
+                    && expired_logins < UNVERIFIED_EXPIRED_LOGINS
+                {
+                    cx.notice(
+                        Level::Warn,
+                        code::STREAM_UNAVAILABLE,
+                        format!(
+                            "Bitget private WS login timestamp expired; re-reading the clock: {}",
+                            header.msg
+                        ),
+                    );
+                } else {
+                    let mut error =
+                        VenueError::new(format!("Bitget private WS login failed: {}", header.msg));
+                    if let Some(code) = code {
+                        error = error.venue_code(safe_cex_engine::num::format(code));
+                    }
+                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                }
+                if expired {
                     self.read_auth_clock(cx);
                 }
                 if let Some(socket) = self.sockets[3].socket {
