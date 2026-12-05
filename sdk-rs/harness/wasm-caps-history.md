@@ -3989,3 +3989,18 @@ Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/b
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18786753 (job 145138819687) | 18784256 | 18797568 |
+
+## 2026-12-06 — #4114 preserves Hyperliquid order protection
+
+Canonical optimized local web and Node artifacts for runtime head `408e7b03052`
+measure 2,589,746 bytes each (SHA-256
+`777bb1531ae0943e01cbc35f706a1ba03f785e6619d79eee3fb0b23d38e065c3`).
+Sparse WS reduce-only preservation and fail-closed native child/grouping guards
+exceed the prior cap by 1,074 bytes. A typed-child decoder shrink increased size
+and was discarded. The existing updater's measured-size-plus-10-KiB policy rounds
+the cap to 2,600,960 (+12 KiB), leaving 11,214 bytes reserve. Build flags and the
+budget mechanism are unchanged; CI still supplies required fresh-head evidence.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2589746 | 2588672 | 2600960 |
