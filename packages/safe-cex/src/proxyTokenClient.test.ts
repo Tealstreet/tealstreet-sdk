@@ -396,3 +396,45 @@ describe('proxyTokenClient token arrival race', () => {
     expect(client.getCurrentToken()).toBe(replacement);
   });
 });
+
+describe('proxyTokenClient cached refresh failures', () => {
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves a real 401 when the facade writes its cached fallback back to the client', async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const token = jwt.sign({ exp: Math.floor(Date.now() / 1000) + 3600 }, 'test-secret');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ token }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const client = await import('./proxyTokenClient');
+    const access = await import('./accessToken');
+    await access.refreshProxyToken();
+    const recovered = vi.fn();
+    client.onTokenUpdate(recovered);
+    await expect(access.refreshProxyToken()).resolves.toBe(token);
+    expect(client.lastProxyKeyFailure()).toBe('/api/proxykey answered HTTP 401');
+    expect(recovered).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last fetch refusal across a direct session token setter', async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const client = await import('./proxyTokenClient');
+    const access = await import('./accessToken');
+    await client.refreshProxyToken();
+    const token = jwt.sign({ exp: Math.floor(Date.now() / 1000) + 3600 }, 'test-secret');
+    access.setProxyToken(token);
+    expect(client.getCurrentToken()).toBe(token);
+    expect(client.lastProxyKeyFailure()).toBe('/api/proxykey answered HTTP 401');
+  });
+});

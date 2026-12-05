@@ -166,10 +166,10 @@ function scheduleRefresh(): void {
 const PROXY_KEY_FETCH_TIMEOUT_MS = 10_000;
 
 // Why the latest /api/proxykey fetch produced no token (a lapsed session answers 401);
-// cleared by the next token. Status and failure class only, never a body.
+// Cleared by a successful fetch or broadcast, not a cached fallback write. Never a body.
 let lastFailure: string | undefined;
 
-/** The latest /api/proxykey failure, if no token has arrived since. */
+/** The latest fetch failure, cleared by a successful fetch or broadcast. */
 export const lastProxyKeyFailure = (): string | undefined => lastFailure;
 
 function getTokenOwner(token: string): string | undefined {
@@ -338,14 +338,14 @@ export function setToken(token: string, sessionChanged = false): void {
     lastFetchAttempt = 0;
     expectedOwner = undefined;
     acceptBroadcasts = false;
-    lastFailure = undefined;
   }
   cachedToken = token;
   cachedExpiresAt = getTokenExpiration(token);
   expectedOwner = owner ?? expectedOwner;
   if (usableToken(token)) {
     acceptBroadcasts = true;
-    acceptToken(token);
+    // A facade fallback write is not evidence that the last fetch recovered.
+    if (tokenFetch) finishTokenFetch(tokenFetch, token);
   }
 }
 

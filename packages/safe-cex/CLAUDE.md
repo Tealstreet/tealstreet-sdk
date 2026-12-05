@@ -2417,6 +2417,9 @@ Is requiresCors true?
   across callers. A JWT with a usable expiry and the known `userId` can win via
   BroadcastChannel or `setToken`, settling callers immediately and aborting the
   fetch. Late responses and bodies cannot change the winner or failure cause.
+  Direct setters retain the last fetch failure and do not emit update callbacks:
+  the facade writes its cached fallback back after a failed refresh, which must
+  not hide a real 401 or retire the host's pending session confirmation.
   `accessToken.setProxyToken` explicitly retires the prior local session, unlike
   an ordinary refresh setter; logout disables broadcasts until a trusted local
   token or fetch establishes the replacement. JWTs have no session-ID claim, so
