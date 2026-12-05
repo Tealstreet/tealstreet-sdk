@@ -153,6 +153,130 @@ fn native_preset_entry_async_identity_read_keeps_children() {
     assert!(!h.requests.iter().any(|r| r.method == Method::Post));
 }
 
+fn replacement_push(h: &mut Harness, filled: &str, explicit_references: bool) {
+    let mut row = json!({
+        "orderId":"2","symbol":"BTCUSDT","size":"3","baseVolume":filled,
+        "price":"95","side":"buy","orderType":"limit","status":"live",
+        "presetStopLossPrice":"80","presetStopSurplusPrice":"120"
+    });
+    if explicit_references {
+        row["presetStopLossTriggerType"] = "mark_price".into();
+        row["presetStopSurplusTriggerType"] = "fill_price".into();
+    }
+    h.private_message(&json!({"arg":{"channel":"orders"},"data":[row]}).to_string());
+}
+
+#[test]
+fn native_preset_entry_existing_children_reconcile_detail_fill() {
+    for newer_stream in [false, true] {
+        let mut h = entry();
+        amend(&mut h);
+        let request = h.take("/modify-order");
+        replacement_push(&mut h, "0", false);
+        h.reply(
+            request.id,
+            200,
+            r#"{"code":"00000","data":{"orderId":"1"}}"#,
+        );
+        let read = h.take("/detail?");
+        if newer_stream {
+            replacement_push(&mut h, "2", true);
+        }
+        h.reply(read.id, 200, r#"{"code":"00000","data":{"orderId":"2","status":"partially_filled","baseVolume":"1"}}"#);
+        let filled = if newer_stream { 2.0 } else { 1.0 };
+        for id in ["2", "2__stop_loss", "2__take_profit"] {
+            let row = h.engine.store().order(id).unwrap();
+            assert_eq!(row.amount, 3.0, "{id}");
+            assert_eq!(row.filled, filled, "{id}, newer_stream={newer_stream}");
+            assert_eq!(row.remaining, 3.0 - filled, "{id}");
+        }
+        assert!(
+            h.done
+                .iter()
+                .any(|(id, result)| *id == 707 && result.is_ok())
+        );
+        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    }
+}
+
+#[test]
+fn native_preset_entry_existing_children_keep_observed_references() {
+    for async_identity in [false, true] {
+        for observation in ["missing", "explicit", "terminal", "changed_price"] {
+            let mut h = entry();
+            amend(&mut h);
+            let request = h.take("/modify-order");
+            replacement_push(&mut h, "0", observation == "explicit");
+            for id in ["2__stop_loss", "2__take_profit"] {
+                h.engine
+                    .store_mut()
+                    .update_order(id, |row| match observation {
+                        "terminal" => row.status = OrderStatus::Canceled,
+                        "changed_price" => row.price += 1.0,
+                        _ => {}
+                    });
+            }
+            h.reply(
+                request.id,
+                200,
+                &json!({"code":"00000","data":{"orderId":if async_identity {"1"} else {"2"}}})
+                    .to_string(),
+            );
+            if async_identity {
+                let read = h.take("/detail?");
+                h.reply(
+                    read.id,
+                    200,
+                    r#"{"code":"00000","data":{"orderId":"2","status":"live","baseVolume":"0"}}"#,
+                );
+            }
+            for (suffix, original, observed) in [
+                (
+                    "stop_loss",
+                    StopTriggerType::LastPrice,
+                    StopTriggerType::MarkPrice,
+                ),
+                (
+                    "take_profit",
+                    StopTriggerType::MarkPrice,
+                    StopTriggerType::LastPrice,
+                ),
+            ] {
+                let child = h.engine.store().order(&format!("2__{suffix}")).unwrap();
+                let extra = child.extra.as_ref().unwrap();
+                let reference = if suffix == "stop_loss" {
+                    extra.sl_trigger_type
+                } else {
+                    extra.tp_trigger_type
+                };
+                assert_eq!(
+                    reference,
+                    match observation {
+                        "missing" => Some(original),
+                        "explicit" => Some(observed),
+                        _ => None,
+                    },
+                    "{suffix}, {observation}, async={async_identity}"
+                );
+                assert_eq!(
+                    child.status,
+                    if observation == "terminal" {
+                        OrderStatus::Canceled
+                    } else {
+                        OrderStatus::Open
+                    }
+                );
+            }
+            assert!(
+                h.done
+                    .iter()
+                    .any(|(id, result)| *id == 707 && result.is_ok())
+            );
+            assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        }
+    }
+}
+
 #[test]
 fn missing_preset_child_refuses_before_native_edit() {
     let mut h = entry();

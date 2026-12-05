@@ -194,7 +194,10 @@ Last/Mark references are read state, not a new explicit selection. The native AP
 keeps an unchanged preset when its field is empty and ignores TPSL changes combined
 with both price and size. The source tree must still agree at dispatch; a refusal
 or Unknown never cancels it as a fallback. A confirmed replacement ID carries the
-preset children and their observed references to the new entry. Edits submitted
+preset children and their observed references to the new entry. An early replacement
+push's children are reconciled with eligible detail fills;
+later stream quantities and explicit selectors win, while omitted selectors retain
+the original preset's observed reference. Edits submitted
 before account detection wait for the detected route. Explicit unsupported
 placement selections remain `invalidInput` / `notSent` (the caller's order-rejected
 warning category) with a short action rather than internal account-mode wording.

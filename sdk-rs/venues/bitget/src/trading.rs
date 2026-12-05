@@ -4249,7 +4249,7 @@ impl BitgetFutures {
                         ),
                         client,
                     );
-                    self.commit_amended_presets(cx, id, &next, presets);
+                    self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                     answer = Answer::Accepted(vec![next.clone()]);
                     job.ids.push(next);
                 } else {
@@ -4326,7 +4326,7 @@ impl BitgetFutures {
                         self.mark_canceled(cx, &next);
                     }
                 }
-                self.commit_amended_presets(cx, id, &next, presets);
+                self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                 job.ids.push(next);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {
@@ -4853,6 +4853,7 @@ impl BitgetFutures {
         old: &str,
         next: &str,
         sources: &[Order],
+        stream_revision: u64,
     ) {
         if old == next || self.order_terminal(next) {
             return;
@@ -4880,7 +4881,39 @@ impl BitgetFutures {
                 "__take_profit"
             };
             let id = format!("{next}{suffix}");
-            if cx.store.order(&id).is_some() || self.order_terminal(&id) {
+            if self.order_terminal(&id) {
+                continue;
+            }
+            if let Some(existing) = cx.store.order(&id) {
+                if existing.status != OrderStatus::Open
+                    || existing.parent_id.as_deref() != Some(next)
+                    || existing.kind != source.kind
+                    || existing.price != source.price
+                {
+                    continue;
+                }
+                // Detail can advance an early replacement push, but not a later one.
+                // Omitted selectors do not erase the unchanged preset's observed reference.
+                let reconcile_amount = self.order_revision(&id) <= stream_revision;
+                cx.store.update_order(&id, |child| {
+                    if reconcile_amount {
+                        child.amount = parent.amount;
+                        child.filled = parent.filled;
+                        child.remaining = parent.remaining;
+                        child
+                            .extra
+                            .get_or_insert_with(OrderExtra::default)
+                            .remaining_native =
+                            parent.extra.as_ref().and_then(|e| e.remaining_native);
+                    }
+                    if let Some(source_extra) = source.extra.as_ref() {
+                        let extra = child.extra.get_or_insert_with(OrderExtra::default);
+                        extra.sl_trigger_type =
+                            extra.sl_trigger_type.or(source_extra.sl_trigger_type);
+                        extra.tp_trigger_type =
+                            extra.tp_trigger_type.or(source_extra.tp_trigger_type);
+                    }
+                });
                 continue;
             }
             let mut child = source.clone();
