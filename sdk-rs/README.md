@@ -35,6 +35,22 @@ Position population proof and the venue rejection audit are documented in
 
 ## Crates
 
+### Hosted account stop diagnostics
+
+The hosted server's `op:error` keeps `data[0]` as `"account stopped"` and adds
+`data[1].reason`: `resume-expired`, `removed`, `replaced`, `crashed` or `unknown`.
+The actor's first recorded disposal owns the reason, so later cleanup cannot
+relabel it. Resume grace expiry records `resume-expired`; page removal/orphaning
+records `removed`; settings/public-data rebuilds and concurrent replacement
+record `replaced`; repeated signer failures and unexpected actor termination
+record `crashed`. An absent or unclassified cause records `unknown`.
+
+A planned drain still uses the existing `moving` envelope only when both the
+actor's first cause and the active user/box drain prove that move. Other errors
+keep their original envelope. Reasons are diagnostic only: the 60-second resume
+window, ownership, signing and teardown behavior are unchanged. Consumers must
+keep unknown or absent reasons observable as errors.
+
 ### Host ownership observation and teardown
 
 `EngineHost.algosRunning` is a nonterminal ownership observation: a retired or

@@ -78,7 +78,7 @@ async fn apply_settings_requires_an_admitted_client_and_records_the_stop_reason(
             assert_eq!(reason, "its key or connection settings changed");
             assert_eq!(
                 account.handle.disposal_cause(),
-                Some(safe_cex_native::DisposalCause::Stopped)
+                Some(safe_cex_native::DisposalCause::Replaced)
             );
             stopped(crate::algos::Kept {
                 notices: vec![crate::algos::Notice {

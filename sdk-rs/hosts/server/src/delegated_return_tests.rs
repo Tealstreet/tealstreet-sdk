@@ -415,7 +415,10 @@ async fn without_the_joining_browser_the_cosigned_resume_window_applies() {
                 ),
                 "no browser after the window: the algos stop with a recorded reason"
             );
-            assert_eq!(joined.handle.disposal_cause(), Some(DisposalCause::Stopped));
+            assert_eq!(
+                joined.handle.disposal_cause(),
+                Some(DisposalCause::ResumeExpired)
+            );
         })
         .await;
 }

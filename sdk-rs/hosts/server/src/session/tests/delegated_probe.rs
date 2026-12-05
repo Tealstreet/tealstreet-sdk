@@ -277,7 +277,7 @@ async fn apply_settings_allows_verified_delegated_settings_reinitialization() {
     assert_eq!(f.registry.account_count(), 0);
     assert_eq!(
         original.handle.disposal_cause(),
-        Some(safe_cex_native::DisposalCause::Stopped)
+        Some(safe_cex_native::DisposalCause::Replaced)
     );
     let mut replacement = payload(&mut session, Some("replacement"));
     replacement.enable_spot_markets = Some(true);

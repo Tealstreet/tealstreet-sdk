@@ -35,6 +35,15 @@ malformed or unrelated owners cannot mark another reply or become command zero.
 Replacement assertions clear previous failure detail. Read results, rejection,
 paging, retries, deadlines and write behavior retain their existing contracts.
 
+## Account stop reasons
+
+The additive `account stopped` reason contract is documented in
+`../../README.md` under Hosted account stop diagnostics. Keep the wire reason
+closed and kebab-case, and derive it from the native handle's first disposal
+cause before cleanup. Missing/unclassified causes are `unknown`; only the
+existing actor-cause plus active-drain guard permits `moving`. This metadata
+must not affect resume grace, ownership, signing, retries or teardown.
+
 ## Connection-local public pacing
 
 The optional `publishIntervalMs` init field and `set-publish-interval` account op

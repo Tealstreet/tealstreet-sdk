@@ -713,6 +713,19 @@ impl Account {
         self.handle.disposal_cause() == Some(DisposalCause::Moving)
     }
 
+    pub(crate) fn stop_reason(&self) -> crate::envelope::AccountStopReason {
+        use crate::envelope::AccountStopReason;
+        match self.handle.disposal_cause() {
+            Some(DisposalCause::ResumeExpired) => AccountStopReason::ResumeExpired,
+            Some(DisposalCause::Removed) => AccountStopReason::Removed,
+            Some(DisposalCause::Replaced) => AccountStopReason::Replaced,
+            Some(DisposalCause::Crashed) => AccountStopReason::Crashed,
+            Some(DisposalCause::Stopped | DisposalCause::Moving) | None => {
+                AccountStopReason::Unknown
+            }
+        }
+    }
+
     fn proxy_authority_required(&self) -> bool {
         self.proxy_authority_required
     }
@@ -3502,10 +3515,19 @@ impl Registry {
         } else {
             stopped
         };
-        let cause = if disposal == Disposal::Moving && self.planned_move(&account.user) {
-            DisposalCause::Moving
-        } else {
-            DisposalCause::Stopped
+        let cause = match disposal {
+            Disposal::NoBrowser => DisposalCause::ResumeExpired,
+            Disposal::PageDisposed | Disposal::Orphaned => DisposalCause::Removed,
+            Disposal::PublicData | Disposal::SettingsChanged | Disposal::Replaced => {
+                DisposalCause::Replaced
+            }
+            Disposal::SignerFailures => DisposalCause::Crashed,
+            Disposal::Moving if self.planned_move(&account.user) => DisposalCause::Moving,
+            Disposal::Moving
+            | Disposal::NoClient48h
+            | Disposal::ProxyTokenExpired
+            | Disposal::JoinFailed
+            | Disposal::SocketClosed => DisposalCause::Stopped,
         };
         self.stop(account, reason, stopped, cause, None);
     }
@@ -6271,13 +6293,18 @@ pub(crate) mod tests {
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
-                registry.park("r1".into(), "u", vec![(account, 7)]);
+                registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
                 tokio::time::sleep(Duration::from_secs(59)).await;
                 assert!(
                     algos.try_recv().is_err(),
                     "chases and TWAPs run on through the window"
                 );
+                assert_eq!(account.handle.disposal_cause(), None);
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(
+                    account.handle.disposal_cause(),
+                    Some(DisposalCause::ResumeExpired)
+                );
                 match algos.try_recv() {
                     Ok(crate::algos::AlgoInput::Dispose {
                         reason, stopped, ..

@@ -2002,6 +2002,8 @@ impl Session {
             && self.registry.planned_move(&account.user)
         {
             envelope::moving(&account.name, error)
+        } else if error == "account stopped" {
+            envelope::account_stopped(&account.name, account.stop_reason())
         } else {
             envelope::error(Some(&account.name), error)
         };
@@ -4991,6 +4993,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_disposal_reasons_reach_account_stopped_frames() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (disposal, reason) in [
+                    (Disposal::NoBrowser, "resume-expired"),
+                    (Disposal::PageDisposed, "removed"),
+                    (Disposal::Orphaned, "removed"),
+                    (Disposal::SettingsChanged, "replaced"),
+                    (Disposal::PublicData, "replaced"),
+                    (Disposal::Replaced, "replaced"),
+                    (Disposal::SignerFailures, "crashed"),
+                    (Disposal::SocketClosed, "unknown"),
+                    (Disposal::JoinFailed, "unknown"),
+                    (Disposal::NoClient48h, "unknown"),
+                    (Disposal::ProxyTokenExpired, "unknown"),
+                    (Disposal::Moving, "unknown"),
+                ] {
+                    let registry = crate::accounts::tests::registry();
+                    let account =
+                        crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                    registry.dispose(&account, disposal);
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        while account.handle.join(99_997, true).await.is_ok() {
+                            account.handle.leave(99_997);
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the disposed actor ended");
+                    let (mut late, mut frames) = user_session(registry, "u");
+                    late.join(
+                        account,
+                        late.out.clone(),
+                        envelope::AccountSigningMode::Cosigned,
+                        Preferences::default(),
+                    )
+                    .await;
+                    let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                    assert_eq!(frame["t"], "msg");
+                    assert_eq!(frame["d"]["op"], "error");
+                    assert_eq!(frame["d"]["accountName"], "acct");
+                    assert_eq!(
+                        frame["d"]["data"],
+                        json!(["account stopped", {"reason":reason}]),
+                        "{disposal:?}: {frame}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn absent_stop_cause_is_unknown_and_other_errors_stay_unchanged() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let account =
+                    crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                assert_eq!(account.handle.disposal_cause(), None);
+                let (session, mut frames) = user_session(registry.clone(), "u");
+                registry.start_user_drain("u", crate::user_drain::DEFAULT_CAP_MS);
+                session.account_stop_error(&account, "account stopped", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(
+                    frame["d"]["data"],
+                    json!(["account stopped", {"reason":"unknown"}])
+                );
+                session.account_stop_error(&account, "another error", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["d"]["data"], json!(["another error"]));
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn review_3086_crash_before_drain_close_is_not_a_planned_move() {
         tokio::task::LocalSet::new().run_until(async {
             for mode in ["user", "box"] {
@@ -5020,14 +5098,14 @@ mod tests {
                     account, late.out.clone(), envelope::AccountSigningMode::Cosigned, Preferences::default(),
                 ).await;
                 let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
-                assert_eq!(frame["d"]["data"], json!(["account stopped"]),
+                assert_eq!(frame["d"]["data"], json!(["account stopped", {"reason":"unknown"}]),
                     "{mode}: closing a draining session must not relabel an earlier actor crash: {frame}");
             }
         }).await;
     }
 
     #[tokio::test]
-    async fn planned_move_stop_errors_carry_the_reason_but_real_actor_stops_do_not() {
+    async fn planned_move_stop_errors_keep_the_moving_reason() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 for mode in ["user", "box", "crash", "crash_during_drain"] {
@@ -5076,7 +5154,7 @@ mod tests {
                     } else {
                         assert_eq!(
                             frame["d"]["data"],
-                            json!(["account stopped"]),
+                            json!(["account stopped", {"reason":"unknown"}]),
                             "{mode}: {frame}"
                         );
                     }
