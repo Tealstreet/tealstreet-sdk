@@ -1747,6 +1747,8 @@ impl Account {
                     id: Str<'a>,
                     #[serde(default, borrow, rename = "parentOrderId", alias = "li")]
                     parent: Option<Str<'a>>,
+                    #[serde(default, borrow, rename = "groupId")]
+                    group: Option<Str<'a>>,
                 }
                 #[derive(serde::Deserialize)]
                 struct Row<'a> {
@@ -1755,8 +1757,10 @@ impl Account {
                 }
                 if let Ok(row) = serde_json::from_str::<Row<'_>>(text) {
                     let linked = row.o.parent.as_deref().filter(|id| !id.is_empty());
-                    self.protection_evidence
-                        .insert(row.o.id.to_string(), linked.is_some());
+                    self.protection_evidence.insert(
+                        row.o.id.to_string(),
+                        linked.is_some() || row.o.group.as_deref().is_some_and(|id| !id.is_empty()),
+                    );
                     if let Some(parent) = linked {
                         self.protection_evidence.insert(parent.to_owned(), true);
                     }

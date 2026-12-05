@@ -5542,3 +5542,71 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
         }
     }
 }
+
+#[test]
+fn malformed_stream_linkage_survives_fresh_rest_omission_before_replacement() {
+    for field in ["li", "parentOrderId", "groupId"] {
+        for malformed in [false, true] {
+            let mut h = Harness::ready();
+            h.poll_late(26000.0);
+            let stale = h.take(ORDERS);
+            let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":26001,"o":{
+                "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+                "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+            }});
+            row["o"][field] = "native-link".into();
+            if malformed {
+                row["o"]["z"] = "not-a-number".into();
+            }
+            h.message(&row.to_string());
+            h.reply(stale.id, 200, OPEN);
+            h.respond(ORDERS, 200, OPEN);
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|request| request.method == Method::Get),
+                "{field} malformed={malformed}: destructive replacement escaped"
+            );
+            assert!(
+                h.failures.iter().any(|(id, error)| *id == 89
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("linked")),
+                "{field} malformed={malformed}: {:?}",
+                h.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_group_links_survive_terminal_retirement_and_suppressed_replay() {
+    use safe_cex_engine::Venue;
+    for status in ["CANCELED", "NEW"] {
+        let mut h = Harness::ready();
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+            "X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+        }});
+        h.message(&row.to_string());
+        row["o"]["X"] = status.into();
+        row["o"]["z"] = "not-a-number".into();
+        row["o"]["groupId"] = "native-group".into();
+        h.message(&row.to_string());
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert_eq!(u32::from_le_bytes(state[2..6].try_into().unwrap()), 0);
+        assert!(
+            state
+                .windows(ORDER_ID.len())
+                .any(|bytes| bytes == ORDER_ID.as_bytes()),
+            "{status}: terminal unknown cleanup erased a positive native group fence"
+        );
+    }
+}
