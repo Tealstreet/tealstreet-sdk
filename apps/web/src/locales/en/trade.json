@@ -11,6 +11,11 @@
     "waiting": "Waiting for install prompt..."
   },
   "trade": {
+    "news-translate": "Translate",
+    "news-translating": "Translating…",
+    "news-show-original": "Show original",
+    "news-translation-failed": "Could not translate. Try again.",
+    "news-translate-credits": "Uses AI credits when a translation is not already available",
     "placement-lots-placed_one": "{{placed}} of {{total}} lot placed",
     "placement-lots-placed_other": "{{placed}} of {{total}} lots placed",
     "placement-not-sent": "{{count}} not sent",
