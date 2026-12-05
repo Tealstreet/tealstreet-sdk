@@ -364,6 +364,23 @@ impl Backpack {
             let _ = cx.finish_http_context(&context);
         }
     }
+    pub(crate) fn repair_attachment_veto(&self, request: &Request) -> Result<(), VenueError> {
+        let blocked = self
+            .repairs
+            .active
+            .iter()
+            .find(|active| active.root == request.root)
+            .is_some_and(|active| {
+                self.account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+            });
+        if blocked {
+            Err(VenueError::new("Backpack native attached TP/SL or related order details arrived during trigger repair; the pending write was not sent. Check the order on Backpack.").outcome(safe_cex_engine::Outcome::NotSent))
+        } else {
+            Ok(())
+        }
+    }
     pub(crate) fn repair_reconciliation(
         &self,
         request: &Request,

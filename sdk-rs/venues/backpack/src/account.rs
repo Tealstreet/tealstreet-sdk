@@ -1035,6 +1035,10 @@ impl Backpack {
                 self.report_skipped_market(cx, &d.s);
                 return Ok(());
             }
+            // Older rows cannot update balances, but still prove unsafe native linkage.
+            if d.attachments.linked() {
+                self.account.native_attachments.insert(d.i.to_string());
+            }
             let amount = d.trigger_quantity.map_or(d.q, |n| n.0);
             let trigger = d.trigger_price.map(|n| n.0);
             let side = side(&d.side);
@@ -1069,9 +1073,6 @@ impl Backpack {
                     && unpriced(cx.store, &d.s)
                 {
                     self.account.unpriced_triggers.insert(d.i.to_string());
-                }
-                if d.attachments.linked() {
-                    self.account.native_attachments.insert(d.i.to_string());
                 }
                 cx.store.upsert_order(Order {
                     id: d.i.to_string(),
