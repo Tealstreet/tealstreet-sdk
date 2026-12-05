@@ -239,11 +239,14 @@ identities its own clients placed, read through `AccountHandle::placements`
     same evidence; command prices use the market's tick adjustment. Another
     pending own command can still prove its changes, so an unrelated completion
     does not reject them. Provisional prices are matched after the last eligible
-    pending command ends. Each transition keeps the highest command ID pending
-    when observed; a later dispatch cannot explain an earlier foreign change.
-    Repeated transitions remain separate, each requiring its own command proof,
-    so a same-price ack cannot consume another command's
-    observation. Ack-first edits retain individually expiring prices;
+    pending command ends. Each transition keeps the highest command ID dispatched
+    when observed, including already acknowledged commands; a later dispatch
+    cannot explain an earlier foreign change.
+    Only pending commands within an observation's cutoff defer its settlement.
+    Repeated transitions remain separate, each requiring its own command proof.
+    Ambiguous repeated prices are matched across the full sequence before any
+    proof is consumed; the bounded search makes the algo joint if its capacity
+    is exhausted. Ack-first edits retain individually expiring prices;
     observing a newer price consumes older expectations for that leg. Repeated
     prices retain separate command expectations, matched in order; a proven
     row-first edit also consumes superseded ack-first expectations. Each command
@@ -265,7 +268,10 @@ identities its own clients placed, read through `AccountHandle::placements`
     are not fixed-price ownership evidence.
   - An ack-first own join expects only the kind, side and price it sent, for
     one minute (`OWN_JOIN_WINDOW`). It accepts no different-price leg added
-    after an in-flight delete. Deleting the other leg, or an old-price version
+    after an in-flight delete. A wholly absent algo keeps its last non-empty
+    price baseline through a resync, while remaining unavailable to new joins;
+    unchanged returning rows stay owned, and changed returning prices do not.
+    Deleting the other leg, or an old-price version
     of the expected leg, preserves this expectation, restoring own claims for
     both delete/join races. A row already proven during the command leaves no
     further expectation. Deleting a provisional changed leg makes it joint.

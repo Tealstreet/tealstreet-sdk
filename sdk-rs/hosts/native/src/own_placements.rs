@@ -63,7 +63,7 @@ pub struct OwnPlacements {
     fill_native_ids: HashMap<(String, String, String), (String, Instant)>,
     /// Leg suffixes and fixed full-position trigger prices last observed,
     /// by (symbol, native id).
-    leg_rows: HashMap<Key, (Vec<LegPrice>, Instant)>,
+    leg_rows: HashMap<Key, (LegBaseline, Instant)>,
     /// Own orders that gained a leg while this account's own command on that
     /// symbol was in flight: theirs or another login's, settled by the command.
     /// Each keeps the client ids and parents its rows carry, which a child may
@@ -111,6 +111,12 @@ impl LegPrice {
     fn matches(&self, row: &Self) -> bool {
         self.same_leg(row) && self.price == row.price
     }
+}
+
+#[derive(Debug)]
+struct LegBaseline {
+    rows: Vec<LegPrice>,
+    present: bool,
 }
 
 #[derive(Debug, Default)]
@@ -641,7 +647,7 @@ impl OwnPlacements {
     /// leg new since the last look was added by this account only if its own
     /// command on that symbol was in flight (`in_flight`), which `settle`
     /// decides; otherwise another client added it and the order is joint.
-    /// `in_flight` returns the highest pending actor command ID on a symbol;
+    /// `in_flight` returns the highest dispatched actor command ID while a symbol has a pending command;
     /// later dispatches cannot prove an earlier observed change.
     /// The first look at an order sets what it carries, whenever it comes; a
     /// leg its own placement never sent (`expected_legs`) was another client's,
@@ -695,7 +701,7 @@ impl OwnPlacements {
                 .leg_rows
                 .get(&key)
                 .filter(|(_, expiry)| now < *expiry)
-                .map(|(seen, _)| seen.clone());
+                .map(|(seen, _)| seen.rows.clone());
             if seen.is_none() && self.unsent_leg(&key, &aliases, &legs, &full, now) {
                 self.mark_joint(&key, &aliases, now);
             }
@@ -756,10 +762,18 @@ impl OwnPlacements {
             }
             if legs.is_empty() {
                 if let Some((previous, _)) = self.leg_rows.get_mut(&key) {
-                    previous.clear();
+                    previous.present = false;
                 }
             } else {
-                insert_bounded(&mut self.leg_rows, key, legs, now);
+                insert_bounded(
+                    &mut self.leg_rows,
+                    key,
+                    LegBaseline {
+                        rows: legs,
+                        present: true,
+                    },
+                    now,
+                );
             }
         }
     }
@@ -865,12 +879,79 @@ impl OwnPlacements {
             return false;
         };
         let accepted = expected[index].command.clone();
-        expected.retain(|price| {
-            !price.leg.same_leg(row)
-                || !(price.command.id == accepted.id || accepted.supersedes(&price.command))
-        });
-        self.confirm_join(key, row.clone(), accepted, now);
+        self.accept_join(key, row, accepted, now);
         true
+    }
+
+    fn accept_join(&mut self, key: &Key, row: &LegPrice, accepted: JoinCommand, now: Instant) {
+        if let Some((expected, _)) = self.own_joins.get_mut(key) {
+            expected.retain(|price| {
+                !price.leg.same_leg(row)
+                    || !(price.command.id == accepted.id || accepted.supersedes(&price.command))
+            });
+        }
+        self.confirm_join(key, row.clone(), accepted, now);
+    }
+
+    fn match_changes(
+        &self,
+        key: &Key,
+        changes: &[LegChange],
+        now: Instant,
+    ) -> Option<Vec<JoinCommand>> {
+        let (expected, expiry) = self.own_joins.get(key)?;
+        if now >= *expiry || changes.len() > expected.len() {
+            return None;
+        }
+        let mut available = vec![true; expected.len()];
+        let mut choices: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut next = 0;
+        let mut attempts = 0;
+        loop {
+            let change = &changes[choices.len()];
+            let candidate = (next..expected.len()).find(|&index| {
+                let price = &expected[index];
+                available[index]
+                    && now < price.expiry
+                    && price.command.id <= change.dispatched_through
+                    && price.leg.matches(&change.leg)
+            });
+            if let Some(index) = candidate {
+                // Bound ambiguous search like ledger capacity; exhaustion fails open.
+                attempts += 1;
+                if attempts > CAPACITY {
+                    return None;
+                }
+                let accepted = &expected[index];
+                let mut removed = Vec::new();
+                for (other, price) in expected.iter().enumerate() {
+                    if available[other]
+                        && price.leg.same_leg(&change.leg)
+                        && (price.command.id == accepted.command.id
+                            || accepted.command.supersedes(&price.command))
+                    {
+                        available[other] = false;
+                        removed.push(other);
+                    }
+                }
+                choices.push((index, removed));
+                if choices.len() == changes.len() {
+                    return Some(
+                        choices
+                            .iter()
+                            .map(|(index, _)| expected[*index].command.clone())
+                            .collect(),
+                    );
+                }
+                next = 0;
+            } else {
+                let (index, removed) = choices.pop()?;
+                for index in removed {
+                    available[index] = true;
+                }
+                next = index + 1;
+            }
+        }
     }
 
     fn confirm_join(&mut self, key: &Key, leg: LegPrice, command: JoinCommand, now: Instant) {
@@ -906,7 +987,7 @@ impl OwnPlacements {
         result: Option<&str>,
         joinable: &[String],
         kinds: Option<&LegKinds>,
-        deferred: &[Key],
+        deferred: &[(Key, u32)],
         command: &JoinCommand,
     ) {
         let named: Vec<_> = result
@@ -946,7 +1027,7 @@ impl OwnPlacements {
                             || outstanding
                             || !command.in_flight.is_empty()
                             || !self.leg_rows.get(&key).is_some_and(|(rows, expiry)| {
-                                now < *expiry && rows.iter().any(|row| price.matches(row))
+                                now < *expiry && rows.rows.iter().any(|row| price.matches(row))
                             }))
                 });
                 if !self.joint.contains_key(&key) && !prices.is_empty() {
@@ -981,17 +1062,23 @@ impl OwnPlacements {
             .cloned()
             .collect();
         for key in settled {
-            if deferred.contains(&key) {
+            if self.provisional.get(&key).is_some_and(|(pending, _)| {
+                pending.changes.iter().any(|change| {
+                    deferred
+                        .iter()
+                        .any(|(native, id)| native == &key && *id <= change.dispatched_through)
+                })
+            }) {
                 continue;
             }
             let Some((pending, _)) = self.provisional.remove(&key) else {
                 continue;
             };
-            if pending
-                .changes
-                .iter()
-                .any(|change| !self.consume_join(&key, &change.leg, now, change.dispatched_through))
-            {
+            if let Some(proofs) = self.match_changes(&key, &pending.changes, now) {
+                for (change, proof) in pending.changes.iter().zip(proofs) {
+                    self.accept_join(&key, &change.leg, proof, now);
+                }
+            } else {
                 self.mark_joint(&key, &pending.aliases, now);
             }
         }
@@ -1004,7 +1091,7 @@ impl OwnPlacements {
         self.leg_rows
             .iter()
             .filter(|((symbol, _), (legs, expiry))| {
-                symbols.contains(symbol) && now < *expiry && !legs.is_empty()
+                symbols.contains(symbol) && now < *expiry && legs.present
             })
             .map(|((_, native), _)| native.clone())
             .collect()
@@ -1851,7 +1938,7 @@ mod tests {
             Some(r#"["77"]"#),
             &joinable,
             newer.as_ref(),
-            &[(BTC.into(), "77".into())],
+            &[((BTC.into(), "77".into()), 1)],
             &JoinCommand::new(2, &[1]),
         );
         complete_join(&mut placements, &joinable);
@@ -1875,7 +1962,7 @@ mod tests {
                     let price = if id == 1 { 45000.0 } else { 46000.0 };
                     let kinds = amend_leg_kinds(&priced("77_tp", 44000.0), Some(price));
                     let deferred = if index == 0 {
-                        vec![(BTC.into(), "77".into())]
+                        vec![((BTC.into(), "77".into()), 3 - id)]
                     } else {
                         vec![]
                     };
@@ -1929,7 +2016,10 @@ mod tests {
                 let price = if id == 2 { 46000.0 } else { 45000.0 };
                 let kinds = amend_leg_kinds(&priced("77_tp", 44000.0), Some(price));
                 let deferred = if index < 2 {
-                    vec![(BTC.into(), "77".into())]
+                    acks[index + 1..]
+                        .iter()
+                        .map(|id| ((BTC.into(), "77".into()), *id))
+                        .collect()
                 } else {
                     vec![]
                 };
@@ -1973,7 +2063,7 @@ mod tests {
             Some(r#""88""#),
             &[],
             None,
-            &[(BTC.into(), "77".into())],
+            &[((BTC.into(), "77".into()), 1)],
             &JoinCommand::new(1, &[]),
         );
         placements.settle(
@@ -2001,7 +2091,7 @@ mod tests {
             for (index, id) in acks.into_iter().enumerate() {
                 let price = if id == 1 { 45000.0 } else { 46000.0 };
                 let deferred = if index == 0 {
-                    vec![(BTC.into(), "77".into())]
+                    vec![((BTC.into(), "77".into()), 3 - id)]
                 } else {
                     vec![]
                 };
@@ -2026,7 +2116,7 @@ mod tests {
         placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
         let joinable = placements.joinable(&[BTC.into()]);
         placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(2));
-        let key = [(BTC.into(), "77".into())];
+        let key = [((BTC.into(), "77".into()), 1)];
         placements.settle(
             &[BTC.into()],
             Some(r#""77_tp""#),
@@ -2046,6 +2136,57 @@ mod tests {
                 Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(price))),
                 if id == 2 { &key } else { &[] },
                 &JoinCommand::new(id, if id == 2 { &[1] } else { &[2] }),
+            );
+        }
+        placements.link(BTC, "own", &["77".into()]);
+        assert!(placements.placed(BTC, "own"));
+    }
+
+    #[test]
+    fn an_unchanged_algo_returning_after_absence_stays_owned() {
+        for price in [44000.0, 45000.0] {
+            let mut placements = OwnPlacements::default();
+            placements.record(BTC, "77");
+            placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
+            placements.observe_legs(&[], |_| None);
+            assert!(placements.joinable(&[BTC.into()]).is_empty());
+            placements.observe_legs(&[priced("77_tp", price)], |_| None);
+            placements.link(BTC, "child", &["77".into()]);
+            assert_eq!(placements.placed(BTC, "child"), price == 44000.0);
+        }
+    }
+
+    #[test]
+    fn repeated_prices_match_a_valid_full_provisional_sequence() {
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[priced("77_tp", 44000.0)], |_| None);
+        let joinable = placements.joinable(&[BTC.into()]);
+        placements.observe_legs(&[priced("77_tp", 45000.0)], |_| Some(2));
+        placements.settle(
+            &[BTC.into()],
+            Some(r#""77_tp""#),
+            &joinable,
+            Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(45000.0))),
+            &[((BTC.into(), "77".into()), 1)],
+            &JoinCommand::new(2, &[1]),
+        );
+        for price in [46000.0, 45000.0] {
+            placements.observe_legs(&[priced("77_tp", price)], |_| Some(3));
+        }
+        for (id, price) in [(3, 46000.0), (1, 45000.0)] {
+            let deferred = if id == 3 {
+                vec![((BTC.into(), "77".into()), 1)]
+            } else {
+                vec![]
+            };
+            placements.settle(
+                &[BTC.into()],
+                Some(r#""77_tp""#),
+                &joinable,
+                Some(&amend_leg_kinds(&priced("77_tp", 44000.0), Some(price))),
+                &deferred,
+                &JoinCommand::new(id, if id == 3 { &[1] } else { &[] }),
             );
         }
         placements.link(BTC, "own", &["77".into()]);
@@ -2097,7 +2238,7 @@ mod tests {
             Some(r#""77_sl""#),
             &joinable,
             Some(&amend_leg_kinds(&original[0], Some(37000.0))),
-            &[(BTC.into(), "77".into())],
+            &[((BTC.into(), "77".into()), 1)],
             &JoinCommand::new(1, &[]),
         );
         placements.link(BTC, "early", &["77".into()]);
@@ -2127,7 +2268,7 @@ mod tests {
             Some(r#"["88"]"#),
             &joinable,
             None,
-            &[(BTC.into(), "77".into())],
+            &[((BTC.into(), "77".into()), 1)],
             &JoinCommand::new(1, &[]),
         );
         placements.settle(

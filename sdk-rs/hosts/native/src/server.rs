@@ -1501,34 +1501,34 @@ impl<V: Venue, T: Transport> Account<V, T> {
             return;
         }
         self.legs_revision = Some(revision);
+        let dispatched = self.next_command;
         crate::own_placements::lock(&self.placements).observe_legs(
             self.host.engine.store().orders(),
             |symbol| {
                 self.pending
-                    .iter()
-                    .filter(|(_, pending)| pending.own.iter().flatten().any(|own| own == symbol))
-                    .map(|(id, _)| *id)
-                    .max()
+                    .values()
+                    .any(|pending| pending.own.iter().flatten().any(|own| own == symbol))
+                    .then_some(dispatched)
             },
         );
     }
 
     /// Algo evidence another pending own command can still prove.
-    fn pending_joinable(&self) -> Vec<crate::own_placements::Key> {
+    fn pending_joinable(&self) -> Vec<(crate::own_placements::Key, u32)> {
         self.pending
-            .values()
-            .filter(|pending| {
+            .iter()
+            .filter(|(_, pending)| {
                 pending
                     .leg_kinds
                     .as_ref()
                     .is_some_and(|kinds| !kinds.is_empty())
             })
-            .flat_map(|pending| {
-                pending.own.iter().flatten().flat_map(|symbol| {
+            .flat_map(|(id, pending)| {
+                pending.own.iter().flatten().flat_map(move |symbol| {
                     pending
                         .joinable
                         .iter()
-                        .map(move |native| (symbol.clone(), native.clone()))
+                        .map(move |native| ((symbol.clone(), native.clone()), *id))
                 })
             })
             .collect()
