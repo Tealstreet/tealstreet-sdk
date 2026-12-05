@@ -113,6 +113,10 @@ pub struct OrderRow<'a> {
     pub position_tpsl: bool,
     #[serde(default)]
     pub close_position: Option<bool>,
+    #[serde(default)]
+    pub set_open_tp: bool,
+    #[serde(default)]
+    pub set_open_sl: bool,
     #[serde(borrow, default, alias = "clientAlgoId")]
     pub client_order_id: Str<'a>,
     #[serde(borrow, default)]
@@ -230,6 +234,10 @@ impl OrderRow<'_> {
             stop_loss: self.sl_trigger_price.filter(|n| *n > 0.0),
             extra: if kind == OrderType::Conditional {
                 Some(OrderExtra {
+                    take_profit_known: !self.set_open_tp
+                        || self.tp_trigger_price.is_some_and(|n| n > 0.0),
+                    stop_loss_known: !self.set_open_sl
+                        || self.sl_trigger_price.is_some_and(|n| n > 0.0),
                     conditional_order_price: Some(if self.price != 0.0 {
                         self.price
                     } else {
@@ -246,9 +254,11 @@ impl OrderRow<'_> {
                 let sl = bracket_trigger(&self.working_type)
                     .or_else(|| bracket_trigger(&self.sl_working_type))
                     .filter(|_| self.sl_trigger_price.is_some_and(|n| n > 0.0));
-                (matches!(kind, OrderType::Limit | OrderType::Market)
-                    && (tp.is_some() || sl.is_some()))
-                .then_some(OrderExtra {
+                matches!(kind, OrderType::Limit | OrderType::Market).then_some(OrderExtra {
+                    take_profit_known: !self.set_open_tp
+                        || self.tp_trigger_price.is_some_and(|n| n > 0.0),
+                    stop_loss_known: !self.set_open_sl
+                        || self.sl_trigger_price.is_some_and(|n| n > 0.0),
                     tp_trigger_type: tp,
                     sl_trigger_type: sl,
                     ..OrderExtra::default()
@@ -276,6 +286,8 @@ impl OrderRow<'_> {
         // Algo rows always trigger, even when their order type reads LIMIT/MARKET.
         order.trigger_type = (!self.working_type.is_empty()).then(|| trigger(&self.working_type));
         order.extra = Some(OrderExtra {
+            take_profit_known: !self.set_open_tp || self.tp_trigger_price.is_some_and(|n| n > 0.0),
+            stop_loss_known: !self.set_open_sl || self.sl_trigger_price.is_some_and(|n| n > 0.0),
             conditional_order_price: Some(if self.price != 0.0 {
                 self.price
             } else {

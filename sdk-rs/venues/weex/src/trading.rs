@@ -504,6 +504,15 @@ impl WeexFutures {
         cx: &Cx<'_, Pending>,
         order: &Order,
     ) -> Result<Brackets, String> {
+        if order
+            .extra
+            .as_ref()
+            .is_some_and(|extra| !extra.take_profit_known || !extra.stop_loss_known)
+        {
+            return Err(
+                "WEEX TP/SL details are not confirmed. Refresh Open Orders before editing.".into(),
+            );
+        }
         if let Some(types) = self.trading.brackets.get(&order.id) {
             return Ok(*types);
         }
@@ -668,6 +677,8 @@ impl WeexFutures {
                 take_profit: tp.as_ref().map(|s| num::parse(s)),
                 stop_loss: sl.as_ref().map(|s| num::parse(s)),
                 extra: (o.kind == OrderType::Conditional).then_some(OrderExtra {
+                    take_profit_known: true,
+                    stop_loss_known: true,
                     conditional_order_price: p.as_ref().map(|s| num::parse(s)),
                     ..OrderExtra::default()
                 }),

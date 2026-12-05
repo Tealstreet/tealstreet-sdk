@@ -40,6 +40,12 @@ attached legs. `plan_orders` now refuses the whole command before any write with
 
 ## Limit amends (TEAL-244)
 
+The private [Order Channel](https://www.weex.com/api-doc/catalog/core-trading-futures/api/ws-streams/private)
+reports `setOpenTp`/`setOpenSl` without the attached trigger prices. Such a row cannot
+authorize cancel-and-replace: an amend refuses before cancellation until Open Orders
+supplies the missing TP/SL prices. A socket update can revoke that knowledge even for
+an order placed in this session; cached placement parameters do not override it.
+
 WEEX documents no modify for a regular futures order (`/capi/v3/modifyTpSlOrder` edits
 only TP/SL plan orders), so a limit amend stays cancel-then-place. If WEEX refused the
 replacement after the cancel landed, the order was lost. Before that cancel, the
