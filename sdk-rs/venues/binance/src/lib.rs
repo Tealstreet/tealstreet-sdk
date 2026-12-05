@@ -1542,7 +1542,6 @@ impl Venue for BinanceFutures {
         !self.is_options()
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
-        self.reconcile_modifies(cx);
         if self.is_options() {
             self.options_reconcile(cx);
         } else {
@@ -1562,6 +1561,11 @@ impl Venue for BinanceFutures {
 
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
         self.discard_unproven_trade(owner);
+    }
+
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Engine-sealed replies bypass venue reducers and frame-fed account refresh.
+        self.reconcile_modifies(cx);
     }
 
     fn capture_http_reconciliation(

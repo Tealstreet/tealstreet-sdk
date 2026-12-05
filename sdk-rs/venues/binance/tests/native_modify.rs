@@ -11,6 +11,8 @@ use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
 
+const COIN_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#;
+
 const BOTH: [Variant; 2] = [Variant::UsdM, Variant::CoinM];
 
 fn symbol(variant: Variant) -> &'static str {
@@ -69,7 +71,7 @@ fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, algo: &str) -> Ha
         r#"[{{"symbol":"{symbol}","orderId":12,"clientOrderId":"maker","price":"{price}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"{tif}","reduceOnly":{reduce_only}}}]"#
     );
     if variant == Variant::CoinM {
-        h.respond("/dapi/v1/exchangeInfo", 200, r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#);
+        h.respond("/dapi/v1/exchangeInfo", 200, COIN_INFO);
         h.respond("/dapi/v2/leverageBracket", 200, "[]");
         h.respond("/dapi/v1/ticker/24hr", 200, r#"[{"symbol":"BTCUSD_PERP","lastPrice":"10000","bidPrice":"9999","askPrice":"10001","priceChangePercent":"0","volume":"1","quoteVolume":"10000","baseVolume":"1"}]"#);
         h.respond(
@@ -117,6 +119,255 @@ fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, algo: &str) -> Ha
 fn ready(variant: Variant) -> Harness {
     ready_with(variant, "GTC", false)
 }
+fn page_from(source: &mut Harness, variant: Variant) -> Harness {
+    let mut engine = support::engine(Options {
+        variant,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    engine.set_frame_fed().unwrap();
+    let mut page = Harness::from_engine(engine);
+    page.respond(
+        &path(variant).replace("/order", "/exchangeInfo"),
+        200,
+        if variant == Variant::CoinM {
+            COIN_INFO
+        } else {
+            support::EXCHANGE_INFO
+        },
+    );
+    page.now = source.now;
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    page.collect();
+    assert!(page.requests.is_empty(), "{:?}", page.paths());
+    assert!(page.sockets.is_empty());
+    page
+}
+
+fn uncertain_page(variant: Variant) -> (Harness, Harness) {
+    let mut source = ready(variant);
+    let mut page = page_from(&mut source, variant);
+    amend(&mut page, 91, Some(base(variant) + 1.0), Some(8.0));
+    let modify = take_modify(&mut page, variant);
+    assert!(page.requests.is_empty(), "one write only");
+    page.event(Event::HttpFailed {
+        request: modify.id,
+        error: "disconnect",
+    });
+    assert_eq!(failure(&page, 91).outcome, Some(Outcome::Unknown));
+    (page, source)
+}
+
+fn assert_page_reconciled(page: &Harness, outcome: &str) {
+    let events = reconciled(page);
+    assert_eq!(events.len(), 1);
+    for field in [
+        ("command", 91u32.into()),
+        ("orderId", "12".into()),
+        ("outcome", outcome.into()),
+        ("phase", "reconciliation".into()),
+    ] {
+        assert!(events[0].fields.contains(&field), "{field:?}");
+    }
+    assert_eq!(failure(page, 91).outcome, Some(Outcome::Unknown));
+    assert_eq!(
+        page.command_notices
+            .iter()
+            .filter(|(id, _)| *id == 91)
+            .count(),
+        1
+    );
+    assert!(
+        page.requests.is_empty(),
+        "no retry or duplicate write: {:?}",
+        page.paths()
+    );
+}
+
+#[test]
+fn frame_fed_amend_confirms_on_its_own_single_order_read() {
+    for variant in BOTH {
+        let (mut page, _source) = uncertain_page(variant);
+        assert!(
+            reconciled(&page).is_empty(),
+            "must await this page's evidence"
+        );
+        let query = page.take(path(variant));
+        assert_eq!(query.method, Method::Get);
+        assert_eq!(param(&query.url, "orderId"), Some("12"));
+        assert_eq!(param(&query.url, "symbol"), Some(symbol(variant)));
+        page.reply(
+            query.id,
+            200,
+            "",
+            &answer(
+                variant,
+                12,
+                "PARTIALLY_FILLED",
+                base(variant) + 1.0,
+                "8",
+                "3",
+            ),
+        );
+        assert_eq!(row(&page).price, base(variant) + 1.0);
+        assert_eq!(row(&page).amount, 8.0);
+        assert_page_reconciled(&page, "applied");
+        page.advance(60_001.0);
+        assert_page_reconciled(&page, "applied");
+        assert!(page.sockets.is_empty());
+    }
+}
+
+#[test]
+fn frame_fed_engine_sealed_amend_gets_its_own_confirmation() {
+    for variant in BOTH {
+        for status in [408, 503] {
+            let mut source = ready(variant);
+            let mut page = page_from(&mut source, variant);
+            amend(&mut page, 91, Some(base(variant) + 1.0), Some(8.0));
+            let modify = take_modify(&mut page, variant);
+            page.reply(modify.id, status, "", "gateway failure");
+            assert_eq!(failure(&page, 91).outcome, Some(Outcome::Unknown));
+            let query = page.take(path(variant));
+            assert_eq!(query.method, Method::Get);
+            page.reply(
+                query.id,
+                200,
+                "",
+                &answer(variant, 12, "NEW", base(variant) + 1.0, "8", "2"),
+            );
+            assert_page_reconciled(&page, "applied");
+        }
+    }
+}
+
+#[test]
+fn frame_fed_rate_limited_amend_skips_confirmation_without_retry() {
+    for variant in BOTH {
+        for status in [418, 429] {
+            let mut source = ready(variant);
+            let mut page = page_from(&mut source, variant);
+            amend(&mut page, 91, Some(base(variant)), None);
+            let modify = take_modify(&mut page, variant);
+            page.reply(
+                modify.id,
+                status,
+                "retry-after: 60",
+                &format!(
+                    r#"{{"code":{},"msg":"No need to modify the order."}}"#,
+                    same_order_code(variant)
+                ),
+            );
+            assert_page_reconciled(&page, "unknown");
+            page.advance(60_001.0);
+            assert_page_reconciled(&page, "unknown");
+        }
+    }
+}
+
+#[test]
+fn frame_fed_amend_read_failure_timeout_or_mismatch_stays_unknown() {
+    for variant in BOTH {
+        for case in 0..5 {
+            let (mut page, _source) = uncertain_page(variant);
+            let query = page.take(path(variant));
+            match case {
+                0 => page.event(Event::HttpFailed {
+                    request: query.id,
+                    error: "disconnect",
+                }),
+                1 => page.advance(20_001.0),
+                2 => page.reply(
+                    query.id,
+                    200,
+                    "",
+                    &answer(variant, 12, "NEW", base(variant), "7", "2"),
+                ),
+                3 => page.reply(query.id, 503, "", "gateway failure"),
+                _ => page.reply(query.id, 429, "retry-after: 60", "rate limited"),
+            }
+            assert_eq!(row(&page).price, base(variant));
+            assert_page_reconciled(&page, "unknown");
+            // A late successful answer after a failed/expired read cannot settle it again.
+            page.reply(
+                query.id,
+                200,
+                "",
+                &answer(variant, 12, "NEW", base(variant) + 1.0, "8", "2"),
+            );
+            page.advance(60_001.0);
+            assert_page_reconciled(&page, "unknown");
+        }
+    }
+}
+
+#[test]
+fn frame_fed_amend_read_cannot_confirm_across_a_newer_frame_or_command() {
+    for variant in BOTH {
+        for later_command in [false, true] {
+            let (mut page, mut source) = uncertain_page(variant);
+            let query = page.take(path(variant));
+            if later_command {
+                page.event(Event::Command(Command::SetLeverage {
+                    command: 92,
+                    symbol: symbol(variant).into(),
+                    leverage: 10.0,
+                    side: None,
+                }));
+                let next = page.take(&path(variant).replace("/order", "/leverage"));
+                page.reply(
+                    next.id,
+                    200,
+                    "",
+                    &format!(r#"{{"symbol":"{}","leverage":10}}"#, symbol(variant)),
+                );
+            } else {
+                amend(&mut source, 91, Some(base(variant) + 2.0), Some(9.0));
+                let next = take_modify(&mut source, variant);
+                source.reply(
+                    next.id,
+                    200,
+                    "",
+                    &answer(variant, 12, "NEW", base(variant) + 2.0, "9", "2"),
+                );
+                let frame = source.engine.snapshot_frame(source.now).to_vec();
+                page.engine.apply_frame(page.now, &frame, true).unwrap();
+                page.collect();
+            }
+            assert!(reconciled(&page).is_empty());
+            page.reply(
+                query.id,
+                200,
+                "",
+                &answer(variant, 12, "NEW", base(variant) + 1.0, "8", "2"),
+            );
+            assert_eq!(
+                row(&page).price,
+                base(variant) + if later_command { 0.0 } else { 2.0 }
+            );
+            assert_page_reconciled(&page, "unknown");
+        }
+    }
+}
+
+#[test]
+fn frame_fed_amend_respects_background_read_weight_pause() {
+    for variant in BOTH {
+        for headers in ["x-mbx-used-weight-1m: 1920", "X-MBX-USED-WEIGHT-1M: 2400"] {
+            let mut source = ready(variant);
+            let mut page = page_from(&mut source, variant);
+            amend(&mut page, 91, Some(base(variant) + 1.0), Some(8.0));
+            let modify = take_modify(&mut page, variant);
+            page.reply(modify.id, 503, headers, "unconfirmed");
+            assert_page_reconciled(&page, "unknown");
+            page.advance(60_001.0);
+            assert_page_reconciled(&page, "unknown");
+        }
+    }
+}
+
 fn amend(h: &mut Harness, command: u32, price: Option<f64>, amount: Option<f64>) {
     h.event(Event::Command(Command::AmendOrder {
         command,
@@ -948,7 +1199,15 @@ fn a_rate_limited_answer_never_counts_as_nothing_to_change() {
                 same_order_code(variant)
             ),
         );
-        assert_eq!(h.take(path(variant)).method, Method::Get);
+        assert!(
+            !h.has_request(path(variant)),
+            "rate pause skips confirmation"
+        );
+        assert!(
+            reconciled(&h)[0]
+                .fields
+                .contains(&("outcome", "unknown".into()))
+        );
         assert!(h.only_reconcile_reads(), "{variant:?}: {:?}", h.paths());
         assert_eq!(
             failure(&h, 91).outcome,
