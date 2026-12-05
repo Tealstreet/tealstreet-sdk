@@ -2823,6 +2823,9 @@ lock released (closed tab or worker) reclaims the lease at once. Rows without a 
 waiting for peer coordination retain their timedOut and notSent settlement and
 report local catalogue coordination with closed
 `http_preparation_source=catalogue_coordination`, bound to the failed catalogue await.
+A wait whose deadline passed while the page was frozen (it ended `FROZEN_EXPIRY_MS` or more past
+the deadline: a sleeping laptop, TEALSTREET-NEXT-E5G) logs one warning and raises no notice, like
+`reportRelayFailure`; the request still fails `notSent`, and an on-time expiry still reports.
 HOW still waits for connection, clock and authentication within its original budget.
 Waiter cancellation never deletes a peer's
 lease/cooldown; each engine still parses and publishes its own catalogue.
