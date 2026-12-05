@@ -599,6 +599,10 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
                     return;
                 };
+                if self.account.native_linked_orders.contains(&id) {
+                    cx.refuse_command(Operation::Mutation, not_sent("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged"));
+                    return;
+                }
                 if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
                     replacing_stop = Some((old.symbol.clone(), old.side, old.kind));
                 } else {
@@ -1264,6 +1268,15 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         step: Step,
     ) -> Result<(Action, Effect), String> {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .and_then(|job| job.amend_source.as_ref())
+            .is_some_and(|id| self.account.native_linked_orders.contains(id))
+        {
+            return Err("Hyperliquid attached TP/SL children were observed during amendment; replacement withheld. Check the order and protection.".into());
+        }
         match step {
             Step::ScheduleCancel { time_ms } => {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;

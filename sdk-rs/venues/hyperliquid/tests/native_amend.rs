@@ -994,3 +994,176 @@ fn a_sell_above_the_mark_is_valued_at_its_limit_price() {
         }
     }
 }
+
+#[test]
+fn sparse_stream_cannot_remove_reduce_only_on_amend() {
+    for sparse in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        let mut protected = limit("B", "90", "1", "1", "Gtc");
+        protected["reduceOnly"] = true.into();
+        protected["children"] = json!([]);
+        resting(&mut e, socket, protected.clone());
+        if sparse {
+            let row = json!({"coin":"BTC","oid":9,"cloid":CLOID,"side":"B","limitPx":"90","origSz":"1","sz":"1","timestamp":1901});
+            resting(&mut e, socket, row);
+        }
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).expect("fresh sizing read");
+        let reply_body =
+            json!({"status":"order","order":{"order":protected,"status":"open"}}).to_string();
+        reply(&mut e, &read, 200, &reply_body);
+        let sent = write(&mut e);
+        assert_eq!(
+            body(&sent)["action"]["modifies"][0]["order"]["r"],
+            true,
+            "sparse={sparse}"
+        );
+    }
+}
+
+#[test]
+fn fresh_rest_protection_metadata_fences_sparse_stream_amends() {
+    for field in ["children", "reduceOnly", "orderType"] {
+        let (mut e, socket) = ready("disabled");
+        let initial = limit("B", "90", "1", "1", "Gtc");
+        resting(&mut e, socket, initial.clone());
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).expect("fresh sizing read");
+        let mut source = initial;
+        source["children"] = json!([]);
+        match field {
+            "children" => {
+                source["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}])
+            }
+            "reduceOnly" => source["reduceOnly"] = true.into(),
+            "orderType" => {
+                source["orderType"] = "Stop Market".into();
+                source["triggerPx"] = "80".into();
+            }
+            _ => unreachable!(),
+        }
+        reply(
+            &mut e,
+            &read,
+            200,
+            &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(
+            exchange_writes(&output),
+            0,
+            "{field}: protection must not be replaced from the sparse row"
+        );
+        assert!(failed(&output).is_some());
+        assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn incomplete_rest_protection_evidence_refuses_before_write() {
+    for field in ["children", "reduceOnly", "orderType"] {
+        let (mut e, socket) = ready("disabled");
+        let initial = limit("B", "90", "1", "1", "Gtc");
+        resting(&mut e, socket, initial.clone());
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).unwrap();
+        let mut source = initial;
+        source["children"] = json!([]);
+        source.as_object_mut().unwrap().remove(field);
+        reply(
+            &mut e,
+            &read,
+            200,
+            &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), 0, "{field}");
+        assert!(failed(&output).is_some());
+    }
+}
+
+#[test]
+fn observed_parent_children_fence_both_entry_and_leg_amends() {
+    for target in [9, 10] {
+        let (mut e, socket) = ready("disabled");
+        let mut parent = limit("B", "90", "1", "1", "Gtc");
+        parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
+        resting(&mut e, socket, parent);
+        let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+        resting(&mut e, socket, child);
+        e.handle(
+            2001.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: target.to_string(),
+                price: Some(85.0),
+                amount: None,
+            }),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), 0);
+        assert!(failed(&output).unwrap().message.contains("attached"));
+    }
+}
+
+#[test]
+fn late_attached_children_veto_a_prepared_modify_at_final_claim() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for linked_id in [9, 10] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 85.0, None);
+        let issued = prepared_now(&mut e);
+        let read = order_status_read(&issued).expect("sizing precedes the modify");
+        answer_order_status(&mut e, &read);
+        let (preparation, request) = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the modify owns a prepared route before the deadline");
+        e.http_prepared(
+            2001.0,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let permit = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Bind { permit, .. } => Some(permit),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("signed modify bound before the deadline");
+        let parent = json!({"channel":"orderUpdates","data":[{"order":{
+            "coin":"BTC","oid":linked_id,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","reduceOnly":false,
+            "children":[{"oid":if linked_id == 9 {10} else {9}}]
+        },"status":"open"}]});
+        message(&mut e, socket, 2001.0, &parent.to_string());
+        assert!(
+            e.claim_http(2001.0, permit).is_err(),
+            "newly observed linkage must veto the held write"
+        );
+        let actions = prepared_now(&mut e);
+        assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+        let error = failed(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert_eq!(e.store().order("9").unwrap().price, 90.0);
+    }
+}
