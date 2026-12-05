@@ -321,6 +321,16 @@ fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
 }
 
 impl Job {
+    fn attachment_target(&self) -> Option<&str> {
+        if !self.amendment {
+            return None;
+        }
+        match self.steps.first()? {
+            Step::Cancel { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     /// What every terminal must name: the cascade's unresolved legs, and the
     /// legs of entries whose link only the venue's reply revealed.
     fn cascade_detail(&self) -> Option<String> {
@@ -996,6 +1006,9 @@ impl Backpack {
                     if matches!(old.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         return Err("Backpack cannot amend a terminal order".into());
                     }
+                    if self.account.native_attachments.contains(&id) {
+                        return Err("Backpack cannot safely amend native attached TP/SL or related orders. Edit this order on Backpack.".into());
+                    }
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
                     }
@@ -1234,11 +1247,48 @@ impl Backpack {
         }
     }
 
+    pub(crate) fn trade_attachment_veto(&self, request: &Request) -> Result<(), VenueError> {
+        let blocked = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(Job::attachment_target)
+            .is_some_and(|id| self.account.native_attachments.contains(id));
+        if blocked {
+            Err(not_sent(
+                "Backpack native attached TP/SL or related order details arrived during amendment; the pending write was not sent. Check the order on Backpack.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn run_trade(&mut self, cx: &mut Cx<'_, Pending>, command: u64) {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
         if job.waiting {
+            return;
+        }
+        if job.next < job.steps.len()
+            && job
+                .attachment_target()
+                .is_some_and(|id| self.account.native_attachments.contains(id))
+        {
+            let error = not_sent(
+                "Backpack native attached TP/SL or related order details arrived during amendment; replacement withheld. Check the order and protection on Backpack.",
+            );
+            for indices in &job.elements[job.next..] {
+                record_failure(&mut job.write_plan, indices, &error);
+            }
+            if let Some(plan) = &job.managed {
+                let error = job.write_plan.attach(if job.next == 0 {
+                    error
+                } else {
+                    VenueError::new(error.message)
+                });
+                let _ = cx.fail_plan(plan, error);
+            }
             return;
         }
         let complete = job.next == job.steps.len();
@@ -2618,6 +2668,11 @@ impl Backpack {
             OrderStatus::Closed | OrderStatus::Canceled
         ) {
             return Err("Backpack repair order is already terminal".into());
+        }
+        if row.attachments.linked() || self.account.native_attachments.contains(row.id.as_ref()) {
+            return Err(
+                "Backpack cannot safely repair native attached TP/SL or related orders".into(),
+            );
         }
         let market = cx
             .store

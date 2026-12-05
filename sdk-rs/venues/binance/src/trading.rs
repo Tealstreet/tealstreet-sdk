@@ -223,6 +223,21 @@ struct Planned {
     roles: Vec<Option<LegRole>>,
 }
 
+#[derive(Clone)]
+struct ModifyIntent {
+    target: CancelTarget,
+    post_only: bool,
+    price: f64,
+    quantity: f64,
+    epoch: u64,
+}
+
+pub struct ModifyRead {
+    command: CommandId,
+    intent: ModifyIntent,
+    orders_revision: u64,
+}
+
 #[derive(Default)]
 struct Job {
     context: Option<Context>,
@@ -236,7 +251,7 @@ struct Job {
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
-    modifying: Option<String>,
+    modifying: Option<ModifyIntent>,
     /// An amend's cancel landed and this stop's replacement is next: any refusal
     /// now leaves the position without it.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -1007,6 +1022,8 @@ pub struct TradingState {
     /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
     pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
+    mutation_epoch: u64,
+    uncertain_modifies: VecDeque<(CommandId, ModifyIntent)>,
     /// Fills reported for linked orders, kept past their command (TEAL-178).
     reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
@@ -1346,6 +1363,9 @@ impl BinanceFutures {
         } else {
             Operation::Mutation
         };
+        if operation == Operation::Mutation {
+            self.trading.mutation_epoch = self.trading.mutation_epoch.saturating_add(1);
+        }
         if matches!(
             command,
             Command::FetchStpMode { .. }
@@ -1752,7 +1772,10 @@ impl BinanceFutures {
         }
         let Some(step) = step.filter(|step| !step.is_empty()) else {
             self.finish_cascade(cx.store, command);
-            let job = self.trading.jobs.remove(&command).expect("present");
+            let mut job = self.trading.jobs.remove(&command).expect("present");
+            if job.engine_unknown || job.native_unknown.is_some() {
+                self.queue_modify_reconciliation(command, job.modifying.take());
+            }
             let unknown_event = job.native_unknown_event(command);
             let context = job.context.clone().expect("managed job has an authority");
             let error = job.planning_error.clone().or_else(|| {
@@ -2137,8 +2160,9 @@ impl BinanceFutures {
             job.context
                 .as_ref()
                 .is_some_and(|context| context.owner() == owner)
-        }) {
-            self.trading.jobs.remove(&id);
+        }) && let Some(job) = self.trading.jobs.remove(&id)
+        {
+            self.queue_modify_reconciliation(id, job.modifying);
         }
     }
 
@@ -2165,6 +2189,12 @@ impl BinanceFutures {
         response: Result<Response<'_>, &str>,
         local_error: Option<VenueError>,
     ) {
+        if local_error.as_ref().is_some_and(|error| {
+            matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+        }) && let Some(job) = self.trading.jobs.get_mut(&request.command)
+        {
+            job.modifying = None;
+        }
         if let Call::VerifyPmAlgo { target, attempt } = &request.call {
             return self.pm_cancel_readback(cx, &request, target.clone(), *attempt, response);
         }
@@ -2494,7 +2524,7 @@ impl BinanceFutures {
                 None
             }
             (Call::Modify { target, post_only }, Ok(body)) => {
-                match self.apply_modify_answer(cx, &target, post_only, body) {
+                match self.apply_modify_answer(cx, &target, post_only, body, None) {
                     Some(Ok(())) => {
                         modified = Some(target.id);
                         None
@@ -2850,6 +2880,7 @@ impl BinanceFutures {
         if job.outstanding == 0 {
             self.advance(cx, command);
         }
+        self.reconcile_modifies(cx);
     }
 
     /// An unsigned public read under the amend's root: Spot refuses signed parameters here.
@@ -4132,6 +4163,104 @@ impl BinanceFutures {
             && (!self.options.portfolio_margin || link.entry(Some(&order.id)).is_some())
     }
 
+    fn queue_modify_reconciliation(&mut self, command: CommandId, intent: Option<ModifyIntent>) {
+        if let Some(intent) = intent {
+            if self.trading.uncertain_modifies.len() == 64 {
+                self.trading.uncertain_modifies.pop_front();
+            }
+            self.trading.uncertain_modifies.push_back((command, intent));
+        }
+    }
+
+    pub(crate) fn reconcile_modifies(&mut self, cx: &mut Cx<'_, Pending>) {
+        while let Some((command, intent)) = self.trading.uncertain_modifies.pop_front() {
+            let read = ModifyRead {
+                command,
+                intent,
+                orders_revision: cx.store.orders_revision(),
+            };
+            if cx.frame_fed() || !self.modify_read_current(cx, &read) {
+                self.modify_read_outcome(cx, &read, false);
+                continue;
+            }
+            let target = &read.intent.target;
+            let query = Query::new().str("symbol", &target.symbol).str(
+                "orderId",
+                &target.native.expect("native modify").to_string(),
+            );
+            // One independently owned GET, RetryPolicy::Never, at most 20 seconds.
+            self.background_signed_read(
+                cx,
+                self.paths.order,
+                query,
+                None,
+                Pending::ModifyRead(Box::new(read)),
+            );
+        }
+    }
+
+    fn modify_read_current(&self, cx: &Cx<'_, Pending>, read: &ModifyRead) -> bool {
+        self.trading.mutation_epoch != u64::MAX
+            && self.trading.mutation_epoch == read.intent.epoch
+            && read.orders_revision != u64::MAX
+            && cx.store.orders_revision() == read.orders_revision
+            && self.cancel_target_is_current(cx, &read.intent.target, false)
+    }
+
+    pub(crate) fn modify_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: ModifyRead,
+        response: Result<Response<'_>, &str>,
+    ) {
+        let confirmed = response
+            .ok()
+            .filter(|response| {
+                (200..300).contains(&response.status)
+                    && venue_error(response).is_none()
+                    && self.modify_read_current(cx, &read)
+            })
+            .is_some_and(|response| {
+                self.apply_modify_answer(
+                    cx,
+                    &read.intent.target,
+                    read.intent.post_only,
+                    response.body,
+                    Some((read.intent.price, read.intent.quantity)),
+                )
+                .is_some_and(|result| result.is_ok())
+            });
+        self.modify_read_outcome(cx, &read, confirmed);
+    }
+
+    fn modify_read_outcome(&self, cx: &mut Cx<'_, Pending>, read: &ModifyRead, confirmed: bool) {
+        let message = if confirmed {
+            format!(
+                "Binance confirmed your {} order has price {} and size {}",
+                read.intent.target.symbol,
+                number(read.intent.price),
+                number(read.intent.quantity)
+            )
+        } else {
+            UNKNOWN_TEXT.into()
+        };
+        cx.event(
+            Level::Info,
+            "order.amend_reconciled",
+            message,
+            vec![
+                ("command", read.command.into()),
+                ("orderId", read.intent.target.id.clone().into()),
+                ("symbol", read.intent.target.symbol.clone().into()),
+                (
+                    "outcome",
+                    if confirmed { "applied" } else { "unknown" }.into(),
+                ),
+                ("phase", "reconciliation".into()),
+            ],
+        );
+    }
+
     /// Ok when a modify answer proves the order moved, Err with what ended it instead,
     /// None when the answer proves neither for this order.
     fn apply_modify_answer(
@@ -4140,6 +4269,7 @@ impl BinanceFutures {
         target: &CancelTarget,
         post_only: bool,
         body: &str,
+        expected: Option<(f64, f64)>,
     ) -> Option<Result<(), VenueError>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -4161,6 +4291,18 @@ impl BinanceFutures {
             .parse::<f64>()
             .ok()
             .filter(|price| price.is_finite() && *price > 0.0);
+        if let Some((expected_price, quantity)) = expected
+            && (Some(answer.order_id) != target.native
+                || answer.symbol != target.symbol
+                || !matches!(
+                    answer.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "FILLED"
+                )
+                || price != Some(expected_price)
+                || answer.orig_qty.parse::<f64>().ok() != Some(quantity))
+        {
+            return None;
+        }
         let ack = CancelAck {
             order_id: answer.order_id,
             symbol: answer.symbol,
@@ -5087,7 +5229,9 @@ impl BinanceFutures {
         amount: Option<f64>,
     ) -> Result<Job, String> {
         if self.trading.jobs.values().any(|job| {
-            job.modifying.as_deref() == Some(id)
+            job.modifying
+                .as_ref()
+                .is_some_and(|modify| modify.target.id == id)
                 || job
                     .amendment
                     .as_ref()
@@ -5304,7 +5448,10 @@ impl BinanceFutures {
             Method::Put,
             self.paths.order,
             query,
-            Call::Modify { target, post_only },
+            Call::Modify {
+                target: target.clone(),
+                post_only,
+            },
         );
         // Binance cancels a GTX order whose modified price would execute, so the
         // modify waits for a live quote that shows it would rest.
@@ -5322,7 +5469,13 @@ impl BinanceFutures {
                 roles: Vec::new(),
             }]);
         }
-        job.modifying = Some(order.id.clone());
+        job.modifying = Some(ModifyIntent {
+            target,
+            post_only,
+            price,
+            quantity,
+            epoch: self.trading.mutation_epoch,
+        });
         Ok(job)
     }
 
