@@ -2414,9 +2414,13 @@ Is requiresCors true?
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
-  across callers. A JWT with a usable expiry and the known `userId` can win via
+  across callers within one realm; the worker's immediate fallback can overlap
+  a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
   BroadcastChannel or `setToken`, settling callers immediately and aborting the
   fetch. Late responses and bodies cannot change the winner or failure cause.
+  Retirement aborts use `AbortError: Request superseded or retired`, matching
+  NX's closed cancellation filter. The detached transport task has a rejection
+  handler, and a successful fetch does not abort its own consumed response.
   Direct setters retain the last fetch failure and do not emit update callbacks:
   the facade writes its cached fallback back after a failed refresh, which must
   not hide a real 401 or retire the host's pending session confirmation.
