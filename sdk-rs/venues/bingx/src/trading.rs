@@ -696,6 +696,16 @@ impl Trading {
         attached: Option<bool>,
         native_status: &str,
     ) {
+        let attached = attached.or_else(|| {
+            self.observed.get(&order.id).and_then(|known| {
+                (!native_kind.is_empty()
+                    && known.native_kind == native_kind
+                    && known.position_side == position_side
+                    && !self.unconfirmed_protection.contains(&order.id))
+                .then_some(known.attached)
+                .flatten()
+            })
+        });
         if let Some(parent) = order.parent_id.as_ref() {
             self.observe_protection_evidence(parent.clone(), true);
         }
@@ -1743,6 +1753,9 @@ impl Trading {
                 self.links.rekey(&guard.order.id, id);
             }
         }
+        if let (Call::Replace { old_id }, Ok([id])) = (&request.call, result.as_deref()) {
+            self.links.rekey(old_id, id);
+        }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
             Err(_) if leg_refused => {}
@@ -2234,7 +2247,7 @@ impl Trading {
         }
         if price.is_some() && (meta.attached.is_none() || self.unconfirmed_protection.contains(id))
         {
-            return Err("BingX order protection is unconfirmed; refresh open orders before changing its price".into());
+            return Err("BingX order protection is unconfirmed; refresh open orders, then retry changing its price".into());
         }
         if matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if amount.is_some() {

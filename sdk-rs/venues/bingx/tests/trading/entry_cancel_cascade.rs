@@ -1079,6 +1079,118 @@ fn a_leg_this_client_placed_is_read_by_its_order_id() {
     assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
+#[test]
+fn placement_links_survive_a_frame_fed_engine_handoff_without_client_ids() {
+    let placed = Placed::new('b');
+    let state = placed.h.engine.venue().trading.export_venue_state(true);
+    let entry = Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut store = safe_cex_engine::Store::default();
+    store.set_orders(vec![entry.clone()]);
+    let mut trading = Trading::default();
+    assert!(trading.apply_venue_state(&state, &store));
+    let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    for (mark, id) in [('s', 701), ('t', 702)] {
+        assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
+        h.reply(&order_reply(
+            &leg_row(mark, id, "SELL", "NEW")
+                .replace(&format!(",\"clientOrderId\":\"{STEM}{mark}\""), ""),
+        ));
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+        h.reply(&leg_cancelled(id));
+    }
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_handoff_cannot_settle_a_bracket_whose_leg_placement_is_still_pending() {
+    let mut source = Harness::new(None);
+    source.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    source.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    let state = source.engine.venue().trading.export_venue_state(true);
+    let entry = Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut store = safe_cex_engine::Store::default();
+    store.set_orders(vec![entry.clone()]);
+    let mut trading = Trading::default();
+    assert!(trading.apply_venue_state(&state, &store));
+    let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+}
+
+#[test]
+fn a_price_replacements_id_keeps_the_placed_brackets_cascade() {
+    let placed = Placed::new('s');
+    let state = placed.h.engine.venue().trading.export_venue_state(true);
+    let mut store = safe_cex_engine::Store::default();
+    store.set_orders(vec![order()]);
+    let mut trading = Trading::default();
+    assert!(trading.apply_venue_state(&state, &store));
+    let mut h = Harness::with_trading(
+        Some((order(), "LIMIT")),
+        "NEW",
+        None,
+        Some(btc_band()),
+        trading,
+    );
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: ENTRY.into(),
+        price: Some(96.0),
+        amount: None,
+    });
+    assert!(url(&h).contains("cancelReplace"), "{}", url(&h));
+    let replacement_client =
+        serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h.reply(r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"900"}}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "900".into(),
+        client_order_id: Some(replacement_client.clone()),
+        price: 96.0,
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec!["900".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED)
+            .replace(ENTRY, "900")
+            .replace(&format!("{STEM}eb"), &replacement_client),
+    ));
+    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
+    h.reply(&order_reply(
+        &leg_row('s', 701, "SELL", "NEW").replace(&format!(",\"clientOrderId\":\"{STEM}s\""), ""),
+    ));
+    assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+    h.reply(&leg_cancelled(701));
+    assert!(h.requests.is_empty());
+    assert!(h.done[1].is_ok(), "{:?}", h.done);
+}
+
 /// TEALSTREET-NEXT-ET2: legs this client has no order ID for (placed before a
 /// reload, or from another client) are decided by the symbol's open orders, as
 /// for an entry with no client ID (TEAL-196), not by a client-ID lookup BingX

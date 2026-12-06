@@ -96,7 +96,31 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
 /// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to the last 256
 /// brackets (an entry and two legs each); old ones age out.
 #[derive(Default)]
-pub(super) struct Links(VecDeque<(String, String)>);
+pub(super) struct Links {
+    placed: VecDeque<(String, String)>,
+    pending: HashSet<String>,
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct LinkState {
+    placed: Vec<(String, String)>,
+    pending: Vec<String>,
+}
+impl LinkState {
+    pub(super) fn valid(&self) -> bool {
+        self.placed.len() <= Links::CAP
+            && self.placed.iter().all(|(id, client)| {
+                !id.is_empty() && (entry_link(Some(client)).is_some() || leg_link(client))
+            })
+            && self.pending.iter().all(|client| leg_link(client))
+            && self
+                .placed
+                .iter()
+                .map(|row| &row.0)
+                .collect::<HashSet<_>>()
+                .len()
+                == self.placed.len()
+    }
+}
 impl Links {
     const CAP: usize = 3 * 256;
     pub(super) fn remember(&mut self, id: &str, client: Option<&str>) {
@@ -105,35 +129,124 @@ impl Links {
         else {
             return;
         };
-        self.0.retain(|(known, _)| known != id);
-        if self.0.len() == Self::CAP {
-            self.0.pop_front();
+        self.placed.retain(|(known, _)| known != id);
+        if self.placed.len() == Self::CAP {
+            self.placed.pop_front();
         }
-        self.0.push_back((id.to_owned(), client.to_owned()));
+        self.placed.push_back((id.to_owned(), client.to_owned()));
     }
     fn get(&self, id: &str) -> Option<&str> {
-        self.0
+        self.placed
             .iter()
             .find(|(known, _)| known == id)
             .map(|(_, client)| client.as_str())
     }
-    /// A moved leg's replacement takes over its link (the move cancels the old one).
+    /// A moved order's replacement takes over its link.
     pub(super) fn rekey(&mut self, old: &str, new: &str) {
-        if let Some(known) = self
-            .0
-            .iter_mut()
-            .find(|(known, client)| known == old && leg_link(client))
-        {
+        if let Some(known) = self.placed.iter_mut().find(|(known, _)| known == old) {
             known.0 = new.to_owned();
         }
     }
     /// The native ID a leg this client placed was given.
     fn native(&self, client: &str) -> Option<&str> {
-        self.0
+        let mut matches = self
+            .placed
             .iter()
-            .rev()
-            .find(|(_, known)| known == client)
-            .map(|(id, _)| id.as_str())
+            .filter(|(_, known)| known == client)
+            .map(|(id, _)| id.as_str());
+        let id = matches.next()?;
+        matches.all(|other| other == id).then_some(id)
+    }
+    pub(super) fn snapshot(&self, jobs: &HashMap<CommandId, Run>) -> LinkState {
+        let mut pending = self.pending.clone();
+        for run in jobs.values() {
+            pending.extend(run.job.steps.iter().filter_map(|step| {
+                matches!(step.call, Call::Place)
+                    .then(|| step.params.text_value("clientOrderId"))
+                    .flatten()
+                    .filter(|client| leg_link(client))
+                    .map(str::to_owned)
+            }));
+            pending.extend(
+                run.writes
+                    .unresolved_clients()
+                    .filter(|client| leg_link(client)),
+            );
+            if run.job.replaces_cancelled.is_some()
+                && (run
+                    .job
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.call, Call::Place))
+                    || run.writes.any_unresolved())
+                && let Some(client) = run
+                    .job
+                    .guard
+                    .as_ref()
+                    .and_then(|guard| self.get(&guard.order.id))
+                && leg_link(client)
+            {
+                pending.insert(client.to_owned());
+            }
+        }
+        let mut pending: Vec<_> = pending.into_iter().collect();
+        pending.sort();
+        LinkState {
+            placed: self.placed.iter().cloned().collect(),
+            pending,
+        }
+    }
+    pub(super) fn import(&mut self, state: LinkState) {
+        for (id, client) in state.placed {
+            if self.get(&id).is_none() {
+                self.remember(&id, Some(&client));
+            }
+        }
+        self.pending = state.pending.into_iter().collect();
+    }
+}
+
+#[cfg(test)]
+mod link_state_tests {
+    use super::*;
+
+    #[test]
+    fn incoming_state_keeps_local_links_and_never_selects_a_conflicting_leg_id() {
+        let client = leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss);
+        let mut local = Links::default();
+        local.remember("701", Some(&client));
+        local.import(LinkState::default());
+        assert_eq!(local.native(&client), Some("701"));
+        let mut source = Links::default();
+        source.remember("702", Some(&client));
+        local.import(source.snapshot(&HashMap::new()));
+        assert_eq!(local.native(&client), None);
+    }
+
+    #[test]
+    fn invalid_or_duplicate_native_links_are_refused_before_import() {
+        for placed in [
+            vec![("701".into(), "plain".into())],
+            vec![(
+                String::new(),
+                leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss),
+            )],
+            vec![
+                (
+                    "701".into(),
+                    leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss)
+                );
+                2
+            ],
+        ] {
+            assert!(
+                !LinkState {
+                    placed,
+                    pending: Vec::new()
+                }
+                .valid()
+            );
+        }
     }
 }
 /// What this client knows of a leg's placement once its entry's cancel is proven.
@@ -175,7 +288,9 @@ impl LegFacts {
             .iter()
             .flat_map(|entry| entry.legs.iter().map(|&kind| leg_id(&entry.stem, kind)))
             .map(|client| {
-                let placement = if let Some(id) = links.native(&client) {
+                let placement = if links.pending.contains(&client) {
+                    Placement::Pending
+                } else if let Some(id) = links.native(&client) {
                     Placement::Placed(id.to_owned())
                 } else if jobs.values().any(|run| {
                     run.job.steps.iter().any(|step| {
@@ -286,6 +401,7 @@ enum State {
 }
 struct Linked {
     id: String,
+    client: Option<String>,
     symbol: String,
     market: String,
     stem: String,
@@ -408,6 +524,10 @@ pub(super) fn attach(
         *link = Some(Link::Entry(cascade.entries.len()));
         cascade.entries.push(Linked {
             id: order.id.clone(),
+            client: order
+                .client_order_id
+                .as_ref()
+                .map(|client| client.trim().to_ascii_lowercase()),
             symbol: order.symbol.clone(),
             market: market.id.clone(),
             stem: stem.to_owned(),
@@ -720,7 +840,10 @@ impl Cascade {
             return Err("BingX answered for another order".into());
         }
         if !row.client_order_id.is_empty()
-            && row.client_order_id != entry_id(&entry.stem, entry.legs)
+            && entry
+                .client
+                .as_ref()
+                .is_some_and(|client| *client != row.client_order_id)
         {
             return Err("its client ID doesn’t match".into());
         }

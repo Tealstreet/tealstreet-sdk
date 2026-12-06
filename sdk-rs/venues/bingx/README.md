@@ -245,9 +245,33 @@ Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 
-Entries placed before this change, split entries (above the market's maximum
-quantity) and entries whose price was moved with `cancelReplace` (the replacement
-gets a new plain ID) have no link and keep today's behaviour.
+VENUE_STATE version 4 carries the bounded native placement-ID links to frame-fed
+engines, including links for entries whose account rows omit `clientOrderId`.
+Queued, in-flight and unconfirmed linked leg placements remain pending across the
+handoff, so an empty snapshot cannot settle them. A receiving engine retains its
+own placement links when a source does not know them; conflicting leg IDs fall
+back to the conservative symbol read. Successful `cancelReplace` moves an entry's
+link to its replacement ID, preserving the later cancellation cascade.
+
+Entries placed before link tracking, split entries (above the market's maximum
+quantity), and placements whose native IDs no live engine remembers still use
+the conservative symbol read. A reload cannot recover an unreported linkage by
+matching a conditional order's price, side or quantity.
+
+## Attachment omissions during amendment (EYJ, F06, DZG)
+
+A complete WebSocket update with no optional native attachment fields preserves
+the prior REST-confirmed absence for the same order, native kind and position
+side. This prevents a routine update before a price edit from refusing it, or
+one during `cancelReplace` from reporting an accepted replacement as uncertain.
+The standalone bracket's placement IDs remain the entry/leg linkage evidence.
+
+An order seen only on the stream has no REST absence proof. Incomplete, malformed
+or financially invalid updates still fence price edits until a fresh open-orders
+read; positive native protection stays sticky. The unsent refusal asks for an
+open-orders refresh and retry, and is an SDK order warning. If protection becomes
+uncertain after a destructive request was sent, its partial-outcome message and
+severity remain unchanged, including the accepted replacement ID.
 
 **Residual.** A plain order whose caller ID was crafted in the link shape before
 this change reads as linked. Its legs are not ones this client placed, so the

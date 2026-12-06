@@ -1984,9 +1984,16 @@ impl Account {
             return;
         }
         self.bump_orders(cx.store);
-        self.protection_evidence
-            .entry(id.to_owned())
-            .or_insert(false);
+        if !native.complete_metadata()
+            || native.quantity.is_none_or(|quantity| quantity <= 0.0)
+            || native.filled.is_none_or(|filled| {
+                filled < 0.0 || native.quantity.is_some_and(|quantity| filled > quantity)
+            })
+        {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
+        }
         if native_protection(&native) {
             self.protection_evidence.insert(id.to_owned(), true);
             if let Some(parent) = native
@@ -2097,6 +2104,9 @@ impl Account {
             self.covered_history.insert(id.to_owned());
         }
         let Some(mut order) = map_order(&native, cx) else {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
             return;
         };
         order.filled = effective_filled.max(cx.store.order(id).map_or(0.0, |order| order.filled));

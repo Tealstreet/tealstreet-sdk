@@ -4377,7 +4377,7 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     }]}}).to_string();
     let mut h = Harness::ready_with_orders(&orders);
     let state = h.engine.venue().export_venue_state().unwrap();
-    assert_eq!(state[0], 3);
+    assert_eq!(state[0], 4);
     assert!(String::from_utf8_lossy(&state).contains("8389765519993909001"));
     let mut source = safe_cex_engine::Store::default();
     source.set_markets(h.engine.store().markets().to_vec());
@@ -4705,7 +4705,7 @@ fn atomic_replace_with_late_unknown_keeps_accepted_identity_and_warns_about_prot
     }));
     finish_protection_price_reads(&mut h);
     let replacement = h.take("/trade/cancelReplace");
-    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
     h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
     let error = &h
         .failures
@@ -4754,7 +4754,7 @@ fn atomic_replace_with_late_unknown_and_lost_response_warns_without_inventing_a_
     }));
     finish_protection_price_reads(&mut h);
     let replacement = h.take("/trade/cancelReplace");
-    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
     h.event(Event::HttpFailed {
         request: replacement.id,
         error: "response lost after dispatch",
@@ -5049,6 +5049,35 @@ fn stream_parent_link_is_retained_and_refuses_child_replacement() {
 }
 
 #[test]
+fn complete_stream_omission_keeps_rest_confirmed_absence_before_and_during_price_replace() {
+    for before in [true, false] {
+        let mut h = Harness::ready();
+        h.requests.clear();
+        let update = r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#;
+        if before {
+            h.message(update);
+        }
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        let replacement = h.take("/trade/cancelReplace");
+        if !before {
+            h.message(update);
+        }
+        h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+        assert!(
+            !h.failures.iter().any(|(command, _)| *command == 89),
+            "before={before}: {:?}",
+            h.failures
+        );
+    }
+}
+
+#[test]
 fn ws_only_unknown_protection_refuses_price_but_native_quantity_amend_is_safe() {
     for price in [false, true] {
         let mut h = Harness::ready_with_orders(r#"{"code":0,"data":{"orders":[]}}"#);
@@ -5211,7 +5240,7 @@ fn late_protection_after_cancel_preserves_replacement_refusal_and_warns_about_at
         }));
         let cancel = h.take("/trade/order?");
         assert_eq!(cancel.method, Method::Delete);
-        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","q":"0.1","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
         if linked {
             row["o"]["i"] = 8389765519993909001_u64.into();
             row["o"]["li"] = ORDER_ID.into();
@@ -5297,7 +5326,7 @@ fn a_sent_cancel_with_late_protection_keeps_its_captured_stop_replacement() {
         }));
         let cancel = h.take("/trade/order?");
         assert_eq!(cancel.method, Method::Delete);
-        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","q":"0.1","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
         if linked {
             row["o"]["i"] = 8389765519993909001_u64.into();
             row["o"]["li"] = ORDER_ID.into();
@@ -5408,7 +5437,7 @@ fn terminal_unknown_protection_survives_an_active_amend_then_retires_after_settl
     }));
     finish_protection_price_reads(&mut h);
     let replacement = h.take("/trade/cancelReplace");
-    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
     assert!(
         h.engine
             .venue()
