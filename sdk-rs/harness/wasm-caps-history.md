@@ -34,11 +34,20 @@ ceilings are unchanged by this combined-cap commit.
 
 The attempted bounded pair-comparison validator measured 19,065,112 bytes in
 CI, 52 bytes larger than the original hash-set validator's 19,065,060 bytes;
-that experiment was reverted before this composed build. #4130 lands first.
-#4131 must plain-merge master and obtain fresh composed size evidence and
-actually executed successful combined consumers before landing; this measured
-reserve is not permission to assume that later builds compose linearly.
-Both combined-consumer jobs and final-head size checks remain merge gates.
+that experiment was reverted before this composed build.
+
+The initial plan had #4130 landing first, but #4131 landed first at master
+`c80482b206b614d7344889b0078ea14990141da3`. A clean plain master merge into
+#4130 produced `42316b72086007a775197327462f4c6b886feedd`, tree
+`38909ecc86118065d79ccc0c532e937a44d6a226`, build-input fingerprint
+`015ea88d784d45f1144bcf2337363e4bd5c0c25d2937c94126207ae4fc580bd4`.
+The same canonical build was rerun on that actual merged head: both targets
+again measured 19,067,646 bytes with the identical SHA256 above. Re-running
+the unchanged generator API retained the 19,078,144-byte combined ceiling
+and 10,498-byte reserve. This second measurement is also local, not a CI seal.
+#4130 now lands second; no linear size-composition assumption was used.
+Fresh exact-head independent CLEARs, both actually executed successful
+combined-consumer jobs and final-head size checks remain merge gates.
 
 ## 2026-12-06 — #4130 BingX native bracket identity and protection certainty
 
