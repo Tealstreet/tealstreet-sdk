@@ -4138,3 +4138,29 @@ combined cap growth as well as the earlier five-family increases.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19054196 | 19053568 | 19064832 | **19064832** (+11264) | 10636 |
+
+## 2026-12-06 — #4131 expected protective-amend refusal classification
+
+CI [47708985771](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47708985771)
+for PR head `ae1c835c6c80f53fc0a60566a0305aedd65a1fe1` sealed its merge-ref
+source `2c75cdbdd313e6128e257991dd0f1491a95e0a0c`. Artifact `16012008437`
+measures optimized Bybit web and Node modules at 2,874,456 bytes (SHA256
+`60d0a1a70e99257b305daccac8a090c2cf67dbadb183ea0161b83c3b45440a5e`),
+88 bytes above the family ceiling. These inputs retain the typed protective
+refusal through Bybit planning and strip warning eligibility after effects or
+uncertainty; no order, position or trigger guard is weakened to save bytes.
+
+`update-wasm-caps.mjs` validated the artifact seal, source/run, pinned tools and
+flags, and the byte-identical build-input fingerprint at the PR head. It raises
+only Bybit to 2,885,632 bytes, the minimum whole-KiB ceiling with the existing
+10 KiB reserve, leaving 11,176 bytes. The same run's combined artifact
+`16012779570` measures web and Node at 19,055,315 bytes (SHA256
+`94db2fdf21c37fcfd1dc5bc41d161b3f1c132daa71b6c0d56a83364ff0425839`),
+9,517 below the unchanged 19,064,832 combined cap. Other family caps, profiles,
+optimizer flags and the budget mechanism are unchanged. Fresh exact-head
+Codex and Opus CLEARs must name this family cap growth; successful combined
+consumers at the new head remain required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bybit | 2874456 | 2874368 | 2885632 | **2885632** (+11264) | 11176 |
