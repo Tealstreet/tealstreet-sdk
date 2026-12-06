@@ -1915,21 +1915,6 @@ impl AsterDex {
             .as_mut()
             .map(|cascade| cascade.after_read(link, reply))
             .unwrap_or_default();
-        if !follow.is_empty()
-            && response.is_ok()
-            && let Some(leg) = leg
-            && let Err(error) = cx.plan_independent_writes(leg, 120, 120_000)
-        {
-            let mut error = error.venue_error();
-            if let Some(detail) = job.cascade_detail() {
-                error.message = format!("{}. {detail}", error.message);
-                error.presents = true;
-            }
-            if let Some((plan, _)) = &plan {
-                let _ = cx.fail_plan(plan, job.failure(error));
-            }
-            return;
-        }
         // A leg read live, or not proven ended after the caller's unproven cancel, may
         // be open whatever that cancel let this client assume: it is no longer applied.
         for id in &reopened {
@@ -1946,7 +1931,6 @@ impl AsterDex {
                 );
             }
         }
-        job.queue_cascade(follow);
         // A reopened order the store hasn't seen keeps the route its cancel removed,
         // and the leg link a prune may have dropped with it.
         let mut unrouted: Vec<_> = (reopened.iter())
@@ -1971,6 +1955,22 @@ impl AsterDex {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        if !follow.is_empty()
+            && response.is_ok()
+            && let Some(leg) = leg
+            && let Err(error) = cx.plan_independent_writes(leg, 120, 120_000)
+        {
+            let mut error = error.venue_error();
+            if let Some(detail) = job.cascade_detail() {
+                error.message = format!("{}. {detail}", error.message);
+                error.presents = true;
+            }
+            if let Some((plan, _)) = &plan {
+                let _ = cx.fail_plan(plan, job.failure(error));
+            }
+            return;
+        }
+        job.queue_cascade(follow);
         match (leg, &plan) {
             (Some(leg), Some((plan, slot))) if !job.steps.is_empty() => {
                 match cx.continue_serial_plan(plan, slot, leg, next_call(job)) {

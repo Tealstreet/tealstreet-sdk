@@ -1064,7 +1064,11 @@ fn positional_engine() -> TestEngine {
     let ticker = early
         .iter()
         .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("/public/futures") => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                if r.url.contains("/public/futures") =>
+            {
+                Some(r.clone())
+            }
             _ => None,
         })
         .unwrap();
@@ -1344,7 +1348,7 @@ fn assert_write_rate_limits_are_unknown(protective: bool) {
         let physical: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();

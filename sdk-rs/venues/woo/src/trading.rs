@@ -1265,7 +1265,10 @@ impl Woo {
                 let root = if steps.iter().any(|step| matches!(step, Step::Cascade(_))) {
                     match cx.admit_native_independent_writes(120, 120_000) {
                         Ok(root) => Some(root),
-                        Err(_) => return,
+                        Err(error) => {
+                            cx.fail(command, error.venue_error());
+                            return;
+                        }
                     }
                 } else {
                     None

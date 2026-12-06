@@ -523,6 +523,11 @@ pub enum Action {
         socket: SocketId,
     },
     Http(HttpRequest),
+    /// Native cleanup: hosts must refuse sends at or after this engine-clock deadline.
+    BoundedHttp {
+        request: HttpRequest,
+        deadline_ms: f64,
+    },
     ManagedHttp(Box<crate::request_context::HttpAction>),
     /// Shared outbound envelope. Drain unwraps nonzero signing attempts;
     /// zero carries a `WebSocketWriteBinding` for the host's final write claim.
@@ -582,6 +587,16 @@ impl PartialEq for Action {
             }
             (Self::WsClose { socket: a }, Self::WsClose { socket: b }) => a == b,
             (Self::Http(a), Self::Http(b)) => a == b,
+            (
+                Self::BoundedHttp {
+                    request: a,
+                    deadline_ms: b,
+                },
+                Self::BoundedHttp {
+                    request: c,
+                    deadline_ms: d,
+                },
+            ) => (a, b) == (c, d),
             (Self::ManagedHttp(a), Self::ManagedHttp(b)) => a == b,
             (
                 Self::SignedOutbound {
@@ -8571,6 +8586,27 @@ impl<V: Venue> Engine<V> {
             self.io.assert_actions_safe();
         }
         self.flush_journal_unknowns();
+        if V::native_independent_write_plans() {
+            for action in &mut self.io.core.actions {
+                if let Action::Http(request) = action
+                    && let Some(deadline_ms) = self
+                        .io
+                        .core
+                        .request_contexts
+                        .native_request_deadline(request.id)
+                {
+                    let Action::Http(request) =
+                        std::mem::replace(action, Action::ClearTimer { timer: TimerId(0) })
+                    else {
+                        unreachable!()
+                    };
+                    *action = Action::BoundedHttp {
+                        request,
+                        deadline_ms,
+                    };
+                }
+            }
+        }
         self.io.core.actions.drain(..)
     }
 

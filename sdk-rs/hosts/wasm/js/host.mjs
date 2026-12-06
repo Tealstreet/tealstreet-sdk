@@ -1168,8 +1168,10 @@ export class EngineHost {
     const id = action.request;
     const controller = new AbortController();
     this.requests.set(id, controller);
+    let prepared;
+    let bound;
     try {
-      const response = await this.transport.request({
+      const packet = {
         method: action.method,
         ...(action.route ? { route: action.route } : {}),
         ...(action.timeoutMs !== undefined ? { timeoutMs: action.timeoutMs } : {}),
@@ -1177,7 +1179,35 @@ export class EngineHost {
         headers: Object.fromEntries(action.headers),
         body: action.body,
         signal: controller.signal,
-      });
+      };
+      let response;
+      if (action.deadlineMs === undefined) {
+        response = await this.transport.request(packet);
+      } else {
+        const remaining = () => action.deadlineMs - this.transport.now();
+        const check = () => {
+          const left = remaining();
+          if (this.disposed || controller.signal.aborted || !Number.isFinite(left) || left <= 0)
+            throw new Error('Cancellation cleanup reached its deadline');
+        };
+        check();
+        packet.request = id;
+        packet.timeoutMs = Math.max(1, Math.min(packet.timeoutMs ?? Infinity, Math.floor(remaining())));
+        if (!this.transport.prepareHttp) throw new Error('Bounded HTTP is unsupported');
+        prepared = await this.transport.prepareHttp(packet);
+        check();
+        bound = prepared.bind(packet);
+        const release = () => {
+          this.assertHttpHandoffIdle();
+          check();
+          if (!bound.ready()) throw new Error('Bounded HTTP is not ready');
+          check();
+          response = bound.dispatch();
+        };
+        if (bound.admitDispatch) await bound.admitDispatch(release);
+        else release();
+        response = await response;
+      }
       if (!this.disposed) await this.receive(id, response);
     } catch (error) {
       if (!this.disposed) {
@@ -1185,6 +1215,8 @@ export class EngineHost {
         if (!this.disposed) this.run(this.invoke(this.engine.httpFailed, id, message, this.transport.now()));
       }
     } finally {
+      bound?.cancel?.();
+      prepared?.cancel?.();
       this.requests.delete(id);
       this.stageCauses.delete(`http:${id}`);
     }

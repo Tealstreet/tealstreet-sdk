@@ -1052,7 +1052,7 @@ impl ContextRegistry {
         {
             return self.execution_leg_issued(context);
         }
-        self.spend_independent(context, now)?;
+        self.validate_independent_credit(context, now)?;
         let owner = self.command_mut(context)?;
         let pending = owner.pending.checked_add(1).ok_or(Error::Capacity)?;
         if context.operation() == Operation::Mutation {
@@ -1084,6 +1084,7 @@ impl ContextRegistry {
             }
         }
         owner.pending = pending;
+        self.spend_independent(context);
         Ok(())
     }
 

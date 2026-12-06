@@ -1507,7 +1507,10 @@ impl Grvt {
         if matches!(command, Command::CancelOrders { .. }) && queued_note.is_some() {
             let root = match cx.admit_native_independent_writes(120, 120_000) {
                 Ok(root) => root,
-                Err(_) => return true,
+                Err(error) => {
+                    cx.fail(id, error.venue_error());
+                    return true;
+                }
             };
             self.trading.native_roots.insert(id, (root, queued_note));
         }

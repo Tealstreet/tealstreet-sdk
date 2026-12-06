@@ -480,6 +480,11 @@ cancellation queues admit an engine-owned native cleanup lease during original
 Cancel dispatch. Every physical request consumes a fixed credit and is attributed
 to that exact owner. The same absolute deadline bounds queued, HTTP, signing,
 login and pacing waits; completion revokes the lease and retires its requests.
+Draining a native cleanup packet produces `Action::BoundedHttp` with its absolute
+engine-clock deadline, including after signing. Native transports must support
+`request_bounded`; browser hosts require prepare/bind/dispatch support and recheck
+the deadline after preparation and immediately before dispatch. Unsupported
+transports refuse the packet. Ordinary native HTTP keeps its existing contract.
 Every venue retains its entry-fill, link, side and protection checks. At the
 cleanup deadline the engine drains active calls through native failure reporting,
 then seals once with per-leg manual-check warnings. Confirmed sibling cleanup

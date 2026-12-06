@@ -380,7 +380,7 @@ impl Managed {
             return Err(Error::Revoked);
         }
         self.validate(registry, now)?;
-        registry.egress_live(self.lifecycle.context())
+        registry.validate_send(self.lifecycle.context(), now)
     }
 
     pub(super) fn delivery(&self) -> request_context_registry::Delivery {

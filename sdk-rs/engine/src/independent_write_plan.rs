@@ -10,6 +10,19 @@ pub(super) struct IndependentWrites {
 }
 
 impl ContextRegistry {
+    pub(in crate::engine) fn native_request_deadline(
+        &self,
+        request: crate::RequestId,
+    ) -> Option<f64> {
+        self.commands.values().find_map(|owner| {
+            let plan = owner.independent.as_ref()?;
+            plan.native_requests
+                .as_ref()?
+                .contains(&request)
+                .then_some(plan.deadline)
+        })
+    }
+
     pub(in crate::engine) fn independent_deadline(&self, owner: Owner) -> Option<f64> {
         self.owner_entry(owner)?
             .independent
@@ -73,6 +86,10 @@ impl ContextRegistry {
 
     pub(in crate::engine) fn expired_independent(&self, now: f64) -> Option<Owner> {
         self.commands.iter().find_map(|(id, owner)| {
+            #[cfg(feature = "http-plans")]
+            if matches!(owner.phase, CommandPhase::Retiring(_)) {
+                return None;
+            }
             let plan = owner.independent.as_ref()?;
             (now >= plan.deadline).then_some(Owner::Command {
                 id: *id,
@@ -81,22 +98,32 @@ impl ContextRegistry {
         })
     }
 
-    pub(in crate::engine) fn spend_independent(
-        &mut self,
+    pub(in crate::engine) fn validate_independent_credit(
+        &self,
         context: &Context,
         now: f64,
     ) -> Result<(), Error> {
         self.validate_independent_deadline(context.owner(), now)?;
         if let Some(plan) = self
-            .owner_entry_mut(context.owner())
-            .and_then(|owner| owner.independent.as_mut())
+            .owner_entry(context.owner())
+            .and_then(|owner| owner.independent.as_ref())
         {
             if plan.native_requests.is_some() {
                 return Err(Error::Invalid);
             }
-            plan.remaining = plan.remaining.checked_sub(1).ok_or(Error::Capacity)?;
+            if plan.remaining == 0 {
+                return Err(Error::Capacity);
+            }
         }
         Ok(())
+    }
+    pub(in crate::engine) fn spend_independent(&mut self, context: &Context) {
+        if let Some(plan) = self
+            .owner_entry_mut(context.owner())
+            .and_then(|owner| owner.independent.as_mut())
+        {
+            plan.remaining -= 1;
+        }
     }
 }
 
@@ -531,6 +558,13 @@ mod tests {
             .request_contexts
             .register_attempt(&first, RequestId(101), 10.)
             .unwrap();
+        assert!(
+            cx.io
+                .core
+                .request_contexts
+                .register_attempt(&first, RequestId(999), 10.)
+                .is_err()
+        );
         let second = cx.http_leg_context(&root, mutation()).unwrap();
         cx.io
             .core
@@ -697,5 +731,100 @@ mod tests {
             Err(((), Error::TimedOut))
         );
         assert!(cx.io.pending.is_empty());
+    }
+    #[cfg(feature = "serial-plans")]
+    #[test]
+    fn expired_planned_owner_is_selected_only_once_before_retirement_flush() {
+        use crate::request_context::{
+            PreflightPolicy, PreflightPurpose,
+            plan::{CallAuth, SerialCall, SerialPolicy},
+        };
+        struct Probe;
+        impl crate::Venue for Probe {
+            type Pending = ();
+            fn independent_write_plans() -> bool {
+                true
+            }
+            fn start(&mut self, _: &mut Cx<'_, ()>) {}
+            fn on_open(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId) {}
+            fn on_message(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: &str) {}
+            fn on_close(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: u16) {}
+            fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: crate::Response<'_>) {}
+            fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+            fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+            fn on_command(&mut self, _: &mut Cx<'_, ()>, _: crate::Command) {}
+            fn book(&self, _: &str) -> Option<&crate::book::Book> {
+                None
+            }
+            fn books(&self) -> Box<dyn Iterator<Item = (&str, &crate::book::Book)> + '_> {
+                Box::new(std::iter::empty())
+            }
+        }
+        let mut engine = crate::Engine::new(Probe, None).unwrap();
+        engine.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        engine.io.begin_command_entry(Some(7));
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut engine.io,
+            store: &mut engine.store,
+        };
+        let preflight = cx
+            .begin_preflight(PreflightPolicy {
+                purpose: PreflightPurpose::WriteAfterReads,
+                read_credential: None,
+                write_credential: None,
+            })
+            .unwrap();
+        let (plan, _) = cx
+            .admit_serial_plan(
+                &preflight,
+                SerialCall {
+                    auth: CallAuth::Preflight,
+                    operation: Operation::Read,
+                    timeout_ms: 100,
+                    attempts: 1,
+                    pacing: None,
+                },
+                SerialPolicy {
+                    credential: None,
+                    pacing: None,
+                    refusals_complete: true,
+                },
+            )
+            .unwrap();
+        cx.io
+            .core
+            .request_contexts
+            .owner_entry_mut(plan.owner())
+            .unwrap()
+            .independent = Some(Box::new(IndependentWrites {
+            deadline: 51.,
+            remaining: 2,
+            timer: TimerId(99),
+            native_requests: None,
+        }));
+        engine.expire_independent_writes(51.);
+        engine.expire_independent_writes(52.);
+        assert!(
+            engine
+                .io
+                .core
+                .request_contexts
+                .expired_independent(52.)
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .io
+                .core
+                .actions
+                .iter()
+                .filter(|action| matches!(
+                    action,
+                    Action::Notice(crate::Notice::CommandFailed { command: 7, .. })
+                ))
+                .count(),
+            1
+        );
     }
 }

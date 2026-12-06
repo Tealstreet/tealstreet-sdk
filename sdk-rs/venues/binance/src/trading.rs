@@ -271,6 +271,7 @@ struct Job {
     leg_cancels: HashMap<String, (usize, OrderType)>,
     /// Legs a cascade could not resolve, named for the terminal.
     cascade_notes: Vec<Note>,
+    pending_cascade: Option<String>,
     native_unknown: Option<NativeUnknown>,
     /// A PM algo cancel's acknowledgement while its readback is pending.
     pm_cancel_ack: Option<NativeUnknown>,
@@ -860,6 +861,7 @@ impl Job {
     fn cascade_detail(&self, first: Vec<Note>) -> Option<String> {
         let mut notes = first;
         notes.extend(self.cascade_notes.iter().cloned());
+        notes.extend(self.pending_cascade.iter().cloned().map(Note::Open));
         notes.extend(
             self.steps
                 .iter()
@@ -1918,6 +1920,10 @@ impl BinanceFutures {
                 );
                 return;
             };
+            if matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..)) {
+                let job = self.trading.jobs.get_mut(&command).expect("present");
+                job.pending_cascade = job.unsent_note(&planned.call);
+            }
             cx.command_progress(command, planned.receipts);
             let elements = self
                 .trading
@@ -3344,6 +3350,7 @@ impl BinanceFutures {
         let Some(mut job) = self.trading.jobs.remove(&request.command) else {
             return;
         };
+        job.pending_cascade = None;
         let body = match response {
             Err(error) => Err((0, error.to_owned())),
             Ok(response) => match venue_error(&response) {

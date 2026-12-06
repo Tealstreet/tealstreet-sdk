@@ -14,6 +14,8 @@ pub(super) struct HttpPacket<'a> {
     route: Option<&'static str>,
     #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u32>,
+    #[serde(rename = "deadlineMs", skip_serializing_if = "Option::is_none")]
+    pub(super) deadline_ms: Option<f64>,
     url: &'a str,
     headers: Vec<(&'a str, &'a str)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -27,6 +29,7 @@ impl<'a> From<&'a safe_cex_engine::HttpRequest> for HttpPacket<'a> {
             method: request.method.as_str(),
             route: request.route.map(safe_cex_engine::RequestRoute::as_str),
             timeout_ms: request.timeout_ms,
+            deadline_ms: None,
             url: &request.url,
             headers: request
                 .headers

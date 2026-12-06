@@ -577,6 +577,27 @@ mod tests {
                 .is_err()
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+        let mut expired = Box::pin(connection.request(
+            RequestId(3),
+            packet(3),
+            events.clone(),
+            Some(Arc::new(move || tokio::time::Instant::now() < deadline)),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(expired.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Hold this actor turn so the queued HOW task first sees an expired deadline.
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), expired)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(received.load(Ordering::SeqCst), 0);
         let mut abandoned = Box::pin(connection.request(
             RequestId(2),
             packet(2),

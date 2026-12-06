@@ -100,7 +100,7 @@ fn http(actions: &[Action]) -> Vec<HttpRequest> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Http(r) => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r.clone()),
             _ => None,
         })
         .collect()

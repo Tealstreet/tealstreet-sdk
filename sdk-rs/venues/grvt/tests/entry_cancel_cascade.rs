@@ -93,7 +93,10 @@ fn boot_on(catalog: &str) -> (Engine<Grvt>, SocketId) {
     for _ in 0..30 {
         for action in actions {
             match action {
-                Action::Http(request) => pending.push_back(request),
+                Action::Http(request)
+                | Action::BoundedHttp {
+                    request: request, ..
+                } => pending.push_back(request),
                 Action::WsConnect {
                     socket,
                     channel: Some(SocketChannel::Private),
@@ -141,7 +144,7 @@ fn boot_on(catalog: &str) -> (Engine<Grvt>, SocketId) {
 }
 fn http_of(actions: Vec<Action>) -> impl Iterator<Item = HttpRequest> {
     actions.into_iter().filter_map(|a| match a {
-        Action::Http(r) => Some(r),
+        Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
         _ => None,
     })
 }
@@ -164,7 +167,9 @@ fn http(actions: &[Action], suffix: &str) -> HttpRequest {
 }
 fn try_http(actions: &[Action], suffix: &str) -> Option<HttpRequest> {
     actions.iter().find_map(|a| match a {
-        Action::Http(r) if r.url.ends_with(suffix) => Some(r.clone()),
+        Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with(suffix) => {
+            Some(r.clone())
+        }
         _ => None,
     })
 }
@@ -3395,11 +3400,7 @@ fn independent_cleanup_deadline_retires_hanging_sibling_after_503() {
     assert!(error.message.contains("may still be open"), "{error:?}");
     let late = reply(&mut e, &tp, 200, ACK);
     assert!(try_http(&late, "cancel_order").is_none());
-    assert!(
-        !late
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1, .. })))
-    );
+    assert!(finished(&late).is_none());
 }
 
 #[test]

@@ -180,6 +180,16 @@ pub(super) fn prepare(
     intent: Option<RoutingIntent>,
     class: Option<RequestClass>,
 ) -> HttpPrepareFuture {
+    prepare_before(transport, request, intent, class, None)
+}
+
+pub(super) fn prepare_before(
+    transport: &NetworkTransport,
+    request: HttpRequest,
+    intent: Option<RoutingIntent>,
+    class: Option<RequestClass>,
+    deadline_ms: Option<f64>,
+) -> HttpPrepareFuture {
     let http = transport.http.clone();
     let routing = transport.routing.clone();
     let guard = transport.io_guard.clone();
@@ -189,6 +199,14 @@ pub(super) fn prepare(
     let started = Instant::now();
     let class = class.unwrap_or_else(|| RequestClass::legacy(request.method, &request.url));
     let budget_ms = class.timeout_ms(request.timeout_ms);
+    let budget_ms = deadline_ms.map_or(budget_ms, |deadline| {
+        let remaining = deadline - crate::now_ms();
+        if !remaining.is_finite() || remaining <= 0. {
+            0
+        } else {
+            budget_ms.min(remaining.floor() as u32)
+        }
+    });
     let deadline = started + Duration::from_millis(u64::from(budget_ms));
     let timeout_message = move || {
         format!(
@@ -458,6 +476,9 @@ impl BoundHttp for Bound {
             if !super::io_allowed(&guard) {
                 return Err("account IO authority expired".to_owned());
             }
+            if Instant::now() >= deadline {
+                return Err("transport request timed out".to_owned());
+            }
             match packet {
                 Packet::Direct(http, packet) => {
                     direct_response(
@@ -470,8 +491,11 @@ impl BoundHttp for Bound {
                     .await
                 }
                 Packet::How(tunnel, packet) => {
+                    let deadline_guard: super::IoGuard = std::sync::Arc::new(move || {
+                        Instant::now() < deadline && super::io_allowed(&guard)
+                    });
                     tunnel
-                        .request(request, packet, response_events, guard)
+                        .request(request, packet, response_events, Some(deadline_guard))
                         .await
                 }
             }
@@ -755,6 +779,26 @@ mod tests {
                 .unwrap()
                 .contains("/private/order")
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_native_packet_cannot_bind_after_its_absolute_deadline() {
+        let transport = NetworkTransport::new();
+        let packet = request("https://example.test/cancel");
+        let prepared = prepare_before(
+            &transport,
+            packet.clone(),
+            None,
+            None,
+            Some(crate::now_ms() + 100.),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        assert!(matches!(
+            prepared.bind(packet),
+            Err(HttpPrepareError::ExpiredWithBudget(_))
+        ));
     }
 
     #[tokio::test]

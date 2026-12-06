@@ -151,8 +151,8 @@ export interface Transport {
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
   ): Socket;
-  /** Explicit prepare/bind/claim support is mandatory for managed HTTP. */
-  prepareHttp?(request: HttpPacket & { intent: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
+  /** Explicit prepare/bind/claim support is mandatory for managed and bounded native HTTP. */
+  prepareHttp?(request: HttpPacket & { intent?: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
   request(request: HttpPacket): Promise<HttpResponse>;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;

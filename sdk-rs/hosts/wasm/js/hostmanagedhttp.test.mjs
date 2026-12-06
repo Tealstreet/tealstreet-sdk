@@ -784,3 +784,23 @@ test('error-name descriptor reentry cannot settle a retired preparation', async 
   assert.deepEqual(r.events, []);
   r.host.dispose();
 });
+
+
+test('bounded native HTTP refuses a drained packet and late preparation, but sends before expiry', async () => {
+  for (const stage of ['drained', 'preparing', 'ready']) {
+    let resolve, sent = 0, cancelled = 0;
+    const prepared = {
+      bind: () => ({ ready: () => true, dispatch() { sent++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }),
+      cancel() { cancelled++; },
+    };
+    const r = rig(() => stage === 'preparing' ? new Promise((done) => { resolve = done; }) : prepared);
+    r.at(stage === 'drained' ? 51 : 1);
+    r.host.execute({ op: 'http', ...packet, deadlineMs: 51 });
+    await tick();
+    if (stage === 'preparing') { r.at(51); resolve(prepared); await tick(); }
+    assert.equal(sent, stage === 'ready' ? 1 : 0);
+    assert.equal(r.events.some((event) => event[0] === 'httpFailed'), stage !== 'ready');
+    if (stage !== 'drained') assert.equal(cancelled, 1);
+    r.host.dispose();
+  }
+});
