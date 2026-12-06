@@ -1194,8 +1194,8 @@ export class EngineHost {
         packet.request = id;
         packet.timeoutMs = Math.max(1, Math.min(packet.timeoutMs ?? Infinity, Math.floor(remaining())));
         if (!this.transport.prepareHttp) throw new Error('Bounded HTTP is unsupported');
-        prepared = await this.transport.prepareHttp(packet,
-          action.route === 'secondary' ? 'secondary' : undefined);
+        prepared = await this.transport.prepareHttp({ ...packet,
+          ...(action.route === 'secondary' ? { intent: 'secondary' } : {}) });
         check();
         bound = prepared.bind(packet);
         const release = () => {

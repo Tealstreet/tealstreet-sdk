@@ -808,10 +808,10 @@ test('bounded native HTTP refuses a drained packet and late preparation, but sen
 test('bounded native proof reads preserve secondary preparation intent', async () => {
   for (const route of [undefined, 'primary', 'secondary']) {
     let sent = 0;
-    const r = rig((request, intent) => {
+    const r = rig((request) => {
       assert.equal(request.route, route);
-      assert.equal(intent, route === 'secondary' ? 'secondary' : undefined);
-      if (request.route === 'secondary' && intent !== 'secondary') throw new Error('wrong read egress');
+      assert.equal(request.intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && request.intent !== 'secondary') throw new Error('wrong read egress');
       return { bind: () => ({ ready: () => true, dispatch() {
         sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
       } }) };
