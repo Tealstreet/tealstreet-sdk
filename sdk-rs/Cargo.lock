@@ -4274,6 +4274,7 @@ dependencies = [
 name = "safe-cex-venue-asterdex"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venue-binance",
