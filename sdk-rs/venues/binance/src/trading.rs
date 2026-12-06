@@ -2443,14 +2443,17 @@ impl BinanceFutures {
                     None
                 }
             },
-            // A cascade leg read NEW: -2011 may mean it is triggering, so it is named.
+            // Absence on the owning endpoint settles a cancel, including a linked
+            // algo leg that ended between its read and cancel.
             (
                 Call::Cancel {
                     ids: canceled,
                     proof,
                 },
-                Err((UNKNOWN_ORDER, _)),
-            ) if !unproven && cascade_leg.is_none() => {
+                Err((code @ (UNKNOWN_ORDER | NO_SUCH_ORDER), _)),
+            ) if !unproven
+                && (code == UNKNOWN_ORDER || matches!(proof, Some(CancelProof::Algo(_)))) =>
+            {
                 if matches!(proof, Some(CancelProof::Strategy(_))) {
                     unproven = true;
                     Some((
@@ -2571,6 +2574,7 @@ impl BinanceFutures {
             (_, Err(error)) => Some(error),
         };
         let mut native_fact = None;
+        let mut leg_note = None;
         if let Some((code, message)) = error {
             if !batch_reports && !SILENT_CODES.contains(&code) {
                 reports.push(message.clone());
@@ -2674,9 +2678,7 @@ impl BinanceFutures {
                         } else {
                             unconfirmed_leg(name, Some(told))
                         };
-                        if let Some(job) = self.trading.jobs.get_mut(&command) {
-                            job.cascade_notes.push(Note::Open(note.clone()));
-                        }
+                        leg_note = Some(Note::Open(note.clone()));
                         note
                     }
                     None => told,
@@ -2689,10 +2691,8 @@ impl BinanceFutures {
                     fact = fact.order_gone();
                 }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
-            } else if let Some(name) = &leg
-                && let Some(job) = self.trading.jobs.get_mut(&command)
-            {
-                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+            } else if let Some(name) = &leg {
+                leg_note = Some(Note::Open(unconfirmed_leg(
                     name,
                     Some(message.trim_end_matches('.')),
                 )));
@@ -2700,6 +2700,7 @@ impl BinanceFutures {
             if let Some(job) = self.trading.jobs.get_mut(&command)
                 && !continue_after_item_refusal
                 && !restore_planned
+                && cascade_leg.is_none()
             {
                 job.stop = true;
                 if !native_response
@@ -2796,6 +2797,9 @@ impl BinanceFutures {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        // A definitive signature refusal can be re-signed above; only its final
+        // outcome leaves a warning about a leg that may still be open.
+        job.cascade_notes.extend(leg_note);
         if !native_response
             && telemetry_request.is_some()
             && job
