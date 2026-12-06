@@ -4101,3 +4101,39 @@ unchanged. Fresh combined-consumer CI remains required.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19038424 | 19037184 | 19053568 |
+
+## 2026-12-06 — #4127 engine-owned independent cascade cleanup (TEAL-362)
+
+All 27 family artifacts from canonical Rust SDK run
+[47644732743](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47644732743)
+pass the generator's seal validation at merge source
+`c951fe32f33d152ac6cae4487e2c9426abe2dde2`. Its build-input fingerprint matches
+runtime head `6d303db001a1393a35f4d7b975e4ce1f9fd7bec0` exactly. The canonical
+local combined web and Node modules at that runtime head each measure
+19,089,616 bytes (SHA256
+`a4c9b76f275b024a7b7c12b71337ad8cf1949fd99b7235094e357d534287f80e`).
+
+Before raising any ceiling, shared admission was factored into CoreCx and optional
+expiry/failure adapters were gated by venue. The five-venue prototype shrank from
+19,116,968 to 19,073,132 bytes before adding the bounded GRVT/WOO native queues.
+The completed seven-venue implementation exceeds the inherited combined ceiling
+by 36,048 bytes. `planWasmCaps` generates only the necessary over-cap family and
+combined increases below, restoring the existing 10 KiB reserve rounded to KiB.
+Under-cap family ceilings, build flags, optimizer passes and construction
+membership remain unchanged. The final plain-cancel test receives formatting only
+after these source-bound measurements; runtime code is unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| asterdex | 2546883 | 2542592 | 2557952 | **2557952** (+15360) | 11069 |
+| bingx | 2509942 | 2506752 | 2521088 | **2521088** (+14336) | 11146 |
+| bitunix | 2249968 | 2249728 | 2260992 | **2260992** (+11264) | 11024 |
+| bybit | 2875889 | 2874368 | 2886656 | **2886656** (+12288) | 10767 |
+| grvt | 2363666 | 2352128 | 2374656 | **2374656** (+22528) | 10990 |
+| lighter | 2532680 | 2531328 | 2543616 | **2543616** (+12288) | 10936 |
+| mexc | 2200849 | 2199552 | 2211840 | **2211840** (+12288) | 10991 |
+| okx | 2367544 | 2363392 | 2378752 | **2378752** (+15360) | 11208 |
+| txflow | 2387492 | 2385920 | 2398208 | **2398208** (+12288) | 10716 |
+| weex | 2271357 | 2270208 | 2282496 | **2282496** (+12288) | 11139 |
+| woo | 3103219 | 3093504 | 3113984 | **3113984** (+20480) | 10765 |
+| combined | 19089616 | 19053568 | 19100672 | **19100672** (+47104) | 11056 |
