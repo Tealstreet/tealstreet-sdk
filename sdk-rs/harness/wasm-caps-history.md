@@ -4101,3 +4101,22 @@ unchanged. Fresh combined-consumer CI remains required.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19038424 | 19037184 | 19053568 |
+
+## 2026-12-06 — #4128 terminal relay route classification and reconnect
+
+CI [47666762142](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47666762142)
+for PR head `4389f302666ec2f1b9238f3e73406f9b51ba86fd` sealed its merge-ref
+source `3641424bc0e6da9feba96649d79b1fcc3a2714eb`. The shared typed refusal
+and explicit reconnect boundary grow five families past their current ceilings
+by 42–683 bytes. `update-wasm-caps.mjs` validated that run's sealed artifacts
+and the byte-identical build-input fingerprint of the PR head, then restored
+the existing 10 KiB reserve, rounded up to KiB. The combined cap and build flags
+are unchanged. Independent exact-head CLEARs must name this cap growth.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| grvt | 2352595 | 2352128 | 2363392 | **2363392** (+11264) | 10797 |
+| lighter | 2531500 | 2531328 | 2542592 | **2542592** (+11264) | 11092 |
+| mexc | 2199680 | 2199552 | 2210816 | **2210816** (+11264) | 11136 |
+| txflow | 2386603 | 2385920 | 2397184 | **2397184** (+11264) | 10581 |
+| weex | 2270250 | 2270208 | 2281472 | **2281472** (+11264) | 11222 |
