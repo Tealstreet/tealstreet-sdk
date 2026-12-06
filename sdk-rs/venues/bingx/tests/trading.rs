@@ -3824,6 +3824,19 @@ fn final_claim_refuses_stale_crossed_changed_or_unprotected_stops_and_unwinds() 
         }
         h.collect();
         assert!(h.requests.is_empty(), "{case}");
+        if case == "gone-position" {
+            assert_eq!(
+                h.failures[0].cause_code,
+                Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused),
+                "{case}: {:?}",
+                h.failures[0]
+            );
+            assert!(
+                h.failures[0]
+                    .message
+                    .contains("Refresh and check your positions")
+            );
+        }
         assert_eq!(
             h.failures[0].outcome,
             Some(safe_cex_engine::Outcome::NotSent),

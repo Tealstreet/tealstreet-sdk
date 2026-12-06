@@ -157,7 +157,7 @@ impl PartialStopGuard {
         };
         if !unchanged || self.original.filled != 0.0 || !self.position_open(store) {
             return Err(safe_cex_engine::protective_amend::refused(Some(format!(
-                "The original {} protection or position changed. Check your open orders before editing it.",
+                "The original {} protection or position changed, so the edit wasn't sent. Refresh and check your open orders before editing it.",
                 self.symbol
             ))));
         }
@@ -518,9 +518,9 @@ impl BybitLinear {
 
     /// The native job for one trade command once its preconditions hold;
     /// `None` for commands Bybit trading does not plan.
-    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, String>> {
+    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, VenueError>> {
         Some(match command {
-            Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders),
+            Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders).map_err(not_sent),
             // A row a snapshot dropped may still rest: its kept copy names its symbol
             // (AGT-394, TEAL-289).
             Command::CancelOrders { ids, .. } => ids
@@ -533,7 +533,8 @@ impl BybitLinear {
                         .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
                 .collect::<Result<Vec<Order>, String>>()
-                .map(|orders| self.plan_cancel(&orders)),
+                .map(|orders| self.plan_cancel(&orders))
+                .map_err(not_sent),
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row or kept copy: 110001 on the wrong symbol
             // would read as cancelled while the order rests on its real one (TEAL-25).
@@ -553,10 +554,13 @@ impl BybitLinear {
                     }
                 })
                 .collect::<Result<Vec<Order>, String>>()
-                .map(|orders| self.plan_cancel(&orders)),
+                .map(|orders| self.plan_cancel(&orders))
+                .map_err(not_sent),
             Command::AmendOrder {
                 id, price, amount, ..
-            } => self.plan_amend(cx, id, *price, *amount),
+            } => self
+                .plan_amend(cx, id, *price, *amount)
+                .map_err(|error| error.outcome(Outcome::NotSent)),
             Command::CancelSymbolOrders { symbol, .. } => {
                 if self.variant.is_hyro() {
                     let orders: Vec<Order> = cx
@@ -620,7 +624,9 @@ impl BybitLinear {
             }
             Command::SetLeverage {
                 symbol, leverage, ..
-            } => plan_leverage(cx, self.paths.category, symbol.clone(), *leverage),
+            } => {
+                plan_leverage(cx, self.paths.category, symbol.clone(), *leverage).map_err(not_sent)
+            }
             Command::SetMarginType { isolated, .. } => {
                 let mode = if *isolated {
                     "ISOLATED_MARGIN"
@@ -1408,7 +1414,7 @@ impl BybitLinear {
         order: &Order,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
             return Err("Only an open Partial position stop can be amended".into());
         }
@@ -1455,7 +1461,8 @@ impl BybitLinear {
                     number(requested),
                     order.symbol,
                     number(market.precision.amount)
-                ));
+                )
+                .into());
             }
             if !amount.is_finite() || amount < 0.0 {
                 return Err(
@@ -1477,7 +1484,7 @@ impl BybitLinear {
                         "stop"
                     },
                     order.symbol
-                ));
+                ).into());
             }
             let (body, reference) =
                 self.trading_stop_body(cx, order, kind, price, trigger, amount, None);
@@ -1499,8 +1506,7 @@ impl BybitLinear {
             guard
                 .validate_order(cx.store, false)
                 .and_then(|()| guard.validate_original(cx.store, cx.now))
-                .and_then(|()| guard.validate(cx.store, cx.now))
-                .map_err(|error| error.message)?;
+                .and_then(|()| guard.validate(cx.store, cx.now))?;
             // The stop as it stands, to put back exactly if its replacement is refused.
             let (restore, _) = self.trading_stop_body(
                 cx,
@@ -1559,9 +1565,7 @@ impl BybitLinear {
                 }
                 let mut native_guard = guard.clone();
                 native_guard.price = native_price;
-                native_guard
-                    .validate(cx.store, cx.now)
-                    .map_err(|error| error.message)?;
+                native_guard.validate(cx.store, cx.now)?;
                 let native = Body::new()
                     .str("category", self.category_for(&order.symbol).as_str())
                     .str("symbol", &order.symbol)
@@ -1587,10 +1591,10 @@ impl BybitLinear {
             return Err("Bybit inverse stop and take-profit sizes cannot be edited".into());
         }
         // Partial trading-stop only adds protection; it cannot edit the existing leg.
-        Err(format!(
+        Err(safe_cex_engine::protective_amend::refused(Some(format!(
             "A fresh mark price is required before replacing this protection; your {} order is unchanged",
             order.symbol
-        ))
+        ))))
     }
 
     /// Native trigger edits precede the guarded Partial stop replacement fallback.
@@ -1600,7 +1604,7 @@ impl BybitLinear {
         id: &str,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, VenueError> {
         let order = cx
             .store
             .order(id)
@@ -1723,7 +1727,7 @@ impl BybitLinear {
         }
         let conditional = stop || order.kind == OrderType::Conditional;
         if order.kind != OrderType::Limit && !conditional {
-            return Err(format!("A {:?} order cannot be amended", order.kind));
+            return Err(format!("A {:?} order cannot be amended", order.kind).into());
         }
         let price_field = if conditional { "triggerPrice" } else { "price" };
         amend(

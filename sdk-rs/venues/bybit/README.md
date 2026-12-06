@@ -165,6 +165,16 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 
 ## Amend acknowledgements (TEAL-226)
 
+Before a Partial TP/SL edit, the guard still requires the captured order (apart
+from its update time), zero execution, and a positive position on the protected
+side. Frame-fed readiness checks these again after each HTTP read; its native
+order proof also checks quantity, trigger, source, position index and Partial
+kind. Changed or triggered originals end the command without a mutation or an
+automatic retry and ask for a refresh. They carry `PROTECTIVE_AMEND_REFUSED`
+with `invalidInput` / `notSent` for warning presentation (TEALSTREET-NEXT-EQT,
+TEALSTREET-NEXT-EYP). Missing proof stays a network failure; these guards do not
+infer that a missing position actually closed during a reconnect.
+
 A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
 every variant it answers the command and moves no row. Amending an order's
 price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
