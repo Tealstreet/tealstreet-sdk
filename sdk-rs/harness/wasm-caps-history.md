@@ -4120,3 +4120,21 @@ are unchanged. Independent exact-head CLEARs must name this cap growth.
 | mexc | 2199680 | 2199552 | 2210816 | **2210816** (+11264) | 11136 |
 | txflow | 2386603 | 2385920 | 2397184 | **2397184** (+11264) | 10581 |
 | weex | 2270250 | 2270208 | 2281472 | **2281472** (+11264) | 11222 |
+
+## 2026-12-06 — #4128 combined route lifecycle reserve
+
+CI [47669902575 / combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47669902575/job/146147177081)
+for PR head `372aeaabc66df7f9df00fd667c0c6ac36501576e` passed all 52 combined
+capability conformance tests, then measured both optimized web and Node modules
+at 19,054,196 bytes (SHA256
+`18df534a147e06575994890d4062e56347229ae1e19339ce07010e2a0c7ceab7`).
+The typed refusal, reconnect and startup-readiness changes exceed the combined
+ceiling by 628 bytes. The size gate stops before artifact upload; the same-run
+budget log supplies both measurements and hashes. `planWasmCaps` restores the
+documented 10 KiB reserve, rounded up to KiB, in this separate cap commit.
+Family caps and build flags are unchanged. New exact-head CLEARs must name this
+combined cap growth as well as the earlier five-family increases.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19054196 | 19053568 | 19064832 | **19064832** (+11264) | 10636 |
