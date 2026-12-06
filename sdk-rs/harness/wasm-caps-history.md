@@ -4174,3 +4174,24 @@ combined cap growth as well as the earlier five-family increases.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19054196 | 19053568 | 19064832 | **19064832** (+11264) | 10636 |
+
+## 2026-12-06 — #4127 bounded cleanup after the master merge
+
+Canonical Rust SDK run [47705875692](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47705875692)
+sealed the Crypto.com, Kraken and Paradex family artifacts at merge-ref source
+`2cad9134cc671448cfa3c9efff4226707715b1f7`. The measured input fingerprint
+`a589c18bf8ee68f2b58a38e096a2b8c4047fe821ff44c08a1d874d7a53842ff1`
+matches runtime head `340063e1f24dfe563ad2f3e56396285f1fa4c056` exactly.
+`update-wasm-caps.mjs` validated each seal and Node module hash, measured the
+larger optimized web/Node module, and restored the existing 10 KiB reserve
+rounded up to KiB. These families exceed their inherited ceilings by 869,
+1,268 and 140 bytes respectively. Unmeasured family and combined caps, build
+flags and optimizer settings are unchanged. New exact-head CLEARs must name
+this measured cap growth. Follow-up TxFlow, Bybit and Bitget fixture changes
+only handle the new action variant and change no runtime source.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cryptocom | 2049893 | 2049024 | 2060288 | **2060288** (+11264) | 10395 |
+| kraken | 2526452 | 2525184 | 2537472 | **2537472** (+12288) | 11020 |
+| paradex | 2555020 | 2554880 | 2566144 | **2566144** (+11264) | 11124 |
