@@ -4244,3 +4244,24 @@ consumers at the new head remain required.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | bybit | 2874456 | 2874368 | 2885632 | **2885632** (+11264) | 11176 |
+
+## 2026-12-06 — #4127 Bitget reserve after protective-refusal merge
+
+Canonical Rust SDK run [47714674190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47714674190)
+sealed Bitget family artifact `16015270560` at merge-ref source
+`797d65a4e4ed5e50dab71e71bab78346fd6dc4c2`. Its build-input fingerprint
+`bb245f6e1b621aa9d6432631fdbb52e33173c0d9f184288791823f927bb824c6`
+matches clean runtime head `1e63f3768422b5db1838c2a0050e6caa81a6cc8b`.
+Both optimized web and Node modules measure 3,114,299 bytes (SHA256
+`c02ccf6fa480f835415b76be93cc44d0c0934591aad2f994c1a205fb5a14be4a`),
+315 bytes above the inherited family ceiling. The same overrun stops the
+Bitget USDC replay before measurement. `update-wasm-caps.mjs` validates the
+artifact seal, source/run identity, pinned tools and flags, and module hashes,
+then restores the existing 10 KiB reserve rounded up to KiB. This separate
+cap commit changes no other ceiling, runtime code or optimizer setting.
+Fresh exact-head CLEARs must name this growth alongside the retained earlier
+increases; all new-head Rust checks and executed combined consumers remain required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bitget | 3114299 | 3113984 | 3125248 | **3125248** (+11264) | 10949 |
