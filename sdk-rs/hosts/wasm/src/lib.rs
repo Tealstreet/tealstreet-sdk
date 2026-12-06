@@ -616,12 +616,11 @@ fn encode(actions: &[Action]) -> String {
             Action::BoundedHttp {
                 request,
                 deadline_ms,
-            } => ActionOut::Http {
-                packet: HttpPacket {
-                    deadline_ms: Some(*deadline_ms),
-                    ..HttpPacket::from(request)
-                },
-            },
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },

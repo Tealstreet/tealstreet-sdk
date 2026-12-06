@@ -151,10 +151,6 @@ impl<P> Cx<'_, P> {
         {
             return Err(Error::Invalid);
         }
-        let mut requests = Vec::new();
-        requests
-            .try_reserve_exact(calls)
-            .map_err(|_| Error::Capacity)?;
         let root = self
             .admit_http_command(Policy {
                 operation: Operation::Mutation,
@@ -164,6 +160,11 @@ impl<P> Cx<'_, P> {
                 retry: crate::request_context::RetryPolicy::Never,
             })
             .map_err(|_| Error::Invalid)?;
+        let mut requests = Vec::new();
+        if requests.try_reserve_exact(calls).is_err() {
+            let _ = self.fail_context(&root, Error::Capacity.venue_error());
+            return Err(Error::Capacity);
+        }
         let timer = TimerId(self.io.next());
         let deadline = root.deadline();
         self.io
@@ -742,6 +743,9 @@ mod tests {
         struct Probe;
         impl crate::Venue for Probe {
             type Pending = ();
+            fn http_plans() -> bool {
+                true
+            }
             fn independent_write_plans() -> bool {
                 true
             }
@@ -760,7 +764,7 @@ mod tests {
                 Box::new(std::iter::empty())
             }
         }
-        let mut engine = crate::Engine::new(Probe, None).unwrap();
+        let mut engine = crate::test_support::seeded_engine(Probe);
         engine.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
         engine.io.begin_command_entry(Some(7));
         let mut cx = Cx {
@@ -768,11 +772,15 @@ mod tests {
             io: &mut engine.io,
             store: &mut engine.store,
         };
+        let credential = crate::request_context::Credential {
+            slot: crate::CredentialSlot::Primary,
+            reference: crate::signing::KeyRef("fixture".into()),
+        };
         let preflight = cx
             .begin_preflight(PreflightPolicy {
                 purpose: PreflightPurpose::WriteAfterReads,
                 read_credential: None,
-                write_credential: None,
+                write_credential: Some(credential.clone()),
             })
             .unwrap();
         let (plan, _) = cx
@@ -786,7 +794,7 @@ mod tests {
                     pacing: None,
                 },
                 SerialPolicy {
-                    credential: None,
+                    credential: Some(credential),
                     pacing: None,
                     refusals_complete: true,
                 },

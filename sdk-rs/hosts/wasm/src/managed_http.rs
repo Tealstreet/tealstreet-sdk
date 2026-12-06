@@ -331,6 +331,14 @@ mod tests {
             encode(&[Action::Http(request.clone())]),
             r#"[{"op":"http","request":7,"method":"POST","timeoutMs":900,"url":"https://venue.test/read","headers":[],"body":"{}"}]"#
         );
+        let bounded: serde_json::Value = serde_json::from_str(&encode(&[Action::BoundedHttp {
+            request: request.clone(),
+            deadline_ms: 1000.,
+        }]))
+        .unwrap();
+        assert_eq!(bounded[0]["op"], "http");
+        assert_eq!(bounded[0]["request"], 7);
+        assert_eq!(bounded[0]["deadlineMs"], 1000.);
         let text = "p2:18446744073709551615:7:18446744073709551615:18446744073709551615";
         let preparation = Preparation::from_wire(text).unwrap();
         let permit_text = "r2:18446744073709551615:7:18446744073709551615:18446744073709551615:18446744073709551615";

@@ -93,10 +93,9 @@ fn boot_on(catalog: &str) -> (Engine<Grvt>, SocketId) {
     for _ in 0..30 {
         for action in actions {
             match action {
-                Action::Http(request)
-                | Action::BoundedHttp {
-                    request: request, ..
-                } => pending.push_back(request),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    pending.push_back(request)
+                }
                 Action::WsConnect {
                     socket,
                     channel: Some(SocketChannel::Private),

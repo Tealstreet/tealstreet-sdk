@@ -132,10 +132,9 @@ fn boot_capturing_public_route(
         );
         for action in drain(&mut e) {
             match action {
-                Action::Http(request)
-                | Action::BoundedHttp {
-                    request: request, ..
-                } => pending.push_back(request),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    pending.push_back(request)
+                }
                 Action::WsConnect {
                     socket,
                     channel: Some(SocketChannel::Private),
@@ -815,10 +814,11 @@ fn selected_caller_and_generated_identities_precede_their_signed_requests() {
             .iter()
             .enumerate()
             .find_map(|(index, action)| match action {
-                Action::Http(request)
-                | Action::BoundedHttp {
-                    request: request, ..
-                } if request.url.ends_with("create_order") => Some((index, request)),
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("create_order") =>
+                {
+                    Some((index, request))
+                }
                 _ => None,
             })
             .unwrap();
@@ -3498,10 +3498,11 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 r#"{"c":1000,"m":"uncertain session refusal"}"#,
             );
             let login = actions.iter().find_map(|action| match action {
-                Action::Http(request)
-                | Action::BoundedHttp {
-                    request: request, ..
-                } if request.url.ends_with("auth/api_key/login") => Some(request),
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("auth/api_key/login") =>
+                {
+                    Some(request)
+                }
                 _ => None,
             });
             let mut replayed = 0;
@@ -3635,10 +3636,11 @@ fn ambiguous_read_auth_errors_keep_the_existing_session_retry() {
             let reads: Vec<_> = actions
                 .iter()
                 .filter_map(|action| match action {
-                    Action::Http(request)
-                    | Action::BoundedHttp {
-                        request: request, ..
-                    } if request.url.ends_with("open_orders") => Some(request),
+                    Action::Http(request) | Action::BoundedHttp { request, .. }
+                        if request.url.ends_with("open_orders") =>
+                    {
+                        Some(request)
+                    }
                     _ => None,
                 })
                 .collect();
