@@ -281,6 +281,21 @@ impl Grvt {
             self.account_defer(cx, pending);
             return;
         }
+        let native_root = if let Job::Trade(request) = &pending.job {
+            request.native_root().cloned()
+        } else {
+            None
+        };
+        if let Some(root) = &native_root
+            && cx.validate_native_independent_writes(root).is_err()
+        {
+            self.fail_pending(
+                cx,
+                pending,
+                "GRVT cancellation cleanup deadline or request budget exhausted",
+            );
+            return;
+        }
         pending.auth_generation = self.account.generation;
         let (base, headers, at) = match &pending.job {
             Job::BookQuery(_) => unreachable!(),
@@ -374,7 +389,19 @@ impl Grvt {
             Some(pending.body.clone())
         };
         let builders = matches!(pending.job, Job::Account(account::Request::Builders { .. }));
-        let id = if let Some(at) = at {
+        let id = if let Some(root) = &native_root {
+            match cx.request_native_independent(root, Method::Post, url, headers, body, pending) {
+                Ok(id) => id,
+                Err((pending, _)) => {
+                    self.fail_pending(
+                        cx,
+                        pending,
+                        "GRVT cancellation cleanup deadline or request budget exhausted",
+                    );
+                    return;
+                }
+            }
+        } else if let Some(at) = at {
             cx.request_streamed_body(Method::Post, url, headers, body, at, pending)
         } else {
             cx.request(Method::Post, url, headers, body, pending)
@@ -927,6 +954,20 @@ impl Venue for Grvt {
         if cx.store.loaded().balance && cx.store.loaded().positions {
             self.sync_balance_upnl(cx);
         }
+    }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn native_independent_write_plans() -> bool {
+        true
+    }
+    fn on_native_independent_expired(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) {
+        self.expire_native_cleanup(cx, owner, error);
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         // GRVT itself refuses an untagged signer; a stale configured address must not block trading.

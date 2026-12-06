@@ -659,7 +659,14 @@ impl AsterDex {
         if let Some(journal) = &job.journal {
             evidence.write_plan(journal);
         }
-        if let Some(detail) = job.cascade_detail() {
+        if !matches!(
+            request.call,
+            Call::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        ) && let Some(detail) = job.cascade_detail()
+        {
             evidence.note(&detail);
         }
     }
@@ -1908,6 +1915,21 @@ impl AsterDex {
             .as_mut()
             .map(|cascade| cascade.after_read(link, reply))
             .unwrap_or_default();
+        if !follow.is_empty()
+            && response.is_ok()
+            && let Some(leg) = leg
+            && let Err(error) = cx.plan_independent_writes(leg, 120, 120_000)
+        {
+            let mut error = error.venue_error();
+            if let Some(detail) = job.cascade_detail() {
+                error.message = format!("{}. {detail}", error.message);
+                error.presents = true;
+            }
+            if let Some((plan, _)) = &plan {
+                let _ = cx.fail_plan(plan, job.failure(error));
+            }
+            return;
+        }
         // A leg read live, or not proven ended after the caller's unproven cancel, may
         // be open whatever that cancel let this client assume: it is no longer applied.
         for id in &reopened {
@@ -2760,6 +2782,31 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl AsterDex {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        if let Some(detail) = job.cascade_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.failure(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fee_rate;

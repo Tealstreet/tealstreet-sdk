@@ -1985,6 +1985,8 @@ impl OrdersRefresh {
 
 struct IoCore {
     websocket_write_host: bool,
+    independent_write_plans: bool,
+    native_independent_write_plans: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2299,6 +2301,8 @@ impl Default for IoCore {
     fn default() -> Self {
         Self {
             websocket_write_host: false,
+            independent_write_plans: false,
+            native_independent_write_plans: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -4157,6 +4161,9 @@ impl crate::engine::CoreCx<'_> {
             .core
             .visible_cancel_commands
             .retain(|id| *id != command);
+        if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -4544,6 +4551,32 @@ pub trait Venue {
     /// has sealed and retired it. No Store, response or completion authority.
     fn discard_unproven_http_command(&mut self, _owner: crate::request_context::Owner) {}
 
+    /// Link bounded independent cancellation cleanup only for adopting venues.
+    fn independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Native queues need their own retirement adapter; other venues omit it.
+    fn native_independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Compose unresolved leg warnings at expiry; the view cannot send.
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        error
+    }
+
     /// Finish retained queues outside another command's HTTP delivery.
     /// Context validation and journal projection still govern every completion.
     fn finish_deferred_commands(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
@@ -4684,6 +4717,16 @@ pub trait Venue {
         Self: Sized,
     {
         true
+    }
+
+    /// Retire native deferred/queued cancellation state after its engine bound.
+    /// Physical requests have already been retired; this cannot extend the lease.
+    fn on_native_independent_expired(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        _error: VenueError,
+    ) {
     }
 
     /// Render a journal-classified write failure and its warnings at publication.
@@ -5418,6 +5461,8 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.independent_write_plans = V::independent_write_plans();
+        core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -6274,6 +6319,7 @@ impl<V: Venue> Engine<V> {
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
         self.assert_live();
+        self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
         #[cfg(feature = "address-nonce")]
         {
@@ -6831,24 +6877,37 @@ impl<V: Venue> Engine<V> {
                         &make_failure(),
                         false,
                     );
-                    #[cfg(feature = "http-plans")]
-                    {
-                        use request_context_registry::ReleasedReadFailure;
-                        let origin = if kind == ErrorKind::Network {
-                            Some(ReleasedReadFailure::Network)
-                        } else if _physical_timeout && kind == ErrorKind::Timeout {
-                            Some(ReleasedReadFailure::PhysicalTimeout)
-                        } else {
-                            None
-                        };
-                        cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.http_delivery.as_ref().and_then(|delivery| {
+                            cx.io.core.request_contexts.independent_failure(delivery)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        {
+                            use request_context_registry::ReleasedReadFailure;
+                            let origin = if kind == ErrorKind::Network {
+                                Some(ReleasedReadFailure::Network)
+                            } else if _physical_timeout && kind == ErrorKind::Timeout {
+                                Some(ReleasedReadFailure::PhysicalTimeout)
+                            } else {
+                                None
+                            };
+                            cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                                self.venue.on_http_failed(cx, pending.value, make_failure());
+                            });
+                        }
+                        #[cfg(not(feature = "http-plans"))]
+                        cx.with_owned_read_failure(make_failure, |cx| {
                             self.venue.on_http_failed(cx, pending.value, make_failure());
                         });
                     }
-                    #[cfg(not(feature = "http-plans"))]
-                    cx.with_owned_read_failure(make_failure, |cx| {
-                        self.venue.on_http_failed(cx, pending.value, make_failure());
-                    });
                 }
             }
             Event::TimerFired { timer } => {
@@ -8115,6 +8174,7 @@ impl<V: Venue> Engine<V> {
 
     pub fn prepare_dispatch(&mut self, now: f64) {
         self.assert_live();
+        self.expire_independent_writes(now);
         #[cfg(feature = "address-nonce")]
         self.poll_address_setup(
             now,

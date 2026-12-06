@@ -1493,6 +1493,13 @@ impl Grvt {
         self.account.supervisor.cancel(cx);
         self.login(cx);
     }
+    pub(crate) fn take_waiting_trade(
+        &mut self,
+        command: safe_cex_engine::CommandId,
+    ) -> Option<Pending> {
+        let index = self.account.waiting.iter().position(|pending| matches!(&pending.job, Job::Trade(request) if request.native_root().is_some_and(|root| matches!(root.owner(), safe_cex_engine::request_context::Owner::Command { id, .. } if id == command))))?;
+        Some(self.account.waiting.remove(index))
+    }
     pub(crate) fn account_defer(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending) {
         if self.account.authentication_failed {
             self.fail_pending(cx, pending, "GRVT authentication failed closed");
