@@ -526,6 +526,69 @@ fn v3_options() -> Options {
 }
 
 #[test]
+fn v3_slider_orders_sign_the_final_wire_query() {
+    for (symbol, lot, tick) in [("HYPEUSDT", 0.01, 0.001), ("ZECUSDT", 0.001, 0.01)] {
+        let mut harness = Harness::options(v3_options());
+        let mut market = harness.engine.store().market("BTCUSDT").unwrap().clone();
+        market.id = symbol.into();
+        market.symbol = symbol.into();
+        market.precision = Precision {
+            amount: lot,
+            price: tick,
+        };
+        market.limits.amount.max = 6000.0;
+        harness.engine.store_mut().set_markets(vec![market]);
+        for percent in 1..=100 {
+            harness.place(json!({
+                "symbol": symbol, "type": "limit", "side": "buy",
+                "amount": 10.86 * f64::from(percent) / 100.0,
+                "price": 57.054 + f64::from(percent) * 0.00001,
+                "reduceOnly": percent % 2 == 0,
+            }));
+            let request = harness.take(Method::Post);
+            assert!(request.body.is_none());
+            let wire = request.url.split_once('?').unwrap().1;
+            let (message, signature) = wire.rsplit_once("&signature=").unwrap();
+            assert!(!message.contains([' ', '+', '#', '%']));
+            let typed: alloy_dyn_abi::TypedData = serde_json::from_value(json!({
+                "types": {
+                    "EIP712Domain": [
+                        {"name":"name","type":"string"},
+                        {"name":"version","type":"string"},
+                        {"name":"chainId","type":"uint256"},
+                        {"name":"verifyingContract","type":"address"}
+                    ],
+                    "Message": [{"name":"msg","type":"string"}]
+                },
+                "primaryType":"Message",
+                "domain": {"name":"AsterSignTransaction","version":"1","chainId":1666,
+                    "verifyingContract":"0x0000000000000000000000000000000000000000"},
+                "message":{"msg":message}
+            }))
+            .unwrap();
+            let signature: Vec<u8> = signature
+                .strip_prefix("0x")
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            assert!(
+                safe_cex_crypto::ethereum::signed_by(
+                    typed.eip712_signing_hash().unwrap().as_slice(),
+                    &signature,
+                    "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+                ),
+                "{symbol} slider {percent}: {message}"
+            );
+            harness.reply(request, &format!(r#"{{"orderId":{percent}}}"#));
+        }
+    }
+}
+
+#[test]
 fn v3_builder_maker_taker_brackets_and_per_order_stp_are_exact_decimals() {
     let mut h = Harness::options(v3_options());
     let mut opts = limit();
