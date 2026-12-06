@@ -8587,7 +8587,7 @@ impl<V: Venue> Engine<V> {
         }
         self.flush_journal_unknowns();
         if V::native_independent_write_plans() {
-            for action in &mut self.io.core.actions {
+            for action in self.io.core.actions.iter_mut() {
                 if let Action::Http(request) = action
                     && let Some(deadline_ms) = self
                         .io
