@@ -5306,6 +5306,71 @@ fn rejected_financial_progress_cannot_let_an_older_rest_read_clear_unknown_prote
     }
 }
 
+fn rejected_execution_price_protection(before_dispatch: bool) {
+    let mut h = Harness::ready();
+    h.requests.clear();
+    let update = r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"PARTIALLY_FILLED","q":"0.2","z":"0.1","p":"0","ps":"BOTH","f":"GTC"}}"#;
+    if before_dispatch {
+        h.message(update);
+    }
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    if !before_dispatch {
+        let replacement = h.take("/trade/cancelReplace");
+        h.message(update);
+        h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    }
+    if before_dispatch {
+        assert_eq!(h.engine.store().order(ORDER_ID).unwrap().filled, 0.0);
+        assert!(
+            !h.requests
+                .iter()
+                .any(|request| request.url.contains("/trade/cancelReplace"))
+        );
+    }
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("rejected execution price must retain protection uncertainty")
+        .1;
+    if before_dispatch {
+        assert!(
+            error.message.contains("protection is unconfirmed"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    } else {
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "replacement")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn rejected_execution_price_fences_an_edit_before_dispatch() {
+    rejected_execution_price_protection(true);
+}
+
+#[test]
+fn rejected_execution_price_preserves_protection_warning_after_dispatch() {
+    rejected_execution_price_protection(false);
+}
+
 #[test]
 fn a_sent_cancel_with_late_protection_keeps_its_captured_stop_replacement() {
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};

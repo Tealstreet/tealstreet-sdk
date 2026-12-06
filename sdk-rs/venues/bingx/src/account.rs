@@ -2061,13 +2061,18 @@ impl Account {
                 native.price
             };
             let Ok(progress) = ObservedProgress::new(previous, native.filled) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
             let Ok(prepared) = progress.prepare_capped(last, price) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
             // Financial rejection consumes no fill identity, quantity or terminal state.
-            // Protection evidence has already invalidated earlier snapshots.
             if let Some(identity) = identity {
                 self.first_execution(identity);
             }
