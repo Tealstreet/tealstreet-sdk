@@ -729,7 +729,7 @@ fn a_leg_whose_row_does_not_match_the_entry_is_named_not_cancelled() {
 }
 
 #[test]
-fn an_engine_sealed_leg_cancel_still_names_every_leg() {
+fn a_503_leg_cancel_keeps_unknown_and_cleans_its_sibling() {
     let mut h = ready(&format!("{LINK}B"));
     h.now += SETTLED_MS;
     cancel_and_read(&mut h, 9, "CANCELED", "0");
@@ -742,14 +742,35 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg() {
     );
     let cancel = take_leg_cancel(&mut h, 201);
     h.reply(cancel.id, 503, "", "Service Unavailable");
+    assert!(
+        h.failures.is_empty(),
+        "cleanup must finish before terminal: {:?}",
+        h.failures
+    );
+    let tp = take_leg_read(&mut h, 't');
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+    );
+    let tp_cancel = take_leg_cancel(&mut h, 202);
+    h.reply(
+        tp_cancel.id,
+        200,
+        "",
+        r#"{"algoId":202,"code":"200","msg":"success"}"#,
+    );
     let (_, error) = h.failures.last().expect("failed");
     let text = error.legacy_text();
     assert!(
         text.contains("stop-loss leg 201 of cancelled entry 77"),
         "{text}"
     );
-    assert!(text.contains("take-profit of cancelled entry 77"), "{text}");
-    assert!(text.contains("not checked"), "{text}");
+    assert!(
+        !text.contains("take-profit"),
+        "confirmed TP needs no warning: {text}"
+    );
     assert!(
         text.contains("Check your open orders and cancel it if it’s still there"),
         "{text}"
@@ -2665,4 +2686,96 @@ fn a_pm_entry_cascades_after_heavy_history() {
     let mut h = pm_ready();
     busy_account(&mut h, "/papi/v1/um/userTrades", 1, 5_000, 0);
     pm_cancel_cascades_its_leg(&mut h);
+}
+
+#[test]
+fn independent_cleanup_keeps_both_leg_warnings_at_the_deadline() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    let cancel = take_leg_cancel(&mut h, 201);
+    h.reply(cancel.id, 503, "", "Service Unavailable");
+    let tp = take_leg_read(&mut h, 't');
+    assert!(h.failures.is_empty());
+    h.now += 120_000.;
+    h.engine.prepare_dispatch(h.now);
+    h.collect();
+    let (_, error) = h.failures.last().expect("bounded cleanup fails visibly");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(
+        error.message.contains("stop-loss leg 201"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("take-profit"), "{}", error.message);
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    let failures = h.failures.len();
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+    );
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
+    assert!(
+        no_writes(&h),
+        "retired requests must not restart cleanup: {:?}",
+        h.paths()
+    );
+    assert_eq!(h.failures.len(), failures);
+}
+
+#[test]
+fn independent_cleanup_survives_a_transport_lost_leg_cancel() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    let cancel = take_leg_cancel(&mut h, 201);
+    h.event(Event::HttpFailed {
+        request: cancel.id,
+        error: "connection reset",
+    });
+    assert!(h.failures.is_empty());
+    let tp = take_leg_read(&mut h, 't');
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+    );
+    let tp_cancel = take_leg_cancel(&mut h, 202);
+    h.reply(
+        tp_cancel.id,
+        200,
+        "",
+        r#"{"algoId":202,"code":"200","msg":"success"}"#,
+    );
+    let (_, error) = h.failures.last().expect("original Unknown remains");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("stop-loss"), "{}", error.message);
+    assert!(!error.message.contains("take-profit"), "{}", error.message);
+    assert!(no_writes(&h));
 }

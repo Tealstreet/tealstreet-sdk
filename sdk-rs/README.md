@@ -458,3 +458,26 @@ The published WEEX and Orderly error tables contain no dedicated codes for eithe
 case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
+
+## Independent cascade cleanup (TEAL-362)
+
+After a venue proves an entry cancelled without a fill, managed cascade calls can
+opt in through `Venue::independent_write_plans` and use
+`Cx::plan_independent_writes` on the exact delivered context. This retains the
+original command and journal. The first activation fixes a maximum of 120 physical
+attempts and a deadline no later than 120 seconds or the original command bound;
+repeated activation cannot replenish either. New calls inherit the deadline.
+
+A transport failure or unproven HTTP envelope records the original Unknown attempt
+before the failure callback. Only that failed leg is retired. A fresh sibling read
+or cancel may continue, while the uncertain cancel's context and resend authority
+remain revoked. Streamed Plans retain these journal rows rather than compacting
+them. Ordinary dependent writes keep their existing stop behavior.
+
+Binance, OKX, BingX, AsterDEX and Backpack use this scope for managed cascades.
+GRVT and WOO already continue their native cascade plans after an Unknown leg;
+their retained native journal and request-attribution tests remain controls.
+Every venue retains its entry-fill, link, side and protection checks. At the
+cleanup deadline the engine drains active calls through native failure reporting,
+then seals once with per-leg manual-check warnings. Confirmed sibling cleanup
+removes only that sibling's warning, never the original Unknown outcome.

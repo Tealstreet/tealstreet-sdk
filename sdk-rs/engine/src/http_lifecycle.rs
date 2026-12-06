@@ -2970,31 +2970,42 @@ impl<V: Venue> Engine<V> {
                         store: &mut self.store,
                         io: &mut self.io,
                     };
-                    #[cfg(feature = "http-plans")]
-                    let sealed = if let Some(failure) = cx
-                        .io
-                        .core
-                        .request_contexts
-                        .independent_plan_failure(&delivery, error.clone())
-                    {
-                        cx.with_independent_plan_failure(
-                            plan.as_ref()
-                                .expect("independent failure belongs to a Plan"),
-                            failure,
-                            |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
-                        )
-                    } else if let Some(plan) = &plan {
-                        cx.fail_plan_owned(plan, error)
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.request_contexts.independent_failure(&delivery)
                     } else {
-                        cx.fail_context(&delivery.context, error)
+                        None
                     };
-                    #[cfg(feature = "http-plans")]
-                    let context_sealed = sealed.is_ok() && plan.is_none();
-                    #[cfg(not(feature = "http-plans"))]
-                    let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
-                    if context_sealed {
-                        self.venue
-                            .discard_unproven_http_command(delivery.context.owner());
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        let sealed = if let Some(failure) = cx
+                            .io
+                            .core
+                            .request_contexts
+                            .independent_plan_failure(&delivery, error.clone())
+                        {
+                            cx.with_independent_plan_failure(
+                                plan.as_ref()
+                                    .expect("independent failure belongs to a Plan"),
+                                failure,
+                                |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
+                            )
+                        } else if let Some(plan) = &plan {
+                            cx.fail_plan_owned(plan, error)
+                        } else {
+                            cx.fail_context(&delivery.context, error)
+                        };
+                        #[cfg(feature = "http-plans")]
+                        let context_sealed = sealed.is_ok() && plan.is_none();
+                        #[cfg(not(feature = "http-plans"))]
+                        let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
+                        if context_sealed {
+                            self.venue
+                                .discard_unproven_http_command(delivery.context.owner());
+                        }
                     }
                 }
             } else {

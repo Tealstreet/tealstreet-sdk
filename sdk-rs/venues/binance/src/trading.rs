@@ -275,6 +275,7 @@ struct Job {
     /// A PM algo cancel's acknowledgement while its readback is pending.
     pm_cancel_ack: Option<NativeUnknown>,
     engine_unknown: bool,
+    independent: bool,
     /// A PM leg's cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
 }
@@ -1976,7 +1977,7 @@ impl BinanceFutures {
         }
     }
 
-    fn take_trade_failure(
+    pub(crate) fn take_trade_failure(
         &mut self,
         cx: &Cx<'_, Pending>,
         command: CommandId,
@@ -2056,7 +2057,13 @@ impl BinanceFutures {
                             .map(|evidence| c.fence_note(evidence))
                     }),
             );
-            if let Some(detail) = job.cascade_detail(first) {
+            if job.independent {
+                for note in first {
+                    if let Note::Open(message) = note {
+                        evidence.note(&message);
+                    }
+                }
+            } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
             }
         }
@@ -3441,7 +3448,11 @@ impl BinanceFutures {
                         {
                             // A fill already seen outranks a read-back reporting none.
                             job.fence(index, evidence);
-                        } else {
+                        } else if cx
+                            .plan_independent_writes(&request.context, 120, 120_000)
+                            .is_ok()
+                        {
+                            job.independent = true;
                             let cascade = &job.cascade[index];
                             for &kind in legs {
                                 follow.push(Planned {
@@ -3460,6 +3471,20 @@ impl BinanceFutures {
                                     roles: Vec::new(),
                                 });
                             }
+                        } else {
+                            for &kind in legs {
+                                let name = format!(
+                                    "{} of cancelled entry {}",
+                                    order_name(kind),
+                                    job.cascade[index].entry
+                                );
+                                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+                                    &name,
+                                    Some("cleanup could not be admitted"),
+                                )));
+                            }
+                            job.planning_error =
+                                Some(VenueError::new("Binance cleanup could not be admitted"));
                         }
                     }
                     Ok(EntryReadBack::Unlinked) => {}

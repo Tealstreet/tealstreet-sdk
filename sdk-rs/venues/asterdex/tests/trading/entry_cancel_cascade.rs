@@ -1812,3 +1812,24 @@ fn a_leg_cancel_reply_naming_another_order_leaves_the_leg_open() {
     let order = h.engine.store().order("101").expect("the leg's row");
     assert_eq!((order.status, order.filled), (OrderStatus::Closed, 1.0));
 }
+
+#[test]
+fn independent_cleanup_survives_a_503_leg_cancel() {
+    let mut h = Harness::linked('b', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('b'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply_status(leg, 503, "Service Unavailable");
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    h.cancels_leg('t', "102");
+    let (_, error) = h.failures.last().expect("original Unknown remains");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("stop-loss"), "{}", error.message);
+    assert!(!error.message.contains("take-profit"), "{}", error.message);
+}

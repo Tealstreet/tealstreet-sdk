@@ -20,4 +20,5 @@ Link and failure rules: `sdk-rs/venues/binance/README.md` "Entry-cancel TP/SL ca
 USD-M cascade cancels use the algo endpoint; its `-2011`/`-2013` settles the leg
 (TEALSTREET-NEXT-ENQ). Native leg refusals and ambiguous 2xx replies retain their
 journal outcomes and warnings while independent remaining legs continue. Unknown
-is never resent; transport/503 still seals the command and names unchecked legs.
+is never resent; the engine-owned independent plan also continues bounded sibling
+cleanup after transport/503 Unknown, retaining per-leg deadline warnings (TEAL-362).

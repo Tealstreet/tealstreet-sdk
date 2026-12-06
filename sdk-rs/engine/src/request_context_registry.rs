@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 
 const CAPACITY: usize = 256;
 
+#[path = "independent_write_plan.rs"]
+mod independent;
+use independent::IndependentWrites;
+
 #[path = "local_setting.rs"]
 mod local_setting;
 
@@ -65,6 +69,7 @@ struct CommandOwner {
     last_deadline: f64,
     writes: Option<CommandWrites>,
     engine_unknown: Option<super::unknown_outcome::UnknownOutcomeSource>,
+    independent: Option<Box<IndependentWrites>>,
     mutation_declared: bool,
     pending: usize,
     deliveries: usize,
@@ -678,6 +683,9 @@ impl ContextRegistry {
         );
         let deadline = until.unwrap_or(now + f64::from(policy.timeout_ms));
         let deadline = parent.map_or(deadline, |parent| parent.deadline().min(deadline));
+        let deadline = self
+            .independent_deadline(owner)
+            .map_or(deadline, |bound| deadline.min(bound));
         if let Owner::Command { id, .. } = owner
             && let Some(root) = self.commands.get(&id).and_then(|owner| match &owner.phase {
                 CommandPhase::Context {
@@ -747,6 +755,7 @@ impl ContextRegistry {
                     last_deadline,
                     writes: None,
                     engine_unknown: None,
+                    independent: None,
                     mutation_declared: context.operation() == Operation::Mutation,
                     pending: 0,
                     deliveries: 0,
@@ -922,6 +931,7 @@ impl ContextRegistry {
     /// sent earlier use plain `validate`, so its outcome stays recordable.
     pub(super) fn validate_send(&self, context: &Context, now: f64) -> Result<(), Error> {
         self.validate(context, now)?;
+        self.validate_independent_deadline(context.owner(), now)?;
         self.egress_live(context)
     }
 
@@ -1042,6 +1052,7 @@ impl ContextRegistry {
         {
             return self.execution_leg_issued(context);
         }
+        self.spend_independent(context, now)?;
         let owner = self.command_mut(context)?;
         let pending = owner.pending.checked_add(1).ok_or(Error::Capacity)?;
         if context.operation() == Operation::Mutation {

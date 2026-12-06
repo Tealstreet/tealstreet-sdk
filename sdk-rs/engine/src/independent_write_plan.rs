@@ -1,0 +1,428 @@
+//! Bounded independent cancellation work under the original command journal.
+use super::*;
+use crate::{Action, TimerId};
+
+pub(super) struct IndependentWrites {
+    deadline: f64,
+    remaining: usize,
+    timer: TimerId,
+}
+
+impl ContextRegistry {
+    pub(in crate::engine) fn independent_deadline(&self, owner: Owner) -> Option<f64> {
+        self.owner_entry(owner)?
+            .independent
+            .as_ref()
+            .map(|plan| plan.deadline)
+    }
+
+    pub(in crate::engine) fn validate_independent_deadline(
+        &self,
+        owner: Owner,
+        now: f64,
+    ) -> Result<(), Error> {
+        if self
+            .independent_deadline(owner)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return Err(Error::TimedOut);
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine) fn independent_failure(&self, delivery: &Delivery) -> Option<VenueError> {
+        let owner = self.owner_entry(delivery.context.owner())?;
+        owner.independent.as_ref()?;
+        owner
+            .writes
+            .as_ref()?
+            .failed_attempt_error(delivery.attempt.request)
+            .ok()
+    }
+
+    #[cfg(feature = "serial-plans")]
+    pub(in crate::engine) fn independent_live(&self, owner: Owner) -> bool {
+        self.owner_entry(owner)
+            .is_some_and(|owner| owner.independent.is_some())
+    }
+
+    pub(in crate::engine) fn independent_timer(
+        &self,
+        command: crate::CommandId,
+    ) -> Option<TimerId> {
+        Some(self.commands.get(&command)?.independent.as_ref()?.timer)
+    }
+
+    pub(in crate::engine) fn expired_independent(&self, now: f64) -> Option<Owner> {
+        self.commands.iter().find_map(|(id, owner)| {
+            let plan = owner.independent.as_ref()?;
+            (now >= plan.deadline).then_some(Owner::Command {
+                id: *id,
+                generation: owner.generation,
+            })
+        })
+    }
+
+    pub(in crate::engine) fn spend_independent(
+        &mut self,
+        context: &Context,
+        now: f64,
+    ) -> Result<(), Error> {
+        self.validate_independent_deadline(context.owner(), now)?;
+        if let Some(plan) = self
+            .owner_entry_mut(context.owner())
+            .and_then(|owner| owner.independent.as_mut())
+        {
+            plan.remaining = plan.remaining.checked_sub(1).ok_or(Error::Capacity)?;
+        }
+        Ok(())
+    }
+}
+
+impl<P> Cx<'_, P> {
+    /// Retain a finite cancellation cleanup plan on this exact command. Repeated
+    /// calls keep the first deadline and credits; they never replenish either.
+    /// Activate only from a successful native delivery after entry fill checks.
+    pub fn plan_independent_writes(
+        &mut self,
+        context: &Context,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<(), Error> {
+        self.core()
+            .plan_independent_writes(context, calls, timeout_ms)
+    }
+
+    /// Whether this exact engine-issued owner retains bounded independent work.
+    pub fn independent_write_plan_active(&self, context: &Context) -> bool {
+        context.issued_by(&self.io.core.request_contexts.issuer)
+            && self
+                .io
+                .core
+                .request_contexts
+                .independent_deadline(context.owner())
+                .is_some()
+    }
+
+    pub(in crate::engine) fn with_independent_write_failure(
+        &mut self,
+        error: VenueError,
+        callback: impl FnOnce(&mut Self, VenueError),
+    ) {
+        let delivery = self.io.core.http_delivery.clone().expect("failure custody");
+        #[cfg(feature = "http-plans")]
+        if let Some(plan) = self
+            .io
+            .core
+            .request_contexts
+            .plan_from_context(&delivery.context)
+        {
+            let _ = self.with_independent_plan_failure(&plan, error, callback);
+            return;
+        }
+        // Retire the failed leg before lending the callback fresh sibling work.
+        // Its journal row remains, and its old retry handle is now revoked.
+        self.io.retire_http_leg(&delivery.context);
+        self.io
+            .core
+            .request_contexts
+            .contexts
+            .remove(&delivery.context.leg());
+        callback(self, error.clone());
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry(delivery.context.owner());
+        if let Some(owner) = owner.filter(|owner| owner.pending == 0) {
+            let root = owner
+                .context_root()
+                .expect("legacy independent root")
+                .clone();
+            let _ = self.fail_context(&root, error);
+        }
+    }
+}
+
+impl crate::engine::CoreCx<'_> {
+    pub(in crate::engine) fn plan_independent_writes(
+        &mut self,
+        context: &Context,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<(), Error> {
+        self.io.core.request_contexts.validate(context, self.now)?;
+        if !self.io.core.independent_write_plans {
+            return Err(Error::Invalid);
+        }
+        if !matches!(context.owner(), Owner::Command { .. }) {
+            return Err(Error::Invalid);
+        }
+        let delivery = self.io.core.http_delivery.as_ref().ok_or(Error::Revoked)?;
+        if delivery.context != *context || !context.same_issuer(&delivery.context) {
+            return Err(Error::Revoked);
+        }
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry(context.owner())
+            .ok_or(Error::Revoked)?;
+        if owner.intent != Some(crate::classify::Intent::Cancel)
+            || calls == 0
+            || calls > 120
+            || timeout_ms == 0
+            || timeout_ms > 120_000
+        {
+            return Err(Error::Invalid);
+        }
+        if owner.independent.is_some() {
+            return self
+                .io
+                .core
+                .request_contexts
+                .validate_independent_deadline(context.owner(), self.now);
+        }
+        if context.operation() == Operation::Mutation {
+            owner
+                .writes
+                .as_ref()
+                .ok_or(Error::State)?
+                .validate_independent_origin(delivery.attempt.request)?;
+        }
+        let deadline = (self.now + f64::from(timeout_ms))
+            .min(owner.context_root().map_or(f64::MAX, Context::deadline));
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry_mut(context.owner())
+            .unwrap();
+        if let Some(writes) = owner.writes.as_mut() {
+            writes.reserve_independent(calls)?;
+        }
+        let timer = TimerId(self.io.next());
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry_mut(context.owner())
+            .unwrap();
+        owner.independent = Some(Box::new(IndependentWrites {
+            deadline,
+            remaining: calls,
+            timer,
+        }));
+        self.io.core.actions.push(Action::SetTimer {
+            timer,
+            at_ms: deadline,
+        });
+        Ok(())
+    }
+}
+
+impl<V: crate::Venue> crate::Engine<V> {
+    pub(in crate::engine) fn expire_independent_writes(&mut self, now: f64) {
+        if !V::independent_write_plans() || !now.is_finite() {
+            return;
+        }
+        while let Some(owner) = self.io.core.request_contexts.expired_independent(now) {
+            while let Some((request, timer)) =
+                self.io
+                    .core
+                    .managed_http
+                    .iter()
+                    .find_map(|(request, managed)| {
+                        (managed.delivery().context.owner() == owner)
+                            .then_some((*request, managed.timer))
+                    })
+            {
+                if !self.expire_http_timer(now, &crate::Event::TimerFired { timer }) {
+                    break;
+                }
+                if self.io.core.managed_http.contains_key(&request) {
+                    break;
+                }
+            }
+            if self
+                .io
+                .core
+                .request_contexts
+                .independent_deadline(owner)
+                .is_none()
+            {
+                continue;
+            }
+            let error = self.venue.independent_write_expired(
+                &Cx {
+                    now,
+                    store: &mut self.store,
+                    io: &mut self.io,
+                },
+                owner,
+                VenueError::new("Cancellation cleanup reached its deadline")
+                    .kind(crate::ErrorKind::Timeout),
+            );
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            #[cfg(feature = "http-plans")]
+            if let Owner::Command { id, .. } = owner
+                && let Some(CancelAuthority::Plan(plan)) =
+                    cx.io.core.request_contexts.cancel_authority(id)
+            {
+                cx.fail_plan_owned(&plan, error)
+                    .expect("live independent Plan");
+                continue;
+            }
+            let Owner::Command { id, .. } = owner else {
+                unreachable!("command cleanup owner");
+            };
+            let Some(CancelAuthority::Context(root)) =
+                cx.io.core.request_contexts.cancel_authority(id)
+            else {
+                panic!("live independent command");
+            };
+            cx.fail_context(&root, error)
+                .expect("live independent command");
+            self.venue.discard_unproven_http_command(owner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RequestId, Store};
+
+    fn mutation() -> Policy {
+        Policy {
+            operation: Operation::Mutation,
+            credential: None,
+            timeout_ms: 120_000,
+            pacing: None,
+            retry: crate::request_context::RetryPolicy::Never,
+        }
+    }
+
+    #[test]
+    fn credits_and_deadline_never_refresh_and_new_legs_keep_the_bound() {
+        let mut io = crate::engine::Io::<()>::default();
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut io,
+            store: &mut store,
+        };
+        cx.io.core.independent_write_plans = true;
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        let root = cx.http_context(Scope::Command(7), mutation()).unwrap();
+        let read = cx
+            .http_leg_context(
+                &root,
+                Policy {
+                    operation: Operation::Read,
+                    ..mutation()
+                },
+            )
+            .unwrap();
+        cx.io.core.http_delivery = Some(Delivery {
+            context: read.clone(),
+            attempt: Attempt {
+                request: RequestId(100),
+                generation: 1,
+            },
+        });
+        cx.plan_independent_writes(&read, 2, 50).unwrap();
+        cx.now = 10.;
+        cx.plan_independent_writes(&read, 120, 120_000).unwrap();
+        assert_eq!(
+            cx.io
+                .core
+                .request_contexts
+                .independent_deadline(root.owner()),
+            Some(51.)
+        );
+        let first = cx.http_leg_context(&root, mutation()).unwrap();
+        assert_eq!(first.deadline(), 51.);
+        cx.io
+            .core
+            .request_contexts
+            .register_attempt(&first, RequestId(101), 10.)
+            .unwrap();
+        let second = cx.http_leg_context(&root, mutation()).unwrap();
+        cx.io
+            .core
+            .request_contexts
+            .register_attempt(&second, RequestId(102), 10.)
+            .unwrap();
+        let extra = cx.http_leg_context(&root, mutation()).unwrap();
+        assert_eq!(
+            cx.io
+                .core
+                .request_contexts
+                .register_attempt(&extra, RequestId(103), 10.),
+            Err(Error::Capacity)
+        );
+        cx.now = 51.;
+        assert_eq!(cx.http_leg_context(&root, mutation()), Err(Error::TimedOut));
+    }
+
+    #[test]
+    fn only_the_current_cancel_owner_can_activate_independent_work() {
+        let mut io = crate::engine::Io::<()>::default();
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut io,
+            store: &mut store,
+        };
+        cx.io.core.independent_write_plans = true;
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Amend));
+        let root = cx.http_context(Scope::Command(7), mutation()).unwrap();
+        let read = cx
+            .http_leg_context(
+                &root,
+                Policy {
+                    operation: Operation::Read,
+                    ..mutation()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cx.plan_independent_writes(&read, 2, 50),
+            Err(Error::Revoked)
+        );
+        cx.io.core.http_delivery = Some(Delivery {
+            context: read.clone(),
+            attempt: Attempt {
+                request: RequestId(100),
+                generation: 1,
+            },
+        });
+        assert_eq!(
+            cx.plan_independent_writes(&read, 2, 50),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            cx.plan_independent_writes(&root, 2, 50),
+            Err(Error::Revoked)
+        );
+        assert!(
+            cx.io
+                .core
+                .request_contexts
+                .independent_deadline(root.owner())
+                .is_none()
+        );
+        assert!(
+            cx.io
+                .core
+                .actions
+                .iter()
+                .all(|action| !matches!(action, Action::SetTimer { .. }))
+        );
+    }
+}
