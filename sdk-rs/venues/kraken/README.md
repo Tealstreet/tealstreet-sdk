@@ -296,6 +296,8 @@ including existing retry/poll timers, and reports the refusal once per account.
 Public and private routes remain independent. A transient transport failure still
 uses the existing retry policy. Signing retries, trading requests and Unknown
 outcome reconciliation retain their existing policies.
+Private startup readiness requires markets and account state; missing tickers
+report the route problem without replacing an already usable account’s startup state.
 
 The hold belongs to the engine instance. Changing account routing rebuilds it;
 explicit SDK reconnect clears its refused-route startup error and signals

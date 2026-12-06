@@ -231,7 +231,7 @@ pub(super) fn form(params: &[(&str, String)]) -> String {
         .join_with("&")
 }
 impl KrakenSpot {
-    fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
+    pub(super) fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
         match kind {
             Kind::Token { epoch } => {
                 cx.socket_epoch(epoch.feed()) == Some(*epoch)

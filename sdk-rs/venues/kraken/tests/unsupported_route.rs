@@ -1,6 +1,7 @@
 mod spot_support;
 use safe_cex_engine::{Action, ErrorKind, Event, Notice, TimerId};
 use safe_cex_venue_kraken::{KrakenSpot, Options};
+use spot_support::Plain;
 use std::collections::HashMap;
 
 const REFUSAL: &str = "HTTP transport request failed (cause: unsupported-venue-route)";
@@ -134,6 +135,7 @@ fn spot_asset_pairs_refusal_is_one_terminal_notice_without_timer_retries() {
 fn private_read_refusal_stops_transport_retries_and_periodic_polls() {
     let mut engine =
         safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(spot_support::options()));
+    engine.set_account_startup(true);
     engine.start(0.);
     let mut timers = HashMap::new();
     let mut refused = false;
@@ -375,107 +377,121 @@ fn refused_write_keeps_unknown_outcome_and_reconciliation_without_resending() {
 }
 
 #[test]
-fn stale_private_read_refusal_cannot_rehold_reconnected_route() {
-    let mut e =
-        safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(spot_support::options()));
-    e.start(0.);
-    let initial = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
-    let market = initial
-        .into_iter()
-        .find_map(|a| {
-            if let Action::Http(r) = a {
-                Some(r)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    spot_support::reply_at(&mut e, 0., &market, spot_support::META);
-    let startup = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
-    let reads: Vec<_> = startup
-        .into_iter()
-        .filter_map(|a| {
-            if let Action::Http(r) = a {
-                Some(r)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let balance = reads.iter().find(|r| r.url.ends_with("Balance")).unwrap();
-    let stale_orders = reads
-        .iter()
-        .find(|r| r.url.ends_with("OpenOrders"))
-        .unwrap();
-    let ticker = reads.iter().find(|r| r.url.ends_with("Ticker")).unwrap();
-    spot_support::reply_at(&mut e, 0., ticker, spot_support::TICKERS);
-    e.handle(
-        1.,
-        Event::HttpFailed {
-            request: balance.id,
-            error: REFUSAL,
-        },
-    );
-    safe_cex_engine::test_support::prepared_actions(&mut e, 1.);
-    e.handle(2., Event::ReconnectRoutes);
-    let resumed = safe_cex_engine::test_support::prepared_actions(&mut e, 2.);
-    let resumed_reads: Vec<_> = resumed
-        .iter()
-        .filter_map(|a| {
-            if let Action::Http(r) = a {
-                Some(r)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(resumed_reads.len(), 2);
-    let poll = resumed
-        .iter()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, at_ms } = a {
-                (*at_ms == 10002.).then_some(*timer)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    e.handle(
-        3.,
-        Event::HttpFailed {
-            request: stale_orders.id,
-            error: REFUSAL,
-        },
-    );
-    let stale = safe_cex_engine::test_support::prepared_actions(&mut e, 3.);
-    let cancelled_new_poll = stale
-        .iter()
-        .any(|a| matches!(a, Action::ClearTimer { timer } if *timer == poll));
-    let another_terminal = stale
-        .iter()
-        .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })));
-    for read in resumed_reads {
-        spot_support::reply_at(
-            &mut e,
-            4.,
-            read,
-            if read.url.ends_with("Balance") {
-                spot_support::BALANCE
-            } else {
-                spot_support::OPEN
+fn stale_private_deliveries_cannot_rehold_or_overwrite_reconnected_reads() {
+    for late_success in [false, true] {
+        let mut e =
+            safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(spot_support::options()));
+        e.set_account_startup(true);
+        e.start(0.);
+        let initial = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+        let market = initial
+            .into_iter()
+            .find_map(|a| {
+                if let Action::Http(r) = a {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        spot_support::reply_at(&mut e, 0., &market, spot_support::META);
+        let startup = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+        let reads: Vec<_> = startup
+            .into_iter()
+            .filter_map(|a| {
+                if let Action::Http(r) = a {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let balance = reads.iter().find(|r| r.url.ends_with("Balance")).unwrap();
+        let stale_orders = reads
+            .iter()
+            .find(|r| r.url.ends_with("OpenOrders"))
+            .unwrap();
+        let ticker = reads.iter().find(|r| r.url.ends_with("Ticker")).unwrap();
+        spot_support::reply_at(&mut e, 0., ticker, spot_support::TICKERS);
+        e.handle(
+            1.,
+            Event::HttpFailed {
+                request: balance.id,
+                error: REFUSAL,
             },
         );
+        safe_cex_engine::test_support::prepared_actions(&mut e, 1.);
+        e.handle(2., Event::ReconnectRoutes);
+        let resumed = safe_cex_engine::test_support::prepared_actions(&mut e, 2.);
+        let resumed_reads: Vec<_> = resumed
+            .iter()
+            .filter_map(|a| {
+                if let Action::Http(r) = a {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(resumed_reads.len(), 2);
+        let poll = resumed
+            .iter()
+            .find_map(|a| {
+                if let Action::SetTimer { timer, at_ms } = a {
+                    (*at_ms == 10002.).then_some(*timer)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        for read in resumed_reads {
+            spot_support::reply_at(
+                &mut e,
+                4.,
+                read,
+                if read.url.ends_with("Balance") {
+                    spot_support::BALANCE
+                } else {
+                    spot_support::OPEN
+                },
+            );
+        }
+        safe_cex_engine::test_support::prepared_actions(&mut e, 4.);
+        if late_success {
+            spot_support::reply_at(
+                &mut e,
+                5.,
+                stale_orders,
+                &spot_support::OPEN.replace("O-100", "O-stale"),
+            );
+            assert!(e.store().order("O-100").is_some());
+            assert!(e.store().order("O-stale").is_none());
+        } else {
+            e.handle(
+                5.,
+                Event::HttpFailed {
+                    request: stale_orders.id,
+                    error: REFUSAL,
+                },
+            );
+        }
+        let stale = safe_cex_engine::test_support::prepared_actions(&mut e, 5.);
+        let cancelled_new_poll = stale
+            .iter()
+            .any(|a| matches!(a, Action::ClearTimer { timer } if *timer == poll));
+        let another_terminal = stale
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })));
+        e.handle(10002., Event::TimerFired { timer: poll });
+        let final_actions = safe_cex_engine::test_support::prepared_actions(&mut e, 10002.);
+        let private_reads = final_actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(_)))
+            .count();
+        assert!(!another_terminal, "{stale:?}");
+        assert!(!cancelled_new_poll, "{stale:?}");
+        assert_eq!(private_reads, 2, "{final_actions:?}");
     }
-    safe_cex_engine::test_support::prepared_actions(&mut e, 4.);
-    e.handle(10002., Event::TimerFired { timer: poll });
-    let final_actions = safe_cex_engine::test_support::prepared_actions(&mut e, 10002.);
-    let private_reads = final_actions
-        .iter()
-        .filter(|a| matches!(a, Action::Http(_)))
-        .count();
-    assert!(!another_terminal, "{stale:?}");
-    assert!(!cancelled_new_poll, "{stale:?}");
-    assert_eq!(private_reads, 2, "{final_actions:?}");
 }
 
 #[test]
@@ -533,4 +549,130 @@ fn stale_public_refusal_cannot_rehold_reconnected_discovery() {
         }),
     );
     assert_eq!(spot_support::requests(&mut engine).len(), 1);
+}
+
+#[test]
+fn retired_socket_token_refusal_does_not_hold_replacement_reads() {
+    let (mut engine, _, private) = spot_support::ready_without_private_open();
+    let now = spot_support::NOW;
+    let old = private.unwrap();
+    engine.handle(now, Event::WsOpened { socket: old });
+    let old_request = spot_support::requests(&mut engine).pop().unwrap();
+    assert!(old_request.url.ends_with("GetWebSocketsToken"));
+    engine.handle(
+        now,
+        Event::WsClosed {
+            socket: old,
+            code: 1006,
+        },
+    );
+    let timer = engine
+        .drain_plain()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if (now + 750. ..=now + 1000.).contains(&at_ms) => {
+                Some(timer)
+            }
+            _ => None,
+        })
+        .unwrap();
+    engine.handle(now + 1000., Event::TimerFired { timer });
+    let new = engine
+        .drain_plain()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        })
+        .unwrap();
+    engine.handle(now + 1000., Event::WsOpened { socket: new });
+    let current = spot_support::requests(&mut engine).pop().unwrap();
+    engine.handle(
+        now + 1001.,
+        Event::HttpFailed {
+            request: old_request.id,
+            error: REFUSAL,
+        },
+    );
+    let stale: Vec<_> = engine.drain_actions().collect();
+    assert!(
+        !stale.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::StartupFailed { .. }) | Action::Notice(Notice::Event(_))
+        )),
+        "{stale:?}"
+    );
+    engine.handle(
+        now + 1002.,
+        Event::HttpFailed {
+            request: current.id,
+            error: REFUSAL,
+        },
+    );
+    let held: Vec<_> = engine.drain_actions().collect();
+    assert!(held.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.fields.contains(&("causeCode", "UNSUPPORTED_VENUE_ROUTE".into())))), "{held:?}");
+    assert!(held.iter().any(|a| matches!(a, Action::ClearTimer { .. })));
+}
+
+#[test]
+fn reconnect_resumes_refused_ticker_reseed_after_same_catalogue() {
+    let http_at = |engine: &mut safe_cex_engine::Engine<KrakenSpot>, now| {
+        safe_cex_engine::test_support::prepared_actions(engine, now)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut engine = safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(Options {
+        public_data_only: true,
+        ..Options::default()
+    }));
+    engine.start(0.);
+    let markets = http_at(&mut engine, 0.).pop().unwrap();
+    let mut partial: serde_json::Value = serde_json::from_str(spot_support::META).unwrap();
+    partial["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("XETHZUSD");
+    partial["result"]["broken"] = serde_json::json!({ "pair_decimals": "bad" });
+    spot_support::reply_at(&mut engine, 0., &markets, &partial.to_string());
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 0.);
+    let retry = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms <= 1000. => Some(*timer),
+            _ => None,
+        })
+        .unwrap();
+    let ticker = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("Ticker") => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    spot_support::reply_at(&mut engine, 0., &ticker, spot_support::TICKERS);
+    safe_cex_engine::test_support::prepared_actions(&mut engine, 0.);
+    engine.handle(1000., Event::TimerFired { timer: retry });
+    let refresh = http_at(&mut engine, 1000.).pop().unwrap();
+    spot_support::reply_at(&mut engine, 1000., &refresh, spot_support::META);
+    let reseed = http_at(&mut engine, 1000.).pop().unwrap();
+    assert!(reseed.url.ends_with("Ticker"));
+    engine.handle(
+        1001.,
+        Event::HttpFailed {
+            request: reseed.id,
+            error: REFUSAL,
+        },
+    );
+    safe_cex_engine::test_support::prepared_actions(&mut engine, 1001.);
+    engine.handle(1002., Event::ReconnectRoutes);
+    let resumed = http_at(&mut engine, 1002.).pop().unwrap();
+    assert!(resumed.url.ends_with("AssetPairs"));
+    spot_support::reply_at(&mut engine, 1003., &resumed, spot_support::META);
+    let resumed = http_at(&mut engine, 1003.);
+    assert!(
+        resumed.iter().any(|r| r.url.ends_with("Ticker")),
+        "{resumed:?}"
+    );
 }

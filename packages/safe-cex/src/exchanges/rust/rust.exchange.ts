@@ -3992,7 +3992,9 @@ export class RustEngineExchange extends BaseExchange {
       wake();
     });
     // Own the background startup rejection even when one native section finishes first.
-    void this.start().catch((error: unknown) => {
+    const startup = this.start();
+    void startup.catch((error: unknown) => {
+      if (this.startup !== startup) return;
       this.startupFailure ??= error instanceof Error ? error : new Error(String(error));
       for (const wake of this.startupWaiters) wake();
     });

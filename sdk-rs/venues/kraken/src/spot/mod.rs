@@ -118,7 +118,10 @@ impl KrakenSpot {
     }
     fn discard_stale_read(&self, cx: &mut Cx<'_, Pending>, pending: &Pending) -> bool {
         let (context, route_generation) = match pending {
-            Pending::Private(request) => return !self.current_private_read(request),
+            Pending::Private(request) => {
+                return !self.current_private_read(request)
+                    || !self.current_token(cx, &request.kind);
+            }
             Pending::Markets {
                 context,
                 route_generation,
@@ -399,7 +402,7 @@ impl KrakenSpot {
         self.private_start(cx);
         // A persistently rejected pair re-reads only the catalogue; tickers are
         // re-seeded when the read lists a new pair.
-        if !cx.store.loaded().tickers || added {
+        if !cx.store.loaded().tickers || added || self.ticker_reseed {
             self.tickers(cx);
         }
         Ok(())

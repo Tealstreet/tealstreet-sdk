@@ -416,6 +416,17 @@ describe('Rust engine socket health (cutover B5)', () => {
     expect(await exchange.validateAccount()).toMatchObject({ error: '' });
   });
 
+  it('same-turn read and reconnect cannot restore an earlier startup refusal', async () => {
+    const { exchange } = await setup(undefined, undefined, () => Date.now(), false, true);
+    const staleRead = exchange.fetchMarkets();
+    const observed = staleRead.catch(() => undefined);
+    exchange.reconnect();
+    await observed;
+    await exchange.start();
+    expect(await exchange.fetchMarkets()).toEqual(expect.any(Array));
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
   it('explicit reconnect clears the route failure while network recovery keeps it', async () => {
     const { exchange, deliver, reconnectRoutes } = await setup();
     deliver('private', 'route-refused');
