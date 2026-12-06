@@ -1754,10 +1754,8 @@ impl Trading {
             }
         }
         if let (Call::Replace { old_id }, Ok([id])) = (&request.call, result.as_deref()) {
-            let restricted = matches!(
-                request.params.text_value("cancelRestrictions"),
-                Some("ONLY_NEW" | "ONLY_PENDING")
-            );
+            let restriction = request.params.text_value("cancelRestrictions");
+            let restricted = restriction == Some("ONLY_NEW") || restriction == Some("ONLY_PENDING");
             if self.links.replace(old_id, id, restricted) {
                 self.unconfirmed_protection.insert(id.clone());
                 run.job.attachment_unconfirmed = true;
