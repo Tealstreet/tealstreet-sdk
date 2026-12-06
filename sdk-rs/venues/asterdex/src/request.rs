@@ -548,8 +548,12 @@ impl AsterDex {
                 && !request.signature_retried;
             let nonce =
                 request.version == Version::V3 && code == Some(-1000.0) && nonce_refusal(&message);
-            let timestamp = !request.timestamp_retried
-                && (code == Some(-1021.0) && message.contains("Timestamp") || nonce);
+            if nonce && reply.status != 429 && reply.status < 500 {
+                self.begin_clock(cx);
+            }
+            let timestamp = code == Some(-1021.0)
+                && message.contains("Timestamp")
+                && !request.timestamp_retried;
             if signature {
                 reported = true;
                 let native = Native {
@@ -590,24 +594,11 @@ impl AsterDex {
             if timestamp {
                 reported = true;
                 let native = Native {
-                    code: NativeCode::Int(if nonce { -1000 } else { -1021 }),
-                    message: if nonce {
-                        crate::trading::refusal_1000(&message).unwrap_or(&message)
-                    } else {
-                        &message
-                    },
+                    code: NativeCode::Int(-1021),
+                    message: &message,
                 };
                 let refused = cx
-                    .classify_write(
-                        leg,
-                        &crate::trading::ASTER,
-                        Some(&native),
-                        if nonce {
-                            NONCE_REJECTED.into()
-                        } else {
-                            message.clone()
-                        },
-                    )
+                    .classify_write(leg, &crate::trading::ASTER, Some(&native), message.clone())
                     .and_then(|fact| {
                         cx.http_write_fact(
                             leg,
@@ -1432,6 +1423,46 @@ mod tests {
                     .contains("device clock")
             );
         }
+    }
+
+    #[test]
+    fn stale_time_response_cannot_move_v3_clock_or_nonce_into_the_future() {
+        let mut harness = Harness::new(Method::Get, true);
+        let first = harness.requests.remove(0);
+        harness.reply(
+            first,
+            400,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        let clock = harness.requests.remove(0);
+        harness.now += 6_000.0;
+        harness.reply(clock, 200, r#"{"serverTime":1700001000000}"#);
+        assert!(
+            harness
+                .engine
+                .venue()
+                .clock_samples
+                .iter()
+                .all(|(_, protocol)| *protocol != 1_700_001_000_000.0)
+        );
+        let fallback = harness.requests.remove(0);
+        assert!(fallback.url.ends_with("/time"));
+        harness.reply(fallback, 200, r#"{"serverTime":1700000006000}"#);
+        let retried = harness.requests.remove(0);
+        let nonce = retried
+            .url
+            .split("nonce=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            (1_700_000_006_000_000..1_700_001_000_000_000).contains(&nonce),
+            "{nonce}"
+        );
     }
 
     #[test]

@@ -126,10 +126,9 @@ fn failed_element(mut error: VenueError) -> ElementResult {
 const NO_AGENT: &str = "No agent found";
 const BAD_SIGNATURE: &str = "Signature check failed";
 const DEVICE_TIME: &str = "Your device time must match the actual time";
-const NONCE_USED: &str = "Nonce used";
 /// Aster's -1000 refusals: the fixed text of one, whatever follows it.
-pub(crate) fn refusal_1000(message: &str) -> Option<&'static str> {
-    [NO_AGENT, BAD_SIGNATURE, DEVICE_TIME, NONCE_USED]
+fn refusal_1000(message: &str) -> Option<&'static str> {
+    [NO_AGENT, BAD_SIGNATURE, DEVICE_TIME]
         .into_iter()
         .find(|fixed| message.starts_with(fixed))
 }
@@ -144,11 +143,6 @@ pub(crate) const ASTER: CodeTable = CodeTable {
         },
         Row {
             key: Key::IntMessage(-1000, BAD_SIGNATURE),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::IntMessage(-1000, NONCE_USED),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
@@ -1806,7 +1800,7 @@ impl AsterDex {
                 Err((code, message)) => {
                     cx.command_error(
                         command,
-                        if *code == -1000 && crate::request::nonce_refusal(message) {
+                        if *code == -1000 && known_nonce_refusal(message) {
                             crate::request::NONCE_REJECTED.into()
                         } else {
                             message.clone()
@@ -2732,11 +2726,15 @@ const REDUCE_ONLY_REJECT: i64 = -2022;
 fn refusal_text(code: i64, message: &str) -> String {
     if code == REDUCE_ONLY_REJECT {
         safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
-    } else if code == -1000 && crate::request::nonce_refusal(message) {
+    } else if code == -1000 && known_nonce_refusal(message) {
         crate::request::NONCE_REJECTED.into()
     } else {
         message.to_owned()
     }
+}
+
+fn known_nonce_refusal(message: &str) -> bool {
+    matches!(refusal_1000(message), Some(BAD_SIGNATURE | DEVICE_TIME))
 }
 
 fn failure(code: i64, message: String) -> VenueError {
@@ -2745,9 +2743,7 @@ fn failure(code: i64, message: String) -> VenueError {
     }
     let (kind, outcome) = match code {
         RETIRED_ROUTE => (Some(ErrorKind::AuthInvalid), Outcome::Rejected),
-        -1000 if crate::request::nonce_refusal(&message) => {
-            (Some(ErrorKind::Rejected), Outcome::Rejected)
-        }
+        -1000 if known_nonce_refusal(&message) => (Some(ErrorKind::Rejected), Outcome::Rejected),
         -1000 if refusal_1000(&message).is_some() => {
             (Some(ErrorKind::AuthInvalid), Outcome::Rejected)
         }

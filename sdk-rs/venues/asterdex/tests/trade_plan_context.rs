@@ -425,28 +425,25 @@ fn a_timestamp_rejection_resyncs_then_resends_each_write_method_once() {
 }
 
 #[test]
-fn v3_nonce_refusals_resync_once_without_replaying_unknown() {
+fn v3_nonce_write_refusals_refresh_clock_without_resending() {
     for message in [
         "Signature check failed",
         "Nonce used",
         "Your device time must match the actual time. If it’s incorrect, your action will fail",
     ] {
-        for lose_resend in [false, true] {
+        for (command_of, method, path) in [
+            (place as fn() -> Command, Method::Post, "/order"),
+            (cancel as fn() -> Command, Method::Delete, "/order"),
+            (leverage as fn() -> Command, Method::Post, "/leverage"),
+        ] {
             let mut engine = support::engine(Options::v3_wallet());
             engine.store_mut().set_markets(vec![market()]);
-            let sent = command(&mut engine, place());
-            let first = write(&sent, Method::Post, "/order").clone();
+            engine.store_mut().set_orders(vec![open("777")]);
+            let sent = command(&mut engine, command_of());
+            let first = write(&sent, method, path).clone();
             let refusal = json!({"code":-1000,"msg":message}).to_string();
-            let resent = answer(&mut engine, &first, 400, &refusal);
-            managed(&resent, 1);
-            let second = write(&resent, Method::Post, "/order").clone();
-            assert_ne!(query(&first.url, "nonce"), query(&second.url, "nonce"));
-            assert_ne!(signature(&first.url), signature(&second.url));
-            let failed = if lose_resend {
-                lost(&mut engine, &second)
-            } else {
-                answer(&mut engine, &second, 400, &refusal)
-            };
+            let failed = answer(&mut engine, &first, 400, &refusal);
+            assert!(failed.released.iter().any(|url| url.ends_with("/time")));
             assert!(
                 failed
                     .requests
@@ -456,13 +453,13 @@ fn v3_nonce_refusals_resync_once_without_replaying_unknown() {
             let error = terminal(&failed).unwrap().unwrap_err();
             assert_eq!(
                 error.outcome,
-                Some(if lose_resend {
+                Some(if message == "Nonce used" {
                     Outcome::Unknown
                 } else {
                     Outcome::Rejected
                 })
             );
-            if !lose_resend {
+            if message != "Nonce used" {
                 assert_eq!(error.kind, Some(ErrorKind::Rejected));
                 assert!(error.message.contains("device clock"), "{error:?}");
             }

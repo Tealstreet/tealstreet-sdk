@@ -107,13 +107,16 @@ is refused by `validateAccount` before any engine starts.
 V1 signature refusals and V3 `-1022` report
 `Aster API key signature rejected: re-create the key (V3)`. V3 `-1000` with
 `Signature check failed`, `Nonce used`, or Aster's device-time refusal instead
-refreshes server time and re-signs once, using the existing calibrated nonce
-clock. On mainnet, an otherwise valid account read with a nonce 120 seconds
+refreshes server time. A read re-signs once, using the existing calibrated nonce
+clock; a trading write is never retried for these responses. On mainnet, an otherwise valid account read with a nonce 120 seconds
 old or ahead returns `Signature check failed`; an order returns the explicit
 device-time refusal. Neither proves a bad key or different signed bytes
 (Sentry TEALSTREET-NEXT-EDN). A repeated refusal is typed `Rejected`, retains
 the native code/message, and asks the user to check the device clock and API
-wallet. An unfinished account validation ends with that typed error; position-mode
+wallet. Writes with the known signature/device-time refusal also return this
+typed error without a resend. `Nonce used` remains Unknown for writes: an earlier
+delivery may have executed, so its uncertainty fence stays in place.
+An unfinished account validation ends with that typed error; position-mode
 retries stop too. A 429/5xx or lost write never authorizes a resend.
 
 Startup and five-minute server calibration already apply to every V3 signing
