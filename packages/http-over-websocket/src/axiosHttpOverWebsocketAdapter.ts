@@ -16,6 +16,18 @@ import { CreateAxiosHttpOverWebsocketAdapterOptions, HOWWebSocketAuthState, Late
 
 import { budgetDiagnostic, requestBudgetMs, requestClass, type RequestClass } from './requestBudget';
 
+export class UnsupportedVenueRouteError extends Error {
+  readonly name = 'UnsupportedVenueRouteError';
+  readonly code = 'UNSUPPORTED_VENUE_ROUTE';
+  readonly kind = 'unsupported';
+
+  constructor() {
+    super(
+      'this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+    );
+  }
+}
+
 const MAX_LOG_STRING_LENGTH = 500;
 const MAX_LOG_ARRAY_LENGTH = 20;
 const MAX_LOG_OBJECT_KEYS = 50;
@@ -934,10 +946,13 @@ const createAxiosHttpOverWebsocketAdapter = (
 
                       if (data && typeof data === 'object' && data.error) {
                         // Create a proper Error object with URL context for better Sentry tracking
-                        const tunnelError = new Error(
-                          `${stripDiagnosticUrlQueries(formatTradeTunnelErrorMessage(data.error))} (URL: ${diagnosticUrl(websocketRequest.url)})`,
-                        );
-                        tunnelError.name = 'TradeTunnelError';
+                        const unsupported = data.error === 'HTTP request error: The URL is not allowed';
+                        const tunnelError: Error = unsupported
+                          ? new UnsupportedVenueRouteError()
+                          : new Error(
+                              `${stripDiagnosticUrlQueries(formatTradeTunnelErrorMessage(data.error))} (URL: ${diagnosticUrl(websocketRequest.url)})`,
+                            );
+                        if (!unsupported) tunnelError.name = 'TradeTunnelError';
                         (tunnelError as any).url = diagnosticUrl(websocketRequest.url);
                         (tunnelError as any).method = websocketRequest.method;
                         (tunnelError as any).originalError = data.error;

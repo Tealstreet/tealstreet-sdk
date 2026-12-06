@@ -35,6 +35,7 @@
     "cancel": "Cancel",
     "apply": "Apply",
     "unsupported": "Unsupported",
+    "unsupported-venue-route": "this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.",
     "bulk-cancel": "Bulk Cancel",
     "bulk-create": "Bulk Create",
     "preview": "Preview",

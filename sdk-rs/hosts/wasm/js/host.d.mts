@@ -600,6 +600,8 @@ export interface WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Explicit read-route retry; older engines have no terminal route holds. */
+  reconnectRoutes?(now: number): string;
   signingPending?(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
   setAddressSetupSupport?(protocol: 'publicAddressOwned'): void;
@@ -667,6 +669,7 @@ export class EngineHost {
   /** Abnormally close open sockets of `channel` (all when omitted). Recovery
    * bounds retain pre-pause physical receipts until stale, preserving
    * fresh/uninitialized siblings; returns how many sockets were closed. */
+  reconnectRouteReads(): void;
   reconnectSockets(channel?: EngineSocketChannel, recovery?: { staleBefore: number; suspendedBefore?: number }): number;
   /** Sockets waiting out plain backoff redial now; a venue-imposed floor still binds. */
   redialWaitingSockets(): void;
