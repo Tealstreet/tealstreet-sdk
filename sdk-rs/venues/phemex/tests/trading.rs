@@ -4548,6 +4548,11 @@ fn a_stale_crossed_filled_or_flat_stop_at_the_final_claim_cancels_nothing() {
         let error = failure(&a);
         assert!(error.message.contains(reason), "{case}: {}", error.message);
         assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused),
+            "{case}: {error:?}"
+        );
+        assert_eq!(
             error.outcome,
             Some(safe_cex_engine::Outcome::NotSent),
             "{case}"
