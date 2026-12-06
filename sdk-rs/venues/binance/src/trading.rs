@@ -7591,9 +7591,13 @@ mod resend_guard_tests {
             "{text}"
         );
         assert!(
-            !actions.iter().any(
-                |action| matches!(action, Action::Http(request) if request.method == Method::Delete)
-            ),
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Http(safe_cex_engine::HttpRequest {
+                    method: Method::Delete,
+                    ..
+                })
+            )),
             "{actions:?}"
         );
     }
