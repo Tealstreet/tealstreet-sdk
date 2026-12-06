@@ -2884,7 +2884,6 @@ impl BinanceFutures {
         if job.outstanding == 0 {
             self.advance(cx, command);
         }
-        self.reconcile_modifies(cx);
     }
 
     /// An unsigned public read under the amend's root: Spot refuses signed parameters here.
@@ -4183,7 +4182,7 @@ impl BinanceFutures {
                 intent,
                 orders_revision: cx.store.orders_revision(),
             };
-            if cx.frame_fed() || !self.modify_read_current(cx, &read) {
+            if self.background_paused(cx.now) || !self.modify_read_current(cx, &read) {
                 self.modify_read_outcome(cx, &read, false);
                 continue;
             }
@@ -4192,6 +4191,7 @@ impl BinanceFutures {
                 "orderId",
                 &target.native.expect("native modify").to_string(),
             );
+            // Page writers need their own evidence for the original host command.
             // One independently owned GET, RetryPolicy::Never, at most 20 seconds.
             self.background_signed_read(
                 cx,
