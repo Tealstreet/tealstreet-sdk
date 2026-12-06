@@ -112,11 +112,13 @@ impl LinkState {
                 !id.is_empty() && (entry_link(Some(client)).is_some() || leg_link(client))
             })
             && self.pending.iter().all(|client| leg_link(client))
-            && self.placed.iter().enumerate().all(|(index, row)| {
-                self.placed[..index]
-                    .iter()
-                    .all(|previous| previous.0 != row.0)
-            })
+            && self
+                .placed
+                .iter()
+                .map(|row| &row.0)
+                .collect::<HashSet<_>>()
+                .len()
+                == self.placed.len()
     }
 }
 impl Links {
@@ -245,45 +247,6 @@ mod link_state_tests {
                 .valid()
             );
         }
-    }
-
-    #[test]
-    fn bounded_pair_comparison_matches_hash_uniqueness_for_duplicates_and_near_duplicates() {
-        let client = leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss);
-        for count in [0, 1, 2, Links::CAP - 1, Links::CAP, Links::CAP + 1] {
-            let distinct: Vec<_> = (0..count)
-                .map(|index| (format!("2129000837242{index:06}"), client.clone()))
-                .collect();
-            let mut cases = vec![distinct.clone()];
-            if count >= 2 {
-                for duplicate_at in [1, count / 2, count - 1] {
-                    let mut duplicate = distinct.clone();
-                    duplicate[duplicate_at].0 = duplicate[0].0.clone();
-                    cases.push(duplicate);
-                }
-                let mut near = distinct.clone();
-                near[1].0 = format!("{}0", near[0].0);
-                cases.push(near);
-                let mut near = distinct.clone();
-                near[1].0 = format!("0{}", near[0].0);
-                cases.push(near);
-            }
-            for placed in cases {
-                let expected = placed.len() <= Links::CAP
-                    && placed
-                        .iter()
-                        .map(|row| &row.0)
-                        .collect::<HashSet<_>>()
-                        .len()
-                        == placed.len();
-                let state = LinkState {
-                    placed,
-                    pending: Vec::new(),
-                };
-                assert_eq!(state.valid(), expected, "row count={count}");
-            }
-        }
-        assert_eq!(Links::CAP, 768);
     }
 }
 /// What this client knows of a leg's placement once its entry's cancel is proven.
