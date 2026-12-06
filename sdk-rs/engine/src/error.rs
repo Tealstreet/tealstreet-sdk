@@ -118,6 +118,7 @@ pub enum ErrorCause {
     /// The venue says the target order was already filled or cancelled, and this
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
+    ProtectiveAmendRefused,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -679,6 +680,32 @@ pub enum Protection {
 }
 
 impl VenueError {
+    pub(crate) fn unsent_without_effects(&self) -> bool {
+        self.outcome == Some(Outcome::NotSent)
+            && self.protection.is_none()
+            && self.partial.as_ref().is_none_or(|partial| {
+                partial.order_ids.is_empty()
+                    && partial.total.is_none()
+                    && partial.failed_index.is_none()
+            })
+            && self.elements.as_ref().is_none_or(|elements| {
+                elements.0.iter().all(|element| match &element.result {
+                    crate::write_plan::ElementResult::NotSent { error } => error
+                        .as_ref()
+                        .is_none_or(|error| error.unsent_without_effects()),
+                    _ => false,
+                })
+            })
+    }
+
+    pub(crate) fn clear_unsafe_protective_refusal(&mut self) {
+        if self.cause_code == Some(ErrorCause::ProtectiveAmendRefused)
+            && !self.unsent_without_effects()
+        {
+            self.cause_code = None;
+        }
+    }
+
     pub fn unsupported_venue_route() -> Self {
         Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
             .kind(ErrorKind::Unsupported)

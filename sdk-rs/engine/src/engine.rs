@@ -3955,14 +3955,28 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        let protective_refusal = error.cause_code
+            == Some(crate::ErrorCause::ProtectiveAmendRefused)
+            && error.unsent_without_effects();
+        let level = if protective_refusal {
+            Level::Warn
+        } else {
+            level
+        };
         let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
+            Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {
+                Some("PROTECTIVE_AMEND_REFUSED")
+            }
             Some(cause) => cause.order_refusal_str(),
             None => None,
         };
         if let Some(cause) = cause {
             fields.push(("causeCode", cause.into()));
+        }
+        if protective_refusal {
+            fields.push(("outcome", "notSent".into()));
         }
         if let Some(kind) = error.kind {
             fields.push(("kind", kind.as_str().into()));
@@ -4283,6 +4297,7 @@ impl crate::engine::CoreCx<'_> {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
                 let mut error = error.with_ip_whitelist_hint();
+                error.clear_unsafe_protective_refusal();
                 if error
                     .cause_code
                     .is_some_and(crate::ErrorCause::expected_refusal)
@@ -12302,6 +12317,23 @@ mod public_retry_tests {
                     .contains(&("causeCode", cause.order_refusal_str().unwrap().into()))
             );
         }
+        let guard =
+            crate::protective_amend::refused(Some("the last price reference is stale".into()));
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &guard);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Warn);
+        assert!(
+            notice
+                .fields
+                .contains(&("causeCode", "PROTECTIVE_AMEND_REFUSED".into()))
+        );
+        assert!(notice.fields.contains(&("outcome", "notSent".into())));
+        let mut unprotected = guard;
+        unprotected.protection = Some(crate::error::Protection::Unprotected);
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &unprotected);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Error);
+        assert!(!notice.fields.iter().any(|(key, _)| *key == "causeCode"));
         let balance = VenueError {
             venue_code: Some("-2019".into()),
             venue_message: Some("Margin is insufficient.".into()),

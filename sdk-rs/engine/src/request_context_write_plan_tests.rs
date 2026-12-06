@@ -425,3 +425,29 @@ fn order_gone_survives_only_a_rejected_projection() {
         assert_eq!(error.cause_code, None);
     }
 }
+
+#[test]
+fn protective_guard_cause_survives_only_a_wholly_unsent_projection() {
+    let refusal = || crate::protective_amend::refused(Some("position changed".into()));
+    let mut unsent = CommandWrites::new(2).unwrap();
+    let error = unsent.fail(refusal()).unwrap();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(crate::ErrorCause::ProtectiveAmendRefused)
+    );
+
+    for result in [
+        WriteResult::Accepted {
+            order_ids: vec!["accepted".into()],
+        },
+        WriteResult::Rejected(VenueError::new("native refusal").outcome(Outcome::Rejected)),
+        WriteResult::Failed(VenueError::new("disconnected").outcome(Outcome::Unknown)),
+    ] {
+        let mut writes = CommandWrites::new(2).unwrap();
+        released(&mut writes, 1);
+        writes.result(RequestId(1), result).unwrap();
+        let error = writes.fail(refusal()).unwrap();
+        assert_eq!(error.cause_code, None);
+    }
+}

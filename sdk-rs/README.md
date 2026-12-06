@@ -1,5 +1,15 @@
 # safe-cex Rust engine
 
+Protective-amend guards that end before a mutation carry the closed cause
+`PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
+missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
+EQQ, EYP, EZN). The cause survives worker command classification and diagnostic
+tags; a typed `order.rejected` notice is a warning. Command completion and journal
+projection drop it for any other outcome, protection loss/restoration, partial
+counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
+Hosts should show an eligible refusal as a warning and leave the command terminal;
+the cause grants no retry or permission to bypass a guard.
+
 One exchange engine for the browser worker and Cloudflare Workers
 (WebAssembly) and for servers (native). The design, the gates and the banned
 patterns are in [`docs/plans/RUST_REWRITE.md`](../docs/plans/RUST_REWRITE.md).

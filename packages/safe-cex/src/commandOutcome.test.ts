@@ -289,6 +289,7 @@ it('keeps closed history row evidence through worker serialization without extra
 describe('closed history diagnostic tags', () => {
   it.each([
     'ORDER_GONE',
+    'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',
     'HISTORY_RATE_LIMITED',
@@ -380,6 +381,26 @@ it('never copies arbitrary command text into classified error tags', () => {
     expect(classifiedError(error)).not.toHaveProperty('command');
     expect(exchangeErrorTags(error)).not.toHaveProperty('error_command');
   }
+});
+
+it('keeps a protective edit refusal through worker and event classification', () => {
+  const error = {
+    message: 'Refresh and check your open orders',
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  };
+  const serialized = serializeCommandError(error);
+  expect(classifiedError(deserializeCommandError(structuredClone(serialized)))).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
+  expect(engineEventClassified({ code: 'order.rejected', fields: error })).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
 });
 
 it.each(['REDUCE_ONLY_NO_POSITION', 'POST_ONLY_WOULD_TAKE'] as const)('keeps %s through the worker and public error event', (causeCode) => {

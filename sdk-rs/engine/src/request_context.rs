@@ -2691,6 +2691,7 @@ impl CommandWrites {
         }
         #[cfg(not(feature = "http-plans"))]
         let _ = note;
+        error.clear_unsafe_protective_refusal();
         Ok((error, projected_budget))
     }
 
