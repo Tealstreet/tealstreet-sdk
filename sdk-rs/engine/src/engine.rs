@@ -2157,6 +2157,7 @@ struct IoCore {
     auth_failure_counted: bool,
     /// A refused key already ended this start.
     startup_refused: bool,
+    unsupported_route_reported: bool,
     /// Socket reconnects waiting out plain backoff, with no venue-imposed floor.
     socket_backoffs: Vec<TimerId>,
     /// The slot that signed the read being delivered.
@@ -2424,6 +2425,7 @@ impl Default for IoCore {
             sockets: SocketRoles::default(),
             auth_failure_counted: false,
             startup_refused: false,
+            unsupported_route_reported: false,
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
@@ -3497,6 +3499,28 @@ impl<P> Cx<'_, P> {
         true
     }
 
+    /// A deterministic relay refusal is terminal for reads on that route.
+    /// Keep reporting account-scoped; venue owners stop their affected read clocks.
+    pub fn unsupported_route_refused(&mut self, error: &VenueError) -> bool {
+        if error.cause_code != Some(crate::ErrorCause::UnsupportedVenueRoute) {
+            return false;
+        }
+        if !std::mem::replace(&mut self.io.core.unsupported_route_reported, true) {
+            let loaded = self.store.loaded();
+            if loaded.markets
+                && loaded.tickers
+                && loaded.balance
+                && loaded.orders
+                && loaded.positions
+            {
+                self.notice_error(Level::Error, log_code::REQUEST_FAILED, error);
+            } else {
+                self.startup_failed(error.clone());
+            }
+        }
+        true
+    }
+
     pub fn startup_failed(&mut self, error: impl Into<VenueError>) {
         self.push_startup_failure(error.into(), false);
     }
@@ -3907,10 +3931,12 @@ impl crate::engine::CoreCx<'_> {
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
         let mut fields = Vec::new();
-        if let Some(cause) = error
-            .cause_code
-            .and_then(crate::ErrorCause::order_refusal_str)
-        {
+        let cause = match error.cause_code {
+            Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
+            Some(cause) => cause.order_refusal_str(),
+            None => None,
+        };
+        if let Some(cause) = cause {
             fields.push(("causeCode", cause.into()));
         }
         if let Some(kind) = error.kind {
@@ -6513,9 +6539,10 @@ impl<V: Venue> Engine<V> {
         {
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(
-                    VenueError::new(*error).kind(self.io.core.http_failure_kind),
-                ),
+                crate::request_context::WriteResult::Failed(VenueError::http_failure(
+                    error,
+                    self.io.core.http_failure_kind,
+                )),
             );
             if recorded.is_ok() && released_unknown {
                 self.io
@@ -6677,7 +6704,8 @@ impl<V: Venue> Engine<V> {
             store: &mut self.store,
             io: &mut self.io,
         };
-        if let Some(at) = self.startup_watch_at
+        if !cx.io.core.unsupported_route_reported
+            && let Some(at) = self.startup_watch_at
             && now >= at
         {
             let fields = self.venue.startup_diagnostics(cx.store);
@@ -6825,7 +6853,7 @@ impl<V: Venue> Engine<V> {
                     cx.store.record_request_outcome(None);
                     cx.io.core.health.count(log_code::HTTP_FAILED);
                     let kind = cx.io.core.http_failure_kind;
-                    let make_failure = || VenueError::new(error).kind(kind);
+                    let make_failure = || VenueError::http_failure(error, kind);
                     cx.io.core.startup_causes.failed(
                         &mut cx.io.core.startup_delivery,
                         &make_failure(),

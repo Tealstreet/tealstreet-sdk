@@ -307,7 +307,7 @@ export class ManagedHttp {
         if (!this.live(token, resource)) return;
         resource.errorName = failureErrorName(error);
         if (!this.live(token, resource)) return;
-        this.failure(resource, 'network');
+        this.failure(resource, message === 'HTTP transport request failed (cause: unsupported-venue-route)' ? 'unsupported' : 'network');
         this.post(() => host.run(host.invoke(host.engine.httpFailed, request, message, host.transport.now())));
         this.cancel(token);
       } else this.fail(token, resource, preparationReason(error, 'invalid'), error);
@@ -342,7 +342,7 @@ export class ManagedHttp {
         if (!this.live(token, resource)) return;
         resource.errorName = failureErrorName(error);
         if (!this.live(token, resource)) return;
-        this.failure(resource, 'network');
+        this.failure(resource, message === 'HTTP transport request failed (cause: unsupported-venue-route)' ? 'unsupported' : 'network');
         this.post(() => host.run(host.invoke(host.engine.httpFailed, request, message, host.transport.now())));
       }
     } finally {

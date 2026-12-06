@@ -33,7 +33,7 @@ pub enum Kind {
     Trade(super::trading::Step),
 }
 impl Kind {
-    fn is_trade(&self) -> bool {
+    pub(super) fn is_trade(&self) -> bool {
         matches!(self, Self::Trade(_))
     }
 }
@@ -240,7 +240,26 @@ impl KrakenSpot {
             _ => true,
         }
     }
+    pub(super) fn stop_private_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        for timer in [
+            self.account.poll.take(),
+            self.account.orders_throttle.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        for (timer, _) in self.account.retries.drain(..) {
+            cx.clear_timer(timer);
+        }
+        self.account.balance_flight.clear();
+        self.account.orders_flight = false;
+    }
     pub(super) fn send_private(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
+        if self.private_route_unsupported && !request.kind.is_trade() {
+            return;
+        }
         if !self.current_token(cx, &request.kind) {
             return;
         }
@@ -360,7 +379,7 @@ impl KrakenSpot {
         cx.store.set_hedged(false);
     }
     pub(super) fn balance_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.account.balance_flight.is_empty() {
+        if self.private_route_unsupported || !self.account.balance_flight.is_empty() {
             return;
         }
         self.account.balance_revision += 1;
@@ -384,7 +403,7 @@ impl KrakenSpot {
         self.orders_read(cx);
     }
     fn orders_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.orders_flight {
+        if self.private_route_unsupported || self.account.orders_flight {
             return;
         }
         self.account.orders_flight = true;
@@ -889,6 +908,9 @@ impl KrakenSpot {
         error: &str,
     ) {
         if !self.current_token(cx, &request.kind) {
+            return;
+        }
+        if self.private_route_unsupported && !request.kind.is_trade() {
             return;
         }
         if !matches!(request.kind, Kind::Trade(_)) && request.retries < 3 {

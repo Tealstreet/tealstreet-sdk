@@ -68,6 +68,8 @@ pub struct KrakenSpot {
     /// Bases whose USD route the last catalogue read rejected as malformed.
     rejected_routes: HashSet<String>,
     ticker_reseed: bool,
+    public_route_unsupported: bool,
+    private_route_unsupported: bool,
 }
 impl KrakenSpot {
     pub fn new(options: Options) -> Self {
@@ -103,6 +105,8 @@ impl KrakenSpot {
             tickers_in_flight: false,
             rejected_routes: HashSet::new(),
             ticker_reseed: false,
+            public_route_unsupported: false,
+            private_route_unsupported: false,
         }
     }
     fn public_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -110,20 +114,26 @@ impl KrakenSpot {
             Pending::Markets { context } => {
                 let _ = cx.finish_http_context(&context);
                 self.markets_in_flight = false;
-                self.discovery.failed(cx, false);
+                if !self.public_route_unsupported {
+                    self.discovery.failed(cx, false);
+                }
             }
             Pending::Tickers { context } => {
                 let _ = cx.finish_http_context(&context);
                 self.tickers_in_flight = false;
                 self.ticker_reseed = false;
-                self.discovery.failed(cx, true);
+                if !self.public_route_unsupported {
+                    self.discovery.failed(cx, true);
+                }
             }
             Pending::Candles { context, .. } => {
                 let _ = cx.fail_context(&context, error);
             }
             Pending::Private(_) => unreachable!(),
         }
-        cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+        if !self.public_route_unsupported {
+            cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+        }
     }
     fn read(&mut self, cx: &mut Cx<'_, Pending>, path: &str, context: Context, pending: Pending) {
         if let Err((pending, reason)) = cx.request_managed(
@@ -138,6 +148,10 @@ impl KrakenSpot {
         }
     }
     fn candle_request(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending) {
+        if self.public_route_unsupported {
+            self.candle_preparation_failed(cx, pending, VenueError::unsupported_venue_route());
+            return;
+        }
         let Pending::Candles {
             context, params, ..
         } = &pending
@@ -167,7 +181,7 @@ impl KrakenSpot {
         let _ = cx.fail_context(&context, error);
     }
     fn markets(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.markets_in_flight {
+        if !self.public_route_unsupported && !self.markets_in_flight {
             let context = match cx.http_context(
                 Scope::Background,
                 crate::public_context::policy(Operation::Read),
@@ -189,7 +203,7 @@ impl KrakenSpot {
         }
     }
     fn tickers(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.tickers_in_flight {
+        if !self.public_route_unsupported && !self.tickers_in_flight {
             let context = match cx.http_live_context(
                 Scope::Background,
                 crate::public_context::policy(Operation::Read),
@@ -797,6 +811,38 @@ impl Venue for KrakenSpot {
         mut pending: Pending,
         error: VenueError,
     ) {
+        if error.cause_code == Some(safe_cex_engine::ErrorCause::UnsupportedVenueRoute) {
+            if let Pending::Private(request) = pending {
+                if request.kind.is_trade() {
+                    self.private_failed(
+                        cx,
+                        request,
+                        error.outcome(safe_cex_engine::Outcome::Unknown),
+                    );
+                } else {
+                    self.private_route_unsupported = true;
+                    self.stop_private_reads(cx);
+                    cx.unsupported_route_refused(&error);
+                }
+            } else {
+                self.public_route_unsupported = true;
+                self.discovery.succeeded(cx, &false);
+                self.discovery.succeeded(cx, &true);
+                cx.unsupported_route_refused(&error);
+                match pending {
+                    Pending::Markets { context } | Pending::Tickers { context } => {
+                        let _ = cx.finish_http_context(&context);
+                        self.markets_in_flight = false;
+                        self.tickers_in_flight = false;
+                    }
+                    Pending::Candles { context, .. } => {
+                        let _ = cx.fail_context(&context, error);
+                    }
+                    Pending::Private(_) => unreachable!(),
+                }
+            }
+            return;
+        }
         let Pending::Candles {
             context, retries, ..
         } = &mut pending
