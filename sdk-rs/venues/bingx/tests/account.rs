@@ -4367,6 +4367,38 @@ fn a_refused_premium_envelope_cannot_renew_a_protective_reference() {
 }
 
 #[test]
+fn review_stream_stop_omission_refuses_edit_without_native_provenance() {
+    let orders = serde_json::json!({"code":0,"data":{"orders":[{
+        "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+        "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+        "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"CONTRACT_PRICE",
+        "stopGuaranteed":false,"priceProtect":true,"positionId":8389765519993909001_u64
+    }]}}).to_string();
+    let mut h = Harness::ready_with_orders(&orders);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","sp":"59000","p":"0","ps":"BOTH","wt":"CONTRACT_PRICE"}}"#);
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 301,
+        id: ORDER_ID.into(),
+        price: Some(59100.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    assert!(
+        h.requests
+            .iter()
+            .all(|request| request.method == Method::Get)
+    );
+    assert!(
+        h.failures.iter().any(|(command, error)| *command == 301
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+            && error.message.contains("protection is unconfirmed")),
+        "{:?}",
+        h.failures
+    );
+}
+
+#[test]
 fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenance() {
     use safe_cex_engine::{Venue, error::Protection};
     let orders = serde_json::json!({"code":0,"data":{"orders":[{
@@ -5306,12 +5338,12 @@ fn rejected_financial_progress_cannot_let_an_older_rest_read_clear_unknown_prote
     }
 }
 
-fn rejected_execution_price_protection(before_dispatch: bool) {
+fn rejected_execution_price_protection(before_dispatch: bool, status: &str, filled: &str) {
     let mut h = Harness::ready();
     h.requests.clear();
-    let update = r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"PARTIALLY_FILLED","q":"0.2","z":"0.1","p":"0","ps":"BOTH","f":"GTC"}}"#;
+    let update = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":status,"q":"0.2","z":filled,"p":"0","ps":"BOTH","f":"GTC"}}).to_string();
     if before_dispatch {
-        h.message(update);
+        h.message(&update);
     }
     h.event(Event::Command(Command::AmendOrder {
         command: 89,
@@ -5322,7 +5354,7 @@ fn rejected_execution_price_protection(before_dispatch: bool) {
     finish_protection_price_reads(&mut h);
     if !before_dispatch {
         let replacement = h.take("/trade/cancelReplace");
-        h.message(update);
+        h.message(&update);
         h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
     }
     if before_dispatch {
@@ -5363,12 +5395,19 @@ fn rejected_execution_price_protection(before_dispatch: bool) {
 
 #[test]
 fn rejected_execution_price_fences_an_edit_before_dispatch() {
-    rejected_execution_price_protection(true);
+    rejected_execution_price_protection(true, "PARTIALLY_FILLED", "0.1");
 }
 
 #[test]
 fn rejected_execution_price_preserves_protection_warning_after_dispatch() {
-    rejected_execution_price_protection(false);
+    rejected_execution_price_protection(false, "PARTIALLY_FILLED", "0.1");
+}
+
+#[test]
+fn review_zero_price_limit_update_fences_before_and_after_dispatch() {
+    for before in [true, false] {
+        rejected_execution_price_protection(before, "NEW", "0");
+    }
 }
 
 #[test]

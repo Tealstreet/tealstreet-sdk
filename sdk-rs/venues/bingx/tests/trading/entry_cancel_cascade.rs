@@ -1112,6 +1112,15 @@ fn placement_links_survive_a_frame_fed_engine_handoff_without_client_ids() {
 
 #[test]
 fn a_handoff_cannot_settle_a_bracket_whose_leg_placement_is_still_pending() {
+    pending_handoff(false);
+}
+
+#[test]
+fn review_pending_survives_an_omitted_later_frame() {
+    pending_handoff(true);
+}
+
+fn pending_handoff(omitted: bool) {
     let mut source = Harness::new(None);
     source.place(vec![PlaceOrderOpts {
         stop_loss: Some(90.0),
@@ -1127,6 +1136,10 @@ fn a_handoff_cannot_settle_a_bracket_whose_leg_placement_is_still_pending() {
     store.set_orders(vec![entry.clone()]);
     let mut trading = Trading::default();
     assert!(trading.apply_venue_state(&state, &store));
+    if omitted {
+        let empty = Trading::default().export_venue_state(true);
+        assert!(trading.apply_venue_state(&empty, &store));
+    }
     let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
     cancel(&mut h, &[ENTRY]);
     h.reply(&order_reply(
@@ -1134,6 +1147,32 @@ fn a_handoff_cannot_settle_a_bracket_whose_leg_placement_is_still_pending() {
             .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
     ));
     assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+}
+
+#[test]
+fn review_missing_client_rejects_conflicting_reserved_stem() {
+    let placed = Placed::new('s');
+    let state = placed.h.engine.venue().trading.export_venue_state(true);
+    let entry = Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut store = safe_cex_engine::Store::default();
+    store.set_orders(vec![entry.clone()]);
+    let mut trading = Trading::default();
+    assert!(trading.apply_venue_state(&state, &store));
+    let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED).replace(STEM, "tslkffffffffffffffffffffffffffffffff"),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(
+        failure(&h).contains("client ID doesn’t match"),
+        "{}",
+        failure(&h)
+    );
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 }
 

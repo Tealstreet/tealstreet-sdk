@@ -1989,6 +1989,7 @@ impl Account {
             || native.filled.is_none_or(|filled| {
                 filled < 0.0 || native.quantity.is_some_and(|quantity| filled > quantity)
             })
+            || (native.kind == "LIMIT" && native.price <= 0.0)
         {
             self.protection_evidence
                 .entry(id.to_owned())

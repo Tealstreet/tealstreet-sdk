@@ -219,12 +219,29 @@ impl Links {
         }
     }
     pub(super) fn import(&mut self, state: LinkState) {
+        let pending: HashSet<_> = state.pending.into_iter().collect();
+        self.pending.extend(pending.iter().cloned());
         for (id, client) in state.placed {
-            if client.is_none() || !self.placed.iter().any(|(known, _)| known == &id) {
+            let newly_known = client
+                .as_deref()
+                .is_some_and(|client| !pending.contains(client) && self.native(client).is_none());
+            let existing = self.placed.iter().any(|(known, _)| known == &id);
+            if existing
+                && (client.is_none()
+                    || self
+                        .get(&id)
+                        .is_some_and(|known| client.as_deref() != Some(known)))
+            {
+                self.record(&id, None);
+            } else if !existing && self.placed.len() < Self::CAP {
                 self.record(&id, client.as_deref());
             }
+            if newly_known
+                && let Some(client) = client.filter(|client| self.native(client).is_some())
+            {
+                self.pending.remove(&client);
+            }
         }
-        self.pending = state.pending.into_iter().collect();
     }
 }
 
@@ -243,6 +260,72 @@ mod link_state_tests {
         source.remember("702", Some(&client));
         local.import(source.snapshot(&HashMap::new()));
         assert_eq!(local.native(&client), None);
+    }
+
+    #[test]
+    fn review_conflicting_native_id_links_become_unknown() {
+        let mut receiver = Links::default();
+        receiver.remember("1", Some("tslk00000000000000000000000000000000es"));
+        let mut source = Links::default();
+        source.remember("1", Some("tslkffffffffffffffffffffffffffffffffes"));
+        receiver.import(source.snapshot(&HashMap::new()));
+        assert!(receiver.unknown("1"));
+    }
+
+    #[test]
+    fn review_empty_probe_cannot_settle_a_pending_leg() {
+        let client = leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss);
+        let facts = LegFacts {
+            legs: vec![(client, Placement::Pending)],
+            ..Default::default()
+        };
+        let mut cascade = Cascade::default();
+        assert!(
+            cascade
+                .join_probe("1", "BTC-USDT", UNREPORTED, &facts)
+                .is_some()
+        );
+        cascade.after_read(Link::Probe(0), 200, r#"{"code":0,"data":[]}"#, &facts);
+        assert!(
+            cascade
+                .detail()
+                .is_some_and(|note| note.contains("may still be open"))
+        );
+    }
+
+    #[test]
+    fn review_import_preserves_local_links_at_capacity() {
+        let mut receiver = Links::default();
+        for index in 0..Links::CAP {
+            receiver.remember(&index.to_string(), Some(&format!("tslk{index:032x}es")));
+        }
+        let first = receiver.get("0").unwrap().to_owned();
+        let mut source = Links::default();
+        source.remember("90000", Some("tslkffffffffffffffffffffffffffffffffes"));
+        receiver.import(source.snapshot(&HashMap::new()));
+        assert_eq!(receiver.get("0"), Some(first.as_str()));
+        assert_eq!(receiver.placed.len(), Links::CAP);
+    }
+
+    #[test]
+    fn review_import_preserves_pending_until_a_new_native_id_is_confirmed() {
+        let client = leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss);
+        let mut source = Links::default();
+        source.pending.insert(client.clone());
+        let mut receiver = Links::default();
+        receiver.import(source.snapshot(&HashMap::new()));
+        receiver.import(LinkState::default());
+        assert!(receiver.pending.contains(&client));
+        source.pending.clear();
+        source.remember("701", Some(&client));
+        receiver.import(source.snapshot(&HashMap::new()));
+        assert_eq!(receiver.native(&client), Some("701"));
+        assert!(!receiver.pending.contains(&client));
+        source.pending.insert(client.clone());
+        receiver.import(source.snapshot(&HashMap::new()));
+        source.pending.clear();
+        receiver.import(source.snapshot(&HashMap::new()));
+        assert!(receiver.pending.contains(&client));
     }
 
     #[test]
@@ -316,6 +399,7 @@ pub(super) enum Placement {
 #[derive(Default)]
 pub(super) struct LegFacts {
     legs: Vec<(String, Placement)>,
+    pending: bool,
     /// Moved orders (native ID, symbol) whose replacement isn't settled yet.
     moving: Vec<(String, String)>,
     /// Stop moves this client has admitted, by market.
@@ -372,12 +456,20 @@ impl LegFacts {
             .collect();
         Self {
             legs: facts,
+            pending: !links.pending.is_empty(),
             moving,
             moves: moves.clone(),
         }
     }
     fn moves_on(&self, market: &str) -> u64 {
         self.moves.get(&move_key(market)).copied().unwrap_or(0)
+    }
+    fn pending(&self) -> bool {
+        self.pending
+            || self
+                .legs
+                .iter()
+                .any(|(_, placement)| *placement == Placement::Pending)
     }
     /// The order this client is moving: its replacement may land later.
     fn moving(&self, id: &str) -> bool {
@@ -513,6 +605,7 @@ struct Probe {
     /// Queued or in flight; once read, any warning is in `notes`.
     reading: bool,
     warned: bool,
+    pending: bool,
     /// A stop move on the market was unsettled when this read was queued.
     moving: bool,
     /// Stop moves admitted on the market when this read was queued: a move
@@ -848,6 +941,7 @@ impl Cascade {
             entries: vec![id.to_owned()],
             reading: true,
             warned: false,
+            pending: facts.pending(),
             moving: facts.moving_on(market),
             moves: facts.moves_on(market),
         });
@@ -902,10 +996,14 @@ impl Cascade {
             return Err("BingX answered for another order".into());
         }
         if !row.client_order_id.is_empty()
-            && entry
+            && (entry
                 .client
                 .as_ref()
                 .is_some_and(|client| *client != row.client_order_id)
+                || (entry.client.is_none()
+                    && reserved(&row.client_order_id)
+                    && entry_link(Some(&row.client_order_id))
+                        .is_none_or(|(stem, _)| stem != entry.stem)))
         {
             return Err("its client ID doesn’t match".into());
         }
@@ -1062,8 +1160,12 @@ impl Cascade {
                 let moving = probe.moving
                     || facts.moving_on(&probe.market)
                     || facts.moves_on(&probe.market) != probe.moves;
+                let pending = probe.pending || facts.pending();
                 let note = match candidates {
-                    Ok(candidates) if candidates.is_empty() && !moving => None,
+                    Ok(candidates) if candidates.is_empty() && !moving && !pending => None,
+                    Ok(candidates) if candidates.is_empty() && pending => Some(probe.note(&format!(
+                        "{cause}, and an unconfirmed stop-loss or take-profit placement may still complete after the check"
+                    ))),
                     Ok(candidates) if candidates.is_empty() => Some(probe.note(&format!(
                         "{cause}, and a stop-loss or take-profit on the symbol was being moved during the check"
                     ))),

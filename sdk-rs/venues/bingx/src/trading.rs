@@ -698,9 +698,10 @@ impl Trading {
     ) {
         let attached = attached.or_else(|| {
             self.observed.get(&order.id).and_then(|known| {
-                (!native_kind.is_empty()
+                (matches!(native_kind, "LIMIT" | "MARKET")
                     && known.native_kind == native_kind
                     && known.position_side == position_side
+                    && known.original.is_none()
                     && !self.unconfirmed_protection.contains(&order.id))
                 .then_some(known.attached)
                 .flatten()

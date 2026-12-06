@@ -253,9 +253,14 @@ in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 VENUE_STATE version 4 carries the bounded native placement-ID links to frame-fed
 engines, including links for entries whose account rows omit `clientOrderId`.
 Queued, in-flight and unconfirmed linked leg placements remain pending across the
-handoff, so an empty snapshot cannot settle them. A receiving engine retains its
-own placement links when a source does not know them; conflicting leg IDs fall
-back to the conservative symbol read. Successful `cancelReplace` moves an entry's
+handoff and later snapshots cannot clear them by omission. Only a newly confirmed,
+unambiguous native ID resolves imported pending placement; a previously known ID
+does not resolve a pending move. An empty symbol read cannot settle an unresolved
+placement. A receiving engine retains its own placement links even at the 768-row
+capacity; imports add only into free slots, never evict local links. Conflicting
+links for the same native ID become unknown, and conflicting native leg IDs fall
+back to the conservative symbol read. A reserved client ID from a different stem
+cannot prove the retained entry was cancelled unfilled. Successful `cancelReplace` moves an entry's
 link to its replacement ID only when `ONLY_NEW` or `ONLY_PENDING` restricted the
 cancel. An unrestricted `OPEN`/`WORKING` replacement might race a fill of the old
 entry: its replacement's link is stored as unknown (`null` in the v4 placement
@@ -273,14 +278,18 @@ matching a conditional order's price, side or quantity.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 
-A complete WebSocket update with no optional native attachment fields preserves
-the prior REST-confirmed absence for the same order, native kind and position
-side. This prevents a routine update before a price edit from refusing it, or
+A complete LIMIT/MARKET WebSocket update with no optional native attachment fields
+preserves prior REST-confirmed absence for the same order, native kind and position
+side only when no exact native replacement provenance would be lost. Protective
+updates that omit that provenance fence the edit until a fresh REST read rather
+than authorize a replacement without its native flags. This prevents a routine
+entry update before a price edit from refusing it, or
 one during `cancelReplace` from reporting an accepted replacement as uncertain.
 The standalone bracket's placement IDs remain the entry/leg linkage evidence.
 
 An order seen only on the stream has no REST absence proof. Incomplete, malformed
-or financially invalid updates still fence price edits until a fresh open-orders
+or financially invalid updates (including a zero-price LIMIT, but not MARKET)
+still fence price edits until a fresh open-orders
 read; positive native protection stays sticky. The unsent refusal asks for an
 open-orders refresh and retry, and is an SDK order warning. If protection becomes
 uncertain after a destructive request was sent, its partial-outcome message and

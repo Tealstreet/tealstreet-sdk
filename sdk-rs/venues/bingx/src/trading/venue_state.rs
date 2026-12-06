@@ -323,6 +323,14 @@ mod tests {
             extra: None,
         };
         store.set_orders(vec![order.clone()]);
+        let mut market = order.clone();
+        market.kind = OrderType::Market;
+        market.price = 0.0;
+        let mut control = Trading::default();
+        control.observe_order(&market, "MARKET", "LONG", Some(false), "NEW");
+        control.observe_order(&market, "MARKET", "LONG", None, "NEW");
+        assert_eq!(control.observed[&market.id].attached, Some(false));
+        assert!(!control.unconfirmed_protection.contains(&market.id));
         let mut source = Trading::default();
         source.observe_order(&order, "LIMIT", "LONG", Some(false), "NEW");
         source.observe_original("1", Some(serde_json::from_str(r#"{"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","positionSide":"LONG","quantity":1,"price":100}"#).unwrap()));
