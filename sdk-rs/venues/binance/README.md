@@ -171,6 +171,9 @@ and cancelled. Unknown cancels are never resent. A transport failure or HTTP 503
 still seals the command in the engine: the warning names the unchecked TP leg
 and tells the user to check open orders and cancel it if still there. PM retains
 its separate targeted read-back requirement.
+If the one allowed signature resend is refused before submission, its in-flight
+leg is named as possibly open alongside queued legs. A successful resend leaves
+no warning about that leg.
 
 **A possible fill always wins** (TEAL-178). Every source that can report an
 order's fill calls one intake (`report_execution`) before its own acceptance

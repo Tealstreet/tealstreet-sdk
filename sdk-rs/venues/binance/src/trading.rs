@@ -4462,6 +4462,11 @@ impl BinanceFutures {
         resend: Resend,
     ) {
         let elements = resend.elements.clone();
+        let unsent_note = self
+            .trading
+            .jobs
+            .get(&command)
+            .and_then(|job| job.unsent_note(&call));
         let sent = self
             .credentials
             .select(CredentialRole::Mutation)
@@ -4473,11 +4478,11 @@ impl BinanceFutures {
                     .then_some(())
             });
         if sent.is_none()
-            && let Some(root) = self
-                .trading
-                .jobs
-                .get(&command)
-                .and_then(|job| job.context.clone())
+            && let Some(root) = self.trading.jobs.get_mut(&command).and_then(|job| {
+                // The in-flight leg has left steps, so failure must name it here.
+                job.cascade_notes.extend(unsent_note.map(Note::Open));
+                job.context.clone()
+            })
         {
             self.fail_job(
                 cx,
@@ -7405,6 +7410,194 @@ fn may_resend(stopped_before: bool, job_live: bool) -> bool {
 
 #[cfg(test)]
 mod resend_guard_tests {
+    use super::*;
+    use safe_cex_engine::{Action, Event, Notice, SocketId, Venue, book::Book};
+
+    struct ResendRefusal(BinanceFutures);
+
+    impl Venue for ResendRefusal {
+        type Pending = Pending;
+        fn capture_http_reconciliation(
+            &self,
+            pending: &Pending,
+        ) -> Result<
+            safe_cex_engine::request_context::ReconciliationData,
+            safe_cex_engine::request_context::Error,
+        > {
+            self.0.capture_http_reconciliation(pending)
+        }
+        fn start(&mut self, _: &mut Cx<'_, Pending>) {}
+        fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: &str) {
+            panic!("{error}");
+        }
+        fn on_sign_error(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: VenueError) {
+            panic!("{error:?}");
+        }
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+            let Command::CancelOrders { command, .. } = command else {
+                unreachable!()
+            };
+            let (selection, credentials) =
+                self.0.credentials.select(CredentialRole::Mutation).unwrap();
+            let policy = Policy {
+                operation: Operation::Mutation,
+                credential: Some(selection.credential(credentials.credential.clone())),
+                timeout_ms: 20_000,
+                pacing: None,
+                retry: RetryPolicy::DefinitiveRefusal,
+            };
+            let root = cx.admit_http_command(policy).unwrap();
+            let mut job = Job {
+                context: Some(root),
+                ..Job::default()
+            };
+            job.leg_names.insert(
+                "201".into(),
+                "stop-loss leg 201 of cancelled entry 77".into(),
+            );
+            job.leg_names.insert(
+                "202".into(),
+                "take-profit leg 202 of cancelled entry 77".into(),
+            );
+            for (id, algo) in [("77", false), ("201", true), ("202", true)] {
+                let target = CancelTarget {
+                    id: id.into(),
+                    symbol: "BTCUSDT".into(),
+                    native: id.parse().ok(),
+                };
+                job.steps.push_back(vec![Planned {
+                    receipts: Vec::new(),
+                    method: Method::Delete,
+                    path: if algo {
+                        "/fapi/v1/algoOrder"
+                    } else {
+                        "/fapi/v1/order"
+                    },
+                    query: Query::new().str(if algo { "algoId" } else { "orderId" }, id),
+                    call: Call::Cancel {
+                        ids: vec![id.into()],
+                        proof: Some(if algo {
+                            CancelProof::Algo(target)
+                        } else {
+                            CancelProof::One(target)
+                        }),
+                    },
+                    roles: Vec::new(),
+                }]);
+            }
+            self.0.trading.jobs.insert(command, job);
+            self.0.advance(cx, command);
+        }
+
+        fn on_response(
+            &mut self,
+            cx: &mut Cx<'_, Pending>,
+            pending: Pending,
+            response: Response<'_>,
+        ) {
+            // The first signature refusal is proven, but credentials are no longer
+            // available when its retry tries to select them.
+            if response.status == 400 {
+                self.0.credentials = Default::default();
+            }
+            let Pending::Trade(request) = pending else {
+                unreachable!()
+            };
+            self.0.on_trade_response(cx, request, Ok(response));
+        }
+    }
+
+    #[test]
+    fn a_synchronously_refused_leg_resend_keeps_its_open_order_warning() {
+        let (venue, signer) =
+            crate::test_config::keyed(crate::Variant::UsdM, "api-key", "fixture-seed").build();
+        let mut engine = safe_cex_engine::test_support::seeded_engine(ResendRefusal(venue));
+        engine.set_signer(Some(signer)).unwrap();
+        engine.start(1000.);
+        engine.handle(
+            1000.,
+            Event::Command(Command::CancelOrders {
+                command: 9,
+                ids: vec!["201".into()],
+            }),
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1000.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(1001., Event::HttpResponse { request: requests[0].id, response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"symbol":"BTCUSDT","orderId":77,"origQty":"1","executedQty":"0","status":"CANCELED"}"#,
+        }});
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1001.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(
+            1002.,
+            Event::HttpResponse {
+                request: requests[0].id,
+                response: Response {
+                    status: 400,
+                    headers: "",
+                    body: r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+                },
+            },
+        );
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 9, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{actions:?}");
+        let text = errors[0].legacy_text();
+        assert_eq!(errors[0].venue_code.as_deref(), Some("-1022"));
+        assert!(
+            text.contains("take-profit leg 202 of cancelled entry 77"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Check your open orders and cancel it if it’s still there"),
+            "{text}"
+        );
+        assert!(
+            text.contains("stop-loss leg 201 of cancelled entry 77")
+                && text.contains("may still be open"),
+            "{text}"
+        );
+        assert!(
+            !actions.iter().any(
+                |action| matches!(action, Action::Http(request) if request.method == Method::Delete)
+            ),
+            "{actions:?}"
+        );
+    }
+
     #[test]
     fn a_stopping_or_ended_job_never_resends() {
         assert!(super::may_resend(false, true));
