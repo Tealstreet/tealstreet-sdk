@@ -74,6 +74,20 @@ describe('a signed request is never sent toward the public proxy', () => {
       },
     );
     const engine = {
+      start: vi.fn(() =>
+        JSON.stringify(
+          ['secondary', 'primary'].map((route) => ({
+            op: 'http',
+            request: route === 'secondary' ? 7 : 8,
+            method: route === 'secondary' ? 'GET' : 'DELETE',
+            route,
+            deadlineMs: 1000,
+            timeoutMs: 500,
+            url: 'https://api.woo.org/v1/order/77',
+            headers: [['x-api-key', route]],
+          })),
+        ),
+      ),
       httpStart: vi.fn(() => ''),
       httpChunk: vi.fn(() => ''),
       httpEnd: vi.fn(() => ''),
@@ -81,23 +95,16 @@ describe('a signed request is never sent toward the public proxy', () => {
     };
     const host = new EngineHost(engine as unknown as WasmEngineLike, routed);
     try {
-      for (const route of ['secondary', 'primary'] as const) {
-        host.execute({
-          op: 'http',
-          request: route === 'secondary' ? 7 : 8,
-          method: route === 'secondary' ? 'GET' : 'DELETE',
-          route,
-          deadlineMs: 1000,
-          timeoutMs: 500,
-          url: 'https://api.woo.org/v1/order/77',
-          headers: [['x-api-key', route]],
-        });
-        await vi.waitFor(() => expect(engine.httpEnd).toHaveBeenCalledTimes(route === 'secondary' ? 1 : 2));
-      }
+      host.start();
+      await vi.waitFor(() => expect(engine.httpEnd).toHaveBeenCalledTimes(2));
       expect(engine.httpFailed).not.toHaveBeenCalled();
       expect(raw.request).toHaveBeenCalledTimes(2);
-      expect(raw.request.mock.calls[0][0].url).toBe('https://secondary.fixture.test/https://api.woo.org/v1/order/77');
-      expect(raw.request.mock.calls[1][0].url).toBe('https://primary.fixture.test/https://api.woo.org/v1/order/77');
+      expect(raw.request.mock.calls.find(([packet]) => packet.method === 'GET')?.[0].url).toBe(
+        'https://secondary.fixture.test/https://api.woo.org/v1/order/77',
+      );
+      expect(raw.request.mock.calls.find(([packet]) => packet.method === 'DELETE')?.[0].url).toBe(
+        'https://primary.fixture.test/https://api.woo.org/v1/order/77',
+      );
     } finally {
       host.dispose();
       routed.dispose?.();
