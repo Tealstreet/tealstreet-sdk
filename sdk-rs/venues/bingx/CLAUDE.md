@@ -11,7 +11,9 @@ LIMIT/MARKET only, so legs are found by the order ID placed with, else by the sy
 orders (ET2). Link and failure rules: `sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
 
 VENUE_STATE v4 carries native placement links and pending linked legs across engine
-handoffs (EYJ); accepted entry price replacements keep their link. Complete stream
+handoffs (EYJ); accepted entry price replacements keep their link only with
+`ONLY_NEW`/`ONLY_PENDING`. Unrestricted replacements retain unknown lineage across
+refresh/handoff and only probe/name possible legs, never cascade them. Complete stream
 omissions preserve REST-confirmed attachment absence (F06/DZG), while incomplete or
 invalid evidence still requires a fresh open-orders read. See the README amendment section.
 

@@ -97,19 +97,22 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
 /// brackets (an entry and two legs each); old ones age out.
 #[derive(Default)]
 pub(super) struct Links {
-    placed: VecDeque<(String, String)>,
+    placed: VecDeque<(String, Option<String>)>,
     pending: HashSet<String>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LinkState {
-    placed: Vec<(String, String)>,
+    placed: Vec<(String, Option<String>)>,
     pending: Vec<String>,
 }
 impl LinkState {
     pub(super) fn valid(&self) -> bool {
         self.placed.len() <= Links::CAP
             && self.placed.iter().all(|(id, client)| {
-                !id.is_empty() && (entry_link(Some(client)).is_some() || leg_link(client))
+                !id.is_empty()
+                    && client
+                        .as_deref()
+                        .is_none_or(|client| entry_link(Some(client)).is_some() || leg_link(client))
             })
             && self.pending.iter().all(|client| leg_link(client))
             && self
@@ -129,17 +132,36 @@ impl Links {
         else {
             return;
         };
+        self.record(id, Some(client));
+    }
+    fn record(&mut self, id: &str, client: Option<&str>) {
         self.placed.retain(|(known, _)| known != id);
         if self.placed.len() == Self::CAP {
             self.placed.pop_front();
         }
-        self.placed.push_back((id.to_owned(), client.to_owned()));
+        self.placed
+            .push_back((id.to_owned(), client.map(str::to_owned)));
     }
     fn get(&self, id: &str) -> Option<&str> {
         self.placed
             .iter()
             .find(|(known, _)| known == id)
-            .map(|(_, client)| client.as_str())
+            .and_then(|(_, client)| client.as_deref())
+    }
+    fn unknown(&self, id: &str) -> bool {
+        self.placed
+            .iter()
+            .any(|(known, client)| known == id && client.is_none())
+    }
+    pub(super) fn replace(&mut self, old: &str, new: &str, restricted: bool) -> bool {
+        if let Some(known) = self.placed.iter_mut().find(|(known, _)| known == old) {
+            known.0 = new.to_owned();
+            if !restricted {
+                known.1 = None;
+            }
+            return known.1.is_none();
+        }
+        false
     }
     /// A moved order's replacement takes over its link.
     pub(super) fn rekey(&mut self, old: &str, new: &str) {
@@ -152,7 +174,7 @@ impl Links {
         let mut matches = self
             .placed
             .iter()
-            .filter(|(_, known)| known == client)
+            .filter(|(_, known)| known.as_deref() == Some(client))
             .map(|(id, _)| id.as_str());
         let id = matches.next()?;
         matches.all(|other| other == id).then_some(id)
@@ -198,8 +220,8 @@ impl Links {
     }
     pub(super) fn import(&mut self, state: LinkState) {
         for (id, client) in state.placed {
-            if self.get(&id).is_none() {
-                self.remember(&id, Some(&client));
+            if client.is_none() || !self.placed.iter().any(|(known, _)| known == &id) {
+                self.record(&id, client.as_deref());
             }
         }
         self.pending = state.pending.into_iter().collect();
@@ -224,17 +246,47 @@ mod link_state_tests {
     }
 
     #[test]
+    fn unknown_replacement_lineage_survives_handoff_and_stale_known_links() {
+        let client = entry_id(
+            "tslk0123456789abcdef0123456789abcdef",
+            &[OrderType::StopLoss],
+        );
+        let mut source = Links::default();
+        source.remember("1", Some(&client));
+        assert!(source.replace("1", "2", false));
+        assert!(source.snapshot(&HashMap::new()).valid());
+        let mut receiver = Links::default();
+        receiver.remember("2", Some(&client));
+        receiver.import(source.snapshot(&HashMap::new()));
+        assert!(receiver.unknown("2"));
+        assert_eq!(receiver.get("2"), None);
+        let mut stale = Links::default();
+        stale.remember("2", Some(&client));
+        receiver.import(stale.snapshot(&HashMap::new()));
+        assert!(receiver.unknown("2"));
+        assert!(receiver.replace("2", "3", true));
+        assert!(receiver.unknown("3"));
+        assert_eq!(receiver.get("3"), None);
+    }
+
+    #[test]
     fn invalid_or_duplicate_native_links_are_refused_before_import() {
         for placed in [
-            vec![("701".into(), "plain".into())],
+            vec![("701".into(), Some("plain".into()))],
             vec![(
                 String::new(),
-                leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss),
+                Some(leg_id(
+                    "tslk0123456789abcdef0123456789abcdef",
+                    OrderType::StopLoss,
+                )),
             )],
             vec![
                 (
                     "701".into(),
-                    leg_id("tslk0123456789abcdef0123456789abcdef", OrderType::StopLoss)
+                    Some(leg_id(
+                        "tslk0123456789abcdef0123456789abcdef",
+                        OrderType::StopLoss
+                    ))
                 );
                 2
             ],
@@ -348,7 +400,10 @@ impl LegFacts {
 /// Case is folded, as for reply rows: BingX lower-cases client IDs, so a
 /// re-cased stored link is still this entry's link.
 fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [OrderType])> {
-    if !matches!(order.kind, OrderType::Limit | OrderType::Market) || order.filled != 0.0 {
+    if !matches!(order.kind, OrderType::Limit | OrderType::Market)
+        || order.filled != 0.0
+        || links.unknown(&order.id)
+    {
         return None;
     }
     [order.client_order_id.as_deref(), links.get(&order.id)]
@@ -371,11 +426,12 @@ pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) 
             cx.store.order(id).is_some_and(|order| {
                 matches!(order.kind, OrderType::Limit | OrderType::Market)
                     && order.filled == 0.0
-                    && order
-                        .client_order_id
-                        .as_deref()
-                        .is_none_or(|id| !plain_id(id))
-                    && links.get(id).is_none()
+                    && (links.unknown(id)
+                        || (order
+                            .client_order_id
+                            .as_deref()
+                            .is_none_or(|id| !plain_id(id))
+                            && links.get(id).is_none()))
             })
         })
         .cloned()
@@ -444,6 +500,7 @@ impl Linked {
 struct Unidentified {
     id: String,
     market: String,
+    cause: &'static str,
 }
 /// One read of a symbol's open orders, deciding the confirmed cancels of its
 /// unidentified entries, or the legs of linked entries this client has no order
@@ -501,6 +558,11 @@ pub(super) fn attach(
                 Some(Unidentified {
                     id: id.clone(),
                     market: cx.store.market(&order.symbol)?.id.clone(),
+                    cause: if links.unknown(id) {
+                        "BingX didn’t confirm the replacement’s protection relationship"
+                    } else {
+                        UNREPORTED
+                    },
                 })
             })
             .collect(),
@@ -750,17 +812,17 @@ impl Cascade {
     /// A confirmed cancel of an unidentified entry joins its symbol's one
     /// open-orders read, queued after every cancel when it is the first.
     pub(super) fn probe(&mut self, id: &str, facts: &LegFacts) -> Option<Step> {
-        let Some(market) = self
+        let Some((market, cause)) = self
             .unidentified
             .iter()
             .find(|entry| entry.id == id)
-            .map(|entry| entry.market.clone())
+            .map(|entry| (entry.market.clone(), entry.cause))
         else {
             // Never noted at admission: fail closed.
             self.notes.push(unreported(id));
             return None;
         };
-        self.join_probe(id, &market, UNREPORTED, facts)
+        self.join_probe(id, &market, cause, facts)
     }
 
     /// One open-orders read per symbol and cause; later entries join it.
@@ -1316,7 +1378,8 @@ pub(super) fn missed_link(
     let unknown = unidentified.iter().any(|known| known == id);
     let ruled_out = own
         .as_ref()
-        .is_some_and(|row| plain_id(&row.client_order_id));
+        .is_some_and(|row| plain_id(&row.client_order_id))
+        && !links.unknown(id);
     if filled {
         None
     } else if revealed {

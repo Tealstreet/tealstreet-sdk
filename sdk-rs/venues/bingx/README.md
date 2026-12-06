@@ -256,7 +256,15 @@ Queued, in-flight and unconfirmed linked leg placements remain pending across th
 handoff, so an empty snapshot cannot settle them. A receiving engine retains its
 own placement links when a source does not know them; conflicting leg IDs fall
 back to the conservative symbol read. Successful `cancelReplace` moves an entry's
-link to its replacement ID, preserving the later cancellation cascade.
+link to its replacement ID only when `ONLY_NEW` or `ONLY_PENDING` restricted the
+cancel. An unrestricted `OPEN`/`WORKING` replacement might race a fill of the old
+entry: its replacement's link is stored as unknown (`null` in the v4 placement
+list), never as authority to cancel the old protection. This bounded uncertainty
+survives REST refreshes and engine handoffs, outranks stale known links, and
+propagates through later replacements. Cancelling the replacement reads the
+symbol's open orders and names conditional candidates as "may still be open",
+without cancelling them. A native attachment-absence read cannot prove that the
+old entry's filled position no longer needs those standalone legs.
 
 Entries placed before link tracking, split entries (above the market's maximum
 quantity), and placements whose native IDs no live engine remembers still use
