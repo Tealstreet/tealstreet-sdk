@@ -21,6 +21,9 @@ Native hosted diagnostic owner attribution is documented in
 Ticker seen-times survive `Store::set_tickers` for unchanged prices; see
 [`sdk-rs/README.md`](sdk-rs/README.md#ticker-reference-seen-times-across-table-replacement).
 
+The typed protective-amend warning contract (`PROTECTIVE_AMEND_REFUSED`) and its
+NotSent/no-effects boundary are documented at the start of `sdk-rs/README.md`.
+
 Tests that build throwaway git repos must isolate the environment first (`sdk-rs/scripts/git_fixture_isolation.py`, `sdk-rs/harness/git-fixture-isolation.mjs`, `scripts/git-fixture-isolation.cjs`): an inherited `GIT_DIR` sent fixture commits into a real checkout and replaced PR #3858's branch.
 
 Synthetic-fixture scan provenance is documented beside exact historical records

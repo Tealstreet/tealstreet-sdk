@@ -213,11 +213,10 @@ impl Guard {
         now: f64,
     ) -> Result<(), VenueError> {
         let refuse = |cause: &str| {
-            let mut error = not_sent(format!(
+            let mut error = safe_cex_engine::protective_amend::refused(Some(format!(
                 "Your {} stop was not changed: {cause}",
                 self.order.symbol
-            ))
-            .kind(ErrorKind::InvalidInput);
+            )));
             error.presents = true;
             error
         };
@@ -239,7 +238,9 @@ impl Guard {
                     && p.contracts.is_finite()
                     && p.contracts > 0.0
             }) {
-                return Err(refuse("protected position is no longer on that side"));
+                return Err(refuse(
+                    "protected position is no longer on that side. Refresh and check your positions before editing it.",
+                ));
             }
         }
         if let Some(trigger) = self.trigger {

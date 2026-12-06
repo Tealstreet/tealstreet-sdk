@@ -1,5 +1,10 @@
 # BingX perpetual swaps
 
+A protective edit whose final check finds no positive position on the closing
+side ends `invalidInput` / `notSent` with `PROTECTIVE_AMEND_REFUSED` and asks
+the user to refresh positions (TEALSTREET-NEXT-EQQ). It sends no cancellation
+or replacement. Missing state never authorizes the edit.
+
 The independent native/fixture-only `bingxspot` variant is described in [BingX Spot](SPOT.md).
 
 A typed sans-I/O venue for `safe-cex-engine`, supporting stablecoin-margined
