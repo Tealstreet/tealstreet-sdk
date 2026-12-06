@@ -7,6 +7,39 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-06 — #4130/#4131 composed order-safety reserve
+
+The maintainer approved restoring the combined reserve for shipped order-safety
+bytes: BingX TP/SL identity (#4130) and Bybit protective-amend refusal (#4131).
+A canonical local combined build measured optimized web and Node modules at
+19,067,646 bytes, both SHA256
+`9e740575eef5324ae2a3d11e1d74fc9ca5daff9b6a3eef31ab9a8efdf4aae965`.
+This is a local composed measurement, not a CI-sealed artifact. Its source is
+the clean automatic merge of #4130
+`9af1d378ebf33907a1f4029261f3539901e5bf8b` and #4131
+`d8dc063f5b6d1a115372c1a34d67f48499e67505`, over master
+`0a03b62415e719c1ab299cf879adec537ca31bae`, with tree
+`ed3e81a2147f8f264af3c9463a22df41d5827e69`. The temporary no-commit merge was
+removed after retaining the measured packages; #4131's source and family-cap
+change are not included in #4130.
+
+The build ran `SAFE_CEX_WASM_OPT=required CARGO_BUILD_JOBS=2 bash
+sdk-rs/harness/build.sh` with pinned Rust 1.99.0, wasm-bindgen 0.2.129 and
+Binaryen 132 on PATH. Rust flags were empty, profiles unchanged, and the script's
+two `-Oz` passes ran for each target. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,078,144 bytes from this measurement: `ceil((19,067,646 + 10,240) / 1024) *
+1024`, a 13 KiB increase from 19,064,832 with 10,498 bytes reserve. Other family
+ceilings are unchanged by this combined-cap commit.
+
+The attempted bounded pair-comparison validator measured 19,065,112 bytes in
+CI, 52 bytes larger than the original hash-set validator's 19,065,060 bytes;
+that experiment was reverted before this composed build. #4130 lands first.
+#4131 must plain-merge master and obtain fresh composed size evidence and
+actually executed successful combined consumers before landing; this measured
+reserve is not permission to assume that later builds compose linearly.
+Both combined-consumer jobs and final-head size checks remain merge gates.
+
 ## 2026-12-06 — #4130 BingX native bracket identity and protection certainty
 
 CI [47709642399](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47709642399),
