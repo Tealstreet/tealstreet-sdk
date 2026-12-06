@@ -4677,6 +4677,44 @@ impl PlacementIdentities for [OrderPayload] {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Okx {
+    pub(crate) fn independent_cleanup_expired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        let notes = job
+            .cancel_report
+            .notes()
+            .into_iter()
+            .chain(cascade_notes(job))
+            .collect::<Vec<_>>();
+        if !notes.is_empty() {
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
+            error.presents = true;
+        }
+        if let Some(writes) = &job.writes {
+            error = writes.attach(error);
+        }
+        error
+    }
+}
+
 #[cfg(test)]
 mod code_table_tests {
     use super::*;
@@ -4837,43 +4875,5 @@ mod typed_refusal_tests {
             .cause_code
             .is_none()
         );
-    }
-}
-
-impl Okx {
-    pub(crate) fn independent_cleanup_expired(
-        &mut self,
-        owner: safe_cex_engine::request_context::Owner,
-        mut error: VenueError,
-    ) -> VenueError {
-        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
-            return error;
-        };
-        let Some(job) = self
-            .trading
-            .jobs
-            .get_mut(&id)
-            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
-        else {
-            return error;
-        };
-        let notes = job
-            .cancel_report
-            .notes()
-            .into_iter()
-            .chain(cascade_notes(job))
-            .collect::<Vec<_>>();
-        if !notes.is_empty() {
-            error.message = format!(
-                "{}. {}",
-                error.message,
-                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
-            );
-            error.presents = true;
-        }
-        if let Some(writes) = &job.writes {
-            error = writes.attach(error);
-        }
-        error
     }
 }

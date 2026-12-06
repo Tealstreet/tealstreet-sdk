@@ -3359,3 +3359,95 @@ fn an_unread_leg_of_a_filled_entry_is_never_called_safe_to_cancel() {
         assert!(!error.message.contains("cancel it if"), "{}", error.message);
     }
 }
+
+#[test]
+fn independent_cleanup_deadline_retires_hanging_sibling_after_503() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = answer_legs(&mut e, &actions);
+    let sl = http(&actions, "cancel_order");
+    let actions = reply(&mut e, &sl, 503, "unavailable");
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    e.handle(
+        NOW + 4.,
+        Event::HttpStart {
+            request: tp.id,
+            status: 200,
+            headers: "",
+        },
+    );
+    e.handle(
+        NOW + 4.,
+        Event::HttpChunk {
+            request: tp.id,
+            data: b"{\"r\":",
+        },
+    );
+    e.prepare_dispatch(NOW + 120_004.);
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = failure(&actions);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    for name in ["stop-loss", "take-profit"] {
+        assert!(error.message.contains(name), "{error:?}");
+    }
+    assert!(error.message.contains("may still be open"), "{error:?}");
+    let late = reply(&mut e, &tp, 200, ACK);
+    assert!(try_http(&late, "cancel_order").is_none());
+    assert!(
+        !late
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1, .. })))
+    );
+}
+
+#[test]
+fn independent_cleanup_deadline_covers_login_wait() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let legs = http(&actions, "open_orders");
+    let actions = reply(&mut e, &legs, 401, r#"{"c":1000,"m":"Expired session"}"#);
+    let login = http(&actions, "auth/api_key/login");
+    e.prepare_dispatch(NOW + 120_004.);
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = failure(&actions);
+    for name in [ENTRY, "stop-loss", "take-profit"] {
+        assert!(error.message.contains(name), "{error:?}");
+    }
+    e.handle(NOW + 120_005., Event::HttpResponse { request: login.id, response: Response {
+        status: 200, headers: "Set-Cookie: gravity=test-session; Path=/\nX-Grvt-Account-Id: test-account",
+        body: r#"{"sub_account_id":"9007199254740993"}"#,
+    }});
+    let late: Vec<_> = e.drain_actions().collect();
+    assert!(try_http(&late, "cancel_order").is_none());
+    assert!(try_http(&late, "open_orders").is_none());
+}
+
+#[test]
+fn independent_cleanup_deadline_names_queued_entries() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let _first = cancel(&mut e, &[ENTRY]);
+    e.handle(
+        NOW + 4.,
+        Event::Command(Command::CancelOrders {
+            command: 10,
+            ids: vec![ENTRY.into()],
+        }),
+    );
+    e.drain_actions().for_each(drop);
+    e.prepare_dispatch(NOW + 120_005.);
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 10, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    for text in [ENTRY, "stop-loss", "take-profit", "may still be open"] {
+        assert!(error.message.contains(text), "{error:?}");
+    }
+}

@@ -1986,6 +1986,7 @@ impl OrdersRefresh {
 struct IoCore {
     websocket_write_host: bool,
     independent_write_plans: bool,
+    native_independent_write_plans: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2301,6 +2302,7 @@ impl Default for IoCore {
         Self {
             websocket_write_host: false,
             independent_write_plans: false,
+            native_independent_write_plans: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -4550,7 +4552,18 @@ pub trait Venue {
     fn discard_unproven_http_command(&mut self, _owner: crate::request_context::Owner) {}
 
     /// Link bounded independent cancellation cleanup only for adopting venues.
-    fn independent_write_plans() -> bool {
+    fn independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Native queues need their own retirement adapter; other venues omit it.
+    fn native_independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
         false
     }
 
@@ -4704,6 +4717,16 @@ pub trait Venue {
         Self: Sized,
     {
         true
+    }
+
+    /// Retire native deferred/queued cancellation state after its engine bound.
+    /// Physical requests have already been retired; this cannot extend the lease.
+    fn on_native_independent_expired(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        _error: VenueError,
+    ) {
     }
 
     /// Render a journal-classified write failure and its warnings at publication.
@@ -5439,6 +5462,7 @@ impl<V: Venue> Engine<V> {
             },
         )?;
         core.independent_write_plans = V::independent_write_plans();
+        core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;

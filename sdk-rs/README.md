@@ -475,8 +475,11 @@ remain revoked. Streamed Plans retain these journal rows rather than compacting
 them. Ordinary dependent writes keep their existing stop behavior.
 
 Binance, OKX, BingX, AsterDEX and Backpack use this scope for managed cascades.
-GRVT and WOO already continue their native cascade plans after an Unknown leg;
-their retained native journal and request-attribution tests remain controls.
+GRVT and WOO retain their native journals and signing/session codecs. Their
+cancellation queues admit an engine-owned native cleanup lease during original
+Cancel dispatch. Every physical request consumes a fixed credit and is attributed
+to that exact owner. The same absolute deadline bounds queued, HTTP, signing,
+login and pacing waits; completion revokes the lease and retires its requests.
 Every venue retains its entry-fill, link, side and protection checks. At the
 cleanup deadline the engine drains active calls through native failure reporting,
 then seals once with per-leg manual-check warnings. Confirmed sibling cleanup

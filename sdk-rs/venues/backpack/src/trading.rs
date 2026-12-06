@@ -190,6 +190,16 @@ impl Step {
         )
     }
 
+    fn cascade_leg_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        )
+    }
+
     fn cascade_read(&self) -> bool {
         matches!(self, Self::Read { .. })
     }
@@ -2351,13 +2361,7 @@ impl Backpack {
             .filter(|index| job.cascade.is_some() && job.steps[*index].user_cancel())
             .flat_map(|index| job.elements[index].iter().copied())
             .collect();
-        if matches!(
-            request.step,
-            Step::Cancel {
-                link: Some(cascade::Link::Leg(..)),
-                ..
-            }
-        ) {
+        if request.step.cascade_leg_cancel() {
             return;
         }
         if unattempted.is_empty() {
@@ -2568,13 +2572,8 @@ impl Backpack {
                 _ => {}
             }
         }
-        let independent_leg = matches!(
-            request.step,
-            Step::Cancel {
-                link: Some(cascade::Link::Leg(..)),
-                ..
-            }
-        ) && cx.independent_write_plan_active(&managed.context);
+        let independent_leg =
+            request.step.cascade_leg_cancel() && cx.independent_write_plan_active(&managed.context);
         if independent_leg || (refused && !request.step.cascade_read()) {
             if (independent_leg || request.step.user_cancel()) && job.failure.is_none() {
                 job.failure = Some(error);
@@ -3058,6 +3057,26 @@ impl Request {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Backpack {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self.trading.jobs.get(&u64::from(id)) else {
+            return error;
+        };
+        if let Some(detail) = job.sealed_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.write_plan.attach(error)
+    }
+}
+
 #[cfg(test)]
 mod managed_repair_gate_tests {
     use super::*;
@@ -3094,25 +3113,5 @@ mod managed_repair_gate_tests {
         );
         assert!(!actions.iter().any(|action| matches!(action,
             safe_cex_engine::Action::Http(http) if http.method != Method::Get)));
-    }
-}
-
-impl Backpack {
-    pub(crate) fn independent_cleanup_expired(
-        &self,
-        owner: safe_cex_engine::request_context::Owner,
-        mut error: VenueError,
-    ) -> VenueError {
-        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
-            return error;
-        };
-        let Some(job) = self.trading.jobs.get(&u64::from(id)) else {
-            return error;
-        };
-        if let Some(detail) = job.sealed_detail() {
-            error.message = format!("{}. {detail}", error.message);
-            error.presents = true;
-        }
-        job.write_plan.attach(error)
     }
 }

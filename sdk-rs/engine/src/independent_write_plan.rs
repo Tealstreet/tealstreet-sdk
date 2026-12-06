@@ -6,6 +6,7 @@ pub(super) struct IndependentWrites {
     deadline: f64,
     remaining: usize,
     timer: TimerId,
+    pub(super) native_requests: Option<Vec<crate::RequestId>>,
 }
 
 impl ContextRegistry {
@@ -53,6 +54,23 @@ impl ContextRegistry {
         Some(self.commands.get(&command)?.independent.as_ref()?.timer)
     }
 
+    pub(in crate::engine) fn native_independent_requests(
+        &self,
+        command: crate::CommandId,
+    ) -> &[crate::RequestId] {
+        self.commands
+            .get(&command)
+            .and_then(|owner| owner.independent.as_ref())
+            .and_then(|plan| plan.native_requests.as_deref())
+            .unwrap_or(&[])
+    }
+
+    pub(in crate::engine) fn native_independent(&self, owner: Owner) -> bool {
+        self.owner_entry(owner)
+            .and_then(|owner| owner.independent.as_ref())
+            .is_some_and(|plan| plan.native_requests.is_some())
+    }
+
     pub(in crate::engine) fn expired_independent(&self, now: f64) -> Option<Owner> {
         self.commands.iter().find_map(|(id, owner)| {
             let plan = owner.independent.as_ref()?;
@@ -73,6 +91,9 @@ impl ContextRegistry {
             .owner_entry_mut(context.owner())
             .and_then(|owner| owner.independent.as_mut())
         {
+            if plan.native_requests.is_some() {
+                return Err(Error::Invalid);
+            }
             plan.remaining = plan.remaining.checked_sub(1).ok_or(Error::Capacity)?;
         }
         Ok(())
@@ -80,6 +101,116 @@ impl ContextRegistry {
 }
 
 impl<P> Cx<'_, P> {
+    /// Bound a native cancellation queue without changing its wire/signing codec.
+    /// Admission is restricted to original Cancel dispatch; native journals retain
+    /// their write facts, while the engine owns deadline, credits and retirement.
+    pub fn admit_native_independent_writes(
+        &mut self,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<Context, Error> {
+        if !self.io.core.native_independent_write_plans
+            || !self.io.core.independent_write_plans
+            || !self
+                .io
+                .core
+                .request_contexts
+                .dispatch
+                .is_some_and(|(_, intent)| intent == crate::classify::Intent::Cancel)
+            || calls == 0
+            || calls > 120
+            || timeout_ms == 0
+            || timeout_ms > 120_000
+        {
+            return Err(Error::Invalid);
+        }
+        let mut requests = Vec::new();
+        requests
+            .try_reserve_exact(calls)
+            .map_err(|_| Error::Capacity)?;
+        let root = self
+            .admit_http_command(Policy {
+                operation: Operation::Mutation,
+                credential: None,
+                timeout_ms,
+                pacing: None,
+                retry: crate::request_context::RetryPolicy::Never,
+            })
+            .map_err(|_| Error::Invalid)?;
+        let timer = TimerId(self.io.next());
+        let deadline = root.deadline();
+        self.io
+            .core
+            .request_contexts
+            .owner_entry_mut(root.owner())
+            .unwrap()
+            .independent = Some(Box::new(IndependentWrites {
+            deadline,
+            remaining: calls,
+            timer,
+            native_requests: Some(requests),
+        }));
+        self.io.core.actions.push(Action::SetTimer {
+            timer,
+            at_ms: deadline,
+        });
+        Ok(root)
+    }
+
+    /// Check before every native send, including deferred login and pacing work.
+    pub fn validate_native_independent_writes(&self, root: &Context) -> Result<(), Error> {
+        self.io.core.request_contexts.validate(root, self.now)?;
+        let plan = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry(root.owner())
+            .and_then(|owner| owner.independent.as_ref())
+            .ok_or(Error::Revoked)?;
+        if plan.native_requests.is_none() {
+            return Err(Error::Invalid);
+        }
+        if self.now >= plan.deadline {
+            return Err(Error::TimedOut);
+        }
+        if plan.remaining == 0 {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Queue one exact native physical attempt under the retained lease. Native
+    /// signing may decorate this request afterward; no other owner's ID can bind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_native_independent(
+        &mut self,
+        root: &Context,
+        method: crate::Method,
+        url: String,
+        headers: Vec<(&'static str, String)>,
+        body: Option<String>,
+        pending: P,
+    ) -> Result<crate::RequestId, (P, Error)> {
+        if let Err(error) = self.validate_native_independent_writes(root) {
+            return Err((pending, error));
+        }
+        let request = self.request(method, url, headers, body, pending);
+        let plan = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry_mut(root.owner())
+            .unwrap()
+            .independent
+            .as_mut()
+            .unwrap();
+        plan.native_requests.as_mut().unwrap().push(request);
+        plan.remaining -= 1;
+        let timeout = (plan.deadline - self.now).floor().max(1.) as u32;
+        self.request_timeout(request, timeout);
+        Ok(request)
+    }
+
     /// Retain a finite cancellation cleanup plan on this exact command. Repeated
     /// calls keep the first deadline and credits; they never replenish either.
     /// Activate only from a successful native delivery after entry fill checks.
@@ -212,6 +343,7 @@ impl crate::engine::CoreCx<'_> {
             deadline,
             remaining: calls,
             timer,
+            native_requests: None,
         }));
         self.io.core.actions.push(Action::SetTimer {
             timer,
@@ -227,6 +359,53 @@ impl<V: crate::Venue> crate::Engine<V> {
             return;
         }
         while let Some(owner) = self.io.core.request_contexts.expired_independent(now) {
+            if V::native_independent_write_plans()
+                && self.io.core.request_contexts.native_independent(owner)
+            {
+                let Owner::Command { id, .. } = owner else {
+                    unreachable!()
+                };
+                let requests = self
+                    .io
+                    .core
+                    .request_contexts
+                    .native_independent_requests(id)
+                    .to_vec();
+                for request in requests {
+                    let pending = self.io.pending.remove(&request);
+                    let unsent = self.io.core_io().retire_native_independent_request(request);
+                    if let Some(pending) = pending {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        let error = VenueError::new("Cancellation cleanup reached its deadline")
+                            .kind(crate::ErrorKind::Timeout);
+                        if unsent {
+                            self.venue.on_sign_error(
+                                &mut cx,
+                                pending.value,
+                                error.outcome(crate::Outcome::NotSent),
+                            );
+                        } else {
+                            self.venue.on_http_failed(&mut cx, pending.value, error);
+                        }
+                    }
+                }
+                if self.io.core.request_contexts.native_independent(owner) {
+                    self.venue.on_native_independent_expired(
+                        &mut Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        },
+                        owner,
+                        VenueError::new("Cancellation cleanup reached its deadline")
+                            .kind(crate::ErrorKind::Timeout),
+                    );
+                }
+            }
             while let Some((request, timer)) =
                 self.io
                     .core
@@ -424,5 +603,99 @@ mod tests {
                 .iter()
                 .all(|action| !matches!(action, Action::SetTimer { .. }))
         );
+    }
+    #[test]
+    fn native_lease_keeps_fixed_credits_and_retires_every_request_on_completion() {
+        let mut io = crate::engine::Io::<()>::default();
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut io,
+            store: &mut store,
+        };
+        cx.io.core.independent_write_plans = true;
+        cx.io.core.native_independent_write_plans = true;
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        cx.io.begin_command_entry(Some(7));
+        let root = cx.admit_native_independent_writes(2, 50).unwrap();
+        for _ in 0..2 {
+            let request = cx
+                .request_native_independent(
+                    &root,
+                    crate::Method::Post,
+                    "https://example.test/cancel".into(),
+                    vec![],
+                    None,
+                    (),
+                )
+                .unwrap();
+            assert!(cx.io.pending.contains_key(&request));
+            cx.io.core.incoming.insert(
+                request,
+                crate::engine::Incoming {
+                    status: 200,
+                    headers: String::new(),
+                    splitter: None,
+                    body: b"partial".to_vec(),
+                },
+            );
+        }
+        assert_eq!(
+            cx.validate_native_independent_writes(&root),
+            Err(Error::Capacity)
+        );
+        assert_eq!(root.deadline(), 51.);
+        cx.done_context(&root, "[]".into()).unwrap();
+        assert!(cx.io.pending.is_empty());
+        assert!(cx.io.core.incoming.is_empty());
+        assert_eq!(
+            cx.validate_native_independent_writes(&root),
+            Err(Error::Revoked)
+        );
+        assert!(cx.io.core.actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(crate::Notice::CommandDone { command: 7, .. })
+        )));
+        assert!(
+            !cx.io
+                .core
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_)))
+        );
+    }
+
+    #[test]
+    fn native_lease_refuses_other_intents_and_exact_deadline_sends() {
+        let mut io = crate::engine::Io::<()>::default();
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut io,
+            store: &mut store,
+        };
+        cx.io.core.independent_write_plans = true;
+        cx.io.core.native_independent_write_plans = true;
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Amend));
+        assert_eq!(
+            cx.admit_native_independent_writes(2, 50),
+            Err(Error::Invalid)
+        );
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        cx.io.begin_command_entry(Some(7));
+        let root = cx.admit_native_independent_writes(2, 50).unwrap();
+        cx.now = 51.;
+        assert_eq!(
+            cx.request_native_independent(
+                &root,
+                crate::Method::Post,
+                "https://example.test/cancel".into(),
+                vec![],
+                None,
+                ()
+            ),
+            Err(((), Error::TimedOut))
+        );
+        assert!(cx.io.pending.is_empty());
     }
 }

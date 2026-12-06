@@ -2782,6 +2782,31 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl AsterDex {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        if let Some(detail) = job.cascade_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.failure(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fee_rate;
@@ -2835,30 +2860,5 @@ mod notification_guard_tests {
         );
         let original = VenueError::new("declined").outcome(Outcome::Rejected);
         assert_eq!(write_failure_text(&original), original.message);
-    }
-}
-
-impl AsterDex {
-    pub(crate) fn independent_cleanup_expired(
-        &self,
-        owner: safe_cex_engine::request_context::Owner,
-        mut error: VenueError,
-    ) -> VenueError {
-        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
-            return error;
-        };
-        let Some(job) = self
-            .trading
-            .jobs
-            .get(&id)
-            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
-        else {
-            return error;
-        };
-        if let Some(detail) = job.cascade_detail() {
-            error.message = format!("{}. {detail}", error.message);
-            error.presents = true;
-        }
-        job.failure(error)
     }
 }

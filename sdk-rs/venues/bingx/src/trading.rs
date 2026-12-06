@@ -2891,15 +2891,6 @@ pub(crate) fn evidence(
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
-#[cfg(test)]
-mod reply_tests {
-    #[test]
-    fn a_cancel_all_with_a_null_failed_list_reads() {
-        let data: super::Data<'_> = serde_json::from_str(r#"{"failed":null}"#).unwrap();
-        assert!(data.failed.is_none());
-    }
-}
-
 impl Trading {
     pub(crate) fn independent_cleanup_expired(
         &self,
@@ -2913,5 +2904,14 @@ impl Trading {
             return error;
         };
         run.failure(error)
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn a_cancel_all_with_a_null_failed_list_reads() {
+        let data: super::Data<'_> = serde_json::from_str(r#"{"failed":null}"#).unwrap();
+        assert!(data.failed.is_none());
     }
 }

@@ -1434,6 +1434,16 @@ impl ContextRegistry {
         {
             return Seal::Stale;
         }
+        // Native cleanup leases own timing and retirement, not a second journal.
+        // Their existing native projection remains the completion evidence.
+        if self.commands.get(&command).is_some_and(|owner| {
+            owner
+                .independent
+                .as_ref()
+                .is_some_and(|plan| plan.native_requests.is_some())
+        }) {
+            return Seal::Legacy(error);
+        }
         let (declared, inherited) = self.commands.get(&command).map_or((false, false), |owner| {
             (owner.mutation_declared, owner.inherited_uncertain)
         });

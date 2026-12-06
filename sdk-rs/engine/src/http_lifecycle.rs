@@ -1424,7 +1424,43 @@ impl crate::engine::CoreIo<'_> {
         }
     }
 
+    pub(super) fn retire_native_independent_request(&mut self, request: RequestId) -> bool {
+        let mut unsent = self
+            .core
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(packet) if packet.id == request));
+        self.pending.discard(request);
+        self.core.streams.remove(&request);
+        self.core.incoming.remove(&request);
+        #[cfg(feature = "order-locks")]
+        self.core.order_read_tokens.remove(&request);
+        if let Some(signing) = self.core.signing.remove_request(request) {
+            unsent = true;
+            self.core.actions.push(Action::ClearTimer {
+                timer: signing.timer,
+            });
+        }
+        self.core.actions.retain(|action| match action {
+            Action::Http(packet) => packet.id != request,
+            Action::SignedOutbound { outbound, .. } => {
+                !matches!(&**outbound, Action::Http(packet) if packet.id == request)
+            }
+            _ => true,
+        });
+        unsent
+    }
+
     pub(super) fn retire_http_command(&mut self, command: CommandId) {
+        let requests = self
+            .core
+            .request_contexts
+            .native_independent_requests(command)
+            .to_vec();
+        for request in requests {
+            self.retire_native_independent_request(request);
+        }
+
         #[cfg(feature = "http-plans")]
         if let Some(timer) = self.core.request_contexts.plan_timer(command) {
             self.core.timers.remove(&timer);
