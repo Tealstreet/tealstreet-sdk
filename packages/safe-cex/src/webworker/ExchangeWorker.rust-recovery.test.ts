@@ -29,6 +29,7 @@ const market: Market = {
 const sources: ControlledEngine[] = [];
 let trapStartup = false;
 let refuseStartup = false;
+let routeRefusedStartup = false;
 /** Engines built next link the Rust algos; their `exec` is held, never answered. */
 let algosBuild = false;
 class ControlledEngine implements WasmEngineLike {
@@ -90,6 +91,18 @@ class ControlledEngine implements WasmEngineLike {
   start = () => {
     if (trapStartup) throw new WebAssembly.RuntimeError('startup panic');
     this.started = true;
+    if (routeRefusedStartup) {
+      return JSON.stringify([
+        {
+          op: 'startupFailed',
+          detail: {
+            message: 'this venue route is unsupported by the Tealstreet relay',
+            kind: 'unsupported',
+            causeCode: 'UNSUPPORTED_VENUE_ROUTE',
+          },
+        },
+      ]);
+    }
     if (refuseStartup) {
       return JSON.stringify([
         {
@@ -104,6 +117,7 @@ class ControlledEngine implements WasmEngineLike {
     }
     return '[]';
   };
+  reconnectRoutes = vi.fn(() => '[]');
   command = (json: string) => {
     const command = JSON.parse(json);
     this.commands.push(command);
@@ -245,6 +259,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   trapStartup = false;
   refuseStartup = false;
+  routeRefusedStartup = false;
   algosBuild = false;
   sources.length = 0;
   vi.spyOn(virtualClock, 'start').mockResolvedValue();
@@ -469,7 +484,9 @@ describe('Rust worker engine ownership', () => {
     await panic(sources[1]);
     await vi.advanceTimersByTimeAsync(5000);
     expect(sources).toHaveLength(2);
-    expect(messages.some((m) => m.op === 'warning' && m.data[0].includes('Trading couldn’t reconnect. Reload the account.'))).toBe(true);
+    expect(
+      messages.some((m) => m.op === 'warning' && m.data[0].includes('Trading couldn’t reconnect. Reload the account.')),
+    ).toBe(true);
   });
 
   it.each(['dispose', 'deactivate'] as const)('%s cancels a queued recovery', async (op) => {
@@ -550,7 +567,11 @@ describe('Rust worker engine ownership', () => {
       positions: false,
     });
     expect(messages.slice(boundary).some((message) => message.op === 'store')).toBe(false);
-    expect(messages.some((m) => m.op === 'warning' && m.data[0].includes('Market data needs to reconnect. Reload the account.'))).toBe(true);
+    expect(
+      messages.some(
+        (m) => m.op === 'warning' && m.data[0].includes('Market data needs to reconnect. Reload the account.'),
+      ),
+    ).toBe(true);
     worker.handlePayload({ op: 'callMethod', data: { requestId: 'closed', method: 'setLeverage', args: [] } });
     expect(messages).toContainEqual(
       expect.objectContaining({
@@ -571,7 +592,11 @@ describe('Rust worker engine ownership', () => {
     expect(replies).toHaveLength(1);
     expect(replies[0].data).toMatchObject({
       success: false,
-      result: { code: 'ENGINE_DEAD', outcome: 'unknown', message: expect.stringContaining('Trading was interrupted before this action was confirmed') },
+      result: {
+        code: 'ENGINE_DEAD',
+        outcome: 'unknown',
+        message: expect.stringContaining('Trading was interrupted before this action was confirmed'),
+      },
     });
   });
 
@@ -611,7 +636,12 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store.loaded.markets).toBe(false);
     expect(messages.slice(boundary).some((message) => message.op === 'ws-reconnected')).toBe(false);
     expect(
-      messages.slice(boundary).some((message) => message.op === 'warning' && message.data[0].includes('Trading couldn’t reconnect. Reload the account.')),
+      messages
+        .slice(boundary)
+        .some(
+          (message) =>
+            message.op === 'warning' && message.data[0].includes('Trading couldn’t reconnect. Reload the account.'),
+        ),
     ).toBe(true);
   });
 
@@ -622,9 +652,12 @@ describe('Rust worker engine ownership', () => {
     await panic(sources[0]);
     await vi.advanceTimersByTimeAsync(5000);
     expect(sources).toHaveLength(2);
-    expect(messages.some((message) => message.op === 'warning' && message.data[0].includes('Trading couldn’t reconnect. Reload the account.'))).toBe(
-      true,
-    );
+    expect(
+      messages.some(
+        (message) =>
+          message.op === 'warning' && message.data[0].includes('Trading couldn’t reconnect. Reload the account.'),
+      ),
+    ).toBe(true);
   });
 
   it('cancels an in-flight replacement module lookup before constructing another account', async () => {
@@ -1203,6 +1236,60 @@ describe('Rust worker engine ownership', () => {
     await first.send({ op: 'dispose' });
     await second.send({ op: 'dispose' });
   });
+
+  it.each([false, true])(
+    'keeps an unsupported route reachable for explicit worker reconnect (shared=%s)',
+    async (shared) => {
+      routeRefusedStartup = true;
+      let receive!: (event: { data: unknown }) => Promise<void>;
+      const messages: Array<{ op: string; data: any }> = [];
+      const ctx = {
+        postMessage: (message: any) => messages.push(message),
+        addEventListener: (_kind: string, listener: typeof receive) => {
+          receive = listener;
+        },
+      };
+      startWorkerContext(ctx as unknown as Worker, shared);
+      const send = (data: unknown) => receive({ data });
+      const initial = send({
+        op: 'init',
+        instanceId: 'route-held',
+        data: {
+          accountName: 'route-held',
+          exchangeName: 'binance',
+          options: { engine: 'rust', publicDataOnly: true },
+          settings: {},
+          metadata: {},
+          sessionKey: 'fixture',
+        },
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await initial;
+      const source = sources[0];
+      expect(source.freed).toBe(false);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(sources).toHaveLength(1);
+      expect(source.reconnectRoutes).not.toHaveBeenCalled();
+      await send({
+        op: 'callMethod',
+        instanceId: 'route-held',
+        data: {
+          requestId: 'resume',
+          method: 'reconnect',
+          args: [],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(replies(messages, 'resume')).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ success: true }) }),
+      ]);
+      expect(source.reconnectRoutes).toHaveBeenCalledTimes(1);
+      expect(source.freed).toBe(false);
+      expect(sources).toHaveLength(1);
+      expect(messages).toContainEqual({ op: 'ws-reconnected' });
+      await send({ op: 'dispose', instanceId: 'route-held' });
+    },
+  );
 
   it('reports a key the venue refused during start, through the worker catch', async () => {
     refuseStartup = true;

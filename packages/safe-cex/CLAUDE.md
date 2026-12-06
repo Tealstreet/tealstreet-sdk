@@ -2946,4 +2946,6 @@ Exact tradetunnel URL-allowlist refusals retain `unsupported` and
 `UNSUPPORTED_VENUE_ROUTE` through the host and worker boundaries. A Rust account
 held on this route keeps its engine after startup refusal; explicit `reconnect()`
 resumes held reads in place, while network/wake socket recovery keeps the hold.
+Worker startup also retains this held engine and finishes its startup pipeline
+after explicit reconnect succeeds, without reconstructing the account.
 Other startup failures retain their existing disposal and single-use behavior.

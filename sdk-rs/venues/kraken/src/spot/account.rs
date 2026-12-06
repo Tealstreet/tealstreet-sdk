@@ -44,6 +44,7 @@ pub struct Request {
     pub params: Vec<(&'static str, String)>,
     pub retries: u8,
     pub signature_retries: u8,
+    pub route_generation: u64,
 }
 #[derive(Default)]
 pub struct Account {
@@ -240,10 +241,14 @@ impl KrakenSpot {
             _ => true,
         }
     }
+    pub(super) fn current_private_read(&self, request: &Request) -> bool {
+        request.kind.is_trade() || request.route_generation == self.private_route_generation
+    }
     pub(super) fn resume_private_poll(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.poll = Some(cx.set_poll_timer(10_000.));
     }
     pub(super) fn stop_private_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.private_route_generation += 1;
         for timer in [
             self.account.poll.take(),
             self.account.orders_throttle.take(),
@@ -263,7 +268,7 @@ impl KrakenSpot {
         if self.private_route_unsupported && !request.kind.is_trade() {
             return;
         }
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let signed = (|| {
@@ -331,6 +336,7 @@ impl KrakenSpot {
                 params,
                 retries: 0,
                 signature_retries: 0,
+                route_generation: self.private_route_generation,
             },
         );
     }
@@ -722,7 +728,7 @@ impl KrakenSpot {
         request: Request,
         response: Response<'_>,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         if let Kind::Trade(_) = &request.kind {
@@ -875,7 +881,7 @@ impl KrakenSpot {
         request: Request,
         error: safe_cex_engine::VenueError,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let Kind::Trade(_) = request.kind else {
@@ -910,7 +916,7 @@ impl KrakenSpot {
         mut request: Request,
         error: &str,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         if self.private_route_unsupported && !request.kind.is_trade() {

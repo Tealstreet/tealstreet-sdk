@@ -24,12 +24,15 @@ pub enum Pending {
     Private(account::Request),
     Markets {
         context: Context,
+        route_generation: u64,
     },
     Tickers {
         context: Context,
+        route_generation: u64,
     },
     Candles {
         context: Context,
+        route_generation: u64,
         params: String,
         retries: u8,
     },
@@ -70,6 +73,8 @@ pub struct KrakenSpot {
     ticker_reseed: bool,
     public_route_unsupported: bool,
     private_route_unsupported: bool,
+    public_route_generation: u64,
+    private_route_generation: u64,
 }
 impl KrakenSpot {
     pub fn new(options: Options) -> Self {
@@ -107,18 +112,50 @@ impl KrakenSpot {
             ticker_reseed: false,
             public_route_unsupported: false,
             private_route_unsupported: false,
+            public_route_generation: 0,
+            private_route_generation: 0,
         }
     }
+    fn discard_stale_read(&self, cx: &mut Cx<'_, Pending>, pending: &Pending) -> bool {
+        let (context, route_generation) = match pending {
+            Pending::Private(request) => return !self.current_private_read(request),
+            Pending::Markets {
+                context,
+                route_generation,
+            }
+            | Pending::Tickers {
+                context,
+                route_generation,
+            }
+            | Pending::Candles {
+                context,
+                route_generation,
+                ..
+            } => (context, route_generation),
+        };
+        if *route_generation == self.public_route_generation {
+            return false;
+        }
+        if matches!(pending, Pending::Candles { .. }) {
+            let _ = cx.fail_context(context, VenueError::unsupported_venue_route());
+        } else {
+            let _ = cx.finish_http_context(context);
+        }
+        true
+    }
     fn public_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
+        if self.discard_stale_read(cx, &pending) {
+            return;
+        }
         match pending {
-            Pending::Markets { context } => {
+            Pending::Markets { context, .. } => {
                 let _ = cx.finish_http_context(&context);
                 self.markets_in_flight = false;
                 if !self.public_route_unsupported {
                     self.discovery.failed(cx, false);
                 }
             }
-            Pending::Tickers { context } => {
+            Pending::Tickers { context, .. } => {
                 let _ = cx.finish_http_context(&context);
                 self.tickers_in_flight = false;
                 self.ticker_reseed = false;
@@ -175,6 +212,9 @@ impl KrakenSpot {
         pending: Pending,
         error: VenueError,
     ) {
+        if self.discard_stale_read(cx, &pending) {
+            return;
+        }
         let Pending::Candles { context, .. } = pending else {
             unreachable!()
         };
@@ -198,7 +238,10 @@ impl KrakenSpot {
                 cx,
                 "AssetPairs",
                 context.clone(),
-                Pending::Markets { context },
+                Pending::Markets {
+                    context,
+                    route_generation: self.public_route_generation,
+                },
             );
         }
     }
@@ -217,7 +260,15 @@ impl KrakenSpot {
             };
             self.tickers_in_flight = true;
             self.live_tickers.begin();
-            self.read(cx, "Ticker", context.clone(), Pending::Tickers { context });
+            self.read(
+                cx,
+                "Ticker",
+                context.clone(),
+                Pending::Tickers {
+                    context,
+                    route_generation: self.public_route_generation,
+                },
+            );
         }
     }
     fn connect_public(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -709,6 +760,9 @@ impl Venue for KrakenSpot {
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        if self.discard_stale_read(cx, &pending) {
+            return;
+        }
         if let Pending::Private(request) = pending {
             self.private_response(cx, request, response);
             return;
@@ -719,19 +773,19 @@ impl Venue for KrakenSpot {
             let _ = cx.fail_context(context, error.venue_error());
             return;
         }
-        if let Pending::Markets { context } | Pending::Tickers { context } = &pending
+        if let Pending::Markets { context, .. } | Pending::Tickers { context, .. } = &pending
             && cx.validate_background_read_http_delivery(context).is_err()
         {
             return;
         }
         let r = result(response).and_then(|text| match pending.clone() {
             Pending::Private(_) => unreachable!(),
-            Pending::Markets { context } => {
+            Pending::Markets { context, .. } => {
                 let _ = cx.finish_http_context(&context);
                 self.markets_in_flight = false;
                 self.markets_response(cx, text)
             }
-            Pending::Tickers { context } => {
+            Pending::Tickers { context, .. } => {
                 let _ = cx.finish_http_context(&context);
                 self.tickers_in_flight = false;
                 self.ticker_reseed = false;
@@ -821,6 +875,9 @@ impl Venue for KrakenSpot {
         mut pending: Pending,
         error: VenueError,
     ) {
+        if self.discard_stale_read(cx, &pending) {
+            return;
+        }
         if error.cause_code == Some(safe_cex_engine::ErrorCause::UnsupportedVenueRoute) {
             if let Pending::Private(request) = pending {
                 if request.kind.is_trade() {
@@ -836,14 +893,15 @@ impl Venue for KrakenSpot {
                 }
             } else {
                 self.public_route_unsupported = true;
+                self.public_route_generation += 1;
+                self.markets_in_flight = false;
+                self.tickers_in_flight = false;
                 self.discovery.succeeded(cx, &false);
                 self.discovery.succeeded(cx, &true);
                 cx.unsupported_route_refused(&error);
                 match pending {
-                    Pending::Markets { context } | Pending::Tickers { context } => {
+                    Pending::Markets { context, .. } | Pending::Tickers { context, .. } => {
                         let _ = cx.finish_http_context(&context);
-                        self.markets_in_flight = false;
-                        self.tickers_in_flight = false;
                     }
                     Pending::Candles { context, .. } => {
                         let _ = cx.fail_context(&context, error);
@@ -880,6 +938,9 @@ impl Venue for KrakenSpot {
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
+        if self.discard_stale_read(cx, &pending) {
+            return;
+        }
         if let Pending::Private(request) = pending {
             self.private_network_failed(cx, request, error);
         } else {
@@ -1011,6 +1072,7 @@ impl Venue for KrakenSpot {
                         cx,
                         Pending::Candles {
                             context,
+                            route_generation: self.public_route_generation,
                             params: p,
                             retries: 0,
                         },

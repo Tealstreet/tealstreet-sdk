@@ -373,3 +373,164 @@ fn refused_write_keeps_unknown_outcome_and_reconciliation_without_resending() {
         "{actions:?}"
     );
 }
+
+#[test]
+fn stale_private_read_refusal_cannot_rehold_reconnected_route() {
+    let mut e =
+        safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(spot_support::options()));
+    e.start(0.);
+    let initial = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+    let market = initial
+        .into_iter()
+        .find_map(|a| {
+            if let Action::Http(r) = a {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    spot_support::reply_at(&mut e, 0., &market, spot_support::META);
+    let startup = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+    let reads: Vec<_> = startup
+        .into_iter()
+        .filter_map(|a| {
+            if let Action::Http(r) = a {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let balance = reads.iter().find(|r| r.url.ends_with("Balance")).unwrap();
+    let stale_orders = reads
+        .iter()
+        .find(|r| r.url.ends_with("OpenOrders"))
+        .unwrap();
+    let ticker = reads.iter().find(|r| r.url.ends_with("Ticker")).unwrap();
+    spot_support::reply_at(&mut e, 0., ticker, spot_support::TICKERS);
+    e.handle(
+        1.,
+        Event::HttpFailed {
+            request: balance.id,
+            error: REFUSAL,
+        },
+    );
+    safe_cex_engine::test_support::prepared_actions(&mut e, 1.);
+    e.handle(2., Event::ReconnectRoutes);
+    let resumed = safe_cex_engine::test_support::prepared_actions(&mut e, 2.);
+    let resumed_reads: Vec<_> = resumed
+        .iter()
+        .filter_map(|a| {
+            if let Action::Http(r) = a {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(resumed_reads.len(), 2);
+    let poll = resumed
+        .iter()
+        .find_map(|a| {
+            if let Action::SetTimer { timer, at_ms } = a {
+                (*at_ms == 10002.).then_some(*timer)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    e.handle(
+        3.,
+        Event::HttpFailed {
+            request: stale_orders.id,
+            error: REFUSAL,
+        },
+    );
+    let stale = safe_cex_engine::test_support::prepared_actions(&mut e, 3.);
+    let cancelled_new_poll = stale
+        .iter()
+        .any(|a| matches!(a, Action::ClearTimer { timer } if *timer == poll));
+    let another_terminal = stale
+        .iter()
+        .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })));
+    for read in resumed_reads {
+        spot_support::reply_at(
+            &mut e,
+            4.,
+            read,
+            if read.url.ends_with("Balance") {
+                spot_support::BALANCE
+            } else {
+                spot_support::OPEN
+            },
+        );
+    }
+    safe_cex_engine::test_support::prepared_actions(&mut e, 4.);
+    e.handle(10002., Event::TimerFired { timer: poll });
+    let final_actions = safe_cex_engine::test_support::prepared_actions(&mut e, 10002.);
+    let private_reads = final_actions
+        .iter()
+        .filter(|a| matches!(a, Action::Http(_)))
+        .count();
+    assert!(!another_terminal, "{stale:?}");
+    assert!(!cancelled_new_poll, "{stale:?}");
+    assert_eq!(private_reads, 2, "{final_actions:?}");
+}
+
+#[test]
+fn stale_public_refusal_cannot_rehold_reconnected_discovery() {
+    let (mut engine, _, _) = spot_support::ready(true);
+    let now = spot_support::NOW;
+    for command in [90, 91] {
+        engine.handle(
+            now,
+            Event::Command(safe_cex_engine::Command::FetchCandles {
+                command,
+                symbol: "XBT/USD".into(),
+                interval: safe_cex_engine::model::Interval::M1,
+                from_ms: None,
+                to_ms: None,
+                limit: None,
+            }),
+        );
+    }
+    let requests = spot_support::requests(&mut engine);
+    assert_eq!(requests.len(), 2);
+    engine.handle(
+        now,
+        Event::HttpFailed {
+            request: requests[0].id,
+            error: REFUSAL,
+        },
+    );
+    let held = safe_cex_engine::test_support::prepared_actions(&mut engine, now);
+    assert_eq!(held.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.fields.contains(&("causeCode", "UNSUPPORTED_VENUE_ROUTE".into())))).count(), 1);
+    engine.handle(now, Event::ReconnectRoutes);
+    let resumed = spot_support::requests(&mut engine);
+    assert_eq!(resumed.len(), 1);
+    assert!(resumed[0].url.ends_with("AssetPairs"));
+    engine.handle(
+        now,
+        Event::HttpFailed {
+            request: requests[1].id,
+            error: REFUSAL,
+        },
+    );
+    let stale = safe_cex_engine::test_support::prepared_actions(&mut engine, now);
+    assert!(!stale.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.fields.contains(&("causeCode", "UNSUPPORTED_VENUE_ROUTE".into())))));
+    spot_support::reply_at(&mut engine, now, &resumed[0], spot_support::META);
+    spot_support::requests(&mut engine);
+    engine.handle(
+        now,
+        Event::Command(safe_cex_engine::Command::FetchCandles {
+            command: 92,
+            symbol: "XBT/USD".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            from_ms: None,
+            to_ms: None,
+            limit: None,
+        }),
+    );
+    assert_eq!(spot_support::requests(&mut engine).len(), 1);
+}

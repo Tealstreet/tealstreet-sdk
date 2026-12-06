@@ -302,3 +302,7 @@ explicit SDK reconnect clears its refused-route startup error and signals
 `ReconnectRoutes` to resume held reads in place. Relay socket recovery and
 `NetworkRestored` do not clear the hold. A supported route in a fresh engine starts
 normally. No credential rejection or automatic direct-route fallback is inferred.
+
+Route holds invalidate previous public/private read generations. Late responses
+from those reads cannot clear fresh flight state or reinstate a hold after reconnect;
+trade deliveries keep their existing outcome and reconciliation handling.
