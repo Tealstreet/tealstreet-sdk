@@ -426,6 +426,12 @@ fn a_timestamp_rejection_resyncs_then_resends_each_write_method_once() {
 
 #[test]
 fn v3_nonce_write_refusals_refresh_clock_without_resending() {
+    let secret = "04".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
     for message in [
         "Signature check failed",
         "Nonce used",
@@ -436,7 +442,7 @@ fn v3_nonce_write_refusals_refresh_clock_without_resending() {
             (cancel as fn() -> Command, Method::Delete, "/order"),
             (leverage as fn() -> Command, Method::Post, "/leverage"),
         ] {
-            let mut engine = support::engine(Options::v3_wallet());
+            let mut engine = support::engine(options.clone());
             engine.store_mut().set_markets(vec![market()]);
             engine.store_mut().set_orders(vec![open("777")]);
             let sent = command(&mut engine, command_of());
@@ -469,8 +475,14 @@ fn v3_nonce_write_refusals_refresh_clock_without_resending() {
 
 #[test]
 fn v3_nonce_text_on_ambiguous_status_never_authorizes_a_resend() {
+    let secret = "05".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
     for status in [429, 503] {
-        let mut engine = support::engine(Options::v3_wallet());
+        let mut engine = support::engine(options.clone());
         engine.store_mut().set_markets(vec![market()]);
         let sent = command(&mut engine, place());
         let first = write(&sent, Method::Post, "/order").clone();
