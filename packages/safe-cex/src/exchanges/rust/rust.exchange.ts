@@ -428,6 +428,12 @@ const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 
 const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
 const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions): boolean =>
+  [from, to].some(
+    (value) => value !== undefined && (!Number.isFinite(value) || value < 0 || value > 8_640_000_000_000_000),
+  ) ||
+  (limit !== undefined && (!Number.isFinite(limit) || limit < 0)) ||
+  (from !== undefined && to !== undefined && from > to);
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;
 /**
  * Engine methods a main-thread worker mirror cannot answer and does not forward:
@@ -3332,10 +3338,16 @@ export class RustEngineExchange extends BaseExchange {
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
       // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
       const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      const candleQueueFull =
+        command.op === 'fetchCandles' &&
+        candleKind === 'internal' &&
+        error instanceof Error &&
+        (error.message === 'The account’s request queue is full. Try again shortly.' ||
+          error.message === "The account's request queue is full. Try again shortly.");
       // A market the venue does not list (another venue's id, a delisting): the chart shows no data.
-      if (candleKind === 'rateLimited' || candleKind === 'unsupported') {
+      if (candleKind === 'rateLimited' || candleQueueFull || candleKind === 'unsupported') {
         markErrorReported(error);
-        const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
+        const label = candleKind === 'unsupported' ? 'candle read unavailable' : 'candle read rate limited';
         diagnosticConsole.warn(label, error);
       } else if (report && !callerReports && !unsupportedHistory) {
         if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
@@ -4204,6 +4216,7 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   private fetchPageCandles = async (opts: OHLCVOptions) => {
+    if (invalidCandleWindow(opts)) return [];
     if (this.isDisposed) throw new Error('Exchange disposed before candle read');
     // Frame-fed engines execute only writes; candles use the realm's credential-free public source.
     const options = pageCandleSourceOptions(this.engineOptions);
@@ -4248,6 +4261,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   fetchOHLCV = async (opts: OHLCVOptions) => {
+    if (invalidCandleWindow(opts)) return [];
     // Before its market list an engine refuses the symbol or sends an unmapped id.
     if (!(this.nativeLoaded & LOADED_FLAG.MARKETS)) await this.untilNativeData(LOADED_FLAG.MARKETS, 'markets');
     return this.command<Candle[]>(

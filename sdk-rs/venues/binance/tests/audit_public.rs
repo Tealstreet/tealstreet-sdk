@@ -134,3 +134,46 @@ fn monthly_ranges_subtract_calendar_months_and_clamp_leap_day() {
         assert!(url.contains(&format!("&startTime={start}&")), "{url}");
     }
 }
+
+#[test]
+fn candle_bounds_are_integer_milliseconds_even_with_a_fractional_clock() {
+    for variant in [
+        Variant::UsdM,
+        Variant::PortfolioMargin,
+        Variant::CoinM,
+        Variant::Spot,
+    ] {
+        for limit in [None, Some(2)] {
+            let url = candle_url(
+                variant,
+                "1m",
+                limit,
+                Some(1_700_000_000_000.75),
+                Some(1_700_000_120_000.75),
+            );
+            assert!(
+                url.contains("&startTime=1700000000000&endTime=1700000120000"),
+                "{url}"
+            );
+        }
+        let mut harness = Harness::started(Options {
+            variant,
+            public_data_only: true,
+            ..Options::default()
+        });
+        harness.now = 1_700_000_120_000.75;
+        harness.event(Event::Command(Command::FetchCandles {
+            command: 5,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(2),
+            from_ms: None,
+            to_ms: None,
+        }));
+        let url = harness.take("/klines").url;
+        assert!(
+            url.contains("&startTime=1700000000000&endTime=1700000120000"),
+            "{url}"
+        );
+    }
+}

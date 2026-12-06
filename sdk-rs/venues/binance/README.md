@@ -1,3 +1,10 @@
+# Candle query time bounds
+
+Kline `startTime` and `endTime` are serialized as integer milliseconds, including
+trailing windows computed from a fractional synchronized clock (ESW). Finite
+fractional bounds are truncated only after time validation; calendar-month
+subtraction and each profile's trailing-limit policy remain unchanged.
+
 # Binance portfolio-margin best quotes
 
 PM uses USD-M public market data. Its store ticker's bid and ask come from the

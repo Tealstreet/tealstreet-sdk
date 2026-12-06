@@ -176,12 +176,12 @@ describe('RustEngineExchange rate-limited candle reads', () => {
       ...fields,
     });
   };
-  const rust = (reject: unknown) => {
+  const rust = (reject: unknown, name: 'bybit' | 'phemex' = 'bybit') => {
     setWasmEngineLoader(() => new Promise(() => {}));
-    const value = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    const value = new RustEngineExchange(name, { key: '', secret: '', publicDataOnly: true }, new FrameStore());
     exchanges.push(value);
     Object.assign(value as unknown as Record<string, unknown>, {
-      capabilityRecord: JSON.parse(engineCapabilities('bybit')),
+      capabilityRecord: JSON.parse(engineCapabilities(name)),
       host: { command: () => Promise.reject(reject), dispose: () => {}, flush: () => {} },
     });
     const errors = vi.fn();
@@ -200,6 +200,28 @@ describe('RustEngineExchange rate-limited candle reads', () => {
   });
 
   it.each([
+    "The account's request queue is full. Try again shortly.",
+    'The account’s request queue is full. Try again shortly.',
+  ])('leaves a warning for candle backpressure: %s', async (message) => {
+    const error = new ExchangeError(message, { message, kind: 'internal' });
+    const { exchange, errors } = rust(error, 'phemex');
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toBe(error);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.flat().join(' ')).toContain('candle read rate limited');
+  });
+
+  it.each(['fetchOrderBook', 'placeOrders'])('still reports request queue backpressure for %s', async (op) => {
+    const message = 'The account’s request queue is full. Try again shortly.';
+    const error = new ExchangeError(message, { message, kind: 'internal' });
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op })).rejects.toBe(error);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+
+  it.each([
     ['another read', 'fetchOrderBook', {}],
     ['a candle read failing for another kind', 'fetchCandles', { kind: 'rejected', outcome: 'rejected' }],
   ])('still reports %s', async (_name, op, fields) => {
@@ -208,6 +230,29 @@ describe('RustEngineExchange rate-limited candle reads', () => {
     await expect(exchange.command({ op })).rejects.toBe(error);
     expect(errors).toHaveBeenCalledOnce();
     expect(captureException).toHaveBeenCalledOnce();
+  });
+});
+
+describe('RustEngineExchange invalid candle windows', () => {
+  it.each([
+    { from: NaN },
+    { to: Infinity },
+    { from: -1 },
+    { limit: NaN },
+    { from: 1_700_000_060_000, to: 1_700_000_000_000 },
+  ])('returns no candles before waiting for markets: %j', async (invalid) => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const exchange = new RustEngineExchange(
+      'hyperliquid',
+      { key: '', secret: '', publicDataOnly: true },
+      new FrameStore(),
+    );
+    exchanges.push(exchange);
+    const errors = vi.fn();
+    exchange.on('error', errors);
+    await expect(exchange.fetchOHLCV({ symbol: 'BTCUSDT', interval: '1m', ...invalid })).resolves.toEqual([]);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
   });
 });
 

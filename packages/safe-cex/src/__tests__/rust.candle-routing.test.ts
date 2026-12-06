@@ -94,6 +94,17 @@ it('opts only Bitrue, Lighter and LighterRobinhood into worker candle history', 
   ).toEqual(['bitrue', 'lighter', 'lighter-robinhood']);
 });
 
+it.each([{ from: NaN }, { to: Infinity }, { from: -1 }, { to: 1e17 }, { from: opts.to, to: opts.from }])(
+  'skips invalid page windows without constructing a candle source: %j',
+  async (invalid) => {
+    const { exchange, constructions, commands, bridge } = fixture();
+    await expect(exchange.fetchOHLCV({ ...opts, ...invalid })).resolves.toEqual([]);
+    expect(constructions).toHaveLength(0);
+    expect(commands).toHaveLength(0);
+    expect(bridge).not.toHaveBeenCalled();
+  },
+);
+
 it.each([true, false])(
   'uses a public page source when no frame-fed engine exists (private=%s)',
   async (privateAccount) => {
