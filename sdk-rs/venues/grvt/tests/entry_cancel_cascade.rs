@@ -3451,3 +3451,17 @@ fn independent_cleanup_deadline_names_queued_entries() {
         assert!(error.message.contains(text), "{error:?}");
     }
 }
+
+#[test]
+fn independent_cleanup_budget_does_not_cap_plain_cancels() {
+    let mut e = boot();
+    let ids: Vec<_> = (100..221).map(|id| id.to_string()).collect();
+    for id in &ids { seed_entry(&mut e, id, Some(id), 0.); }
+    let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+    let mut actions = cancel(&mut e, &refs);
+    for _ in &ids {
+        let request = http(&actions, "cancel_order");
+        actions = reply(&mut e, &request, 200, ACK);
+    }
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}

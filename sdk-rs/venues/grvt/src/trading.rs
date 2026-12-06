@@ -1504,7 +1504,7 @@ impl Grvt {
         } else {
             None
         };
-        if matches!(command, Command::CancelOrders { .. }) {
+        if matches!(command, Command::CancelOrders { .. }) && queued_note.is_some() {
             let root = match cx.admit_native_independent_writes(120, 120_000) {
                 Ok(root) => root,
                 Err(_) => return true,
