@@ -286,3 +286,25 @@ JSON use `missing_list` and `malformed_json`. `unknown` is the defensive fallbac
 No response values, bodies, symbols, headers or parser previews enter these messages.
 The existing acceptance tests, chart-envelope exemption, startup failure kinds,
 context delivery checks and discovery backoff remain unchanged.
+
+## Terminal relay route refusals
+
+The exact HOW error string `HTTP request error: The URL is not allowed` becomes
+`unsupported` with cause `UNSUPPORTED_VENUE_ROUTE` across native and WASM hosts.
+Kraken Spot stops the affected public discovery or private REST read lifecycle,
+including existing retry/poll timers, and reports the refusal once per account.
+Public and private routes remain independent. A transient transport failure still
+uses the existing retry policy. Signing retries, trading requests and Unknown
+outcome reconciliation retain their existing policies.
+Private startup readiness requires markets and account state; missing tickers
+report the route problem without replacing an already usable account’s startup state.
+
+The hold belongs to the engine instance. Changing account routing rebuilds it;
+explicit SDK reconnect clears its refused-route startup error and signals
+`ReconnectRoutes` to resume held reads in place. Relay socket recovery and
+`NetworkRestored` do not clear the hold. A supported route in a fresh engine starts
+normally. No credential rejection or automatic direct-route fallback is inferred.
+
+Route holds invalidate previous public/private read generations. Late responses
+from those reads cannot clear fresh flight state or reinstate a hold after reconnect;
+trade deliveries keep their existing outcome and reconciliation handling.

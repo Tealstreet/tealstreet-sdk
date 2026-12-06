@@ -222,7 +222,7 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
 
 /** The classified fields of an engine error, for the `'error'` event payload. */
 export type ClassifiedError = {
-  causeCode?: OrderRefusalCause;
+  causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE';
   kind?: ExchangeErrorKind;
   outcome?: CommandOutcome;
   venueCode?: string;
@@ -237,7 +237,12 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
   const { kind, outcome, venueCode, command } = value as { kind?: unknown; outcome?: unknown; venueCode?: unknown; command?: unknown };
   const result: ClassifiedError = {};
   const { causeCode } = value as { causeCode?: unknown };
-  if (causeCode === 'REDUCE_ONLY_NO_POSITION' || causeCode === 'POST_ONLY_WOULD_TAKE') result.causeCode = causeCode;
+  if (
+    causeCode === 'REDUCE_ONLY_NO_POSITION' ||
+    causeCode === 'POST_ONLY_WOULD_TAKE' ||
+    causeCode === 'UNSUPPORTED_VENUE_ROUTE'
+  )
+    result.causeCode = causeCode;
   const operation = writeCommandOf(command);
   if (operation) result.command = operation;
   if (typeof kind === 'string' && KINDS.includes(kind)) result.kind = kind as ExchangeErrorKind;
@@ -281,6 +286,7 @@ export const engineEventClassified = (event: {
 
 // Mirrors engine::ErrorCause. A syntax check alone would admit private uppercase values.
 const ERROR_CAUSES: readonly string[] = [
+  'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',

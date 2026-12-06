@@ -18,6 +18,9 @@ export function transportFailureMessage(error) {
       case 'TradeTunnelCanceledError': case 'AbortError': cause = 'aborted'; break;
       case 'TradeTunnelDisposedError': cause = 'disposed'; break;
       case 'TradeTunnelResponseDecodeError': cause = 'response-decode'; break;
+      case 'UnsupportedVenueRouteError':
+        if (own('code') === 'UNSUPPORTED_VENUE_ROUTE') cause = 'unsupported-venue-route';
+        break;
       case 'TradeTunnelError':
         cause = own('originalError') === 'TradeTunnel connection lost, reconnecting...' ? 'disconnect' : 'tunnel';
         break;
@@ -41,6 +44,7 @@ const ERROR_NAMES = new Map([
   ['AbortError', 'abort_error'], ['TimeoutError', 'timeout_error'], ['ProxyTokenUnavailableError', 'proxy_token_unavailable'],
   ['TradeTunnelTimeoutError', 'tunnel_timeout'], ['TradeTunnelReadinessError', 'tunnel_readiness'],
   ['TradeTunnelCanceledError', 'tunnel_canceled'], ['TradeTunnelDisposedError', 'tunnel_disposed'],
+  ['UnsupportedVenueRouteError', 'unsupported_venue_route'],
   ['TradeTunnelResponseDecodeError', 'tunnel_response_decode'], ['TradeTunnelError', 'tunnel_error'],
 ]);
 /** A finite class label; never call provider accessors or stringify a cause. */

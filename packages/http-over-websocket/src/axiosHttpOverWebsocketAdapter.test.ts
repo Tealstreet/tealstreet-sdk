@@ -504,6 +504,27 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
     },
   );
 
+  it.each([
+    ['HTTP request error: The URL is not allowed', true],
+    ['The URL is not allowed', false],
+    ['HTTP request error: The URL is not allowed: upstream timed out', false],
+    [{ message: 'HTTP request error: The URL is not allowed' }, false],
+    ['HTTP request error: transport timeout', false],
+  ])('classifies only the exact allowlist refusal: %j', async (refusal, terminal) => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, { error: refusal });
+    const config: any = { url: 'https://api.kraken.com/0/public/AssetPairs', method: 'GET', headers: {} };
+    try {
+      await expect(adapter(config)).rejects.toMatchObject({
+        name: terminal ? 'UnsupportedVenueRouteError' : 'TradeTunnelError',
+        ...(terminal ? { code: 'UNSUPPORTED_VENUE_ROUTE', kind: 'unsupported' } : {}),
+        config,
+      });
+    } finally {
+      adapter.dispose();
+    }
+  });
+
   it('attaches caller config to the rejected tunnel error', async () => {
     const adapter = createAxiosHttpOverWebsocketAdapter();
     const callerConfig: any = {

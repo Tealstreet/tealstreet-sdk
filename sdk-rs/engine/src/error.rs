@@ -8,6 +8,10 @@ pub mod bingx_write_shape;
 use serde::Serialize;
 use std::fmt;
 
+/// Closed host-to-engine failure label; only exact relay refusal evidence produces it.
+pub const UNSUPPORTED_VENUE_ROUTE_FAILURE: &str =
+    "HTTP transport request failed (cause: unsupported-venue-route)";
+
 /// The reason text for a reduce-only order the venue refused. It names no cause: a code
 /// such as Binance -2022 does not say whether any position exists.
 pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a position";
@@ -106,6 +110,7 @@ pub struct BuilderAuthorization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    UnsupportedVenueRoute,
     /// Native proof that a closing order has no position to reduce.
     ReduceOnlyNoPosition,
     /// Native proof of a post-only refusal or auto-cancel because it would match.
@@ -674,6 +679,20 @@ pub enum Protection {
 }
 
 impl VenueError {
+    pub fn unsupported_venue_route() -> Self {
+        Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
+            .kind(ErrorKind::Unsupported)
+            .cause_code(ErrorCause::UnsupportedVenueRoute)
+    }
+
+    pub(crate) fn http_failure(message: &str, kind: ErrorKind) -> Self {
+        if message == UNSUPPORTED_VENUE_ROUTE_FAILURE {
+            Self::unsupported_venue_route()
+        } else {
+            Self::new(message).kind(kind)
+        }
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self::from_message(message.into())
     }

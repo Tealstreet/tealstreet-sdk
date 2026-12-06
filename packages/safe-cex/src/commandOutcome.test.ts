@@ -13,6 +13,14 @@ import {
 
 // The worker and normal CLI share this exact allowlist at their clone boundary.
 describe('command outcome serialization', () => {
+  it('preserves the terminal route cause through worker cloning and diagnostic tags', () => {
+    const detail = { kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' };
+    const restored = deserializeCommandError(structuredClone(serializeCommandError({ message: 'route refused', ...detail })));
+    expect(classifiedError(restored)).toMatchObject(detail);
+    expect(engineEventClassified({ code: 'request.failed', fields: detail })).toMatchObject(detail);
+    expect(exchangeErrorTags(restored)).toMatchObject({ cause_code: 'UNSUPPORTED_VENUE_ROUTE' });
+  });
+
   it('preserves reporting state through the shared worker and CLI allowlist', () => {
     const original = new Error('reported');
     markErrorReported(original);

@@ -1660,6 +1660,12 @@ impl WasmEngine {
         Ok(self.flush())
     }
 
+    #[wasm_bindgen(js_name = reconnectRoutes)]
+    pub fn reconnect_routes(&mut self, now: f64) -> String {
+        self.inner.handle(now, Event::ReconnectRoutes);
+        self.flush()
+    }
+
     #[wasm_bindgen(js_name = httpFailed)]
     pub fn http_failed(
         &mut self,

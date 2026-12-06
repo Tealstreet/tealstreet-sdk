@@ -33,7 +33,7 @@ pub enum Kind {
     Trade(super::trading::Step),
 }
 impl Kind {
-    fn is_trade(&self) -> bool {
+    pub(super) fn is_trade(&self) -> bool {
         matches!(self, Self::Trade(_))
     }
 }
@@ -44,6 +44,7 @@ pub struct Request {
     pub params: Vec<(&'static str, String)>,
     pub retries: u8,
     pub signature_retries: u8,
+    pub route_generation: u64,
 }
 #[derive(Default)]
 pub struct Account {
@@ -230,7 +231,7 @@ pub(super) fn form(params: &[(&str, String)]) -> String {
         .join_with("&")
 }
 impl KrakenSpot {
-    fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
+    pub(super) fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
         match kind {
             Kind::Token { epoch } => {
                 cx.socket_epoch(epoch.feed()) == Some(*epoch)
@@ -240,8 +241,34 @@ impl KrakenSpot {
             _ => true,
         }
     }
+    pub(super) fn current_private_read(&self, request: &Request) -> bool {
+        request.kind.is_trade() || request.route_generation == self.private_route_generation
+    }
+    pub(super) fn resume_private_poll(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.poll = Some(cx.set_poll_timer(10_000.));
+    }
+    pub(super) fn stop_private_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.private_route_generation += 1;
+        for timer in [
+            self.account.poll.take(),
+            self.account.orders_throttle.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        for (timer, _) in self.account.retries.drain(..) {
+            cx.clear_timer(timer);
+        }
+        self.account.balance_flight.clear();
+        self.account.orders_flight = false;
+    }
     pub(super) fn send_private(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
-        if !self.current_token(cx, &request.kind) {
+        if self.private_route_unsupported && !request.kind.is_trade() {
+            return;
+        }
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let signed = (|| {
@@ -309,6 +336,7 @@ impl KrakenSpot {
                 params,
                 retries: 0,
                 signature_retries: 0,
+                route_generation: self.private_route_generation,
             },
         );
     }
@@ -360,7 +388,7 @@ impl KrakenSpot {
         cx.store.set_hedged(false);
     }
     pub(super) fn balance_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.account.balance_flight.is_empty() {
+        if self.private_route_unsupported || !self.account.balance_flight.is_empty() {
             return;
         }
         self.account.balance_revision += 1;
@@ -384,7 +412,7 @@ impl KrakenSpot {
         self.orders_read(cx);
     }
     fn orders_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.orders_flight {
+        if self.private_route_unsupported || self.account.orders_flight {
             return;
         }
         self.account.orders_flight = true;
@@ -700,7 +728,7 @@ impl KrakenSpot {
         request: Request,
         response: Response<'_>,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         if let Kind::Trade(_) = &request.kind {
@@ -853,7 +881,7 @@ impl KrakenSpot {
         request: Request,
         error: safe_cex_engine::VenueError,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let Kind::Trade(_) = request.kind else {
@@ -888,7 +916,10 @@ impl KrakenSpot {
         mut request: Request,
         error: &str,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
+            return;
+        }
+        if self.private_route_unsupported && !request.kind.is_trade() {
             return;
         }
         if !matches!(request.kind, Kind::Trade(_)) && request.retries < 3 {

@@ -1039,6 +1039,8 @@ pub enum Event<'a> {
     },
     /// The network came back: sockets waiting out backoff redial now.
     NetworkRestored,
+    /// Explicit user reconnect retries terminal relay routes; automatic recovery does not.
+    ReconnectRoutes,
     WsOpened {
         socket: SocketId,
     },
@@ -2159,6 +2161,9 @@ struct IoCore {
     auth_failure_counted: bool,
     /// A refused key already ended this start.
     startup_refused: bool,
+    unsupported_route_reported: bool,
+    /// Hosts opt in when the account can sign; public-only engines have no account sections.
+    account_startup: bool,
     /// Socket reconnects waiting out plain backoff, with no venue-imposed floor.
     socket_backoffs: Vec<TimerId>,
     /// The slot that signed the read being delivered.
@@ -2428,6 +2433,8 @@ impl Default for IoCore {
             sockets: SocketRoles::default(),
             auth_failure_counted: false,
             startup_refused: false,
+            unsupported_route_reported: false,
+            account_startup: false,
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
@@ -3501,6 +3508,29 @@ impl<P> Cx<'_, P> {
         true
     }
 
+    /// A deterministic relay refusal is terminal for reads on that route.
+    /// Keep reporting account-scoped; venue owners stop their affected read clocks.
+    pub fn unsupported_route_refused(&mut self, error: &VenueError) -> bool {
+        if error.cause_code != Some(crate::ErrorCause::UnsupportedVenueRoute) {
+            return false;
+        }
+        if !std::mem::replace(&mut self.io.core.unsupported_route_reported, true) {
+            if startup_sections(
+                self.store.loaded(),
+                self.io.core.account_startup,
+                self.io.core.public_feed_policy,
+            )
+            .into_iter()
+            .all(|(_, done, required)| !required || done)
+            {
+                self.notice_error(Level::Error, log_code::REQUEST_FAILED, error);
+            } else {
+                self.startup_failed(error.clone());
+            }
+        }
+        true
+    }
+
     pub fn startup_failed(&mut self, error: impl Into<VenueError>) {
         self.push_startup_failure(error.into(), false);
     }
@@ -3911,10 +3941,12 @@ impl crate::engine::CoreCx<'_> {
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
         let mut fields = Vec::new();
-        if let Some(cause) = error
-            .cause_code
-            .and_then(crate::ErrorCause::order_refusal_str)
-        {
+        let cause = match error.cause_code {
+            Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
+            Some(cause) => cause.order_refusal_str(),
+            None => None,
+        };
+        if let Some(cause) = cause {
             fields.push(("causeCode", cause.into()));
         }
         if let Some(kind) = error.kind {
@@ -5124,6 +5156,8 @@ pub trait Venue {
         None
     }
     fn start(&mut self, cx: &mut Cx<'_, Self::Pending>);
+    /// Resume read lifecycles held by a deterministic relay-route refusal.
+    fn on_reconnect_routes(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_open(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId);
     fn on_binary(&mut self, _cx: &mut Cx<'_, Self::Pending>, _socket: SocketId, _data: &[u8]) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId, text: &str);
@@ -5255,28 +5289,41 @@ const STARTUP_WATCH_MS: f64 = 60_000.0;
 const EMPTY_CATALOGUE_WARNING: &str = "Venue returned an empty market catalogue; it was not applied and the previous catalogue is kept";
 const STARTUP_REPEAT_MS: f64 = 300_000.0;
 
-fn watch_startup<P>(
-    cx: &mut Cx<'_, P>,
+fn startup_sections(
+    loaded: crate::model::Loaded,
     account: bool,
-    started_at: Option<f64>,
-    mut fields: Vec<(&'static str, Value)>,
-) -> bool {
-    let loaded = cx.store.loaded();
-    let tickers = cx.io.core.public_feed_policy != PublicFeedPolicy::Disabled;
-    let missing: Vec<&str> = [
+    public_feed: PublicFeedPolicy,
+) -> [(&'static str, bool, bool); 5] {
+    [
         ("markets", loaded.markets, true),
-        ("tickers", loaded.tickers, tickers),
+        (
+            "tickers",
+            loaded.tickers,
+            !account && public_feed != PublicFeedPolicy::Disabled,
+        ),
         ("balance", loaded.balance, account),
         ("orders", loaded.orders, account),
         ("positions", loaded.positions, account),
     ]
+}
+
+fn watch_startup<P>(
+    cx: &mut Cx<'_, P>,
+    started_at: Option<f64>,
+    mut fields: Vec<(&'static str, Value)>,
+) -> bool {
+    let missing: Vec<&str> = startup_sections(
+        cx.store.loaded(),
+        cx.io.core.account_startup,
+        cx.io.core.public_feed_policy,
+    )
     .into_iter()
     .filter_map(|(name, done, required)| (required && !done).then_some(name))
     .collect();
     if missing.is_empty() {
         return false;
     }
-    // Only missing tickers can still leave a private account usable (no prices).
+    // Missing prices do not invalidate the loaded market identities.
     let level = if missing == ["tickers"] {
         Level::Warn
     } else {
@@ -5317,8 +5364,6 @@ pub struct Engine<V: Venue> {
     reconcile_timer: Option<(TimerId, f64)>,
     /// Set while dispatching released commands, which must not be held again.
     releasing: bool,
-    /// Hosts opt in when the account can sign; public-only engines have no account sections.
-    account_startup: bool,
     /// Frame-fed: the data source's market table, between ingested frames.
     ingest: crate::ingest::IngestState,
     /// Frame-fed: when each uncertain fence was raised, as (order-lock epoch,
@@ -5487,7 +5532,6 @@ impl<V: Venue> Engine<V> {
             #[cfg(feature = "order-locks")]
             reconcile_timer: None,
             releasing: false,
-            account_startup: false,
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
             fence_marks: Vec::new(),
@@ -5677,7 +5721,7 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.public_feed_policy = policy;
         self.store.export_ticker_observations =
-            policy == PublicFeedPolicy::Shared || !self.account_startup;
+            policy == PublicFeedPolicy::Shared || !self.io.core.account_startup;
         Ok(())
     }
 
@@ -5689,7 +5733,7 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.frame_fed = true;
         self.io.core.public_feed_policy = PublicFeedPolicy::Disabled;
-        self.account_startup = false;
+        self.io.core.account_startup = false;
         Ok(())
     }
 
@@ -5910,7 +5954,7 @@ impl<V: Venue> Engine<V> {
     /// Account sections (balance, orders, positions) are expected at startup only
     /// for an account that can sign, matching the SDK's readiness rule.
     pub fn set_account_startup(&mut self, account: bool) {
-        self.account_startup = account;
+        self.io.core.account_startup = account;
         self.store.export_ticker_observations =
             !account || self.public_feed_policy() == PublicFeedPolicy::Shared;
     }
@@ -5918,13 +5962,13 @@ impl<V: Venue> Engine<V> {
     /// Whether startup expects the account sections (`set_account_startup`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn account_startup(&self) -> bool {
-        self.account_startup
+        self.io.core.account_startup
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn private_startup_pending(&self) -> bool {
         self.started
-            && self.account_startup
+            && self.io.core.account_startup
             && !self.frame_fed()
             && !self.private_startup_complete()
     }
@@ -5933,7 +5977,7 @@ impl<V: Venue> Engine<V> {
     pub fn private_startup_complete(&self) -> bool {
         let loaded = self.store.loaded();
         self.started
-            && self.account_startup
+            && self.io.core.account_startup
             && !self.frame_fed()
             && !self.failed()
             && !self.io.core.signing.refused()
@@ -6559,9 +6603,10 @@ impl<V: Venue> Engine<V> {
         {
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(
-                    VenueError::new(*error).kind(self.io.core.http_failure_kind),
-                ),
+                crate::request_context::WriteResult::Failed(VenueError::http_failure(
+                    error,
+                    self.io.core.http_failure_kind,
+                )),
             );
             if recorded.is_ok() && released_unknown {
                 self.io
@@ -6723,17 +6768,13 @@ impl<V: Venue> Engine<V> {
             store: &mut self.store,
             io: &mut self.io,
         };
-        if let Some(at) = self.startup_watch_at
+        if !cx.io.core.unsupported_route_reported
+            && let Some(at) = self.startup_watch_at
             && now >= at
         {
             let fields = self.venue.startup_diagnostics(cx.store);
-            self.startup_watch_at = watch_startup(
-                &mut cx,
-                self.account_startup,
-                self.startup_started_at,
-                fields,
-            )
-            .then_some(now + STARTUP_REPEAT_MS);
+            self.startup_watch_at = watch_startup(&mut cx, self.startup_started_at, fields)
+                .then_some(now + STARTUP_REPEAT_MS);
         }
         #[cfg(feature = "managed-sockets")]
         if V::managed_sockets() && self.io.managed_socket_active() {
@@ -6788,6 +6829,13 @@ impl<V: Venue> Engine<V> {
                 self.venue.on_poll_scale(&mut cx, scale)
             }
             Event::NetworkRestored => cx.redial_waiting_sockets(),
+            Event::ReconnectRoutes => {
+                if std::mem::take(&mut cx.io.core.unsupported_route_reported) {
+                    self.startup_started_at = Some(now);
+                    self.startup_watch_at = Some(now + STARTUP_WATCH_MS);
+                    self.venue.on_reconnect_routes(&mut cx);
+                }
+            }
             Event::PollCeilingChanged { ceiling_ms } => {
                 let ceiling_ms = ceiling_ms.filter(|ms| ms.is_finite() && *ms > 0.);
                 let (polls, mut sink) = cx.io.polls();
@@ -6871,7 +6919,7 @@ impl<V: Venue> Engine<V> {
                     cx.store.record_request_outcome(None);
                     cx.io.core.health.count(log_code::HTTP_FAILED);
                     let kind = cx.io.core.http_failure_kind;
-                    let make_failure = || VenueError::new(error).kind(kind);
+                    let make_failure = || VenueError::http_failure(error, kind);
                     cx.io.core.startup_causes.failed(
                         &mut cx.io.core.startup_delivery,
                         &make_failure(),
@@ -12518,6 +12566,57 @@ mod startup_watch_tests {
     }
 
     #[test]
+    fn private_startup_tickers_are_optional_for_watch_and_route_notice() {
+        for policy in [
+            PublicFeedPolicy::Disabled,
+            PublicFeedPolicy::Direct,
+            PublicFeedPolicy::Shared,
+        ] {
+            let mut engine = crate::test_support::seeded_engine(Idle);
+            engine.set_account_startup(true);
+            engine.set_public_feed_policy(policy).unwrap();
+            engine.start(0.);
+            engine.store.set_markets(vec![market("A")]);
+            engine.store.set_balance(Default::default());
+            engine.store.set_orders(vec![]);
+            engine.store.set_positions(vec![]);
+            assert!(!engine.store.loaded().tickers);
+            assert!(
+                notices(&mut engine, STARTUP_WATCH_MS).is_empty(),
+                "{policy:?}"
+            );
+            Cx {
+                now: STARTUP_WATCH_MS,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            }
+            .unsupported_route_refused(&VenueError::unsupported_venue_route());
+            let actions: Vec<_> = engine.drain_actions().collect();
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. }))),
+                "{policy:?}: {actions:?}"
+            );
+            assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error)).count(), 1);
+        }
+        let mut public = crate::test_support::seeded_engine(Idle);
+        public.start(0.);
+        public.store.set_markets(vec![market("A")]);
+        Cx {
+            now: 1.,
+            store: &mut public.store,
+            io: &mut public.io,
+        }
+        .unsupported_route_refused(&VenueError::unsupported_venue_route());
+        assert!(
+            public
+                .drain_actions()
+                .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
+        );
+    }
+
+    #[test]
     fn startup_watch_reports_only_missing_required_section_causes() {
         let mut engine = crate::test_support::seeded_engine(Idle);
         engine.set_account_startup(true);
@@ -12534,11 +12633,7 @@ mod startup_watch_tests {
                 _ => None,
             })
             .unwrap();
-        for section in [
-            "startupTickersState",
-            "startupOrdersState",
-            "startupPositionsState",
-        ] {
+        for section in ["startupOrdersState", "startupPositionsState"] {
             assert!(
                 event.fields.contains(&(section, "neverStarted".into())),
                 "{section}: {:?}",
@@ -12554,7 +12649,7 @@ mod startup_watch_tests {
         );
         assert_eq!(
             event.message,
-            "Startup incomplete: still waiting for tickers, orders, positions"
+            "Startup incomplete: still waiting for orders, positions"
         );
     }
 
@@ -12575,8 +12670,7 @@ mod startup_watch_tests {
             notices(&mut engine, STARTUP_WATCH_MS),
             [(
                 Level::Error,
-                "Startup incomplete: still waiting for tickers, balance, orders, positions"
-                    .to_owned()
+                "Startup incomplete: still waiting for balance, orders, positions".to_owned()
             )]
         );
         assert!(notices(&mut engine, STARTUP_WATCH_MS + 1.0).is_empty());
@@ -12585,13 +12679,7 @@ mod startup_watch_tests {
         store.set_orders(vec![]);
         store.set_positions(vec![]);
         let repeat = STARTUP_WATCH_MS + STARTUP_REPEAT_MS;
-        assert_eq!(
-            notices(&mut engine, repeat),
-            [(
-                Level::Warn,
-                "Startup incomplete: still waiting for tickers".to_owned()
-            )]
-        );
+        assert!(notices(&mut engine, repeat).is_empty());
         engine.store_mut().set_tickers(vec![]);
         assert!(notices(&mut engine, repeat + STARTUP_REPEAT_MS).is_empty());
         assert!(notices(&mut engine, repeat + 10.0 * STARTUP_REPEAT_MS).is_empty());
