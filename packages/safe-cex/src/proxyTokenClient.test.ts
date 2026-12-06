@@ -290,6 +290,42 @@ describe('proxyTokenClient token arrival race', () => {
     expect(client.lastProxyKeyFailure()).toBeUndefined();
   });
 
+  it('handles the rejected fetch when a broadcast supersedes it with a typed reason', async () => {
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+      signal = init.signal!;
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }));
+    const client = await import('./proxyTokenClient');
+    const waiting = client.getProxyToken();
+    const winner = token();
+    receive({ type: 'proxyTokenUpdate', token: winner, expiresAt: Date.now() + 3600_000 });
+    await expect(waiting).resolves.toBe(winner);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal.reason).toMatchObject({ name: 'AbortError', message: 'Request superseded or retired' });
+    expect(client.lastProxyKeyFailure()).toBeUndefined();
+  });
+
+  it('shares one fetch through body consumption and does not abort its successful response', async () => {
+    const client = await import('./proxyTokenClient');
+    const first = client.getProxyToken();
+    const second = client.refreshProxyToken();
+    let finishBody!: (value: unknown) => void;
+    finishFetch({
+      ok: true,
+      json: () => new Promise((resolve) => { finishBody = resolve; }),
+    } as Response);
+    await vi.advanceTimersByTimeAsync(0);
+    const third = client.getProxyToken();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const winner = token();
+    finishBody({ token: winner });
+    await expect(Promise.all([first, second, third])).resolves.toEqual([winner, winner, winner]);
+    expect(signal.aborted).toBe(false);
+    expect(client.lastProxyKeyFailure()).toBeUndefined();
+  });
+
   it.each(['invalid', 'expired'])('does not resolve waiters with an %s broadcast', async (kind) => {
     const client = await import('./proxyTokenClient');
     const settled = vi.fn();

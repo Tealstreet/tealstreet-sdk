@@ -192,12 +192,12 @@ function usableToken(token: string): boolean {
   );
 }
 
-function finishTokenFetch(flight: TokenFetch, token: string): void {
+function finishTokenFetch(flight: TokenFetch, token: string, cancelRequest = true): void {
   if (tokenFetch !== flight) return;
   tokenFetch = null;
   clearTimeout(flight.timeout);
   flight.resolve(token);
-  flight.abort.abort();
+  if (cancelRequest) flight.abort.abort(new DOMException('Request superseded or retired', 'AbortError'));
 }
 
 function acceptToken(token: string, fromFetch = false): boolean {
@@ -211,7 +211,7 @@ function acceptToken(token: string, fromFetch = false): boolean {
     broadcastTokenUpdate(token, cachedExpiresAt);
     scheduleRefresh();
   }
-  if (tokenFetch) finishTokenFetch(tokenFetch, token);
+  if (tokenFetch) finishTokenFetch(tokenFetch, token, !fromFetch);
   for (const callback of tokenUpdateCallbacks) {
     try {
       callback(token);
@@ -271,7 +271,7 @@ function fetchProxyToken(): Promise<string> {
     } finally {
       if (tokenFetch === flight) finishTokenFetch(flight, usableToken(cachedToken) ? cachedToken : '');
     }
-  })();
+  })().catch(() => {});
   return promise;
 }
 
