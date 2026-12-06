@@ -2413,6 +2413,19 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
+  across callers. A JWT with a usable expiry and the known `userId` can win via
+  BroadcastChannel or `setToken`, settling callers immediately and aborting the
+  fetch. Late responses and bodies cannot change the winner or failure cause.
+  Direct setters retain the last fetch failure and do not emit update callbacks:
+  the facade writes its cached fallback back after a failed refresh, which must
+  not hide a real 401 or retire the host's pending session confirmation.
+  `accessToken.setProxyToken` explicitly retires the prior local session, unlike
+  an ordinary refresh setter; logout disables broadcasts until a trusted local
+  token or fetch establishes the replacement. JWTs have no session-ID claim, so
+  this fences local session changes and known owners, not same-user tab sessions
+  that the host never reports. Keep the 10 s fetch, 15 s private authorization
+  and 30 s discovery deadlines; add no retry loop here.
 - **Static validation**: `exchangeMetadata.test.ts` has invariant tests that catch impossible configurations (e.g., `requiresCors + forbidCors`). Run `yarn test-ci` after changing metadata.
 - **Unknown metadata fails closed**: `getExchangeMetadata` throws for runtime
   names outside the exhaustive registry. Never restore a venue-shaped fallback;

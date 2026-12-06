@@ -27,8 +27,15 @@ let broadcastChannel: BroadcastChannel | null = null;
 const tokenUpdateCallbacks: ((token: string) => void)[] = [];
 
 // Fetch state
-let isFetching = false;
-let fetchPromise: Promise<string> | null = null;
+type TokenFetch = {
+  promise: Promise<string>;
+  resolve: (token: string) => void;
+  abort: AbortController;
+  timeout: ReturnType<typeof setTimeout>;
+};
+let tokenFetch: TokenFetch | null = null;
+let expectedOwner: string | undefined;
+let acceptBroadcasts = true;
 const REFRESH_BUFFER_MS = 60 * 1000;
 const MIN_REFRESH_INTERVAL_MS = 30 * 1000;
 let lastFetchAttempt = 0;
@@ -82,21 +89,11 @@ function initBroadcastChannel(): void {
     broadcastChannel.onmessage = (event: MessageEvent<BroadcastMessage>) => {
       const data = event.data;
 
-      if (data.type === 'proxyTokenUpdate') {
-        cachedToken = data.token;
-        cachedExpiresAt = data.expiresAt;
-
-        // Notify callbacks
-        for (const callback of tokenUpdateCallbacks) {
-          try {
-            callback(data.token);
-          } catch {
-            // Ignore callback errors
-          }
-        }
-      } else if (data.type === 'proxyTokenRequest' && isMainWindow()) {
+      if (data?.type === 'proxyTokenUpdate') {
+        if (acceptBroadcasts) acceptToken(data.token);
+      } else if (data?.type === 'proxyTokenRequest' && isMainWindow()) {
         // Main thread responds to token requests from workers
-        if (cachedToken && !isTokenExpired(cachedToken)) {
+        if (usableToken(cachedToken)) {
           broadcastTokenUpdate(cachedToken, cachedExpiresAt);
         } else {
           // Fetch fresh token and broadcast
@@ -169,84 +166,113 @@ function scheduleRefresh(): void {
 const PROXY_KEY_FETCH_TIMEOUT_MS = 10_000;
 
 // Why the latest /api/proxykey fetch produced no token (a lapsed session answers 401);
-// cleared by the next token. Status and failure class only, never a body.
+// Cleared by a successful fetch or broadcast, not a cached fallback write. Never a body.
 let lastFailure: string | undefined;
 
-/** The latest /api/proxykey failure, if no token has arrived since. */
+/** The latest fetch failure, cleared by a successful fetch or broadcast. */
 export const lastProxyKeyFailure = (): string | undefined => lastFailure;
 
-/**
- * Fetch proxy token from /api/proxykey
- */
-async function fetchProxyToken(): Promise<string> {
-  // If already fetching, wait for ongoing request
-  if (isFetching && fetchPromise) {
-    return fetchPromise;
+function getTokenOwner(token: string): string | undefined {
+  try {
+    const owner = jwt.decode(token, { json: true })?.userId;
+    return typeof owner === 'string' && owner ? owner : undefined;
+  } catch {
+    return undefined;
   }
+}
 
-  // Rate limit
+function usableToken(token: string): boolean {
+  const expiration = getTokenExpiration(token);
+  return (
+    typeof token === 'string' &&
+    Number.isFinite(expiration) &&
+    expiration > 0 &&
+    !isTokenExpired(token) &&
+    (!expectedOwner || getTokenOwner(token) === expectedOwner)
+  );
+}
+
+function finishTokenFetch(flight: TokenFetch, token: string): void {
+  if (tokenFetch !== flight) return;
+  tokenFetch = null;
+  clearTimeout(flight.timeout);
+  flight.resolve(token);
+  flight.abort.abort();
+}
+
+function acceptToken(token: string, fromFetch = false): boolean {
+  if (!usableToken(token)) return false;
+  cachedToken = token;
+  cachedExpiresAt = getTokenExpiration(token);
+  expectedOwner = getTokenOwner(token);
+  lastFailure = undefined;
+  if (fromFetch) {
+    acceptBroadcasts = true;
+    broadcastTokenUpdate(token, cachedExpiresAt);
+    scheduleRefresh();
+  }
+  if (tokenFetch) finishTokenFetch(tokenFetch, token);
+  for (const callback of tokenUpdateCallbacks) {
+    try {
+      callback(token);
+    } catch {
+      // Ignore callback errors.
+    }
+  }
+  return true;
+}
+
+/** Fetch once; a validated token update can settle the same callers first. */
+function fetchProxyToken(): Promise<string> {
+  if (tokenFetch) return tokenFetch.promise;
+
   const now = Date.now();
-  if (now - lastFetchAttempt < MIN_REFRESH_INTERVAL_MS && cachedToken) {
-    return cachedToken;
+  if (now - lastFetchAttempt < MIN_REFRESH_INTERVAL_MS && usableToken(cachedToken)) {
+    return Promise.resolve(cachedToken);
   }
-
-  isFetching = true;
   lastFetchAttempt = now;
 
-  fetchPromise = (async () => {
-    // Every token caller shares this one request: a hang must not block them all.
-    const abort = new AbortController();
-    const timeout = setTimeout(() => abort.abort(), PROXY_KEY_FETCH_TIMEOUT_MS);
+  let resolve!: (token: string) => void;
+  const promise = new Promise<string>((done) => {
+    resolve = done;
+  });
+  const flight: TokenFetch = {
+    promise,
+    resolve,
+    abort: new AbortController(),
+    timeout: setTimeout(() => {
+      if (tokenFetch !== flight) return;
+      lastFailure = `/api/proxykey timed out after ${PROXY_KEY_FETCH_TIMEOUT_MS / 1000} s`;
+      finishTokenFetch(flight, usableToken(cachedToken) ? cachedToken : '');
+    }, PROXY_KEY_FETCH_TIMEOUT_MS),
+  };
+  tokenFetch = flight;
+
+  void (async () => {
     try {
       const res = await fetch(getProxyKeyApiUrl(), {
         credentials: 'include',
-        signal: abort.signal,
+        signal: flight.abort.signal,
       });
-
+      if (tokenFetch !== flight) return;
       if (!res.ok) {
         lastFailure = `/api/proxykey answered HTTP ${res.status}`;
-        return cachedToken;
+        return;
       }
-
       const data = (await res.json()) as { token?: string };
+      if (tokenFetch !== flight) return;
       if (!data.token) {
         lastFailure = '/api/proxykey returned no token';
-        return cachedToken;
+      } else if (!acceptToken(data.token, true)) {
+        lastFailure = '/api/proxykey returned an invalid token';
       }
-
-      lastFailure = undefined;
-      cachedToken = data.token;
-      cachedExpiresAt = getTokenExpiration(cachedToken);
-
-      // Broadcast to other contexts
-      broadcastTokenUpdate(cachedToken, cachedExpiresAt);
-
-      // Notify callbacks
-      for (const callback of tokenUpdateCallbacks) {
-        try {
-          callback(cachedToken);
-        } catch {
-          // Ignore callback errors
-        }
-      }
-
-      // Schedule next refresh
-      scheduleRefresh();
-
-      return cachedToken;
     } catch {
-      lastFailure = abort.signal.aborted
-        ? `/api/proxykey timed out after ${PROXY_KEY_FETCH_TIMEOUT_MS / 1000} s`
-        : '/api/proxykey failed: network error';
-      return cachedToken;
+      if (tokenFetch === flight) lastFailure = '/api/proxykey failed: network error';
     } finally {
-      clearTimeout(timeout);
-      isFetching = false;
-      fetchPromise = null;
+      if (tokenFetch === flight) finishTokenFetch(flight, usableToken(cachedToken) ? cachedToken : '');
     }
   })();
-
-  return fetchPromise;
+  return promise;
 }
 
 /**
@@ -257,7 +283,7 @@ export async function getProxyToken(): Promise<string> {
   initBroadcastChannel();
 
   // If we have a valid cached token, return it
-  if (cachedToken && !isTokenExpired(cachedToken)) {
+  if (usableToken(cachedToken)) {
     return cachedToken;
   }
 
@@ -272,7 +298,7 @@ export async function getProxyToken(): Promise<string> {
     requestTokenFromMainThread();
 
     // If we already received a valid broadcast while requesting, use it.
-    if (cachedToken && !isTokenExpired(cachedToken)) {
+    if (usableToken(cachedToken)) {
       return cachedToken;
     }
 
@@ -280,7 +306,7 @@ export async function getProxyToken(): Promise<string> {
     return fetchProxyToken();
   }
 
-  return cachedToken;
+  return usableToken(cachedToken) ? cachedToken : '';
 }
 
 /**
@@ -302,17 +328,24 @@ export function getCurrentToken(): string {
 /**
  * Set the token directly (used for initialization or fallback)
  */
-export function setToken(token: string): void {
+export function setToken(token: string, sessionChanged = false): void {
+  const owner = getTokenOwner(token);
+  if (sessionChanged || !token || (expectedOwner && owner && owner !== expectedOwner)) {
+    // Retire callers before installing another session's token; late fetches lose authority.
+    if (tokenFetch) finishTokenFetch(tokenFetch, '');
+    if (refreshTimeout) clearTimeout(refreshTimeout);
+    refreshTimeout = null;
+    lastFetchAttempt = 0;
+    expectedOwner = undefined;
+    acceptBroadcasts = false;
+  }
   cachedToken = token;
-  if (token) {
-    try {
-      const decoded = jwt.decode(token, { json: true });
-      cachedExpiresAt = decoded?.exp ? decoded.exp * 1000 : 0;
-    } catch {
-      cachedExpiresAt = 0;
-    }
-  } else {
-    cachedExpiresAt = 0;
+  cachedExpiresAt = getTokenExpiration(token);
+  expectedOwner = owner ?? expectedOwner;
+  if (usableToken(token)) {
+    acceptBroadcasts = true;
+    // A facade fallback write is not evidence that the last fetch recovered.
+    if (tokenFetch) finishTokenFetch(tokenFetch, token);
   }
 }
 
