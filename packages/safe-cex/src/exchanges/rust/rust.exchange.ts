@@ -1237,6 +1237,15 @@ export class RustEngineExchange extends BaseExchange {
     this.stopWorkerCapabilitySync = this.store.subscribe(this.syncWorkerCapabilities);
   }
 
+  override reconnect = () => {
+    if (!this.isDisposed && classifiedError(this.startupFailure)?.causeCode === 'UNSUPPORTED_VENUE_ROUTE') {
+      this.startupFailure = undefined;
+      if (this.startupState !== 'ready') void this.trackStartup(this.completeStartup()).catch(() => undefined);
+    }
+    this.host?.reconnectRouteReads();
+    this.getAllSockets().forEach((socket) => socket?.reconnect());
+  };
+
   private algoControlWatch?: AlgoControlWatch;
   private seenEndsAccount?: string;
 
@@ -1814,25 +1823,28 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
-  // Startup is single-use, including failures; a retry needs a new account instance.
+  // A refused relay route can resume in place only after explicit reconnect.
   start = (): Promise<void> => {
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    // The worker starts the account; the mirror's store fills from its frames.
     if (this.isWorkerMirror) return Promise.resolve();
-    if (!this.startup) {
-      this.startupState = 'pending';
-      this.startup = this.startEngine().then(
-        () => {
-          this.startupState = 'ready';
-        },
-        (error: unknown) => {
-          this.startupState = 'failed';
-          throw error;
-        },
-      );
-    }
+    if (!this.startup) return this.trackStartup(this.startEngine());
     return this.startup;
   };
+
+  private trackStartup(work: Promise<void>) {
+    this.startupState = 'pending';
+    const startup: Promise<void> = work.then(
+      () => {
+        if (this.startup === startup) this.startupState = 'ready';
+      },
+      (error: unknown) => {
+        if (this.startup === startup) this.startupState = 'failed';
+        throw error;
+      },
+    );
+    this.startup = startup;
+    return startup;
+  }
 
   private ensureHost = (): Promise<void> => {
     if (this.isWorkerMirror) return Promise.reject(new Error(`${this.name} worker mirror never runs an engine`));
@@ -2710,11 +2722,15 @@ export class RustEngineExchange extends BaseExchange {
     if (bookMs < STORE_FLUSH_MS * multiplier) {
       this.flushTimers.push(setInterval(() => this.host?.flush(true), bookMs));
     }
+    await this.completeStartup();
+  };
+
+  private completeStartup = async () => {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
     } catch (error) {
-      this.dispose();
+      if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
     }
     if (this.fetchAccountTier && !this.isPublicDataOnly) {

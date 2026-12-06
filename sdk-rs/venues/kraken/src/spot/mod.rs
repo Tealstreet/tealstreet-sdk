@@ -511,6 +511,16 @@ impl Venue for KrakenSpot {
         self.markets(cx);
         self.poll = Some(cx.set_timer(5_000.));
     }
+    fn on_reconnect_routes(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::take(&mut self.public_route_unsupported) {
+            self.markets(cx);
+        }
+        if std::mem::take(&mut self.private_route_unsupported) {
+            self.balance_read(cx);
+            self.reconcile_orders(cx);
+            self.resume_private_poll(cx);
+        }
+    }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
         self.revalue_pending_balances(cx);
     }

@@ -906,6 +906,12 @@ export class EngineHost {
     return closed;
   }
 
+  reconnectRouteReads() {
+    this.assertHttpHandoffIdle();
+    if (!this.disposed && typeof this.engine.reconnectRoutes === 'function')
+      this.run(this.invoke(this.engine.reconnectRoutes, this.transport.now()));
+  }
+
   redialWaitingSockets() {
     this.assertHttpHandoffIdle();
     if (!this.disposed) void this.command({ op: 'networkRestored' });

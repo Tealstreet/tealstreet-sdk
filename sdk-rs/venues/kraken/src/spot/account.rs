@@ -240,6 +240,9 @@ impl KrakenSpot {
             _ => true,
         }
     }
+    pub(super) fn resume_private_poll(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.poll = Some(cx.set_poll_timer(10_000.));
+    }
     pub(super) fn stop_private_reads(&mut self, cx: &mut Cx<'_, Pending>) {
         for timer in [
             self.account.poll.take(),

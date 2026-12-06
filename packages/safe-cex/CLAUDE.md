@@ -2941,3 +2941,9 @@ and public error-event classification: `REDUCE_ONLY_NO_POSITION` or
 The mapping and conservative untyped cases are in `sdk-rs/README.md` under
 "Expected order refusal causes". Unknown cause values never enter the closed
 public classification.
+
+Exact tradetunnel URL-allowlist refusals retain `unsupported` and
+`UNSUPPORTED_VENUE_ROUTE` through the host and worker boundaries. A Rust account
+held on this route keeps its engine after startup refusal; explicit `reconnect()`
+resumes held reads in place, while network/wake socket recovery keeps the hold.
+Other startup failures retain their existing disposal and single-use behavior.

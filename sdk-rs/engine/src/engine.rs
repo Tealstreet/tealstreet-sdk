@@ -1039,6 +1039,8 @@ pub enum Event<'a> {
     },
     /// The network came back: sockets waiting out backoff redial now.
     NetworkRestored,
+    /// Explicit user reconnect retries terminal relay routes; automatic recovery does not.
+    ReconnectRoutes,
     WsOpened {
         socket: SocketId,
     },
@@ -5107,6 +5109,8 @@ pub trait Venue {
         None
     }
     fn start(&mut self, cx: &mut Cx<'_, Self::Pending>);
+    /// Resume read lifecycles held by a deterministic relay-route refusal.
+    fn on_reconnect_routes(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_open(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId);
     fn on_binary(&mut self, _cx: &mut Cx<'_, Self::Pending>, _socket: SocketId, _data: &[u8]) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId, text: &str);
@@ -6770,6 +6774,13 @@ impl<V: Venue> Engine<V> {
                 self.venue.on_poll_scale(&mut cx, scale)
             }
             Event::NetworkRestored => cx.redial_waiting_sockets(),
+            Event::ReconnectRoutes => {
+                if std::mem::take(&mut cx.io.core.unsupported_route_reported) {
+                    self.startup_started_at = Some(now);
+                    self.startup_watch_at = Some(now + STARTUP_WATCH_MS);
+                    self.venue.on_reconnect_routes(&mut cx);
+                }
+            }
             Event::PollCeilingChanged { ceiling_ms } => {
                 let ceiling_ms = ceiling_ms.filter(|ms| ms.is_finite() && *ms > 0.);
                 let (polls, mut sink) = cx.io.polls();

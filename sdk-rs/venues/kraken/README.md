@@ -297,7 +297,8 @@ Public and private routes remain independent. A transient transport failure stil
 uses the existing retry policy. Signing retries, trading requests and Unknown
 outcome reconciliation retain their existing policies.
 
-The hold belongs to the engine instance: changing account routing or explicitly
-reconnecting must rebuild the account engine. Relay socket recovery and
-`NetworkRestored` do not clear it. A supported route in a fresh engine starts
+The hold belongs to the engine instance. Changing account routing rebuilds it;
+explicit SDK reconnect clears its refused-route startup error and signals
+`ReconnectRoutes` to resume held reads in place. Relay socket recovery and
+`NetworkRestored` do not clear the hold. A supported route in a fresh engine starts
 normally. No credential rejection or automatic direct-route fallback is inferred.

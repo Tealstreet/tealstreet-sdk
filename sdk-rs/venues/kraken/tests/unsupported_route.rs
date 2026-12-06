@@ -103,6 +103,21 @@ fn spot_asset_pairs_refusal_is_one_terminal_notice_without_timer_retries() {
             .iter()
             .any(|a| matches!(a, Action::Http(_)))
     );
+    engine.handle(120_003., Event::ReconnectRoutes);
+    let resumed = safe_cex_engine::test_support::prepared_actions(&mut engine, 120_003.);
+    assert_eq!(
+        resumed
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("AssetPairs")))
+            .count(),
+        1
+    );
+    engine.handle(120_004., Event::ReconnectRoutes);
+    assert!(
+        !safe_cex_engine::test_support::prepared_actions(&mut engine, 120_004.)
+            .iter()
+            .any(|a| matches!(a, Action::Http(_)))
+    );
     let mut replacement = safe_cex_engine::test_support::seeded_engine(KrakenSpot::new(Options {
         public_data_only: true,
         ..Options::default()
@@ -173,6 +188,42 @@ fn private_read_refusal_stops_transport_retries_and_periodic_polls() {
         .filter(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
         .count();
     assert_eq!(terminal, 1, "{actions:?}");
+    engine.handle(120_001., Event::ReconnectRoutes);
+    let resumed = safe_cex_engine::test_support::prepared_actions(&mut engine, 120_001.);
+    assert!(
+        resumed
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("Balance")))
+    );
+    assert!(
+        resumed
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("OpenOrders")))
+    );
+    let poll = resumed
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == 130_001. => Some(*timer),
+            _ => None,
+        })
+        .expect("private polling resumes");
+    for action in &resumed {
+        if let Action::Http(request) = action {
+            let body = if request.url.ends_with("Balance") {
+                spot_support::BALANCE
+            } else {
+                spot_support::OPEN
+            };
+            spot_support::reply_at(&mut engine, 120_001., request, body);
+        }
+    }
+    engine.drain_actions().for_each(drop);
+    engine.handle(130_001., Event::TimerFired { timer: poll });
+    assert!(
+        safe_cex_engine::test_support::prepared_actions(&mut engine, 130_001.)
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("Balance")))
+    );
 }
 
 #[test]
