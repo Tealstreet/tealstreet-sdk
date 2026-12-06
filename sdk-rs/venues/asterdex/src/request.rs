@@ -822,10 +822,8 @@ impl AsterDex {
             if nonce && request.timestamp_retried {
                 request.settle(cx);
                 let error = nonce_error(message);
-                if matches!(
-                    request.pending,
-                    Pending::Account(crate::account::Request::Balance { .. })
-                ) && !cx.store.loaded().balance
+                if let Pending::Account(crate::account::Request::Balance { .. }) = &request.pending
+                    && !cx.store.loaded().balance
                 {
                     cx.startup_failed(error.clone());
                 }

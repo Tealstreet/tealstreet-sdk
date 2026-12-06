@@ -1,4 +1,5 @@
 //! Account reconciliation is split by state domain; failed or stale reads never clear it.
+use crate::request::nonce_refusal;
 use crate::sign::Query;
 use crate::{AsterDex, Pending};
 use safe_cex_engine::ControlFrame;
@@ -925,10 +926,7 @@ impl AsterDex {
         let nonce_error = self.account.read_error.clone().filter(|error| {
             error.kind == Some(ErrorKind::Rejected)
                 && error.venue_code.as_deref() == Some("-1000")
-                && error
-                    .venue_message
-                    .as_deref()
-                    .is_some_and(crate::request::nonce_refusal)
+                && error.venue_message.as_deref().is_some_and(nonce_refusal)
         });
         let mut terminal_signature = nonce_error.is_some();
         let mut signature_reported = false;

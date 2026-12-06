@@ -2,6 +2,7 @@
 //! share the ordinary order endpoint. Limit amendments modify in place (V3 only);
 //! market-stop amendments cancel before replacing.
 use crate::account::{V1_ROUTE_RETIRED, venue_error};
+use crate::request::NONCE_REJECTED;
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
 use safe_cex_engine::classify::{
@@ -1801,7 +1802,7 @@ impl AsterDex {
                     cx.command_error(
                         command,
                         if *code == -1000 && known_nonce_refusal(message) {
-                            crate::request::NONCE_REJECTED.into()
+                            NONCE_REJECTED.into()
                         } else {
                             message.clone()
                         },
@@ -2727,7 +2728,7 @@ fn refusal_text(code: i64, message: &str) -> String {
     if code == REDUCE_ONLY_REJECT {
         safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
     } else if code == -1000 && known_nonce_refusal(message) {
-        crate::request::NONCE_REJECTED.into()
+        NONCE_REJECTED.into()
     } else {
         message.to_owned()
     }
