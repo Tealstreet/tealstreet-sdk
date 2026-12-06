@@ -21,6 +21,7 @@ pub(super) const ORDER_METADATA: &[(&str, bool, bool)] = &[
     ("mexc", true, true),
     ("coinbase", false, true),
     ("cryptocom", false, false),
+    ("derive", false, false),
     ("grvt", false, true),
     ("phemex", true, false),
     ("bingx", true, false),

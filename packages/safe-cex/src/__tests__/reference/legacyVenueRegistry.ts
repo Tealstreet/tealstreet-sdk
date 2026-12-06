@@ -245,6 +245,9 @@ export const legacyVenueRegistry: Record<ExchangeName, ExchangeLoader> = {
   mode: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
 
 
+  // Derive (Rust engine only)
+  derive: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
+
   // TxFlow testnet
   txflow: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
 

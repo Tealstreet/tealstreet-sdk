@@ -49,6 +49,7 @@ const EXCHANGE_NAMES = [
   'coinbase',
   'coinbasespot',
   'cryptocom',
+  'derive',
   'grvt',
   'hyperliquid',
   'hyperliquidspot',

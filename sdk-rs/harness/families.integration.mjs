@@ -21,6 +21,10 @@ if (!exchangeNames) throw new Error('ExchangeName inventory not found');
 const expectedVenues = [...exchangeNames[1].matchAll(/'([^']+)'/g)].map((match) => match[1]);
 // Orderly's native family name supplements its SDK broker aliases.
 expectedVenues.push('orderly');
+// A name may precede its crate by one PR; it then has no family. Remove it here
+// when its family lands (Derive: TEAL-229 PR 2).
+const NAME_ONLY = ['derive'];
+expectedVenues.splice(0, expectedVenues.length, ...expectedVenues.filter((name) => !NAME_ONLY.includes(name)));
 
 test('the venue list is read from the family map', () => {
   // Pin the declared venue and alias inventory so isolation covers every name.
