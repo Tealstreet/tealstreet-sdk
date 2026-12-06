@@ -7,6 +7,24 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-06 — #4130 BingX native bracket identity and protection certainty
+
+CI [47709642399](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47709642399),
+artifact `16012399647` (`wasm-family-bingx`), sealed merge source
+`f6a333fab79c00ed91fa1758fed398aaacc960f4` for PR head
+`35bdd31d57bc10357318c426054c6a724e2ca221`, measured optimized web and Node
+modules at 2,512,272 bytes (Node SHA256
+`d8a7e174bc48099d40bdbd16326133d3debb69782318b720a035a94509f263d6`).
+`update-wasm-caps.mjs` validated the seal, source/run, pinned tools/flags and
+unchanged build-input fingerprint, then generated a BingX cap of 2,523,136
+bytes: measured size plus 10 KiB, rounded up to KiB, a 16 KiB cap increase
+with 10,864 bytes reserve. Native entry/leg ID transport, pending-leg tracking
+and conservative protection-evidence validation execute in the shipped order
+path; removing or gating them would restore the EYJ/F06/DZG safety failures.
+The combined ceiling remains 19,064,832 bytes; other families and build flags
+are unchanged. New-head executed combined consumers and size checks remain
+required before merge.
+
 ## 2026-12-04 — #4068 combined position completeness after master merge
 
 CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
