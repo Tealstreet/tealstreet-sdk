@@ -1,5 +1,12 @@
 # Kraken venue adapters
 
+## Spot rowless named cancellation
+
+`CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
+an algo naming its own lost order (TEAL-25). A missing row without that flag
+refuses the whole batch NotSent before enqueueing. The native request still
+cancels by txid alone and sends no pair; an unknown-order reply remains Rejected.
+
 ## Futures hosted signing
 
 Kraken Futures (`kraken`) admits RemoteSigner through its explicit construction

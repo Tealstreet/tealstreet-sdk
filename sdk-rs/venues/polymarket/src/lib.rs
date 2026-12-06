@@ -1489,17 +1489,34 @@ impl Venue for Polymarket {
                     cx.clear_timer(t);
                 }
             }
-            // Any caller may name a rowless id: Polymarket cancels by order id alone, so the
-            // named market is never sent and cannot misroute the cancel (TEAL-25).
+            // Cancelling by id still requires a row unless an algo names its own
+            // lost order (TEAL-25). Validate the whole batch before starting it.
             Command::CancelOrdersWithSymbols {
-                command, orders, ..
-            } => self.trading_command(
-                cx,
-                Command::CancelOrders {
-                    command,
-                    ids: orders.into_iter().map(|o| o.id).collect(),
-                },
-            ),
+                command,
+                orders,
+                own_orders,
+            } => {
+                if !own_orders
+                    && let Some(named) = orders.iter().find(|o| cx.store.order(&o.id).is_none())
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        VenueError::new(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        ))
+                        .outcome(safe_cex_engine::Outcome::NotSent),
+                    );
+                    return;
+                }
+                self.trading_command(
+                    cx,
+                    Command::CancelOrders {
+                        command,
+                        ids: orders.into_iter().map(|o| o.id).collect(),
+                    },
+                )
+            }
             Command::AmendOrderWithSymbol { .. } | Command::CancelVisibleOrder { .. } => {
                 public_read::local(
                     cx,

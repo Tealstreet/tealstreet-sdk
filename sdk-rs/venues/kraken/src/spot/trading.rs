@@ -480,16 +480,30 @@ impl KrakenSpot {
                     )
                 }
             }
-            // Any caller may name a rowless id: Kraken cancels by txid alone, so the named
-            // pair is never sent and cannot misroute the cancel (TEAL-25).
+            // Cancelling by txid still requires a row unless an algo names its own
+            // lost order (TEAL-25). Validate the whole batch before enqueueing it.
             Command::CancelOrdersWithSymbols {
-                command, orders, ..
+                command,
+                orders,
+                own_orders,
             } => {
                 if orders.iter().any(|o| o.id.is_empty()) {
                     crate::public_context::local(
                         cx,
                         Operation::Mutation,
                         Err(not_sent("Kraken Spot empty cancel identity")),
+                    )
+                } else if let Some(named) = orders
+                    .iter()
+                    .find(|o| !*own_orders && cx.store.order(&o.id).is_none())
+                {
+                    crate::public_context::local(
+                        cx,
+                        Operation::Mutation,
+                        Err(not_sent(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        ))),
                     )
                 } else {
                     self.enqueue(

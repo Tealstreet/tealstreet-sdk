@@ -22,6 +22,14 @@ placements and price-only or size amendments refuse unmeasured modes before sign
 Serial placement batches and queued amendments recheck the mode at dispatch. Native-ID
 cancellation remains available because it does not infer quantity units.
 
+## Rowless named cancellation
+
+`CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
+an algo naming its own lost order (TEAL-25). A missing row without that flag
+refuses the whole batch NotSent before signing or sending. Listed rows supply
+their stored asset; only an algo's rowless reference supplies its named asset.
+The venue's unknown-order response remains Rejected.
+
 ## Public topic receipts
 
 Book and candle subscriptions use native asset IDs. Resolve inbound full/base/case
