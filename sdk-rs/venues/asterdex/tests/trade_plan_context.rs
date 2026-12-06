@@ -425,6 +425,78 @@ fn a_timestamp_rejection_resyncs_then_resends_each_write_method_once() {
 }
 
 #[test]
+fn v3_nonce_refusals_resync_once_without_replaying_unknown() {
+    for message in [
+        "Signature check failed",
+        "Nonce used",
+        "Your device time must match the actual time. If it’s incorrect, your action will fail",
+    ] {
+        for lose_resend in [false, true] {
+            let mut engine = support::engine(Options::v3_wallet());
+            engine.store_mut().set_markets(vec![market()]);
+            let sent = command(&mut engine, place());
+            let first = write(&sent, Method::Post, "/order").clone();
+            let refusal = json!({"code":-1000,"msg":message}).to_string();
+            let resent = answer(&mut engine, &first, 400, &refusal);
+            managed(&resent, 1);
+            let second = write(&resent, Method::Post, "/order").clone();
+            assert_ne!(query(&first.url, "nonce"), query(&second.url, "nonce"));
+            assert_ne!(signature(&first.url), signature(&second.url));
+            let failed = if lose_resend {
+                lost(&mut engine, &second)
+            } else {
+                answer(&mut engine, &second, 400, &refusal)
+            };
+            assert!(
+                failed
+                    .requests
+                    .iter()
+                    .all(|request| request.method == Method::Get)
+            );
+            let error = terminal(&failed).unwrap().unwrap_err();
+            assert_eq!(
+                error.outcome,
+                Some(if lose_resend {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Rejected
+                })
+            );
+            if !lose_resend {
+                assert_eq!(error.kind, Some(ErrorKind::Rejected));
+                assert!(error.message.contains("device clock"), "{error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v3_nonce_text_on_ambiguous_status_never_authorizes_a_resend() {
+    for status in [429, 503] {
+        let mut engine = support::engine(Options::v3_wallet());
+        engine.store_mut().set_markets(vec![market()]);
+        let sent = command(&mut engine, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let failed = answer(
+            &mut engine,
+            &first,
+            status,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        assert!(
+            failed
+                .requests
+                .iter()
+                .all(|request| request.method == Method::Get)
+        );
+        assert_eq!(
+            terminal(&failed).unwrap().unwrap_err().outcome,
+            Some(Outcome::Unknown)
+        );
+    }
+}
+
+#[test]
 fn v3_clock_recovery_resigns_each_method_then_preserves_unknown_on_loss() {
     for (command_of, method, path) in [
         (place as fn() -> Command, Method::Post, "/order"),

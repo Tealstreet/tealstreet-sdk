@@ -25,6 +25,21 @@ const CLOCK_ADMISSION_RETRY_MS: f64 = 1_000.0;
 const RESYNC_BOUND_MS: u32 = 25_000;
 const READ_TIMEOUT_MS: u32 = 20_000;
 
+pub(crate) const NONCE_REJECTED: &str =
+    "Aster rejected the request nonce. Check your device clock and API wallet.";
+
+pub(crate) fn nonce_refusal(message: &str) -> bool {
+    matches!(message, "Signature check failed" | "Nonce used")
+        || message.starts_with("Your device time must match the actual time")
+}
+
+fn nonce_error(message: &str) -> VenueError {
+    VenueError::new(NONCE_REJECTED)
+        .kind(ErrorKind::Rejected)
+        .venue_code("-1000")
+        .venue_message(message)
+}
+
 /// A command read's root, carried by its native continuation.
 fn root_of(pending: &Pending) -> Option<Context> {
     match pending {
@@ -531,9 +546,10 @@ impl AsterDex {
             let signature = code == Some(-1022.0)
                 && request.version == Version::V1
                 && !request.signature_retried;
-            let timestamp = code == Some(-1021.0)
-                && message.contains("Timestamp")
-                && !request.timestamp_retried;
+            let nonce =
+                request.version == Version::V3 && code == Some(-1000.0) && nonce_refusal(&message);
+            let timestamp = !request.timestamp_retried
+                && (code == Some(-1021.0) && message.contains("Timestamp") || nonce);
             if signature {
                 reported = true;
                 let native = Native {
@@ -574,11 +590,24 @@ impl AsterDex {
             if timestamp {
                 reported = true;
                 let native = Native {
-                    code: NativeCode::Int(-1021),
-                    message: &message,
+                    code: NativeCode::Int(if nonce { -1000 } else { -1021 }),
+                    message: if nonce {
+                        crate::trading::refusal_1000(&message).unwrap_or(&message)
+                    } else {
+                        &message
+                    },
                 };
                 let refused = cx
-                    .classify_write(leg, &crate::trading::ASTER, Some(&native), message.clone())
+                    .classify_write(
+                        leg,
+                        &crate::trading::ASTER,
+                        Some(&native),
+                        if nonce {
+                            NONCE_REJECTED.into()
+                        } else {
+                            message.clone()
+                        },
+                    )
                     .and_then(|fact| {
                         cx.http_write_fact(
                             leg,
@@ -793,6 +822,25 @@ impl AsterDex {
                 .as_ref()
                 .and_then(|error| error.code.as_ref()?.value());
             let message = error.as_ref().map_or("", |error| error.msg.as_str());
+            let nonce = !request.public
+                && request.version == Version::V3
+                && code == Some(-1000.0)
+                && nonce_refusal(message)
+                && response.status != 429
+                && response.status < 500;
+            if nonce && request.timestamp_retried {
+                request.settle(cx);
+                let error = nonce_error(message);
+                if matches!(
+                    request.pending,
+                    Pending::Account(crate::account::Request::Balance { .. })
+                ) && !cx.store.loaded().balance
+                {
+                    cx.startup_failed(error.clone());
+                }
+                self.on_read_failed(cx, request.pending, error);
+                return;
+            }
             let signature_rejected = code == Some(-1022.0)
                 || message
                     .to_ascii_lowercase()
@@ -822,8 +870,7 @@ impl AsterDex {
                 );
             }
             if !request.public
-                && code == Some(-1021.0)
-                && message.contains("Timestamp")
+                && (code == Some(-1021.0) && message.contains("Timestamp") || nonce)
                 && !request.timestamp_retried
             {
                 request.timestamp_retried = true;
@@ -1349,6 +1396,42 @@ mod tests {
         assert!(h.requests.is_empty());
         assert!(h.timers.is_empty());
         assert_eq!(h.done.len(), 1);
+    }
+
+    #[test]
+    fn v3_nonce_refusal_resyncs_once_and_uses_server_time() {
+        for message in ["Signature check failed", "Nonce used"] {
+            let mut h = Harness::new(Method::Get, true);
+            let first = h.requests.remove(0);
+            let refusal = serde_json::json!({"code":-1000,"msg":message}).to_string();
+            h.reply(first.clone(), 400, &refusal);
+            let clock = h.requests.remove(0);
+            assert!(clock.url.ends_with("/time"), "{}", clock.url);
+            h.reply(clock, 200, r#"{"serverTime":1700000120000}"#);
+            let second = h.requests.remove(0);
+            let nonce = |url: &str| {
+                url.split("nonce=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            assert!(nonce(&second.url) >= 1_700_000_120_000_000);
+            assert_ne!(nonce(&first.url), nonce(&second.url));
+            h.reply(second, 400, &refusal);
+            assert!(h.requests.is_empty(), "one clock recovery only");
+            assert!(
+                h.done
+                    .last()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("device clock")
+            );
+        }
     }
 
     #[test]
