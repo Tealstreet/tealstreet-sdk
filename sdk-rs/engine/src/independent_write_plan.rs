@@ -10,6 +10,17 @@ pub(super) struct IndependentWrites {
 }
 
 impl ContextRegistry {
+    pub(in crate::engine) fn independent_timer_deadline(&self, timer: TimerId) -> Option<f64> {
+        self.commands.values().find_map(|owner| {
+            #[cfg(feature = "http-plans")]
+            if matches!(owner.phase, CommandPhase::Retiring(_)) {
+                return None;
+            }
+            let plan = owner.independent.as_ref()?;
+            (plan.timer == timer).then_some(plan.deadline)
+        })
+    }
+
     pub(in crate::engine) fn native_request_deadline(
         &self,
         request: crate::RequestId,
@@ -349,8 +360,15 @@ impl crate::engine::CoreCx<'_> {
                 .ok_or(Error::State)?
                 .validate_independent_origin(delivery.attempt.request)?;
         }
-        let deadline = (self.now + f64::from(timeout_ms))
-            .min(owner.context_root().map_or(f64::MAX, Context::deadline));
+        let bound = owner.context_root().map_or(f64::MAX, Context::deadline);
+        #[cfg(feature = "http-plans")]
+        let bound = self
+            .io
+            .core
+            .request_contexts
+            .plan_from_context(context)
+            .map_or(bound, |plan| bound.min(plan.deadline()));
+        let deadline = (self.now + f64::from(timeout_ms)).min(bound);
         let owner = self
             .io
             .core
@@ -503,6 +521,180 @@ impl<V: crate::Venue> crate::Engine<V> {
 mod tests {
     use super::*;
     use crate::{RequestId, Store};
+
+    struct NativeProbe {
+        root: Option<Context>,
+        retire: bool,
+    }
+    impl crate::Venue for NativeProbe {
+        type Pending = ();
+        fn http_plans() -> bool {
+            cfg!(feature = "http-plans")
+        }
+        fn independent_write_plans() -> bool {
+            true
+        }
+        fn native_independent_write_plans() -> bool {
+            true
+        }
+        fn start(&mut self, _: &mut Cx<'_, ()>) {}
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: crate::Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {
+            panic!("cleanup timer leaked")
+        }
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: crate::Command) {}
+        fn on_sign_error(&mut self, cx: &mut Cx<'_, ()>, _: (), error: VenueError) {
+            if self.retire {
+                cx.fail_context(self.root.as_ref().unwrap(), error).unwrap();
+            }
+        }
+        fn book(&self, _: &str) -> Option<&crate::book::Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &crate::book::Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+    fn native_probe(retire: bool) -> crate::Engine<NativeProbe> {
+        let mut engine = crate::test_support::seeded_engine(NativeProbe { root: None, retire });
+        engine.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        engine.io.begin_command_entry(Some(7));
+        let root = Cx {
+            now: 1.,
+            io: &mut engine.io,
+            store: &mut engine.store,
+        }
+        .admit_native_independent_writes(2, 50)
+        .unwrap();
+        engine.io.end_command_entry();
+        engine.io.core.dispatch_now = 1.;
+        engine.venue.root = Some(root);
+        engine
+    }
+    #[test]
+    fn independent_retirement_during_dispatch_drops_locally_queued_native_packets() {
+        struct Refused;
+        impl crate::SignStep for Refused {
+            fn prepare(
+                &mut self,
+                _: &mut Action,
+                _: &crate::DispatchContext<'_>,
+            ) -> Result<crate::signing::SignRequest, crate::signing::SignError> {
+                Err(crate::signing::SignError::Refused)
+            }
+            fn apply(
+                &mut self,
+                _: &mut Action,
+                _: &crate::signing::SignResult,
+            ) -> Result<(), crate::signing::SignError> {
+                unreachable!()
+            }
+            fn freshness_ms(&self) -> f64 {
+                1000.
+            }
+        }
+        for retire in [false, true] {
+            let mut engine = native_probe(retire);
+            let root = engine.venue.root.clone().unwrap();
+            let mut cx = Cx {
+                now: 1.,
+                io: &mut engine.io,
+                store: &mut engine.store,
+            };
+            for index in 0..2 {
+                let id = cx
+                    .request_native_independent(
+                        &root,
+                        crate::Method::Post,
+                        format!("https://example.test/cancel/{index}"),
+                        vec![],
+                        None,
+                        (),
+                    )
+                    .unwrap();
+                if index == 0 {
+                    cx.sign_http(id, Box::new(Refused));
+                }
+            }
+            let legacy = cx.request(
+                crate::Method::Get,
+                "https://example.test/read".into(),
+                vec![],
+                None,
+                (),
+            );
+            let actions: Vec<_> = engine.drain_actions().collect();
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::BoundedHttp { .. }))
+                    .count(),
+                usize::from(!retire)
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Http(r) if r.id == legacy))
+                    .count(),
+                1
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Http(r) if r.id != legacy))
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|a| matches!(
+                        a,
+                        Action::Notice(crate::Notice::CommandFailed { command: 7, .. })
+                    ))
+                    .count(),
+                usize::from(retire)
+            );
+        }
+    }
+    #[test]
+    fn independent_early_cleanup_timer_rearms_the_same_fixed_deadline() {
+        let mut engine = native_probe(false);
+        let timer = engine
+            .io
+            .core
+            .request_contexts
+            .independent_timer(7)
+            .unwrap();
+        engine.drain_actions().for_each(drop);
+        engine.handle(50.5, crate::Event::TimerFired { timer });
+        assert!(
+            engine.drain_actions().any(
+                |a| matches!(a, Action::SetTimer { timer: same, at_ms: 51. } if same == timer)
+            )
+        );
+        let owner = engine.io.core.request_contexts.commands.get(&7).unwrap();
+        assert_eq!(owner.independent.as_ref().unwrap().remaining, 2);
+        engine.handle(51., crate::Event::TimerFired { timer });
+        let actions: Vec<_> = engine.drain_actions().collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(
+                    a,
+                    Action::Notice(crate::Notice::CommandFailed { command: 7, .. })
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetTimer { timer: same, .. } if *same == timer))
+        );
+    }
 
     fn mutation() -> Policy {
         Policy {
@@ -735,36 +927,15 @@ mod tests {
     }
     #[cfg(feature = "serial-plans")]
     #[test]
-    fn expired_planned_owner_is_selected_only_once_before_retirement_flush() {
+    fn planned_independent_cleanup_keeps_original_bound_and_expires_only_once() {
         use crate::request_context::{
-            PreflightPolicy, PreflightPurpose,
-            plan::{CallAuth, SerialCall, SerialPolicy},
+            PlanPolicy, PreflightPolicy, PreflightPurpose,
+            plan::{CallBound, RetryWindow, StepBound},
         };
-        struct Probe;
-        impl crate::Venue for Probe {
-            type Pending = ();
-            fn http_plans() -> bool {
-                true
-            }
-            fn independent_write_plans() -> bool {
-                true
-            }
-            fn start(&mut self, _: &mut Cx<'_, ()>) {}
-            fn on_open(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId) {}
-            fn on_message(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: &str) {}
-            fn on_close(&mut self, _: &mut Cx<'_, ()>, _: crate::SocketId, _: u16) {}
-            fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: crate::Response<'_>) {}
-            fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
-            fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
-            fn on_command(&mut self, _: &mut Cx<'_, ()>, _: crate::Command) {}
-            fn book(&self, _: &str) -> Option<&crate::book::Book> {
-                None
-            }
-            fn books(&self) -> Box<dyn Iterator<Item = (&str, &crate::book::Book)> + '_> {
-                Box::new(std::iter::empty())
-            }
-        }
-        let mut engine = crate::test_support::seeded_engine(Probe);
+        let mut engine = crate::test_support::seeded_engine(NativeProbe {
+            root: None,
+            retire: false,
+        });
         engine.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
         engine.io.begin_command_entry(Some(7));
         let mut cx = Cx {
@@ -778,47 +949,82 @@ mod tests {
         };
         let preflight = cx
             .begin_preflight(PreflightPolicy {
-                purpose: PreflightPurpose::WriteAfterReads,
-                read_credential: None,
-                write_credential: Some(credential.clone()),
+                purpose: PreflightPurpose::ReadOnly,
+                read_credential: Some(credential.clone()),
+                write_credential: None,
             })
             .unwrap();
-        let (plan, _) = cx
-            .admit_serial_plan(
+        let plan = cx
+            .admit_plan(
                 &preflight,
-                SerialCall {
-                    auth: CallAuth::Preflight,
+                &[
+                    StepBound {
+                        wait_ms: 0,
+                        calls: &[CallBound {
+                            timeout_ms: 100,
+                            attempts: 1,
+                            retry_window: RetryWindow::Shared,
+                            after_refusal: &[],
+                        }],
+                    },
+                    StepBound {
+                        wait_ms: 0,
+                        calls: &[CallBound {
+                            timeout_ms: 200,
+                            attempts: 1,
+                            retry_window: RetryWindow::Shared,
+                            after_refusal: &[],
+                        }],
+                    },
+                ],
+                PlanPolicy {
+                    independent_calls: false,
                     operation: Operation::Read,
-                    timeout_ms: 100,
-                    attempts: 1,
-                    pacing: None,
-                },
-                SerialPolicy {
                     credential: Some(credential),
                     pacing: None,
-                    refusals_complete: true,
+                    retry: crate::request_context::RetryPolicy::Never,
                 },
             )
             .unwrap();
-        cx.io
-            .core
-            .request_contexts
-            .owner_entry_mut(plan.owner())
-            .unwrap()
-            .independent = Some(Box::new(IndependentWrites {
-            deadline: 51.,
-            remaining: 2,
-            timer: TimerId(99),
-            native_requests: None,
-        }));
-        engine.expire_independent_writes(51.);
-        engine.expire_independent_writes(52.);
+        let slot = cx.plan_slots(&plan).unwrap().remove(0);
+        let read = cx.plan_leg_context(&plan, &slot).unwrap();
+        cx.io.core.http_delivery = Some(Delivery {
+            context: read.clone(),
+            attempt: Attempt {
+                request: RequestId(100),
+                generation: 1,
+            },
+        });
+        cx.now = 20.;
+        cx.plan_independent_writes(&read, 2, 120_000).unwrap();
+        assert_eq!(
+            cx.io
+                .core
+                .request_contexts
+                .independent_deadline(plan.owner()),
+            Some(plan.deadline())
+        );
+        assert_eq!(plan.deadline(), 301.);
+        assert_eq!(read.deadline(), 101.);
+        cx.now = 30.;
+        cx.plan_independent_writes(&read, 120, 120_000).unwrap();
+        assert_eq!(
+            cx.io
+                .core
+                .request_contexts
+                .independent_deadline(plan.owner()),
+            Some(301.)
+        );
+        cx.io.core.http_delivery = None;
+        cx.io.end_command_entry();
+        engine.expire_independent_writes(301.);
+        engine.expire_independent_writes(302.);
         assert!(
             engine
                 .io
                 .core
                 .request_contexts
-                .expired_independent(52.)
+                .expired_independent(302.)
                 .is_none()
         );
         assert_eq!(

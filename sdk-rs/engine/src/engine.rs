@@ -6380,6 +6380,20 @@ impl<V: Venue> Engine<V> {
         self.assert_live();
         self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
+        if let Event::TimerFired { timer } = &event
+            && let Some(at_ms) = self
+                .io
+                .core
+                .request_contexts
+                .independent_timer_deadline(*timer)
+            && now < at_ms
+        {
+            self.io.core.actions.push(Action::SetTimer {
+                timer: *timer,
+                at_ms,
+            });
+            return;
+        }
         #[cfg(feature = "address-nonce")]
         {
             self.poll_address_setup(
@@ -8587,6 +8601,15 @@ impl<V: Venue> Engine<V> {
         }
         self.flush_journal_unknowns();
         if V::native_independent_write_plans() {
+            // Retirement callbacks can leave packets in dispatch's local queue.
+            let pending = &self.io.pending;
+            self.io.core.actions.retain_mut(|action| {
+                if matches!(action, Action::Http(request) if !pending.contains_key(&request.id)) {
+                    crate::signing_dispatch::wipe(action);
+                    return false;
+                }
+                true
+            });
             for action in self.io.core.actions.iter_mut() {
                 if let Action::Http(request) = action
                     && let Some(deadline_ms) = self

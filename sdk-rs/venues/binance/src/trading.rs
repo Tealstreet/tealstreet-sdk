@@ -1920,7 +1920,10 @@ impl BinanceFutures {
                 );
                 return;
             };
-            if matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..)) {
+            if matches!(
+                planned.call,
+                Call::CascadeEntry(_) | Call::CascadeLeg(..) | Call::VerifyPmAlgo { .. }
+            ) {
                 let job = self.trading.jobs.get_mut(&command).expect("present");
                 job.pending_cascade = job.unsent_note(&planned.call);
             }
@@ -2064,10 +2067,10 @@ impl BinanceFutures {
                     }),
             );
             if job.independent {
-                for note in first {
-                    if let Note::Open(message) = note {
-                        evidence.note(&message);
-                    }
+                first.sort_by_key(|note| !matches!(note, Note::Unprotected { .. }));
+                if !first.is_empty() {
+                    let entries: Vec<&str> = job.cascade.iter().map(|c| c.entry.as_str()).collect();
+                    evidence.note(&bracket_link::bounded_notes("Binance", &entries, first));
                 }
             } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
@@ -3187,6 +3190,9 @@ impl BinanceFutures {
         attempt: u8,
         response: Result<Response<'_>, &str>,
     ) {
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            job.pending_cascade = None;
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Proof {

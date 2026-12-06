@@ -62,6 +62,7 @@ struct Prepared {
     managed: bool,
     origin: String,
     deadline: Instant,
+    engine_deadline_ms: Option<f64>,
     route: Option<HttpRoute>,
     proxy_header: Option<(String, String)>,
     tunnel: Option<HowConnection>,
@@ -88,6 +89,7 @@ struct Bound {
     budget_ms: u32,
     request: RequestId,
     deadline: Instant,
+    engine_deadline_ms: Option<f64>,
     packet: Packet,
     /// Sent through the Tealstreet REST proxy, whose own 401 is not the venue's.
     proxied: bool,
@@ -298,6 +300,7 @@ pub(super) fn prepare_before(
                 managed: intent.is_some(),
                 origin,
                 deadline,
+                engine_deadline_ms: deadline_ms,
                 route,
                 proxy_header,
                 tunnel,
@@ -321,7 +324,7 @@ impl PreparedHttp for Prepared {
         if !super::io_allowed(&self.guard) {
             return Err(HttpPrepareError::Invalid("account IO authority expired"));
         }
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline || !before_engine_deadline(self.engine_deadline_ms) {
             return Err(HttpPrepareError::ExpiredWithBudget(format!(
                 "HTTP request timed out ({})",
                 self.class
@@ -418,6 +421,7 @@ impl PreparedHttp for Prepared {
             budget_ms: self.budget_ms,
             request: self.request,
             deadline: self.deadline,
+            engine_deadline_ms: self.engine_deadline_ms,
             packet,
             proxied,
             route,
@@ -433,9 +437,15 @@ impl PreparedHttp for Prepared {
     }
 }
 
+fn before_engine_deadline(deadline_ms: Option<f64>) -> bool {
+    deadline_ms.is_none_or(|deadline| deadline.is_finite() && crate::now_ms() < deadline)
+}
+
 impl BoundHttp for Bound {
     fn ready(&self) -> bool {
-        Instant::now() < self.deadline && super::io_allowed(&self.guard)
+        Instant::now() < self.deadline
+            && before_engine_deadline(self.engine_deadline_ms)
+            && super::io_allowed(&self.guard)
     }
 
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle {
@@ -445,6 +455,7 @@ impl BoundHttp for Bound {
             budget_ms,
             request,
             deadline,
+            engine_deadline_ms,
             packet,
             proxied,
             route,
@@ -476,7 +487,7 @@ impl BoundHttp for Bound {
             if !super::io_allowed(&guard) {
                 return Err("account IO authority expired".to_owned());
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || !before_engine_deadline(engine_deadline_ms) {
                 return Err("transport request timed out".to_owned());
             }
             match packet {
@@ -492,7 +503,9 @@ impl BoundHttp for Bound {
                 }
                 Packet::How(tunnel, packet) => {
                     let deadline_guard: super::IoGuard = std::sync::Arc::new(move || {
-                        Instant::now() < deadline && super::io_allowed(&guard)
+                        Instant::now() < deadline
+                            && before_engine_deadline(engine_deadline_ms)
+                            && super::io_allowed(&guard)
                     });
                     tunnel
                         .request(request, packet, response_events, Some(deadline_guard))
@@ -799,6 +812,49 @@ mod tests {
             prepared.bind(packet),
             Err(HttpPrepareError::ExpiredWithBudget(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_native_packet_rechecks_wall_deadline_with_monotonic_time_held() {
+        for stage in ["bind", "ready", "scheduled"] {
+            let (url, server) = answer_once("200 OK", "ok").await;
+            let packet = request(&url);
+            let before = Instant::now();
+            let prepared = prepare_before(
+                &NetworkTransport::new(),
+                packet.clone(),
+                None,
+                None,
+                Some(crate::now_ms() + 40.),
+            )
+            .await
+            .unwrap();
+            if stage == "bind" {
+                std::thread::sleep(Duration::from_millis(60));
+                assert_eq!(Instant::now(), before);
+                assert!(prepared.bind(packet).is_err());
+            } else {
+                let bound = prepared.bind(packet).unwrap();
+                assert!(bound.ready());
+                let (events, mut replies) = mpsc::unbounded_channel();
+                if stage == "scheduled" {
+                    bound.dispatch(events);
+                    std::thread::sleep(Duration::from_millis(60));
+                } else {
+                    std::thread::sleep(Duration::from_millis(60));
+                    assert!(!bound.ready());
+                    bound.dispatch(events);
+                }
+                assert_eq!(Instant::now(), before);
+                assert!(matches!(
+                    replies.recv().await,
+                    Some(HostEvent::HttpFailed(..))
+                ));
+            }
+            assert!(!server.is_finished());
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test]

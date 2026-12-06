@@ -804,3 +804,22 @@ test('bounded native HTTP refuses a drained packet and late preparation, but sen
     r.host.dispose();
   }
 });
+
+test('bounded native proof reads preserve secondary preparation intent', async () => {
+  for (const route of [undefined, 'primary', 'secondary']) {
+    let sent = 0;
+    const r = rig((request, intent) => {
+      assert.equal(request.route, route);
+      assert.equal(intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && intent !== 'secondary') throw new Error('wrong read egress');
+      return { bind: () => ({ ready: () => true, dispatch() {
+        sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
+      } }) };
+    });
+    r.host.execute({ op: 'http', ...packet, method: 'GET', route, deadlineMs: 51 });
+    await tick();
+    assert.equal(sent, 1);
+    assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
+    r.host.dispose();
+  }
+});

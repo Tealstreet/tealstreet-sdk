@@ -598,6 +598,31 @@ mod tests {
                 .is_err()
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
+        let monotonic_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let engine_deadline = crate::now_ms() + 2.;
+        let mut wall_expired = Box::pin(connection.request(
+            RequestId(4),
+            packet(4),
+            events.clone(),
+            Some(Arc::new(move || {
+                tokio::time::Instant::now() < monotonic_deadline
+                    && crate::now_ms() < engine_deadline
+            })),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(wall_expired.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(tokio::time::Instant::now() < monotonic_deadline);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wall_expired)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(received.load(Ordering::SeqCst), 0);
         let mut abandoned = Box::pin(connection.request(
             RequestId(2),
             packet(2),
