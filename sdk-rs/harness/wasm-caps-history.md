@@ -7,6 +7,36 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-06 — #4130 after the Bybit and AsterDEX merges
+
+The final merge order is #4131, #4132, then #4130. The maintainer approved a
+generated combined reserve measured with all three changes: shipped BingX TP/SL
+identity, racing-fill cascade fences and protection-state retention (#4130),
+Bybit protective-amend refusal (#4131), and AsterDEX V3 nonce/clock recovery
+without replaying uncertain writes (#4132).
+
+A canonical local build at the actual clean master merge
+`148ca845fb28442d2a815d8975ba2d47e39f0b9e`, atop master
+`fefebe10d9edbf7b5f242dba42b041ab6a972e54`, measured both optimized combined
+targets at 19,071,190 bytes, SHA256
+`1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+The measured tree is `ebd027b9c60400cec5897c278bcfa1ccb663e472`, build-input
+fingerprint `a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+This is local canonical evidence, not a CI seal. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,082,240 bytes: `ceil((19,071,190 + 10,240) / 1024) * 1024`, restoring
+11,050 bytes reserve. This adds 4 KiB to the earlier proposed combined cap,
+17 KiB in total above master's 19,064,832-byte cap.
+
+The same source's BingX family measures both targets at 2,518,498 bytes,
+SHA256 `bf7cdb8f9d5731059aceb8026ad7a4a19b599908a357fa487782d3086e8f9a01`,
+within the unchanged 2,523,136-byte family cap by 4,638 bytes. Rust 1.99.0,
+wasm-bindgen 0.2.129, Binaryen 132, required optimization, empty Rust flags,
+unchanged profiles and the canonical script's two `-Oz` passes were used for
+both builds. No family cap, optimizer setting or inventory allowance changed
+in this reserve commit. Final-head independent CLEARs and actually executed
+successful family/combined CI gates remain required.
+
 ## 2026-12-06 — #4130/#4131 composed order-safety reserve
 
 The maintainer approved restoring the combined reserve for shipped order-safety
