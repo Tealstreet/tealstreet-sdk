@@ -385,12 +385,14 @@ impl<'de> serde::de::Visitor<'de> for DiagnosticJson {
                     .collect();
                 serde_json::to_string(&ids).map_err(A::Error::custom)?
             } else if self.preserve_hash && key == "request_id_hash" {
-                let hash = fields.next_value::<String>()?;
-                let clean = if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    hash
-                } else {
-                    scrub(&hash)
-                };
+                let hash = fields.next_value::<Option<String>>()?;
+                let clean = hash.map(|hash| {
+                    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        hash
+                    } else {
+                        scrub(&hash)
+                    }
+                });
                 serde_json::to_string(&clean).map_err(A::Error::custom)?
             } else {
                 fields.next_value_seed(DiagnosticJson {

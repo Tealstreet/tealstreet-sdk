@@ -97,3 +97,15 @@ fn credential_redaction_keeps_legacy_order_reconciliation_ids() {
     assert_eq!(detail["partialOrderIds"], serde_json::json!(ids));
     assert!(!text.contains("fixture-key"));
 }
+
+#[test]
+fn signer_correlation_keeps_null_hash_and_numeric_counts() {
+    let record = serde_json::json!({
+        "event":"sign.response_unmatched", "request_id_hash":null,
+        "socket_id":42, "socket_age_ms":123, "unmatched_count":7,
+        "coalesced_count":6, "summary":true,
+    });
+    let clean = safe_cex_engine::diagnostic::scrub(&record.to_string());
+    let clean: serde_json::Value = serde_json::from_str(&clean).unwrap();
+    assert_eq!(clean, record);
+}
