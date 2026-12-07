@@ -10,6 +10,60 @@ pub const CLOCK_SKEW_MS: u64 = 5_000;
 pub const MAX_USERS: usize = 256;
 const MAX_TRACKED_USERS: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+const RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
+const EXTRA_BURST: f64 = 1024.;
+// Reserve capacity for every inventory slot before allocating reconnect traffic.
+const EXTRA_RATE: f64 = 512. - MAX_TRACKED_USERS as f64 / RENEWAL_INTERVAL.as_secs() as f64;
+
+struct Bucket {
+    at: Instant,
+    tokens: f64,
+}
+impl Bucket {
+    fn new(tokens: f64) -> Self {
+        Self {
+            at: Instant::now(),
+            tokens,
+        }
+    }
+    fn refill(&mut self, burst: f64, rate: f64) {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * rate).min(burst);
+        self.at = now;
+    }
+}
+
+struct HeartbeatBudget {
+    renewal_at: Instant,
+    extra: Bucket,
+}
+impl HeartbeatBudget {
+    fn new() -> Self {
+        Self {
+            renewal_at: Instant::now() + RENEWAL_INTERVAL,
+            extra: Bucket::new(40.),
+        }
+    }
+    fn allow(&mut self, renewal: bool, shared: &mut Bucket) -> bool {
+        if renewal && Instant::now() >= self.renewal_at {
+            self.renewal_at = Instant::now() + RENEWAL_INTERVAL;
+            return true;
+        }
+        self.extra.refill(40., 10.);
+        if self.extra.tokens < 1. || shared.tokens < 1. {
+            return false;
+        }
+        self.extra.tokens -= 1.;
+        shared.tokens -= 1.;
+        true
+    }
+}
+
+#[derive(Debug)]
+pub enum HeartbeatError {
+    Invalid(&'static str),
+    RateLimited,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -117,6 +171,7 @@ impl Policy {
     }
 }
 struct State {
+    heartbeat_budget: HeartbeatBudget,
     accepted: Option<(u64, u64)>,
     prune_after_ms: u64,
     prune_after: Instant,
@@ -265,6 +320,7 @@ pub struct Users {
     policy: Arc<Mutex<Policy>>,
     entries: Mutex<HashMap<String, Arc<User>>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    extra_heartbeats: Mutex<Bucket>,
 }
 impl Users {
     pub fn new(config: Config) -> Self {
@@ -281,6 +337,7 @@ impl Users {
                     .map(|deadline| Grace { until, deadline })
             });
         Self {
+            extra_heartbeats: Mutex::new(Bucket::new(EXTRA_BURST)),
             boot_id: crate::state::boot_id(),
             policy: Arc::new(Mutex::new(Policy {
                 enforce: config.enforce,
@@ -326,6 +383,7 @@ impl Users {
         let entry = Arc::new(User {
             policy: self.policy.clone(),
             state: Mutex::new(State {
+                heartbeat_budget: HeartbeatBudget::new(),
                 accepted: None,
                 prune_after_ms: (self.clock)()
                     .saturating_add(self.config.lease_ms / 2 + CLOCK_SKEW_MS),
@@ -414,7 +472,23 @@ impl Users {
             checked_at,
         }
     }
+    pub fn accept_budgeted(&self, heartbeat: &Heartbeat) -> Result<Ack, HeartbeatError> {
+        let mut extra = self.extra_heartbeats.lock().unwrap();
+        extra.refill(EXTRA_BURST, EXTRA_RATE);
+        self.accept_with_budget(heartbeat, Some(&mut extra))
+    }
     pub fn accept(&self, heartbeat: &Heartbeat) -> Result<Ack, &'static str> {
+        self.accept_with_budget(heartbeat, None)
+            .map_err(|error| match error {
+                HeartbeatError::Invalid(reason) => reason,
+                HeartbeatError::RateLimited => unreachable!(),
+            })
+    }
+    fn accept_with_budget(
+        &self,
+        heartbeat: &Heartbeat,
+        mut extra: Option<&mut Bucket>,
+    ) -> Result<Ack, HeartbeatError> {
         let now = (self.clock)();
         if self.config.box_id.as_deref() != Some(&heartbeat.r#box)
             || heartbeat.r#box.is_empty()
@@ -422,7 +496,7 @@ impl Users {
             || heartbeat.users.is_empty()
             || heartbeat.users.len() > MAX_USERS
         {
-            return Err("invalid router heartbeat");
+            return Err(HeartbeatError::Invalid("invalid router heartbeat"));
         }
         let mut names = std::collections::HashSet::new();
         for assertion in &heartbeat.users {
@@ -439,12 +513,33 @@ impl Users {
                 || assertion.not_after.saturating_sub(heartbeat.issued_at)
                     > self.config.lease_ms / 2
             {
-                return Err("invalid router assertion");
+                return Err(HeartbeatError::Invalid("invalid router assertion"));
             }
         }
         let mut accepted = 0;
         let mut untracked = 0;
+        let mut limited = 0;
         for assertion in &heartbeat.users {
+            if let Some(shared) = extra.as_deref_mut() {
+                let allowed = if let Some(entry) = self.lookup(&assertion.user_id) {
+                    let mut state = entry.state.lock().unwrap();
+                    let renewal = !entry.expired(&state)
+                        && !state.fenced
+                        && state.accepted.is_some_and(|previous| {
+                            (assertion.owner_epoch, assertion.sequence) > previous
+                        });
+                    state.heartbeat_budget.allow(renewal, shared)
+                } else if shared.tokens >= 1. {
+                    shared.tokens -= 1.;
+                    true
+                } else {
+                    false
+                };
+                if !allowed {
+                    limited += 1;
+                    continue;
+                }
+            }
             let Some(entry) = self.get(&assertion.user_id) else {
                 untracked += 1;
                 continue;
@@ -475,6 +570,9 @@ impl Users {
                 Some(Instant::now() + Duration::from_millis(assertion.not_after - now));
             state.fenced = false;
             accepted += 1;
+        }
+        if limited == heartbeat.users.len() {
+            return Err(HeartbeatError::RateLimited);
         }
         let mut policy = self.policy.lock().unwrap();
         let checked_at = (self.clock)();
@@ -838,6 +936,101 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_budget_reserves_every_active_user_under_shared_exhaustion() {
+        let (users, now) = setup(true);
+        for index in 0..MAX_TRACKED_USERS {
+            let mut heartbeat = beat(now.load(Ordering::Relaxed), 1, 1);
+            heartbeat.users[0].user_id = format!("user-{index}");
+            assert_eq!(users.accept(&heartbeat).unwrap().accepted, 1);
+        }
+        advance(&now, 10_000).await;
+        *users.extra_heartbeats.lock().unwrap() = Bucket::new(0.);
+        for index in 0..MAX_TRACKED_USERS {
+            let name = format!("user-{index}");
+            let user = users.lookup(&name).unwrap();
+            let permit = user.permit();
+            let generation = user.status().generation;
+            let mut heartbeat = beat(now.load(Ordering::Relaxed), 1, 2);
+            heartbeat.users[0].user_id = name;
+            let ack = users.accept_budgeted(&heartbeat).unwrap();
+            assert_eq!(ack.accepted, 1);
+            assert!(ack.enforcing && ack.grace_until.is_none());
+            assert!(permit.allowed());
+            assert_eq!(user.status().generation, generation);
+        }
+        assert_eq!(users.extra_heartbeats.lock().unwrap().tokens, 0.);
+        assert_eq!(EXTRA_RATE + MAX_TRACKED_USERS as f64 / 10., 512.);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_budget_limits_extras_and_never_spends_a_reservation_on_replay() {
+        let (users, now) = setup(true);
+        let first = beat(now.load(Ordering::Relaxed), 1, 1);
+        users.accept_budgeted(&first).unwrap();
+        advance(&now, 10_000).await;
+        let replay = beat(now.load(Ordering::Relaxed), 1, 1);
+        for _ in 0..40 {
+            assert_eq!(users.accept_budgeted(&replay).unwrap().accepted, 0);
+        }
+        assert!(matches!(
+            users.accept_budgeted(&replay),
+            Err(HeartbeatError::RateLimited)
+        ));
+        assert!(matches!(
+            users.accept_budgeted(&first),
+            Err(HeartbeatError::Invalid(_))
+        ));
+        let newer = beat(now.load(Ordering::Relaxed), 1, 2);
+        assert_eq!(users.accept_budgeted(&newer).unwrap().accepted, 1);
+        assert!(matches!(
+            users.accept_budgeted(&newer),
+            Err(HeartbeatError::RateLimited)
+        ));
+        advance(&now, 46_000).await;
+        *users.extra_heartbeats.lock().unwrap() = Bucket::new(0.);
+        let expired = beat(now.load(Ordering::Relaxed), 1, 3);
+        assert!(matches!(
+            users.accept_budgeted(&expired),
+            Err(HeartbeatError::RateLimited)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_budget_mixed_batch_keeps_other_users_renewal_and_ack_counts() {
+        let (users, now) = setup(true);
+        let mut heartbeat = beat(now.load(Ordering::Relaxed), 1, 1);
+        heartbeat.users.push(Assertion {
+            user_id: "other".into(),
+            owner_epoch: 1,
+            sequence: 1,
+            not_after: heartbeat.users[0].not_after,
+        });
+        users.accept(&heartbeat).unwrap();
+        advance(&now, 10_000).await;
+        heartbeat.issued_at = now.load(Ordering::Relaxed);
+        for assertion in &mut heartbeat.users {
+            assertion.sequence = 2;
+            assertion.not_after = heartbeat.issued_at + 45_000;
+        }
+        let mut first_only = beat(heartbeat.issued_at, 1, 2);
+        assert_eq!(users.accept_budgeted(&first_only).unwrap().accepted, 1);
+        *users.extra_heartbeats.lock().unwrap() = Bucket::new(0.);
+        heartbeat.users[0].sequence = 3;
+        let ack = users.accept_budgeted(&heartbeat).unwrap();
+        assert_eq!(ack.accepted, 1);
+        assert_eq!(ack.untracked, 0);
+        assert_eq!(users.lookup("u").unwrap().status().sequence, Some(2));
+        assert_eq!(users.lookup("other").unwrap().status().sequence, Some(2));
+        first_only.users[0].sequence = 3;
+        assert!(matches!(
+            users.accept_budgeted(&first_only),
+            Err(HeartbeatError::RateLimited)
+        ));
+        advance(&now, 10_000).await;
+        first_only = beat(now.load(Ordering::Relaxed), 1, 3);
+        assert_eq!(users.accept_budgeted(&first_only).unwrap().accepted, 1);
     }
     #[tokio::test(start_paused = true)]
     async fn heartbeat_ack_reports_shadow_and_enforces_without_implicit_grace() {

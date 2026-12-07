@@ -464,9 +464,22 @@ A valid batch skips only assertions that cannot fit the inventory, returning
 `untracked` beside `accepted` in the ACK; later existing users still renew.
 An all-overflow batch returns 200 with `accepted:0` and a nonzero `untracked`.
 The router's singleton renewal requires `accepted:1`, so overflow proves no grant.
-A separate bounded peer limiter allows a 1024-request burst and 512 requests/s,
-without consuming the proof endpoint's smaller allowance. There are at most
-4096 tracked users; capacity exhaustion refuses new private starts when enforced.
+Authenticated heartbeats use a per-user lease heartbeat budget. Each active lease
+reserves one fresh renewal every ten monotonic seconds, independently of other
+users and the shared reconnect allowance. Reservations live in the existing lease
+records; replays, expired leases and rejected assertions cannot spend them.
+Extra heartbeats allow a 40-assertion burst and ten assertions/s per user, under
+a shared 1024-assertion burst and 102.4 assertions/s. The 4096 reserved renewals
+and shared allowance total at most 512 assertions/s, with a maximum combined
+burst of 5120. Extra traffic never postpones a reserved renewal. New users use
+the shared allowance; a full inventory still reports `untracked` as above.
+A valid mixed batch independently admits each user; rate-limited assertions do
+not renew or increase `accepted`, and an entirely rate-limited batch returns 429.
+Invalid batches still fail validation atomically before admission. Authentication
+precedes user budgeting; refused requests use a separate bounded peer limiter
+(1024-request burst, 512 requests/s) and never spend a user's allowance or the
+proof endpoint's smaller allowance. There are at most 4096 tracked users;
+capacity exhaustion refuses new private starts when enforced.
 Expired entries with no socket, account or outstanding permit are reclaimed. Read-only socket
 fence checks never register users: an unknown user follows explicit missing-user
 grace below capacity, and is fenced whenever enforced at full capacity.
