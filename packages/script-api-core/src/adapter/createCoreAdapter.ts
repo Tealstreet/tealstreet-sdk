@@ -19,6 +19,7 @@ import type {
   AccountInfo,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
@@ -467,7 +468,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const market = requireMarket(opts.symbol, account);
         let sentLegs = 0;
         const pending = new Set(candidates);
-        const execute = async (position: Position): Promise<readonly string[]> => {
+        let batchOpen = true;
+        let firstFailure: { error: unknown } | undefined;
+        const executions: Promise<void>[] = [];
+        const executePosition = async (position: Position): Promise<readonly string[]> => {
+          if (!batchOpen) throw new ScriptValidationError('Close batch is closed');
+          if (firstFailure) throw firstFailure.error;
           if (!pending.delete(position))
             throw new ScriptValidationError('Close candidate is invalid or already executed');
           // The next leg's pre-send fence. A host may refuse here itself (the
@@ -510,8 +516,30 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           for (const id of ids ?? []) orderIds.push(id);
           return Object.freeze([...(ids ?? [])]);
         };
-        const result = host.runPositionCloses ? await host.runPositionCloses(account, candidates, execute) : undefined;
-        if (!host.runPositionCloses) for (const position of candidates) await execute(position);
+        const execute = (position: Position): Promise<readonly string[]> => {
+          const execution = executePosition(position);
+          executions.push(
+            execution.then(
+              () => {},
+              (error) => {
+                firstFailure ??= { error };
+              },
+            ),
+          );
+          return execution;
+        };
+        let result: ClosePositionResult | undefined;
+        try {
+          if (host.runPositionCloses) result = await host.runPositionCloses(account, candidates, execute);
+          else for (const position of candidates) await execute(position);
+        } catch (error) {
+          firstFailure ??= { error };
+        } finally {
+          // A settled hook cannot schedule another send; started sends retain their receipts.
+          batchOpen = false;
+          await Promise.all(executions);
+        }
+        if (firstFailure) throw firstFailure.error;
         observe('closePosition', account, summary, true, { orderIds });
         return { orderIds: Object.freeze(orderIds), ...(result?.skipped ? { skipped: result.skipped } : {}) };
       } catch (error) {

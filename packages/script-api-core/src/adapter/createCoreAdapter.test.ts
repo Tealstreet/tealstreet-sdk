@@ -800,11 +800,10 @@ describe('position close hook and id-targeted close', () => {
     expect(f.placeOrder).not.toHaveBeenCalled();
   });
 
-  it('rejects repeat execution and never returns fabricated ids', async () => {
+  it('never returns fabricated ids', async () => {
     const f = fakeHost({
       runPositionCloses: async (_account, positions, execute) => {
         await execute(positions[0]);
-        await expect(execute(positions[0])).rejects.toThrow(/already executed/);
         return { orderIds: ['fabricated'] };
       },
     });
@@ -812,6 +811,67 @@ describe('position close hook and id-targeted close', () => {
       orderIds: ['order-1'],
     });
     expect(f.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an execute failure even when the hook catches it', async () => {
+    const failure = new Error('unknown outcome');
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        await execute(positions[0]).catch(() => {});
+        return { orderIds: [] };
+      },
+    });
+    f.placeOrder.mockRejectedValueOnce(failure);
+    await expect(createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main')).rejects.toBe(failure);
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+    expect(f.writes.at(-1)).toMatchObject({ ok: false, error: 'unknown outcome' });
+  });
+
+  it.each(['resolve', 'reject'] as const)('refuses execute after the hook settles: %s', async (outcome) => {
+    let late: () => Promise<readonly string[]>;
+    const failure = new Error('hook refused');
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        late = () => execute(positions[0]);
+        if (outcome === 'reject') throw failure;
+        return { orderIds: [] };
+      },
+    });
+    const result = createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main');
+    if (outcome === 'reject') await expect(result).rejects.toBe(failure);
+    else await expect(result).resolves.toEqual({ orderIds: [] });
+    await expect(late!()).rejects.toThrow(/closed/);
+    expect(f.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('waits for a started execution even if the hook does not await it', async () => {
+    let finish: (ids: string[]) => void;
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        void execute(positions[0]);
+        return { orderIds: [] };
+      },
+    });
+    f.placeOrder.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    let settled = false;
+    const result = createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .then((value) => {
+        settled = true;
+        return value;
+      });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(f.writes).toEqual([]);
+    finish!(['accepted']);
+    await expect(result).resolves.toEqual({ orderIds: ['accepted'] });
+    expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
   });
 
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {
