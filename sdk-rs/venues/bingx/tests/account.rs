@@ -5341,7 +5341,12 @@ fn rejected_financial_progress_cannot_let_an_older_rest_read_clear_unknown_prote
 fn rejected_execution_price_protection(before_dispatch: bool, status: &str, filled: &str) {
     let mut h = Harness::ready();
     h.requests.clear();
-    let update = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":status,"q":"0.2","z":filled,"p":"0","ps":"BOTH","f":"GTC"}}).to_string();
+    let kind = if status == "PARTIALLY_FILLED" {
+        "MARKET"
+    } else {
+        "LIMIT"
+    };
+    let update = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":kind,"S":"BUY","X":status,"q":"0.2","z":filled,"p":"0","ps":"BOTH","f":"GTC"}}).to_string();
     if before_dispatch {
         h.message(&update);
     }

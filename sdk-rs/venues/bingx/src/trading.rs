@@ -918,6 +918,13 @@ impl Trading {
         };
         if let Some((plan, next)) = admitted {
             on_entry(cx);
+            for step in &job.steps {
+                if let Call::Replace { old_id } = &step.call
+                    && let Some(order) = cx.store.order(old_id)
+                {
+                    self.links.retain_entry(order);
+                }
+            }
             if job.replaces_cancelled.is_some()
                 && let Some(guard) = &job.guard
             {
@@ -1290,15 +1297,17 @@ impl Trading {
             .filter_map(|(command, run)| retired.matches_plan(&run.plan).then_some(*command))
             .collect::<Vec<_>>();
         for command in commands {
-            if let Some(run) = self.jobs.remove(&command)
-                && run.job.amend_source_terminal
-                && let Some(source) = run.job.amend_source
-                && !self
-                    .jobs
-                    .values()
-                    .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
-            {
-                self.unconfirmed_protection.remove(&source);
+            if let Some(run) = self.jobs.remove(&command) {
+                self.links.retired(&run);
+                if run.job.amend_source_terminal
+                    && let Some(source) = run.job.amend_source
+                    && !self
+                        .jobs
+                        .values()
+                        .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
+                {
+                    self.unconfirmed_protection.remove(&source);
+                }
             }
             self.retired_settings.push(command);
         }

@@ -253,12 +253,19 @@ in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 
 VENUE_STATE version 4 carries the bounded native placement-ID links to frame-fed
 engines, including links for entries whose account rows omit `clientOrderId`.
-Queued, in-flight and unconfirmed linked leg placements remain pending across the
-handoff and later snapshots cannot clear them by omission. Only a newly confirmed,
+Sent, unconfirmed linked leg placements remain pending after command retirement
+and across handoffs; queued legs that never left are not retained. Later snapshots
+cannot clear them by omission. Only a newly confirmed,
 unambiguous native ID resolves imported pending placement; a previously known ID
 does not resolve a pending move. An empty symbol read cannot settle an unresolved
 placement. A receiving engine retains its own placement links even at the 768-row
-capacity; imports add only into free slots, never evict local links. Conflicting
+capacity; imports add only into free slots, never evict local links. Discarded
+state sets a sticky incomplete marker if its identity cannot fit.
+Both retained and decoded pending lists are bounded to 768 IDs. Overflow and aged
+links remain conservative across handoffs: an unretained replacement cannot use a
+plain client ID to silently rule out its old protection. This may require a symbol
+read or warn about pending legs instead of cascading; it never authorizes a leg DELETE.
+Conflicting
 links for the same native ID become unknown, and conflicting native leg IDs fall
 back to the conservative symbol read. A reserved client ID from a different stem
 cannot prove the retained entry was cancelled unfilled. Successful `cancelReplace` moves an entry's
@@ -272,10 +279,22 @@ symbol's open orders and names conditional candidates as "may still be open",
 without cancelling them. A native attachment-absence read cannot prove that the
 old entry's filled position no longer needs those standalone legs.
 
-Entries placed before link tracking, split entries (above the market's maximum
-quantity), and placements whose native IDs no live engine remembers still use
-the conservative symbol read. A reload cannot recover an unreported linkage by
+Entries placed before link tracking and placements whose native IDs no live engine
+remembers use the conservative symbol read when the entry has no plain client ID
+that rules a bracket link out. Split lots above the market's maximum quantity use
+plain generated client IDs and have no retained single-entry bracket relationship.
+When the store retains that plain ID, cancelling a lot does not schedule a symbol
+read; a standalone split leg can remain open without a warning. Check and cancel
+split protection separately. A reload cannot recover an unreported linkage by
 matching a conditional order's price, side or quantity.
+
+[TEAL-374](https://linear.app/tealstreet/issue/TEAL-374/bingx-follow-up-carry-leg-supersession-and-market-scope-in-transported)
+tracks two fail-closed handoff limitations. Without explicit supersession proof,
+importing a moved leg's new native ID keeps both candidates ambiguous and the leg
+pending; cancellation warns that it may still be open and sends no leg DELETE.
+Pending evidence also lacks market identity, so an unresolved leg on another symbol
+can keep an otherwise empty symbol check warning. Both retain uncertainty rather
+than guessing which leg or market is safe; neither permits a wrong cancel.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 

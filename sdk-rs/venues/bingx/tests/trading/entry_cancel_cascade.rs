@@ -100,6 +100,11 @@ fn a_split_entry_and_a_plain_order_stay_unlinked() {
         stop_loss: Some(90.0),
         ..opts()
     }]);
+    let first_client =
+        serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
     // Lots 5, 5 and the remainder 1 (`split`), then the leg.
     for id in 1..=3 {
         assert!(h.body().contains("\"clientOrderId\":\"ts"));
@@ -107,6 +112,23 @@ fn a_split_entry_and_a_plain_order_stay_unlinked() {
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
     assert!(!h.body().contains("clientOrderId"), "{}", h.body());
+    h.reply(r#"{"code":0,"data":{"orderId":701}}"#);
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "1".into(),
+        client_order_id: Some(first_client.clone()),
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec!["1".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED)
+            .replace(ENTRY, "1")
+            .replace(&format!("{STEM}eb"), &first_client),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(h.done[1].is_ok(), "{:?}", h.done);
 
     let mut h = Harness::new(None);
     h.place(vec![opts()]);
@@ -1121,6 +1143,125 @@ fn a_handoff_cannot_settle_a_bracket_whose_leg_placement_is_still_pending() {
 #[test]
 fn review_pending_survives_an_omitted_later_frame() {
     pending_handoff(true);
+}
+
+#[test]
+fn review_sent_pending_leg_survives_retirement_before_handoff() {
+    let mut source = Harness::new(None);
+    source.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    source.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    source.failed();
+    assert!(source.requests.is_empty());
+    let state = source.engine.venue().trading.export_venue_state(true);
+    let start = state
+        .windows(b"{\"placed\"".len())
+        .position(|window| window == b"{\"placed\"")
+        .unwrap();
+    let links: serde_json::Value = serde_json::from_slice(&state[start..]).unwrap();
+    let pending = links["pending"].as_array().unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "only the sent SL, not the unsent TP: {links}"
+    );
+    assert!(pending[0].as_str().unwrap().ends_with('s'));
+    let entry = Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut store = safe_cex_engine::Store::default();
+    store.set_orders(vec![entry.clone()]);
+    let mut trading = Trading::default();
+    assert!(trading.apply_venue_state(&state, &store));
+    let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    if !h.requests.is_empty() {
+        assert_open_orders_read(&h);
+        h.reply(&open_orders(&[]));
+    }
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"));
+}
+
+#[test]
+fn review_blank_stored_client_uses_retained_identity() {
+    for client in ["", "  "] {
+        let mut placed = Placed::new('s');
+        placed.h.engine.store_mut().set_orders(vec![Order {
+            client_order_id: Some(client.into()),
+            ..order()
+        }]);
+        placed.cancel(&[ENTRY]);
+        placed.reply(&order_reply(
+            &entry_row("CANCELLED", "0", SETTLED)
+                .replace(&format!("{STEM}eb"), &format!("{STEM}es")),
+        ));
+        assert!(!placed.h.requests.is_empty(), "{:?}", placed.h.failures);
+        assert!(url(&placed.h).contains("orderId=701"));
+    }
+}
+
+#[test]
+fn review_row_derived_lineage_survives_replacement() {
+    for status in ["NEW", "OPEN"] {
+        let mut legacy = vec![3, 1];
+        legacy.extend_from_slice(&[0; 12]);
+        let mut store = safe_cex_engine::Store::default();
+        store.set_orders(vec![linked('s')]);
+        let mut trading = Trading::default();
+        assert!(trading.apply_venue_state(&legacy, &store));
+        let mut h = Harness::with_trading(
+            Some((linked('s'), "LIMIT")),
+            status,
+            None,
+            Some(btc_band()),
+            trading,
+        );
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: ENTRY.into(),
+            price: Some(96.0),
+            amount: None,
+        });
+        assert!(url(&h).contains("cancelReplace"));
+        let replacement_client =
+            serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        h.reply(r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"900"}}"#);
+        h.engine.store_mut().set_orders(vec![Order {
+            id: "900".into(),
+            client_order_id: Some(replacement_client.clone()),
+            price: 96.0,
+            ..order()
+        }]);
+        h.command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["900".into()],
+        });
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0", SETTLED)
+                .replace(ENTRY, "900")
+                .replace(&format!("{STEM}eb"), &replacement_client),
+        ));
+        assert_open_orders_read(&h);
+        h.reply(&open_orders(&[open_row(701, "STOP_MARKET", "SELL")]));
+        assert!(h.requests.is_empty());
+        assert!(failure(&h).contains("may still be open"));
+        assert_eq!(
+            failure(&h).contains("replacement’s protection relationship"),
+            status == "OPEN"
+        );
+    }
 }
 
 fn pending_handoff(omitted: bool) {
