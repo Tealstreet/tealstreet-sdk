@@ -1988,3 +1988,53 @@ fn a_quote_that_crosses_or_expires_after_signing_vetoes_the_final_claim() {
         assert!(e.store().order("9").is_some());
     }
 }
+
+#[test]
+fn native_amend_quote_age_uses_corrected_protocol_time() {
+    for (raw, offset) in [(2001., 60_000.), (10_001., -8_000.)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        e.prepare_dispatch(raw - 1.);
+        assert!(e.sync_host_time(raw - 1., raw - 1. + offset));
+        quote(&mut e, socket, "BTC", raw + offset - 101., 99., 101.);
+        e.handle(
+            raw + 1.,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: "9".into(),
+                price: Some(85.),
+                amount: None,
+            }),
+        );
+        let issued = prepared_now(&mut e);
+        let read =
+            order_status_read(&issued).unwrap_or_else(|| panic!("offset={offset}: {issued:?}"));
+        answer_order_status(&mut e, &read);
+        let actions = fire_timers(&mut e);
+        let request = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("offset={offset}: {actions:?}"));
+        assert_eq!(body(request)["action"]["type"], "batchModify");
+    }
+}
+
+#[test]
+fn native_amend_quote_allows_bounded_future_skew_but_refuses_large_skew() {
+    for (quote_time, allowed) in [(2500., true), (4000., false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        quote(&mut e, socket, "BTC", quote_time, 99., 101.);
+        amend(&mut e, 85., None);
+        if allowed {
+            assert_eq!(body(&write(&mut e))["action"]["type"], "batchModify");
+        } else {
+            let actions = fire_timers(&mut e);
+            assert_eq!(exchange_writes(&actions), 0);
+            assert_eq!(failed(&actions).unwrap().outcome, Some(Outcome::NotSent));
+        }
+    }
+}

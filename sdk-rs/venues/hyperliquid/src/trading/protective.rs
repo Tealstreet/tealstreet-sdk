@@ -303,7 +303,7 @@ impl Hyperliquid {
                 &record.order.symbol,
                 record.order.side,
                 record.order.price,
-                release.time.raw_ms,
+                release.time.protocol_ms,
             )
             .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
         }

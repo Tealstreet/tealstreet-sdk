@@ -231,12 +231,15 @@ crossing modify, never switched to GTC.
 
 Mid/mark is only the existing path-selection hint. Every native modify (including
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
-The quote must be finite, positive, no more than five seconds old and not future-dated;
+The quote must be finite, positive, no more than five seconds old and at most one
+second ahead of calibrated venue time;
 missing or stale quotes refuse `notSent` with fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
 the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
 can authorize a modify. Callers need timestamped venue book evidence; an untimed
-shared book alone remains `notSent`.
+shared book alone remains `notSent`. Standalone spot uses its finest retained depth
+tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale
+fine quote. Raw-time command deadlines remain unchanged.
 
 The checks run again when the modify is prepared, after the queue wait and sizing
 read, and the quote check runs at the final HTTP release claim. A GTC price that has become executable is refused `notSent` ("the market
