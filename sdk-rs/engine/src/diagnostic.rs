@@ -67,10 +67,11 @@ fn redact_run(run: &str, out: &mut String) {
 /// venue request carries its key and signature there.
 fn strip_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let lower = text.to_ascii_lowercase();
     let mut rest = text;
     while let Some(at) = ["https://", "http://", "wss://", "ws://"]
         .iter()
-        .filter_map(|scheme| rest.find(scheme))
+        .filter_map(|scheme| lower[text.len() - rest.len()..].find(scheme))
         .min()
     {
         out.push_str(&rest[..at]);
@@ -195,7 +196,20 @@ fn scrub_text(text: &str) -> String {
     if text.contains("PRIVATE KEY-----") {
         return "[redacted private key]".into();
     }
-    let text = redact_named(&strip_query(text));
+    let text = strip_query(text);
+    let lower = text.to_ascii_lowercase();
+    let percent_encoded = text.as_bytes().windows(3).any(|bytes| {
+        bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
+    });
+    if text.contains('\\')
+        || percent_encoded
+        || ["&quot;", "&apos;", "&amp;", "&#"]
+            .iter()
+            .any(|encoding| lower.contains(encoding))
+    {
+        return "[diagnostic omitted]".into();
+    }
+    let text = redact_named(&text);
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
     for c in text.chars() {
@@ -251,6 +265,7 @@ fn scrub_at(text: &str, depth: usize) -> String {
         {
             return clean;
         }
+        return "[diagnostic omitted]".into();
     }
     scrub_text(text)
 }

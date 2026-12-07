@@ -38,6 +38,14 @@ fn credential_fields_with_quotes_or_nested_values_are_redacted() {
         format!(r#"passphrase="alpha\" {secret}" refused"#),
         format!(r#"request failed: {{\"passphrase\":\"alpha\\\" {secret}\"}}"#),
         format!("{{\"passphrase\":\n\"{secret}\",broken}}"),
+        format!(r#"{{"\u0073ecret":"{secret}",broken}}"#),
+        format!(r#"request failed: {{"\u0073ecret":"{secret}"}}"#),
+        format!(
+            "request failed: %7B%22secret%22%3A%22{}%22%7D",
+            secret.replace(' ', "%20")
+        ),
+        format!("request failed: {{&quot;secret&quot;:&quot;{secret}&quot;}}"),
+        format!("request failed: secret%3D{}", secret.replace(' ', "%20")),
         "passphrase=alpha,afterspace;tail refused".into(),
         "private-key=afterspace signing-key=afterspace listenKey=afterspace".into(),
         format!(
@@ -48,6 +56,7 @@ fn credential_fields_with_quotes_or_nested_values_are_redacted() {
             "GET https://alpha:{}@venue.invalid/path",
             secret.replace(' ', "%20")
         ),
+        "GET HTTPS://alpha:afterspace@venue.invalid/path".into(),
         serde_json::json!({"passphrase":secret}).to_string(),
         serde_json::json!({"secret":{"value":secret}}).to_string(),
         serde_json::json!({"message":serde_json::json!({"passphrase":secret}).to_string()})

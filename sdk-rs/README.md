@@ -506,7 +506,8 @@ removes only that sibling's warning, never the original Unknown outcome.
 `safe_cex_engine::diagnostic` is the shared native text policy for journals,
 error formatting, hosted notices and telemetry. It removes credential fields,
 URL queries, long opaque tokens and private-key PEM text before clipping;
-quoted values and nested JSON receive the same bounded inspection. Inputs over
+quoted values and nested JSON receive the same bounded inspection. JSON parse
+failures and unsupported encoded text are omitted. Inputs over
 64 KiB or beyond sixteen inspection levels are omitted. Closed signer timeout
 and unmatched-response records retain their existing request-ID hash role; legacy
 error wrappers retain validated numeric, hex and UUID reconciliation IDs.
