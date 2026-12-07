@@ -704,6 +704,10 @@ async fn shared_admission_dispose_retires_queued_signing_output() {
         .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
         .await
         .unwrap();
+    let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert_eq!(refusal["d"]["op"], "error");
+    assert_eq!(refusal["d"]["instanceId"], "pending");
+    assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
     assert!(
         sent.try_recv().is_err(),
         "retired admission output is dropped at dequeue"

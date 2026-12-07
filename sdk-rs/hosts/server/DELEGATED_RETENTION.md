@@ -22,8 +22,10 @@ that holder (AGT-79). While a live holder of another client registration that
 requested DELEGATED remains, the account, its algos and the resident signer keep
 running untouched. Otherwise the dispose stops the account and erases the key
 immediately. COSIGNED tabs attached to the resident, parked holders and the
-leaving registration's own stale sockets never keep it. A socket that has not
-joined the account still removes it unconditionally. Expiry, signer failure,
+leaving registration's own stale sockets never keep it. Dispose requires this
+socket's admitted label; a retained account must first be rejoined through
+normal proof or valid resume. An unadmitted dispose cancels local pending work
+and receives a typed refusal. Expiry, signer failure,
 lease fence, drain, settings rebuild and `Registry::dispose` still stop every
 holder. LOCAL and COSIGNED accounts retain their existing lifecycle.
 

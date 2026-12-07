@@ -673,7 +673,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res` | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0) |
 | `echo-res` | `{id}` | Echo RTT sample |
 | `ping` | `{accounts?: string[], link?}` | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose` |
-| `dispose` | `{accountName}` | Releases this socket's hold. The account is disposed when no other holder remains; a DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). A socket that never joined it disposes it outright |
+| `dispose` | `{accountName}` | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf` | `{level}` | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing |
 | `verbose` | `{enabled}` | Authenticated sockets only. Diagnostics |
 
@@ -689,6 +689,51 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `set-active-ticker-symbols` | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
 | `updatePositions` | Answered `updatePositions:done`. Positions are already engine-owned |
 | `exec`, `chaser:*`, `twap:*` | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below |
+
+### Bound pre-admission session state
+
+Book/candle topics wait only for an init pending on the receiving socket, or
+apply to its admitted label. A label without either receives a typed refusal.
+The session constants name these limits and their sizing rationale:
+
+| Constant | Limit | Rationale |
+|---|---|---|
+| `EARLY_TOPICS` | 64 per label | Keeps the existing compatibility allowance, well above the ordinary book/candle pair |
+| `EARLY_NAMES` | 64 per socket | Matches the pending verification/offer allowance |
+| `EARLY_BYTES` | 256 KiB per socket | Retained name/op/symbol/interval UTF-8 bytes; enough for thousands of ordinary short topics, with independent entry limits bounding allocation overhead |
+| `SESSION_LABELS` | 128 fallback registrations | Twice the pending-init allowance; existing labels can re-init at capacity and dispose frees their slot |
+| `SESSION_NAME_BYTES` | 512 | Fits 128 four-byte Unicode characters, matching the account-name observation contract |
+| `TOPIC_SYMBOL_BYTES` | 256 | Twice the ticker-selection symbol allowance |
+| `TOPIC_INTERVAL_BYTES` | 32 | More than ten times the published SDK interval tokens' maximum of three bytes |
+| `EARLY_LOG_EVERY` | 30 seconds | First activity immediately, then coalesced counts at most twice per minute and a final close summary |
+
+On 2026-12-07, the web worker's private-topic admission tests measured **zero**
+topic frames before admission for fresh joins and reconnects. The ordinary
+book/candle case replayed **two** after the admitted snapshot; a pending
+subscribe/unsubscribe pair replayed only the surviving desired topic. The
+scoped `ExchangeServerWorker.test.ts` private-topic group passed 76 tests.
+The server allowance preserves pending-init compatibility with older callers.
+Successful same-resident re-inits replay queued changes after resnapshot too;
+a failed resnapshot drops that queue and returns its budget.
+
+Refusals use `msg/op:error`, `data:[message,{sessionRefused:true,kind:"session",
+reason,outcome:"notSent"}]`. `reason` is a closed enum: `not-admitted`,
+`name-too-long`, `symbol-too-long`, `interval-too-long`, `early-names-limit`,
+`early-topics-limit`, `early-bytes-limit` or `registration-limit`. Init refusals
+also set `initRefused:true`. Oversized names are not echoed. Limits refuse the
+individual operation without a policy close, evicting accepted topics or
+changing another account. Unsupported venues are validated before retaining a
+fallback output; their refusal echoes the attempt's own registration only.
+Early activity journal lines contain socket and queued/refused/applied/dropped
+counts on subsequent activity, with no topic fields. Applying, dropping or
+disposing an early queue returns its entire byte/name budget.
+
+Dispose uses the same socket-local admitted-label holder release as normal
+account teardown. A retained resident must first be rejoined through normal
+proof or valid resume before that socket can dispose it. NX's owning-facade
+dispose sends on its current account socket; late replaced-facade disposal is
+already withheld by the worker. The other-registration DELEGATED holder rules
+remain in force.
 
 ### Connection-local publication interval
 
@@ -1072,8 +1117,9 @@ Each joined connection owns its reply output, so devices sharing one account
 receive their own IDs. Same-engine re-init and resume replace that connection's
 output before the new snapshot; queued frames and detached replies retain their
 captured output. Account-holder broadcasts stamp separately for each recipient.
-Each init refreshes fallback reply provenance after the connection's policy
-checks, even when rebuilding is refused or the venue is unsupported. Native
+Each supported, bounded init refreshes fallback reply provenance after the
+connection's policy checks, even when rebuilding is refused. Unsupported init
+refusals use the attempt's output without retaining fallback provenance. Native
 disposal or join cleanup cannot restore an older registration. Explicit client
 disposal removes it. Typed order receipts select the admitted joined registration's
 output, rather than a later refused init's fallback. Pending verification attempts
