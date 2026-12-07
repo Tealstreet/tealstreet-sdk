@@ -4576,9 +4576,12 @@ are master `eb3c255495d1767d797723d38ca40b13126eb601` and runtime head
 `dfb008a715b82795606f0c2fe0a54d339d4b91ad23b455f48c1272fa0789db2a`
 matches that runtime head. Combined artifact `16032781462` belongs to the same run.
 
-The unchanged `update-wasm-caps.mjs` validates source/run, fingerprints, pinned
-tools, flags, seals and module hashes, then generates the minimum whole-KiB caps
-with the existing 10 KiB reserve. Web and Node sizes/hashes agree for each module:
+The unchanged `update-wasm-caps.mjs` validates family source/run, fingerprints,
+pinned tools, flags and seals, and checks each family's Node module against its
+seal. It reads the web and combined modules without checking their hashes against
+a seal; the combined artifact has no seal and is bound only to the same run.
+It generates the minimum whole-KiB caps with the existing 10 KiB reserve.
+Independent comparison confirms web and Node sizes/hashes agree for each module:
 Hyperliquid `c3dcd55252b4af7dcd97db9385cb8c86bdc3bf0d5b8d622707f9762f1def0b2e`,
 TXFlow `4e209f1b17c354c740275ced8fdb8e05dbd328eeefae438d1ed383f063d375fb`,
 combined `b495fa0759d36e7c4882e19d8268f589e5515493ad107c2e9d985a7775edcdde`.

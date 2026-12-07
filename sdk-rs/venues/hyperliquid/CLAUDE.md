@@ -33,3 +33,7 @@ The frame-fed unknown-entry-link guard runs before either position check.
 Standalone spot uses the finest retained depth tier's own timestamp for amend quotes;
 a fresh coarse tier cannot refresh stale finer evidence. Quote-age checks use calibrated
 venue time at planning, preparation and final claim, preserving raw-time deadlines.
+
+The request-context amend retry control supplies its own fresh quote and a sizing
+reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites out
+of the shared order seed so missing-evidence controls retain their meaning.
