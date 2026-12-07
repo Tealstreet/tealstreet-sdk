@@ -12,6 +12,8 @@ export type {
   CandleOpts,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
+  PositionCloseSkipped,
   CombinedBalance,
   CombinedBalanceOpts,
   CoreApi,

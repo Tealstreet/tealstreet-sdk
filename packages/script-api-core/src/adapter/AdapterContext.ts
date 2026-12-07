@@ -39,6 +39,7 @@ import type {
   AccountInfo,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
@@ -101,10 +102,7 @@ export interface CoreAdapter {
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
   cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<void>;
-  closePosition(
-    opts: Omit<ClosePositionOpts, 'account'>,
-    account: string,
-  ): MaybePromise<{ orderIds: readonly string[] }>;
+  closePosition(opts: Omit<ClosePositionOpts, 'account'>, account: string): MaybePromise<ClosePositionResult>;
   /** `side` names one leg of a hedge-mode position. Hosts whose venue has no
    *  per-side leverage ignore it; dropping it from the contract instead would
    *  silently set the wrong leg on the venues that do. */

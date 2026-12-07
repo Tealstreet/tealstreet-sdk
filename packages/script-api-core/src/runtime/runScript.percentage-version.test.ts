@@ -16,7 +16,7 @@ const fixture = (side: PositionSide) => {
   };
   const store = {
     markets: [market],
-    positions: [{ symbol: market.symbol, side, contracts: 26100, extra: { contractsNative: 261 } }],
+    positions: [{ id: 'position', symbol: market.symbol, side, contracts: 26100, extra: { contractsNative: 261 } }],
     orders: [],
     tickers: [],
   };
@@ -55,9 +55,25 @@ describe.each([PositionSide.Long, PositionSide.Short])('percentage-close script 
     const { run, placeOrder, transpile } = fixture(side);
     const result = await run('1.3.3');
     expect(result.ok).toBe(false);
-    expect(result.error).toBe('script requires CORE v1.4.0; runtime provides v1.3.3');
+    // New close options require the current contract before transpilation or writes.
+    expect(result.error).toBe(`script requires CORE v${CORE_API_VERSION}; runtime provides v1.3.3`);
     expect(placeOrder).not.toHaveBeenCalled();
     expect(transpile).not.toHaveBeenCalled();
+  });
+
+  it('refuses a newly stamped id-targeted script on 1.4.0 before dispatch', async () => {
+    const { run, placeOrder, transpile } = fixture(side);
+    const result = await run('1.4.0', "id: 'position', amount: 130");
+    expect(result.error).toBe(`script requires CORE v${CORE_API_VERSION}; runtime provides v1.4.0`);
+    expect(placeOrder).not.toHaveBeenCalled();
+    expect(transpile).not.toHaveBeenCalled();
+  });
+
+  it('carries id through the runner and proxy without falling back to another position', async () => {
+    const { run, placeOrder } = fixture(side);
+    expect(await run(CORE_API_VERSION, "id: 'absent', amount: 130")).toMatchObject({ ok: true, returnValue: [] });
+    expect(placeOrder).not.toHaveBeenCalled();
+    expect(await run(CORE_API_VERSION, "id: 'position', amount: 130")).toMatchObject({ ok: true, returnValue: ['close'] });
   });
 
   it.each([
