@@ -358,6 +358,7 @@ impl Links {
                 self.pending.remove(&client);
             }
             self.prune_proofs();
+            self.bound_proofs();
         }
     }
     fn prune_proofs(&mut self) {
@@ -393,13 +394,16 @@ impl Links {
             return;
         }
         self.advance(&proof.2);
-        if self.superseded.len() == Self::CAP {
+        self.superseded.push(proof);
+    }
+    fn bound_proofs(&mut self) {
+        // Judge the completed transition, including its new native link.
+        if self.superseded.len() > Self::CAP {
             self.compact_proofs();
-        }
-        if self.superseded.len() < Self::CAP {
-            self.superseded.push(proof);
-        } else {
-            self.pending_incomplete = true;
+            if self.superseded.len() > Self::CAP {
+                self.superseded.truncate(Self::CAP);
+                self.pending_incomplete = true;
+            }
         }
     }
     // Each client's proof must be one directed chain, with no forks or cycles.
@@ -551,10 +555,7 @@ impl Links {
         // Both decoded sets are bounded; judge their complete union before
         // compacting, so a partial incoming chain cannot latch overflow.
         for proof in state.superseded {
-            if !self.superseded.contains(&proof) {
-                self.advance(&proof.2);
-                self.superseded.push(proof);
-            }
+            self.proof(proof);
         }
         let mut pending: HashSet<_> = state.pending.into_iter().collect();
         let mut resolved = Vec::new();
@@ -673,13 +674,7 @@ impl Links {
             self.mark_pending(client);
         }
         self.prune_proofs();
-        if self.superseded.len() > Self::CAP {
-            self.compact_proofs();
-            if self.superseded.len() > Self::CAP {
-                self.superseded.truncate(Self::CAP);
-                self.pending_incomplete = true;
-            }
-        }
+        self.bound_proofs();
     }
 }
 
@@ -1163,6 +1158,7 @@ mod link_state_tests {
                 format!("new-{index}"),
                 format!("tslk{index:032x}s"),
             ));
+            links.bound_proofs();
             links.scope(&format!("tslk{index:032x}s"), Some("ETH-USDT"));
         }
         assert_eq!(links.scopes.len(), Links::CAP);
@@ -1210,6 +1206,43 @@ mod link_state_tests {
                 cascade
                     .detail()
                     .is_some_and(|note| note.contains("may still be open"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_set_of_resolved_clients_can_move_again_without_global_overflow() {
+        let mut links = Links::default();
+        links.import(LinkState {
+            placed: (0..Links::CAP)
+                .map(|index| (format!("new-{index}"), Some(format!("tslk{index:032x}s"))))
+                .collect(),
+            superseded: (0..Links::CAP)
+                .map(|index| {
+                    (
+                        format!("old-{index}"),
+                        format!("new-{index}"),
+                        format!("tslk{index:032x}s"),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+        links.rekey("new-0", "newest-0");
+        assert!(!links.pending_incomplete);
+        assert_eq!(links.superseded.len(), Links::CAP);
+        let mut receiver = Links::default();
+        receiver.import(links.snapshot(&HashMap::new()));
+        assert!(!receiver.pending_incomplete);
+        for index in 0..Links::CAP {
+            let id = if index == 0 {
+                "newest-0".to_owned()
+            } else {
+                format!("new-{index}")
+            };
+            assert_eq!(
+                receiver.native(&format!("tslk{index:032x}s")),
+                Some(id.as_str())
             );
         }
     }
