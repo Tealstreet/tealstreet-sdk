@@ -7,6 +7,275 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 live cascade authority after the Lighter master merge
+
+Source fix `f626131d4b3db8192b4cfb29313c4362fdb126ca` then plain-merged
+master `6b44b2da202b1a2139fe465f61741036abb7afb5` (#4134 Lighter F1Q)
+without conflicts at `e86021e3a35c6a3ca14898ec1aa61e00faaff40b`, tree
+`10cb9c4ae0429525a9da2b1e677d70a02f77c55f`. Fresh canonical web and Node
+builds on that actual composed tree measure BingX 2,529,898 bytes, SHA256
+`e16384550c14b02f9b0f93063d22a29ec2b4647fe60ac1ecb2e8c3f5ef0561d7`,
+and combined 19,130,056 bytes, SHA256
+`59311b496ff86e5adb74284c3283f6079a563bf408eda3499665d91462dd72da`.
+The input fingerprint is
+`83e073ca819d2f663fbf4e2dc04f77bca6f1547717958fe77dd97f24266c55cb`.
+These retained local canonical measurements are not CI seals.
+
+The unchanged updater generates BingX 2,540,544 bytes (10,646 reserve),
+and combined 19,140,608 bytes (10,552 reserve), each +1 KiB versus the
+preceding proposal. Relative to current master this is +19 KiB BingX and
++23 KiB combined. AsterDEX 2,563,072 and Bitget 3,125,248 remain unchanged.
+Both modules fit the preceding ceilings too; generation restores the normal
+rounded 10 KiB reserve without manually merging or hand-editing cap numbers.
+
+The shipped order-safety bytes preserve capacity-bound leg conflicts, resolve
+confirmed pending IDs before admitting new ones, and retain authoritative
+bracket client IDs after ordinary link-row aging without overriding explicit
+unknown lineage. Live entry/leg authority is rechecked after cancellation and
+read replies and at final HTTP release/re-sign before leg DELETE. A confirmed
+status-restricted plain-order replacement retains its accepted result while
+its later cancellation remains conservative about lost lineage. These bounded
+fixes introduce no new transported identities or supersession protocol.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and two canonical `-Oz` passes per
+target were used, one Cargo process at `-j2`. The unchanged generator APIs
+consume the retained modules and preserve master's other family caps.
+Fresh dual exact-head CLEARs and successful family and both executed combined
+gates remain required; prior-head reviews do not carry through these fixes.
+
+## 2026-12-07 — #4130 complete imports and separated pending overflow
+
+Final safety source `afe234b99097888a01827b4684aef052dc069b78`, tree
+`cc28f8cc2b2356892f7b9c8b4be207d734e7615f`, retains the prior plain merge
+of master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`. Fresh canonical
+web and Node builds measure BingX 2,528,363 bytes, SHA256
+`05356b7fea60ddf2041ba1d69842c1d12653fa31c7ade5a96f985d57f23de36c`,
+and combined 19,128,484 bytes, SHA256
+`b2c7a8480e28a0977dde998fdcf4862bc6eade6b6b295649c1cb95494337c36a`.
+The input fingerprint is
+`68547d8a6e28a6fbefe049d008519154f751e2b6522ec8cd15f7aeb98e5639d6`.
+These are retained local canonical measurements, not CI seals.
+
+The unchanged updater measures these modules and generates BingX 2,539,520
+bytes (11,157 reserve) and combined 19,139,584 bytes (11,100 reserve).
+Both increase by 2 KiB versus the preceding proposal below, or +18 KiB BingX
+and +22 KiB combined versus current master. AsterDEX 2,563,072 and Bitget
+3,125,248 remain unchanged. Both measured modules also fit the preceding caps;
+the generator restores the rounded 10 KiB reserve, without hand-editing caps.
+
+The additional shipped order-safety code resolves pending only after the full
+incoming placement set has merged, clears local pending only on genuinely new
+unambiguous native confirmation, and distinguishes lineage loss from pending
+overflow. Exact retained legs still cascade under lineage-only uncertainty;
+explicit pending or pending overflow never permits a leg DELETE. Global lost
+lineage remains conservative for aged restricted replacements with plain client
+IDs, while the chosen entry cancellation still proceeds with its Applied result.
+VENUE_STATE version 5 carries the overflow bit; versions 1–4 or missing evidence
+remain pending unknown. No new identities or supersession were introduced.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
+## 2026-12-07 — #4130 bounded uncertainty after the master-only budget split
+
+The master-only reserve was split into #4135 and merged separately. This
+BingX fix then plain-merged master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`
+at `800999c62808d60461dd1c0bb0562b33238078bb`, with first parent
+`0f7c4c0b56f91d64dadf791dd1a11b4fac217961` and tree
+`2e7fcdadd60fe4a95042b23263220d0e276648dd`. Both histories were preserved;
+the unchanged generator reconciled both parent cap files before measurement.
+
+Fresh canonical builds of that actual merged tree measured both BingX targets
+at 2,527,060 bytes, SHA256
+`e4bb3d9e29c5b694ba21f6e52df3015a21f1be942ea861178a2deff8490a6822`,
+and both combined targets at 19,127,137 bytes, SHA256
+`50bb245ce1db58ad6536aa8ce866d8bfc6d9904cd044ba2b77053eace0df74cb`.
+The build-input fingerprint is
+`bbe676965c12786647e1778457836d9b065cc80ef687108339dcaf27ab584747`.
+These are local canonical measurements, not CI seals.
+
+The unchanged updater's `measureCombinedArtifact`, `planWasmCaps` and
+`serializeWasmCaps` generate BingX 2,537,472 bytes with 10,412 bytes reserve,
+and combined 19,137,536 bytes with 10,399 bytes reserve. Relative to the new
+master, this is +16 KiB BingX and +20 KiB combined. AsterDEX 2,563,072 and
+Bitget 3,125,248 remain exactly master's values; the earlier proposals below
+are historical, not additional increases in this revision.
+
+The shipped safety code retains unknown lineage when bounded tables overflow
+or age out, preserves sent unresolved legs after command retirement, captures
+row-derived replacement identity before dispatch, and fences placements that
+overlap a symbol probe. Both pending lists and native link lists remain bounded
+to 768 rows, with sticky incomplete evidence instead of a false settled result.
+Explicit leg supersession and market-scoped pending evidence remain fail-closed
+follow-ups in TEAL-374; no leg DELETE is inferred from either missing proof.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
+## 2026-12-07 — #4130 after the independent-write cleanup merge
+
+The maintainer requested a plain merge of master after #4127 (TEAL-362)
+landed its engine-owned independent cascade cleanup and Bitget reserve.
+Merge `fb4a40714a5e7ff3ba33f7676c0e82ddae37c863` has parents
+`8544f088e6166c5d6ce1ff23702cf138f9dcce92` and master
+`15391641549df17240eb2093a4981a66abffc809`, tree
+`e9d084763999a2c145fef52a5e10300dbb9bfa94`. Both cap-history entries were
+preserved; the caps conflict was resolved by the unchanged generator's
+`planWasmCaps` with both parent files, not by choosing numeric literals.
+Master's Bitget cap remains 3,125,248 bytes.
+
+Fresh canonical BingX, AsterDEX and combined builds ran on that actual merged
+tree, with build-input fingerprint
+`e96397de6e0c54114666edf3273ae62352a7e9a7cca3be4d0cdebf647ae53ed8`.
+Both optimized targets measured identically in each build:
+
+| module | measured B | SHA256 | generated cap B | reserve B |
+| --- | ---: | --- | ---: | ---: |
+| BingX | 2,525,239 | `057a1daa088c963c71704a69c1199e2b1109c0fb7fda1ac593b911b3e2a960d5` | 2,536,448 | 11,209 |
+| AsterDEX | 2,552,186 | `a95c9e8fa6ee22c2fbdaea8f5442b38a1edf31723dd0ca3952a32a66170262a0` | 2,563,072 | 10,886 |
+| combined | 19,119,611 | `72b1895e41f575989fabdebe3cbcaef706ac6107841602481a9eccd0a920eefe` | 19,130,368 | 10,757 |
+
+These are local canonical measurements, not CI seals. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated the
+ceilings from the retained modules, keeping the 10 KiB rounded reserve and
+never lowering a parent cap. Relative to master, this raises BingX by 15 KiB,
+AsterDEX by 5 KiB and combined by 17 KiB. The bytes compose shipped BingX
+TP/SL identity, racing-fill fences and retained protection evidence (#4130)
+with independent sibling cleanup after failed leg cancellation (#4127),
+Bybit protective-amend refusal (#4131) and AsterDEX V3 clock recovery (#4132).
+Unknown writes are never retried.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and the canonical two `-Oz` passes per
+target were used, with one Cargo process at `-j2`. No runtime fix, optimizer
+setting, census or inventory allowance was added during this merge. Fresh
+exact-head independent CLEARs and executed successful family/combined gates
+remain required; earlier-head CLEARs are not carried through the conflict.
+
+## 2026-12-07 — #4130 repairs the composed AsterDEX family ceiling
+
+Master's composition of #4132 V3 clock recovery with #4131 exceeded the
+AsterDEX family ceiling by 383 bytes. The maintainer approved folding its
+generated reserve into #4130, without changing runtime code or build flags.
+PR run [47718954625](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47718954625),
+artifact `16016703446` (`wasm-family-asterdex`), sealed source
+`0e4940f2b0d1a0516b25a6b1b430d67df5dddaa0`, measured both optimized targets
+at 2,542,975 bytes, SHA256
+`029e95c1b20f3022b9304327f70d6281bdb570842a407cfc50296f03e83b18b0`.
+That CI merge has the exact tree of PR head
+`54aaeec67d15e13782ed02b24d1475b472f87a09`, including both earlier PRs;
+its sealed build-input fingerprint is
+`a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+
+The unchanged `update-wasm-caps.mjs` CLI validated the seal, source/run,
+fingerprint, pinned tools and flags, then generated an AsterDEX cap of
+2,553,856 bytes: `ceil((2,542,975 + 10,240) / 1024) * 1024`, an 11 KiB
+increase from 2,542,592 with 10,881 bytes reserve. This restores room for
+shipped V3 clock recovery and its composition with Bybit protective-amend
+refusal, not a diagnostic or optimizer allowance.
+
+The retained canonical combined modules were remeasured at 19,071,190 bytes,
+SHA256 `1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+Replanning from them preserves the 19,082,240-byte combined cap and 11,050-byte
+reserve. Every other family cap is unchanged by this addition. Fresh exact-head
+independent CLEARs and executed successful family/combined gates remain required.
+
+## 2026-12-06 — #4130 after the Bybit and AsterDEX merges
+
+The final merge order is #4131, #4132, then #4130. The maintainer approved a
+generated combined reserve measured with all three changes: shipped BingX TP/SL
+identity, racing-fill cascade fences and protection-state retention (#4130),
+Bybit protective-amend refusal (#4131), and AsterDEX V3 nonce/clock recovery
+without replaying uncertain writes (#4132).
+
+A canonical local build at the actual clean master merge
+`148ca845fb28442d2a815d8975ba2d47e39f0b9e`, atop master
+`fefebe10d9edbf7b5f242dba42b041ab6a972e54`, measured both optimized combined
+targets at 19,071,190 bytes, SHA256
+`1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+The measured tree is `ebd027b9c60400cec5897c278bcfa1ccb663e472`, build-input
+fingerprint `a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+This is local canonical evidence, not a CI seal. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,082,240 bytes: `ceil((19,071,190 + 10,240) / 1024) * 1024`, restoring
+11,050 bytes reserve. This adds 4 KiB to the earlier proposed combined cap,
+17 KiB in total above master's 19,064,832-byte cap.
+
+The same source's BingX family measures both targets at 2,518,498 bytes,
+SHA256 `bf7cdb8f9d5731059aceb8026ad7a4a19b599908a357fa487782d3086e8f9a01`,
+within the unchanged 2,523,136-byte family cap by 4,638 bytes. Rust 1.99.0,
+wasm-bindgen 0.2.129, Binaryen 132, required optimization, empty Rust flags,
+unchanged profiles and the canonical script's two `-Oz` passes were used for
+both builds. No family cap, optimizer setting or inventory allowance changed
+in this reserve commit. Final-head independent CLEARs and actually executed
+successful family/combined CI gates remain required.
+
+## 2026-12-06 — #4130/#4131 composed order-safety reserve
+
+The maintainer approved restoring the combined reserve for shipped order-safety
+bytes: BingX TP/SL identity (#4130) and Bybit protective-amend refusal (#4131).
+A canonical local combined build measured optimized web and Node modules at
+19,067,646 bytes, both SHA256
+`9e740575eef5324ae2a3d11e1d74fc9ca5daff9b6a3eef31ab9a8efdf4aae965`.
+This is a local composed measurement, not a CI-sealed artifact. Its source is
+the clean automatic merge of #4130
+`9af1d378ebf33907a1f4029261f3539901e5bf8b` and #4131
+`d8dc063f5b6d1a115372c1a34d67f48499e67505`, over master
+`0a03b62415e719c1ab299cf879adec537ca31bae`, with tree
+`ed3e81a2147f8f264af3c9463a22df41d5827e69`. The temporary no-commit merge was
+removed after retaining the measured packages; #4131's source and family-cap
+change are not included in #4130.
+
+The build ran `SAFE_CEX_WASM_OPT=required CARGO_BUILD_JOBS=2 bash
+sdk-rs/harness/build.sh` with pinned Rust 1.99.0, wasm-bindgen 0.2.129 and
+Binaryen 132 on PATH. Rust flags were empty, profiles unchanged, and the script's
+two `-Oz` passes ran for each target. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,078,144 bytes from this measurement: `ceil((19,067,646 + 10,240) / 1024) *
+1024`, a 13 KiB increase from 19,064,832 with 10,498 bytes reserve. Other family
+ceilings are unchanged by this combined-cap commit.
+
+The attempted bounded pair-comparison validator measured 19,065,112 bytes in
+CI, 52 bytes larger than the original hash-set validator's 19,065,060 bytes;
+that experiment was reverted before this composed build.
+
+The initial plan had #4130 landing first, but #4131 landed first at master
+`c80482b206b614d7344889b0078ea14990141da3`. A clean plain master merge into
+#4130 produced `42316b72086007a775197327462f4c6b886feedd`, tree
+`38909ecc86118065d79ccc0c532e937a44d6a226`, build-input fingerprint
+`015ea88d784d45f1144bcf2337363e4bd5c0c25d2937c94126207ae4fc580bd4`.
+The same canonical build was rerun on that actual merged head: both targets
+again measured 19,067,646 bytes with the identical SHA256 above. Re-running
+the unchanged generator API retained the 19,078,144-byte combined ceiling
+and 10,498-byte reserve. This second measurement is also local, not a CI seal.
+#4130 now lands second; no linear size-composition assumption was used.
+Fresh exact-head independent CLEARs, both actually executed successful
+combined-consumer jobs and final-head size checks remain merge gates.
+
+## 2026-12-06 — #4130 BingX native bracket identity and protection certainty
+
+CI [47709642399](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47709642399),
+artifact `16012399647` (`wasm-family-bingx`), sealed merge source
+`f6a333fab79c00ed91fa1758fed398aaacc960f4` for PR head
+`35bdd31d57bc10357318c426054c6a724e2ca221`, measured optimized web and Node
+modules at 2,512,272 bytes (Node SHA256
+`d8a7e174bc48099d40bdbd16326133d3debb69782318b720a035a94509f263d6`).
+`update-wasm-caps.mjs` validated the seal, source/run, pinned tools/flags and
+unchanged build-input fingerprint, then generated a BingX cap of 2,523,136
+bytes: measured size plus 10 KiB, rounded up to KiB, a 16 KiB cap increase
+with 10,864 bytes reserve. Native entry/leg ID transport, pending-leg tracking
+and conservative protection-evidence validation execute in the shipped order
+path; removing or gating them would restore the EYJ/F06/DZG safety failures.
+The combined ceiling remains 19,064,832 bytes; other families and build flags
+are unchanged. New-head executed combined consumers and size checks remain
+required before merge.
 ## 2026-12-07 — master-only composed safety reserve
 
 The maintainer requested a budget-only unblock separate from the unmerged

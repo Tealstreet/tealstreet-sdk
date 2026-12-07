@@ -1984,9 +1984,17 @@ impl Account {
             return;
         }
         self.bump_orders(cx.store);
-        self.protection_evidence
-            .entry(id.to_owned())
-            .or_insert(false);
+        if !native.complete_metadata()
+            || native.quantity.is_none_or(|quantity| quantity <= 0.0)
+            || native.filled.is_none_or(|filled| {
+                filled < 0.0 || native.quantity.is_some_and(|quantity| filled > quantity)
+            })
+            || (native.kind == "LIMIT" && native.price <= 0.0)
+        {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
+        }
         if native_protection(&native) {
             self.protection_evidence.insert(id.to_owned(), true);
             if let Some(parent) = native
@@ -2054,13 +2062,18 @@ impl Account {
                 native.price
             };
             let Ok(progress) = ObservedProgress::new(previous, native.filled) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
             let Ok(prepared) = progress.prepare_capped(last, price) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
             // Financial rejection consumes no fill identity, quantity or terminal state.
-            // Protection evidence has already invalidated earlier snapshots.
             if let Some(identity) = identity {
                 self.first_execution(identity);
             }
@@ -2097,6 +2110,9 @@ impl Account {
             self.covered_history.insert(id.to_owned());
         }
         let Some(mut order) = map_order(&native, cx) else {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
             return;
         };
         order.filled = effective_filled.max(cx.store.order(id).map_or(0.0, |order| order.filled));

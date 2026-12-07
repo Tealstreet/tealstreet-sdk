@@ -10,5 +10,17 @@ Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP
 LIMIT/MARKET only, so legs are found by the order ID placed with, else by the symbol's open
 orders (ET2). Link and failure rules: `sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
 
+VENUE_STATE v5 carries native placement links and pending linked legs across engine
+handoffs (EYJ); accepted entry price replacements keep their link only with
+`ONLY_NEW`/`ONLY_PENDING`. Unrestricted replacements retain unknown lineage across
+refresh/handoff and only probe/name possible legs, never cascade them. Complete stream
+omissions preserve REST-confirmed attachment absence (F06/DZG), while incomplete or
+invalid evidence still requires a fresh open-orders read. Omission carry is only for
+LIMIT/MARKET without exact native replacement provenance; zero-price LIMIT fences.
+Imports never evict local links and retain pending placements across omitted frames;
+an empty probe cannot settle pending placement. See the README amendment section.
+Exact native leg IDs still cascade under lost-lineage uncertainty, but never
+override explicit pending legs or the transported pending-overflow bit.
+
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

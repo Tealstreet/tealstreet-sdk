@@ -108,6 +108,11 @@ impl Venue for TestVenue {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, text: &str) {
+        if let Some(state) = text.strip_prefix("venue-state:") {
+            let state: Vec<u8> = serde_json::from_str(state).unwrap();
+            assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
         let sources = [
             StopTriggerType::LastPrice,
@@ -311,6 +316,15 @@ impl Harness {
         original: Option<trading::protection::Original>,
         band: Option<trading::PriceBand>,
     ) -> Self {
+        Self::with_trading(initial, status, original, band, Trading::default())
+    }
+    fn with_trading(
+        initial: Option<(Order, &str)>,
+        status: &str,
+        original: Option<trading::protection::Original>,
+        band: Option<trading::PriceBand>,
+        trading: Trading,
+    ) -> Self {
         let (local, identities) =
             safe_cex_crypto::signer::LocalSigner::from_setup(safe_cex_crypto::signer::LocalSetup {
                 primary: Some(safe_cex_crypto::signer::LocalIdentity {
@@ -322,7 +336,7 @@ impl Harness {
             })
             .unwrap();
         let mut engine = safe_cex_engine::test_support::seeded_engine(TestVenue {
-            trading: Trading::default(),
+            trading,
             initial: initial.map(|(o, k)| (o, k.into(), status.into())),
             acknowledgements: Vec::new(),
             admitted_entries: 0,

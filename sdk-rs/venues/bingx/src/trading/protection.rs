@@ -302,6 +302,24 @@ impl Trading {
             .get(&request.command)
             .filter(|r| r.plan.owner() == request.plan.owner())
             .map(|r| &r.job);
+        if let Call::Cancel {
+            ids,
+            link: Some(cascade::Link::Leg(index, kind)),
+            ..
+        } = &request.call
+        {
+            let facts =
+                cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
+            let confirmed = ids.len() == 1
+                && job
+                    .and_then(|job| job.cascade.as_ref())
+                    .is_some_and(|cascade| cascade.confirms_leg(*index, *kind, &ids[0], &facts));
+            if !confirmed {
+                return Err(not_sent(
+                    "BingX protection changed; pending leg cancel not sent. Check your open orders.",
+                ));
+            }
+        }
         if job
             .filter(|job| !job.cancelled)
             .and_then(|job| job.amend_source.as_ref())

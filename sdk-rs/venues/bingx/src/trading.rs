@@ -697,6 +697,17 @@ impl Trading {
         attached: Option<bool>,
         native_status: &str,
     ) {
+        let attached = attached.or_else(|| {
+            self.observed.get(&order.id).and_then(|known| {
+                (matches!(native_kind, "LIMIT" | "MARKET")
+                    && known.native_kind == native_kind
+                    && known.position_side == position_side
+                    && known.original.is_none()
+                    && !self.unconfirmed_protection.contains(&order.id))
+                .then_some(known.attached)
+                .flatten()
+            })
+        });
         if let Some(parent) = order.parent_id.as_ref() {
             self.observe_protection_evidence(parent.clone(), true);
         }
@@ -907,6 +918,13 @@ impl Trading {
         };
         if let Some((plan, next)) = admitted {
             on_entry(cx);
+            for step in &job.steps {
+                if let Call::Replace { old_id } = &step.call
+                    && let Some(order) = cx.store.order(old_id)
+                {
+                    self.links.retain_entry(order);
+                }
+            }
             if job.replaces_cancelled.is_some()
                 && let Some(guard) = &job.guard
             {
@@ -1279,15 +1297,17 @@ impl Trading {
             .filter_map(|(command, run)| retired.matches_plan(&run.plan).then_some(*command))
             .collect::<Vec<_>>();
         for command in commands {
-            if let Some(run) = self.jobs.remove(&command)
-                && run.job.amend_source_terminal
-                && let Some(source) = run.job.amend_source
-                && !self
-                    .jobs
-                    .values()
-                    .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
-            {
-                self.unconfirmed_protection.remove(&source);
+            if let Some(run) = self.jobs.remove(&command) {
+                self.links.retired(&run);
+                if run.job.amend_source_terminal
+                    && let Some(source) = run.job.amend_source
+                    && !self
+                        .jobs
+                        .values()
+                        .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
+                {
+                    self.unconfirmed_protection.remove(&source);
+                }
             }
             self.retired_settings.push(command);
         }
@@ -1765,6 +1785,14 @@ impl Trading {
                 && let Some(guard) = &run.job.guard
             {
                 self.links.rekey(&guard.order.id, id);
+            }
+        }
+        if let (Call::Replace { old_id }, Ok([id])) = (&request.call, result.as_deref()) {
+            let restriction = request.params.text_value("cancelRestrictions");
+            let restricted = restriction == Some("ONLY_NEW") || restriction == Some("ONLY_PENDING");
+            if self.links.replace(old_id, id, restricted) {
+                self.unconfirmed_protection.insert(id.clone());
+                run.job.attachment_unconfirmed = true;
             }
         }
         match result {
@@ -2267,7 +2295,7 @@ impl Trading {
         }
         if price.is_some() && (meta.attached.is_none() || self.unconfirmed_protection.contains(id))
         {
-            return Err("BingX order protection is unconfirmed; refresh open orders before changing its price".into());
+            return Err("BingX order protection is unconfirmed; refresh open orders, then retry changing its price".into());
         }
         if matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if amount.is_some() {

@@ -183,6 +183,14 @@ impl Journals {
         })
     }
 
+    pub(super) fn unresolved_clients(&self) -> impl Iterator<Item = String> {
+        self.plan.outcomes().into_iter().filter_map(|row| {
+            matches!(row.result, ElementResult::Unknown { .. })
+                .then_some(row.element.client_order_id)
+                .flatten()
+        })
+    }
+
     /// Some call was sent and its outcome isn't proven yet.
     pub(super) fn any_unresolved(&self) -> bool {
         self.plan
