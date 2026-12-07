@@ -749,6 +749,17 @@ impl KrakenSpot {
                 // An ambiguous write response cannot prove a signature refusal.
                 // Reads retain their bounded signature retry policy.
                 let is_trade = matches!(request.kind, Kind::Trade(_));
+                let definitive = response.status != 408
+                    && response.status < 500
+                    && (response.status != 429 || !is_trade)
+                    && (!is_trade || error.outcome == Some(safe_cex_engine::Outcome::Rejected));
+                if !is_trade && definitive {
+                    if e.contains("EAPI:Invalid key") || e.contains("EAPI:Invalid signature") {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
+                    } else if e.contains("EGeneral:Permission denied") {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthPermission);
+                    }
+                }
                 if !is_trade && error.kind == Some(safe_cex_engine::ErrorKind::AuthPermission) {
                     let permission = match &request.kind {
                         Kind::Balance { .. } => "Funds permissions - Query",
@@ -762,10 +773,6 @@ impl KrakenSpot {
                         error.message
                     );
                 }
-                let definitive = response.status != 408
-                    && response.status < 500
-                    && (response.status != 429 || !is_trade)
-                    && (!is_trade || error.outcome == Some(safe_cex_engine::Outcome::Rejected));
                 let signature_refused = definitive
                     && if is_trade {
                         error.venue_code.as_deref() == Some("EAPI:Invalid signature")

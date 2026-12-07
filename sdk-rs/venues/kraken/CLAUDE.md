@@ -3,6 +3,8 @@
 Spot auth refusals retain their typed `VenueError` through `auth.rejected`,
 startup failure and `request.failed`. Permission refusals remain `authPermission`;
 invalid keys or exhausted signature refusals retain `authInvalid`.
+Definitive read refusals use the native auth codes ahead of HTTP classification;
+invalid keys or signatures take precedence over permission denial in mixed replies.
 
 Permission guidance names only the closed private read path and its documented
 Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs

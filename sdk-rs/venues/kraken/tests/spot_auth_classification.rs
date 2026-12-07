@@ -4,16 +4,22 @@ use safe_cex_engine::{Action, ErrorKind, Event, Notice, Response};
 use spot_support::*;
 
 fn refused_read(path: &str, status: u16, native: &str) -> Vec<Action> {
+    refused_read_codes(path, status, &[native], 1)
+}
+
+fn refused_read_codes(path: &str, status: u16, codes: &[&str], sends: usize) -> Vec<Action> {
     let mut engine = safe_cex_engine::test_support::seeded_engine(
         safe_cex_venue_kraken::KrakenSpot::new(options()),
     );
     engine.start(NOW);
-    for _ in 0..12 {
+    let mut seen = 0;
+    'poll: for _ in 0..12 {
         let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW);
         for action in actions {
             match action {
                 Action::Http(request) if request.url.ends_with(path) => {
-                    let body = format!(r#"{{"error":["{native}"]}}"#);
+                    seen += 1;
+                    let body = serde_json::json!({"error": codes}).to_string();
                     engine.handle(
                         NOW,
                         Event::HttpResponse {
@@ -25,7 +31,10 @@ fn refused_read(path: &str, status: u16, native: &str) -> Vec<Action> {
                             },
                         },
                     );
-                    return engine.drain_plain().collect();
+                    if seen == sends {
+                        return engine.drain_plain().collect();
+                    }
+                    continue 'poll;
                 }
                 Action::Http(request) => {
                     let body = if request.url.ends_with("AssetPairs") {
@@ -88,7 +97,7 @@ fn permission_refusals_preserve_the_kind_and_closed_read_guidance() {
         ),
         ("/0/private/GetWebSocketsToken", "WebSocket interface - On"),
     ] {
-        for status in [200, 403] {
+        for status in [200, 400, 401, 403] {
             let actions = refused_read(path, status, "EGeneral:Permission denied");
             error_events(&actions, "authPermission", "EGeneral:Permission denied");
             for action in &actions {
@@ -118,11 +127,42 @@ fn permission_refusals_preserve_the_kind_and_closed_read_guidance() {
 
 #[test]
 fn invalid_keys_remain_distinct_from_missing_read_permissions() {
-    let actions = refused_read("/0/private/Balance", 200, "EAPI:Invalid key");
-    error_events(&actions, "authInvalid", "EAPI:Invalid key");
-    assert!(actions.iter().any(|action| matches!(
-        action,
-        Action::Notice(Notice::StartupFailed { error, .. })
-            if error.kind == Some(ErrorKind::AuthInvalid)
-    )));
+    for status in [200, 400, 401, 403] {
+        let actions = refused_read("/0/private/Balance", status, "EAPI:Invalid key");
+        error_events(&actions, "authInvalid", "EAPI:Invalid key");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::StartupFailed { error, .. })
+                if error.kind == Some(ErrorKind::AuthInvalid)
+        )));
+        assert!(actions.iter().all(|action| !matches!(
+            action,
+            Action::Notice(Notice::Event(event))
+                if event.message.contains("requires Kraken API permission")
+        )));
+    }
+}
+
+#[test]
+fn exhausted_signatures_take_precedence_over_permission_in_either_code_order() {
+    for codes in [
+        vec!["EAPI:Invalid signature"],
+        vec!["EAPI:Invalid signature", "EGeneral:Permission denied"],
+        vec!["EGeneral:Permission denied", "EAPI:Invalid signature"],
+    ] {
+        for status in [200, 400, 401, 403] {
+            let actions = refused_read_codes("/0/private/Balance", status, &codes, 2);
+            error_events(&actions, "authInvalid", "EAPI:Invalid signature");
+            assert!(actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::StartupFailed { error, .. })
+                    if error.kind == Some(ErrorKind::AuthInvalid)
+            )));
+            assert!(actions.iter().all(|action| !matches!(
+                action,
+                Action::Notice(Notice::Event(event))
+                    if event.message.contains("requires Kraken API permission")
+            )));
+        }
+    }
 }
