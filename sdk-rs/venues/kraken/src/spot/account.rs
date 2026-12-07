@@ -754,7 +754,10 @@ impl KrakenSpot {
                     && (response.status != 429 || !is_trade)
                     && (!is_trade || error.outcome == Some(safe_cex_engine::Outcome::Rejected));
                 if !is_trade && definitive {
-                    if e.contains("EAPI:Invalid key") || e.contains("EAPI:Invalid signature") {
+                    if e.contains("EAPI:Invalid key")
+                        || e.contains("EAPI:Invalid signature")
+                        || e.contains("EAPI:Invalid nonce")
+                    {
                         error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
                     } else if e.contains("EGeneral:Permission denied") {
                         error = error.kind(safe_cex_engine::ErrorKind::AuthPermission);

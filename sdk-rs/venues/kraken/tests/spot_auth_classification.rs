@@ -144,6 +144,49 @@ fn invalid_keys_remain_distinct_from_missing_read_permissions() {
 }
 
 #[test]
+fn nonce_refusals_do_not_become_permission_guidance_or_terminal_credential_refusals() {
+    for path in [
+        "/0/private/Balance",
+        "/0/private/OpenOrders",
+        "/0/private/GetWebSocketsToken",
+    ] {
+        for status in [200, 400, 401, 403] {
+            let actions = refused_read(path, status, "EAPI:Invalid nonce");
+            let event = actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::Event(event)) if event.code == "request.failed" => {
+                        Some(event)
+                    }
+                    _ => None,
+                })
+                .expect("nonce refusal retains its read failure");
+            assert!(event.message.contains("EAPI:Invalid nonce"));
+            assert!(!event.message.contains("requires Kraken API permission"));
+            assert!(
+                event
+                    .fields
+                    .iter()
+                    .any(|(name, value)| *name == "kind" && value.as_str() == Some("authInvalid")),
+                "HTTP {status}"
+            );
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::Deactivate | Notice::StartupFailed { .. })
+            )));
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::Event(event)) if event.code == "auth.rejected"
+            )));
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                Action::Http(request) if request.url.ends_with(path)
+            )));
+        }
+    }
+}
+
+#[test]
 fn exhausted_signatures_take_precedence_over_permission_in_either_code_order() {
     for codes in [
         vec!["EAPI:Invalid signature"],
