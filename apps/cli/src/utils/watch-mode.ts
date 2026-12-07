@@ -9,6 +9,8 @@
  * - Scrolling a frame taller than the terminal (the alt screen has no scrollback)
  * - Cleanup and readline restoration
  */
+import wrapAnsi from 'wrap-ansi';
+
 import { terminalText } from '../console-glyphs';
 import { resumeFooter, suspendFooter } from '../footer';
 import { suspendStatusLine, resumeStatusLine } from '../status-line';
@@ -41,19 +43,13 @@ const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home'
   '\x1b[4~': 'end',
 };
 
-const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
-
 // One key per token: a CSI/SS3 escape sequence or a single byte. A mouse-wheel
 // notch, or auto-repeat while a frame renders, arrives as several keys in one chunk.
 const KEY_TOKEN_RE = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]/g;
 
-/** Terminal rows a logical line occupies once wrapped at `cols` (at least 1). */
-const visualRows = (line: string, cols: number): number =>
-  Math.max(1, Math.ceil(line.replace(ANSI_RE, '').length / Math.max(1, cols)));
-
 /**
  * The visible part of `content` for a `rows` x `cols` screen, scrolled to
- * `offset` lines (pure, exported for tests). When everything fits it is returned
+ * `offset` wrapped rows (pure, exported for tests). When everything fits it is returned
  * unchanged with offset 0. Otherwise one row is kept for a dimmed hint naming
  * the visible line range and the scroll keys, and `offset` is clamped so the
  * last line can be reached but never scrolled past.
@@ -64,22 +60,23 @@ export function viewportFrame(
   cols: number,
   offset: number,
 ): { frame: string; offset: number; overflow: boolean } {
-  const lines = content.replace(/\n+$/, '').split('\n');
-  const heights = lines.map((line) => visualRows(line, cols));
-  const total = heights.reduce((sum, h) => sum + h, 0);
-  if (total <= rows || rows < 2) return { frame: lines.join('\n'), offset: 0, overflow: false };
-  const body = rows - 1;
-  // Smallest offset from which the remaining lines fit the body: scrolling
-  // further would only leave blank rows.
-  let maxOffset = lines.length;
-  for (let used = 0; maxOffset > 0 && used + heights[maxOffset - 1] <= body; maxOffset--) {
-    used += heights[maxOffset - 1];
+  const width = Math.max(1, cols);
+  const height = Math.max(1, rows);
+  const text = content.replace(/\n+$/, '');
+  // Slice physical rows so even one oversized line can be paged; wrapping also
+  // carries ANSI styles across slices and counts wide/combining characters.
+  const wrap = (value: string) => wrapAnsi(value, width, { hard: true, wordWrap: false, trim: false });
+  const lines = wrap(text).split('\n');
+  if (lines.length <= height) return { frame: text, offset: 0, overflow: false };
+  const body = height > 1 ? height - 1 : 1;
+  const start = Math.min(Math.max(0, offset), lines.length - body);
+  const end = start + body;
+  const visible = lines.slice(start, end);
+  if (height > 1) {
+    const hint = `-- lines ${start + 1}-${end} of ${lines.length}  Up/Down PgUp/PgDn Home/End --`;
+    visible.push(`\x1b[2m${wrap(hint).split('\n')[0]}\x1b[0m`);
   }
-  const start = Math.min(Math.max(0, offset), Math.min(maxOffset, lines.length - 1));
-  let end = start;
-  for (let used = 0; end < lines.length && used + heights[end] <= body; end++) used += heights[end];
-  const hint = `\x1b[2m-- lines ${start + 1}-${end} of ${lines.length}  Up/Down PgUp/PgDn Home/End --\x1b[0m`;
-  return { frame: [...lines.slice(start, Math.max(end, start + 1)), hint].join('\n'), offset: start, overflow: true };
+  return { frame: visible.join('\n'), offset: start, overflow: true };
 }
 
 /**
@@ -339,7 +336,7 @@ export class WatchMode {
     this.render(this.lastContent);
   }
 
-  /** Current scroll offset in lines (for tests). */
+  /** Current scroll offset in wrapped rows (for tests). */
   get offset(): number {
     return this.scrollOffset;
   }

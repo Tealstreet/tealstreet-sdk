@@ -69,23 +69,20 @@ import {
   getActiveChasers,
   formatSpotTable,
   formatMultiAccountSpotTable,
-  GREEN,
-  RED,
-  YELLOW,
-  CYAN,
   RESET,
   DIM,
   CLEAR_LINE,
   twapTaskParamsToOptions,
 } from '../../../packages/cli-core/src/commands/trading';
 
+import { WatchMessages, type WatchMessageType } from './watch-messages';
 import { WatchMode, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN, CURSOR_HOME } from './utils/watch-mode';
 import { registerRecordCommands, registerExportImportCommands } from './commands';
 
 import { OrderSide, type Candle, type Timeframe, type Market } from '../../../packages/safe-cex/src/types';
 import type { Exchange } from '../../../packages/safe-cex/src/exchanges/base';
 import { loadConfig, saveConfig, getAccount } from './config';
-import { G } from './console-glyphs';
+import { G, terminalText } from './console-glyphs';
 // TWAP support for taskAction handling
 // TWAP support for taskAction handling
 import { commandRegistry } from '../../../packages/cli-core/src/commands/CommandRegistry';
@@ -238,46 +235,14 @@ function checkInteractiveMode(): string | null {
   return null;
 }
 
-// Watch mode message buffer - captures errors/warnings during watch modes
-interface WatchMessage {
-  type: 'error' | 'warning' | 'info' | 'fill';
-  message: string;
-  timestamp: number;
-}
-const watchMessageBuffer: WatchMessage[] = [];
-const MAX_WATCH_MESSAGES = 5;
-const WATCH_MESSAGE_TTL = 10000; // 10 seconds
+const watchMessages = new WatchMessages();
 
-function addWatchMessage(type: WatchMessage['type'], message: string): void {
-  watchMessageBuffer.push({ type, message, timestamp: Date.now() });
-  // Keep only recent messages
-  while (watchMessageBuffer.length > MAX_WATCH_MESSAGES) {
-    watchMessageBuffer.shift();
-  }
-}
-
-function getWatchMessages(): WatchMessage[] {
-  const now = Date.now();
-  // Filter out expired messages
-  const valid = watchMessageBuffer.filter((m) => now - m.timestamp < WATCH_MESSAGE_TTL);
-  // Update buffer to remove expired
-  watchMessageBuffer.length = 0;
-  watchMessageBuffer.push(...valid);
-  return valid;
+function addWatchMessage(type: WatchMessageType, message: string): void {
+  watchMessages.add(type, message);
 }
 
 function formatWatchMessages(): string {
-  const messages = getWatchMessages();
-  if (messages.length === 0) return '';
-
-  let output = '\n' + DIM + '─── Recent Messages ───' + RESET + '\n';
-  for (const msg of messages) {
-    const color = msg.type === 'error' ? RED : msg.type === 'warning' ? YELLOW : msg.type === 'fill' ? GREEN : CYAN;
-    const prefix =
-      msg.type === 'error' ? G.error : msg.type === 'warning' ? G.warn : msg.type === 'fill' ? G.ok : G.info;
-    output += `${color}${prefix}${RESET} ${msg.message}\n`;
-  }
-  return output;
+  return watchMessages.format();
 }
 
 // Command history persistence
@@ -397,6 +362,8 @@ function hookFooterRepaint(rl: readline.Interface): void {
 }
 
 export function recreateReadline(): void {
+  const transcript = watchMessages.drain();
+  if (transcript) originalConsoleLog(terminalText(transcript));
   // Get history from existing instance or load from file
   let history: string[] = [];
   if (rlInstance) {
@@ -2943,6 +2910,7 @@ async function waitForTwapsStartedByCommand(twapsBeforeCommand: Set<string>): Pr
 }
 
 onStorageOwnerChange(() => {
+  watchMessages.clear();
   session.currentExchange = null;
   session.currentAccountName = '';
   session.currentSymbol = '';
@@ -2951,7 +2919,6 @@ onStorageOwnerChange(() => {
   connectionMonitor?.stop();
   networkMonitor?.stop();
   stopFooterScriptRefresh();
-  watchMessageBuffer.length = 0;
   const config = loadConfig();
   footerSegments = config.footer?.segments ? [...config.footer.segments] : [...DEFAULT_SEGMENTS];
   disableFooter();
