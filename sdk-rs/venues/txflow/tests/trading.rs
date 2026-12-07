@@ -254,39 +254,125 @@ fn unknown_and_notional_margin_modes_still_allow_cancelling_native_ids() {
         assert_eq!(body["action"]["cancels"][0]["o"], 99);
     }
 }
-/// TEAL-25: TxFlow builds no stand-in row and never reads an unknown order as
-/// cancelled. A rowless named cancel from any caller sends its named asset, and the
-/// venue's "never placed" answer for a wrong one is an explicit rejection, so a
-/// wrong symbol cannot report the order cancelled while it rests on its real one.
 #[test]
-fn a_rowless_named_cancels_unknown_order_answer_is_rejected_never_cancelled() {
-    for own_orders in [false, true] {
+fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
+    for ids in [vec!["77"], vec!["99", "77"], vec!["77", "99"]] {
         let mut e = engine();
+        resting_order(&mut e);
         e.handle(
             NOW,
             Event::Command(Command::CancelOrdersWithSymbols {
-                command: 708,
+                command: 709,
+                orders: ids
+                    .iter()
+                    .map(|id| CancelOrderRef {
+                        id: (*id).into(),
+                        symbol: "BTC-USDC".into(),
+                    })
+                    .collect(),
+                own_orders: false,
+            }),
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed {
+                    command: 709,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .expect("rowless cancel must be refused");
+        assert!(error.message.contains("Order 77 not found"), "{error:?}");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(e.store().order("99").is_some());
+    }
+}
+
+#[test]
+fn algo_rowless_named_cancel_can_succeed() {
+    let mut e = engine();
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 710,
+            orders: vec![CancelOrderRef {
+                id: "77".into(),
+                symbol: "BTC-USDC".into(),
+            }],
+            own_orders: true,
+        }),
+    );
+    let r = write(&mut e);
+    let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["action"]["cancels"][0], json!({"a":1,"o":77}));
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success"]}}}"#,
+    );
+    assert!(
+        e.drain_plain()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 710, .. })))
+    );
+}
+
+#[test]
+fn listed_named_cancel_uses_stored_asset_for_either_caller() {
+    for own_orders in [false, true] {
+        let mut e = engine();
+        resting_order(&mut e);
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 711,
                 orders: vec![CancelOrderRef {
-                    id: "77".into(),
-                    symbol: "BTC-USDC".into(),
+                    id: "99".into(),
+                    symbol: "wrong-asset".into(),
                 }],
                 own_orders,
             }),
         );
         let r = write(&mut e);
         let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["action"]["type"], "cancel");
-        assert_eq!(body["action"]["cancels"][0]["o"], 77);
-        ack(
-            &mut e,
-            &r,
-            200,
-            r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#,
-        );
-        let [error] = failures(&mut e).try_into().unwrap();
-        assert!(error.message.contains("never placed"), "{}", error.message);
-        assert_eq!(error.outcome, Some(Outcome::Rejected), "{own_orders}");
+        assert_eq!(body["action"]["cancels"][0], json!({"a":1,"o":99}));
     }
+}
+
+// An algo's own rowless cancel retains the venue's unknown-order refusal.
+#[test]
+fn a_rowless_named_cancels_unknown_order_answer_is_rejected_never_cancelled() {
+    let mut e = engine();
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 708,
+            orders: vec![CancelOrderRef {
+                id: "77".into(),
+                symbol: "BTC-USDC".into(),
+            }],
+            own_orders: true,
+        }),
+    );
+    let r = write(&mut e);
+    let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["action"]["type"], "cancel");
+    assert_eq!(body["action"]["cancels"][0]["o"], 77);
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert!(error.message.contains("never placed"), "{}", error.message);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
 }
 #[test]
 fn explicit_false_margin_mode_retains_placement_and_amendment() {
