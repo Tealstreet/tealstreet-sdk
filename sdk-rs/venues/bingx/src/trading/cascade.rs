@@ -180,6 +180,16 @@ impl Links {
             .find(|(known, _)| known == id)
             .map_or(self.incomplete, |(_, client)| client.is_none())
     }
+    fn unknown_entry(&self, id: &str, client: Option<&str>) -> bool {
+        let client = client.map(|client| client.trim().to_ascii_lowercase());
+        match self.placed.iter().find(|(known, _)| known == id) {
+            Some((_, Some(known))) => client
+                .as_deref()
+                .is_some_and(|client| reserved(client) && client != known),
+            Some((_, None)) => true,
+            None => self.incomplete && entry_link(client.as_deref()).is_none(),
+        }
+    }
     pub(super) fn retain_entry(&mut self, order: &Order) {
         if let Some((stem, legs)) = linked_entry(order, self) {
             self.record(&order.id, Some(&entry_id(&stem, legs)));
@@ -228,7 +238,7 @@ impl Links {
         if self.incomplete {
             self.record(new, None);
         }
-        self.incomplete
+        self.incomplete && !restricted
     }
     /// A moved order's replacement takes over its link.
     pub(super) fn rekey(&mut self, old: &str, new: &str) {
@@ -297,10 +307,7 @@ impl Links {
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
         self.pending_incomplete |= state.pending_incomplete;
-        let pending: HashSet<_> = state.pending.into_iter().collect();
-        for client in &pending {
-            self.mark_pending(client.clone());
-        }
+        let mut pending: HashSet<_> = state.pending.into_iter().collect();
         let newly_known: Vec<_> = state
             .placed
             .iter()
@@ -326,6 +333,14 @@ impl Links {
                 self.record(&id, client.as_deref());
             } else if !existing {
                 self.incomplete = true;
+                if let Some(client) = client.filter(|client| {
+                    leg_link(client)
+                        && self.placed.iter().any(|(known, stored)| {
+                            known != &id && stored.as_deref() == Some(client.as_str())
+                        })
+                }) {
+                    pending.insert(client);
+                }
             }
         }
         for (id, client) in newly_known {
@@ -333,12 +348,103 @@ impl Links {
                 self.pending.remove(&client);
             }
         }
+        for client in pending {
+            self.mark_pending(client);
+        }
     }
 }
 
 #[cfg(test)]
 mod link_state_tests {
     use super::*;
+
+    #[test]
+    fn review_import_resolves_pending_before_admitting_new_ids_at_capacity() {
+        let mut receiver = Links::default();
+        for index in 0..Links::CAP {
+            receiver.mark_pending(format!("tslk{index:032x}s"));
+        }
+        let resolved = "tslk00000000000000000000000000000000s";
+        let incoming = format!("tslk{:032x}s", Links::CAP);
+        receiver.import(LinkState {
+            placed: vec![("701".into(), Some(resolved.into()))],
+            pending: vec![incoming.clone()],
+            ..Default::default()
+        });
+        assert!(!receiver.pending.contains(resolved));
+        assert!(receiver.pending.contains(&incoming));
+        assert_eq!(receiver.pending.len(), Links::CAP);
+        assert!(!receiver.pending_incomplete);
+    }
+
+    #[test]
+    fn review_a_full_import_keeps_conflicting_leg_identity_pending() {
+        let client = "tslkffffffffffffffffffffffffffffffffs";
+        let mut receiver = Links::default();
+        receiver.remember("701", Some(client));
+        for index in 0..Links::CAP - 1 {
+            receiver.remember(
+                &(10000 + index).to_string(),
+                Some(&format!("tslk{index:032x}es")),
+            );
+        }
+        receiver.import(LinkState {
+            placed: vec![("702".into(), Some(client.into()))],
+            ..Default::default()
+        });
+        assert_eq!(receiver.get("701"), Some(client));
+        assert_eq!(receiver.placed.len(), Links::CAP);
+        assert!(receiver.pending.contains(client));
+        let mut next = Links::default();
+        next.import(receiver.snapshot(&HashMap::new()));
+        assert!(next.pending.contains(client));
+    }
+
+    #[test]
+    fn review_an_aged_entry_uses_its_valid_client_id_but_unknown_or_conflicting_rows_do_not() {
+        let client = "tslkffffffffffffffffffffffffffffffffes";
+        let mut links = Links::default();
+        links.remember("entry", Some(client));
+        links.remember("701", Some("tslkffffffffffffffffffffffffffffffffs"));
+        for index in 0..Links::CAP - 1 {
+            links.remember(
+                &(10000 + index).to_string(),
+                Some(&format!("tslk{index:032x}es")),
+            );
+        }
+        assert_eq!(links.get("entry"), None);
+        let mut order = Order {
+            id: "entry".into(),
+            client_order_id: Some(format!(" {client} ").to_ascii_uppercase()),
+            kind: OrderType::Limit,
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            side: OrderSide::Buy,
+            price: 95.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: Some(false),
+            time_in_force: None,
+            last_update: 1000.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        };
+        assert!(linked_entry(&order, &links).is_some());
+        for client in [None, Some("plain".into())] {
+            order.client_order_id = client;
+            assert!(linked_entry(&order, &links).is_none());
+        }
+        order.client_order_id = Some(client.into());
+        links.record("entry", None);
+        assert!(linked_entry(&order, &links).is_none());
+        links.remember("entry", Some("tslk0123456789abcdef0123456789abcdefes"));
+        assert!(linked_entry(&order, &links).is_none());
+    }
 
     #[test]
     fn review_ambiguous_import_keeps_pending_through_a_later_empty_probe() {
@@ -767,24 +873,36 @@ impl LegFacts {
         let facts = cascade
             .entries
             .iter()
-            .flat_map(|entry| entry.legs.iter().map(|&kind| leg_id(&entry.stem, kind)))
-            .map(|client| {
-                let placement = if links.pending_incomplete || links.pending.contains(&client) {
-                    Placement::Pending
-                } else if let Some(id) = links.native(&client) {
-                    Placement::Placed(id.to_owned())
-                } else if links.incomplete
-                    || jobs.values().any(|run| {
-                        run.job.steps.iter().any(|step| {
-                            matches!(step.call, Call::Place)
-                                && step.params.text_value("clientOrderId") == Some(client.as_str())
-                        }) || run.writes.unresolved(&client)
-                    })
-                {
-                    Placement::Pending
-                } else {
-                    Placement::Unplaced
-                };
+            .flat_map(|entry| {
+                entry
+                    .legs
+                    .iter()
+                    .map(move |&kind| (entry, leg_id(&entry.stem, kind)))
+            })
+            .map(|(entry, client)| {
+                let linked = !links.unknown_entry(&entry.id, entry.client.as_deref())
+                    && links.get(&entry.id).is_none_or(|known| {
+                        entry_link(Some(known))
+                            .is_some_and(|(stem, legs)| stem == entry.stem && legs == entry.legs)
+                    });
+                let placement =
+                    if !linked || links.pending_incomplete || links.pending.contains(&client) {
+                        Placement::Pending
+                    } else if let Some(id) = links.native(&client) {
+                        Placement::Placed(id.to_owned())
+                    } else if links.incomplete
+                        || jobs.values().any(|run| {
+                            run.job.steps.iter().any(|step| {
+                                matches!(step.call, Call::Place)
+                                    && step.params.text_value("clientOrderId")
+                                        == Some(client.as_str())
+                            }) || run.writes.unresolved(&client)
+                        })
+                    {
+                        Placement::Pending
+                    } else {
+                        Placement::Unplaced
+                    };
                 (client, placement)
             })
             .collect();
@@ -838,7 +956,7 @@ impl LegFacts {
 fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [OrderType])> {
     if !matches!(order.kind, OrderType::Limit | OrderType::Market)
         || order.filled != 0.0
-        || links.unknown(&order.id)
+        || links.unknown_entry(&order.id, order.client_order_id.as_deref())
     {
         return None;
     }
@@ -862,7 +980,7 @@ pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) 
             cx.store.order(id).is_some_and(|order| {
                 matches!(order.kind, OrderType::Limit | OrderType::Market)
                     && order.filled == 0.0
-                    && (links.unknown(id)
+                    && (links.unknown_entry(id, order.client_order_id.as_deref())
                         || (order
                             .client_order_id
                             .as_deref()
@@ -996,7 +1114,7 @@ pub(super) fn attach(
                 Some(Unidentified {
                     id: id.clone(),
                     market: cx.store.market(&order.symbol)?.id.clone(),
-                    cause: if links.unknown(id) {
+                    cause: if links.unknown_entry(id, order.client_order_id.as_deref()) {
                         "BingX didn’t confirm the replacement’s protection relationship"
                     } else {
                         UNREPORTED
@@ -1248,6 +1366,18 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
 }
 
 impl Cascade {
+    pub(super) fn confirms_leg(
+        &self,
+        index: usize,
+        kind: OrderType,
+        id: &str,
+        facts: &LegFacts,
+    ) -> bool {
+        self.entries.get(index).is_some_and(|entry| {
+            matches!(facts.get(&leg_id(&entry.stem, kind)), Placement::Placed(known) if known == id)
+        })
+    }
+
     /// A confirmed cancel of an unidentified entry joins its symbol's one
     /// open-orders read, queued after every cancel when it is the first.
     pub(super) fn probe(&mut self, id: &str, facts: &LegFacts) -> Option<Step> {
@@ -1589,6 +1719,16 @@ impl Cascade {
                 });
                 let entry = &mut self.entries[index];
                 match live {
+                    Ok(Leg::Open(id)) if !matches!(facts.get(&expected), Placement::Placed(now) if now == id) =>
+                    {
+                        let note = entry.leg_unknown(
+                            kind,
+                            Some(&id),
+                            "its placement or entry link changed during the check",
+                        );
+                        entry.settle_leg(kind);
+                        self.notes.push(note);
+                    }
                     Ok(Leg::Open(id)) if !self.cancelling.contains(&id) => {
                         if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
                             owed.1 = Some(id.clone());

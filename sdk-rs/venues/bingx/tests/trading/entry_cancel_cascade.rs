@@ -50,6 +50,149 @@ fn failure(h: &Harness) -> &str {
     &h.failures.last().expect("a visible failure").message
 }
 
+fn import_link_change(h: &mut Harness, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut state = h.engine.venue().trading.export_venue_state(true);
+    let start = state
+        .windows(b"{\"placed\"".len())
+        .position(|window| window == b"{\"placed\"")
+        .unwrap();
+    let mut links = serde_json::from_slice(&state[start..]).unwrap();
+    change(&mut links);
+    let payload = serde_json::to_vec(&links).unwrap();
+    state.truncate(start - 4);
+    state.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    state.extend_from_slice(&payload);
+    let message = format!("venue-state:{}", serde_json::to_string(&state).unwrap());
+    h.engine.handle(
+        h.now,
+        Event::WsMessage {
+            socket: SocketId(0),
+            text: &message,
+        },
+    );
+    h.collect();
+}
+
+#[test]
+fn review_a_late_unknown_entry_link_stops_cascade_after_the_entry_cancel() {
+    let mut placed = Placed::new('s');
+    placed.cancel(&[ENTRY]);
+    import_link_change(&mut placed.h, |links| {
+        for row in links["placed"].as_array_mut().unwrap() {
+            if row[0] == ENTRY {
+                row[1] = serde_json::Value::Null;
+            }
+        }
+    });
+    placed.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED).replace(&format!("{STEM}eb"), &format!("{STEM}es")),
+    ));
+    assert!(placed.h.requests.is_empty(), "{:?}", placed.h.requests);
+    assert!(failure(&placed.h).contains("may still be open"));
+}
+
+#[test]
+fn review_live_leg_authority_is_rechecked_after_its_read() {
+    for change in ["pending", "overflow", "entry", "conflict"] {
+        let mut placed = Placed::new('s');
+        placed.cancel(&[ENTRY]);
+        placed.reply(&order_reply(
+            &entry_row("CANCELLED", "0", SETTLED)
+                .replace(&format!("{STEM}eb"), &format!("{STEM}es")),
+        ));
+        assert!(url(&placed.h).contains("orderId=701"));
+        let leg_client = format!("{}s", placed.stem);
+        import_link_change(&mut placed.h, |links| match change {
+            "pending" => links["pending"] = serde_json::json!([leg_client]),
+            "overflow" => links["pending_incomplete"] = true.into(),
+            "entry" => {
+                for row in links["placed"].as_array_mut().unwrap() {
+                    if row[0] == ENTRY {
+                        row[1] = serde_json::Value::Null;
+                    }
+                }
+            }
+            _ => links["placed"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(["702", leg_client])),
+        });
+        placed.reply(&order_reply(
+            &leg_row('s', 701, "SELL", "NEW")
+                .replace(&format!(",\"clientOrderId\":\"{STEM}s\""), ""),
+        ));
+        assert!(
+            placed.h.requests.is_empty(),
+            "{change}: {:?}",
+            placed.h.requests
+        );
+        assert!(failure(&placed.h).contains("may still be open"));
+    }
+}
+
+#[test]
+fn review_a_restricted_plain_replacement_after_aging_keeps_its_confirmed_result() {
+    for status in ["NEW", "PENDING"] {
+        for aged in [false, true] {
+            let mut h = Harness::with_status(Some((order(), "LIMIT")), status);
+            if aged {
+                for index in 0..257 {
+                    h.place(vec![PlaceOrderOpts {
+                        stop_loss: Some(90.0),
+                        take_profit: Some(110.0),
+                        ..opts()
+                    }]);
+                    for id in [10000 + index, 20000 + index, 30000 + index] {
+                        h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
+                    }
+                }
+            }
+            h.command(Command::AmendOrder {
+                command: 2,
+                id: ENTRY.into(),
+                price: Some(96.0),
+                amount: None,
+            });
+            assert!(h.body().contains(if status == "NEW" {
+                "ONLY_NEW"
+            } else {
+                "ONLY_PENDING"
+            }));
+            let client =
+                serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            h.reply(r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"900"}}"#);
+            assert_eq!(
+                h.done.last().unwrap().as_ref().unwrap(),
+                "[\"900\"]",
+                "{status} aged={aged}"
+            );
+            if aged {
+                h.engine.store_mut().set_orders(vec![Order {
+                    id: "900".into(),
+                    client_order_id: Some(client.clone()),
+                    ..order()
+                }]);
+                h.command(Command::CancelOrders {
+                    command: 3,
+                    ids: vec!["900".into()],
+                });
+                h.reply(&order_reply(
+                    &entry_row("CANCELLED", "0", SETTLED)
+                        .replace(ENTRY, "900")
+                        .replace(&format!("{STEM}eb"), &client),
+                ));
+                assert_open_orders_read(&h);
+                h.reply(&open_orders(&[open_row(701, "STOP_MARKET", "SELL")]));
+                assert!(h.requests.is_empty());
+                assert!(failure(&h).contains("may still be open") && failure(&h).contains("701"));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_single_lot_bracket_links_both_legs_to_its_entry() {
     let mut h = Harness::new(None);

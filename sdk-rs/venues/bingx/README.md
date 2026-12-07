@@ -262,15 +262,23 @@ known ID does not resolve a pending move. An empty symbol read cannot settle an 
 placement. A receiving engine retains its own placement links even at the 768-row
 capacity; imports add only into free slots, never evict local links. Discarded
 links set a sticky incomplete-lineage marker if their identity cannot fit.
+Confirmed pending IDs are resolved before new pending IDs consume capacity.
+A conflicting leg ID that cannot fit is retained as bounded pending evidence,
+so the older stored native ID never becomes cancellation authority by omission.
 Exact retained native leg IDs still cascade under lineage-only uncertainty;
-the user's chosen entry cancellation always proceeds. An aged restricted
+an evicted entry link can still be identified by its valid bracket client ID,
+but explicit unknown or conflicting rows always override that client ID.
+The user's chosen entry cancellation always proceeds. An aged restricted
 replacement can have a plain client ID, so lost lineage cannot silently rule
 out its protection: a plain-ID cancellation can retain a partial warning even
 after its entry cancellation is confirmed Applied.
 Both retained and decoded pending lists are bounded to 768 IDs. A separate
 sticky `pending_incomplete` overflow bit prevents exact retained IDs from
 overriding lost pending-placement evidence. Versions 1–4 without that evidence
-import as pending unknown; version 5 carries it explicitly. Overflow and aged
+import as pending unknown; version 5 carries it explicitly. Pending uncertainty
+stays sticky for the engine session, including after a
+legacy frame is followed by version 5 frames. Lost identity is not restored by omission.
+Overflow and aged
 links remain conservative across handoffs: an unretained replacement cannot use a
 plain client ID to silently rule out its old protection. This may require a symbol
 read or warn about pending legs instead of cascading; it never authorizes a leg DELETE.
@@ -287,6 +295,9 @@ propagates through later replacements. Cancelling the replacement reads the
 symbol's open orders and names conditional candidates as "may still be open",
 without cancelling them. A native attachment-absence read cannot prove that the
 old entry's filled position no longer needs those standalone legs.
+Entry lineage and leg identity are rechecked after the entry cancellation and
+leg read, and again at final HTTP release before a leg DELETE. A newly unknown
+entry, pending leg or conflicting native identity keeps the warning, not the DELETE.
 
 Entries placed before link tracking and placements whose native IDs no live engine
 remembers use the conservative symbol read when the entry has no plain client ID
@@ -315,6 +326,9 @@ than authorize a replacement without its native flags. This prevents a routine
 entry update before a price edit from refusing it, or
 one during `cancelReplace` from reporting an accepted replacement as uncertain.
 The standalone bracket's placement IDs remain the entry/leg linkage evidence.
+Lost lineage alone does not turn a confirmed `ONLY_NEW`/`ONLY_PENDING` plain-order
+replacement into an Unknown outcome. Its accepted result stays intact while
+unknown lineage remains conservative for any later cancellation.
 
 An order seen only on the stream has no REST absence proof. Incomplete, malformed
 or financially invalid updates (including a zero-price LIMIT, but not MARKET)

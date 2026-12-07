@@ -108,6 +108,11 @@ impl Venue for TestVenue {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, text: &str) {
+        if let Some(state) = text.strip_prefix("venue-state:") {
+            let state: Vec<u8> = serde_json::from_str(state).unwrap();
+            assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
         let sources = [
             StopTriggerType::LastPrice,
