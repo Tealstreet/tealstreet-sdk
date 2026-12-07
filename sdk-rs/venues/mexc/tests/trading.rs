@@ -830,9 +830,10 @@ fn a_size_below_one_contract_is_refused_not_rounded_up() {
             "{amount}"
         );
         assert!(
-            actions.iter().any(|a| format!("{a:?}").contains(&format!(
-                "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
-            ))),
+            actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(&format!(
+                    "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
+                )))),
             "{actions:?}"
         );
     }
@@ -924,9 +925,10 @@ fn a_reduce_only_order_below_one_contract_is_refused() {
     assert!(
         actions
             .iter()
-            .any(|a| format!("{a:?}").contains(
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(
                 "Order size 0.02 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
-            )),
+            ))),
         "{actions:?}"
     );
 }
@@ -2097,7 +2099,10 @@ fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
         "{actions:?}"
     );
     assert!(
-        format!("{actions:?}").contains("the order is unchanged"),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.message.contains("the order is unchanged"))
+        ),
         "{actions:?}"
     );
 }
@@ -2188,9 +2193,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC order requires a positive native amount")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC order requires a positive native amount"))
+        ),
         "{actions:?}"
     );
     // Nothing to close on the short side: refused before any send.
@@ -2199,9 +2205,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC close requires an open position")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC close requires an open position"))
+        ),
         "{actions:?}"
     );
 }
@@ -2239,9 +2246,12 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_refused_before_sending() {
         } else {
             assert!(http.is_empty(), "{http:?}");
             assert!(
-                actions.iter().any(|a| format!("{a:?}").contains(
-                    "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
-                )),
+                actions.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                        if error.message.contains(
+                        "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
+                    ))
+                ),
                 "{actions:?}"
             );
         }

@@ -409,7 +409,7 @@ impl OpenFailures {
             serde_json::json!({
                 "level": "warn",
                 "source": "safe-cex-native",
-                "msg": format!("{what}: {error} ({failures} failures since the last line)"),
+                "msg": safe_cex_engine::diagnostic::scrub(&format!("{what}: {error} ({failures} failures since the last line)")),
             })
             .to_string(),
         )

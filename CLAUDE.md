@@ -17,6 +17,8 @@ The host ownership observation/teardown contract lives in
 
 Native hosted diagnostic owner attribution is documented in
 `sdk-rs/hosts/server/DESIGN.md` under the Sentry event allowlist.
+Shared native diagnostic-copy formatting is documented in `sdk-rs/README.md`
+under Diagnostic copies.
 
 Ticker seen-times survive `Store::set_tickers` for unchanged prices; see
 [`sdk-rs/README.md`](sdk-rs/README.md#ticker-reference-seen-times-across-table-replacement).

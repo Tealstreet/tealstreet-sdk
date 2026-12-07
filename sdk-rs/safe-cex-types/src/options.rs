@@ -56,7 +56,7 @@ pub enum ExchangeAccountConfigHealthStatus {
     StartupFailed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeAccountConfig {
     /// @ts-mutable
@@ -375,7 +375,13 @@ pub struct ExchangeAccountConfig {
     pub sync_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+impl std::fmt::Debug for ExchangeAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeAccountConfig { .. }")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsAuth {
     /// @ts-mutable
@@ -402,6 +408,12 @@ pub struct ExchangeOptionsAuth {
         skip_serializing_if = "Option::is_none"
     )]
     pub private_key: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsAuth { .. }")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -625,7 +637,7 @@ pub enum ExchangeOptionsExternalPublicDataVariant0Type {
     Websocket,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsExternalPublicDataVariant0 {
     /// @ts-mutable
@@ -646,6 +658,12 @@ pub struct ExchangeOptionsExternalPublicDataVariant0 {
         skip_serializing_if = "Option::is_none"
     )]
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsExternalPublicDataVariant0 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsExternalPublicDataVariant0 { .. }")
+    }
 }
 
 /// @ts-union
@@ -676,7 +694,7 @@ pub enum ExchangeOptionsExternalPublicData {
     Variant1(#[ts(inline)] ExchangeOptionsExternalPublicDataVariant1),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Default, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptions {
     #[serde(rename = "key")]
@@ -1025,6 +1043,12 @@ pub struct ExchangeOptions {
     pub public_feed: Option<RustPublicFeedCapability>,
 }
 
+impl std::fmt::Debug for ExchangeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptions { .. }")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeAccount {
@@ -1057,7 +1081,7 @@ pub enum ExchangeOptionsEngine {
 /// Typed account extension consumed by the Polymarket source constructor.
 /// Unlike the venue's retained UTF-16 record, this uses the shared account
 /// UTF-8 string boundary. signerType retains source numeric values verbatim.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Default, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsPolymarket {
@@ -1098,6 +1122,12 @@ pub struct ExchangeOptionsPolymarket {
         skip_serializing_if = "Option::is_none"
     )]
     pub funder_address: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsPolymarket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsPolymarket { .. }")
+    }
 }
 
 mod strict_codecs {

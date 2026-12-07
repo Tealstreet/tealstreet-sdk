@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Account settings and an optional encrypted handover; no plaintext API secret.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitPayload {
     pub account_name: String,
@@ -108,6 +108,12 @@ pub struct InitPayload {
     pub verbose: Option<bool>,
 }
 
+impl std::fmt::Debug for InitPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InitPayload { .. }")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidBuilder {
@@ -180,13 +186,19 @@ impl InitPayload {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AccountMsg {
     pub op: String,
     #[serde(default)]
     pub data: Value,
     #[serde(rename = "accountName")]
     pub account_name: Option<String>,
+}
+
+impl std::fmt::Debug for AccountMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountMsg { .. }")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,7 +209,7 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
     #[serde(rename = "order.submit")]
@@ -220,6 +232,12 @@ pub enum Inbound {
     Ping(Option<PingData>),
     Perf(Value),
     Verbose(Value),
+}
+
+impl std::fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Inbound { .. }")
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

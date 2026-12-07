@@ -1,5 +1,8 @@
 # Shared types
 
+Credential-bearing account/options records and import results have closed Debug
+forms. Their Serde contracts and live field values remain unchanged.
+
 The two gateway non-UTF-8 audit verdicts are in `per-row-rulings.md`. Production
 gateway ingress reads raw frames by channel; the stricter standalone
 GatewayMessage decoder must not become a precondition for that ingress.

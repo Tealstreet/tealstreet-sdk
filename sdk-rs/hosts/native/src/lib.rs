@@ -53,7 +53,6 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 /// What transports and timers report back to the loop.
-#[derive(Debug)]
 pub enum HostEvent {
     PollScaleChanged(f64),
     /// Trusted host/provider ingress; network command clients cannot send it.
@@ -87,6 +86,12 @@ pub enum HostEvent {
         Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>,
     ),
     Timer(TimerId),
+}
+
+impl std::fmt::Debug for HostEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostEvent { .. }")
+    }
 }
 
 pub type Events = mpsc::UnboundedSender<HostEvent>;

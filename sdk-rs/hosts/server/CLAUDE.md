@@ -5,6 +5,14 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Diagnostic formatting
+
+Native journal text, order-audit error text, hosted notices and Sentry use the
+shared `safe_cex_engine::diagnostic` copy policy. Apply it before clipping.
+Credential-bearing envelopes, route plans, responses and events have closed
+Debug forms. The server panic hook emits only code location, including when
+Sentry is disabled. Preserve the existing signer request-ID hash role.
+
 ## Bybit acknowledgement audit
 
 Order audits decode the native legacy error wrapper before their unchanged

@@ -283,9 +283,10 @@ fn a_leverage_write_before_the_source_settings_refuses_visibly_then_uses_them() 
     set(&mut e, 9);
     let refused = e.drain_plain().collect::<Vec<_>>();
     assert!(
-        refused
-            .iter()
-            .any(|a| format!("{a:?}").contains("settings have not arrived")),
+        refused.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("settings have not arrived"))
+        ),
         "{refused:?}"
     );
     assert!(requests(&mut e).is_empty());
