@@ -44,7 +44,17 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
     statuses.forEach(({ resting }, index) => open.set(resting.oid, { coin, side: 'B', limitPx: '90', sz: '0.25', origSz: '0.25', oid: resting.oid, cloid: body.action.orders[index].c ?? null, timestamp: 1792454400000, orderType: 'Limit', tif: 'Gtc', reduceOnly: false, isTrigger: false, isPositionTpsl: false, triggerPx: '0', triggerCondition: 'N/A', children: [] }));
     return spotResponse({ status: 'ok', response: { type: 'order', data: { statuses } } });
   });
-  return { ...r, rejectCancel() { rejectCancel = true; } };
+  return {
+    ...r,
+    async quote() {
+      await r.command({ op: 'subscribeOrderBook', symbol: 'PURR/USDC' });
+      await r.send(r.sockets.find(socket => !socket.closed), {
+        channel: 'l2Book', data: { coin, time: 1792454400000,
+          levels: [[{ px: '99.12', sz: '1' }], [{ px: '101.12', sz: '1' }]] },
+      });
+    },
+    rejectCancel() { rejectCancel = true; },
+  };
 }
 test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validates the cancel ACK', async () => {
   const r = rig();
@@ -79,6 +89,7 @@ test('compiled Hyperliquid Spot amends a passive limit with one batchModify and 
   try {
     await r.start();
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    await r.quote();
     const result = await r.command({ op: 'amendOrder', id: '901', price: 91 });
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
     assert.deepEqual(writes.map((action) => action.type), ['order', 'batchModify']);
@@ -125,8 +136,23 @@ test('compiled Hyperliquid Spot refuses a different sizing coin before cancel', 
   try {
     await r.start();
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    await r.quote();
     await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 91 }), /sizing response does not identify the amended order/);
     const actions = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action.type);
     assert.deepEqual(actions, ['order']);
+  } finally { r.dispose(); }
+});
+
+
+test('compiled Hyperliquid Spot refuses a passive amend without quote evidence before any modify', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 91 }), {
+      message: /fresh opposing quote is unavailable/, outcome: 'notSent',
+    });
+    const writes = r.requests.filter(request => new URL(request.url).pathname === '/exchange');
+    assert.deepEqual(writes.map(request => JSON.parse(request.body).action.type), ['order']);
   } finally { r.dispose(); }
 });
