@@ -459,6 +459,38 @@ pub fn init_refused(account_name: &str, message: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SessionRefusal {
+    NotAdmitted,
+    NameTooLong,
+    SymbolTooLong,
+    IntervalTooLong,
+    EarlyNamesLimit,
+    EarlyTopicsLimit,
+    EarlyBytesLimit,
+    RegistrationLimit,
+}
+
+pub(crate) fn session_refused(name: Option<&str>, reason: SessionRefusal, init: bool) -> String {
+    let message = match reason {
+        SessionRefusal::NotAdmitted => "Account is not admitted on this connection",
+        SessionRefusal::NameTooLong => "Account name exceeds the connection limit",
+        SessionRefusal::SymbolTooLong => "Topic symbol exceeds the connection limit",
+        SessionRefusal::IntervalTooLong => "Topic interval exceeds the connection limit",
+        _ => "Connection subscription or registration limit reached",
+    };
+    let mut options =
+        json!({"sessionRefused":true,"kind":"session","reason":reason,"outcome":"notSent"});
+    if init {
+        options["initRefused"] = true.into();
+    }
+    envelope(
+        "msg",
+        json!({"op":"error","accountName":name,"data":[message,options]}),
+    )
+}
+
 /// Verified credentials with incompatible shared settings are not a key refusal.
 pub(crate) fn init_settings_conflict(
     account_name: &str,

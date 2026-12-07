@@ -133,7 +133,7 @@ async fn restart_notice_precedes_handover_and_echoes_only_the_current_registrati
 }
 
 #[tokio::test]
-async fn a_new_authenticated_socket_can_remove_its_retained_account_but_another_user_cannot() {
+async fn retained_dispose_requires_this_sockets_admitted_label() {
     let f = fixture().await;
     let (mut alice, _sent) = user_session(f.registry.clone(), "alice");
     let mut ready = alice.take_verified();
@@ -154,7 +154,24 @@ async fn a_new_authenticated_socket_can_remove_its_retained_account_but_another_
         .unwrap();
     assert_eq!(f.registry.account_count(), 1);
     bob.close();
-    let (mut returning, _) = user_session(f.registry.clone(), "alice");
+    let (mut returning, mut returning_sent) = user_session(f.registry.clone(), "alice");
+    returning
+        .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
+        .await
+        .unwrap();
+    assert_eq!(f.registry.account_count(), 1);
+    assert_eq!(
+        provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
+        Capability::Supported
+    );
+    let refusal: Value = serde_json::from_str(&returning_sent.try_recv().unwrap()).unwrap();
+    assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
+
+    let mut ready = returning.take_verified();
+    let init = payload(&mut returning, Some("returning-registration"));
+    returning.init(init).await.unwrap();
+    finish(&mut returning, &mut ready).await;
+    assert!(Arc::ptr_eq(&returning.joined["acct"].account, &account));
     returning
         .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
         .await

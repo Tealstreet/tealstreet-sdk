@@ -373,7 +373,17 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     let mut results = session.take_verified();
     let init = payload(&mut session, Some("first"));
     session.init(init).await.unwrap();
+    session
+        .msg(AccountMsg {
+            op: "subscribeOHLCV".into(),
+            data: json!({"symbol":"BTCUSDT","interval":"1m"}),
+            account_name: Some("acct".into()),
+        })
+        .await;
+    assert_eq!(session.early["acct"].len(), 1);
     finish(&mut session, &mut results).await;
+    assert!(session.early.is_empty());
+    assert_eq!(session.joined["acct"].subscriptions.len(), 1);
     let original = f
         .registry
         .held("alice", "acct", session.socket)
