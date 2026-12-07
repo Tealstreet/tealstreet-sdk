@@ -61,6 +61,8 @@ mod execution;
 mod background_delivery_tests;
 
 struct CommandOwner {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_read_only: bool,
     request_class: crate::request_budget::RequestClass,
     generation: u64,
     /// Exact logical completion authority survives expired-handle cleanup.
@@ -270,6 +272,8 @@ pub(super) struct ContextRegistry {
     bearer_legs: Vec<(u64, u64)>,
     /// The command being dispatched to the venue and its intent.
     pub(super) dispatch: Option<(CommandId, crate::classify::Intent)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) budget_read_only_dispatch: bool,
     pub(super) dispatch_class: crate::request_budget::RequestClass,
     executions: execution::Executions,
     #[cfg(feature = "http-plans")]
@@ -744,6 +748,8 @@ impl ContextRegistry {
                     owner.credentialed |= context.credential().is_some();
                 })
                 .or_insert(CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: self.budget_read_only_dispatch,
                     request_class: context.request_class(),
                     generation,
                     phase: CommandPhase::Context {
@@ -979,6 +985,16 @@ impl ContextRegistry {
             Owner::Repair { generation } => self.repairs.get(&generation),
             _ => None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn write_owned(&self, owner: Owner) -> bool {
+        self.owner_entry(owner).is_some_and(|owner| {
+            !owner.budget_read_only
+                && owner
+                    .intent
+                    .is_some_and(|intent| intent != crate::classify::Intent::Read)
+        })
     }
 
     fn owner_entry_mut(&mut self, owner: Owner) -> Option<&mut CommandOwner> {

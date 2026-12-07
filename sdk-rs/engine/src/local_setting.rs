@@ -32,6 +32,8 @@ impl ContextRegistry {
         let previous = self.commands.insert(
             command,
             CommandOwner {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_read_only: false,
                 request_class: crate::request_budget::RequestClass::OrderWrite,
                 generation,
                 phase: CommandPhase::LocalSetting,

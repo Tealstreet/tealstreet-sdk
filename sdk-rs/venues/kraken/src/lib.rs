@@ -584,6 +584,14 @@ fn resolution(interval: Interval) -> Option<&'static str> {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1).then(|| interval.as_str())
 }
 impl Venue for Kraken {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Signing(pending, _) => self.http_budget_write_owned(pending),
+            Pending::Trade(request) => Some(request.budget_write_owned()),
+            _ => Some(false),
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Kraken")
     }
@@ -693,7 +701,17 @@ impl Venue for Kraken {
         }
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, *request, error)
+            }
+            pending => {
+                let previous = self.account.read_error.replace(error.clone());
+                self.on_request_failed(cx, pending, &error.message);
+                self.account.read_error = previous;
+            }
         });
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {

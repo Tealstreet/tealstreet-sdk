@@ -18,6 +18,7 @@ use tokio::time::Instant;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpPrepareError {
     Unsupported,
+    BudgetRefused,
     Expired,
     ExpiredWithBudget(String),
     Invalid(&'static str),
@@ -26,6 +27,7 @@ pub enum HttpPrepareError {
 impl HttpPrepareError {
     pub fn message(&self) -> &str {
         match self {
+            Self::BudgetRefused => super::REQUEST_BUDGET_MESSAGE,
             Self::Unsupported => "HTTP transport preparation is unsupported",
             Self::Expired => "transport request timed out",
             Self::ExpiredWithBudget(message) => message,
@@ -192,6 +194,28 @@ pub(super) fn prepare_before(
     class: Option<RequestClass>,
     deadline_ms: Option<f64>,
 ) -> HttpPrepareFuture {
+    prepare_account(transport, request, intent, class, deadline_ms, true, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_account(
+    transport: &NetworkTransport,
+    request: HttpRequest,
+    intent: Option<RoutingIntent>,
+    class: Option<RequestClass>,
+    deadline_ms: Option<f64>,
+    startup: bool,
+    write_owned: bool,
+) -> HttpPrepareFuture {
+    let class = class.unwrap_or_else(|| RequestClass::legacy(request.method, &request.url));
+    let budget_class = if write_owned {
+        RequestClass::OrderWrite
+    } else {
+        class
+    };
+    if !transport.admit_request(budget_class, startup) {
+        return Box::pin(async { Err(HttpPrepareError::BudgetRefused) });
+    }
     let http = transport.http.clone();
     let routing = transport.routing.clone();
     let guard = transport.io_guard.clone();
@@ -199,7 +223,6 @@ pub(super) fn prepare_before(
     let report_user = transport.report_user.clone();
     let bans = transport.bans;
     let started = Instant::now();
-    let class = class.unwrap_or_else(|| RequestClass::legacy(request.method, &request.url));
     let budget_ms = class.timeout_ms(request.timeout_ms);
     let budget_ms = deadline_ms.map_or(budget_ms, |deadline| {
         let remaining = deadline - crate::now_ms();

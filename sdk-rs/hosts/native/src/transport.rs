@@ -39,6 +39,7 @@ pub trait WebSocketWriter: Send + Sync {
 #[derive(Debug)]
 pub enum WebSocketWriteError {
     NotReady,
+    BudgetRefused,
     Send(String),
 }
 
@@ -85,6 +86,17 @@ pub trait Transport {
         _class: safe_cex_engine::request_budget::RequestClass,
     ) -> HttpPrepareFuture {
         self.prepare_http(request, intent)
+    }
+    /// Account startup uses its own host allowance; custom transports retain their policy.
+    fn prepare_http_account(
+        &self,
+        request: HttpRequest,
+        intent: safe_cex_engine::request_context::RoutingIntent,
+        class: safe_cex_engine::request_budget::RequestClass,
+        _startup: bool,
+        _write_owned: bool,
+    ) -> HttpPrepareFuture {
+        self.prepare_http_classified(request, intent, class)
     }
     /// Open a socket; report it on `events` and return where to send text.
     /// Dropping the returned sender closes the socket.
@@ -171,6 +183,20 @@ pub trait Transport {
     /// Run a request, reporting its start, body chunks and end on `events`.
     /// Bound its lifetime and report `HttpFailed` on timeout, including the body.
     fn request(&self, request: HttpRequest, events: Events);
+    /// Native command ancestry classifies legacy reads independently of HTTP method.
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline_ms: Option<f64>,
+        _class: safe_cex_engine::request_budget::RequestClass,
+        _startup: bool,
+        events: Events,
+    ) {
+        match deadline_ms {
+            Some(deadline) => self.request_bounded(request, deadline, events),
+            None => self.request(request, events),
+        }
+    }
     /// Opt in only when preparation and the final send enforce the absolute deadline.
     fn request_bounded(&self, request: HttpRequest, _deadline_ms: f64, events: Events) {
         let _ = events.send(HostEvent::HttpFailed(
@@ -186,10 +212,17 @@ pub struct NetworkTransport {
     http: reqwest::Client,
     routing: Option<Arc<RoutingState>>,
     io_guard: Option<IoGuard>,
+    request_budget: Option<RequestBudget>,
     venue: Option<Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
     bans: &'static egress_bans::Table,
 }
+
+/// Host policy only: no wait, route selection, credential or replay authority.
+pub type RequestBudget =
+    Arc<dyn Fn(safe_cex_engine::request_budget::RequestClass, bool) -> bool + Send + Sync>;
+pub const REQUEST_BUDGET_MESSAGE: &str =
+    "Your requests to this venue have reached their allowance. Try again shortly.";
 
 pub(crate) type IoGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 fn io_allowed(guard: &Option<IoGuard>) -> bool {
@@ -207,6 +240,7 @@ impl NetworkTransport {
                 .expect("an HTTP client with the default configuration"),
             routing: None,
             io_guard: None,
+            request_budget: None,
             venue: None,
             report_user: None,
             bans: egress_bans::Table::process(),
@@ -230,6 +264,21 @@ impl NetworkTransport {
     pub fn with_report_user(mut self, user: crate::report::ReportUser) -> Self {
         self.report_user = Some(user);
         self
+    }
+
+    pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+        self.request_budget = Some(budget);
+        self
+    }
+
+    pub fn admit_request(
+        &self,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+    ) -> bool {
+        self.request_budget
+            .as_ref()
+            .is_none_or(|budget| budget(class, startup))
     }
 
     /// A host-owned, generation-bound authority checked at each final IO handoff.
@@ -579,6 +628,25 @@ fn decode_message(bytes: &[u8]) -> std::io::Result<String> {
 }
 
 impl Transport for NetworkTransport {
+    fn prepare_http_account(
+        &self,
+        request: HttpRequest,
+        intent: safe_cex_engine::request_context::RoutingIntent,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        write_owned: bool,
+    ) -> HttpPrepareFuture {
+        http::prepare_account(
+            self,
+            request,
+            Some(intent),
+            Some(class),
+            None,
+            startup,
+            write_owned,
+        )
+    }
+
     fn connect(
         &self,
         socket: SocketId,
@@ -645,6 +713,13 @@ impl Transport for NetworkTransport {
         context: Option<safe_cex_engine::SocketContext>,
         events: Events,
     ) -> SocketConnection {
+        if !self.admit_request(safe_cex_engine::request_budget::RequestClass::Read, true) {
+            let _ = events.send(HostEvent::WsClosed(socket, 1013));
+            return SocketConnection {
+                outgoing: mpsc::unbounded_channel().0,
+                writer: None,
+            };
+        }
         let (outgoing, mut pending) = mpsc::unbounded_channel::<String>();
         let routing = self.routing.clone();
         let guard = self.io_guard.clone();
@@ -663,6 +738,7 @@ impl Transport for NetworkTransport {
             (None, headers)
         };
         let writer = websocket::NetworkWriter::new(socket, events.clone(), guard.clone());
+        let writer = writer.with_request_budget(self.request_budget.clone());
         let driver_writer = writer.clone();
         tokio::spawn(async move {
             let writer = driver_writer;
@@ -811,20 +887,38 @@ impl Transport for NetworkTransport {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
-        self.request_legacy(request, events, None);
+        self.request_legacy(request, events, None, None, true);
     }
     fn request_bounded(&self, request: HttpRequest, deadline_ms: f64, events: Events) {
-        self.request_legacy(request, events, Some(deadline_ms));
+        self.request_legacy(request, events, Some(deadline_ms), None, true);
+    }
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        events: Events,
+    ) {
+        self.request_legacy(request, events, deadline, Some(class), startup);
     }
 }
 
 impl NetworkTransport {
-    fn request_legacy(&self, request: HttpRequest, events: Events, deadline_ms: Option<f64>) {
+    fn request_legacy(
+        &self,
+        request: HttpRequest,
+        events: Events,
+        deadline_ms: Option<f64>,
+        class: Option<safe_cex_engine::request_budget::RequestClass>,
+        startup: bool,
+    ) {
         // The transitional path uses the same prepared executor. Only its route
         // classification remains legacy until its venue declares context.
         let id = request.id;
         let packet = request.clone();
-        let preparation = http::prepare_before(self, request, None, None, deadline_ms);
+        let preparation =
+            http::prepare_account(self, request, None, class, deadline_ms, startup, false);
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
@@ -834,6 +928,9 @@ impl NetworkTransport {
             match result.and_then(|prepared| prepared.bind(packet)) {
                 Ok(bound) => {
                     bound.dispatch(events);
+                }
+                Err(HttpPrepareError::BudgetRefused) => {
+                    let _ = events.send(HostEvent::HttpBudgetRefused(id));
                 }
                 Err(error) => {
                     let _ = events.send(HostEvent::HttpFailed(id, error.message().into()));

@@ -4577,3 +4577,77 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut e = ready();
+    e.handle(
+        101.,
+        Event::Command(Command::PlaceOrders {
+            command: 91,
+            orders: vec![order()],
+        }),
+    );
+    let request = requests(&mut e)
+        .into_iter()
+        .find(|r| r.method == safe_cex_engine::Method::Post)
+        .expect("write");
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(102., request.id, "Allowance reached. Try again shortly.");
+    let errors = failures(&mut e);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_post_cancel_read_does_not_claim_protection_is_gone() {
+    let (mut e, _, _) = guarded_fixture();
+    let read = protective_amend(&mut e, Some(70.), 300.);
+    inspect_reply(&mut e, &read, 310., &protective_plan_row(1));
+    let cancel = requests(&mut e).remove(0);
+    reply(&mut e, &cancel, 320., r#"{"success":true,"code":0}"#);
+    e.prepare_dispatch(330.);
+    let preparation = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("planorder/list/orders") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    e.http_preparation_failed(
+        330.,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let actions = drained(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.protection.is_none());
+    assert!(!error.message.contains("no longer open"));
+}

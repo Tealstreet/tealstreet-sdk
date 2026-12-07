@@ -385,6 +385,11 @@ impl Registry {
             let transport = NetworkTransport::with_routing(plan.clone(), token_provider.provider())
                 .with_venue(&init.exchange_name)
                 .with_report_user(safe_cex_native::report::ReportUser::new(&permit.user))
+                .with_request_budget(self.venue_budget.admission(
+                    &permit.user,
+                    &init.exchange_name,
+                    true,
+                ))
                 .with_io_guard(allowed.clone());
             #[cfg(test)]
             let transport = crate::delegated_e2e_io::Io::new(transport, self.e2e_venue.clone());
@@ -400,7 +405,7 @@ impl Registry {
                 allowed.clone(),
             )
             .await
-            .map_err(|_| ProbeRefusal::TRANSIENT)?;
+            .map_err(crate::admission::RegistrationError::probe_refusal)?;
             if registered.as_bytes() != public.as_bytes() {
                 return Err(ProbeRefusal::INVALID);
             }
@@ -552,6 +557,7 @@ impl Registry {
             let current = permit.current.clone();
             let expiry = permit.token_expires_at;
             let venue = init.exchange_name.clone();
+            let request_budget = self.venue_budget.admission(user, &venue, true);
             #[cfg(test)]
             let e2e_venue = self.e2e_venue.clone();
             permit.check(user, init)?;
@@ -578,6 +584,7 @@ impl Registry {
                     let transport = NetworkTransport::with_routing(plan, token_provider.provider())
                         .with_venue(&venue)
                         .with_report_user(report_user)
+                        .with_request_budget(request_budget)
                         .with_io_guard(allowed.clone());
                     #[cfg(test)]
                     let transport = crate::delegated_e2e_io::Io::new(transport, e2e_venue);
@@ -656,6 +663,12 @@ impl Registry {
         self.obtain_with_pair(user, init, false, holder, token, outbox, pair, Some(proof))
             .await
             .map_err(|error| {
+                let error = match error {
+                    InitError::RequestBudget => {
+                        return crate::admission::RegistrationError::RateLimited.probe_refusal();
+                    }
+                    InitError::Message(message) => message,
+                };
                 if error == settings::VERIFIED_SETTINGS_DIFFER {
                     let conflict = self
                         .accounts

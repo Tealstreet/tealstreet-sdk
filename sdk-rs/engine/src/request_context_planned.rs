@@ -880,6 +880,8 @@ impl crate::engine::CoreCx<'_> {
         let execution = match (moved, founder_root) {
             (Some((identity, _)), Some(root)) => {
                 let physical = CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: owner.budget_read_only,
                     engine_unknown: None,
                     independent: None,
                     request_class: owner.request_class,
@@ -923,7 +925,7 @@ impl crate::engine::CoreCx<'_> {
             }
         };
         registry.reserved_contexts = future;
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.rearm_plan(&handle);
         Ok((handle, execution))
     }

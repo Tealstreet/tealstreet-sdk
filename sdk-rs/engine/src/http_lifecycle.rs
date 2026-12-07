@@ -928,6 +928,8 @@ impl<P> Cx<'_, P> {
                 self.io.pending.insert(
                     request,
                     PendingHttp {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        budget_write_owned: self.io.core.budget_write_owned(),
                         startup,
                         value: pending,
                         auth: None,
@@ -1240,7 +1242,7 @@ impl crate::engine::CoreCx<'_> {
         {
             bound.push(request);
         }
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: deadline,
@@ -1754,6 +1756,32 @@ impl<V: Venue> Engine<V> {
         })
     }
 
+    /// Read prerequisites of a write spend the host's write reserve, not its read allowance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_request_write_owned(&self, token: Preparation) -> bool {
+        self.http_preparation_pending(token)
+            && self
+                .io
+                .core
+                .managed_http
+                .get(&token.attempt().request)
+                .is_some_and(|managed| {
+                    self.io
+                        .core
+                        .request_contexts
+                        .write_owned(managed.lifecycle.context().owner())
+                        || self
+                            .io
+                            .pending
+                            .get(&token.attempt().request)
+                            .is_some_and(|pending| {
+                                self.venue
+                                    .http_budget_write_owned(&pending.value)
+                                    .unwrap_or(pending.budget_write_owned)
+                            })
+                })
+    }
+
     /// Descriptive command ownership for host-side caller fences; grants no send authority.
     pub fn http_command_owner(&self, request: crate::RequestId) -> Option<crate::CommandId> {
         self.io.core.managed_http.get(&request).and_then(|managed| {
@@ -2159,6 +2187,11 @@ impl<V: Venue> Engine<V> {
         self.io.core.request_contexts.enter_delivery(&delivery);
         if let Some(pending) = self.io.discard_managed(request) {
             self.begin_event_scope();
+            #[cfg(not(target_arch = "wasm32"))]
+            let previous_budget = std::mem::replace(
+                &mut self.io.core.budget_write_delivery,
+                pending.budget_write_owned,
+            );
             #[cfg(feature = "http-plans")]
             {
                 self.io.core.http_history_failure = None;
@@ -2179,6 +2212,10 @@ impl<V: Venue> Engine<V> {
                 cx.finish_owned_read_failure(&delivery, error);
             });
             self.io.core.http_delivery = previous;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.io.core.budget_write_delivery = previous_budget;
+            }
         }
         self.io.core.request_contexts.exit_delivery(&delivery);
         #[cfg(feature = "repair-mutations")]

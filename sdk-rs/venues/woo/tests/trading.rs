@@ -2562,3 +2562,29 @@ fn cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_mode_readback_keeps_original_ambiguous_error() {
+    let mut e = engine();
+    e.handle(
+        1000.,
+        Event::Command(Command::SetPositionMode {
+            command: 1,
+            hedged: true,
+            symbol: None,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    let write = req(&actions, Method::Post, "/v1/client/position_mode");
+    e.handle(1010., Event::HttpResponse { request: write.id, response: Response { status: 503, headers: "", body: r#"{"success":false,"code":-1000,"message":"position mode remains unchanged"}"# }});
+    let actions: Vec<_> = e.drain_actions().collect();
+    let read = req(&actions, Method::Get, "/v3/accountinfo");
+    e.legacy_http_budget_refused(1020., read.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = failure(&actions);
+    assert_eq!(error.venue_code.as_deref(), Some("-1000"));
+    assert_eq!(error.kind, None);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("Allowance reached"));
+}

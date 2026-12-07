@@ -2175,6 +2175,94 @@ fn exhaust_builder_check(e: &mut Engine<Grvt>, first: HttpRequest) -> Vec<Action
     }
     reply(e, &check, 403, PROXY_REJECTED)
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_prerequisite_and_retry_use_write_reserve() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        assert!(e.store().loaded().markets);
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let mut check = http(command(&mut e, action), "get_authorized_builders");
+        for delay in [2_000., 4_000.] {
+            assert_eq!(
+                e.legacy_http_budget_class(check.id, &check.url),
+                safe_cex_engine::request_budget::RequestClass::OrderWrite,
+                "amend={amend}"
+            );
+            let actions = reply(&mut e, &check, 403, PROXY_REJECTED);
+            let timer = timer_at(&actions, NOW + 3. + delay);
+            e.handle(NOW + 3. + delay, Event::TimerFired { timer });
+            check = http(drain(&mut e).collect(), "get_authorized_builders");
+        }
+        assert_eq!(
+            e.legacy_http_budget_class(check.id, &check.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        let actions = reply(&mut e, &check, 200, AUTHORIZED);
+        let next = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
+                _ => None,
+            })
+            .expect("write proceeds after authorization");
+        assert_eq!(
+            e.legacy_http_budget_class(next.id, &next.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        assert!(done(&actions, 91).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_refusal_is_typed_without_retrying_the_check() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let check = http(command(&mut e, action), "get_authorized_builders");
+        e.legacy_http_budget_refused(NOW + 3., check.id, "Allowance reached. Try again shortly.");
+        let actions = drain(&mut e).collect::<Vec<_>>();
+        let error = failure(&actions);
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!actions.iter().any(|a| match a {
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } =>
+                r.url.ends_with("get_authorized_builders") || r.url.ends_with("create_order"),
+            Action::SetTimer { at_ms, .. } => *at_ms == NOW + 2_003. || *at_ms == NOW + 4_003.,
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn failed_builder_check_retries_within_budget_then_names_the_cause_and_rechecks() {
     let (mut e, _, held) = boot_with_builders(CATALOG, None);
@@ -2389,6 +2477,41 @@ fn failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
             _ => None,
         })
         .expect("failed command")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refusal_retains_rate_limit_before_trade_handoff() {
+    let mut e = boot();
+    let request = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            },
+        ),
+        "create_order",
+    );
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(
+        NOW + 4.,
+        request.id,
+        "Allowance reached. Try again shortly.",
+    );
+    let actions = drain(&mut e).collect::<Vec<_>>();
+    assert_eq!(
+        failure(&actions).kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(
+        failure(&actions).outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(!actions.iter().any(|action| matches!(action, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))));
 }
 
 #[test]
@@ -4225,4 +4348,156 @@ fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
         },
     );
     assert!(e.store().order("42").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
+    let mut e = boot();
+    seed(&mut e);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    let cancel = http(reply(&mut e, &read, 200, OPEN_ORDERS), "cancel_order");
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    e.legacy_http_budget_refused(NOW + 5., cancel.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_new_placement_releases_its_client_id_but_unknown_keeps_it() {
+    for unknown in [false, true] {
+        let mut e = boot();
+        let placed = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 81,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let id = opts().client_order_id.unwrap();
+        assert_eq!(e.store().order(&id).unwrap().status, OrderStatus::Creating);
+        if unknown {
+            e.handle(
+                NOW + 5.,
+                Event::HttpFailed {
+                    request: placed.id,
+                    error: "lost reply",
+                },
+            );
+        } else {
+            e.legacy_http_budget_refused(
+                NOW + 5.,
+                placed.id,
+                "Allowance reached. Try again shortly.",
+            );
+        }
+        let actions: Vec<_> = e.drain_actions().collect();
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        if unknown {
+            assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_some());
+        } else {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_none());
+        }
+        let retry = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 82,
+                orders: vec![opts()],
+            },
+        );
+        if unknown {
+            assert!(
+                done(&retry, 82)
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("already active")
+            );
+        } else {
+            let _ = http(retry, "create_order");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_second_snapshot_cancel_keeps_the_first_attempt() {
+    let mut e = boot();
+    seed(&mut e);
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    second.client_order_id = Some("43".into());
+    e.store_mut().upsert_order(second);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    let mut snapshot: serde_json::Value = serde_json::from_str(OPEN_ORDERS).unwrap();
+    let mut row = snapshot["r"][0].clone();
+    row["oi"] = "0x5678".into();
+    row["m"]["co"] = "43".into();
+    snapshot["r"].as_array_mut().unwrap().push(row);
+    let first = http(
+        reply(&mut e, &read, 200, &snapshot.to_string()),
+        "cancel_order",
+    );
+    let second = http(
+        reply(&mut e, &first, 200, r#"{"r":{"a":true}}"#),
+        "cancel_order",
+    );
+    e.legacy_http_budget_refused(NOW + 5., second.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Open);
+    assert!(error.message.contains("42"));
 }

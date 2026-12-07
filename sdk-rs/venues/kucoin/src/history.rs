@@ -819,6 +819,14 @@ impl Kucoin {
             }
         }
     }
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        let _ = request.owner.reject(cx, error);
+    }
     fn history_finish(
         &mut self,
         cx: &mut Cx<'_, Pending>,

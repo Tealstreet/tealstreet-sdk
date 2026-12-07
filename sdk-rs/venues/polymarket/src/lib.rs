@@ -766,6 +766,10 @@ fn valid_level(price: f64, size: f64) -> bool {
     (0.0..=1.0).contains(&price) && size >= 0.0
 }
 impl Venue for Polymarket {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(pending, Pending::Trade(_)))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Polymarket")
     }

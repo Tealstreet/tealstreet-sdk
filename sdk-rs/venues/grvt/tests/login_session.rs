@@ -247,3 +247,95 @@ fn a_refused_login_ends_the_start_with_the_reason() {
             .any(|a| matches!(a, safe_cex_engine::Notice::StartupFailed { .. }))
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_login_refusal_stays_temporary_and_can_retry() {
+    let mut e = engine();
+    e.start(NOW);
+    let catalog = safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("all_instruments") => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(
+        NOW,
+        Event::HttpResponse {
+            request: catalog.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: CATALOG,
+            },
+        },
+    );
+    e.prepare_dispatch(NOW);
+    let preparation = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.ends_with(LOGIN) => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("login preparation");
+    e.handle(NOW, Event::Command(Command::FetchAccount { command: 42 }));
+    e.http_preparation_failed(
+        NOW,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error),
+            _ => None,
+        })
+        .expect("waiting read refusal");
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("API key"))));
+    let timer = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == NOW + 5_000. => Some(*timer),
+            _ => None,
+        })
+        .expect("temporary login retry");
+    e.handle(NOW + 5_000., Event::TimerFired { timer });
+    let requests = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 5_000.);
+    let login = requests
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with(LOGIN) => Some(r),
+            _ => None,
+        })
+        .expect("login remains enabled after refusal");
+    e.handle(
+        NOW + 5_001.,
+        Event::HttpResponse {
+            request: login.id,
+            response: Response {
+                status: 200,
+                headers: "x-ts-grvt-session: fixture-session\nx-grvt-account-id: 0xaccount",
+                body: r#"{"status":"success","sub_account_id":"777"}"#,
+            },
+        },
+    );
+    assert!(
+        safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 5_001.)
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("aggregated_account_summary")))
+    );
+}

@@ -129,6 +129,7 @@ struct Plan {
     protection: Option<protection::Edit>,
     scope: Option<CancelScope>,
     cancel_attempts: Vec<String>,
+    previous_cancel_status: Option<OrderStatus>,
     /// A write step took effect, so a later refusal cannot mean nothing happened.
     effective: bool,
     create_report: Option<CreateReport>,
@@ -151,6 +152,7 @@ impl Plan {
             protection: None,
             scope: None,
             cancel_attempts: vec![],
+            previous_cancel_status: None,
             effective: false,
             create_report: None,
             cascade: None,
@@ -901,8 +903,8 @@ impl Grvt {
                     "GRVT builder authorization could not be checked ({}); retry the order",
                     self.account
                         .builder_error
-                        .as_deref()
-                        .unwrap_or("check pending")
+                        .as_ref()
+                        .map_or("check pending", |error| error.message.as_str())
                 )
                 .into());
             }
@@ -1584,7 +1586,16 @@ impl Grvt {
             self.trade_next(cx);
             return;
         }
-        match self.trade_plan(cx, command) {
+        let plan = if self.awaits_builder(&command)
+            && let Some(error) = &self.account.builder_error
+            && error.kind == Some(ErrorKind::RateLimited)
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            Err(error.clone())
+        } else {
+            self.trade_plan(cx, command)
+        };
+        match plan {
             Ok(mut plan) => {
                 plan.root = self.trading.native_roots.remove(&id).map(|(root, _)| root);
                 self.trading.busy = true;
@@ -1594,10 +1605,12 @@ impl Grvt {
                 self.trade_step(cx, plan);
             }
             Err(error) => {
+                let mut error = not_sent(error);
+                error.kind = error.kind.or(Some(ErrorKind::InvalidInput));
                 if let Some((root, _)) = self.trading.native_roots.remove(&id) {
-                    let _ = cx.fail_context(&root, not_sent(error).kind(ErrorKind::InvalidInput));
+                    let _ = cx.fail_context(&root, error);
                 } else {
-                    cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                    Self::command_failed(cx, id, error);
                 }
                 self.trade_next(cx);
             }
@@ -1644,6 +1657,10 @@ impl Grvt {
             read.executions = self.account.execution_revision;
             read.evidence = self.account.cancellation_evidence();
         }
+        plan.previous_cancel_status = match &step.effect {
+            Effect::CancelExact(target) => cx.store.order(&target.id).map(|order| order.status),
+            _ => None,
+        };
         match &step.effect {
             Effect::CancelExact(target) => {
                 plan.cancel_attempts.push(target.id.clone());
@@ -1890,6 +1907,39 @@ impl Grvt {
             return;
         }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
+    }
+    pub(crate) fn trade_preparation_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut request: Request,
+        mut error: VenueError,
+    ) {
+        let outcome = error.outcome.unwrap_or(Outcome::NotSent);
+        if outcome == Outcome::NotSent
+            && let Effect::Place(order) = &request.step.effect
+            && cx
+                .store
+                .order(&order.id)
+                .is_some_and(|current| current.status == OrderStatus::Creating)
+        {
+            cx.store.remove_orders(&[&order.id]);
+        }
+        if outcome == Outcome::NotSent
+            && let Effect::CancelExact(target) = &request.step.effect
+        {
+            request.plan.cancel_attempts.retain(|id| id != &target.id);
+            if let Some(status) = request.plan.previous_cancel_status {
+                cx.store.update_order(&target.id, |order| {
+                    if order.status == OrderStatus::Canceling {
+                        order.status = status;
+                    }
+                });
+            }
+        }
+        if let Effect::Book(check) = &request.step.effect {
+            error.message = check.unreadable().message;
+        }
+        self.trade_failed_error(cx, request, error, outcome);
     }
     fn trade_failed_error(
         &mut self,

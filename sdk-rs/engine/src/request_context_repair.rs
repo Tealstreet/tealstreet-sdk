@@ -38,6 +38,8 @@ impl ContextRegistry {
             None => self.repairs.insert(
                 generation,
                 CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: false,
                     request_class: crate::request_budget::RequestClass::OrderWrite,
                     generation,
                     phase: CommandPhase::Context {

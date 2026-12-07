@@ -13,7 +13,7 @@ use safe_cex_engine::model::{
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
 use safe_cex_engine::store::Store;
-use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId, Venue, VenueError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -97,7 +97,7 @@ pub(crate) struct Account {
     login_retry: Option<TimerId>,
     builder_retry: Option<TimerId>,
     builder_attempt: u8,
-    pub builder_error: Option<String>,
+    pub builder_error: Option<VenueError>,
     orders_timer: Option<TimerId>,
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
@@ -1291,6 +1291,13 @@ fn selector_account(selector: &str) -> Option<&str> {
     (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())).then_some(head)
 }
 impl Grvt {
+    pub(crate) fn command_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        error: impl Into<VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     pub(crate) fn account_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = vec![("Content-Type", "application/json".into())];
         if let Some(session) = &self.account.session {
@@ -1432,7 +1439,7 @@ impl Grvt {
         };
         if refused.is_some() {
             self.retire_login_session(cx);
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     pub(crate) fn retire_login_session(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1447,7 +1454,7 @@ impl Grvt {
         if pending.attempts < 5 && !self.account.authentication_failed {
             self.send_login(cx, pending.body, pending.attempts + 1);
         } else {
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     /// Record the answered login before its continuation runs.
@@ -1508,7 +1515,11 @@ impl Grvt {
         self.account.waiting.push(pending);
         self.login(cx);
     }
-    pub(crate) fn account_login_unavailable(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn account_login_unavailable(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        refusal: Option<VenueError>,
+    ) {
         self.account.login_pending = false;
         if self.account.login_retry.is_none() {
             self.account.login_retry = Some(cx.set_timer(5_000.));
@@ -1516,9 +1527,15 @@ impl Grvt {
         cx.notice(
             Level::Warn,
             code::STREAM_UNAVAILABLE,
-            "GRVT login temporarily unavailable after network retries; retrying shortly",
+            "GRVT login is temporarily unavailable; retrying shortly",
         );
-        self.fail_waiting(cx);
+        if let Some(error) = refusal {
+            for pending in std::mem::take(&mut self.account.waiting) {
+                self.on_sign_error(cx, pending, error.clone());
+            }
+        } else {
+            self.fail_waiting(cx);
+        }
     }
     fn connect_private(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.authentication_failed
@@ -2420,7 +2437,7 @@ impl Grvt {
                     };
                     match result {
                         Ok(data) => cx.done(command, data),
-                        Err(error) => cx.fail(command, error),
+                        Err(error) => Self::command_failed(cx, command, error),
                     };
                 }
                 if !failed && revision != self.account.settings_revision {
@@ -2486,8 +2503,18 @@ impl Grvt {
         self.send_builder_check(cx);
     }
     // TS budget: three tries with 2s/4s backoff, so queued writes are not held for long.
-    fn builder_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
-        if self.account.builder_attempt < 2 && !self.account.authentication_failed {
+    pub(crate) fn builder_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        error: impl Into<VenueError>,
+    ) {
+        let error = error.into();
+        let budget_refused = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent);
+        if !budget_refused
+            && self.account.builder_attempt < 2
+            && !self.account.authentication_failed
+        {
             self.account.builder_attempt += 1;
             let delay = 2_000. * f64::from(self.account.builder_attempt);
             self.account.builder_retry = Some(cx.set_timer(delay));
@@ -2497,11 +2524,12 @@ impl Grvt {
             Level::Warn,
             code::REQUEST_FAILED,
             format!(
-                "GRVT builder authorization check failed; rechecking before next order: {error}"
+                "GRVT builder authorization check failed; rechecking before next order: {}",
+                error.message
             ),
         );
         self.account.builder = BuilderState::Unknown;
-        self.account.builder_error = Some(error.to_owned());
+        self.account.builder_error = Some(error);
         self.builder_checked(cx);
     }
     fn send_builder_check(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2560,13 +2588,15 @@ impl Grvt {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
+        let error = error.into();
         match request {
             Request::Login => {
                 self.account.login_pending = false;
-                let refused = error.contains("(HTTP 401") || error.contains("(HTTP 403");
-                if refused && error.contains(", code 1008)") {
+                let refused =
+                    error.message.contains("(HTTP 401") || error.message.contains("(HTTP 403");
+                if refused && error.message.contains(", code 1008)") {
                     self.fail_authentication_with(cx, code::AUTH_REJECTED, IP_NOT_WHITELISTED);
                 } else {
                     self.fail_authentication(
@@ -2610,7 +2640,14 @@ impl Grvt {
                         command,
                         "GRVT private request failed; retaining previous account state",
                     );
-                    cx.fail(command, "GRVT leverage request failed");
+                    let error = if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                        && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    {
+                        error
+                    } else {
+                        VenueError::new("GRVT leverage request failed")
+                    };
+                    Self::command_failed(cx, command, error);
                     return;
                 } else {
                     self.account.leverage_pending = false;

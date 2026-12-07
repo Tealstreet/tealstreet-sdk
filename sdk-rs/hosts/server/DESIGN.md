@@ -1353,6 +1353,84 @@ after successful locking, and sticky false after any failure. A failure emits on
 process-wide warning describing unlocked key memory and the lock-limit action.
 The box keeps serving and zeroizes allocations through the same ownership path.
 
+### Per-user venue request budget and fair notification queue
+
+`venue_budget` shares one allowance per verified user and venue family across
+keys, labels, sockets, proofs, retained residents and settings replacements.
+Sibling products (including Spot/inverse/PM/demo variants) share the same family;
+changing a route, site or network does not reset it. Authenticated public-only
+accounts share their owner's allowance too; only the anonymous shared public
+engine remains outside user attribution. Existing global venue pacing and ban handling
+still apply. This is a host request-count bound, not a replacement for each
+venue's weighted limits.
+
+| Lane | Burst | Refill per second | Named constants |
+|---|---:|---:|---|
+| Admission, startup, socket opens | 192 | 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
+| Live reads, history pages, candles | 240 | 8 | `READ_BURST`, `READ_PER_SECOND` |
+| Writes and their owned read prerequisites | 128 | 16 | `WRITE_BURST`, `WRITE_PER_SECOND` |
+
+Sizing uses the eight-account maximum from the registered-account census above,
+not the 64-resident quota as expected usage. The normal-heavy control admits
+eight eight-read proofs and resident startups plus four socket opens
+per account (160 operations), then eight reads and sixteen write operations per
+second for ten minutes. Read burst headroom permits thirty seconds of those
+reads at once; the write burst permits eight seconds of those operations. These
+are explicit workload allowances, not measured outbound request percentiles.
+The two-per-second startup refill is independent of #4142's existing two
+**admissions** per second: each physical request spends its own unit.
+
+The native HTTP preparation boundary charges every page and retry before route
+preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
+request timeout/class while using the write reserve. Legacy POST reads use their
+command ancestry rather than HTTP method; write readbacks retain that ancestry
+through response and timer continuations. Deferred independent reads do not inherit
+the preceding response's write allowance. Hyperliquid amend sizing/mark/role reads
+and KuCoin trading metadata chains retain their own prerequisite ownership.
+On venues with partial-result history contracts, later-page budget refusals retain
+accepted rows with a closed typed `rateLimited/notSent` completeness record. Strict
+rejection contracts (including BingX) return the typed failure without rows;
+the first page still fails typed.
+Shared HTTP session authentication
+(Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
+reserve so reads cannot prevent prerequisites needed by queued writes. A budget
+refusal of a builder check settles waiting writes with the same typed error;
+its normal network-failure retries remain unchanged. Read-only venue actions never borrow
+the write reserve. Probes force every class
+onto startup. Typed socket writes charge before claiming their physical handoff;
+opens use startup. Heartbeat, authentication and subscription maintenance on
+already admitted sockets remain under the existing engine socket/interest bounds,
+outside the request allowance: exhausting reads or startup cannot kill a live
+socket's heartbeat or deny authentication maintenance. A transport regression
+runs eight accounts' two five-second heartbeat streams for ten minutes with
+the request allowance exhausted. A refused HTTP preparation or
+typed socket write returns `kind:rateLimited`, `outcome:notSent` and the fixed
+calm allowance message, without waiting, automatic replay or retiring its socket.
+Earlier effects of a multi-leg action retain their existing uncertainty rules.
+Command history, funding, identity, leverage and candle reads preserve the typed
+pre-send refusal through venue callbacks instead of entering network retries.
+A budget-denied GRVT login stays temporary under the existing five-second
+session retry; it never marks credentials invalid. Protective band preflight
+reads preserve the same typed allowance refusal before any cancellation.
+No budget failure consumes another user's allowance or installs a venue-wide hold.
+
+`MAX_PAIRS` (32768) covers eight venue families for each of the box's 4096
+possible users. Only entries idle for `IDLE_TTL` (96 seconds, the longest full
+refill) may be reclaimed at capacity; reconnecting never clears debt. Capacity
+or poisoned state refuses the requesting operation and preserves existing entries.
+
+The host notification outbox retains `MAX_OUTBOX` (1000) and `MAX_BATCH` (50).
+`MAX_USER_OUTBOX` (200) gives an eight-account heavy user room for sixteen fill
+notices and three lifecycle notices each (152), plus 48 spare notices. At either
+cap, an incoming fill may replace only its own user's oldest fill or other
+low-priority notice. Lifecycle notices retain priority: within the user cap,
+they can replace another user's fill or low-priority notice at total capacity;
+otherwise they replace their own oldest priority notice when necessary.
+Failed batches return in order with the same user cap and lifecycle priority;
+retried fills cannot evict another user's notice. The existing single in-flight batch adds at most 50
+items outside the queued cap. Delivery, deduplication, retry backoff and bounded
+drain flush remain unchanged.
+
 Account identity:
 
 - **Private accounts on hosted venues:** `(verified uid, identity digest)`, for both hosted signing modes. Each connection maps its account labels to that identity and receives its own label and current `instanceId` on account frames. Different labels for the same identity share one actor. This identity namespace is independent of venue-generic admission and possession proof.

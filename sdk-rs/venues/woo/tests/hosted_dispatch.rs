@@ -134,6 +134,181 @@ fn error(actions: &[Action]) -> &safe_cex_engine::VenueError {
         })
         .expect("typed command failure")
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refuses_leverage_reads_without_retries_and_preserves_prior_write() {
+    for after_write in [false, true] {
+        let (mut engine, _) = engine(true, false);
+        let command = if after_write {
+            Command::SetLeverage {
+                command: 1,
+                symbol: "BTCUSDT".into(),
+                leverage: 5.,
+                side: None,
+            }
+        } else {
+            Command::FetchLeverage {
+                command: 1,
+                symbol: "BTCUSDT".into(),
+            }
+        };
+        engine.handle(NOW, Event::Command(command));
+        let mut outbound = request(&safe_cex_engine::test_support::prepared_actions(
+            &mut engine,
+            NOW,
+        ));
+        if after_write {
+            engine.handle(
+                NOW + 1.,
+                Event::HttpResponse {
+                    request: outbound.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: r#"{"success":true}"#,
+                    },
+                },
+            );
+            outbound = request(&safe_cex_engine::test_support::prepared_actions(
+                &mut engine,
+                NOW + 1.,
+            ));
+        }
+        assert_eq!(outbound.method, Method::Get);
+        engine.legacy_http_budget_refused(
+            NOW + 2.,
+            outbound.id,
+            "Allowance reached. Try again shortly.",
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW + 2.);
+        let failure = error(&actions);
+        assert_eq!(failure.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(
+            failure.outcome,
+            Some(if after_write {
+                Outcome::Unknown
+            } else {
+                Outcome::NotSent
+            })
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::SetTimer { .. } | Action::Http(_) | Action::BoundedHttp { .. }
+        )));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refuses_public_candles_and_history_with_typed_errors() {
+    for command in [
+        Command::FetchCandles {
+            command: 1,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(2),
+            from_ms: None,
+            to_ms: None,
+        },
+        Command::Query {
+            command: 1,
+            query: safe_cex_engine::Query::PublicTrades {
+                symbol: "BTCUSDT".into(),
+                limit: Some(2),
+            },
+        },
+    ] {
+        let (mut engine, _) = engine(true, false);
+        engine.handle(NOW, Event::Command(command));
+        let read = request(&safe_cex_engine::test_support::prepared_actions(
+            &mut engine,
+            NOW,
+        ));
+        engine.legacy_http_budget_refused(
+            NOW + 1.,
+            read.id,
+            "Allowance reached. Try again shortly.",
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW + 1.);
+        assert_eq!(
+            error(&actions).kind,
+            Some(safe_cex_engine::ErrorKind::RateLimited)
+        );
+        assert_eq!(error(&actions).outcome, Some(Outcome::NotSent));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_classifies_concurrent_reads_and_queued_writes_independently() {
+    use safe_cex_engine::request_budget::RequestClass;
+    let (mut engine, _) = engine(true, false);
+    let write = |command| Command::SetLeverage {
+        command,
+        symbol: "BTCUSDT".into(),
+        leverage: 5.,
+        side: None,
+    };
+    engine.handle(NOW, Event::Command(write(1)));
+    let first = request(&safe_cex_engine::test_support::prepared_actions(
+        &mut engine,
+        NOW,
+    ));
+    engine.handle(
+        NOW + 1.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 3,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    engine.drain_actions().for_each(drop);
+    engine.handle(
+        NOW + 1.,
+        Event::Command(Command::FetchCandles {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(2),
+            from_ms: None,
+            to_ms: None,
+        }),
+    );
+    let read = request(&safe_cex_engine::test_support::prepared_actions(
+        &mut engine,
+        NOW + 1.,
+    ));
+    assert_eq!(
+        engine.legacy_http_budget_class(read.id, &read.url),
+        RequestClass::History
+    );
+    engine.legacy_http_budget_refused(NOW + 2., first.id, "Allowance reached. Try again shortly.");
+    let mut actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW + 2.);
+    let timers = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (timer, at) in timers {
+        engine.handle(at, Event::TimerFired { timer });
+        actions.extend(safe_cex_engine::test_support::prepared_actions(
+            &mut engine,
+            at,
+        ));
+    }
+    let queued = request(&actions);
+    assert_eq!(
+        engine.legacy_http_budget_class(queued.id, &queued.url),
+        RequestClass::OrderWrite
+    );
+}
+
 #[test]
 fn ordinary_and_protective_dispatch_are_byte_identical_to_local_key_controls() {
     for protective in [false, true] {

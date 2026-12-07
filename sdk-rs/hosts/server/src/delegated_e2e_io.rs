@@ -498,6 +498,17 @@ impl Transport for Io {
     ) -> HttpPrepareFuture {
         self.inner().prepare_http_classified(r, i, c)
     }
+    fn prepare_http_account(
+        &self,
+        r: HttpRequest,
+        i: safe_cex_engine::request_context::RoutingIntent,
+        c: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        write_owned: bool,
+    ) -> HttpPrepareFuture {
+        self.inner()
+            .prepare_http_account(r, i, c, startup, write_owned)
+    }
     fn connect(&self, s: SocketId, u: String, e: Events) -> mpsc::UnboundedSender<String> {
         self.inner().connect(s, u, e)
     }
@@ -546,5 +557,15 @@ impl Transport for Io {
     }
     fn request(&self, r: HttpRequest, e: Events) {
         self.inner().request(r, e)
+    }
+    fn request_account(
+        &self,
+        r: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        e: Events,
+    ) {
+        self.inner().request_account(r, deadline, class, startup, e)
     }
 }

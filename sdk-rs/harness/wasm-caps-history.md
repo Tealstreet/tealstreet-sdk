@@ -4670,3 +4670,27 @@ new-head CI, including executed combined consumers, remains required.
 | combined | 19131594 | 19140608 | 19142656 | **19142656** (+2048) | 11062 |
 | hyperliquid | 2598999 | 2600960 | 2610176 | **2610176** (+9216) | 11177 |
 | txflow | 2390242 | 2398208 | 2401280 | **2401280** (+3072) | 11038 |
+
+## 2026-12-07 — #4146 typed request-refusal WASM reserve
+
+Canonical Rust SDK run [47805347954](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47805347954)
+sealed Coinbase artifact `16054295893` at merge-ref source
+`6e72de6be28b7065f9fa3b12858818bfca2c3635`, whose parents are master
+`eb55d8df956732f7879a37b6a92344c8d0da1ba0` and runtime head
+`1c9a43888e7d023c2a6114d377c3471199ee56f8`. Its build-input fingerprint
+`d80dba6a9c2d25f9e14a232d4115edbb1291042d00b1429ad9eaaca3a6a2f0ef`
+matches that runtime head. Both failing Coinbase checks reported the same
+2,577,345-byte module, 3,009 bytes above the previous cap.
+
+The unchanged `update-wasm-caps.mjs` validates the sealed source/run,
+fingerprint, pinned tools and flags, and the Node module against its seal.
+Independent SHA-256 comparison confirms identical web and Node modules:
+`5b47ec8d163dd9d6e19c85bb81254f71b951b243445d9ea5979885f239103269`.
+The generated cap retains the existing 10 KiB reserve; all other caps,
+profiles, optimizer flags and budget policy stay unchanged. Fresh independent
+exact-head CLEARs must name this growth; new-head CI, including executed
+combined consumers and WASM families, remains required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| coinbase | 2577345 | 2574336 | 2587648 | **2587648** (+13312) | 10303 |
