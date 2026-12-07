@@ -470,8 +470,10 @@ users and the shared reconnect allowance. Reservations live in the existing leas
 records; replays, expired leases and rejected assertions cannot spend them.
 Extra heartbeats allow a 40-assertion burst and ten assertions/s per user, under
 a shared 1024-assertion burst and 102.4 assertions/s. The 4096 reserved renewals
-and shared allowance total at most 512 assertions/s, with a maximum combined
-burst of 5120. Extra traffic never postpones a reserved renewal. New users use
+and shared allowance total at most 512 assertions/s (`HEARTBEAT_RATE`). The named
+`HEARTBEAT_BURST` is the 4096-lease cap plus the original 1024 reconnect allowance:
+5120 assertions absorb one synchronized renewal for every slot while preserving
+that reconnect burst. Extra traffic never postpones a reserved renewal. New users use
 the shared allowance; a full inventory still reports `untracked` as above.
 A valid mixed batch independently admits each user; rate-limited assertions do
 not renew or increase `accepted`, and an entirely rate-limited batch returns 429.

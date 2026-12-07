@@ -11,9 +11,13 @@ pub const MAX_USERS: usize = 256;
 const MAX_TRACKED_USERS: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
-const EXTRA_BURST: f64 = 1024.;
+const HEARTBEAT_RATE: f64 = 512.;
+// One synchronized renewal for every lease slot, plus the original reconnect burst.
+const HEARTBEAT_BURST: usize = MAX_TRACKED_USERS + 1024;
+const EXTRA_BURST: f64 = (HEARTBEAT_BURST - MAX_TRACKED_USERS) as f64;
 // Reserve capacity for every inventory slot before allocating reconnect traffic.
-const EXTRA_RATE: f64 = 512. - MAX_TRACKED_USERS as f64 / RENEWAL_INTERVAL.as_secs() as f64;
+const EXTRA_RATE: f64 =
+    HEARTBEAT_RATE - MAX_TRACKED_USERS as f64 / RENEWAL_INTERVAL.as_secs() as f64;
 
 struct Bucket {
     at: Instant,
@@ -961,7 +965,7 @@ mod tests {
             assert_eq!(user.status().generation, generation);
         }
         assert_eq!(users.extra_heartbeats.lock().unwrap().tokens, 0.);
-        assert_eq!(EXTRA_RATE + MAX_TRACKED_USERS as f64 / 10., 512.);
+        assert_eq!(EXTRA_RATE + MAX_TRACKED_USERS as f64 / 10., HEARTBEAT_RATE);
     }
 
     #[tokio::test(start_paused = true)]
