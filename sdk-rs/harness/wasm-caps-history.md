@@ -4102,6 +4102,42 @@ unchanged. Fresh combined-consumer CI remains required.
 | --- | ---: | ---: | ---: |
 | combined | 19038424 | 19037184 | 19053568 |
 
+## 2026-12-06 — #4127 engine-owned independent cascade cleanup (TEAL-362)
+
+All 27 family artifacts from canonical Rust SDK run
+[47644732743](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47644732743)
+pass the generator's seal validation at merge source
+`c951fe32f33d152ac6cae4487e2c9426abe2dde2`. Its build-input fingerprint matches
+runtime head `6d303db001a1393a35f4d7b975e4ce1f9fd7bec0` exactly. The canonical
+local combined web and Node modules at that runtime head each measure
+19,089,616 bytes (SHA256
+`a4c9b76f275b024a7b7c12b71337ad8cf1949fd99b7235094e357d534287f80e`).
+
+Before raising any ceiling, shared admission was factored into CoreCx and optional
+expiry/failure adapters were gated by venue. The five-venue prototype shrank from
+19,116,968 to 19,073,132 bytes before adding the bounded GRVT/WOO native queues.
+The completed seven-venue implementation exceeds the inherited combined ceiling
+by 36,048 bytes. `planWasmCaps` generates only the necessary over-cap family and
+combined increases below, restoring the existing 10 KiB reserve rounded to KiB.
+Under-cap family ceilings, build flags, optimizer passes and construction
+membership remain unchanged. The final plain-cancel test receives formatting only
+after these source-bound measurements; runtime code is unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| asterdex | 2546883 | 2542592 | 2557952 | **2557952** (+15360) | 11069 |
+| bingx | 2509942 | 2506752 | 2521088 | **2521088** (+14336) | 11146 |
+| bitunix | 2249968 | 2249728 | 2260992 | **2260992** (+11264) | 11024 |
+| bybit | 2875889 | 2874368 | 2886656 | **2886656** (+12288) | 10767 |
+| grvt | 2363666 | 2352128 | 2374656 | **2374656** (+22528) | 10990 |
+| lighter | 2532680 | 2531328 | 2543616 | **2543616** (+12288) | 10936 |
+| mexc | 2200849 | 2199552 | 2211840 | **2211840** (+12288) | 10991 |
+| okx | 2367544 | 2363392 | 2378752 | **2378752** (+15360) | 11208 |
+| txflow | 2387492 | 2385920 | 2398208 | **2398208** (+12288) | 10716 |
+| weex | 2271357 | 2270208 | 2282496 | **2282496** (+12288) | 11139 |
+| woo | 3103219 | 3093504 | 3113984 | **3113984** (+20480) | 10765 |
+| combined | 19089616 | 19053568 | 19100672 | **19100672** (+47104) | 11056 |
+
 ## 2026-12-06 — #4128 terminal relay route classification and reconnect
 
 CI [47666762142](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47666762142)
@@ -4139,6 +4175,50 @@ combined cap growth as well as the earlier five-family increases.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19054196 | 19053568 | 19064832 | **19064832** (+11264) | 10636 |
 
+## 2026-12-06 — #4127 bounded cleanup after the master merge
+
+Canonical Rust SDK run [47705875692](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47705875692)
+sealed the Crypto.com, Kraken and Paradex family artifacts at merge-ref source
+`2cad9134cc671448cfa3c9efff4226707715b1f7`. The measured input fingerprint
+`a589c18bf8ee68f2b58a38e096a2b8c4047fe821ff44c08a1d874d7a53842ff1`
+matches runtime head `340063e1f24dfe563ad2f3e56396285f1fa4c056` exactly.
+`update-wasm-caps.mjs` validated each seal and Node module hash, measured the
+larger optimized web/Node module, and restored the existing 10 KiB reserve
+rounded up to KiB. These families exceed their inherited ceilings by 869,
+1,268 and 140 bytes respectively. Unmeasured family and combined caps, build
+flags and optimizer settings are unchanged. New exact-head CLEARs must name
+this measured cap growth. Follow-up TxFlow, Bybit and Bitget fixture changes
+only handle the new action variant and change no runtime source.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cryptocom | 2049893 | 2049024 | 2060288 | **2060288** (+11264) | 10395 |
+| kraken | 2526452 | 2525184 | 2537472 | **2537472** (+12288) | 11020 |
+| paradex | 2555020 | 2554880 | 2566144 | **2566144** (+11264) | 11124 |
+
+## 2026-12-06 — #4127 final cleanup lifecycle combined reserve
+
+Canonical Rust SDK run [47711688444 / combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47711688444/job/146279241155)
+for head `7c22d84ec26e626cd894961b0a012f55e220263a` checked out merge-ref
+`df75f0dffaddd7c7b6adb7304f96bc1c85d18d2a` and passed all 52 combined
+capability conformance tests. Both optimized web and Node modules measured
+19,102,687 bytes (SHA256
+`5062890e74dfbc9ca9456e1bcd4e2b1e440f7a20459e3610b9e6b7c1b171e5a9`),
+exceeding the inherited combined ceiling by 2,015 bytes. The size gate stops
+before combined artifact upload; its same-run budget log supplies both module
+measurements and hashes. The run's Binance family seal independently validates
+the merge-ref source and build-input fingerprint
+`edc6a0887a2abae77cd8c3e97908b52a7348aa27c73f2f4b2b6cc34f86b0abe6`
+against the clean PR head. `planWasmCaps` restores the documented 10 KiB reserve,
+rounded up to KiB, in this separate cap commit. Family caps, build flags and
+optimizer settings are unchanged. Fresh exact-head CLEARs must name this
+combined growth as well as the retained earlier increases; new-head CI must
+execute and pass the complete combined-consumer job.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19102687 | 19100672 | 19112960 | **19112960** (+12288) | 10273 |
+
 ## 2026-12-06 — #4131 expected protective-amend refusal classification
 
 CI [47708985771](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47708985771)
@@ -4164,3 +4244,24 @@ consumers at the new head remain required.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | bybit | 2874456 | 2874368 | 2885632 | **2885632** (+11264) | 11176 |
+
+## 2026-12-06 — #4127 Bitget reserve after protective-refusal merge
+
+Canonical Rust SDK run [47714674190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47714674190)
+sealed Bitget family artifact `16015270560` at merge-ref source
+`797d65a4e4ed5e50dab71e71bab78346fd6dc4c2`. Its build-input fingerprint
+`bb245f6e1b621aa9d6432631fdbb52e33173c0d9f184288791823f927bb824c6`
+matches clean runtime head `1e63f3768422b5db1838c2a0050e6caa81a6cc8b`.
+Both optimized web and Node modules measure 3,114,299 bytes (SHA256
+`c02ccf6fa480f835415b76be93cc44d0c0934591aad2f994c1a205fb5a14be4a`),
+315 bytes above the inherited family ceiling. The same overrun stops the
+Bitget USDC replay before measurement. `update-wasm-caps.mjs` validates the
+artifact seal, source/run identity, pinned tools and flags, and module hashes,
+then restores the existing 10 KiB reserve rounded up to KiB. This separate
+cap commit changes no other ceiling, runtime code or optimizer setting.
+Fresh exact-head CLEARs must name this growth alongside the retained earlier
+increases; all new-head Rust checks and executed combined consumers remain required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bitget | 3114299 | 3113984 | 3125248 | **3125248** (+11264) | 10949 |

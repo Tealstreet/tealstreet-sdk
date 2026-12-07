@@ -261,6 +261,10 @@ so together they run each mode exactly once. #3640 needed four runs to surface
 ~124 failures because the first failing target stopped the job;
 `affected-ci-workflow.test.mjs` pins this shape.
 
+The native test row allows 45 minutes for its cold workspace build and separate
+crypto-provider feature checks. Its source-only cache avoids runner disk exhaustion;
+all three test commands remain required at the existing build concurrency.
+
 Bitunix managed sockets retain private ping bytes, the independent ten-second
 login-answer bound with Observe, first-pong idle gating, balance pacing and
 read/reconciliation controls. Native host configuration validates the declared

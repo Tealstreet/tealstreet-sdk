@@ -466,13 +466,16 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg_and_skipped_cancel() {
     p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
     p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
     p.h.reply_status(503, "upstream unavailable");
-    assert!(p.h.requests.is_empty(), "{:?}", p.h.sent);
+    assert_eq!(p.h.requests.len(), 1, "TP cleanup is pending");
+    p.h.requests.clear();
+    p.h.now += 120_000.;
+    p.h.engine.prepare_dispatch(p.h.now);
+    p.h.collect();
     let error = p.h.failures.last().expect("a visible failure");
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     for expected in [
         format!("stop-loss 701 of cancelled entry {ENTRY} may still be open"),
         format!("take-profit 702 of cancelled entry {ENTRY} may still be open"),
-        "Not cancelled, because an earlier cancel failed".to_owned(),
         ": 555".to_owned(),
     ] {
         assert!(
@@ -1552,4 +1555,20 @@ fn a_stop_move_that_settles_while_the_open_orders_read_is_out_still_warns() {
             && message.contains("was being moved during the check"),
         "{message}"
     );
+}
+
+#[test]
+fn independent_cleanup_survives_a_503_leg_cancel() {
+    let mut p = Placed::new('b');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.h.reply_status(503, "upstream unavailable");
+    assert!(p.h.failures.is_empty(), "{:?}", p.h.failures);
+    p.reply(&order_reply(&leg_row('t', 702, "SELL", "NEW")));
+    p.reply(&leg_cancelled(702));
+    let error = p.h.failures.last().expect("original Unknown remains");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("stop-loss"), "{}", error.message);
+    assert!(!error.message.contains("take-profit"), "{}", error.message);
 }

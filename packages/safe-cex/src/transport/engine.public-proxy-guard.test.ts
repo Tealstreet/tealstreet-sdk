@@ -3,9 +3,6 @@ import type { ExchangeOptions } from '../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// These tests pin today's secondary read-key behaviour (secondaryReadKeys.ts bypasses it).
-vi.mock('../secondaryReadKeys', () => ({ SECONDARY_READ_KEYS_ENABLED: true }));
-
 import { EngineHost } from '@tealstreet/safe-cex-wasm/host';
 import { directTransport } from './direct';
 import { createEngineTransport, resolveEngineRoutingPlan } from './engine';
@@ -13,6 +10,9 @@ import { SignedPublicProxyRefusal } from './publicProxyGuard';
 import { setDefaultTransport } from './registry';
 import { tealstreetTransport } from './tealstreet/tealstreetTransport';
 import { getPublicCorsProxy } from './tealstreet/transportResolution';
+
+// These tests pin today's secondary read-key behaviour (secondaryReadKeys.ts bypasses it).
+vi.mock('../secondaryReadKeys', () => ({ SECONDARY_READ_KEYS_ENABLED: true }));
 
 const mocks = vi.hoisted(() => ({ token: vi.fn(async () => 'proxy-jwt') }));
 vi.mock('../accessToken', async (importOriginal) => ({
@@ -51,6 +51,66 @@ afterEach(() => {
 });
 
 describe('a signed request is never sent toward the public proxy', () => {
+  it('keeps bounded WOO proof reads on secondary and cancels on primary', async () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport(
+      'woo',
+      options({
+        tealstreetProxy: false,
+        tealstreetTunnel: false,
+        overrideProxyUrl: 'https://primary.fixture.test',
+        secondaryProxyUrl: 'https://secondary.fixture.test',
+        secondary_key: 'read-key',
+        secondary_secret: 'read-secret',
+      }),
+      {
+        ...raw,
+        prepareHttp: () => ({
+          bind: (packet) => ({
+            ready: () => true,
+            dispatch: () => raw.request(packet),
+          }),
+        }),
+      },
+    );
+    const engine = {
+      start: vi.fn(() =>
+        JSON.stringify(
+          ['secondary', 'primary'].map((route) => ({
+            op: 'http',
+            request: route === 'secondary' ? 7 : 8,
+            method: route === 'secondary' ? 'GET' : 'DELETE',
+            route,
+            deadlineMs: 1000,
+            timeoutMs: 500,
+            url: 'https://api.woo.org/v1/order/77',
+            headers: [['x-api-key', route]],
+          })),
+        ),
+      ),
+      httpStart: vi.fn(() => ''),
+      httpChunk: vi.fn(() => ''),
+      httpEnd: vi.fn(() => ''),
+      httpFailed: vi.fn(() => ''),
+    };
+    const host = new EngineHost(engine as unknown as WasmEngineLike, routed);
+    try {
+      host.start();
+      await vi.waitFor(() => expect(engine.httpEnd).toHaveBeenCalledTimes(2));
+      expect(engine.httpFailed).not.toHaveBeenCalled();
+      expect(raw.request).toHaveBeenCalledTimes(2);
+      expect(raw.request.mock.calls.find(([packet]) => packet.method === 'GET')?.[0].url).toBe(
+        'https://secondary.fixture.test/https://api.woo.org/v1/order/77',
+      );
+      expect(raw.request.mock.calls.find(([packet]) => packet.method === 'DELETE')?.[0].url).toBe(
+        'https://primary.fixture.test/https://api.woo.org/v1/order/77',
+      );
+    } finally {
+      host.dispose();
+      routed.dispose?.();
+    }
+  });
+
   it('refuses a secondary-key signed read before any I/O (secondary keys fail closed)', async () => {
     const raw = makeRaw();
     const routed = createEngineTransport(

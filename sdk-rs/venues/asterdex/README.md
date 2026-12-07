@@ -142,6 +142,12 @@ V3 vectors, keyless startup/WS, secondary custody and redacted failure paths.
 
 ## Entry-cancel TP/SL cascade (TEAL-181)
 
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 503 Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Unresolved and unchecked legs retain manual-check warnings
+at the deadline; confirmed sibling cleanup removes its own warning.
+
 Attached SL and TP are standalone reduce-only `STOP_MARKET` and
 `TAKE_PROFIT_MARKET` orders, and Aster leaves them open when their entry is
 cancelled (checked live on 2026-12-02). Under TEAL-19 option c, cancelling an

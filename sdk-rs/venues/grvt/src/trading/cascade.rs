@@ -1047,6 +1047,14 @@ impl Cascade {
         }
         notes
     }
+    pub(super) fn queued_note(&self) -> String {
+        let entries: Vec<_> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
+        format!(
+            "Entries {} were not cancelled before the cleanup deadline. Their linked stop-loss and take-profit may still be open; check the entries’ fills and your open orders before changing them",
+            listed(&entries, NOTE_BUDGET - 300)
+        )
+    }
+
     /// The terminal's opening clause and detail. Past the budget each hazard
     /// keeps its own warning and the entries it covers are listed.
     pub(super) fn detail(&self) -> Option<(&'static str, String)> {

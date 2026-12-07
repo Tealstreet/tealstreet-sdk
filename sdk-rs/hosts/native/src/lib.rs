@@ -628,6 +628,12 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     self.socket_health.closed(socket, None);
                 }
                 Action::Http(request) => self.transport.request(request, self.events.clone()),
+                Action::BoundedHttp {
+                    request,
+                    deadline_ms,
+                } => self
+                    .transport
+                    .request_bounded(request, deadline_ms, self.events.clone()),
                 Action::ManagedHttp(action) => {
                     self.turn(|host| host.execute_managed_http(*action));
                 }

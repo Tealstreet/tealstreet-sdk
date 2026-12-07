@@ -82,6 +82,7 @@ pub struct Request {
 }
 struct Job {
     command: CommandId,
+    root: Option<safe_cex_engine::request_context::Context>,
     steps: VecDeque<Step>,
     ids: Vec<String>,
     touches: HashMap<(String, OrderSide), f64>,
@@ -1261,8 +1262,17 @@ impl Woo {
         }
         match planned {
             Ok(steps) => {
+                let root = if steps.iter().any(|step| matches!(step, Step::Cascade(_))) {
+                    match cx.admit_native_independent_writes(120, 120_000) {
+                        Ok(root) => Some(root),
+                        Err(_) => return,
+                    }
+                } else {
+                    None
+                };
                 self.trading.queue.push_back(Job {
                     command,
+                    root,
                     steps,
                     ids: Vec::new(),
                     touches: HashMap::new(),
@@ -1279,6 +1289,59 @@ impl Woo {
             Err(error) => cx.fail(command, not_sent(error)),
         }
     }
+    pub(crate) fn native_cleanup_root(
+        &self,
+        pending: &Pending,
+    ) -> Option<&safe_cex_engine::request_context::Context> {
+        let Pending::Trade(request) = pending else {
+            return None;
+        };
+        self.trading
+            .active
+            .as_ref()
+            .filter(|job| job.command == request.command)
+            .and_then(|job| job.root.as_ref())
+    }
+
+    pub(crate) fn expire_native_cleanup(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.root.as_ref().is_some_and(|root| root.owner() == owner))
+        {
+            if let Some(timer) = self.trading.timer.take() {
+                cx.clear_timer(timer);
+            }
+            self.trade_abort(cx, error);
+            self.trade_pump(cx);
+        } else if let Some(index) = self
+            .trading
+            .queue
+            .iter()
+            .position(|job| job.root.as_ref().is_some_and(|root| root.owner() == owner))
+        {
+            let job = self.trading.queue.remove(index).unwrap();
+            let notes: Vec<_> = job
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Cascade(call) => call.pending(),
+                    _ => None,
+                })
+                .collect();
+            let mut error = error;
+            error.message = cascade::with_notes(error.message, &notes);
+            error.presents = true;
+            let _ = cx.fail_context(job.root.as_ref().unwrap(), error);
+        }
+    }
+
     fn trade_pump(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.trading.waiting || self.trading.timer.is_some() {
             return;
@@ -1290,6 +1353,17 @@ impl Woo {
             let Some(job) = &mut self.trading.active else {
                 return;
             };
+            if !job.steps.is_empty()
+                && let Some(root) = &job.root
+                && let Err(error) = cx.validate_native_independent_writes(root)
+            {
+                self.trade_abort(
+                    cx,
+                    VenueError::new(format!("WOO cancellation cleanup stopped: {error:?}"))
+                        .kind(ErrorKind::Timeout),
+                );
+                continue;
+            }
             let Some(step) = job.steps.pop_front() else {
                 let mut job = self.trading.active.take().unwrap();
                 if !job.notes.is_empty() {
@@ -1304,7 +1378,11 @@ impl Woo {
                     job.errors.push(note);
                 }
                 if job.errors.is_empty() {
-                    cx.done(job.command, json(&job.ids).unwrap());
+                    if let Some(root) = &job.root {
+                        let _ = cx.done_context(root, json(&job.ids).unwrap());
+                    } else {
+                        cx.done(job.command, json(&job.ids).unwrap());
+                    }
                 } else {
                     let unknown = job
                         .errors
@@ -1327,7 +1405,11 @@ impl Woo {
                     // Independent legs cannot prove that the whole command was refused.
                     error.outcome = unknown.then_some(Outcome::Unknown);
                     let event = job.unknown_event(cx.now, &error);
-                    cx.fail(job.command, error);
+                    if let Some(root) = &job.root {
+                        let _ = cx.fail_context(root, error);
+                    } else {
+                        cx.fail(job.command, error);
+                    }
                     emit_unknown(cx, event);
                 }
                 continue;
@@ -1609,7 +1691,12 @@ impl Woo {
             } else {
                 event = job.unknown_event(cx.now, &error);
             }
-            cx.fail(job.command, error);
+            error.presents |= !job.notes.is_empty();
+            if let Some(root) = &job.root {
+                let _ = cx.fail_context(root, error);
+            } else {
+                cx.fail(job.command, error);
+            }
             emit_unknown(cx, event);
         }
         self.trading.waiting = false;
