@@ -164,6 +164,36 @@ path; removing or gating them would restore the EYJ/F06/DZG safety failures.
 The combined ceiling remains 19,064,832 bytes; other families and build flags
 are unchanged. New-head executed combined consumers and size checks remain
 required before merge.
+## 2026-12-07 — master-only composed safety reserve
+
+The maintainer requested a budget-only unblock separate from the unmerged
+BingX identity work in #4130. Fresh canonical builds used master itself,
+`15391641549df17240eb2093a4981a66abffc809`, tree
+`6e01387c09d8ab25add36e04dee3ee6695e3bb36`, input fingerprint
+`5211f2170ddc1119a4f7cfb74270f0336115f98c9b802f9f045a6a81ce3dc55c`.
+No #4130 code is included, and BingX's cap stays 2,521,088 bytes.
+
+The earlier AsterDEX overrun measured 2,542,975 bytes before #4127 landed.
+Current master, including #4131, #4132 and #4127, measures 2,552,186 bytes
+for both AsterDEX targets, SHA256
+`a95c9e8fa6ee22c2fbdaea8f5442b38a1edf31723dd0ca3952a32a66170262a0`.
+Both combined modules measure 19,106,393 bytes, SHA256
+`82da8ce7b02fc2b9bb82df7a54588321d5fecf9dbfa960c3120aab7347a5075e`.
+Both already fit the newer master ceilings, but have less than 10 KiB reserve.
+
+The unchanged updater's `measureCombinedArtifact`, `planWasmCaps` and
+`serializeWasmCaps` generate AsterDEX 2,557,952 → 2,563,072 (+5 KiB),
+leaving 10,886 bytes reserve, and combined 19,112,960 → 19,117,056 (+4 KiB),
+leaving 10,663 bytes reserve. This restores the normal rounded 10 KiB reserve
+for shipped AsterDEX V3 clock recovery (#4132), Bybit protective-amend refusal
+(#4131) and engine-owned independent cleanup (#4127), without uncertain-write
+replay. Other family caps, runtime code and inventories are unchanged.
+
+These are local canonical measurements, not CI seals. Rust 1.99.0,
+wasm-bindgen 0.2.129, Binaryen 132, required optimization, empty Rust flags,
+unchanged profiles and the canonical two `-Oz` passes were used, with one
+Cargo process at `-j2`. One independent CLEAR and successful new-head family
+and combined gates remain required for this budget-only PR.
 
 ## 2026-12-04 — #4068 combined position completeness after master merge
 
