@@ -15,7 +15,7 @@
     "positionLocks": "Position locks",
     "positionLocksDescription": "Locked positions are skipped by Close all, close hotkeys, the command bar and Agent closes. Custom hotkey scripts ignore locks. Take-profit, stop-loss and liquidation still apply.",
     "disablePositionLocksTitle": "Turn off position locks?",
-    "disablePositionLocksConfirm": "Turning off position locks clears all locked positions. Continue?",
+    "disablePositionLocksConfirm": "Turning off position locks clears all position locks. Continue?",
     "lockPosition": "Lock position",
     "unlockPosition": "Unlock position",
     "positionLocked": "Locked",
