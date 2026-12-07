@@ -1608,7 +1608,7 @@ impl Grvt {
                 if let Some((root, _)) = self.trading.native_roots.remove(&id) {
                     let _ = cx.fail_context(&root, error);
                 } else {
-                    cx.fail(id, error);
+                    Self::command_failed(cx, id, error);
                 }
                 self.trade_next(cx);
             }

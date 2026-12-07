@@ -1605,3 +1605,26 @@ fn partially_filled_orders_report_remainder_plus_filled_and_only_terminal_rows_s
     assert_eq!(rows[0]["amount"], 0.5);
     assert_eq!(rows[0]["filled"], 0.2);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_history_refusal_keeps_typed_not_sent() {
+    let (mut e, _) = ready();
+    let request = query(&mut e, fills());
+    e.legacy_http_budget_refused(NOW, request.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+            _ => None,
+        })
+        .expect("typed refusal");
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}

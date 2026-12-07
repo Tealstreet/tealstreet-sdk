@@ -1363,6 +1363,14 @@ impl Kraken {
             serde_json::to_string(&rows).map_err(|error| VenueError::new(error.to_string()))
         });
     }
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        request.history.reject(cx, error);
+    }
     pub(crate) fn history_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,

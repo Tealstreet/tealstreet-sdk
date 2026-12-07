@@ -1385,6 +1385,8 @@ the request allowance exhausted. A refused HTTP preparation or
 typed socket write returns `kind:rateLimited`, `outcome:notSent` and the fixed
 calm allowance message, without waiting, automatic replay or retiring its socket.
 Earlier effects of a multi-leg action retain their existing uncertainty rules.
+Command history, funding, identity, leverage and candle reads preserve the typed
+pre-send refusal through venue callbacks instead of entering network retries.
 No budget failure consumes another user's allowance or installs a venue-wide hold.
 
 `MAX_PAIRS` (32768) covers eight venue families for each of the box's 4096

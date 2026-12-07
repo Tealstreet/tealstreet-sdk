@@ -701,7 +701,17 @@ impl Venue for Kraken {
         }
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, *request, error)
+            }
+            pending => {
+                let previous = self.account.read_error.replace(error.clone());
+                self.on_request_failed(cx, pending, &error.message);
+                self.account.read_error = previous;
+            }
         });
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {

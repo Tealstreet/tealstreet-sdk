@@ -1291,6 +1291,13 @@ fn selector_account(selector: &str) -> Option<&str> {
     (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())).then_some(head)
 }
 impl Grvt {
+    pub(crate) fn command_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        error: impl Into<VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     pub(crate) fn account_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = vec![("Content-Type", "application/json".into())];
         if let Some(session) = &self.account.session {
@@ -2420,7 +2427,7 @@ impl Grvt {
                     };
                     match result {
                         Ok(data) => cx.done(command, data),
-                        Err(error) => cx.fail(command, error),
+                        Err(error) => Self::command_failed(cx, command, error),
                     };
                 }
                 if !failed && revision != self.account.settings_revision {
@@ -2571,13 +2578,15 @@ impl Grvt {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
+        let error = error.into();
         match request {
             Request::Login => {
                 self.account.login_pending = false;
-                let refused = error.contains("(HTTP 401") || error.contains("(HTTP 403");
-                if refused && error.contains(", code 1008)") {
+                let refused =
+                    error.message.contains("(HTTP 401") || error.message.contains("(HTTP 403");
+                if refused && error.message.contains(", code 1008)") {
                     self.fail_authentication_with(cx, code::AUTH_REJECTED, IP_NOT_WHITELISTED);
                 } else {
                     self.fail_authentication(
@@ -2621,7 +2630,14 @@ impl Grvt {
                         command,
                         "GRVT private request failed; retaining previous account state",
                     );
-                    cx.fail(command, "GRVT leverage request failed");
+                    let error = if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                        && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    {
+                        error
+                    } else {
+                        VenueError::new("GRVT leverage request failed")
+                    };
+                    Self::command_failed(cx, command, error);
                     return;
                 } else {
                     self.account.leverage_pending = false;

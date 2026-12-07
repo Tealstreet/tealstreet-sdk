@@ -409,3 +409,112 @@ fn open_ended_funding_window_with_no_limit_walks_past_the_default() {
     }
     assert!(h.take().url.contains("funding-history"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_history_and_funding_refuse_once_with_typed_not_sent() {
+    for funding in [false, true] {
+        let mut h = Harness::new();
+        let query = if funding {
+            Query::Income {
+                symbol: Some("BTCUSDT".into()),
+                kind: Some("FUNDING_FEE".into()),
+                from_ms: Some(h.now - 60_000.),
+                to_ms: Some(h.now),
+                limit: None,
+            }
+        } else {
+            Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: Some(h.now - 60_000.),
+                to_ms: Some(h.now),
+                limit: None,
+            }
+        };
+        h.engine
+            .handle(h.now, Event::Command(Command::Query { command: 1, query }));
+        let preparation = h
+            .engine
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    safe_cex_engine::request_context::HttpAction::Prepare {
+                        preparation, ..
+                    } => Some(preparation),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("managed history preparation");
+        h.engine.http_preparation_failed(
+            h.now,
+            preparation,
+            safe_cex_engine::request_context::Error::Invalid,
+            safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+                .kind(safe_cex_engine::ErrorKind::RateLimited)
+                .outcome(safe_cex_engine::Outcome::NotSent),
+        );
+        let actions: Vec<_> = h.engine.drain_actions().collect();
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "funding={funding}");
+        assert_eq!(
+            errors[0].kind,
+            Some(safe_cex_engine::ErrorKind::RateLimited)
+        );
+        assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            Action::Http(_) | Action::BoundedHttp { .. } | Action::SetTimer { .. }
+        )));
+        assert!(!actions.iter().any(|a| matches!(a, Action::ManagedHttp(action) if matches!(&**action, safe_cex_engine::request_context::HttpAction::Prepare { .. }))));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_candles_refuse_once_with_typed_not_sent() {
+    let mut h = Harness::new();
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::FetchCandles {
+            command: 1,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(10),
+            from_ms: None,
+            to_ms: None,
+        }),
+    );
+    let request = h
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .expect("candle request");
+    h.engine
+        .legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+            _ => None,
+        })
+        .expect("typed refusal");
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}

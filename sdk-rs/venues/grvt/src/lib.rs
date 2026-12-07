@@ -1390,12 +1390,21 @@ impl Venue for Grvt {
         pending: Pending,
         error: safe_cex_engine::VenueError,
     ) {
-        if matches!(pending.job, Job::Account(account::Request::Builders { .. }))
-            && error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+        if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
             && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
         {
-            self.builder_failed(cx, error);
-            return;
+            if let Job::History(request) = pending.job {
+                self.history_rejected(cx, *request, error);
+                return;
+            }
+            if let Job::Identity { command } = pending.job {
+                self.identity_failed(cx, command, error);
+                return;
+            }
+            if let Job::Account(request) = pending.job {
+                self.account_failed(cx, request, error);
+                return;
+            }
         }
         if let Job::Trade(request) = pending.job {
             self.trade_preparation_failed(cx, request, error);

@@ -434,6 +434,7 @@ impl Venue for Coinbase {
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Public(request) => self.public_failed(cx, request, error),
             Pending::Trading(request) => self.trading_unsent(cx, request, error),
             Pending::History(request) => self.history_unsent(cx, request, error),
             pending => self.fail_unsent(cx, pending, &error.message),

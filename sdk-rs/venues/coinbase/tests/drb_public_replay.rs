@@ -835,3 +835,66 @@ fn live_public_trades_keep_taker_side_and_base_amount() {
         assert_eq!(row["timestamp"], trade["timestamp"]);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_drb_public_reads_keep_typed_not_sent() {
+    for trades in [false, true] {
+        let mut s = Replay::ready();
+        let command = if trades {
+            Command::Query {
+                command: 91,
+                query: Query::PublicTrades {
+                    symbol: SYMBOL.into(),
+                    limit: Some(10),
+                },
+            }
+        } else {
+            Command::FetchCandles {
+                command: 91,
+                symbol: SYMBOL.into(),
+                interval: Interval::M1,
+                limit: Some(10),
+                from_ms: None,
+                to_ms: None,
+            }
+        };
+        s.engine.handle(s.now, Event::Command(command));
+        let preparation = s
+            .engine
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    safe_cex_engine::request_context::HttpAction::Prepare {
+                        preparation, ..
+                    } => Some(preparation),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("public read preparation");
+        s.engine.http_preparation_failed(
+            s.now,
+            preparation,
+            safe_cex_engine::request_context::Error::Invalid,
+            safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+                .kind(safe_cex_engine::ErrorKind::RateLimited)
+                .outcome(safe_cex_engine::Outcome::NotSent),
+        );
+        let actions: Vec<_> = s.engine.drain_actions().collect();
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+                _ => None,
+            })
+            .expect("typed refusal");
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
+    }
+}
