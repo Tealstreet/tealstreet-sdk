@@ -7,6 +7,45 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 bounded uncertainty after the master-only budget split
+
+The master-only reserve was split into #4135 and merged separately. This
+BingX fix then plain-merged master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`
+at `800999c62808d60461dd1c0bb0562b33238078bb`, with first parent
+`0f7c4c0b56f91d64dadf791dd1a11b4fac217961` and tree
+`2e7fcdadd60fe4a95042b23263220d0e276648dd`. Both histories were preserved;
+the unchanged generator reconciled both parent cap files before measurement.
+
+Fresh canonical builds of that actual merged tree measured both BingX targets
+at 2,527,060 bytes, SHA256
+`e4bb3d9e29c5b694ba21f6e52df3015a21f1be942ea861178a2deff8490a6822`,
+and both combined targets at 19,127,137 bytes, SHA256
+`50bb245ce1db58ad6536aa8ce866d8bfc6d9904cd044ba2b77053eace0df74cb`.
+The build-input fingerprint is
+`bbe676965c12786647e1778457836d9b065cc80ef687108339dcaf27ab584747`.
+These are local canonical measurements, not CI seals.
+
+The unchanged updater's `measureCombinedArtifact`, `planWasmCaps` and
+`serializeWasmCaps` generate BingX 2,537,472 bytes with 10,412 bytes reserve,
+and combined 19,137,536 bytes with 10,399 bytes reserve. Relative to the new
+master, this is +16 KiB BingX and +20 KiB combined. AsterDEX 2,563,072 and
+Bitget 3,125,248 remain exactly master's values; the earlier proposals below
+are historical, not additional increases in this revision.
+
+The shipped safety code retains unknown lineage when bounded tables overflow
+or age out, preserves sent unresolved legs after command retirement, captures
+row-derived replacement identity before dispatch, and fences placements that
+overlap a symbol probe. Both pending lists and native link lists remain bounded
+to 768 rows, with sticky incomplete evidence instead of a false settled result.
+Explicit leg supersession and market-scoped pending evidence remain fail-closed
+follow-ups in TEAL-374; no leg DELETE is inferred from either missing proof.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
 ## 2026-12-07 — #4130 after the independent-write cleanup merge
 
 The maintainer requested a plain merge of master after #4127 (TEAL-362)
