@@ -1372,8 +1372,10 @@ command ancestry rather than HTTP method; write readbacks retain that ancestry
 through response and timer continuations. Deferred independent reads do not inherit
 the preceding response's write allowance. Hyperliquid amend sizing/mark/role reads
 and KuCoin trading metadata chains retain their own prerequisite ownership.
-Later-page history budget refusals retain accepted rows with a closed typed
-`rateLimited/notSent` completeness record; the first page still fails typed.
+On venues with partial-result history contracts, later-page budget refusals retain
+accepted rows with a closed typed `rateLimited/notSent` completeness record. Strict
+rejection contracts (including BingX) return the typed failure without rows;
+the first page still fails typed.
 Shared HTTP session authentication
 (Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
 reserve so reads cannot prevent prerequisites needed by queued writes. A budget

@@ -9,7 +9,7 @@ fn init() -> InitPayload {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lighter_final_construction_budget_refusal_stays_typed() {
     tokio::task::LocalSet::new()
         .run_until(async {

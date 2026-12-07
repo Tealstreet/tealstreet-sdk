@@ -4042,6 +4042,125 @@ fn refused_metadata_settles_waiting_placement_without_retry_or_timeout() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn refused_mode_metadata_leaves_unrelated_cancel_queued() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 1.);
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["old".into()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let token = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getPositionMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let (timer, at_ms) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 20. => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    let margin = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.actions.extend(actions);
+    h.engine.http_prepared(
+        h.now,
+        margin,
+        safe_cex_engine::request_context::Prepared {
+            id: margin.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let margin = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind {
+                    permit, request, ..
+                } => {
+                    h.engine.claim_http(h.now, permit).unwrap();
+                    Some(request)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.response(
+        &margin,
+        200,
+        r#"{"code":"200000","data":{"marginMode":"ISOLATED"}}"#,
+    );
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
+    );
+    h.actions.extend(actions);
+    h.now = at_ms;
+    h.event(Event::TimerFired { timer });
+    let cancel = h.take("/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    assert!(h.done(2).is_ok());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn protective_metadata_refusal_keeps_original_and_typed_error() {
     use safe_cex_engine::request_context::{Error, HttpAction};
     let mut h = Harness::new();

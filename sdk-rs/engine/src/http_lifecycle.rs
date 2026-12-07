@@ -2187,6 +2187,11 @@ impl<V: Venue> Engine<V> {
         self.io.core.request_contexts.enter_delivery(&delivery);
         if let Some(pending) = self.io.discard_managed(request) {
             self.begin_event_scope();
+            #[cfg(not(target_arch = "wasm32"))]
+            let previous_budget = std::mem::replace(
+                &mut self.io.core.budget_write_delivery,
+                pending.budget_write_owned,
+            );
             #[cfg(feature = "http-plans")]
             {
                 self.io.core.http_history_failure = None;
@@ -2207,6 +2212,10 @@ impl<V: Venue> Engine<V> {
                 cx.finish_owned_read_failure(&delivery, error);
             });
             self.io.core.http_delivery = previous;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.io.core.budget_write_delivery = previous_budget;
+            }
         }
         self.io.core.request_contexts.exit_delivery(&delivery);
         #[cfg(feature = "repair-mutations")]

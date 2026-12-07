@@ -4386,6 +4386,73 @@ fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn refused_new_placement_releases_its_client_id_but_unknown_keeps_it() {
+    for unknown in [false, true] {
+        let mut e = boot();
+        let placed = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 81,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let id = opts().client_order_id.unwrap();
+        assert_eq!(e.store().order(&id).unwrap().status, OrderStatus::Creating);
+        if unknown {
+            e.handle(
+                NOW + 5.,
+                Event::HttpFailed {
+                    request: placed.id,
+                    error: "lost reply",
+                },
+            );
+        } else {
+            e.legacy_http_budget_refused(
+                NOW + 5.,
+                placed.id,
+                "Allowance reached. Try again shortly.",
+            );
+        }
+        let actions: Vec<_> = e.drain_actions().collect();
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        if unknown {
+            assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_some());
+        } else {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_none());
+        }
+        let retry = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 82,
+                orders: vec![opts()],
+            },
+        );
+        if unknown {
+            assert!(
+                done(&retry, 82)
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("already active")
+            );
+        } else {
+            let _ = http(retry, "create_order");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn budget_refused_second_snapshot_cancel_keeps_the_first_attempt() {
     let mut e = boot();
     seed(&mut e);

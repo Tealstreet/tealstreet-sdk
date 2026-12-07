@@ -9,7 +9,12 @@ impl IoCore {
                 self.http_delivery
                     .as_ref()
                     .map_or(self.budget_write_delivery, |delivery| {
-                        self.request_contexts.write_owned(delivery.context.owner())
+                        match delivery.context.owner() {
+                            crate::request_context::Owner::Background { .. } => {
+                                self.budget_write_delivery
+                            }
+                            owner => self.request_contexts.write_owned(owner),
+                        }
                     })
             },
             |(_, intent)| {
@@ -101,6 +106,7 @@ mod tests {
         refused: Option<VenueError>,
         deferred: bool,
         managed_timer: bool,
+        refusal_continuation: bool,
     }
     fn issue(cx: &mut Cx<'_, ()>, method: Method) {
         cx.request(
@@ -163,6 +169,10 @@ mod tests {
             }
         }
         fn on_sign_error(&mut self, cx: &mut Cx<'_, ()>, _: (), error: VenueError) {
+            if self.refusal_continuation {
+                issue(cx, Method::Get);
+                return;
+            }
             self.refused = Some(error.clone());
             cx.fail(7, error);
         }
@@ -270,6 +280,161 @@ mod tests {
         );
         e.legacy_http_budget_refused(3., request.id, "duplicate");
         assert_eq!(e.drain_actions().count(), 0);
+    }
+
+    #[test]
+    fn background_preparation_failure_keeps_captured_budget_ownership() {
+        for write in [false, true] {
+            let mut e = crate::test_support::seeded_engine(Legacy::default());
+            e.start(0.);
+            e.handle(
+                1.,
+                Event::Command(if write {
+                    Command::CancelOrders {
+                        command: 7,
+                        ids: vec!["order".into()],
+                    }
+                } else {
+                    read()
+                }),
+            );
+            let first = request(&mut e);
+            e.handle(
+                2.,
+                Event::HttpResponse {
+                    request: first.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+            let _ = request(&mut e);
+            e.venue.managed_timer = true;
+            e.venue.refusal_continuation = true;
+            e.handle(
+                3.,
+                Event::TimerFired {
+                    timer: e.venue.timer.unwrap(),
+                },
+            );
+            e.prepare_dispatch(3.);
+            let token = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                            Some(preparation)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(e.http_request_write_owned(token), write);
+            e.http_preparation_failed(
+                4.,
+                token,
+                crate::request_context::Error::Invalid,
+                VenueError::new("route unavailable").kind(ErrorKind::Network),
+            );
+            let next = request(&mut e);
+            assert_eq!(
+                e.legacy_http_budget_class(next.id, &next.url),
+                if write {
+                    RequestClass::OrderWrite
+                } else {
+                    RequestClass::Read
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn background_response_keeps_captured_budget_ownership_for_reads_and_timers() {
+        for write in [false, true] {
+            let mut e = crate::test_support::seeded_engine(Legacy::default());
+            e.start(0.);
+            let command = if write {
+                Command::CancelOrders {
+                    command: 7,
+                    ids: vec!["order".into()],
+                }
+            } else {
+                read()
+            };
+            e.handle(1., Event::Command(command));
+            let first = request(&mut e);
+            e.handle(
+                2.,
+                Event::HttpResponse {
+                    request: first.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+            let _ = request(&mut e);
+            e.venue.managed_timer = true;
+            e.handle(
+                3.,
+                Event::TimerFired {
+                    timer: e.venue.timer.unwrap(),
+                },
+            );
+            let managed = crate::test_support::prepared_actions(&mut e, 3.)
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Http(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap();
+            let expected = if write {
+                RequestClass::OrderWrite
+            } else {
+                RequestClass::Read
+            };
+            assert_eq!(
+                e.legacy_http_budget_class(managed.id, &managed.url),
+                expected
+            );
+            e.handle(
+                4.,
+                Event::HttpResponse {
+                    request: managed.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+            let next = request(&mut e);
+            assert_eq!(e.legacy_http_budget_class(next.id, &next.url), expected);
+            e.handle(
+                5.,
+                Event::TimerFired {
+                    timer: e.venue.timer.unwrap(),
+                },
+            );
+            e.prepare_dispatch(5.);
+            let token = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                            Some(preparation)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(e.http_request_write_owned(token), write);
+        }
     }
 
     #[test]

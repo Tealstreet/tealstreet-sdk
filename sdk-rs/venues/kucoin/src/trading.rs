@@ -1094,7 +1094,9 @@ impl Kucoin {
         error: &VenueError,
     ) {
         for job in self.trading.jobs.values_mut().filter(|job| {
-            job.input.is_some() && symbol.is_none_or(|symbol| job.metadata_started.contains(symbol))
+            job.input.is_some()
+                && !job.metadata_started.is_empty()
+                && symbol.is_none_or(|symbol| job.metadata_started.contains(symbol))
         }) {
             job.input = None;
             job.steps.clear();

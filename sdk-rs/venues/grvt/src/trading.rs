@@ -1916,6 +1916,15 @@ impl Grvt {
     ) {
         let outcome = error.outcome.unwrap_or(Outcome::NotSent);
         if outcome == Outcome::NotSent
+            && let Effect::Place(order) = &request.step.effect
+            && cx
+                .store
+                .order(&order.id)
+                .is_some_and(|current| current.status == OrderStatus::Creating)
+        {
+            cx.store.remove_orders(&[&order.id]);
+        }
+        if outcome == Outcome::NotSent
             && let Effect::CancelExact(target) = &request.step.effect
         {
             request.plan.cancel_attempts.retain(|id| id != &target.id);
