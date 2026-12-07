@@ -7,6 +7,82 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — BingX indexed supersession queries
+
+Source `d8a96131ead0bce6f91eda6b27f2698e68bbc46d`, tree `bbf2d9612c99b5986018f023333d340f64236238`, includes master
+`1b03603f13d70921c69eee74f71f2a5c496b24b5`. Fresh canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `ce962d670dfe37b67ac5ccb60199af1a11730f1f42f3d8f28751aaafa5d6337f`.
+These are retained local measurements, not CI seals.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2551890 | 2563072 | 2563072 | 2563072 | 11182 |
+| combined | 19147447 | 19158016 | 19158016 | 19158016 | 10569 |
+
+- bingx web and Node SHA256: `cfce1c2cef40780214b1d097c3517c25f95ee78b1ec5bdbdc5371f20f3c5f679`.
+- combined web and Node SHA256: `62524d393f11aed82c51c7e44b42d8ab051808c208d295adaf9a1b9e9e221b3a`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions regenerate caps while preserving every existing floor and the
+10 KiB reserve. Native leg queries index predecessor membership once and
+reuse chain key/destination sets for shared-ID checks, removing nested proof
+scans during frame import without changing the refusal predicates. The
+optimized full-capacity correctness case measured 5.41 s before and 0.62 s
+after on the same native toolchain; these local observations are not CI
+performance seals or thresholds. Other family caps, build profiles, optimizer
+and generator remain unchanged.
+
+## 2026-12-07 — BingX bounded proof retention on composed master
+
+Source `7ec87eaa2593e0de51d8df1ea10981448b72d0c3`, tree `21b0a1d936ae68d63d0cf85ad83d455dc861b580`, includes master
+`1b03603f13d70921c69eee74f71f2a5c496b24b5`. Canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `4b31fd46eb0b8659e2c21601881f6099ab559da2eab0ea8664555807ed3b6616`.
+These are retained local measurements, not CI seals.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2551848 | 2558976 | 2563072 | **2563072** (+4096) | 11224 |
+| combined | 19147018 | 19152896 | 19158016 | **19158016** (+5120) | 10998 |
+
+- bingx web and Node SHA256: `9db4e178f7e5b2c88432e8f3ec5de856db486d76e0ec8528806cac75d022f9ca`.
+- combined web and Node SHA256: `6fee49eb968bf73309cba67f4dfb225f87e6538840a4fa7d59f6225035b7d4e1`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions regenerate the caps after the master merge, preserving both parent
+floors and the 10 KiB reserve. Resolved supersession chains compact only after
+the complete native transition or imported union; proofs age with retained or
+pending clients. Forks, cycles, shared identities and irreducible overflow
+remain conservative. This avoids exhausting global pending capacity through
+routine confirmed edits, including at the saturated single-edge boundary.
+All other family caps, optimizer, profiles and generator remain unchanged.
+
+## 2026-12-07 — BingX transported supersession and pending market scope
+
+Source `3186da63e94a1d7b605904488fc276e69585024e`, tree `09d44475124e17b90c4800b9a3d4c4e99ad81374`, includes master
+`a51d5a9331`. Canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `2c1b990e16608a87ba84bfabadfc0e3e83baa891a6f790c6a0c485aec5c86d03`.
+These are local measurements, not CI seals.
+
+| module   | measured B | cap before | rule-17 target |             cap after | reserve B |
+| -------- | ---------: | ---------: | -------------: | --------------------: | --------: |
+| bingx    |    2548677 |    2540544 |        2558976 |  **2558976** (+18432) |     10299 |
+| combined |   19142129 |   19140608 |       19152896 | **19152896** (+12288) |     10767 |
+
+- bingx web and Node SHA256: `81c24f7e83f551b3f4b2f113a84ffdc276968d7890829b09c2a1cb5be07890d1`.
+- combined web and Node SHA256: `a0102e913f69f1d8b9190c69efc31e8fb734d81ddedde7871f94adc5160b6b51`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions generated the caps from both retained modules. The 10 KiB reserve,
+all other family floors, inventory, optimizer and generator remain unchanged.
+Growth carries bounded supersession proofs, market-scoped pending placement
+provenance and probe generations, conflict retention, and legacy-state decoding.
+
 ## 2026-12-07 — #4130 live cascade authority after the Lighter master merge
 
 Source fix `f626131d4b3db8192b4cfb29313c4362fdb126ca` then plain-merged

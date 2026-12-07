@@ -3,7 +3,7 @@
 //! the position mode is known, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
-//! Version 5, little-endian: a version byte; a flags byte (mode known); the
+//! Version 6, little-endian: a version byte; a flags byte (mode known); the
 //! observations sorted by order id, each as strings (a u32 length and UTF-8
 //! bytes) plus an attached byte. The observed order itself is the store's: a
 //! frame-fed engine's ingested ORDERS are its reconcile.
@@ -13,7 +13,7 @@
 use super::{Observation, Trading, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
 
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const MODE_KNOWN: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -101,6 +101,9 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
     } else {
         cascade::LinkState::default()
     };
+    if version < 6 {
+        links.legacy();
+    }
     if version < 5 {
         links.pending_incomplete = true;
     }
@@ -288,6 +291,25 @@ mod tests {
             let links = serde_json::to_value(decode(&state).unwrap().4).unwrap();
             assert_eq!(links["pending_incomplete"], true, "version={version}");
         }
+    }
+
+    #[test]
+    fn version_five_imports_links_and_pending_without_new_authority() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let payload = serde_json::json!({
+            "placed": [["701", client]], "pending": [client], "pending_incomplete": false,
+            "scopes": [[client, "ETHUSDT"]], "superseded": [["701", "702", client]]
+        })
+        .to_string();
+        let mut legacy = vec![5, MODE_KNOWN];
+        legacy.extend_from_slice(&[0; 12]);
+        put_str(&mut legacy, &payload);
+        let links = serde_json::to_value(decode(&legacy).unwrap().4).unwrap();
+        assert_eq!(links["placed"][0][0], "701");
+        assert_eq!(links["pending"][0], client);
+        assert_eq!(links["pending_incomplete"], false);
+        assert_eq!(links["scopes"], serde_json::json!([]));
+        assert_eq!(links["superseded"], serde_json::json!([]));
     }
 
     #[test]

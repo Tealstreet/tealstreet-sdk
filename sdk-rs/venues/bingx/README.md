@@ -212,6 +212,7 @@ or a missing client ID, as for an order placed in the BingX app) is decided by
 ONE read of the symbol's open orders (`GET /openApi/swap/v2/trade/openOrders`,
 TEAL-196), queued after every cancel in the command and shared by every such
 entry on that symbol:
+
 - no conditional order open (every row `LIMIT` or `MARKET`, or one this command
   cancels): no leg can be left, so the cancel succeeds with no warning;
 - any other order open, of any type: the warning stays, naming each candidate's
@@ -230,6 +231,7 @@ link too.
 
 Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
+
 - a refused leg cancel, naming the leg's order ID and BingX's reply;
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a leg this client placed that BingX has no record of (80016, 109421) by its
@@ -251,7 +253,7 @@ Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 
-VENUE_STATE version 5 carries the bounded native placement-ID links to frame-fed
+VENUE_STATE version 6 carries the bounded native placement-ID links to frame-fed
 engines, including links for entries whose account rows omit `clientOrderId`.
 Sent, unconfirmed linked leg placements remain pending after command retirement
 and across handoffs; queued legs that never left are not retained. Later snapshots
@@ -275,9 +277,9 @@ after its entry cancellation is confirmed Applied.
 Both retained and decoded pending lists are bounded to 768 IDs. A separate
 sticky `pending_incomplete` overflow bit prevents exact retained IDs from
 overriding lost pending-placement evidence. Versions 1–4 without that evidence
-import as pending unknown; version 5 carries it explicitly. Pending uncertainty
+import as pending unknown; versions 5 and 6 carry it explicitly. Unresolved pending uncertainty
 stays sticky for the engine session, including after a
-legacy frame is followed by version 5 frames. Lost identity is not restored by omission.
+legacy frame is followed by current frames. Lost identity is not restored by omission.
 Overflow and aged
 links remain conservative across handoffs: an unretained replacement cannot use a
 plain client ID to silently rule out its old protection. This may require a symbol
@@ -308,13 +310,27 @@ lot does not schedule a symbol read; a standalone split leg can remain open with
 split protection separately. A reload cannot recover an unreported linkage by
 matching a conditional order's price, side or quantity.
 
-[TEAL-374](https://linear.app/tealstreet/issue/TEAL-374/bingx-follow-up-carry-leg-supersession-and-market-scope-in-transported)
-tracks two fail-closed handoff limitations. Without explicit supersession proof,
-importing a moved leg's new native ID keeps both candidates ambiguous and the leg
-pending; cancellation warns that it may still be open and sends no leg DELETE.
-Pending evidence also lacks market identity, so an unresolved leg on another symbol
-can keep an otherwise empty symbol check warning. Both retain uncertainty rather
-than guessing which leg or market is safe; neither permits a wrong cancel.
+Version 6 also carries bounded `(old native ID, new native ID, leg client ID)`
+supersession proofs from confirmed stop moves. A single consistent chain replaces
+its predecessors with the confirmed final native ID, including at capacity and
+across further handoffs; stale snapshots cannot resurrect a superseded candidate.
+Missing confirmations, forks, cycles, identity conflicts and unrelated candidates
+retain pending uncertainty. Proofs age out with their retained/pending leg clients.
+At capacity, a resolved chain keeps its newest edge; replaying an older forgotten
+identity makes only that client's candidates ambiguous. This keeps repeated
+confirmed edits from exhausting proof capacity or disabling unrelated cleanup.
+Irreducible proof overflow retains the existing sticky pending-unknown fence.
+Proof membership uses sets per leg query, avoiding repeated full proof scans
+for each retained candidate during frame-state import.
+
+Pending leg provenance includes its normalized market, captured from the admitted
+placement even after a sent Unknown retires. Empty symbol probes and their overlap
+generations consider only that market. Missing or conflicting market identity stays
+unscoped and conservative. Scope and generation maps are bounded to 768 entries;
+missing scope or generation capacity falls back to global uncertainty. Versions
+1–5 still import: their links and pending evidence retain their prior meaning,
+without supersession or market authority. Versions 1–4 still imply pending overflow
+uncertainty. No transport Unknown is resent.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 
@@ -396,7 +412,7 @@ parameter and timestamp refusals keep their existing classifications.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including
-only the *names* `timestamp`/`signature`), numeric/numericOverInt64/other/missing
+only the _names_ `timestamp`/`signature`), numeric/numericOverInt64/other/missing
 target-ID class and digit count, closed target kind, symbol-format class and replacement origin.
 No parameter values, native identities, symbols, keys, prices or signatures enter
 this record. Unknown parameter names are omitted and set `hasOtherParameters`.
