@@ -1671,7 +1671,7 @@ mod venue_message_tests {
             serde_json::to_string(&message).unwrap(),
             r#""fixture venue message""#
         );
-        assert_eq!(format!("{message:?}"), r#""fixture venue message""#);
+        assert_eq!(format!("{message:?}"), "VenueMessage { .. }");
         assert_eq!(message.clone().into_string(), "fixture venue message");
         assert_eq!(
             std::mem::size_of::<Option<VenueMessage>>(),
