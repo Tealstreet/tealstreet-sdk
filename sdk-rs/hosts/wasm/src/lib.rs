@@ -613,6 +613,14 @@ fn encode(actions: &[Action]) -> String {
             Action::Http(request) => ActionOut::Http {
                 packet: HttpPacket::from(request),
             },
+            Action::BoundedHttp {
+                request,
+                deadline_ms,
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },

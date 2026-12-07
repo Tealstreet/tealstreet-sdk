@@ -114,7 +114,7 @@ fn request(actions: &[Action]) -> HttpRequest {
     actions
         .iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 Some(r.clone())
             } else {
                 None
@@ -173,7 +173,11 @@ fn signer_failure_is_not_sent_and_does_not_fall_back_to_local_material() {
     for protective in [false, true] {
         let (mut engine, provider) = engine(true, true);
         let actions = place(&mut engine, protective);
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
         assert_eq!(error(&actions).outcome, Some(Outcome::NotSent));
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
         assert!(!format!("{actions:?}").contains(MATERIAL));
@@ -223,11 +227,10 @@ fn ambiguous_dispatched_writes_keep_unknown_and_are_never_replayed() {
                 );
                 assert_eq!(error(&actions).venue_code.as_deref(), Some("-1003"));
             }
-            assert!(
-                !actions
-                    .iter()
-                    .any(|a| matches!(a, Action::Http(_) | Action::Sign { .. }))
-            );
+            assert!(!actions.iter().any(|a| matches!(
+                a,
+                Action::Http(_) | Action::BoundedHttp { .. } | Action::Sign { .. }
+            )));
             assert_eq!(provider.requests.lock().unwrap().len(), 1);
             assert!(!format!("{actions:?}").contains(MATERIAL));
         }
@@ -284,7 +287,11 @@ fn cancel_all_rate_limit_survives_the_next_legs_signing_failure() {
     assert!(failure.message.contains("/v3/orders/pending"));
     assert!(failure.message.contains("fixture rate limit"));
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     assert!(!format!("{actions:?}").contains(MATERIAL));
 }
 
@@ -396,17 +403,20 @@ fn ordinary_and_protective_cancel_amend_keep_wire_and_failure_boundaries() {
             );
             let actions: Vec<_> = delegated.drain_actions().collect();
             assert_eq!(error(&actions).outcome, Some(Outcome::Unknown));
-            assert!(
-                !actions
-                    .iter()
-                    .any(|a| matches!(a, Action::Http(_) | Action::Sign { .. }))
-            );
+            assert!(!actions.iter().any(|a| matches!(
+                a,
+                Action::Http(_) | Action::BoundedHttp { .. } | Action::Sign { .. }
+            )));
             let (mut refused, _) = engine(true, true);
             seed(&mut refused);
             refused.handle(NOW, Event::Command(command()));
             let actions = safe_cex_engine::test_support::prepared_actions(&mut refused, NOW);
             assert_eq!(error(&actions).outcome, Some(Outcome::NotSent));
-            assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+            );
         }
     }
 }
@@ -553,7 +563,7 @@ fn assert_unknown_hook_cases(cases: &[(Option<u16>, &str, usize)]) {
             assert!(
                 !actions
                     .iter()
-                    .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+                    .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method != Method::Get))
             );
             e.handle(
                 NOW + 2.,

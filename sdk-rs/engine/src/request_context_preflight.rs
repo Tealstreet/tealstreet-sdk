@@ -81,6 +81,7 @@ impl ContextRegistry {
                 last_deadline: now,
                 writes: None,
                 engine_unknown: None,
+                independent: None,
                 mutation_declared,
                 pending: 0,
                 deliveries: 0,

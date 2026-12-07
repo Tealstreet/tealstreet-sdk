@@ -380,7 +380,7 @@ impl Managed {
             return Err(Error::Revoked);
         }
         self.validate(registry, now)?;
-        registry.egress_live(self.lifecycle.context())
+        registry.validate_send(self.lifecycle.context(), now)
     }
 
     pub(super) fn delivery(&self) -> request_context_registry::Delivery {
@@ -1424,7 +1424,43 @@ impl crate::engine::CoreIo<'_> {
         }
     }
 
+    pub(super) fn retire_native_independent_request(&mut self, request: RequestId) -> bool {
+        let mut unsent = self
+            .core
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(packet) if packet.id == request));
+        self.pending.discard(request);
+        self.core.streams.remove(&request);
+        self.core.incoming.remove(&request);
+        #[cfg(feature = "order-locks")]
+        self.core.order_read_tokens.remove(&request);
+        if let Some(signing) = self.core.signing.remove_request(request) {
+            unsent = true;
+            self.core.actions.push(Action::ClearTimer {
+                timer: signing.timer,
+            });
+        }
+        self.core.actions.retain(|action| match action {
+            Action::Http(packet) => packet.id != request,
+            Action::SignedOutbound { outbound, .. } => {
+                !matches!(&**outbound, Action::Http(packet) if packet.id == request)
+            }
+            _ => true,
+        });
+        unsent
+    }
+
     pub(super) fn retire_http_command(&mut self, command: CommandId) {
+        let requests = self
+            .core
+            .request_contexts
+            .native_independent_requests(command)
+            .to_vec();
+        for request in requests {
+            self.retire_native_independent_request(request);
+        }
+
         #[cfg(feature = "http-plans")]
         if let Some(timer) = self.core.request_contexts.plan_timer(command) {
             self.core.timers.remove(&timer);
@@ -2970,31 +3006,42 @@ impl<V: Venue> Engine<V> {
                         store: &mut self.store,
                         io: &mut self.io,
                     };
-                    #[cfg(feature = "http-plans")]
-                    let sealed = if let Some(failure) = cx
-                        .io
-                        .core
-                        .request_contexts
-                        .independent_plan_failure(&delivery, error.clone())
-                    {
-                        cx.with_independent_plan_failure(
-                            plan.as_ref()
-                                .expect("independent failure belongs to a Plan"),
-                            failure,
-                            |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
-                        )
-                    } else if let Some(plan) = &plan {
-                        cx.fail_plan_owned(plan, error)
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.request_contexts.independent_failure(&delivery)
                     } else {
-                        cx.fail_context(&delivery.context, error)
+                        None
                     };
-                    #[cfg(feature = "http-plans")]
-                    let context_sealed = sealed.is_ok() && plan.is_none();
-                    #[cfg(not(feature = "http-plans"))]
-                    let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
-                    if context_sealed {
-                        self.venue
-                            .discard_unproven_http_command(delivery.context.owner());
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        let sealed = if let Some(failure) = cx
+                            .io
+                            .core
+                            .request_contexts
+                            .independent_plan_failure(&delivery, error.clone())
+                        {
+                            cx.with_independent_plan_failure(
+                                plan.as_ref()
+                                    .expect("independent failure belongs to a Plan"),
+                                failure,
+                                |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
+                            )
+                        } else if let Some(plan) = &plan {
+                            cx.fail_plan_owned(plan, error)
+                        } else {
+                            cx.fail_context(&delivery.context, error)
+                        };
+                        #[cfg(feature = "http-plans")]
+                        let context_sealed = sealed.is_ok() && plan.is_none();
+                        #[cfg(not(feature = "http-plans"))]
+                        let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
+                        if context_sealed {
+                            self.venue
+                                .discard_unproven_http_command(delivery.context.owner());
+                        }
                     }
                 }
             } else {

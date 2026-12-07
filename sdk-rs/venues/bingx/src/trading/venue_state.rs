@@ -3,16 +3,17 @@
 //! the position mode is known, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
-//! Version 3, little-endian: a version byte; a flags byte (mode known); the
+//! Version 5, little-endian: a version byte; a flags byte (mode known); the
 //! observations sorted by order id, each as strings (a u32 length and UTF-8
 //! bytes) plus an attached byte. The observed order itself is the store's: a
 //! frame-fed engine's ingested ORDERS are its reconcile.
 //! Attachment byte: 0 absent, 1 present, 2 unknown; native fences follow the rows.
-//! Older rows cannot prove absence; v1 also omits typed native originals.
-use super::{Observation, Trading, protection};
+//! A final JSON string carries native placement links and pending legs.
+//! Versions 1 and 2 cannot prove absence; v1 also omits typed native originals.
+use super::{Observation, Trading, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 5;
 const MODE_KNOWN: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -50,12 +51,12 @@ type Row = (
     Option<protection::Original>,
 );
 
-type Decoded = (bool, Vec<Row>, Vec<String>, Vec<String>);
+type Decoded = (bool, Vec<Row>, Vec<String>, Vec<String>, cascade::LinkState);
 
 fn decode(bytes: &[u8]) -> Option<Decoded> {
     let mut reader = Reader(bytes);
     let version = reader.u8()?;
-    if !matches!(version, 1 | 2 | VERSION) {
+    if !matches!(version, 1..=VERSION) {
         return None;
     }
     let mode_known = reader.u8()? & MODE_KNOWN != 0;
@@ -63,10 +64,10 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
     for _ in 0..reader.u32()? {
         let (id, kind, side) = (reader.string()?, reader.string()?, reader.string()?);
         let attached = match reader.u8()? {
-            0 if version == VERSION => Some(false),
+            0 if version >= 3 => Some(false),
             0 => None,
             1 => Some(true),
-            2 if version == VERSION => None,
+            2 if version >= 3 => None,
             _ => return None,
         };
         let status = reader.string()?;
@@ -83,21 +84,30 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
         rows.push((id, kind, side, attached, status, original));
     }
     let mut fences = Vec::new();
-    if version == VERSION {
+    if version >= 3 {
         for _ in 0..reader.u32()? {
             fences.push(reader.string()?);
         }
     }
     let mut unknown = Vec::new();
-    if version == VERSION {
+    if version >= 3 {
         for _ in 0..reader.u32()? {
             unknown.push(reader.string()?);
         }
     }
+    let mut links = if version >= 4 {
+        let links: cascade::LinkState = serde_json::from_str(&reader.string()?).ok()?;
+        links.valid().then_some(links)?
+    } else {
+        cascade::LinkState::default()
+    };
+    if version < 5 {
+        links.pending_incomplete = true;
+    }
     reader
         .0
         .is_empty()
-        .then_some((mode_known, rows, fences, unknown))
+        .then_some((mode_known, rows, fences, unknown, links))
 }
 
 impl Trading {
@@ -139,6 +149,10 @@ impl Trading {
         for id in unknown {
             put_str(&mut out, id);
         }
+        put_str(
+            &mut out,
+            &serde_json::to_string(&self.links.snapshot(&self.jobs)).expect("bracket links"),
+        );
         out
     }
 
@@ -149,10 +163,11 @@ impl Trading {
         bytes: &[u8],
         store: &safe_cex_engine::Store,
     ) -> bool {
-        let Some((mode_known, rows, fences, unknown)) = decode(bytes) else {
+        let Some((mode_known, rows, fences, unknown, links)) = decode(bytes) else {
             return false;
         };
         self.mode_known = mode_known;
+        self.links.import(links);
         self.native_protection.extend(fences);
         self.native_protection.extend(
             rows.iter()
@@ -165,7 +180,7 @@ impl Trading {
                     || self.native_protection.contains(source);
             }
         }
-        if bytes[0] == VERSION {
+        if bytes[0] >= 3 {
             self.unconfirmed_protection.clear();
         }
         self.unconfirmed_protection.extend(unknown);
@@ -254,6 +269,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_versions_without_pending_overflow_evidence_import_as_pending_unknown() {
+        for version in 1..=4 {
+            let mut legacy = vec![version, MODE_KNOWN];
+            legacy.extend_from_slice(&0u32.to_le_bytes());
+            if version >= 3 {
+                legacy.extend_from_slice(&[0; 8]);
+            }
+            if version == 4 {
+                put_str(
+                    &mut legacy,
+                    r#"{"placed":[],"pending":[],"incomplete":false}"#,
+                );
+            }
+            let mut trading = Trading::default();
+            assert!(trading.apply_venue_state(&legacy, &safe_cex_engine::Store::default()));
+            let state = trading.export_venue_state(true);
+            let links = serde_json::to_value(decode(&state).unwrap().4).unwrap();
+            assert_eq!(links["pending_incomplete"], true, "version={version}");
+        }
+    }
+
+    #[test]
     fn legacy_frames_cannot_clear_unknown_protection_by_omitting_its_row() {
         for version in [1, 2] {
             for include_other in [false, true] {
@@ -309,6 +346,14 @@ mod tests {
             extra: None,
         };
         store.set_orders(vec![order.clone()]);
+        let mut market = order.clone();
+        market.kind = OrderType::Market;
+        market.price = 0.0;
+        let mut control = Trading::default();
+        control.observe_order(&market, "MARKET", "LONG", Some(false), "NEW");
+        control.observe_order(&market, "MARKET", "LONG", None, "NEW");
+        assert_eq!(control.observed[&market.id].attached, Some(false));
+        assert!(!control.unconfirmed_protection.contains(&market.id));
         let mut source = Trading::default();
         source.observe_order(&order, "LIMIT", "LONG", Some(false), "NEW");
         source.observe_original("1", Some(serde_json::from_str(r#"{"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","positionSide":"LONG","quantity":1,"price":100}"#).unwrap()));
@@ -345,7 +390,7 @@ mod tests {
         assert!(seen.original.is_some());
 
         let mut other = bytes.clone();
-        other[0] = 4;
+        other[0] = VERSION + 1;
         assert!(!copy.apply_venue_state(&other, &store));
         assert!(!copy.apply_venue_state(&bytes[..bytes.len() - 1], &store));
         let mut trailing = bytes.clone();
