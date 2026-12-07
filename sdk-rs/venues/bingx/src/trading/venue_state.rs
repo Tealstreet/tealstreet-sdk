@@ -3,7 +3,7 @@
 //! the position mode is known, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
-//! Version 4, little-endian: a version byte; a flags byte (mode known); the
+//! Version 5, little-endian: a version byte; a flags byte (mode known); the
 //! observations sorted by order id, each as strings (a u32 length and UTF-8
 //! bytes) plus an attached byte. The observed order itself is the store's: a
 //! frame-fed engine's ingested ORDERS are its reconcile.
@@ -13,7 +13,7 @@
 use super::{Observation, Trading, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const MODE_KNOWN: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -95,12 +95,15 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
             unknown.push(reader.string()?);
         }
     }
-    let links = if version >= 4 {
+    let mut links = if version >= 4 {
         let links: cascade::LinkState = serde_json::from_str(&reader.string()?).ok()?;
         links.valid().then_some(links)?
     } else {
         cascade::LinkState::default()
     };
+    if version < 5 {
+        links.pending_incomplete = true;
+    }
     reader
         .0
         .is_empty()
@@ -164,9 +167,7 @@ impl Trading {
             return false;
         };
         self.mode_known = mode_known;
-        if bytes[0] >= 4 {
-            self.links.import(links);
-        }
+        self.links.import(links);
         self.native_protection.extend(fences);
         self.native_protection.extend(
             rows.iter()
@@ -266,6 +267,28 @@ impl Trading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_versions_without_pending_overflow_evidence_import_as_pending_unknown() {
+        for version in 1..=4 {
+            let mut legacy = vec![version, MODE_KNOWN];
+            legacy.extend_from_slice(&0u32.to_le_bytes());
+            if version >= 3 {
+                legacy.extend_from_slice(&[0; 8]);
+            }
+            if version == 4 {
+                put_str(
+                    &mut legacy,
+                    r#"{"placed":[],"pending":[],"incomplete":false}"#,
+                );
+            }
+            let mut trading = Trading::default();
+            assert!(trading.apply_venue_state(&legacy, &safe_cex_engine::Store::default()));
+            let state = trading.export_venue_state(true);
+            let links = serde_json::to_value(decode(&state).unwrap().4).unwrap();
+            assert_eq!(links["pending_incomplete"], true, "version={version}");
+        }
+    }
 
     #[test]
     fn legacy_frames_cannot_clear_unknown_protection_by_omitting_its_row() {

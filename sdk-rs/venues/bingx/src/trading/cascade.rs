@@ -100,6 +100,7 @@ pub(super) struct Links {
     placed: VecDeque<(String, Option<String>)>,
     pending: HashSet<String>,
     incomplete: bool,
+    pending_incomplete: bool,
     pending_generation: u64,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -108,6 +109,11 @@ pub(super) struct LinkState {
     pending: Vec<String>,
     #[serde(default)]
     incomplete: bool,
+    #[serde(default = "pending_unknown")]
+    pub(super) pending_incomplete: bool,
+}
+fn pending_unknown() -> bool {
+    true
 }
 impl LinkState {
     pub(super) fn valid(&self) -> bool {
@@ -137,7 +143,13 @@ impl Links {
         else {
             return;
         };
+        let newly_known = self.pending.contains(client)
+            && self.native(client).is_none()
+            && !self.placed.iter().any(|(known, _)| known == id);
         self.record(id, Some(client));
+        if newly_known && self.native(client) == Some(id) {
+            self.pending.remove(client);
+        }
     }
     fn record(&mut self, id: &str, client: Option<&str>) {
         if client.is_some_and(leg_link)
@@ -180,6 +192,7 @@ impl Links {
                 self.pending.insert(client);
             } else {
                 self.incomplete = true;
+                self.pending_incomplete = true;
             }
         }
     }
@@ -236,6 +249,7 @@ impl Links {
     pub(super) fn snapshot(&self, jobs: &HashMap<CommandId, Run>) -> LinkState {
         let mut pending = self.pending.clone();
         let mut incomplete = self.incomplete;
+        let mut pending_incomplete = self.pending_incomplete;
         for run in jobs.values() {
             for client in run
                 .writes
@@ -246,6 +260,7 @@ impl Links {
                     pending.insert(client);
                 } else {
                     incomplete = true;
+                    pending_incomplete = true;
                 }
             }
             if run.job.replaces_cancelled.is_some()
@@ -266,6 +281,7 @@ impl Links {
                     pending.insert(client.to_owned());
                 } else {
                     incomplete = true;
+                    pending_incomplete = true;
                 }
             }
         }
@@ -275,18 +291,29 @@ impl Links {
             placed: self.placed.iter().cloned().collect(),
             pending,
             incomplete,
+            pending_incomplete,
         }
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
+        self.pending_incomplete |= state.pending_incomplete;
         let pending: HashSet<_> = state.pending.into_iter().collect();
         for client in &pending {
             self.mark_pending(client.clone());
         }
+        let newly_known: Vec<_> = state
+            .placed
+            .iter()
+            .filter_map(|(id, client)| {
+                let client = client.as_deref()?;
+                (self.pending.contains(client)
+                    && !pending.contains(client)
+                    && self.native(client).is_none()
+                    && !self.placed.iter().any(|(known, _)| known == id))
+                .then(|| (id.clone(), client.to_owned()))
+            })
+            .collect();
         for (id, client) in state.placed {
-            let newly_known = client
-                .as_deref()
-                .is_some_and(|client| !pending.contains(client) && self.native(client).is_none());
             let existing = self.placed.iter().any(|(known, _)| known == &id);
             if existing
                 && (client.is_none()
@@ -300,9 +327,9 @@ impl Links {
             } else if !existing {
                 self.incomplete = true;
             }
-            if newly_known
-                && let Some(client) = client.filter(|client| self.native(client).is_some())
-            {
+        }
+        for (id, client) in newly_known {
+            if self.native(&client) == Some(id.as_str()) {
                 self.pending.remove(&client);
             }
         }
@@ -312,6 +339,73 @@ impl Links {
 #[cfg(test)]
 mod link_state_tests {
     use super::*;
+
+    #[test]
+    fn review_ambiguous_import_keeps_pending_through_a_later_empty_probe() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let mut source = Links::default();
+        source.remember("701", Some(client));
+        let mut other = Links::default();
+        other.remember("702", Some(client));
+        source.import(other.snapshot(&HashMap::new()));
+        let state = source.snapshot(&HashMap::new());
+        assert!(state.valid());
+        assert!(state.pending.is_empty());
+        let mut receiver = Links::default();
+        receiver.mark_pending(client.into());
+        receiver.import(state);
+        for handoff in [false, true] {
+            if handoff {
+                let mut next = Links::default();
+                next.import(receiver.snapshot(&HashMap::new()));
+                receiver = next;
+            }
+            assert!(receiver.native(client).is_none());
+            let facts = LegFacts::gather(0, &HashMap::new(), &receiver, &HashMap::new());
+            let mut cascade = Cascade::default();
+            cascade.join_probe("entry", "BTC-USDT", UNREPORTED, &facts);
+            assert!(
+                cascade
+                    .after_read(Link::Probe(0), 200, r#"{"code":0,"data":[]}"#, &facts)
+                    .is_empty()
+            );
+            assert!(
+                cascade
+                    .detail()
+                    .is_some_and(|note| note.contains("may still be open"))
+            );
+            assert!(receiver.pending.contains(client));
+        }
+    }
+
+    #[test]
+    fn review_aged_restricted_replacement_cannot_be_ruled_out_by_its_plain_client_id() {
+        let mut links = Links::default();
+        links.remember("old", Some("tslkffffffffffffffffffffffffffffffffes"));
+        assert!(!links.replace("old", "replacement", true));
+        for index in 0..Links::CAP {
+            links.remember(&index.to_string(), Some(&format!("tslk{index:032x}es")));
+        }
+        assert!(links.unknown("replacement"));
+        let mut receiver = Links::default();
+        receiver.import(links.snapshot(&HashMap::new()));
+        assert!(receiver.unknown("replacement"));
+    }
+
+    #[test]
+    fn review_new_local_native_confirmation_resolves_pending_but_stale_or_conflicting_ids_do_not() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let mut links = Links::default();
+        links.mark_pending(client.into());
+        links.remember("701", Some(client));
+        assert!(!links.pending.contains(client));
+        links.mark_pending(client.into());
+        links.remember("701", Some(client));
+        assert!(links.pending.contains(client));
+        links.remember("702", Some(client));
+        assert!(links.pending.contains(client));
+        assert!(links.native(client).is_none());
+    }
 
     #[test]
     fn review_full_import_keeps_unknown_lineage_conservative() {
@@ -373,8 +467,12 @@ mod link_state_tests {
         }
         let state = links.snapshot(&HashMap::new());
         assert!(state.pending.len() <= Links::CAP);
+        assert!(state.pending_incomplete);
         assert!(state.valid());
         assert!(links.unknown("unretained-entry"));
+        let mut receiver = Links::default();
+        receiver.import(state);
+        assert!(receiver.pending_incomplete);
     }
 
     #[test]
@@ -653,7 +751,7 @@ impl LegFacts {
         moves: &HashMap<String, u64>,
     ) -> Self {
         let mut gathered = Self {
-            pending: !links.pending.is_empty() || links.incomplete,
+            pending: !links.pending.is_empty() || links.incomplete || links.pending_incomplete,
             pending_generation: links.pending_generation,
             moves: moves.clone(),
             ..Default::default()
@@ -671,16 +769,18 @@ impl LegFacts {
             .iter()
             .flat_map(|entry| entry.legs.iter().map(|&kind| leg_id(&entry.stem, kind)))
             .map(|client| {
-                let placement = if links.incomplete || links.pending.contains(&client) {
+                let placement = if links.pending_incomplete || links.pending.contains(&client) {
                     Placement::Pending
                 } else if let Some(id) = links.native(&client) {
                     Placement::Placed(id.to_owned())
-                } else if jobs.values().any(|run| {
-                    run.job.steps.iter().any(|step| {
-                        matches!(step.call, Call::Place)
-                            && step.params.text_value("clientOrderId") == Some(client.as_str())
-                    }) || run.writes.unresolved(&client)
-                }) {
+                } else if links.incomplete
+                    || jobs.values().any(|run| {
+                        run.job.steps.iter().any(|step| {
+                            matches!(step.call, Call::Place)
+                                && step.params.text_value("clientOrderId") == Some(client.as_str())
+                        }) || run.writes.unresolved(&client)
+                    })
+                {
                     Placement::Pending
                 } else {
                     Placement::Unplaced
