@@ -488,7 +488,8 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
         Event::Command(safe_cex_engine::Command::AmendOrder {
             command: 7,
             id: "592084223302".into(),
-            price: Some(99.0),
+            // Executable GTC uses cancel-replace and still needs the account-bound sizing read.
+            price: Some(105.0),
             amount: None,
         }),
     );
@@ -1080,12 +1081,15 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
 
 #[test]
 fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
-    for native_type in [
+    for (native_type, positions_loaded) in [
         "Stop Market",
         "Stop Limit",
         "Take Profit Market",
         "Take Profit Limit",
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|kind| [false, true].map(|loaded| (kind, loaded)))
+    {
         let (mut source, socket) = ready("disabled");
         let take_profit = native_type.starts_with("Take Profit");
         let trigger = if take_profit { "120" } else { "80" };
@@ -1123,6 +1127,13 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
         )), "the source already knows the parent-child link: {control:?}");
         let (mut page, _) = page_engine();
         page.apply_frame(1500., &frame, true).unwrap();
+        if !positions_loaded {
+            let child_order = page.store().order("10").unwrap().clone();
+            page.store_mut().reset_account();
+            page.store_mut().upsert_order(child_order);
+            page.store_mut().set_orders_loaded();
+        }
+        assert_eq!(page.store().loaded().positions, positions_loaded);
         page.handle(2000., Event::Command(command()));
         let actions = prepared_now(&mut page);
         let status = actions

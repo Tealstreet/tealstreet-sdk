@@ -144,7 +144,10 @@ impl Hyperliquid {
         if cx.frame_fed() && grouping.is_none() {
             return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
         }
-        if !cx.store.loaded().positions || !has_position(cx.store, old) {
+        if !cx.store.loaded().positions {
+            return Err("Hyperliquid positions still loading; try again".into());
+        }
+        if !has_position(cx.store, old) {
             return Err(
                 "Hyperliquid position not loaded or already closed; order unchanged".into(),
             );
@@ -295,6 +298,15 @@ impl Hyperliquid {
         let Pending::Trade(trade) = pending else {
             return Ok(());
         };
+        if let Effect::Modify { record, source, .. } = &trade.effect {
+            self.modify_quote_check(
+                &record.order.symbol,
+                record.order.side,
+                record.order.price,
+                release.time.protocol_ms,
+            )
+            .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+        }
         let Some(job) = self
             .trading
             .active

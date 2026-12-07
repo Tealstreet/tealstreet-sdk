@@ -677,6 +677,16 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                if limit_amend(&old, &opts)
+                    && (native || post_only(&opts))
+                    && let Err(detail) = self.amend_quote_check(cx, &opts)
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        not_sent(modify::unchanged(&old.symbol, detail)),
+                    );
+                    return;
+                }
                 // A crossing ALO modify loses the order; turning it GTC could fill a post-only one.
                 if !native && limit_amend(&old, &opts) && post_only(&opts) {
                     cx.refuse_command(
@@ -1355,6 +1365,8 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
+                self.amend_quote_check(cx, &opts)
+                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {

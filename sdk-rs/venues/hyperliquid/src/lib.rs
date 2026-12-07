@@ -171,7 +171,7 @@ struct Ladder {
     depth: [Vec<Level>; 2],
     fast_depth: Option<[Vec<Level>; 2]>,
     depth_time: Option<f64>,
-    spot_depth: [Option<[Vec<Level>; 2]>; 7],
+    spot_depth: [Option<(f64, [Vec<Level>; 2])>; 7],
     bbo: Option<(f64, [Option<Level>; 2])>,
     book: Book,
 }
@@ -878,7 +878,15 @@ impl Hyperliquid {
                             return;
                         };
                         let group = spot_depth_tier(&depth.levels, market.precision.price);
-                        ladder.spot_depth[group] = Some(depth.levels);
+                        if !depth.time.is_finite()
+                            || !valid_perp_depth(&depth)
+                            || ladder.spot_depth[group]
+                                .as_ref()
+                                .is_some_and(|(time, _)| depth.time < *time)
+                        {
+                            return;
+                        }
+                        ladder.spot_depth[group] = Some((depth.time, depth.levels));
                         ladder.depth_time = Some(depth.time);
                         for (side, index) in [(BookSide::Bids, 0), (BookSide::Asks, 1)] {
                             let mut levels = Vec::new();
@@ -887,7 +895,7 @@ impl Hyperliquid {
                             } else {
                                 f64::NEG_INFINITY
                             };
-                            for tier in ladder.spot_depth.iter().flatten() {
+                            for (_, tier) in ladder.spot_depth.iter().flatten() {
                                 for l in &tier[index] {
                                     if if index == 0 { l.px < last } else { l.px > last } {
                                         levels.push((l.px, l.sz));

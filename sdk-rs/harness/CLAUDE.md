@@ -292,3 +292,7 @@ Exact source equality exempts automatic supersession only; certification, hold,
 input deduplication and tag custody are unchanged. The contract and M58 composition
 regression live in `docs/plans/callers/beta-wasm-auto-release.md` and the existing
 release workflow/guard test files. No cross-repository read credential is needed.
+
+Hyperliquid Spot native-amend consumers provide timestamped depth evidence before
+expecting a modify or sizing refusal. A separate missing-quote control requires
+NotSent with no modify; untimed ticker mid/mark cannot satisfy the amend preflight.

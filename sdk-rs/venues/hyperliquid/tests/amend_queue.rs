@@ -21,8 +21,16 @@ fn writes(actions: &[Action]) -> Vec<&HttpRequest> {
         .collect()
 }
 
-fn queued(timeout: u32) -> (Engine<Hyperliquid>, HttpRequest, Vec<Action>) {
+fn queued(
+    timeout: u32,
+) -> (
+    Engine<Hyperliquid>,
+    HttpRequest,
+    Vec<Action>,
+    safe_cex_engine::SocketId,
+) {
     let (mut e, socket) = ready("disabled");
+    subscribe_amend_quote(&mut e, socket, 1500.);
     message(
         &mut e,
         socket,
@@ -59,12 +67,13 @@ fn queued(timeout: u32) -> (Engine<Hyperliquid>, HttpRequest, Vec<Action>) {
     .unwrap();
     let actions = prepared_now(&mut e);
     assert!(writes(&actions).is_empty());
-    (e, leader, actions)
+    (e, leader, actions, socket)
 }
 
 #[test]
 fn an_amend_gets_its_read_budget_when_the_prior_write_finishes() {
-    let (mut e, leader, _) = queued(20_000);
+    let (mut e, leader, _, socket) = queued(20_000);
+    amend_quote(&mut e, socket, NOW + 5500.);
     e.handle(
         NOW + 5500.,
         Event::HttpResponse {
@@ -109,7 +118,8 @@ fn queued_time_preserves_the_read_budget_but_cannot_extend_the_caller_deadline()
         (7000, 1500., true),
         (7000, 1501., false),
     ] {
-        let (mut e, leader, _) = queued(caller_wait);
+        let (mut e, leader, _, socket) = queued(caller_wait);
+        amend_quote(&mut e, socket, NOW + 5500.);
         e.handle(
             NOW + 5500.,
             Event::HttpResponse {
@@ -161,7 +171,8 @@ fn queued_time_preserves_the_read_budget_but_cannot_extend_the_caller_deadline()
 #[test]
 fn a_queued_modify_cannot_claim_after_its_read_budget_ends() {
     for (claim_at, sends) in [(10_499., true), (10_500., false)] {
-        let (mut e, leader, _) = queued(20_000);
+        let (mut e, leader, _, socket) = queued(20_000);
+        amend_quote(&mut e, socket, NOW + 5500.);
         e.handle(
             NOW + 5500.,
             Event::HttpResponse {
@@ -236,7 +247,7 @@ fn a_queued_modify_cannot_claim_after_its_read_budget_ends() {
 #[test]
 fn a_queued_amend_still_expires_at_its_shorter_caller_deadline() {
     for wait in [1000, 20_000] {
-        let (mut e, leader, actions) = queued(wait);
+        let (mut e, leader, actions, _) = queued(wait);
         let deadline = NOW + 1. + f64::from(wait);
         let timer = actions
             .iter()

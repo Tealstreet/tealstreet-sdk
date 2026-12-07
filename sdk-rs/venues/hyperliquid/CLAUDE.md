@@ -19,3 +19,23 @@ Hyperliquid plain placement commands already queued behind a placement's write j
 that `na` action as row-attributed execution observers; each is sealed with only its
 own declared rows, and nothing waits for later arrivals. See
 `sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
+
+Native modify also requires a fresh opposing BBO or depth quote (at most five seconds
+old, with at most one second of future skew in calibrated venue time) for the rounded
+wire price. Mid/mark eligibility alone does not establish passivity. Missing/stale quotes and crossing prices refuse NotSent at
+planning, preparation and final release, including HIP-3; a later venue refusal can
+still report a cancelled original. Socket retirement clears retained BBO evidence.
+
+Protective source capture distinguishes positions still loading (NotSent, try again)
+from a loaded account with no matching position (the existing closed-position refusal).
+The frame-fed unknown-entry-link guard runs before either position check.
+
+Standalone spot uses the finest retained depth tier's own timestamp for amend quotes;
+a fresh coarse tier cannot refresh stale finer evidence. Quote-age checks use calibrated
+venue time at planning, preparation and final claim, preserving raw-time deadlines.
+
+The request-context amend retry control supplies its own fresh quote and a sizing
+reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites out
+of the shared order seed so missing-evidence controls retain their meaning.
+Amend-read deadline controls likewise seed a fresh quote before submitting their
+short-lived intent, so quote admission does not mask the deadline assertions.
