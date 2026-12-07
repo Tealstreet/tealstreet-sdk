@@ -464,11 +464,11 @@ impl Registry {
                 .start()
                 .await?;
             permit.check(user, init)?;
+            fairness.admit(&self.pacer).await;
+            permit.check(user, init)?;
             let projection = match &permit.strategy {
                 ProofStrategy::Local(projection) => Some(projection.clone()),
                 ProofStrategy::RegisteredSchnorr => {
-                    fairness.admit(&self.pacer).await;
-                    permit.check(user, init)?;
                     let projection =
                         lighter::resolve(self, user, init, token.clone(), link.clone(), &permit)
                             .await?;
@@ -482,9 +482,6 @@ impl Registry {
                 ProofStrategy::PrivateStartup => None,
             };
             if let Some(projection) = projection {
-                if matches!(permit.strategy, ProofStrategy::Local(_)) {
-                    fairness.admit(&self.pacer).await;
-                }
                 permit.check(user, init)?;
                 return local_proof::verify(
                     user,
@@ -557,7 +554,6 @@ impl Registry {
             let venue = init.exchange_name.clone();
             #[cfg(test)]
             let e2e_venue = self.e2e_venue.clone();
-            fairness.admit(&self.pacer).await;
             permit.check(user, init)?;
             let placed = self.threads.place(move |placement| {
                 tokio::task::spawn_local(async move {

@@ -126,6 +126,7 @@ struct State {
     retired_at: Option<Instant>,
     fenced: bool,
     permit_issued: bool,
+    authority_issued: bool,
 }
 
 pub struct User {
@@ -180,6 +181,7 @@ impl User {
         let mut state = self.state.lock().unwrap();
         self.observe(&mut policy, &mut state);
         state.permit_issued = true;
+        state.authority_issued |= !policy.enforce || !state.fenced;
         Permit {
             user: self.clone(),
             generation: state.generation,
@@ -192,7 +194,9 @@ impl User {
         }
         let mut state = self.state.lock().unwrap();
         self.observe(&mut policy, &mut state);
-        !state.fenced && state.generation == generation
+        let allowed = !state.fenced && state.generation == generation;
+        state.authority_issued |= allowed;
+        allowed
     }
     fn restore_generation(&self) -> Option<u64> {
         let policy = self.policy.lock().unwrap();
@@ -333,6 +337,7 @@ impl Users {
                 retired_at: None,
                 fenced: false,
                 permit_issued: false,
+                authority_issued: false,
             }),
             clock: self.clock.clone(),
         });
@@ -359,8 +364,7 @@ impl Users {
             }
             let _ = entry.status();
             let state = entry.state.lock().unwrap();
-            if state.permit_issued
-                && state.accepted.is_some()
+            if state.authority_issued
                 && state
                     .retired_at
                     .is_some_and(|at| at.elapsed() < crate::interruption::RETENTION)
@@ -530,6 +534,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn renewed_permit_keeps_the_restore_fence_after_authority_becomes_available() {
+        let (users, now) = setup(true);
+        let permit = users.get("u").unwrap().permit();
+        assert!(!permit.allowed());
+        users
+            .accept(&beat(now.load(Ordering::Relaxed), 1, 1))
+            .unwrap();
+        assert!(permit.allowed());
+        advance(&now, 50_001).await;
+        assert!(!permit.allowed());
+        drop(permit);
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grace_admitted_authority_keeps_its_restore_fence_without_a_heartbeat() {
+        let (users, now) = setup_with_grace(true, Some(1_090_000));
+        let permit = users.get("grace-user").unwrap().permit();
+        assert!(permit.allowed());
+        advance(&now, 90_001).await;
+        assert!(!permit.allowed());
+        let generation = permit.restore_generation().unwrap();
+        drop(permit);
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 1);
+        let returning = users.get("grace-user").unwrap().permit();
+        assert_eq!(returning.restore_generation(), Some(generation));
+        drop(returning);
+        advance(&now, crate::interruption::RETENTION.as_millis() as u64 + 1).await;
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pruning_preserves_assertion_horizon_and_restore_fences() {
         let (users, now) = setup(true);
         let at = now.load(Ordering::Relaxed);
@@ -605,7 +641,7 @@ mod tests {
                 );
                 advance(&now, 90_001).await;
                 assert_eq!(users.fenced("viewer"), enforce);
-                assert_eq!(users.counts(&HashSet::new()).tracked_users, 1);
+                assert_eq!(users.counts(&HashSet::new()).tracked_users, 0);
             }
         }
     }
@@ -1070,7 +1106,7 @@ mod tests {
             users.config.clone(),
             Arc::new(move || clock.load(Ordering::Relaxed)),
         );
-        restarted.get("unknown").unwrap();
+        let _live_user = restarted.get("unknown").unwrap();
         let summary = restarted.summary(restarted.counts(&HashSet::new()));
         assert_eq!(summary.enable_grace_until, Some(until));
         assert_eq!(summary.counts.fenced_users, 0);

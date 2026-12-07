@@ -1,13 +1,12 @@
 //! Resident quotas include disconnected accounts and in-flight construction.
 use super::*;
-use std::collections::HashSet;
 
 pub(super) const PER_USER: usize = 64;
 pub(super) const PER_BOX: usize = 4096;
 type Key = (String, String);
 
 pub(super) struct Budget {
-    pending: Mutex<HashSet<Key>>,
+    pending: Mutex<HashMap<Key, usize>>,
     per_user: usize,
     per_box: usize,
 }
@@ -48,7 +47,7 @@ impl Budget {
             total += 1;
             owned += usize::from(existing.0 == key.0);
         }
-        for existing in pending.iter() {
+        for existing in pending.keys() {
             if existing == key
                 || accounts
                     .get(existing)
@@ -111,9 +110,7 @@ impl Budget {
         };
         self.check(accounts, &key, replacement.as_deref())?;
         let mut pending = self.pending.lock().unwrap();
-        if !pending.insert(key.clone()) {
-            return Err(crate::admission_fairness::BUSY.into());
-        }
+        *pending.entry(key.clone()).or_default() += 1;
         Ok(Reservation {
             budget: self,
             key,
@@ -159,7 +156,12 @@ impl Reservation<'_> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.budget.pending.lock().unwrap().remove(&self.key);
+        let mut pending = self.budget.pending.lock().unwrap();
+        let count = pending.get_mut(&self.key).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            pending.remove(&self.key);
+        }
     }
 }
 
@@ -167,6 +169,42 @@ impl Drop for Reservation<'_> {
 mod tests {
     use super::*;
     use crate::accounts::delegated_retention_tests::resident_with_identity;
+
+    #[tokio::test]
+    async fn same_identity_inits_and_settings_successors_reuse_one_reservation() {
+        let registry = super::super::tests::registry();
+        let budget = Budget {
+            per_user: 1,
+            per_box: 1,
+            ..Default::default()
+        };
+        let key = ("alice".to_owned(), "account".to_owned());
+        let accounts = registry.accounts.lock().unwrap();
+        let first = budget.reserve(&accounts, key.clone(), None).unwrap();
+        let repeat = budget.reserve(&accounts, key.clone(), None).unwrap();
+        let older = registry
+            .begin_init("alice", "account", false, "old-settings", None)
+            .unwrap();
+        let newer = registry
+            .begin_init("alice", "account", false, "new-settings", None)
+            .unwrap();
+        let successor = budget.reserve(&accounts, key, None).unwrap();
+        assert!(older.authority.check_admission().is_err());
+        assert!(newer.authority.check_admission().is_ok());
+        drop(first);
+        drop(repeat);
+        assert!(
+            budget
+                .reserve(&accounts, ("bob".into(), "other".into()), None)
+                .is_err()
+        );
+        drop(successor);
+        assert!(
+            budget
+                .reserve(&accounts, ("bob".into(), "other".into()), None)
+                .is_ok()
+        );
+    }
 
     #[tokio::test]
     async fn live_retained_and_pending_residents_share_limits_but_owners_are_separate() {
@@ -254,6 +292,15 @@ mod tests {
                 drop(reservation);
                 registry.release(&old, 8, Disposal::SocketClosed);
                 let mut accounts = registry.accounts.lock().unwrap();
+                let abandoned = budget
+                    .reserve(&accounts, key.clone(), Some(&old.name))
+                    .unwrap();
+                drop(abandoned);
+                assert!(
+                    !old.holders.lock().unwrap().disposed,
+                    "failed construction preserves the retained resident"
+                );
+                assert_eq!(accounts.len(), 2);
                 let reservation = budget.reserve(&accounts, key, Some(&old.name)).unwrap();
                 let removed = reservation
                     .commit_replacement(&mut accounts)

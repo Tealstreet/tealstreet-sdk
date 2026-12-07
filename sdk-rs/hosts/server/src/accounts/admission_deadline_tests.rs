@@ -187,3 +187,72 @@ async fn canceled_proof_task_and_timeout_return_the_users_admission_place() {
         drop(held);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn existing_delegated_public_join_waits_for_pacing_and_reuses_its_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = Registry::new(
+                EngineThreads::start(1).unwrap(),
+                Duration::from_millis(1),
+                Duration::from_secs(60),
+            );
+            registry.pacer.defer_for_test(Duration::from_secs(1));
+            let mut scalar = [0; 32];
+            scalar[31] = 1;
+            let public = format!(
+                "0x{}",
+                safe_cex_crypto::hex(&safe_cex_crypto::starknet::public_key_bytes(&scalar))
+            );
+            let init = InitPayload {
+                account_name: "paced-existing".into(),
+                exchange_name: "paradex".into(),
+                key: public.clone(),
+                subkey_address: Some(public.clone()),
+                paradex_address: Some("0x123".into()),
+                signing_mode: Some("delegated".into()),
+                ..Default::default()
+            };
+            let credentials: Credentials = serde_json::from_value(json!({
+                "key": public,
+                "secret": "",
+                "signingKey": format!("0x{:064x}", 1),
+            }))
+            .unwrap();
+            let resident = prepare_delegated(&init, credentials.pair())
+                .unwrap()
+                .resident;
+            let account = testing::trading_account(&registry, "alice", &init);
+            account.signing.set_test_resident(resident);
+            let permit = registry.probe_permit("alice", &init).unwrap();
+            assert!(matches!(permit.strategy, ProofStrategy::PrivateStartup));
+            let work = registry.probe_join(
+                "alice",
+                &init,
+                Some(("synthetic-token".into(), now_ms() + 60_000)),
+                Some(&credentials),
+                None,
+                7,
+                permit,
+            );
+            tokio::pin!(work);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "an existing resident join must use the common pacing boundary"
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let proof = work.await.unwrap();
+            let joined = proof
+                .public_join
+                .as_ref()
+                .unwrap()
+                .account
+                .upgrade()
+                .unwrap();
+            assert!(Arc::ptr_eq(&joined, &account));
+            assert_eq!(registry.account_count(), 1);
+        })
+        .await;
+}
