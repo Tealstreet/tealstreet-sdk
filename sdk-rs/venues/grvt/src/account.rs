@@ -13,7 +13,7 @@ use safe_cex_engine::model::{
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
 use safe_cex_engine::store::Store;
-use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId, VenueError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -97,7 +97,7 @@ pub(crate) struct Account {
     login_retry: Option<TimerId>,
     builder_retry: Option<TimerId>,
     builder_attempt: u8,
-    pub builder_error: Option<String>,
+    pub builder_error: Option<VenueError>,
     orders_timer: Option<TimerId>,
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
@@ -2486,8 +2486,18 @@ impl Grvt {
         self.send_builder_check(cx);
     }
     // TS budget: three tries with 2s/4s backoff, so queued writes are not held for long.
-    fn builder_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
-        if self.account.builder_attempt < 2 && !self.account.authentication_failed {
+    pub(crate) fn builder_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        error: impl Into<VenueError>,
+    ) {
+        let error = error.into();
+        let budget_refused = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent);
+        if !budget_refused
+            && self.account.builder_attempt < 2
+            && !self.account.authentication_failed
+        {
             self.account.builder_attempt += 1;
             let delay = 2_000. * f64::from(self.account.builder_attempt);
             self.account.builder_retry = Some(cx.set_timer(delay));
@@ -2497,11 +2507,12 @@ impl Grvt {
             Level::Warn,
             code::REQUEST_FAILED,
             format!(
-                "GRVT builder authorization check failed; rechecking before next order: {error}"
+                "GRVT builder authorization check failed; rechecking before next order: {}",
+                error.message
             ),
         );
         self.account.builder = BuilderState::Unknown;
-        self.account.builder_error = Some(error.to_owned());
+        self.account.builder_error = Some(error);
         self.builder_checked(cx);
     }
     fn send_builder_check(&mut self, cx: &mut Cx<'_, Pending>) {

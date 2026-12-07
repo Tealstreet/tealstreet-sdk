@@ -1370,8 +1370,10 @@ preparation (and before signing for managed HTTP); a write's managed read prereq
 request timeout/class while using the write reserve. Legacy POST reads use their
 command ancestry rather than HTTP method; write readbacks retain that ancestry
 through response and timer continuations. Shared HTTP session authentication
-(Paradex JWT and Coinbase DRB) also uses the write reserve so reads cannot
-prevent renewal needed by queued writes. Read-only venue actions never borrow
+(Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
+reserve so reads cannot prevent prerequisites needed by queued writes. A budget
+refusal of a builder check settles waiting writes with the same typed error;
+its normal network-failure retries remain unchanged. Read-only venue actions never borrow
 the write reserve. Probes force every class
 onto startup. Typed socket writes charge before claiming their physical handoff;
 opens use startup. Heartbeat, authentication and subscription maintenance on

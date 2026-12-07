@@ -907,7 +907,10 @@ impl Grvt {
 impl Venue for Grvt {
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
-        Some(matches!(pending.job, Job::Trade(_)))
+        Some(matches!(
+            pending.job,
+            Job::Trade(_) | Job::Account(account::Request::Builders { .. })
+        ))
     }
     fn display_name(&self) -> Option<&str> {
         Some("GRVT")
@@ -1387,6 +1390,13 @@ impl Venue for Grvt {
         pending: Pending,
         error: safe_cex_engine::VenueError,
     ) {
+        if matches!(pending.job, Job::Account(account::Request::Builders { .. }))
+            && error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+        {
+            self.builder_failed(cx, error);
+            return;
+        }
         if let Job::Trade(request) = pending.job {
             self.trade_preparation_failed(cx, request, error);
         } else if matches!(pending.job, Job::Account(account::Request::Login))

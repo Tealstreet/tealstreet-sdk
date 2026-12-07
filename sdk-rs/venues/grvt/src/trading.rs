@@ -901,8 +901,8 @@ impl Grvt {
                     "GRVT builder authorization could not be checked ({}); retry the order",
                     self.account
                         .builder_error
-                        .as_deref()
-                        .unwrap_or("check pending")
+                        .as_ref()
+                        .map_or("check pending", |error| error.message.as_str())
                 )
                 .into());
             }
@@ -1584,7 +1584,16 @@ impl Grvt {
             self.trade_next(cx);
             return;
         }
-        match self.trade_plan(cx, command) {
+        let plan = if self.awaits_builder(&command)
+            && let Some(error) = &self.account.builder_error
+            && error.kind == Some(ErrorKind::RateLimited)
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            Err(error.clone())
+        } else {
+            self.trade_plan(cx, command)
+        };
+        match plan {
             Ok(mut plan) => {
                 plan.root = self.trading.native_roots.remove(&id).map(|(root, _)| root);
                 self.trading.busy = true;
@@ -1594,10 +1603,12 @@ impl Grvt {
                 self.trade_step(cx, plan);
             }
             Err(error) => {
+                let mut error = not_sent(error);
+                error.kind = error.kind.or(Some(ErrorKind::InvalidInput));
                 if let Some((root, _)) = self.trading.native_roots.remove(&id) {
-                    let _ = cx.fail_context(&root, not_sent(error).kind(ErrorKind::InvalidInput));
+                    let _ = cx.fail_context(&root, error);
                 } else {
-                    cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                    cx.fail(id, error);
                 }
                 self.trade_next(cx);
             }

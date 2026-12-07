@@ -2175,6 +2175,94 @@ fn exhaust_builder_check(e: &mut Engine<Grvt>, first: HttpRequest) -> Vec<Action
     }
     reply(e, &check, 403, PROXY_REJECTED)
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_prerequisite_and_retry_use_write_reserve() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        assert!(e.store().loaded().markets);
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let mut check = http(command(&mut e, action), "get_authorized_builders");
+        for delay in [2_000., 4_000.] {
+            assert_eq!(
+                e.legacy_http_budget_class(check.id, &check.url),
+                safe_cex_engine::request_budget::RequestClass::OrderWrite,
+                "amend={amend}"
+            );
+            let actions = reply(&mut e, &check, 403, PROXY_REJECTED);
+            let timer = timer_at(&actions, NOW + 3. + delay);
+            e.handle(NOW + 3. + delay, Event::TimerFired { timer });
+            check = http(drain(&mut e).collect(), "get_authorized_builders");
+        }
+        assert_eq!(
+            e.legacy_http_budget_class(check.id, &check.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        let actions = reply(&mut e, &check, 200, AUTHORIZED);
+        let next = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
+                _ => None,
+            })
+            .expect("write proceeds after authorization");
+        assert_eq!(
+            e.legacy_http_budget_class(next.id, &next.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        assert!(done(&actions, 91).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_refusal_is_typed_without_retrying_the_check() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let check = http(command(&mut e, action), "get_authorized_builders");
+        e.legacy_http_budget_refused(NOW + 3., check.id, "Allowance reached. Try again shortly.");
+        let actions = drain(&mut e).collect::<Vec<_>>();
+        let error = failure(&actions);
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!actions.iter().any(|a| match a {
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } =>
+                r.url.ends_with("get_authorized_builders") || r.url.ends_with("create_order"),
+            Action::SetTimer { at_ms, .. } => *at_ms == NOW + 2_003. || *at_ms == NOW + 4_003.,
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn failed_builder_check_retries_within_budget_then_names_the_cause_and_rechecks() {
     let (mut e, _, held) = boot_with_builders(CATALOG, None);
