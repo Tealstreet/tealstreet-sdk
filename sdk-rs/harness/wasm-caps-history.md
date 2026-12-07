@@ -7,6 +7,34 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 repairs the composed AsterDEX family ceiling
+
+Master's composition of #4132 V3 clock recovery with #4131 exceeded the
+AsterDEX family ceiling by 383 bytes. The maintainer approved folding its
+generated reserve into #4130, without changing runtime code or build flags.
+PR run [47718954625](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47718954625),
+artifact `16016703446` (`wasm-family-asterdex`), sealed source
+`0e4940f2b0d1a0516b25a6b1b430d67df5dddaa0`, measured both optimized targets
+at 2,542,975 bytes, SHA256
+`029e95c1b20f3022b9304327f70d6281bdb570842a407cfc50296f03e83b18b0`.
+That CI merge has the exact tree of PR head
+`54aaeec67d15e13782ed02b24d1475b472f87a09`, including both earlier PRs;
+its sealed build-input fingerprint is
+`a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+
+The unchanged `update-wasm-caps.mjs` CLI validated the seal, source/run,
+fingerprint, pinned tools and flags, then generated an AsterDEX cap of
+2,553,856 bytes: `ceil((2,542,975 + 10,240) / 1024) * 1024`, an 11 KiB
+increase from 2,542,592 with 10,881 bytes reserve. This restores room for
+shipped V3 clock recovery and its composition with Bybit protective-amend
+refusal, not a diagnostic or optimizer allowance.
+
+The retained canonical combined modules were remeasured at 19,071,190 bytes,
+SHA256 `1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+Replanning from them preserves the 19,082,240-byte combined cap and 11,050-byte
+reserve. Every other family cap is unchanged by this addition. Fresh exact-head
+independent CLEARs and executed successful family/combined gates remain required.
+
 ## 2026-12-06 — #4130 after the Bybit and AsterDEX merges
 
 The final merge order is #4131, #4132, then #4130. The maintainer approved a
