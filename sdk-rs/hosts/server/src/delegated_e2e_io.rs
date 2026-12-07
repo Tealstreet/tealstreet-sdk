@@ -558,4 +558,14 @@ impl Transport for Io {
     fn request(&self, r: HttpRequest, e: Events) {
         self.inner().request(r, e)
     }
+    fn request_account(
+        &self,
+        r: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        e: Events,
+    ) {
+        self.inner().request_account(r, deadline, class, startup, e)
+    }
 }

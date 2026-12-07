@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Total queued bound; eviction always stays within the incoming user.
+/// Total queued bound; fill eviction stays within the incoming user.
 pub const MAX_OUTBOX: usize = 1000;
 /// Eight accounts can retain sixteen fill notices and three lifecycle notices each.
 pub const MAX_USER_OUTBOX: usize = 200;
@@ -532,12 +532,16 @@ struct Queue {
 }
 
 impl Queue {
-    /// A user's burst can only evict that user's notices, preserving local priority.
+    /// Fill bursts evict only their own notices; lifecycle notices retain priority over fills.
     fn push(&mut self, notification: HostNotification) {
         let user = &notification.user;
         if self.user_len(user) >= MAX_USER_OUTBOX || self.items.len() >= MAX_OUTBOX {
             self.dropped += 1;
-            match self.low_priority_victim(user) {
+            match self.victim(
+                user,
+                notification.kind.priority(),
+                self.user_len(user) >= MAX_USER_OUTBOX,
+            ) {
                 Some(index) => {
                     self.items.remove(index);
                 }
@@ -551,6 +555,19 @@ impl Queue {
             }
         }
         self.items.push_back(notification);
+    }
+
+    fn victim(&self, user: &str, priority: bool, user_full: bool) -> Option<usize> {
+        self.low_priority_victim(user).or_else(|| {
+            (priority && !user_full)
+                .then(|| {
+                    self.items
+                        .iter()
+                        .position(|item| item.kind == Kind::Fill)
+                        .or_else(|| self.items.iter().position(|item| !item.kind.priority()))
+                })
+                .flatten()
+        })
     }
 
     fn user_len(&self, user: &str) -> usize {
@@ -574,14 +591,15 @@ impl Queue {
         self.items.drain(..count).collect()
     }
 
-    /// Retry retains order and applies both caps only to the returning owner.
+    /// Retry retains order and the same user cap and lifecycle priority as fresh arrivals.
     fn requeue(&mut self, batch: Vec<HostNotification>) {
         for notification in batch.into_iter().rev() {
             let user = notification.user.clone();
+            let priority = notification.kind.priority();
             self.items.push_front(notification);
             while self.user_len(&user) > MAX_USER_OUTBOX || self.items.len() > MAX_OUTBOX {
                 let index = self
-                    .low_priority_victim(&user)
+                    .victim(&user, priority, self.user_len(&user) > MAX_USER_OUTBOX)
                     .or_else(|| self.items.iter().position(|item| item.user == user))
                     .expect("returning notification belongs to this user");
                 self.items.remove(index);

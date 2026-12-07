@@ -58,6 +58,20 @@ impl Requests {
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
+    pub(super) fn execute_legacy_http(
+        &mut self,
+        request: safe_cex_engine::HttpRequest,
+        deadline: Option<f64>,
+    ) {
+        let class = self
+            .engine
+            .legacy_http_budget_class(request.id, &request.url);
+        let startup =
+            self.engine.private_startup_pending() || !self.engine.store().loaded().markets;
+        self.transport
+            .request_account(request, deadline, class, startup, self.events.clone());
+    }
+
     pub(super) fn execute_websocket_write(
         &mut self,
         binding: safe_cex_engine::WebSocketWriteBinding,

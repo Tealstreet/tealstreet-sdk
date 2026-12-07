@@ -842,4 +842,5 @@ concurrency/pacing and global venue limiters. See DESIGN.md for bounds and sizin
 Every new private transport must capture the registry's same user/family budget;
 probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
-outcome rules. Notification eviction and retry trimming stay within their owner.
+outcome rules. Fill eviction and retry trimming stay within their owner;
+lifecycle notices retain priority over fills at total capacity within the user cap.

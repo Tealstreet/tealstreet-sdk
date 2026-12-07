@@ -928,6 +928,8 @@ impl<P> Cx<'_, P> {
                 self.io.pending.insert(
                     request,
                     PendingHttp {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        budget_write_owned: self.io.core.budget_write_owned(),
                         startup,
                         value: pending,
                         auth: None,
@@ -1240,7 +1242,7 @@ impl crate::engine::CoreCx<'_> {
         {
             bound.push(request);
         }
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: deadline,

@@ -183,6 +183,20 @@ pub trait Transport {
     /// Run a request, reporting its start, body chunks and end on `events`.
     /// Bound its lifetime and report `HttpFailed` on timeout, including the body.
     fn request(&self, request: HttpRequest, events: Events);
+    /// Native command ancestry classifies legacy reads independently of HTTP method.
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline_ms: Option<f64>,
+        _class: safe_cex_engine::request_budget::RequestClass,
+        _startup: bool,
+        events: Events,
+    ) {
+        match deadline_ms {
+            Some(deadline) => self.request_bounded(request, deadline, events),
+            None => self.request(request, events),
+        }
+    }
     /// Opt in only when preparation and the final send enforce the absolute deadline.
     fn request_bounded(&self, request: HttpRequest, _deadline_ms: f64, events: Events) {
         let _ = events.send(HostEvent::HttpFailed(
@@ -873,20 +887,38 @@ impl Transport for NetworkTransport {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
-        self.request_legacy(request, events, None);
+        self.request_legacy(request, events, None, None, true);
     }
     fn request_bounded(&self, request: HttpRequest, deadline_ms: f64, events: Events) {
-        self.request_legacy(request, events, Some(deadline_ms));
+        self.request_legacy(request, events, Some(deadline_ms), None, true);
+    }
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        events: Events,
+    ) {
+        self.request_legacy(request, events, deadline, Some(class), startup);
     }
 }
 
 impl NetworkTransport {
-    fn request_legacy(&self, request: HttpRequest, events: Events, deadline_ms: Option<f64>) {
+    fn request_legacy(
+        &self,
+        request: HttpRequest,
+        events: Events,
+        deadline_ms: Option<f64>,
+        class: Option<safe_cex_engine::request_budget::RequestClass>,
+        startup: bool,
+    ) {
         // The transitional path uses the same prepared executor. Only its route
         // classification remains legacy until its venue declares context.
         let id = request.id;
         let packet = request.clone();
-        let preparation = http::prepare_before(self, request, None, None, deadline_ms);
+        let preparation =
+            http::prepare_account(self, request, None, class, deadline_ms, startup, false);
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
@@ -896,6 +928,9 @@ impl NetworkTransport {
             match result.and_then(|prepared| prepared.bind(packet)) {
                 Ok(bound) => {
                     bound.dispatch(events);
+                }
+                Err(HttpPrepareError::BudgetRefused) => {
+                    let _ = events.send(HostEvent::HttpBudgetRefused(id));
                 }
                 Err(error) => {
                     let _ = events.send(HostEvent::HttpFailed(id, error.message().into()));

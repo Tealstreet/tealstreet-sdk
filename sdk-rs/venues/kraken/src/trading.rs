@@ -67,6 +67,12 @@ pub struct Request {
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Request {
+    pub(super) fn budget_write_owned(&self) -> bool {
+        !self.step.is_read()
+    }
+}
 #[derive(Deserialize, Default)]
 struct Reply {
     #[serde(default)]

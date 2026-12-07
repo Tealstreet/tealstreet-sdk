@@ -138,11 +138,8 @@ impl NetworkWriter {
             .acquire_owned()
             .await
             .map_err(|_| "socket writer retired")?;
-        if self.request_budget.as_ref().is_some_and(|budget| {
-            !budget(safe_cex_engine::request_budget::RequestClass::Read, true)
-        }) {
-            return Err(super::REQUEST_BUDGET_MESSAGE.into());
-        }
+        // Engine-owned heartbeat/auth/subscription maintenance keeps an admitted socket alive.
+        // Socket opens and typed order frames consume their own request allowances.
         let mut message = Some(Message::text(text));
         poll_fn(|cx| {
             self.poll_io(cx, |socket, cx| {
@@ -395,6 +392,23 @@ mod tests {
                 handoff.send(writer.socket, text, &mut |send| send());
             }
         })
+    }
+
+    #[tokio::test]
+    async fn request_budget_exhaustion_keeps_socket_control_traffic_alive() {
+        let (writer, _driver, _, mut events, mut messages, _close) = writer_fixture().await;
+        writer.enable_writes();
+        let writer = writer.with_request_budget(Some(Arc::new(|_, _| false)));
+        // Eight accounts, two Bitget sockets each, pinging every five seconds for ten minutes.
+        for _ in 0..8 * 2 * 120 {
+            writer.send("ping".into()).await.unwrap();
+            assert_eq!(messages.recv().await.unwrap(), Message::text("ping"));
+        }
+        assert!(events.try_recv().is_err());
+        assert!(matches!(
+            try_frame(&writer, RequestId(1), &mut || Some("order".into())),
+            Err(WebSocketWriteError::BudgetRefused)
+        ));
     }
 
     #[tokio::test]

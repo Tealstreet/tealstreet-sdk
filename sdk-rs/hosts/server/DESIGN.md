@@ -1351,13 +1351,13 @@ venue's weighted limits.
 
 | Lane | Burst | Refill per second | Named constants |
 |---|---:|---:|---|
-| Admission, startup, socket opens/control | 192 | 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
+| Admission, startup, socket opens | 192 | 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
 | Live reads, history pages, candles | 240 | 8 | `READ_BURST`, `READ_PER_SECOND` |
 | Writes and their owned read prerequisites | 128 | 16 | `WRITE_BURST`, `WRITE_PER_SECOND` |
 
 Sizing uses the eight-account maximum from the registered-account census above,
 not the 64-resident quota as expected usage. The normal-heavy control admits
-eight eight-read proofs and resident startups plus four socket/control operations
+eight eight-read proofs and resident startups plus four socket opens
 per account (160 operations), then eight reads and sixteen write operations per
 second for ten minutes. Read burst headroom permits thirty seconds of those
 reads at once; the write burst permits eight seconds of those operations. These
@@ -1366,10 +1366,18 @@ The two-per-second startup refill is independent of #4142's existing two
 **admissions** per second: each physical request spends its own unit.
 
 The native HTTP preparation boundary charges every page and retry before route
-preparation or signing; a write's read prerequisites retain their semantic
-request timeout/class while using the write reserve. Probes force every class
+preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
+request timeout/class while using the write reserve. Legacy POST reads use their
+command ancestry rather than HTTP method; write readbacks retain that ancestry
+through response and timer continuations. Read-only venue actions never borrow
+the write reserve. Probes force every class
 onto startup. Typed socket writes charge before claiming their physical handoff;
-opens and queued control messages use startup. A refused HTTP preparation or
+opens use startup. Heartbeat, authentication and subscription maintenance on
+already admitted sockets remain under the existing engine socket/interest bounds,
+outside the request allowance: exhausting reads or startup cannot kill a live
+socket's heartbeat or deny authentication maintenance. A transport regression
+runs eight accounts' two five-second heartbeat streams for ten minutes with
+the request allowance exhausted. A refused HTTP preparation or
 typed socket write returns `kind:rateLimited`, `outcome:notSent` and the fixed
 calm allowance message, without waiting, automatic replay or retiring its socket.
 Earlier effects of a multi-leg action retain their existing uncertainty rules.
@@ -1383,11 +1391,12 @@ or poisoned state refuses the requesting operation and preserves existing entrie
 The host notification outbox retains `MAX_OUTBOX` (1000) and `MAX_BATCH` (50).
 `MAX_USER_OUTBOX` (200) gives an eight-account heavy user room for sixteen fill
 notices and three lifecycle notices each (152), plus 48 spare notices. At either
-cap, an incoming notice may replace only its own user's oldest fill, then own
-other low-priority notice, then own priority notice for incoming priority only.
-A user without a queued victim is refused at total capacity. Failed batches
-return in order and enforce the same owner cap; retries cannot evict another
-user's accepted notice. The existing single in-flight batch adds at most 50
+cap, an incoming fill may replace only its own user's oldest fill or other
+low-priority notice. Lifecycle notices retain priority: within the user cap,
+they can replace another user's fill or low-priority notice at total capacity;
+otherwise they replace their own oldest priority notice when necessary.
+Failed batches return in order with the same user cap and lifecycle priority;
+retried fills cannot evict another user's notice. The existing single in-flight batch adds at most 50
 items outside the queued cap. Delivery, deduplication, retry backoff and bounded
 drain flush remain unchanged.
 

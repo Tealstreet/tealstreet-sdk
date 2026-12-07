@@ -1189,7 +1189,19 @@ struct ReadAuth {
     scope: AccountReadScope,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "native_http_budget.rs"]
+mod native_http_budget;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TimerContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
+}
+
 struct PendingHttp<P> {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -1265,7 +1277,7 @@ struct Polls {
 /// The engine timer state a poll change writes to.
 struct TimerSink<'a> {
     next_id: &'a mut crate::resource_ids::ResourceIds,
-    timers: &'a mut crate::IdMap<TimerId, ()>,
+    timers: &'a mut crate::IdMap<TimerId, TimerContext>,
     actions: &'a mut Vec<Action>,
 }
 
@@ -1675,7 +1687,7 @@ impl Polls {
         sink: &mut TimerSink<'_>,
     ) {
         self.entries[index].physical = Some(physical);
-        sink.timers.insert(physical, ());
+        sink.timers.insert(physical, Default::default());
         sink.actions.push(Action::SetTimer {
             timer: physical,
             at_ms,
@@ -2044,6 +2056,8 @@ struct IoCore {
     http_plans_declared: bool,
     request_contexts: request_context_registry::ContextRegistry,
     http_delivery: Option<request_context_registry::Delivery>,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_delivery: bool,
     #[cfg(feature = "http-plans")]
     http_history_failure: Option<crate::request_context::Attempt>,
     // Typed cause of the HttpFailed being delivered: Network from the host,
@@ -2173,7 +2187,7 @@ struct IoCore {
     signing_latch: SigningLatch,
     streams: crate::IdMap<RequestId, (ArrayAt, ItemCheck)>,
     incoming: crate::IdMap<RequestId, Incoming>,
-    timers: crate::IdMap<TimerId, ()>,
+    timers: crate::IdMap<TimerId, TimerContext>,
     polls: Polls,
     next_id: crate::resource_ids::ResourceIds,
     /// Retained symbol buffers; only the active prefix belongs to the next frame.
@@ -2356,6 +2370,8 @@ impl Default for IoCore {
             http_plans_declared: true,
             request_contexts: Default::default(),
             http_delivery: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_write_delivery: false,
             #[cfg(feature = "http-plans")]
             http_history_failure: None,
             startup_causes: Default::default(),
@@ -3010,6 +3026,8 @@ impl<P> Cx<'_, P> {
         self.io.pending.insert(
             id,
             PendingHttp {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_write_owned: self.io.core.budget_write_owned(),
                 startup,
                 value: pending,
                 auth: None,
@@ -5063,6 +5081,12 @@ pub trait Venue {
     }
     /// Per-request continuation: what to do with the response.
     type Pending;
+    /// Native accounting only: queued legacy jobs can name read/write intent independently
+    /// of the callback draining them. This grants no execution or signing authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn legacy_http_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
+        None
+    }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
     fn account_auth_outcome(
@@ -6690,6 +6714,23 @@ impl<V: Venue> Engine<V> {
             &mut self.io.core.startup_delivery,
             crate::startup_causes::Delivery::new(sections, status),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_budget = {
+            let write_owned = request
+                .and_then(|id| self.io.pending.get(&id))
+                .map(|pending| pending.budget_write_owned)
+                .or_else(|| match &event {
+                    Event::TimerFired { timer } => self
+                        .io
+                        .core
+                        .timers
+                        .get(timer)
+                        .map(|timer| timer.budget_write_owned),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            std::mem::replace(&mut self.io.core.budget_write_delivery, write_owned)
+        };
         let previous = std::mem::replace(&mut self.io.core.http_delivery, delivery.clone());
         #[cfg(feature = "managed-sockets")]
         let socket_message = self.io.core.socket_message.take();
@@ -6709,6 +6750,10 @@ impl<V: Venue> Engine<V> {
             self.io.core.http_history_failure = None;
         }
         self.io.core.http_delivery = previous;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = previous_budget;
+        }
         #[cfg(feature = "managed-sockets")]
         {
             self.io.core.socket_message = socket_message;
@@ -7057,7 +7102,20 @@ impl<V: Venue> Engine<V> {
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = !matches!(
+                        action,
+                        VenueAction::ScheduleCancel { .. }
+                            | VenueAction::CancelAccountOrders
+                            | VenueAction::SetAccountTier { .. }
+                    );
+                }
                 self.venue.on_venue_action(&mut cx, command, action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                }
                 cx.io.core.request_contexts.dispatch_class = Default::default();
                 cx.io.core.request_contexts.dispatch = None;
                 cx.io.end_command_entry();
@@ -9006,7 +9064,13 @@ impl CoreCx<'_> {
     }
     pub(crate) fn set_timer(&mut self, delay_ms: f64) -> TimerId {
         let timer = TimerId(self.io.next());
-        self.io.core.timers.insert(timer, ());
+        #[cfg(target_arch = "wasm32")]
+        let context = TimerContext::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = TimerContext {
+            budget_write_owned: self.io.core.budget_write_owned(),
+        };
+        self.io.core.timers.insert(timer, context);
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: self.now + delay_ms,

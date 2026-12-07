@@ -71,6 +71,7 @@ pub enum HostEvent {
     HttpChunk(RequestId, Vec<u8>),
     HttpEnd(RequestId),
     HttpFailed(RequestId, String),
+    HttpBudgetRefused(RequestId),
     HttpPrepared(
         safe_cex_engine::request_context::Preparation,
         Result<Box<dyn PreparedHttp>, HttpPrepareError>,
@@ -547,6 +548,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 },
             ),
             HostEvent::HttpEnd(request) => engine.handle(now, Event::HttpEnd { request }),
+            HostEvent::HttpBudgetRefused(request) => {
+                engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
+            }
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
                 Event::HttpFailed {
@@ -632,13 +636,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     }
                     self.socket_health.closed(socket, None);
                 }
-                Action::Http(request) => self.transport.request(request, self.events.clone()),
+                Action::Http(request) => self.execute_legacy_http(request, None),
                 Action::BoundedHttp {
                     request,
                     deadline_ms,
-                } => self
-                    .transport
-                    .request_bounded(request, deadline_ms, self.events.clone()),
+                } => self.execute_legacy_http(request, Some(deadline_ms)),
                 Action::ManagedHttp(action) => {
                     self.turn(|host| host.execute_managed_http(*action));
                 }

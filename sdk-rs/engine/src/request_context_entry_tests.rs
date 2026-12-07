@@ -1262,15 +1262,13 @@ fn background_http_preparation_distinguishes_catalogues_from_live_data() {
 fn host_write_reserve_includes_read_prerequisites_but_not_read_commands() {
     for (command, expected) in [
         (
-            Command::SetLeverage {
+            Command::CancelOrders {
                 command: 7,
-                symbol: "BTCUSD".into(),
-                leverage: 2.,
-                side: None,
+                ids: vec!["order".into()],
             },
             true,
         ),
-        (Command::FetchAccount { command: 7 }, false),
+        (command(), false),
     ] {
         let mut e = crate::test_support::seeded_engine(Probe {
             fill: Some(0),

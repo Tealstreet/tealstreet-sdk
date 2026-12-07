@@ -110,9 +110,10 @@ aggregate drop counts. At either cap, only that user's oldest `fill`, then own
 oldest other low-priority notice (`orderRejected`), can be evicted.
 `delegated.shutdown`, `delegated.shutdownWarning` and `algoStopped` are never
 evicted for low-priority notices; incoming priority can replace own oldest
-priority when necessary. A full box with no own victim refuses the incoming
-notice. Failed batches enforce the same per-user bound without evicting another
-user's queued notices. Sizing and request budgets are in `DESIGN.md`.
+priority when necessary. Within the user cap, priority notices can replace
+another user's fill or other low-priority notice at total capacity, including
+when a failed batch returns. Fills never evict another user's queued notices.
+Sizing and request budgets are in `DESIGN.md`.
 Batches carry at most 50. Network failures and non-2xx statuses retry the same
 batch in order with backoff from 1 second, doubling to a 10-minute cap; the
 gateway dedupes the at-least-once delivery on `id`. 400/413/422 drop the batch

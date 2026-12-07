@@ -584,6 +584,14 @@ fn resolution(interval: Interval) -> Option<&'static str> {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1).then(|| interval.as_str())
 }
 impl Venue for Kraken {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn legacy_http_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Signing(pending, _) => self.legacy_http_write_owned(pending),
+            Pending::Trade(request) => Some(request.budget_write_owned()),
+            _ => Some(false),
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Kraken")
     }

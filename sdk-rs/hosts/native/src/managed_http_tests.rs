@@ -566,6 +566,44 @@ async fn parked_resources_stop_control(fatal: bool) {
 mod nonce_tests;
 
 #[tokio::test]
+async fn request_budget_legacy_refusal_retains_a_typed_host_event() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let transport = NetworkTransport::new().with_request_budget(Arc::new(move |class, startup| {
+        calls.lock().unwrap().push((class, startup));
+        false
+    }));
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    transport.request_account(
+        HttpRequest {
+            id: RequestId(17),
+            method: Method::Post,
+            route: None,
+            timeout_ms: None,
+            url: "https://venue.test/history".into(),
+            headers: vec![],
+            signer_headers: vec![],
+            body: None,
+        },
+        None,
+        safe_cex_engine::request_budget::RequestClass::History,
+        false,
+        events,
+    );
+    assert!(matches!(
+        inbox.recv().await,
+        Some(HostEvent::HttpBudgetRefused(RequestId(17)))
+    ));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(
+            safe_cex_engine::request_budget::RequestClass::History,
+            false
+        )]
+    );
+}
+
+#[tokio::test]
 async fn request_budget_refusal_is_typed_not_sent_before_signing_or_release() {
     let transport = NetworkTransport::new().with_request_budget(Arc::new(|_, _| false));
     let mut host = Host::new(

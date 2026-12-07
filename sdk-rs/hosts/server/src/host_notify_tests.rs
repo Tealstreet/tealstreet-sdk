@@ -542,7 +542,7 @@ fn normal_heavy_user_keeps_eight_accounts_fill_and_lifecycle_burst() {
 }
 
 #[test]
-fn total_capacity_never_evicts_a_different_users_notice() {
+fn total_capacity_preserves_fill_fairness_and_lifecycle_priority_on_push_and_retry() {
     let mut queue = Queue::default();
     for user in 0..MAX_OUTBOX / MAX_USER_OUTBOX {
         for index in 0..MAX_USER_OUTBOX {
@@ -556,7 +556,7 @@ fn total_capacity_never_evicts_a_different_users_notice() {
         .iter()
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    let mut incoming = of_kind(Kind::Shutdown, "sixth-user");
+    let mut incoming = notification("sixth-user");
     incoming.user = "sixth".into();
     queue.push(incoming);
     assert_eq!(
@@ -568,4 +568,16 @@ fn total_capacity_never_evicts_a_different_users_notice() {
         before
     );
     assert_eq!(queue.dropped, 1);
+    for kind in [Kind::Shutdown, Kind::AlgoStopped, Kind::ShutdownWarning] {
+        let mut priority = of_kind(kind, kind.as_str());
+        priority.user = "sixth".into();
+        queue.push(priority.clone());
+        assert!(queue.items.iter().any(|item| item.id == priority.id));
+        assert_eq!(queue.items.len(), MAX_OUTBOX);
+    }
+    let mut retried = of_kind(Kind::Shutdown, "retry-shutdown");
+    retried.user = "seventh".into();
+    queue.requeue(vec![retried.clone()]);
+    assert_eq!(queue.items.front().unwrap().id, retried.id);
+    assert_eq!(queue.items.len(), MAX_OUTBOX);
 }

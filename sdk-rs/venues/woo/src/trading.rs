@@ -80,6 +80,12 @@ pub struct Request {
     command: CommandId,
     step: Step,
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Request {
+    pub(super) fn budget_write_owned(&self) -> bool {
+        !matches!(self.step, Step::Leverage { expected: None, .. })
+    }
+}
 struct Job {
     command: CommandId,
     root: Option<safe_cex_engine::request_context::Context>,
@@ -2141,6 +2147,48 @@ impl Woo {
         request: Request,
         mut error: VenueError,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(request.step, Step::Write { .. })
+            && error.kind == Some(ErrorKind::RateLimited)
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            if !self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.command == request.command)
+            {
+                return;
+            }
+            match &request.step {
+                Step::Leverage {
+                    expected: Some(_), ..
+                }
+                | Step::Mode { .. } => {
+                    error.outcome = Some(Outcome::Unknown);
+                    if let Step::Mode {
+                        unconfirmed_write: Some(previous),
+                        ..
+                    } = &request.step
+                    {
+                        error.message = format!("{}; {}", previous.message, error.message);
+                    }
+                }
+                Step::Cascade(call) => {
+                    self.trading
+                        .active
+                        .as_mut()
+                        .unwrap()
+                        .notes
+                        .push((call.unsent(&error.message), false));
+                }
+                _ => {}
+            }
+            self.trade_config_finished(&request.step);
+            self.trade_abort(cx, error);
+            self.trade_pump(cx);
+            return;
+        }
         if let Step::Cascade(call) = &request.step {
             if self
                 .trading

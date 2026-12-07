@@ -1,0 +1,243 @@
+//! Native host accounting metadata; it grants no signing or dispatch authority.
+use super::*;
+use crate::request_budget::RequestClass;
+
+impl IoCore {
+    pub(super) fn budget_write_owned(&self) -> bool {
+        self.request_contexts.dispatch.map_or_else(
+            || {
+                self.http_delivery
+                    .as_ref()
+                    .map_or(self.budget_write_delivery, |delivery| {
+                        self.request_contexts.write_owned(delivery.context.owner())
+                    })
+            },
+            |(_, intent)| {
+                !self.request_contexts.budget_read_only_dispatch
+                    && intent != crate::classify::Intent::Read
+            },
+        )
+    }
+}
+
+impl<V: Venue> Engine<V> {
+    /// Legacy POST reads and GET prerequisites use their command ancestry, not HTTP method.
+    pub fn legacy_http_budget_class(&self, request: RequestId, url: &str) -> RequestClass {
+        if self.io.pending.get(&request).is_some_and(|pending| {
+            self.venue
+                .legacy_http_write_owned(&pending.value)
+                .unwrap_or(pending.budget_write_owned)
+        }) {
+            RequestClass::OrderWrite
+        } else {
+            RequestClass::legacy(Method::Get, url)
+        }
+    }
+
+    /// A host refusal before legacy HTTP preparation is a typed pre-send fact.
+    pub fn legacy_http_budget_refused(&mut self, now: f64, request: RequestId, message: &str) {
+        self.assert_live();
+        if self.io.core.managed_http.contains_key(&request) {
+            return;
+        }
+        let Some(pending) = self.io.pending.remove(&request) else {
+            return;
+        };
+        self.io.core.dispatch_now = now;
+        #[cfg(feature = "order-locks")]
+        self.io.core.order_read_tokens.remove(&request);
+        self.io.core.streams.remove(&request);
+        self.io.core.incoming.remove(&request);
+        if let Some(signing) = self.io.core.signing.remove_request(request)
+            && signing.timer.0 != 0
+        {
+            self.io.core.actions.push(Action::ClearTimer {
+                timer: signing.timer,
+            });
+        }
+        let previous = std::mem::replace(
+            &mut self.io.core.budget_write_delivery,
+            pending.budget_write_owned,
+        );
+        self.begin_event_scope();
+        Cx {
+            now,
+            store: &mut self.store,
+            io: &mut self.io,
+        }
+        .with_startup_delivery(pending.startup, |cx| {
+            let error = VenueError::new(message)
+                .kind(ErrorKind::RateLimited)
+                .outcome(crate::Outcome::NotSent);
+            cx.io
+                .core
+                .startup_causes
+                .failed(&mut cx.io.core.startup_delivery, &error, true);
+            self.venue.on_http_preparation_failed(
+                cx,
+                pending.value,
+                crate::request_context::Error::Invalid,
+                error,
+            );
+        });
+        self.io.core.budget_write_delivery = previous;
+        self.finish_event_scope(now);
+        self.sweep_executions(now);
+        self.flush_preflight_readiness(now);
+        if self.venue.cancel_needs_stored_order() {
+            self.release_held(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Book;
+
+    #[derive(Default)]
+    struct Legacy {
+        timer: Option<TimerId>,
+        refused: Option<VenueError>,
+    }
+    fn issue(cx: &mut Cx<'_, ()>, method: Method) {
+        cx.request(
+            method,
+            "https://venue.test/private/read".into(),
+            vec![],
+            None,
+            (),
+        );
+    }
+    impl Venue for Legacy {
+        type Pending = ();
+        fn start(&mut self, _: &mut Cx<'_, ()>) {}
+        fn on_command(&mut self, cx: &mut Cx<'_, ()>, _: Command) {
+            issue(cx, Method::Post);
+        }
+        fn on_venue_action(&mut self, cx: &mut Cx<'_, ()>, _: CommandId, _: VenueAction) {
+            issue(cx, Method::Post);
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_timer(&mut self, cx: &mut Cx<'_, ()>, _: TimerId) {
+            issue(cx, Method::Get);
+        }
+        fn on_response(&mut self, cx: &mut Cx<'_, ()>, _: (), _: Response<'_>) {
+            issue(cx, Method::Get);
+            self.timer = Some(cx.set_timer(1.));
+        }
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {
+            panic!("typed refusal lost");
+        }
+        fn on_sign_error(&mut self, cx: &mut Cx<'_, ()>, _: (), error: VenueError) {
+            self.refused = Some(error.clone());
+            cx.fail(7, error);
+        }
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+    fn read() -> Command {
+        Command::FetchCandles {
+            command: 7,
+            symbol: "BTCUSD".into(),
+            interval: Interval::M1,
+            limit: Some(2),
+            from_ms: None,
+            to_ms: None,
+        }
+    }
+    fn request(e: &mut Engine<Legacy>) -> HttpRequest {
+        e.drain_actions()
+            .find_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    }
+    #[test]
+    fn legacy_host_budget_tracks_post_reads_write_readbacks_and_timers() {
+        for (command, write) in [
+            (
+                Command::CancelOrders {
+                    command: 7,
+                    ids: vec!["order".into()],
+                },
+                true,
+            ),
+            (read(), false),
+            (
+                Command::Venue {
+                    command: 7,
+                    action: VenueAction::FetchClosedPositions {
+                        symbol: None,
+                        from_ms: None,
+                        to_ms: None,
+                    },
+                },
+                false,
+            ),
+        ] {
+            let mut e = crate::test_support::seeded_engine(Legacy::default());
+            e.start(0.);
+            e.handle(1., Event::Command(command));
+            let first = request(&mut e);
+            assert_eq!(first.method, Method::Post);
+            let expected = if write {
+                RequestClass::OrderWrite
+            } else {
+                RequestClass::Read
+            };
+            assert_eq!(e.legacy_http_budget_class(first.id, &first.url), expected);
+            e.handle(
+                2.,
+                Event::HttpResponse {
+                    request: first.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+            let next = request(&mut e);
+            assert_eq!(next.method, Method::Get);
+            assert_eq!(e.legacy_http_budget_class(next.id, &next.url), expected);
+            e.handle(
+                3.,
+                Event::TimerFired {
+                    timer: e.venue.timer.unwrap(),
+                },
+            );
+            let timed = request(&mut e);
+            assert_eq!(e.legacy_http_budget_class(timed.id, &timed.url), expected);
+            assert!(e.io.core.timers.is_empty());
+        }
+    }
+    #[test]
+    fn legacy_host_budget_refusal_is_typed_not_sent_and_retires_pending_once() {
+        let mut e = crate::test_support::seeded_engine(Legacy::default());
+        e.start(0.);
+        e.handle(1., Event::Command(read()));
+        let request = request(&mut e);
+        e.legacy_http_budget_refused(2., request.id, "Allowance reached. Try again shortly.");
+        let error = e.venue.refused.as_ref().unwrap();
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(crate::Outcome::NotSent));
+        assert!(!e.io.pending.contains_key(&request.id));
+        assert!(!e.io.core.streams.contains_key(&request.id));
+        assert_eq!(
+            e.drain_actions()
+                .filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. })))
+                .count(),
+            1
+        );
+        e.legacy_http_budget_refused(3., request.id, "duplicate");
+        assert_eq!(e.drain_actions().count(), 0);
+    }
+}

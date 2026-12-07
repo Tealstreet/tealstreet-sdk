@@ -108,6 +108,7 @@ fn family(venue: &str) -> &str {
         "okxeu" | "okxdemo" | "okxeudemo" => "okx",
         "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoinspot" => "kucoin",
+        "krakenspot" => "kraken",
         "hyperliquidspot" => "hyperliquid",
         "bingxspot" => "bingx",
         "coinbasespot" => "coinbase",

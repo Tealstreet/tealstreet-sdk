@@ -623,6 +623,10 @@ impl Woo {
 }
 
 impl Venue for Woo {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn legacy_http_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(pending, Pending::Trade(request) if request.budget_write_owned()))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("WOO")
     }
@@ -1022,6 +1026,20 @@ impl Venue for Woo {
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trade_sign_failed(cx, request, error),
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                Self::history_budget_refused(cx, request, error)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::Candles { command, .. }
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                cx.fail(command, error)
+            }
             Pending::Identity(command) => self.identity_sign_failed(cx, command, error),
             Pending::Account(request) => {
                 self.account_failed(cx, request, error);
