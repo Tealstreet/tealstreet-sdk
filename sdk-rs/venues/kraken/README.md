@@ -1,5 +1,22 @@
 # Kraken venue adapters
 
+## Spot private read permission diagnostics
+
+Private REST read refusals preserve their typed error through `auth.rejected`,
+startup failures and `request.failed`: `authPermission` for missing permission and
+`authInvalid` for invalid keys or exhausted native signature refusals.
+Permission messages retain Kraken's native error text and identify the closed
+request path with its required API-key permission:
+
+- [Balance](https://docs.kraken.com/api-reference/account-data/get-account-balance):
+  `Funds permissions - Query`.
+- [OpenOrders](https://docs.kraken.com/api-reference/account-data/get-open-orders):
+  `Orders and trades - Query open orders & trades`.
+- [GetWebSocketsToken](https://docs.kraken.com/api-reference/trading/get-websockets-token):
+  `WebSocket interface - On`.
+
+This context does not change the existing retry, deactivation or trading policy.
+
 ## Spot rowless named cancellation
 
 `CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by

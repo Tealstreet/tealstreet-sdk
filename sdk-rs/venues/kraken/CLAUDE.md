@@ -1,0 +1,12 @@
+# Kraken venue notes
+
+Spot auth refusals retain their typed `VenueError` through `auth.rejected`,
+startup failure and `request.failed`. Permission refusals remain `authPermission`;
+invalid keys or exhausted signature refusals retain `authInvalid`.
+
+Permission guidance names only the closed private read path and its documented
+Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs
+`Orders and trades - Query open orders & trades`, and GetWebSocketsToken needs
+`WebSocket interface - On`. The original native error text and event codes remain
+available to NX diagnostic consumers. Retry, deactivation and write policies stay
+independent of this diagnostic context. See the venue README for source links.
