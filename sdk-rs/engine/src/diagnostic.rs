@@ -258,7 +258,9 @@ fn scrub_at(text: &str, depth: usize) -> String {
         let visitor = DiagnosticJson {
             depth,
             preserve_ids: depth == 0 && legacy_error(text),
-            preserve_hash: depth == 0 && request_diagnostic(text),
+            preserve_hash: depth == 0
+                && diagnostic_event(text, &["sign.timeout", "sign.response_unmatched"]),
+            preserve_attempt: depth == 0 && diagnostic_event(text, &["hosted.admission_refused"]),
         };
         if let Ok(clean) = visitor.deserialize(&mut parser)
             && parser.end().is_ok()
@@ -270,17 +272,12 @@ fn scrub_at(text: &str, depth: usize) -> String {
     scrub_text(text)
 }
 
-fn request_diagnostic(text: &str) -> bool {
+fn diagnostic_event(text: &str, events: &[&str]) -> bool {
     #[derive(serde::Deserialize)]
     struct Role {
         event: String,
     }
-    serde_json::from_str::<Role>(text).is_ok_and(|role| {
-        matches!(
-            role.event.as_str(),
-            "sign.timeout" | "sign.response_unmatched"
-        )
-    })
+    serde_json::from_str::<Role>(text).is_ok_and(|role| events.contains(&role.event.as_str()))
 }
 
 fn legacy_error(text: &str) -> bool {
@@ -307,6 +304,7 @@ struct DiagnosticJson {
     depth: usize,
     preserve_ids: bool,
     preserve_hash: bool,
+    preserve_attempt: bool,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for DiagnosticJson {
@@ -358,6 +356,7 @@ impl<'de> serde::de::Visitor<'de> for DiagnosticJson {
             depth: self.depth + 1,
             preserve_ids: false,
             preserve_hash: false,
+            preserve_attempt: false,
         })? {
             clean.push(value);
         }
@@ -384,10 +383,13 @@ impl<'de> serde::de::Visitor<'de> for DiagnosticJson {
                     })
                     .collect();
                 serde_json::to_string(&ids).map_err(A::Error::custom)?
-            } else if self.preserve_hash && key == "request_id_hash" {
+            } else if (self.preserve_hash && key == "request_id_hash")
+                || (self.preserve_attempt && key == "attempt_id")
+            {
+                let width = if key == "request_id_hash" { 64 } else { 32 };
                 let hash = fields.next_value::<Option<String>>()?;
                 let clean = hash.map(|hash| {
-                    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if hash.len() == width && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                         hash
                     } else {
                         scrub(&hash)
@@ -399,6 +401,7 @@ impl<'de> serde::de::Visitor<'de> for DiagnosticJson {
                     depth: self.depth + 1,
                     preserve_ids: false,
                     preserve_hash: false,
+                    preserve_attempt: false,
                 })?
             };
             clean.push(format!(

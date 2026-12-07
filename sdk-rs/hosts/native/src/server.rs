@@ -4008,7 +4008,7 @@ mod tests {
         let mut actor = stub_account(256);
         let (mut a, a_canceled) = peer(&mut actor, 1);
         let (mut b, b_canceled) = peer(&mut actor, 2);
-        let huge = "x".repeat(1_000);
+        let huge = "ordinary diagnostic text ".repeat(50);
         actor.broadcast(Outgoing::Text(encode_notice(ServerNotice::Event {
             level: "error",
             code: "test.diagnostic",

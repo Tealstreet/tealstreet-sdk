@@ -109,3 +109,29 @@ fn signer_correlation_keeps_null_hash_and_numeric_counts() {
     let clean: serde_json::Value = serde_json::from_str(&clean).unwrap();
     assert_eq!(clean, record);
 }
+
+#[test]
+fn admission_correlation_keeps_only_validated_attempt_ids_in_its_event() {
+    let attempt = "0123456789abcdef0123456789abcdef";
+    for id in [serde_json::json!(attempt), serde_json::Value::Null] {
+        let record = serde_json::json!({
+            "event":"hosted.admission_refused", "attempt_id":id,
+            "venue":"bybit", "kind":"unverified", "stage":"private_read",
+            "transient":false, "error_kind":"authInvalid", "venue_code":10003,
+        });
+        let clean = safe_cex_engine::diagnostic::scrub(&record.to_string());
+        let clean: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(clean, record);
+    }
+    for record in [
+        serde_json::json!({"event":"other", "attempt_id":attempt}),
+        serde_json::json!({"nested":{"event":"hosted.admission_refused", "attempt_id":attempt}}),
+        serde_json::json!({"event":"hosted.admission_refused", "attempt_id":"f".repeat(64)}),
+        serde_json::json!({"event":"hosted.admission_refused", "attempt_id":"secret=fixture-secret"}),
+    ] {
+        let clean = safe_cex_engine::diagnostic::scrub(&record.to_string());
+        assert!(!clean.contains(attempt));
+        assert!(!clean.contains(&"f".repeat(64)));
+        assert!(!clean.contains("fixture-secret"));
+    }
+}
