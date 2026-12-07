@@ -571,8 +571,14 @@ impl Session {
                         let previous = std::mem::replace(&mut joined.out, out.clone());
                         previous.retire_order_receipts();
                         previous.finish_registration(&out);
-                        self.resnapshot(&completed.account_name, Some(interval.clone()))
-                            .await;
+                        if self
+                            .resnapshot(&completed.account_name, Some(interval.clone()))
+                            .await
+                        {
+                            self.apply_early(&completed.account_name);
+                        } else {
+                            self.drop_early(&completed.account_name);
+                        }
                     } else {
                         if let Some(previous) = self.joined.remove(&completed.account_name) {
                             previous.out.retire_registration();
@@ -1759,8 +1765,14 @@ impl Session {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
             }
             previous.finish_registration(&out);
-            self.resnapshot(&init.account_name, Some(interval.clone()))
-                .await;
+            if self
+                .resnapshot(&init.account_name, Some(interval.clone()))
+                .await
+            {
+                self.apply_early(&init.account_name);
+            } else {
+                self.drop_early(&init.account_name);
+            }
             // An NX reload re-inits on this socket under a new `instanceId` (#3864):
             // the algo host must attribute this socket's sends and Pongs to it.
             if previous.instance_id() != out.instance_id()
@@ -4260,6 +4272,8 @@ mod tests {
             .await
             .unwrap();
         tokio::task::yield_now().await;
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         assert!(
             release.send(()).is_err(),
             "dispose aborted the pending await"
@@ -4270,6 +4284,8 @@ mod tests {
             .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
             .await
             .unwrap();
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         session.verification_completed(stale).await.unwrap();
         assert!(sent.try_recv().is_err());
         let (release, wait) = tokio::sync::oneshot::channel();

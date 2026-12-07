@@ -713,6 +713,8 @@ book/candle case replayed **two** after the admitted snapshot; a pending
 subscribe/unsubscribe pair replayed only the surviving desired topic. The
 scoped `ExchangeServerWorker.test.ts` private-topic group passed 76 tests.
 The server allowance preserves pending-init compatibility with older callers.
+Successful same-resident re-inits replay queued changes after resnapshot too;
+a failed resnapshot drops that queue and returns its budget.
 
 Refusals use `msg/op:error`, `data:[message,{sessionRefused:true,kind:"session",
 reason,outcome:"notSent"}]`. `reason` is a closed enum: `not-admitted`,
