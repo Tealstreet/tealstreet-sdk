@@ -564,3 +564,35 @@ async fn parked_resources_stop_control(fatal: bool) {
 #[path = "managed_http_nonce_tests.rs"]
 #[cfg(feature = "dispatch-nonce")]
 mod nonce_tests;
+
+#[tokio::test]
+async fn request_budget_refusal_is_typed_not_sent_before_signing_or_release() {
+    let transport = NetworkTransport::new().with_request_budget(Arc::new(|_, _| false));
+    let mut host = Host::new(
+        safe_cex_engine::test_support::seeded_engine(Probe {
+            signed: true,
+            ..Default::default()
+        }),
+        transport,
+    );
+    host.engine.start(now_ms());
+    host.execute(&mut |_| {});
+    for _ in 0..2 {
+        let event = host.inbox.recv().await.unwrap();
+        assert!(matches!(
+            event,
+            HostEvent::HttpPrepared(_, Err(HttpPrepareError::BudgetRefused))
+        ));
+        host.dispatch(event);
+        host.execute(&mut |_| {});
+    }
+    assert_eq!(host.engine.venue().errors.len(), 2);
+    for error in &host.engine.venue().errors {
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert_eq!(error.message, crate::transport::REQUEST_BUDGET_MESSAGE);
+    }
+    assert!(host.engine.venue().releases.is_empty());
+    assert!(host.managed_http.resources.is_empty());
+    host.stop();
+}

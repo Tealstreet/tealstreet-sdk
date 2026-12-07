@@ -1256,3 +1256,59 @@ fn background_http_preparation_distinguishes_catalogues_from_live_data() {
         assert_eq!(e.http_request_class(preparation), Some(class));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn host_write_reserve_includes_read_prerequisites_but_not_read_commands() {
+    for (command, expected) in [
+        (
+            Command::SetLeverage {
+                command: 7,
+                symbol: "BTCUSD".into(),
+                leverage: 2.,
+                side: None,
+            },
+            true,
+        ),
+        (Command::FetchAccount { command: 7 }, false),
+    ] {
+        let mut e = crate::test_support::seeded_engine(Probe {
+            fill: Some(0),
+            callback: Some(|cx| {
+                let context = cx.admit_http_command(read_policy()).unwrap();
+                cx.request_managed(
+                    context,
+                    None,
+                    Method::Get,
+                    "https://venue.test/prerequisite".into(),
+                    None,
+                    (),
+                )
+                .unwrap();
+            }),
+            ..Default::default()
+        });
+        e.start(0.);
+        e.drain_actions().for_each(drop);
+        e.handle(1., Event::Command(command));
+        assert_eq!(e.venue.calls, 1);
+        e.prepare_dispatch(1.);
+        let token = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                        Some(preparation)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(e.http_request_write_owned(token), expected);
+        assert_eq!(
+            e.http_request_class(token),
+            Some(crate::request_budget::RequestClass::OrderRead)
+        );
+    }
+}

@@ -28,6 +28,7 @@ struct SocketState {
 pub(super) struct NetworkWriter {
     state: Arc<State>,
     guard: Option<IoGuard>,
+    request_budget: Option<super::RequestBudget>,
     events: Events,
     socket: SocketId,
 }
@@ -55,9 +56,15 @@ impl NetworkWriter {
                 writes: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
             guard,
+            request_budget: None,
             events,
             socket,
         }
+    }
+
+    pub(super) fn with_request_budget(mut self, budget: Option<super::RequestBudget>) -> Self {
+        self.request_budget = budget;
+        self
     }
 
     pub(super) fn driver(&self) -> Driver {
@@ -131,6 +138,11 @@ impl NetworkWriter {
             .acquire_owned()
             .await
             .map_err(|_| "socket writer retired")?;
+        if self.request_budget.as_ref().is_some_and(|budget| {
+            !budget(safe_cex_engine::request_budget::RequestClass::Read, true)
+        }) {
+            return Err(super::REQUEST_BUDGET_MESSAGE.into());
+        }
         let mut message = Some(Message::text(text));
         poll_fn(|cx| {
             self.poll_io(cx, |socket, cx| {
@@ -262,6 +274,14 @@ impl WebSocketWriter for NetworkWriter {
         };
         // Admission callbacks run unlocked; the handoff revalidates the socket
         // and commits the reservation only around the actual start_send.
+        if self.request_budget.as_ref().is_some_and(|budget| {
+            !budget(
+                safe_cex_engine::request_budget::RequestClass::OrderWrite,
+                false,
+            )
+        }) {
+            return Err(WebSocketWriteError::BudgetRefused);
+        }
         let mut handoff = NetworkHandoff {
             writer: self,
             epoch,
@@ -375,6 +395,38 @@ mod tests {
                 handoff.send(writer.socket, text, &mut |send| send());
             }
         })
+    }
+
+    #[tokio::test]
+    async fn request_budget_refuses_write_without_claim_or_socket_retirement() {
+        let (writer, _driver, _, mut events, mut messages, _close) = writer_fixture().await;
+        writer.enable_writes();
+        let gate = Arc::new(AtomicBool::new(false));
+        let allowed = gate.clone();
+        let writer =
+            writer.with_request_budget(Some(Arc::new(move |_, _| allowed.load(Ordering::Acquire))));
+        let mut claims = 0;
+        assert!(matches!(
+            try_frame(&writer, RequestId(1), &mut || {
+                claims += 1;
+                Some("must-not-send".into())
+            }),
+            Err(WebSocketWriteError::BudgetRefused)
+        ));
+        assert_eq!(claims, 0);
+        assert!(events.try_recv().is_err());
+        assert!(messages.try_recv().is_err());
+        gate.store(true, Ordering::Release);
+        try_frame(&writer, RequestId(2), &mut || Some("normal-order".into())).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+            "normal-order"
+        );
     }
 
     fn refuses_without_claim(writer: &NetworkWriter) {

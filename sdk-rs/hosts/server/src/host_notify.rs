@@ -11,8 +11,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Past this many queued, the oldest low-priority notification is dropped.
+/// Total queued bound; eviction always stays within the incoming user.
 pub const MAX_OUTBOX: usize = 1000;
+/// Eight accounts can retain sixteen fill notices and three lifecycle notices each.
+pub const MAX_USER_OUTBOX: usize = 200;
 pub const MAX_BATCH: usize = 50;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -530,29 +532,40 @@ struct Queue {
 }
 
 impl Queue {
-    /// Full: the oldest fill goes first, then other low-priority kinds. A queued
-    /// priority notice is never evicted for an incoming low-priority one.
+    /// A user's burst can only evict that user's notices, preserving local priority.
     fn push(&mut self, notification: HostNotification) {
-        if self.items.len() >= MAX_OUTBOX {
+        let user = &notification.user;
+        if self.user_len(user) >= MAX_USER_OUTBOX || self.items.len() >= MAX_OUTBOX {
             self.dropped += 1;
-            match self.low_priority_victim() {
+            match self.low_priority_victim(user) {
                 Some(index) => {
                     self.items.remove(index);
                 }
                 None if !notification.kind.priority() => return,
-                None => {
-                    self.items.pop_front();
-                }
+                None => match self.items.iter().position(|item| item.user == *user) {
+                    Some(index) => {
+                        self.items.remove(index);
+                    }
+                    None => return,
+                },
             }
         }
         self.items.push_back(notification);
     }
 
-    fn low_priority_victim(&self) -> Option<usize> {
+    fn user_len(&self, user: &str) -> usize {
+        self.items.iter().filter(|item| item.user == user).count()
+    }
+
+    fn low_priority_victim(&self, user: &str) -> Option<usize> {
         self.items
             .iter()
-            .position(|item| item.kind == Kind::Fill)
-            .or_else(|| self.items.iter().position(|item| !item.kind.priority()))
+            .position(|item| item.user == user && item.kind == Kind::Fill)
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| item.user == user && !item.kind.priority())
+            })
     }
 
     fn take_batch(&mut self) -> Vec<HostNotification> {
@@ -561,15 +574,19 @@ impl Queue {
         self.items.drain(..count).collect()
     }
 
-    /// A failed batch goes back in front, in order; the cap evicts as `push` does.
+    /// Retry retains order and applies both caps only to the returning owner.
     fn requeue(&mut self, batch: Vec<HostNotification>) {
         for notification in batch.into_iter().rev() {
+            let user = notification.user.clone();
             self.items.push_front(notification);
-        }
-        while self.items.len() > MAX_OUTBOX {
-            let index = self.low_priority_victim().unwrap_or(0);
-            self.items.remove(index);
-            self.dropped += 1;
+            while self.user_len(&user) > MAX_USER_OUTBOX || self.items.len() > MAX_OUTBOX {
+                let index = self
+                    .low_priority_victim(&user)
+                    .or_else(|| self.items.iter().position(|item| item.user == user))
+                    .expect("returning notification belongs to this user");
+                self.items.remove(index);
+                self.dropped += 1;
+            }
         }
         self.in_flight = 0;
     }
@@ -663,7 +680,7 @@ async fn deliver(shared: Arc<Shared>, transport: Transport) {
                 let dropped = std::mem::take(&mut queue.dropped);
                 if dropped > 0 {
                     crate::state::Log::warn(&format!(
-                        "host notification outbox full; dropped {dropped} oldest"
+                        "host notification outbox full; dropped {dropped}"
                     ));
                 }
                 if !queue.items.is_empty() {

@@ -833,3 +833,13 @@ DELEGATED live-plus-retained quota and explicit retained replacement, expired
 idle lease reclamation, and sticky memory-lock health detail. Keep final quota
 checks atomic with publication and mode upgrade; never select a live account
 for capacity replacement. Socket-local topic/registration bounds remain separate.
+
+
+## Per-user venue budgets and notification fairness
+
+`venue_budget` owns host-only request allowances, separately from admission
+concurrency/pacing and global venue limiters. See DESIGN.md for bounds and sizing.
+Every new private transport must capture the registry's same user/family budget;
+probes force startup, and write-owned read prerequisites use the write reserve.
+Preserve typed rateLimited/notSent refusals before handoff and existing partial
+outcome rules. Notification eviction and retry trimming stay within their owner.

@@ -981,6 +981,13 @@ impl ContextRegistry {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn write_owned(&self, owner: Owner) -> bool {
+        self.owner_entry(owner)
+            .and_then(|owner| owner.intent)
+            .is_some_and(|intent| intent != crate::classify::Intent::Read)
+    }
+
     fn owner_entry_mut(&mut self, owner: Owner) -> Option<&mut CommandOwner> {
         match owner {
             Owner::Command { id, generation } => self

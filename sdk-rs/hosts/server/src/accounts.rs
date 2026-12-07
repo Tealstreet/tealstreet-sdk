@@ -1234,6 +1234,7 @@ pub struct Registry {
     /// 5-10 account starts per second per egress IP, with jitter (DESIGN sizing).
     pacer: crate::pacing::Pacer,
     fairness: crate::admission_fairness::Fairness,
+    venue_budget: Arc<crate::venue_budget::Budget>,
     /// Why algos stopped while no browser was there to see it, one per
     /// (user, account), for that account's next init.
     notices: Notices,
@@ -1707,6 +1708,7 @@ impl Registry {
             algos_ended: Arc::new(tokio::sync::watch::channel(0).0),
             pacer: crate::pacing::Pacer::new(7, Duration::from_millis(60)),
             fairness: Default::default(),
+            venue_budget: Arc::default(),
             notices: Arc::default(),
             presence: Arc::default(),
             repairs: Mutex::default(),
@@ -2521,6 +2523,7 @@ impl Registry {
         let transport = NetworkTransport::with_routing(plan.clone(), proxy_token.provider())
             .with_venue(&init.exchange_name)
             .with_report_user(safe_cex_native::report::ReportUser::new(user))
+            .with_request_budget(self.venue_budget.admission(user, &init.exchange_name, true))
             .with_io_guard(allowed.clone());
         #[cfg(test)]
         let transport = crate::delegated_e2e_io::Io::new(transport, self.e2e_venue.clone());
@@ -2758,12 +2761,17 @@ impl Registry {
         let authority = authority.clone();
         #[cfg(test)]
         let e2e_venue = self.e2e_venue.clone();
+        let request_budget =
+            (!user.is_empty()).then(|| self.venue_budget.admission(user, &venue, false));
         let placed = self.threads.place(move |placement| {
             if let Err(error) = authority.check_admission() {
                 let _ = spawned.send(Err(error));
                 return;
             }
             let mut transport = NetworkTransport::with_routing(plan, tokens).with_venue(&venue);
+            if let Some(budget) = request_budget {
+                transport = transport.with_request_budget(budget);
+            }
             if let Some(user) = &config.report_user {
                 transport = transport.with_report_user(user.clone());
             }

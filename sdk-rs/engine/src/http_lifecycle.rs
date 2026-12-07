@@ -1754,6 +1754,23 @@ impl<V: Venue> Engine<V> {
         })
     }
 
+    /// Read prerequisites of a write spend the host's write reserve, not its read allowance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_request_write_owned(&self, token: Preparation) -> bool {
+        self.http_preparation_pending(token)
+            && self
+                .io
+                .core
+                .managed_http
+                .get(&token.attempt().request)
+                .is_some_and(|managed| {
+                    self.io
+                        .core
+                        .request_contexts
+                        .write_owned(managed.lifecycle.context().owner())
+                })
+    }
+
     /// Descriptive command ownership for host-side caller fences; grants no send authority.
     pub fn http_command_owner(&self, request: crate::RequestId) -> Option<crate::CommandId> {
         self.io.core.managed_http.get(&request).and_then(|managed| {

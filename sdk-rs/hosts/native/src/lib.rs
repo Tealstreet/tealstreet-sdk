@@ -37,7 +37,7 @@ pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
 };
 pub use transport::{
-    BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp,
+    BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp, RequestBudget,
     SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
 };
 #[cfg(feature = "nonce-drain")]
