@@ -425,7 +425,7 @@ pub struct SocketContext {
 }
 
 /// Everything a host needs to open one socket; `Cx::connect` takes it or a bare URL.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct SocketSpec {
     pub url: String,
     /// Logical feed role lets hosts route identical venue URLs independently.
@@ -436,6 +436,12 @@ pub struct SocketSpec {
     pub headers: Vec<(&'static str, String)>,
     /// Binary protocols still receive text control responses through on_message.
     pub binary: bool,
+}
+
+impl std::fmt::Debug for SocketSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocketSpec { .. }")
+    }
 }
 
 impl SocketSpec {
@@ -1025,12 +1031,20 @@ pub enum Query {
 }
 
 /// An HTTP response as the host received it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Response<'a> {
     pub status: u16,
     /// Raw `name: value` lines separated by `\n`; names in any case.
     pub headers: &'a str,
     pub body: &'a str,
+}
+
+impl std::fmt::Debug for Response<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Response<'a> {

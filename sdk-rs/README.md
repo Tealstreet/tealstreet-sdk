@@ -500,3 +500,16 @@ Every venue retains its entry-fill, link, side and protection checks. At the
 cleanup deadline the engine drains active calls through native failure reporting,
 then seals once with per-leg manual-check warnings. Confirmed sibling cleanup
 removes only that sibling's warning, never the original Unknown outcome.
+
+## Diagnostic copies
+
+`safe_cex_engine::diagnostic` is the shared native text policy for journals,
+error formatting, hosted notices and telemetry. It removes credential fields,
+URL queries, long opaque tokens and private-key PEM text before clipping;
+quoted values and nested JSON receive the same bounded inspection. Inputs over
+64 KiB or beyond sixteen inspection levels are omitted. Closed signer timeout
+and unmatched-response records retain their existing request-ID hash role; legacy
+error wrappers retain validated numeric, hex and UUID reconciliation IDs.
+Credential-bearing Debug forms omit field values. Diagnostic serialization
+scrubs error text without mutating engine errors or live signing/transport data.
+The hosted server reports panic locations without forwarding panic payloads.

@@ -57,7 +57,10 @@ fn bitget_journal_line(
 /// `safe-cex warn hosted.start_failed [user account venue]: kind=… venue_code=… signing_mode=… message="…"`:
 /// fields an alert can match on. The message is the venue's refusal, cut to 200 characters.
 fn start_failure_line(label: &str, signing_mode: Option<&str>, error: &VenueError) -> String {
-    let message: String = error.message.chars().take(200).collect();
+    let message: String = safe_cex_engine::diagnostic::scrub(&error.message)
+        .chars()
+        .take(200)
+        .collect();
     format!(
         "safe-cex warn {START_FAILED_CODE} [{label}]: kind={} venue_code={} signing_mode={} message={message:?}",
         error.kind.map_or("unknown", |kind| kind.as_str()),
@@ -1585,6 +1588,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
         message: &str,
         code: Option<&str>,
     ) {
+        let sanitized = safe_cex_engine::diagnostic::scrub(message);
+        let message = sanitized.as_str();
         let label = self.config.log_label.as_deref().unwrap_or("-");
         let structured =
             if let Some(line) = bitget_journal_line(label, level, code, message, &encode) {
@@ -2268,6 +2273,7 @@ enum ServerNotice<'a> {
     },
     CommandError {
         command: u32,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
     },
     CommandProgress {
@@ -2279,6 +2285,7 @@ enum ServerNotice<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_text")]
         error: Option<std::borrow::Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a VenueError>,
@@ -2286,11 +2293,13 @@ enum ServerNotice<'a> {
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<u32>,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         error: &'a str,
     },
     Event {
         level: &'a str,
         code: &'a str,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
         #[serde(skip_serializing_if = "NoticeFields::is_empty")]
         fields: NoticeFields<'a>,
@@ -2333,8 +2342,14 @@ impl Serialize for NoticeFields<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
+            if safe_cex_engine::diagnostic::sensitive_key(key) {
+                map.serialize_entry(key, safe_cex_engine::log::REDACTED)?;
+                continue;
+            }
             match value {
-                Value::Str(text) => map.serialize_entry(key, text.as_str())?,
+                Value::Str(text) => {
+                    map.serialize_entry(key, &safe_cex_engine::diagnostic::scrub(text))?
+                }
                 Value::StaticStr(text) => map.serialize_entry(key, *text)?,
                 Value::Num(number) if number.is_finite() => map.serialize_entry(key, number)?,
                 Value::Num(_) => map.serialize_entry(key, &())?,
@@ -2621,6 +2636,32 @@ fn valid_symbol(symbol: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{Events, HostEvent};
+
+    #[test]
+    fn credential_fields_never_reach_native_notice_or_start_failure() {
+        let key = concat!("fixture-", "sink-key");
+        let message = format!("api_key={key} passphrase={key}");
+        let error = VenueError::new(message.clone());
+        assert!(
+            !start_failure_line("-", Some("delegated"), &error).contains(key),
+            "credential reached startup journal line"
+        );
+        let fields = [("passphrase", Value::from(key))];
+        let notice = encode_notice(ServerNotice::Event {
+            level: "warn",
+            code: "fixture",
+            message: &message,
+            fields: NoticeFields(&fields),
+        });
+        assert!(
+            !notice.contains(key),
+            "credential reached hosted diagnostic frame"
+        );
+        assert!(
+            error.message.contains(key),
+            "live error data must stay intact"
+        );
+    }
 
     #[test]
     fn a_start_failure_names_the_first_section_not_yet_loaded() {

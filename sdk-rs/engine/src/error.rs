@@ -596,13 +596,13 @@ impl AsRef<str> for VenueMessage {
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Display for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0.text, f)
+        fmt::Display::fmt(&crate::diagnostic::scrub(&self.0.text), f)
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Debug for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0.text, f)
+        f.write_str("VenueMessage { .. }")
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
@@ -629,12 +629,13 @@ impl From<Box<str>> for VenueMessage {
 #[cfg(not(feature = "bingx-write-diagnostics"))]
 pub type VenueMessage = Box<str>;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueError {
     #[cfg(feature = "bingx-write-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bingx_write_shape: Option<bingx_write_shape::BingxWriteShape>,
+    #[serde(serialize_with = "crate::diagnostic::serialize_text")]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ErrorKind>,
@@ -649,6 +650,7 @@ pub struct VenueError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_decode: Option<HistoryDecode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "crate::diagnostic::serialize_optional_text")]
     pub venue_message: Option<VenueMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<f64>,
@@ -666,6 +668,12 @@ pub struct VenueError {
     /// failed leg, without claiming `protection` (a put-back of unknown outcome).
     #[serde(skip)]
     pub presents: bool,
+}
+
+impl std::fmt::Debug for VenueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VenueError { .. }")
+    }
 }
 
 /// What a refused protective replacement left the position with.
@@ -1025,7 +1033,7 @@ impl VenueError {
 
 impl fmt::Display for VenueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&crate::diagnostic::scrub(&self.message))
     }
 }
 
