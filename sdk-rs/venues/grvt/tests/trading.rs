@@ -4349,3 +4349,88 @@ fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
     );
     assert!(e.store().order("42").is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
+    let mut e = boot();
+    seed(&mut e);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    let cancel = http(reply(&mut e, &read, 200, OPEN_ORDERS), "cancel_order");
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    e.legacy_http_budget_refused(NOW + 5., cancel.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_second_snapshot_cancel_keeps_the_first_attempt() {
+    let mut e = boot();
+    seed(&mut e);
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    second.client_order_id = Some("43".into());
+    e.store_mut().upsert_order(second);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    let mut snapshot: serde_json::Value = serde_json::from_str(OPEN_ORDERS).unwrap();
+    let mut row = snapshot["r"][0].clone();
+    row["oi"] = "0x5678".into();
+    row["m"]["co"] = "43".into();
+    snapshot["r"].as_array_mut().unwrap().push(row);
+    let first = http(
+        reply(&mut e, &read, 200, &snapshot.to_string()),
+        "cancel_order",
+    );
+    let second = http(
+        reply(&mut e, &first, 200, r#"{"r":{"a":true}}"#),
+        "cancel_order",
+    );
+    e.legacy_http_budget_refused(NOW + 5., second.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Open);
+    assert!(error.message.contains("42"));
+}

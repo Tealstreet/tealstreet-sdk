@@ -898,3 +898,50 @@ fn hosted_budget_drb_public_reads_keep_typed_not_sent() {
         );
     }
 }
+
+#[test]
+fn deferred_catalogue_refusal_preserves_kind_and_outcome() {
+    let mut s = Replay::new();
+    s.engine.handle(
+        s.now,
+        Event::Command(Command::FetchCandles {
+            command: 91,
+            symbol: SYMBOL.into(),
+            interval: Interval::M1,
+            limit: Some(10),
+            from_ms: None,
+            to_ms: None,
+        }),
+    );
+    let preparation = s
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare { preparation, .. } => {
+                    Some(preparation)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    s.engine.http_preparation_failed(
+        s.now,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let error = s
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}

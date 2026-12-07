@@ -99,6 +99,8 @@ mod tests {
     struct Legacy {
         timer: Option<TimerId>,
         refused: Option<VenueError>,
+        deferred: bool,
+        managed_timer: bool,
     }
     fn issue(cx: &mut Cx<'_, ()>, method: Method) {
         cx.request(
@@ -122,7 +124,31 @@ mod tests {
         fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
         fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
         fn on_timer(&mut self, cx: &mut Cx<'_, ()>, _: TimerId) {
-            issue(cx, Method::Get);
+            if self.managed_timer {
+                let context = cx
+                    .http_context(
+                        crate::request_context::Scope::Background,
+                        crate::request_context::Policy {
+                            operation: crate::request_context::Operation::Read,
+                            credential: None,
+                            timeout_ms: 20_000,
+                            pacing: None,
+                            retry: crate::request_context::RetryPolicy::Never,
+                        },
+                    )
+                    .unwrap();
+                cx.request_managed(
+                    context,
+                    None,
+                    Method::Get,
+                    "https://venue.test/prerequisite".into(),
+                    None,
+                    (),
+                )
+                .unwrap();
+            } else {
+                issue(cx, Method::Get);
+            }
         }
         fn on_response(&mut self, cx: &mut Cx<'_, ()>, _: (), _: Response<'_>) {
             issue(cx, Method::Get);
@@ -130,6 +156,11 @@ mod tests {
         }
         fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {
             panic!("typed refusal lost");
+        }
+        fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, ()>) {
+            if std::mem::take(&mut self.deferred) {
+                issue(cx, Method::Get);
+            }
         }
         fn on_sign_error(&mut self, cx: &mut Cx<'_, ()>, _: (), error: VenueError) {
             self.refused = Some(error.clone());
@@ -239,5 +270,68 @@ mod tests {
         );
         e.legacy_http_budget_refused(3., request.id, "duplicate");
         assert_eq!(e.drain_actions().count(), 0);
+    }
+
+    #[test]
+    fn host_budget_separates_deferred_reads_and_keeps_managed_timer_prerequisites() {
+        let mut e = crate::test_support::seeded_engine(Legacy::default());
+        e.start(0.);
+        e.handle(
+            1.,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["order".into()],
+            }),
+        );
+        let first = request(&mut e);
+        e.venue.deferred = true;
+        e.handle(
+            2.,
+            Event::HttpResponse {
+                request: first.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body: "{}",
+                },
+            },
+        );
+        let requests: Vec<_> = e
+            .drain_actions()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            e.legacy_http_budget_class(requests[0].id, &requests[0].url),
+            RequestClass::OrderWrite
+        );
+        assert_eq!(
+            e.legacy_http_budget_class(requests[1].id, &requests[1].url),
+            RequestClass::Read
+        );
+        e.venue.managed_timer = true;
+        e.handle(
+            3.,
+            Event::TimerFired {
+                timer: e.venue.timer.unwrap(),
+            },
+        );
+        e.prepare_dispatch(3.);
+        let token = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                        Some(preparation)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert!(e.http_request_write_owned(token));
     }
 }

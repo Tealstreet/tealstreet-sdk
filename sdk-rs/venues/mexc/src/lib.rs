@@ -1465,7 +1465,16 @@ impl Venue for MexcFutures {
                 return;
             }
             match pending {
-                Pending::Trade(request) => self.trade_failed(cx, request.command, error),
+                Pending::Trade(request) => {
+                    let error = match &request.call {
+                        trading::Call::ProtectiveRead {
+                            after_cancel: true, ..
+                        } => error.outcome(Outcome::Unknown),
+                        _ => error,
+                    };
+                    self.trade_failed(cx, request.command, error)
+                }
+                Pending::History(request) => self.query_failed(cx, request, error),
                 Pending::Candles { context, .. } => {
                     let _ = cx.fail_context(&context, error);
                 }

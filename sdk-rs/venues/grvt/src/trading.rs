@@ -129,6 +129,7 @@ struct Plan {
     protection: Option<protection::Edit>,
     scope: Option<CancelScope>,
     cancel_attempts: Vec<String>,
+    previous_cancel_status: Option<OrderStatus>,
     /// A write step took effect, so a later refusal cannot mean nothing happened.
     effective: bool,
     create_report: Option<CreateReport>,
@@ -151,6 +152,7 @@ impl Plan {
             protection: None,
             scope: None,
             cancel_attempts: vec![],
+            previous_cancel_status: None,
             effective: false,
             create_report: None,
             cascade: None,
@@ -1655,6 +1657,10 @@ impl Grvt {
             read.executions = self.account.execution_revision;
             read.evidence = self.account.cancellation_evidence();
         }
+        plan.previous_cancel_status = match &step.effect {
+            Effect::CancelExact(target) => cx.store.order(&target.id).map(|order| order.status),
+            _ => None,
+        };
         match &step.effect {
             Effect::CancelExact(target) => {
                 plan.cancel_attempts.push(target.id.clone());
@@ -1905,10 +1911,22 @@ impl Grvt {
     pub(crate) fn trade_preparation_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        request: Request,
+        mut request: Request,
         mut error: VenueError,
     ) {
         let outcome = error.outcome.unwrap_or(Outcome::NotSent);
+        if outcome == Outcome::NotSent
+            && let Effect::CancelExact(target) = &request.step.effect
+        {
+            request.plan.cancel_attempts.retain(|id| id != &target.id);
+            if let Some(status) = request.plan.previous_cancel_status {
+                cx.store.update_order(&target.id, |order| {
+                    if order.status == OrderStatus::Canceling {
+                        order.status = status;
+                    }
+                });
+            }
+        }
         if let Effect::Book(check) = &request.step.effect {
             error.message = check.unreadable().message;
         }

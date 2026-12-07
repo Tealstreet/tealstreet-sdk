@@ -1775,7 +1775,9 @@ impl<V: Venue> Engine<V> {
                             .pending
                             .get(&token.attempt().request)
                             .is_some_and(|pending| {
-                                self.venue.http_budget_write_owned(&pending.value) == Some(true)
+                                self.venue
+                                    .http_budget_write_owned(&pending.value)
+                                    .unwrap_or(pending.budget_write_owned)
                             })
                 })
     }

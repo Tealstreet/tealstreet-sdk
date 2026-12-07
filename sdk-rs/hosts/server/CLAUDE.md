@@ -34,6 +34,10 @@ numeric stages here, never identifiers, and never estimate a stage not observed.
 
 ## History reply completeness
 
+A native later-page request-budget refusal keeps accepted rows and adds the closed
+`requestBudgetRefused` fact. Hosted completeness retains `rateLimited/notSent`;
+first-page refusals still fail the command with that typed error.
+
 Command-owned `history.incomplete` notices retain a closed reason and optional
 later-page failure record in that command's pending reply. Successful hosted
 history rows carry it in `data.completeness`; unknown metadata falls back to the

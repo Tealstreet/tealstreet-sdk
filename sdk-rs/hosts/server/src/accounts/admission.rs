@@ -405,7 +405,7 @@ impl Registry {
                 allowed.clone(),
             )
             .await
-            .map_err(|_| ProbeRefusal::TRANSIENT)?;
+            .map_err(crate::admission::RegistrationError::probe_refusal)?;
             if registered.as_bytes() != public.as_bytes() {
                 return Err(ProbeRefusal::INVALID);
             }

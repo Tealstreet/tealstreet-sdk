@@ -1231,14 +1231,11 @@ impl Coinbase {
             pending => {
                 for deferred in std::mem::take(&mut self.public.deferred) {
                     if let Command::FetchCandles { command, .. } = deferred {
-                        failures.push((
-                            command,
-                            safe_cex_engine::VenueError::new(
-                                "Coinbase public catalogue unavailable",
-                            )
-                            .kind(safe_cex_engine::ErrorKind::Internal)
-                            .venue_message(&error.message),
-                        ));
+                        let mut refusal = error.clone();
+                        refusal.message = "Coinbase public catalogue unavailable".into();
+                        refusal.kind = refusal.kind.or(Some(safe_cex_engine::ErrorKind::Internal));
+                        refusal.venue_message = Some(error.message.clone().into());
+                        failures.push((command, refusal));
                     } else {
                         self.public.deferred.push(deferred);
                     }

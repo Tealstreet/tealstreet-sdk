@@ -545,11 +545,17 @@ impl Coinbase {
                             command,
                             query: Query::PublicTrades { .. },
                         } => {
+                            let outcome = error.outcome;
                             let error = safe_cex_engine::VenueError::new(
                                 "Coinbase public catalogue unavailable",
                             )
-                            .kind(ErrorKind::Internal)
+                            .kind(error.kind.unwrap_or(ErrorKind::Internal))
                             .venue_message(&error.message);
+                            let error = if let Some(outcome) = outcome {
+                                error.outcome(outcome)
+                            } else {
+                                error
+                            };
                             if let Some(context) = self.public.drb.deferred_reads.remove(&command) {
                                 let _ = cx.settle_caller_read_root(&context, Err(error));
                             }

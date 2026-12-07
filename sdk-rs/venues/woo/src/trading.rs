@@ -2171,7 +2171,9 @@ impl Woo {
                         ..
                     } = &request.step
                     {
-                        error.message = format!("{}; {}", previous.message, error.message);
+                        let detail = error.message;
+                        error = previous.clone().outcome(Outcome::Unknown);
+                        error.message = format!("{}; {}", error.message, detail);
                     }
                 }
                 Step::Cascade(call) => {

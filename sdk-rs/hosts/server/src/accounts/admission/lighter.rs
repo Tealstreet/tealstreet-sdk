@@ -59,7 +59,7 @@ pub(super) async fn resolve(
         &transport, network, account, index, allowed,
     )
     .await
-    .map_err(|_| ProbeRefusal::TRANSIENT)?;
+    .map_err(crate::admission::RegistrationError::probe_refusal)?;
     permit.check(user, init)?;
     if permit
         .public_join

@@ -81,6 +81,8 @@ enum At {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    metadata_refusals: Vec<(Preflight, VenueError)>,
     runs: HashMap<CommandId, Run>,
     references: HashMap<String, [Option<(f64, f64)>; 3]>,
 }
@@ -353,6 +355,40 @@ impl Kucoin {
         );
         if !self.account_metadata_ready(cx, &symbol) {
             self.account_metadata(cx, &symbol);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn protective_metadata_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+        error: &VenueError,
+    ) {
+        let commands: Vec<_> = self
+            .trading
+            .protective
+            .runs
+            .iter()
+            .filter(|(_, run)| {
+                run.plan.is_none() && symbol.is_none_or(|symbol| run.original.symbol == symbol)
+            })
+            .map(|(command, _)| *command)
+            .collect();
+        for command in commands {
+            let run = self.trading.protective.runs.remove(&command).unwrap();
+            if let Some(timer) = run.timer {
+                cx.clear_timer(timer);
+            }
+            self.trading
+                .protective
+                .metadata_refusals
+                .push((run.preflight, error.clone()));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn finish_protective_metadata_refusals(&mut self, cx: &mut Cx<'_, Pending>) {
+        for (preflight, error) in std::mem::take(&mut self.trading.protective.metadata_refusals) {
+            let _ = cx.fail_preflight(&preflight, error);
         }
     }
     pub(crate) fn protective_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {

@@ -7571,6 +7571,8 @@ impl<V: Venue> Engine<V> {
         }
         let delivery = self.io.core.http_delivery.take();
         let entry = self.io.core.command_entry.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let budget_delivery = std::mem::take(&mut self.io.core.budget_write_delivery);
         #[cfg(feature = "order-locks")]
         let order_response = self.io.core.order_response_token.take();
         self.venue.finish_deferred_commands(&mut Cx {
@@ -7613,6 +7615,10 @@ impl<V: Venue> Engine<V> {
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = budget_delivery;
+        }
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_response_token = order_response;

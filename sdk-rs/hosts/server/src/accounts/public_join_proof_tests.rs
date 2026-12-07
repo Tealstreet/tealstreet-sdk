@@ -563,3 +563,33 @@ async fn cold_delegated_registration_rotation_refuses_before_provider_publicatio
 async fn cold_delegated_matching_registration_keeps_the_original_provider() {
     cold_delegated_registration(7, false).await;
 }
+
+#[tokio::test]
+async fn registered_lookup_budget_refusal_retains_rate_limit_kind() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut f = fixture();
+            f.registry.e2e_venue = None;
+            let permit = permit(&f);
+            let budget = f.registry.venue_budget.admission("alice", "lighter", true);
+            for _ in 0..1024 {
+                let _ = budget(safe_cex_engine::request_budget::RequestClass::Read, true);
+            }
+            assert!(!budget(
+                safe_cex_engine::request_budget::RequestClass::Read,
+                true
+            ));
+            let refusal =
+                super::lighter::resolve(&f.registry, "alice", &f.init, None, None, &permit)
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(
+                refusal.error_kind,
+                Some(safe_cex_engine::ErrorKind::RateLimited)
+            );
+            assert!(refusal.transient);
+            f.account.handle.dispose();
+        })
+        .await;
+}

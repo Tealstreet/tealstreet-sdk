@@ -1369,7 +1369,12 @@ The native HTTP preparation boundary charges every page and retry before route
 preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
 request timeout/class while using the write reserve. Legacy POST reads use their
 command ancestry rather than HTTP method; write readbacks retain that ancestry
-through response and timer continuations. Shared HTTP session authentication
+through response and timer continuations. Deferred independent reads do not inherit
+the preceding response's write allowance. Hyperliquid amend sizing/mark/role reads
+and KuCoin trading metadata chains retain their own prerequisite ownership.
+Later-page history budget refusals retain accepted rows with a closed typed
+`rateLimited/notSent` completeness record; the first page still fails typed.
+Shared HTTP session authentication
 (Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
 reserve so reads cannot prevent prerequisites needed by queued writes. A budget
 refusal of a builder check settles waiting writes with the same typed error;

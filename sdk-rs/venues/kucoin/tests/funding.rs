@@ -518,3 +518,57 @@ fn hosted_budget_candles_refuse_once_with_typed_not_sent() {
             .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
     );
 }
+
+#[test]
+fn network_preparation_failures_keep_bounded_read_recovery() {
+    for funding in [false, true] {
+        let mut h = Harness::new();
+        let query = if funding {
+            Query::Income {
+                symbol: Some("BTCUSDT".into()),
+                kind: Some("FUNDING_FEE".into()),
+                from_ms: Some(h.now - 60_000.),
+                to_ms: Some(h.now),
+                limit: None,
+            }
+        } else {
+            Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: Some(h.now - 60_000.),
+                to_ms: Some(h.now),
+                limit: None,
+            }
+        };
+        h.engine
+            .handle(h.now, Event::Command(Command::Query { command: 1, query }));
+        let token = h
+            .engine
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    safe_cex_engine::request_context::HttpAction::Prepare {
+                        preparation, ..
+                    } => Some(preparation),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        h.engine.http_preparation_failed(
+            h.now,
+            token,
+            safe_cex_engine::request_context::Error::Invalid,
+            safe_cex_engine::VenueError::new("Temporary transport unavailable")
+                .kind(safe_cex_engine::ErrorKind::Network)
+                .outcome(safe_cex_engine::Outcome::NotSent),
+        );
+        let actions: Vec<_> = h.engine.drain_actions().collect();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. })))
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::SetTimer { .. })));
+    }
+}

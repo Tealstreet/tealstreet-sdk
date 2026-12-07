@@ -1018,10 +1018,16 @@ impl Venue for Kucoin {
 
     type Pending = Pending;
     #[cfg(not(target_arch = "wasm32"))]
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_metadata_refusals(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Read(request) => self.http_budget_write_owned(&request.pending),
             Pending::Trade(_) => Some(true),
+            Pending::Account(request) => Some(request.budget_write_owned),
             _ => Some(false),
         }
     }
@@ -1530,8 +1536,18 @@ impl Venue for Kucoin {
             Pending::Leverage(read) => {
                 let _ = cx.fail_context(read.context(), error);
             }
-            Pending::History(request) => self.history_refused(cx, request, error),
-            Pending::Funding(request) => self.funding_refused(cx, request, error),
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, request, error)
+            }
+            Pending::Funding(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.funding_refused(cx, request, error)
+            }
             Pending::Candles { command, .. } => Self::candle_failed(cx, command, error),
             other => self.on_request_failed(cx, other, &error.message),
         });

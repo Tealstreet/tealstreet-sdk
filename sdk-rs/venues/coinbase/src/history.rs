@@ -754,8 +754,12 @@ impl Coinbase {
         req: Request,
         error: impl Into<VenueError>,
     ) {
-        self.history.active.remove(&req.command);
         let mut error = error.into();
+        if error.kind == Some(ErrorKind::RateLimited) && error.outcome == Some(Outcome::NotSent) {
+            self.history_finish(cx, req, Err(error));
+            return;
+        }
+        self.history.active.remove(&req.command);
         error.kind = error.kind.or(Some(ErrorKind::Internal));
         req.owner.reject(cx, error.outcome(Outcome::NotSent));
     }

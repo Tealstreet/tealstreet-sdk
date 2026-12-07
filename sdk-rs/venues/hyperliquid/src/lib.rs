@@ -1523,6 +1523,18 @@ impl Venue for Hyperliquid {
             self.unproven_trade_evidence(request, response, evidence);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(match pending {
+            Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
+            Pending::Account(request) => {
+                request.amend_read().is_some()
+                    || matches!(request, account::Request::Builder { .. })
+            }
+            Pending::Trade(_) => true,
+            _ => false,
+        })
+    }
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::ManagedInfo(read) => read.read_class,

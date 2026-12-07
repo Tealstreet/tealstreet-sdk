@@ -233,3 +233,21 @@ fn hosted_history_unknown_owner_cannot_mark_a_complete_reply() {
         }
     }
 }
+
+#[test]
+fn hosted_history_budget_refusal_keeps_rows_and_typed_completeness() {
+    let replies = hosted_replies(
+        &[(11, "rows", "fetchHistoricalFills")],
+        &[
+            incomplete(
+                json!({"command":11,"reason":"laterPageFailed","requestBudgetRefused":true}),
+            ),
+            json!({"type":"done","command":11,"result":"[{\"id\":\"accepted\"}]"}),
+        ],
+    );
+    assert_eq!(replies[0]["result"], json!([{"id":"accepted"}]));
+    assert_eq!(
+        replies[0]["completeness"]["failure"],
+        json!({"operation":"requestBudget","kind":"rateLimited","outcome":"notSent"})
+    );
+}
