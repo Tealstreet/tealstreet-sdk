@@ -11,6 +11,18 @@
     "waiting": "Waiting for install prompt..."
   },
   "trade": {
+    "settingsTrading": "Trading",
+    "positionLocks": "Position locks",
+    "positionLocksDescription": "Locked positions are skipped by Close all, close hotkeys, the command bar and Agent closes. Custom hotkey scripts ignore locks. Take-profit, stop-loss and liquidation still apply.",
+    "disablePositionLocksTitle": "Turn off position locks?",
+    "disablePositionLocksConfirm": "Turning off position locks clears all locked positions. Continue?",
+    "lockPosition": "Lock position",
+    "unlockPosition": "Unlock position",
+    "positionLocked": "Locked",
+    "lockedPositionCloseConfirm": "This position is locked. Close anyway?",
+    "positionCloseSummary": "Closed {{closed}} of {{total}}.",
+    "positionCloseLocked": "{{symbol}} {{side}} is locked.",
+    "positionCloseLockedGroup": "Skipped {{symbol}} {{side}}: this venue cannot close positions by id and another position in this group is locked.",
     "news-translate": "Translate",
     "news-translating": "Translating…",
     "news-show-original": "Show original",

@@ -458,16 +458,22 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           throw new ScriptValidationError('Set only one of close amount and percent');
         }
         const candidates = (host.getStore(account)?.positions ?? []).filter(
-          (position) => position.symbol === opts.symbol && (!opts.side || position.side === opts.side),
+          (position) =>
+            position.symbol === opts.symbol &&
+            (!opts.side || position.side === opts.side) &&
+            (opts.id === undefined || position.id === opts.id),
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
         let sentLegs = 0;
-        for (const position of candidates) {
+        const pending = new Set(candidates);
+        const execute = async (position: Position): Promise<readonly string[]> => {
+          if (!pending.delete(position))
+            throw new ScriptValidationError('Close candidate is invalid or already executed');
           // The next leg's pre-send fence. A host may refuse here itself (the
           // web throws on a retired binding); either way the catch records the
           // legs already sent without consulting the host again.
-          if (sentLegs > 0 && host.getExchange(account) !== exchange) {
+          if ((host.runPositionCloses || sentLegs > 0) && host.getExchange(account) !== exchange) {
             throw new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
           }
           // `position.contracts` is BASE and `placeOrder.amount` is NATIVE —
@@ -489,7 +495,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           }
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
-            ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side]))
+            ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
@@ -502,9 +508,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           );
           sentLegs += 1;
           for (const id of ids ?? []) orderIds.push(id);
-        }
+          return Object.freeze([...(ids ?? [])]);
+        };
+        const result = host.runPositionCloses ? await host.runPositionCloses(account, candidates, execute) : undefined;
+        if (!host.runPositionCloses) for (const position of candidates) await execute(position);
         observe('closePosition', account, summary, true, { orderIds });
-        return { orderIds: Object.freeze(orderIds) };
+        return { orderIds: Object.freeze(orderIds), ...(result?.skipped ? { skipped: result.skipped } : {}) };
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
         observe('closePosition', account, summary, false, { orderIds, error: messageOf(error) });

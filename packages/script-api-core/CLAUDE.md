@@ -358,8 +358,9 @@ helper returns null for conflicting or unavailable size evidence; a default
 close refuses it before rounding or submission. Never replace unknown with zero
 or a maximum of native and derived quantities.
 
-`resolveOemsPlan` only routed to this verb when `contractSize === 1 && !isInverse`,
-which is the shape of a workaround for a bug nobody had written down.
+`resolveOemsPlan` routes every `close_positions` command through this verb with
+its resolved native amount and optional id, including inverse and contract-sized
+markets and user overrides.
 
 
 ## Percentage closes
@@ -382,5 +383,19 @@ close sizing continues through the SDK sizing helper.
 ## Caller action identity
 
 A close captures the optional host placement identity before its first await and
-restores stable symbol/side child UUIDs for each actual placement. Venue client
+restores stable symbol/side/id child UUIDs for each actual placement. Venue client
 IDs, host ownership checks, rounding and partial-result handling are unchanged.
+
+## Host position-close policy
+
+`HostBindings.runPositionCloses` receives one candidate batch and the common
+native-sizing/send callback. Candidates match optional id AND symbol/side; a
+missing id never falls back to another position. Hosts execute supplied candidates
+sequentially at most once, return lock skips, and propagate failures without retry.
+The callback retains the original exchange owner, checks it after a hook wait,
+and audits actual order IDs even if a later leg fails. Returned IDs come from
+executed placements. Custom hotkey scripts omit the hook.
+
+Id selection does not add venue-side targeting: the send remains a reduce-only
+market order with symbol, side and native amount. Hosts must skip a group with
+a locked sibling when this callback cannot target a venue position by id.
