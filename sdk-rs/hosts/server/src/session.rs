@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
-mod bounds;
+pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
 mod order_frames;
@@ -651,6 +651,8 @@ impl Session {
                             conflict,
                             refusal.stage,
                         )
+                    } else if let Some(reason) = refusal.resident_limit {
+                        envelope::init_resident_refused(&completed.account_name, reason)
                     } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
                     } else if refusal.released {
@@ -1044,7 +1046,9 @@ impl Session {
     }
 
     fn refuse_handover(&self, name: &str, refusal: ProbeRefusal) {
-        let frame = if let Some(conflict) = refusal.settings {
+        let frame = if let Some(reason) = refusal.resident_limit {
+            envelope::init_resident_refused(name, reason)
+        } else if let Some(conflict) = refusal.settings {
             envelope::init_settings_conflict(name, conflict, refusal.stage)
         } else {
             envelope::init_unverified(

@@ -15,7 +15,7 @@ fn resident(
     resident_with_identity(registry, user, Some("synthetic-key"))
 }
 
-fn resident_with_identity(
+pub(super) fn resident_with_identity(
     registry: &Registry,
     user: &str,
     key: Option<&str>,
@@ -2357,6 +2357,45 @@ async fn a_release_records_a_twap_its_snapshot_missed() {
                 "the host records the TWAP its Dispose stops"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn delegated_resident_capacity_refuses_publication_without_evicting_live_accounts() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut live = Vec::new();
+            for index in 0..64 {
+                live.push(
+                    resident_with_identity(&registry, "alice", Some(&format!("key-{index}"))).0,
+                );
+            }
+            let (candidate, _inbox) = resident_with_identity(&registry, "alice", Some("new-key"));
+            registry
+                .accounts
+                .lock()
+                .unwrap()
+                .remove(&(candidate.user.clone(), candidate.registry_name().to_owned()));
+            let mut attempt = registry
+                .begin_init(
+                    "alice",
+                    candidate.registry_name(),
+                    false,
+                    &candidate.fingerprint,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                attempt.publish(&registry.accounts, &candidate).is_err(),
+                "a new resident must refuse at the per-user limit"
+            );
+            assert_eq!(registry.account_count(), 64);
+            for account in live {
+                assert!(account.handle.disposal_cause().is_none());
+                assert!(account.delegated().is_some());
+            }
         })
         .await;
 }

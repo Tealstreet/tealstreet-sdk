@@ -10,7 +10,7 @@ const EARLY_BYTES: usize = 256 * 1024;
 /// Twice the pending-init allowance; a repeated label needs no new slot.
 pub(super) const SESSION_LABELS: usize = 128;
 /// Fits the observation contract's 128 characters even at four UTF-8 bytes each.
-pub(super) const SESSION_NAME_BYTES: usize = 512;
+pub(crate) const SESSION_NAME_BYTES: usize = 512;
 /// Twice the ticker-selection symbol allowance, including descriptive market names.
 const TOPIC_SYMBOL_BYTES: usize = 256;
 /// Published SDK interval tokens use at most three bytes; descriptive forms have room.

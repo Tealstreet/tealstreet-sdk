@@ -825,3 +825,11 @@ possession proof. See `docs/plans/callers/hosted-account-identity.md` for the ho
 fields and NEEDS-NX requirements. Existing public-only identities remain unchanged.
 The non-Bybit TWAP owner moved from uid to actor digest; roll that release only
 through the pre-roll check in `DESIGN.md` under "Drain and roll".
+
+## Per-user admission and resident limits
+
+`DESIGN.md` documents per-user proof/construction concurrency and pacing, the
+DELEGATED live-plus-retained quota and explicit retained replacement, expired
+idle lease reclamation, and sticky memory-lock health detail. Keep final quota
+checks atomic with publication and mode upgrade; never select a live account
+for capacity replacement. Socket-local topic/registration bounds remain separate.

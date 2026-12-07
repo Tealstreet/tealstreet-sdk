@@ -105,6 +105,7 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
                 return;
             };
             registry.park_expired_router_leases();
+            registry.router_lease_counts();
         }
     });
     routes(app, proof)
@@ -184,6 +185,10 @@ async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
+pub(crate) fn delegated_memory_health() -> serde_json::Value {
+    crate::delegated_memory::health_detail()
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     let (connections, inits, disposes) = app.metrics.snapshot();
     let draining = app.registry.drain_state() != crate::accounts::Drain::Off;
@@ -205,6 +210,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "inits": inits,
         "disposes": disposes,
         "typedOutcomes": crate::audit::typed_outcomes(),
+        "delegatedMemory": delegated_memory_health(),
     });
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE

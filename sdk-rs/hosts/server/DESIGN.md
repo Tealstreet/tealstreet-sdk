@@ -466,8 +466,8 @@ An all-overflow batch returns 200 with `accepted:0` and a nonzero `untracked`.
 The router's singleton renewal requires `accepted:1`, so overflow proves no grant.
 A separate bounded peer limiter allows a 1024-request burst and 512 requests/s,
 without consuming the proof endpoint's smaller allowance. There are at most
-4096 tracked users; epoch high-water marks are retained until process exit and
-capacity exhaustion refuses new private starts when enforced. Read-only socket
+4096 tracked users; capacity exhaustion refuses new private starts when enforced.
+Expired entries with no socket, account or outstanding permit are reclaimed. Read-only socket
 fence checks never register users: an unknown user follows explicit missing-user
 grace below capacity, and is fenced whenever enforced at full capacity.
 No raw user IDs are logged.
@@ -485,11 +485,16 @@ same on-box admin guard. It returns only
 fencedUsers, wouldFenceUsers, liveWouldFenceUsers, liveUsersWithoutLease, checkedAt}`;
 no user or account IDs.
 `capacity` stays 4096; `remaining` is capacity minus the same snapshot's
-`trackedUsers`. Inventory holds distinct users for the process lifetime, not
-just active users: accepted epoch/sequence high-water marks are never evicted.
-One count-only journal warning is emitted at each 80% and 95% crossing (3277 and
-3892 users); plan a drain/roll before exhaustion. Safe eviction would require a
-future authenticated router retirement watermark; expiry alone is insufficient.
+`trackedUsers`. The existing lease tick and summary reclaim expired idle entries.
+Sockets, private residents (including disconnected ones), and outstanding permit
+references keep their records. High-water marks remain until both clocks pass
+the last accepted assertion's full validity horizon: half the configured lease
+plus the clock-skew allowance after receipt. This prevents an older captured
+heartbeat from becoming valid again after pruning, including on wall rollback.
+A record that issued account authority also preserves its existing 24-hour
+restore fence after retirement; pruning cannot turn a forced-paused restore into
+a normal restore. Unused and heartbeat-only records need no restore fence.
+Count-only warnings report each 80% and 95% capacity crossing (3277 and 3892 users).
 `wouldFenceUsers` counts the exact per-user `wouldFence` predicate, including
 wall-clock and monotonic expiry, independently of shadow/enforcement mode.
 `fencedUsers` counts the per-user actual `fenced` flag. Hosted users with private
@@ -1290,6 +1295,48 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - account engines use `PublicFeedPolicy::Shared`, fed through `HostEvent::PublicFeedUpdate`;
   - markets are loaded once per venue.
   - This halves the venue socket fleet and protects public rate limits on mass reconnect.
+
+### Per-user admission fairness and resident capacity
+
+Possession proofs and account construction share `admission_fairness` limits:
+at most eight outstanding operations per authenticated user, across sockets and
+credential identities, and two pacing admissions per second per user. An
+operation canceled before dispatch returns its concurrency place immediately.
+The global pacer still permits at most seven starts per second, with its existing
+up-to-60 ms jitter. It advances only on actual admissions, so canceled or expired
+waiters leave no future timestamp reservations. Per-user pacing happens before
+the global wait; a user's later work cannot reserve the global queue in advance.
+Short disconnects preserve the user's pacing cooldown. Idle pacing records expire
+once no operation or cooldown remains; at most 4096 user records are retained.
+The existing per-identity proof serialization and composed deadline still apply.
+
+DELEGATED residents are bounded by `resident_budget::PER_USER` (64) and
+`PER_BOX` (4096). Both live and retained residents count, as do reserved new
+constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
+settings successors reuse their slot. The sizing check on 2026-12-07 found a
+maximum of eight registered venue accounts per user, with p99 seven across 189
+users; among 101 users seen within 30 days, the maximum was eight and p99 six.
+The user limit leaves eight times that measured maximum; the box limit exceeds
+the existing 1200-account regional sizing by more than three times.
+
+A full user quota refuses the new admission without removing live accounts.
+The closed refusal is `kind:"admission"`, `reason:"delegated-user-limit"`,
+`initRefused:true`, `attached:false`, `outcome:"notSent"`; full box capacity uses
+`delegated-box-limit` and `transient:true`. It makes no credential-validity claim.
+An explicit DELEGATED init may set connection-local `replaceRetainedAccount`
+to one of its owner's disconnected account labels. Only the successful new proof
+and construction can replace it. The target must remain the same retained actor
+with no live holder at final publication, otherwise the request refuses with
+`retained-replacement-unavailable`. Ambiguous and foreign labels refuse. A failed
+proof or construction preserves the old resident. Successful replacement stops
+that retained actor's algos and erases its key through the normal disposal path;
+no live resident is selected automatically. The replacement label is not a setting
+or identity field and remains bound to the exact pending proof.
+
+`/health.delegatedMemory.lockingAvailable` is null before a lock attempt, true
+after successful locking, and sticky false after any failure. A failure emits one
+process-wide warning describing unlocked key memory and the lock-limit action.
+The box keeps serving and zeroizes allocations through the same ownership path.
 
 Account identity:
 
