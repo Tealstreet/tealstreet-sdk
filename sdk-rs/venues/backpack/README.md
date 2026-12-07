@@ -132,7 +132,11 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
-Running serially, a failed call stops the command. Backpack documents no refusal
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Entry failures, failed follow-up reads and the cleanup
+deadline still stop with unresolved-leg warnings. Backpack documents no refusal
 codes, so every refused write is already Unknown and stopped a cancel batch
 before this change; what is new is that a call that fails before it is sent
 (for example, signing) also stops it, where it used to let later cancels

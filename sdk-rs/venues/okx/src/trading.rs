@@ -2489,6 +2489,20 @@ impl Okx {
                 let bracket = split.map(|(link, id)| bracket_for(job, link, id));
                 match decided {
                     Ok(Some((link, (side, pos_side), settled))) => {
+                        if let Err(error) =
+                            cx.plan_independent_writes(&request.context, 120, 120_000)
+                        {
+                            let plan = job.plan.clone().expect("admitted cascade");
+                            let mut error = error.venue_error();
+                            error.message = format!(
+                                "{}. {}",
+                                error.message,
+                                job.cascade[index].unconfirmed("cleanup could not be admitted")
+                            );
+                            error.presents = true;
+                            let _ = cx.fail_plan(&plan, error);
+                            return;
+                        }
                         let cascade = &mut job.cascade[index];
                         cascade.link = link.stem;
                         cascade.side = side;
@@ -3576,6 +3590,24 @@ impl Okx {
         mut error: VenueError,
         mut uncertain: bool,
     ) {
+        if cx.independent_write_plan_active(&request.context)
+            && let Some(job) = self.trading.jobs.get_mut(&request.command)
+            && let Some(CascadeStep::Cancel(index, kind)) =
+                job.steps.front().and_then(|step| step.cascade)
+        {
+            job.cancel_report
+                .unconfirmed
+                .push(job.cascade[index].leg_unknown(kind, &error.message));
+            job.steps.pop_front();
+            let plan = job.plan.clone().expect("admitted cascade");
+            if !job.steps.is_empty()
+                && let Ok(slot) =
+                    cx.continue_serial_plan(&plan, &request.slot, &request.context, next_call(job))
+            {
+                self.issue(cx, request.command, slot);
+                return;
+            }
+        }
         if let Some(plan) = self
             .trading
             .jobs
@@ -3858,6 +3890,13 @@ impl Okx {
         let Some(job) = self.trading.jobs.get(&request.command) else {
             return;
         };
+        if job
+            .steps
+            .front()
+            .is_some_and(|step| matches!(step.cascade, Some(CascadeStep::Cancel(..))))
+        {
+            return;
+        }
         if let Some(writes) = job.writes.as_ref() {
             evidence.write_plan(writes);
         }
@@ -4638,6 +4677,44 @@ impl PlacementIdentities for [OrderPayload] {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Okx {
+    pub(crate) fn independent_cleanup_expired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        let notes = job
+            .cancel_report
+            .notes()
+            .into_iter()
+            .chain(cascade_notes(job))
+            .collect::<Vec<_>>();
+        if !notes.is_empty() {
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
+            error.presents = true;
+        }
+        if let Some(writes) = &job.writes {
+            error = writes.attach(error);
+        }
+        error
+    }
+}
+
 #[cfg(test)]
 mod code_table_tests {
     use super::*;
