@@ -222,6 +222,7 @@ impl Links {
                 self.mark_pending(client.to_owned());
             }
             self.record(id, None);
+            self.prune_proofs();
             return;
         }
         let newly_known = self.pending.contains(client)
@@ -233,6 +234,7 @@ impl Links {
         } else if newly_known && self.native(client) == Some(id) {
             self.pending.remove(client);
         }
+        self.prune_proofs();
     }
     fn record(&mut self, id: &str, client: Option<&str>) {
         if client.is_some_and(leg_link)
@@ -329,6 +331,7 @@ impl Links {
         if self.incomplete {
             self.record(new, None);
         }
+        self.prune_proofs();
         self.incomplete && !restricted
     }
     /// A moved order's replacement takes over its link.
@@ -347,19 +350,52 @@ impl Links {
                 self.mark_pending(client);
                 return;
             }
+            self.prune_proofs();
             self.proof((old.to_owned(), new.to_owned(), client.clone()));
             self.placed.retain(|(id, _)| id != old);
             self.record(new, Some(&client));
             if self.native(&client) == Some(new) {
                 self.pending.remove(&client);
             }
+            self.prune_proofs();
         }
+    }
+    fn prune_proofs(&mut self) {
+        let active: HashSet<_> = self
+            .placed
+            .iter()
+            .filter_map(|(_, client)| client.as_deref())
+            .chain(self.pending.iter().map(String::as_str))
+            .collect();
+        self.superseded
+            .retain(|(_, _, client)| active.contains(client.as_str()));
+    }
+    fn compact_proofs(&mut self) {
+        let mut counts = HashMap::new();
+        for (_, _, client) in &self.superseded {
+            *counts.entry(client.as_str()).or_insert(0usize) += 1;
+        }
+        let settled: HashMap<_, _> = counts
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .filter_map(|(client, _)| {
+                self.native(client)
+                    .map(|target| (client.to_owned(), target.to_owned()))
+            })
+            .collect();
+        // Forget only older edges of a resolved chain. A replay of an aged ID
+        // becomes a competing candidate for that client, never new authority.
+        self.superseded
+            .retain(|(_, new, client)| settled.get(client).is_none_or(|target| target == new));
     }
     fn proof(&mut self, proof: (String, String, String)) {
         if self.superseded.contains(&proof) {
             return;
         }
         self.advance(&proof.2);
+        if self.superseded.len() == Self::CAP {
+            self.compact_proofs();
+        }
         if self.superseded.len() < Self::CAP {
             self.superseded.push(proof);
         } else {
@@ -503,6 +539,7 @@ impl Links {
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
         self.pending_incomplete |= state.pending_incomplete;
+        self.prune_proofs();
         for (client, market) in &state.scopes {
             self.scope(client, market.as_deref());
         }
@@ -511,8 +548,13 @@ impl Links {
                 self.scope(client, None);
             }
         }
+        // Both decoded sets are bounded; judge their complete union before
+        // compacting, so a partial incoming chain cannot latch overflow.
         for proof in state.superseded {
-            self.proof(proof);
+            if !self.superseded.contains(&proof) {
+                self.advance(&proof.2);
+                self.superseded.push(proof);
+            }
         }
         let mut pending: HashSet<_> = state.pending.into_iter().collect();
         let mut resolved = Vec::new();
@@ -629,6 +671,14 @@ impl Links {
         }
         for client in pending {
             self.mark_pending(client);
+        }
+        self.prune_proofs();
+        if self.superseded.len() > Self::CAP {
+            self.compact_proofs();
+            if self.superseded.len() > Self::CAP {
+                self.superseded.truncate(Self::CAP);
+                self.pending_incomplete = true;
+            }
         }
     }
 }
@@ -1162,6 +1212,117 @@ mod link_state_tests {
                     .is_some_and(|note| note.contains("may still be open"))
             );
         }
+    }
+
+    #[test]
+    fn repeated_confirmed_moves_never_disable_unrelated_bracket_cleanup() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let fresh = "tslkffffffffffffffffffffffffffffffffs";
+        let mut links = Links::default();
+        links.remember_on("0", Some(client), Some("ETH-USDT"));
+        let stale = links.snapshot(&HashMap::new());
+        for index in 0..Links::CAP + 2 {
+            links.rekey(&index.to_string(), &(index + 1).to_string());
+        }
+        links.remember_on("fresh-leg", Some(fresh), Some("BTC-USDT"));
+        assert!(!links.pending_incomplete);
+        assert_eq!(
+            links.native(client),
+            Some((Links::CAP + 2).to_string().as_str())
+        );
+        let mut receiver = Links::default();
+        receiver.import(links.snapshot(&HashMap::new()));
+        assert!(!receiver.pending_incomplete);
+        assert_eq!(receiver.native(fresh), Some("fresh-leg"));
+        receiver.import(stale);
+        assert!(receiver.pending.contains(client));
+        assert!(!receiver.pending_incomplete);
+        assert!(receiver.native(client).is_none());
+        assert_eq!(receiver.native(fresh), Some("fresh-leg"));
+        let mut next = Links::default();
+        next.import(receiver.snapshot(&HashMap::new()));
+        assert!(next.pending.contains(client));
+        assert!(!next.pending_incomplete);
+        assert_eq!(next.native(fresh), Some("fresh-leg"));
+        let facts = LegFacts::gather(0, &HashMap::new(), &receiver, &HashMap::new());
+        assert!(!facts.pending_on("BTC-USDT"));
+    }
+
+    #[test]
+    fn replaying_a_full_older_chain_after_compaction_does_not_latch_overflow() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let mut source = Links::default();
+        source.remember_on("0", Some(client), Some("ETH-USDT"));
+        for index in 0..Links::CAP {
+            source.rekey(&index.to_string(), &(index + 1).to_string());
+        }
+        let stale = source.snapshot(&HashMap::new());
+        for index in Links::CAP..Links::CAP + 2 {
+            source.rekey(&index.to_string(), &(index + 1).to_string());
+        }
+        let mut receiver = Links::default();
+        receiver.import(source.snapshot(&HashMap::new()));
+        receiver.import(stale);
+        assert!(!receiver.pending_incomplete);
+        assert_eq!(
+            receiver.native(client),
+            Some((Links::CAP + 2).to_string().as_str())
+        );
+        assert!(!receiver.pending.contains(client));
+        assert!(receiver.superseded.len() <= Links::CAP);
+    }
+
+    #[test]
+    fn proof_compaction_never_erases_a_fork_or_its_pending_fence() {
+        let client = "tslk0123456789abcdef0123456789abcdefs";
+        let other = "tslkffffffffffffffffffffffffffffffffs";
+        let mut links = Links::default();
+        links.import(LinkState {
+            placed: vec![("fork-2".into(), Some(client.into()))],
+            superseded: vec![
+                ("fork-0".into(), "fork-1".into(), client.into()),
+                ("fork-0".into(), "fork-2".into(), client.into()),
+            ],
+            ..Default::default()
+        });
+        links.remember_on("0", Some(other), Some("ETH-USDT"));
+        for index in 0..Links::CAP {
+            links.rekey(&index.to_string(), &(index + 1).to_string());
+        }
+        assert!(!links.pending_incomplete);
+        assert_eq!(
+            links
+                .superseded
+                .iter()
+                .filter(|(_, _, known)| known == client)
+                .count(),
+            2
+        );
+        links.rekey("fork-2", "fork-3");
+        assert!(links.pending.contains(client));
+        assert!(links.native(client).is_none());
+        let mut receiver = Links::default();
+        receiver.import(links.snapshot(&HashMap::new()));
+        assert!(receiver.pending.contains(client));
+        assert!(receiver.native(client).is_none());
+    }
+
+    #[test]
+    fn retired_bracket_proofs_age_with_their_native_links() {
+        let mut links = Links::default();
+        for index in 0..Links::CAP + 2 {
+            let client = format!("tslk{index:032x}s");
+            let old = format!("old-{index}");
+            let new = format!("new-{index}");
+            links.remember_on(&old, Some(&client), Some("ETH-USDT"));
+            links.rekey(&old, &new);
+        }
+        assert!(!links.pending_incomplete);
+        assert!(links.superseded.len() <= Links::CAP);
+        assert_eq!(
+            links.native(&format!("tslk{:032x}s", Links::CAP + 1)),
+            Some(format!("new-{}", Links::CAP + 1).as_str())
+        );
     }
 
     #[test]

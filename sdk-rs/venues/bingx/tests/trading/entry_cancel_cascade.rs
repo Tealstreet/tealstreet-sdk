@@ -2034,15 +2034,20 @@ fn a_leg_this_client_is_still_placing_is_named() {
 /// cancelling the entry cancels the moved leg.
 #[test]
 fn a_moved_leg_is_followed_to_its_replacement() {
-    moved_leg_handoff(false);
+    moved_leg_handoff(false, false);
 }
 
 #[test]
 fn a_moved_leg_supersedes_the_imported_predecessor_after_handoff() {
-    moved_leg_handoff(true);
+    moved_leg_handoff(true, false);
 }
 
-fn moved_leg_handoff(handoff: bool) {
+#[test]
+fn a_moved_leg_keeps_cleanup_after_full_proof_history_and_handoff() {
+    moved_leg_handoff(true, true);
+}
+
+fn moved_leg_handoff(handoff: bool, full_history: bool) {
     let mut leg = order();
     leg.kind = OrderType::StopLoss;
     leg.side = OrderSide::Sell;
@@ -2062,6 +2067,33 @@ fn moved_leg_handoff(handoff: bool) {
     h.reply(r#"{"code":0,"data":{"orderId":800}}"#);
     h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
     assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    if full_history {
+        let leg_client = format!("{}s", &client[..client.len() - 2]);
+        import_link_change(&mut h, |links| {
+            links["superseded"] = serde_json::json!(
+                (0..768)
+                    .map(|index| {
+                        let old = (10000 + index).to_string();
+                        let new = if index == 767 {
+                            ENTRY.to_owned()
+                        } else {
+                            (10001 + index).to_string()
+                        };
+                        (old, new, leg_client.clone())
+                    })
+                    .collect::<Vec<_>>()
+            );
+        });
+        h.engine.handle(
+            h.now,
+            Event::WsMessage {
+                socket: SocketId(0),
+                text: "[100,100,100]",
+            },
+        );
+        h.collect();
+    }
 
     let mut receiver = Trading::default();
     assert!(receiver.apply_venue_state(

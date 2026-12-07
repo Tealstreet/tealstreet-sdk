@@ -315,8 +315,11 @@ supersession proofs from confirmed stop moves. A single consistent chain replace
 its predecessors with the confirmed final native ID, including at capacity and
 across further handoffs; stale snapshots cannot resurrect a superseded candidate.
 Missing confirmations, forks, cycles, identity conflicts and unrelated candidates
-retain pending uncertainty. Proof overflow sets the existing sticky pending-unknown
-fence rather than forgetting an earlier move.
+retain pending uncertainty. Proofs age out with their retained/pending leg clients.
+At capacity, a resolved chain keeps its newest edge; replaying an older forgotten
+identity makes only that client's candidates ambiguous. This keeps repeated
+confirmed edits from exhausting proof capacity or disabling unrelated cleanup.
+Irreducible proof overflow retains the existing sticky pending-unknown fence.
 
 Pending leg provenance includes its normalized market, captured from the admitted
 placement even after a sent Unknown retires. Empty symbol probes and their overlap
