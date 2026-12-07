@@ -1139,7 +1139,8 @@ jobs:
       - name: Rust book delta wire through the JS decoder and SDK
         run: corepack yarn rust:test-frame-wire
       - name: Build the offline native session fixture
-        run: cargo build --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-native --example session-adapter-fixture
+        working-directory: sdk-rs
+        run: cargo build --locked -p safe-cex-native --example session-adapter-fixture
       - name: Native frame session adapter through real WebSockets
         run: corepack yarn rust:test-server-adapter
 
