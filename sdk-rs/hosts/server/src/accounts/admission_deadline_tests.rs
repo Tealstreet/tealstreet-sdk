@@ -213,11 +213,14 @@ async fn existing_delegated_public_join_waits_for_pacing_and_reuses_its_resident
                 signing_mode: Some("delegated".into()),
                 ..Default::default()
             };
-            let credentials: Credentials = serde_json::from_value(json!({
-                "key": public,
-                "secret": "",
-                "signingKey": format!("0x{:064x}", 1),
-            }))
+            let credentials: Credentials = serde_json::from_str(
+                &json!({
+                    "key": public,
+                    "secret": "",
+                    "signingKey": format!("0x{:064x}", 1),
+                })
+                .to_string(),
+            )
             .unwrap();
             let resident = prepare_delegated(&init, credentials.pair())
                 .unwrap()
