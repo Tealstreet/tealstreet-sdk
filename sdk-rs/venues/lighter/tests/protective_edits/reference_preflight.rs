@@ -1,7 +1,7 @@
 use super::*;
 use safe_cex_engine::Method;
 
-const MARK: &str = r#"{"code":200,"order_book_stats":[{"market_id":1,"mark_price":"100"}]}"#;
+const MARK: &str = r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"100"}]}"#;
 
 fn page(robinhood: bool, take_profit: bool) -> (Engine<Lighter>, Vec<u8>) {
     page_with_status(robinhood, take_profit, "mark-price")
@@ -74,7 +74,10 @@ fn read(e: &mut Engine<Lighter>, now: f64) -> HttpRequest {
         .collect();
     assert_eq!(requests.len(), 1, "{out:?}");
     let r = requests[0];
-    assert!(r.url.ends_with("/api/v1/exchangeStats"), "{r:?}");
+    assert!(
+        r.url.ends_with("/api/v1/orderBookDetails?market_id=1"),
+        "{r:?}"
+    );
     assert_eq!(r.method, Method::Get);
     assert!(
         r.headers
@@ -124,17 +127,176 @@ fn fresh_public_mark_allows_frame_fed_sl_tp_once_on_both_deployments() {
 }
 
 #[test]
+fn native_order_book_details_mark_can_admit_a_protective_edit() {
+    let (mut engine, _) = page(false, false);
+    edit(&mut engine, NOW, false);
+    let reference = read(&mut engine, NOW);
+    reply(
+        &mut engine,
+        &reference,
+        200,
+        r#"{"code":200,"order_book_details":[{"symbol":"ETH","market_id":1,"mark_price":"100","index_price":"99","last_trade_price":99.5}],"spot_order_book_details":[]}"#,
+    );
+    let nonce = request(&mut engine, NOW, "nextNonce");
+    reply(&mut engine, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut engine, NOW, "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(tx(&write)["Index"], 42);
+}
+
+#[test]
+fn rejected_public_marks_are_terminal_typed_no_effect_refusals() {
+    for robinhood in [false, true] {
+        for scenario in [
+            "missing",
+            "failed",
+            "invalid",
+            "delayed",
+            "transport",
+            "legacy-stats",
+        ] {
+            let (mut engine, _) = page(robinhood, false);
+            let unchanged = engine.store().order("42").unwrap().clone();
+            edit(&mut engine, NOW, false);
+            let reference = read(&mut engine, NOW);
+            let now = if scenario == "delayed" {
+                NOW + 5001.
+            } else {
+                NOW
+            };
+            if scenario == "transport" {
+                engine.handle(
+                    NOW,
+                    Event::HttpFailed {
+                        request: reference.id,
+                        error: "offline",
+                    },
+                );
+            } else if scenario == "delayed" {
+                engine.handle(
+                    NOW,
+                    Event::HttpStart {
+                        request: reference.id,
+                        status: 200,
+                        headers: "",
+                    },
+                );
+                engine.handle(
+                    NOW,
+                    Event::HttpChunk {
+                        request: reference.id,
+                        data: MARK.as_bytes(),
+                    },
+                );
+                assert!(
+                    safe_cex_engine::test_support::prepared_actions(&mut engine, NOW).is_empty()
+                );
+                engine.handle(
+                    now,
+                    Event::HttpEnd {
+                        request: reference.id,
+                    },
+                );
+            } else {
+                let body = match scenario {
+                    "legacy-stats" => {
+                        r#"{"code":200,"order_book_stats":[{"symbol":"ETH","last_trade_price":100,"daily_trades_count":1,"daily_base_token_volume":2,"daily_quote_token_volume":200,"daily_price_change":0}]}"#
+                    }
+                    "missing" => r#"{"code":200,"order_book_details":[]}"#,
+                    "failed" => r#"{"code":500,"order_book_details":[]}"#,
+                    "invalid" => {
+                        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"0"}]}"#
+                    }
+                    _ => unreachable!(),
+                };
+                reply_at(&mut engine, now, &reference, 200, body);
+            }
+            let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, now);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Http(_) | Action::SetTimer { .. })),
+                "{robinhood}/{scenario}: {actions:?}"
+            );
+            let failures: Vec<_> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures.len(), 1, "{robinhood}/{scenario}: {actions:?}");
+            let error = failures[0];
+            assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+            );
+            assert!(error.partial.is_none() && error.protection.is_none());
+            assert!(error.message.contains("reference stale"));
+            assert!(error.message.contains("Refresh and check your open orders"));
+            assert!(!actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::Event(event)) if event.level == safe_cex_engine::Level::Error
+            )), "{robinhood}/{scenario}: {actions:?}");
+            assert_eq!(engine.store().order("42"), Some(&unchanged));
+            assert!(safe_cex_engine::test_support::prepared_actions(&mut engine, now).is_empty());
+            reply_at(&mut engine, now + 1., &reference, 200, MARK);
+            assert!(
+                safe_cex_engine::test_support::prepared_actions(&mut engine, now + 1.).is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn public_mark_freshness_uses_item_receipt_not_request_start() {
+    for (item_at, end_at, allowed) in [(6000., 6000., true), (0., 5000., true), (0., 5001., false)]
+    {
+        let (mut engine, _) = page(false, false);
+        edit(&mut engine, NOW, false);
+        let reference = read(&mut engine, NOW);
+        engine.handle(
+            NOW,
+            Event::HttpStart {
+                request: reference.id,
+                status: 200,
+                headers: "",
+            },
+        );
+        engine.handle(
+            NOW + item_at,
+            Event::HttpChunk {
+                request: reference.id,
+                data: MARK.as_bytes(),
+            },
+        );
+        engine.handle(
+            NOW + end_at,
+            Event::HttpEnd {
+                request: reference.id,
+            },
+        );
+        if allowed {
+            request(&mut engine, NOW + end_at, "nextNonce");
+        } else {
+            refused(&mut engine, NOW + end_at);
+        }
+    }
+}
+
+#[test]
 fn failed_sparse_time_only_wrong_market_and_last_cannot_authorize_cancel() {
     for body in [
-        r#"{"code":500,"order_book_stats":[]}"#,
-        r#"{"code":200,"order_book_stats":[]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"timestamp":1700000000000}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"last_trade_price":"100","index_price":"100"}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":2,"mark_price":"100"}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"mark_price":"0"}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"mark_price":"NaN"}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"mark_price":"85"}]}"#,
-        r#"{"code":200,"order_book_stats":[{"market_id":1,"mark_price":"100"},{"market_id":1,"mark_price":"100"}]}"#,
+        r#"{"code":500,"order_book_details":[]}"#,
+        r#"{"code":200,"order_book_details":[]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"timestamp":1700000000000}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"last_trade_price":"100","index_price":"100"}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":2,"mark_price":"100"}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"0"}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"NaN"}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"85"}]}"#,
+        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"100"},{"market_id":1,"mark_price":"100"}]}"#,
     ] {
         let (mut e, frame) = page(false, false);
         e.apply_frame(NOW + 6000., &frame, true).unwrap();
@@ -352,7 +514,7 @@ fn stale_mark_at_frame_fed_restore_never_sends_or_refetches() {
     assert!(
         out.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed{command:8,error})
-        if error.protection==Some(safe_cex_engine::error::Protection::Unprotected))
+        if error.protection==Some(safe_cex_engine::error::Protection::Unprotected) && error.cause_code.is_none())
         ),
         "{out:?}"
     );

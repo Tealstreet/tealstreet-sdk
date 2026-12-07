@@ -183,7 +183,9 @@ fn wrong_side_and_stale_mark_never_cancel() {
             let reference = out
                 .iter()
                 .find_map(|a| match a {
-                    Action::Http(r) if r.url.ends_with("/api/v1/exchangeStats") => Some(r.clone()),
+                    Action::Http(r) if r.url.ends_with("/api/v1/orderBookDetails?market_id=1") => {
+                        Some(r.clone())
+                    }
                     _ => None,
                 })
                 .expect("a stale native receipt gets one public read");
@@ -196,7 +198,7 @@ fn wrong_side_and_stale_mark_never_cancel() {
                 now,
                 &reference,
                 200,
-                r#"{"code":200,"order_book_stats":[]}"#,
+                r#"{"code":200,"order_book_details":[]}"#,
             );
             out = safe_cex_engine::test_support::prepared_actions(&mut e, now);
         }
