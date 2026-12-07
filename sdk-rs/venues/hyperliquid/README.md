@@ -229,8 +229,17 @@ it. The caller's GTC intent is held only in memory, so after a reload a modified
 GTC rests as ALO with no known intent and is treated as post-only: never sent as a
 crossing modify, never switched to GTC.
 
-The check runs again when the modify is prepared, after the queue wait and sizing
-read. A GTC price that has become executable is refused `notSent` ("the market
+Mid/mark is only the existing path-selection hint. Every native modify (including
+GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
+The quote must be finite, positive, no more than five seconds old and not future-dated;
+missing or stale quotes refuse `notSent` with fresh-quote guidance, including HIP-3
+DEX markets. The price is rounded exactly as on the wire before comparing it with
+the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+can authorize a modify. Callers need timestamped venue book evidence; an untimed
+shared book alone remains `notSent`.
+
+The checks run again when the modify is prepared, after the queue wait and sizing
+read, and the quote check runs at the final HTTP release claim. A GTC price that has become executable is refused `notSent` ("the market
 reached its new price before it was sent"), and a retry plans cancel-then-replace;
 a post-only one gets the post-only refusal.
 
@@ -392,3 +401,8 @@ Spot (the standalone venue and spot pairs in the perp account) has no trigger or
 refuses a spot bracket, limit or market entry, as one row for the whole group: "Placing trigger
 orders is not enabled on spot trading yet." (live 2026-11-21, HYPE/USDC, nothing filled or
 resting). `BATCH` classifies it as a refusal, so the command is refused rather than unknown.
+
+Protective source capture refuses unloaded positions with "positions still loading;
+try again" before any write. Loaded positions with no matching closing-side exposure
+keep the existing "position not loaded or already closed; order unchanged" refusal.
+The frame-fed entry-linkage proof remains the earlier guard in both cases.

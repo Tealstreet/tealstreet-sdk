@@ -15,11 +15,69 @@ pub(super) const NOW_EXECUTABLE: &str = "the market reached its new price before
 pub(super) const POST_ONLY_CROSSES: &str =
     "a post-only order can't move through the market; cancel it and place a new order";
 
+const QUOTE_UNAVAILABLE: &str =
+    "a fresh opposing quote is unavailable; load the order book and try again";
+const QUOTE_MAX_AGE_MS: f64 = 5_000.;
+
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
 }
 
 impl Hyperliquid {
+    /// Native modify cancels first even for GTC; compare the exact wire price before release.
+    pub(super) fn amend_quote_check(
+        &self,
+        cx: &Cx<'_, Pending>,
+        opts: &PlaceOrderOpts,
+    ) -> Result<(), &'static str> {
+        let market = cx.store.market(&opts.symbol).ok_or(QUOTE_UNAVAILABLE)?;
+        let price: f64 = price_wire(
+            opts.price.unwrap_or(0.),
+            market.precision.amount,
+            self.spot_market(cx, &opts.symbol),
+        )
+        .map_err(|_| QUOTE_UNAVAILABLE)?
+        .parse()
+        .map_err(|_| QUOTE_UNAVAILABLE)?;
+        self.modify_quote_check(&opts.symbol, opts.side, price, cx.now)
+    }
+
+    pub(crate) fn modify_quote_check(
+        &self,
+        symbol: &str,
+        order_side: OrderSide,
+        price: f64,
+        now: f64,
+    ) -> Result<(), &'static str> {
+        let ladder = self.books.get(symbol).ok_or(QUOTE_UNAVAILABLE)?;
+        let side = if order_side == OrderSide::Buy { 1 } else { 0 };
+        let (time, level) = match &ladder.bbo {
+            Some((time, bbo)) if ladder.depth_time.is_none_or(|depth| *time >= depth) => {
+                (*time, bbo[side].as_ref())
+            }
+            _ => (
+                ladder.depth_time.ok_or(QUOTE_UNAVAILABLE)?,
+                ladder.fast_depth.as_ref().unwrap_or(&ladder.depth)[side].first(),
+            ),
+        };
+        let level = level
+            .filter(|l| l.px.is_finite() && l.px > 0. && l.sz.is_finite() && l.sz > 0.)
+            .ok_or(QUOTE_UNAVAILABLE)?;
+        if !time.is_finite() || time > now || now - time > QUOTE_MAX_AGE_MS {
+            return Err(QUOTE_UNAVAILABLE);
+        }
+        let crosses = if order_side == OrderSide::Buy {
+            price >= level.px
+        } else {
+            price <= level.px
+        };
+        if crosses {
+            Err(POST_ONLY_CROSSES)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn modify_reply(
         &mut self,
         cx: &mut Cx<'_, Pending>,

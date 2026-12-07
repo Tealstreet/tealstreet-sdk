@@ -851,6 +851,7 @@ impl Hyperliquid {
                     ladder.depth_time = None;
                     ladder.fast_depth = None;
                     ladder.depth = Default::default();
+                    ladder.bbo = None;
                     ladder.book.clear();
                 }
             }

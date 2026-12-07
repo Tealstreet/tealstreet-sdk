@@ -2350,6 +2350,15 @@ fn a_remainder_under_ten_dollars_is_refused_before_the_cancel() {
 fn a_failed_read_refuses_the_amend_and_cancels_nothing() {
     let (mut e, socket) = boot();
     seed_order(&mut e, socket);
+    e.handle(
+        1500.,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        }),
+    );
+    e.drain_actions().for_each(drop);
+    e.handle(1500., Event::WsMessage {socket, text:r#"{"channel":"bbo","data":{"coin":"BTC","time":1500,"bbo":[{"px":"99","sz":"1"},{"px":"101","sz":"1"}]}}"#});
+    e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
         NOW,
