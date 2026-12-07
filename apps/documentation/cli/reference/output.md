@@ -263,11 +263,13 @@ while the view refreshes. Arrow keys used to exit a watch view; now they only
 scroll, and the [exit keys](#exit-keys) are unchanged.
 
 Scrolling counts wrapped screen rows, so you can read every part of a long
-message even when a single line is taller than the window. The hint fits the
+message even when a single line is taller than the window. Joined emoji stay
+intact when lines wrap. The hint fits the
 terminal width; a one-row terminal uses the whole row for content and keeps
 the same scroll keys without a hint.
 
 Messages received during a watch stay in its scrollable view until you exit.
+Charts also show these messages while waiting for their first candle.
 They no longer disappear after ten seconds or five messages. On exit they
 also print to normal stdout, so your terminal's scrollback keeps them alongside
 earlier session output. Switching login discards the previous user's watch

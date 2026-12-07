@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ENTER_ALT_SCREEN, viewportFrame, WatchMode } from './watch-mode';
+import { CLEAR_SCREEN, CURSOR_HOME, ENTER_ALT_SCREEN, viewportFrame, WatchMode } from './watch-mode';
 
 vi.mock('../footer', () => ({ suspendFooter() {}, resumeFooter() {} }));
 vi.mock('../status-line', () => ({ suspendStatusLine() {}, resumeStatusLine() {} }));
@@ -71,6 +71,20 @@ describe('viewportFrame', () => {
   it('does not count combining marks as extra terminal columns', () => {
     const content = 'e\u0301'.repeat(15);
     expect(viewportFrame(content, 3, 5, 0)).toEqual({frame: content, offset: 0, overflow: false});
+  });
+
+  it('removes formatter screen controls before counting and wrapping rows', () => {
+    const content = '-'.repeat(79) + '\n' + lines(20);
+    expect(viewportFrame(CLEAR_SCREEN + CURSOR_HOME + content, 10, 70, 0))
+      .toEqual(viewportFrame(content, 10, 70, 0));
+  });
+
+  it('does not split a joined emoji across rows', () => {
+    const family = '👨‍👩‍👧';
+    const { frame } = viewportFrame('ab' + family + 'x'.repeat(20), 3, 6, 0);
+    const first = frame.split('\n')[0];
+    expect(first).toBe('ab' + family + 'xx');
+    expect(frame).not.toMatch(/\u200d\n|\n\u200d/);
   });
 });
 
@@ -165,5 +179,14 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     watch.exit();
     expect(written).not.toContain(ENTER_ALT_SCREEN);
     expect(written).toContain('row 1\nrow 2');
+  });
+
+  it('removes formatter clear/home sequences from redirected watch output', () => {
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
+    const watch = new WatchMode({ mode: 'cli' });
+    watch.enter();
+    watch.render(CLEAR_SCREEN + CURSOR_HOME + lines(30));
+    watch.exit();
+    expect(written).toBe(lines(30));
   });
 });

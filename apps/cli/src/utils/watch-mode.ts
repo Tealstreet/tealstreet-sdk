@@ -47,6 +47,10 @@ const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home'
 // notch, or auto-repeat while a frame renders, arrives as several keys in one chunk.
 const KEY_TOKEN_RE = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]/g;
 
+// Shared formatters still prepend clear/home codes; the watch surface owns
+// these controls so they never disrupt row counting or escape into a pipe.
+const withoutScreenControls = (content: string): string => content.replace(/\x1b\[(?:[0123]?J|(?:1;1)?H)/g, '');
+
 /**
  * The visible part of `content` for a `rows` x `cols` screen, scrolled to
  * `offset` wrapped rows (pure, exported for tests). When everything fits it is returned
@@ -62,7 +66,7 @@ export function viewportFrame(
 ): { frame: string; offset: number; overflow: boolean } {
   const width = Math.max(1, cols);
   const height = Math.max(1, rows);
-  const text = content.replace(/\n+$/, '');
+  const text = withoutScreenControls(content).replace(/\n+$/, '');
   // Slice physical rows so even one oversized line can be paged; wrapping also
   // carries ANSI styles across slices and counts wide/combining characters.
   const wrap = (value: string) => wrapAnsi(value, width, { hard: true, wordWrap: false, trim: false });
@@ -302,10 +306,11 @@ export class WatchMode {
    */
   render(content: string): void {
     if (!this._isActive) return;
+    const text = withoutScreenControls(content);
     if (this.config.useAltScreen) {
-      this.lastContent = content;
+      this.lastContent = text;
       const { frame, offset } = viewportFrame(
-        content,
+        text,
         process.stdout.rows || 24,
         process.stdout.columns || 80,
         this.scrollOffset,
@@ -313,7 +318,7 @@ export class WatchMode {
       this.scrollOffset = offset;
       process.stdout.write(CURSOR_HOME + CLEAR_SCREEN + terminalText(frame));
     } else {
-      process.stdout.write(terminalText(content));
+      process.stdout.write(terminalText(text));
     }
   }
 

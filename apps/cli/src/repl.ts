@@ -533,7 +533,10 @@ async function startWatchChart(
   // Render function
   const renderChart = () => {
     if (!watch.isActive) return;
-    if (candles.length === 0) return;
+    if (candles.length === 0) {
+      watch.render(`Waiting for candles...\n${DIM}${watch.exitMessage}${RESET}\n` + formatWatchMessages());
+      return;
+    }
 
     const lastCandle = candles[candles.length - 1];
     const lastPrice = lastCandle.close;

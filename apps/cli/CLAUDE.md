@@ -517,6 +517,9 @@ whole watch, without a count cap or TTL. After the alternate screen closes,
 them BEFORE `stopMonitorFn` on owner changes so the new login cannot replay
 the old user's output. `viewportFrame` scrolls wrapped terminal rows, including
 oversized single lines, and limits the hint to one terminal row.
+Wrapping preserves grapheme clusters (including joined emoji); strip formatter
+clear/home sequences before measuring or emitting a frame. Empty chart views
+still render watch messages while waiting for their first candle.
 
 **Exchange events (`✓ Fill:`, command output, `Exchange error:` / `warning:`) are wired by `setupExchangeListeners`, once per emitter** — `use` on an already enabled account returns the same exchange, and re-wiring it printed every fill once per switch. Add handlers there; never call `exchange.emitter.on(...)` at a call site.
 

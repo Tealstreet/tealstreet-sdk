@@ -111,6 +111,9 @@ Watch modes (wa, wp, wo, wm, watch chart, watch chase) need to "take over" the t
 Watch messages remain scrollable for the whole watch. `WatchMessages` drains
 them to stdout in `recreateReadline()` after the alternate screen closes, so
 they stay in session scrollback; login changes clear them before watch cleanup.
+Empty chart views also render their messages. Wrapping preserves grapheme
+clusters and strips redundant formatter clear/home controls before paging or
+redirecting output.
 
 **Exit Keys** (centralized in `utils/exit-keys.ts`):
 
