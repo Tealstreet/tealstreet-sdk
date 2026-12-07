@@ -1,4 +1,5 @@
 //! Native diagnostic text shared by journal, formatting and telemetry sinks.
+use serde::Deserialize;
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
@@ -8,14 +9,18 @@ const SENSITIVE_KEYS: &[&str] = &[
     "password",
     "privatekey",
     "private_key",
+    "private-key",
     "signingkey",
     "signing_key",
+    "signing-key",
     "access-key",
     "access_key",
     "secondary_key",
     "apikey",
     "api_key",
     "api-key",
+    "listenkey",
+    "listen_key",
     "apisecret",
     "proxykey",
     "proxytoken",
@@ -71,15 +76,28 @@ fn strip_query(text: &str) -> String {
         out.push_str(&rest[..at]);
         let url = &rest[at..];
         let end = url
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']' | ','))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .unwrap_or(url.len());
         let (url, after) = url.split_at(end);
+        let scheme_end = url.find("://").unwrap() + 3;
+        let authority_end = url[scheme_end..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |i| scheme_end + i);
+        let url = if let Some(at) = url[scheme_end..authority_end].rfind('@') {
+            format!(
+                "{}[redacted]@{}",
+                &url[..scheme_end],
+                &url[scheme_end + at + 1..]
+            )
+        } else {
+            url.to_owned()
+        };
         match url.find(['?', '#']) {
             Some(query) => {
                 out.push_str(&url[..query]);
                 out.push_str("?[redacted]");
             }
-            None => out.push_str(url),
+            None => out.push_str(&url),
         }
         rest = after;
     }
@@ -93,7 +111,7 @@ fn word_char(c: char) -> bool {
 
 /// A value runs to whitespace or a delimiter.
 fn value_len(text: &str) -> usize {
-    text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}'))
+    text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
         .unwrap_or(text.len())
 }
 
@@ -118,18 +136,28 @@ fn redact_named(text: &str) -> String {
         if !named {
             continue;
         }
-        let gap = rest
-            .find(|c: char| !matches!(c, '=' | ':' | '"' | '\'' | ' ' | '\t'))
+        let before_separator = rest
+            .find(|c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\'))
             .unwrap_or(rest.len());
-        let quoted = rest[..gap]
+        let separator = rest[before_separator..].starts_with(['=', ':']);
+        let mut gap = before_separator;
+        if separator {
+            gap += 1;
+            gap += rest[gap..].len() - rest[gap..].trim_start().len();
+        }
+        let slashes = rest[gap..].bytes().take_while(|b| *b == b'\\').count();
+        let quoted = rest[gap + slashes..]
             .chars()
-            .next_back()
+            .next()
             .filter(|c| matches!(c, '"' | '\''));
+        if quoted.is_some() {
+            gap += slashes + 1;
+        }
         let after = &rest[gap..];
         let scheme_len = value_len(after);
         let scheme =
             ["bearer", "basic"].contains(&after[..scheme_len].to_ascii_lowercase().as_str());
-        if !scheme && !rest[..gap].contains(['=', ':']) {
+        if !scheme && !separator {
             continue;
         }
         out.push_str(&rest[..gap]);
@@ -140,18 +168,12 @@ fn redact_named(text: &str) -> String {
             rest = &rest[spaced..];
         }
         let value = if let Some(quote) = quoted {
-            let mut escaped = false;
+            let mut preceding_slashes = 0;
             rest.char_indices()
                 .find_map(|(index, c)| {
-                    if escaped {
-                        escaped = false;
-                        return None;
-                    }
-                    if c == '\\' {
-                        escaped = true;
-                        return None;
-                    }
-                    (c == quote).then_some(index)
+                    let closes = c == quote && preceding_slashes == slashes;
+                    preceding_slashes = if c == '\\' { preceding_slashes + 1 } else { 0 };
+                    closes.then_some(index.saturating_sub(slashes))
                 })
                 .unwrap_or(rest.len())
         } else if rest.starts_with(['{', '[']) {
@@ -213,74 +235,161 @@ pub fn scrub(text: &str) -> String {
 }
 
 fn scrub_at(text: &str, depth: usize) -> String {
+    use serde::de::DeserializeSeed;
     if text.len() > MAX_DIAGNOSTIC_BYTES || depth >= MAX_DIAGNOSTIC_DEPTH {
         return "[diagnostic omitted]".into();
     }
-    if let Ok(mut value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) =
-        serde_json::from_str(text)
-    {
-        scrub_value(&mut value, depth + 1);
-        return value.to_string();
+    if text.trim_start().starts_with(['{', '[']) {
+        let mut parser = serde_json::Deserializer::from_str(text);
+        let visitor = DiagnosticJson {
+            depth,
+            preserve_ids: depth == 0 && legacy_error(text),
+            preserve_hash: depth == 0 && request_diagnostic(text),
+        };
+        if let Ok(clean) = visitor.deserialize(&mut parser)
+            && parser.end().is_ok()
+        {
+            return clean;
+        }
     }
     scrub_text(text)
 }
 
-fn scrub_value(value: &mut serde_json::Value, depth: usize) {
-    if depth >= MAX_DIAGNOSTIC_DEPTH {
-        *value = "[diagnostic omitted]".into();
-        return;
+fn request_diagnostic(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Role {
+        event: String,
     }
-    match value {
-        serde_json::Value::Object(fields) => {
-            let request_diagnostic = depth == 1
-                && matches!(
-                    fields.get("event").and_then(serde_json::Value::as_str),
-                    Some("sign.timeout" | "sign.response_unmatched")
-                );
-            let legacy_error = depth == 1
-                && fields
-                    .get("message")
-                    .is_some_and(serde_json::Value::is_string)
-                && matches!(
-                    fields.get("outcome").and_then(serde_json::Value::as_str),
-                    Some("unknown" | "notSent" | "rejected" | "unsupported")
-                );
-            for (key, value) in fields {
-                // Only the existing closed signer event may retain its request-ID digest.
-                if request_diagnostic
-                    && key == "request_id_hash"
-                    && value
-                        .as_str()
-                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    continue;
-                }
-                // Legacy error IDs are reconciliation evidence, not diagnostic text.
-                if legacy_error
-                    && key == "partialOrderIds"
-                    && let serde_json::Value::Array(ids) = value
-                {
-                    for id in ids {
-                        if !id.as_str().is_some_and(reconciliation_id) {
-                            scrub_value(id, depth + 1);
+    serde_json::from_str::<Role>(text).is_ok_and(|role| {
+        matches!(
+            role.event.as_str(),
+            "sign.timeout" | "sign.response_unmatched"
+        )
+    })
+}
+
+fn legacy_error(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Legacy {
+        message: String,
+        partial_order_ids: Vec<String>,
+        partial_order_count: usize,
+        total_order_count: Option<usize>,
+        failed_order_index: Option<usize>,
+    }
+    serde_json::from_str::<Legacy>(text).is_ok_and(|legacy| {
+        let _ = (
+            legacy.message,
+            legacy.total_order_count,
+            legacy.failed_order_index,
+        );
+        legacy.partial_order_count == legacy.partial_order_ids.len()
+    })
+}
+
+struct DiagnosticJson {
+    depth: usize,
+    preserve_ids: bool,
+    preserve_hash: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for DiagnosticJson {
+    type Value = String;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, parser: D) -> Result<String, D::Error> {
+        if self.depth >= MAX_DIAGNOSTIC_DEPTH {
+            serde::de::IgnoredAny::deserialize(parser)?;
+            return Ok(r#""[diagnostic omitted]""#.into());
+        }
+        parser.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DiagnosticJson {
+    type Value = String;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("diagnostic JSON")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+        serde_json::to_string(&scrub_at(value, self.depth + 1)).map_err(E::custom)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<String, E> {
+        Ok(value.to_string())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<String, E> {
+        Ok(value.to_string())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<String, E> {
+        Ok(value.to_string())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<String, E> {
+        serde_json::to_string(&value).map_err(E::custom)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
+        Ok("null".into())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<String, A::Error> {
+        let mut clean = Vec::new();
+        while let Some(value) = items.next_element_seed(DiagnosticJson {
+            depth: self.depth + 1,
+            preserve_ids: false,
+            preserve_hash: false,
+        })? {
+            clean.push(value);
+        }
+        Ok(format!("[{}]", clean.join(",")))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<String, A::Error> {
+        use serde::de::Error;
+        let mut clean = Vec::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            let value = if sensitive_key(&key) {
+                fields.next_value::<serde::de::IgnoredAny>()?;
+                r#""[redacted]""#.into()
+            } else if self.preserve_ids && key == "partialOrderIds" {
+                let ids = fields.next_value::<Vec<String>>()?;
+                let ids: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| {
+                        if reconciliation_id(&id) {
+                            id
+                        } else {
+                            scrub(&id)
                         }
-                    }
-                    continue;
-                }
-                if sensitive_key(key) {
-                    *value = "[redacted]".into();
+                    })
+                    .collect();
+                serde_json::to_string(&ids).map_err(A::Error::custom)?
+            } else if self.preserve_hash && key == "request_id_hash" {
+                let hash = fields.next_value::<String>()?;
+                let clean = if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    hash
                 } else {
-                    scrub_value(value, depth + 1);
-                }
-            }
+                    scrub(&hash)
+                };
+                serde_json::to_string(&clean).map_err(A::Error::custom)?
+            } else {
+                fields.next_value_seed(DiagnosticJson {
+                    depth: self.depth + 1,
+                    preserve_ids: false,
+                    preserve_hash: false,
+                })?
+            };
+            clean.push(format!(
+                "{}:{value}",
+                serde_json::to_string(&key).map_err(A::Error::custom)?
+            ));
         }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                scrub_value(value, depth + 1);
-            }
-        }
-        serde_json::Value::String(text) => *text = scrub_at(text, depth + 1),
-        _ => {}
+        Ok(format!("{{{}}}", clean.join(",")))
     }
 }
 

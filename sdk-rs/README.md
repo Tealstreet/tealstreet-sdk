@@ -511,5 +511,7 @@ quoted values and nested JSON receive the same bounded inspection. Inputs over
 and unmatched-response records retain their existing request-ID hash role; legacy
 error wrappers retain validated numeric, hex and UUID reconciliation IDs.
 Credential-bearing Debug forms omit field values. Diagnostic serialization
-scrubs error text without mutating engine errors or live signing/transport data.
+scrubs native error text without mutating engine errors or live signing/transport data.
+Browser error text continues through the caller's TypeScript diagnostic redactor;
+the native text inspector is not linked into WASM.
 The hosted server reports panic locations without forwarding panic payloads.

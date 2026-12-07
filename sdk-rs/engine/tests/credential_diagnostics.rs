@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use safe_cex_engine::{SocketSpec, VenueError};
 
 #[test]
@@ -31,6 +33,21 @@ fn credential_fields_with_quotes_or_nested_values_are_redacted() {
     let secret = concat!("fixture-", "quoted afterspace");
     for message in [
         format!(r#"passphrase="{secret}" refused"#),
+        format!(r#"passphrase=" {secret}" refused"#),
+        format!(r#"request failed: {{\"passphrase\":\"{secret}\"}}"#),
+        format!(r#"passphrase="alpha\" {secret}" refused"#),
+        format!(r#"request failed: {{\"passphrase\":\"alpha\\\" {secret}\"}}"#),
+        format!("{{\"passphrase\":\n\"{secret}\",broken}}"),
+        "passphrase=alpha,afterspace;tail refused".into(),
+        "private-key=afterspace signing-key=afterspace listenKey=afterspace".into(),
+        format!(
+            "GET https://venue.invalid/path?passphrase=alpha,{}",
+            secret.replace(' ', "%20")
+        ),
+        format!(
+            "GET https://alpha:{}@venue.invalid/path",
+            secret.replace(' ', "%20")
+        ),
         serde_json::json!({"passphrase":secret}).to_string(),
         serde_json::json!({"secret":{"value":secret}}).to_string(),
         serde_json::json!({"message":serde_json::json!({"passphrase":secret}).to_string()})
@@ -60,11 +77,14 @@ fn credential_fields_never_reach_response_debug() {
 
 #[test]
 fn credential_redaction_keeps_legacy_order_reconciliation_ids() {
-    let id = "01234567-89ab-cdef-0123-456789abcdef";
-    let error = VenueError::new(serde_json::json!({"message":"api_key=fixture-key", "outcome":"unknown", "partialOrderIds":[id]}).to_string());
-    let wire = serde_json::to_value(&error).unwrap();
-    let detail: serde_json::Value =
-        serde_json::from_str(wire["message"].as_str().unwrap()).unwrap();
-    assert_eq!(detail["partialOrderIds"], serde_json::json!([id]));
-    assert!(!wire.to_string().contains("fixture-key"));
+    let ids = [
+        "01234567-89ab-cdef-0123-456789abcdef".into(),
+        "012345678901234567890123456789012345".into(),
+        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+    ];
+    let error = VenueError::new("api_key=fixture-key").partial_ids(&ids);
+    let text = safe_cex_engine::diagnostic::scrub(&error.legacy_text());
+    let detail: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(detail["partialOrderIds"], serde_json::json!(ids));
+    assert!(!text.contains("fixture-key"));
 }

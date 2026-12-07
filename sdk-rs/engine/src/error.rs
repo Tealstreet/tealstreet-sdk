@@ -596,7 +596,10 @@ impl AsRef<str> for VenueMessage {
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Display for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&crate::diagnostic::scrub(&self.0.text), f)
+        #[cfg(not(target_arch = "wasm32"))]
+        return fmt::Display::fmt(&crate::diagnostic::scrub(&self.0.text), f);
+        #[cfg(target_arch = "wasm32")]
+        fmt::Display::fmt(&self.0.text, f)
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
@@ -635,7 +638,10 @@ pub struct VenueError {
     #[cfg(feature = "bingx-write-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bingx_write_shape: Option<bingx_write_shape::BingxWriteShape>,
-    #[serde(serialize_with = "crate::diagnostic::serialize_text")]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_text")
+    )]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ErrorKind>,
@@ -650,7 +656,10 @@ pub struct VenueError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_decode: Option<HistoryDecode>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(serialize_with = "crate::diagnostic::serialize_optional_text")]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_optional_text")
+    )]
     pub venue_message: Option<VenueMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<f64>,
@@ -1033,7 +1042,10 @@ impl VenueError {
 
 impl fmt::Display for VenueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&crate::diagnostic::scrub(&self.message))
+        #[cfg(not(target_arch = "wasm32"))]
+        return f.write_str(&crate::diagnostic::scrub(&self.message));
+        #[cfg(target_arch = "wasm32")]
+        f.write_str(&self.message)
     }
 }
 
