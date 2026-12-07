@@ -83,7 +83,7 @@ fn boot_capturing_public_route(
     e.start(NOW);
     let mut pending: VecDeque<_> = drain(&mut e)
         .filter_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 Some(r)
             } else {
                 None
@@ -132,7 +132,9 @@ fn boot_capturing_public_route(
         );
         for action in drain(&mut e) {
             match action {
-                Action::Http(request) => pending.push_back(request),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    pending.push_back(request)
+                }
                 Action::WsConnect {
                     socket,
                     channel: Some(SocketChannel::Private),
@@ -167,7 +169,7 @@ fn authenticated() -> (Engine<Grvt>, SocketId) {
     );
     let mut pending: VecDeque<_> = drain(&mut engine)
         .filter_map(|action| {
-            if let Action::Http(request) = action {
+            if let Action::Http(request) | Action::BoundedHttp { request, .. } = action {
                 Some(request)
             } else {
                 None
@@ -194,7 +196,7 @@ fn authenticated() -> (Engine<Grvt>, SocketId) {
             },
         );
         pending.extend(drain(&mut engine).filter_map(|action| {
-            if let Action::Http(request) = action {
+            if let Action::Http(request) | Action::BoundedHttp { request, .. } = action {
                 Some(request)
             } else {
                 None
@@ -235,7 +237,7 @@ fn http(actions: Vec<Action>, suffix: &str) -> HttpRequest {
     actions
         .into_iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url.ends_with(suffix).then_some(r)
             } else {
                 None
@@ -262,7 +264,11 @@ fn reply(e: &mut Engine<Grvt>, r: &HttpRequest, status: u16, body: &str) -> Vec<
 fn past_inspection(e: &mut Engine<Grvt>, get: &HttpRequest, order: &str) -> HttpRequest {
     let actions = reply(e, get, 200, order);
     let mini = actions.iter().find_map(|a| match a {
-        Action::Http(r) if r.url.ends_with("/lite/v1/mini") => Some(r.clone()),
+        Action::Http(r) | Action::BoundedHttp { request: r, .. }
+            if r.url.ends_with("/lite/v1/mini") =>
+        {
+            Some(r.clone())
+        }
         _ => None,
     });
     let actions = match mini {
@@ -372,7 +378,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         assert_eq!(
             actions
                 .iter()
-                .filter(|a| matches!(a, Action::Http(_)))
+                .filter(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
                 .count(),
             1
         );
@@ -397,7 +403,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -450,7 +456,7 @@ fn above_max_unknown_trace(prefix: bool) -> (Vec<Action>, String, Option<String>
     assert_eq!(wire.l[0].s, "26");
     let client = wire.m.co;
     let actions = reply(&mut e, &request, 200, r#"{"r":{}}"#);
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))), "Unknown stops the suffix and never retries/puts back");
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))), "Unknown stops the suffix and never retries/puts back");
     (actions, client, accepted)
 }
 
@@ -601,7 +607,7 @@ fn above_max_definite_refusal_stops_like_ts_without_unknown_telemetry() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
     assert!(error.message.contains("venue maximum exceeded"));
     assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")));
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
 }
 
 #[test]
@@ -635,7 +641,9 @@ fn above_max_caller_id_refuses_the_whole_batch_before_any_write() {
         let error = done(&actions, 93).unwrap().unwrap_err();
         assert!(error.contains("outside market limits"), "{error}");
         assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
             "caller-ID maximum preflight must precede every HTTP request"
         );
     }
@@ -663,7 +671,7 @@ fn above_max_amendment_still_refuses_before_cancel() {
     let error = done(&actions, 92).unwrap().unwrap_err();
     assert!(error.contains("outside market limits"), "{error}");
     assert!(!actions.iter().any(
-        |a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order") || r.url.ends_with("create_order"))
+        |a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order") || r.url.ends_with("create_order"))
     ));
 }
 fn seed(e: &mut Engine<Grvt>) {
@@ -808,7 +816,9 @@ fn selected_caller_and_generated_identities_precede_their_signed_requests() {
             .iter()
             .enumerate()
             .find_map(|(index, action)| match action {
-                Action::Http(request) if request.url.ends_with("create_order") => {
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("create_order") =>
+                {
                     Some((index, request))
                 }
                 _ => None,
@@ -837,7 +847,11 @@ fn entire_batch_preflight_prevents_partial_writes() {
             orders: vec![opts(), invalid],
         },
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     assert!(done(&actions, 2).unwrap().is_err());
     for id in ["0", "01", "9223372036854775808", "1.0", "-1"] {
         let mut o = opts();
@@ -849,7 +863,11 @@ fn entire_batch_preflight_prevents_partial_writes() {
                 orders: vec![o],
             },
         );
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
         assert!(done(&actions, 3).unwrap().is_err());
     }
 }
@@ -890,9 +908,10 @@ fn retired_product_identities_reject_every_symbol_write_without_touching_perpetu
                 let actions = command(&mut e, request);
                 assert!(done(&actions, 35).unwrap().is_err());
                 assert!(
-                    !actions
-                        .iter()
-                        .any(|action| matches!(action, Action::Http(_)))
+                    !actions.iter().any(|action| matches!(
+                        action,
+                        Action::Http(_) | Action::BoundedHttp { .. }
+                    ))
                 );
                 assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
             }
@@ -914,7 +933,7 @@ fn retired_product_identities_reject_every_symbol_write_without_touching_perpetu
             assert!(
                 !actions
                     .iter()
-                    .any(|action| matches!(action, Action::Http(_)))
+                    .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
             );
         }
         let request = http(
@@ -961,7 +980,7 @@ fn bybit_specific_options_reject_the_entire_batch_before_any_write() {
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
 }
@@ -993,7 +1012,7 @@ fn unsupported_self_trade_prevention_rejects_the_entire_batch_before_any_write()
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
 }
@@ -1019,7 +1038,7 @@ fn foreign_commands_fail_without_bypassing_known_order_cancellation_identity() {
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
     let request = http(
@@ -1143,7 +1162,7 @@ fn bracket_failure_reports_partial_progress_and_never_sends_next_child() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
 #[test]
@@ -1181,7 +1200,7 @@ fn uncertain_write_is_not_retried_and_exposes_reconciliation_identity() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
 /// GRVT's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
@@ -1225,7 +1244,7 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))),
         "{actions:?}"
     );
     // Without the exact captured shape (a 400, integer code 2400, string message)
@@ -1300,7 +1319,11 @@ fn cancellation_preflights_all_identities_and_symbol_snapshot_is_native() {
         },
     );
     assert!(done(&actions, 7).unwrap().is_err());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     let r = http(
         command(
             &mut e,
@@ -1344,7 +1367,7 @@ fn symbol_cancellation_ack_requires_reconciliation_without_inventing_terminal_st
             OrderStatus::Canceling
         );
         assert!(actions.iter().any(
-            |action| matches!(action,Action::Http(request) if request.url.ends_with("open_orders"))
+            |action| matches!(action,Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("open_orders"))
         ));
     }
 }
@@ -1543,7 +1566,7 @@ fn cancellation_ack_without_final_state_or_with_new_fill_aborts_amendment() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -1624,7 +1647,7 @@ fn explicit_session_rejection_resends_identical_signed_order_once() {
         r#"{"c":1000,"m":"session expired again"}"#,
     );
     assert!(done(&actions, 13).unwrap().is_err());
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("auth/api_key/login")||r.url.ends_with("create_order"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("auth/api_key/login")||r.url.ends_with("create_order"))));
 }
 
 #[test]
@@ -1652,7 +1675,7 @@ fn amendment_rejects_incomplete_native_semantics_before_cancelling() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
         );
     }
 }
@@ -1676,7 +1699,11 @@ fn caller_ids_reject_conditional_and_bracket_shapes_before_any_write() {
             },
         );
         assert!(done(&actions, 15).unwrap().is_err());
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
 }
 
@@ -1702,7 +1729,7 @@ fn amendment_refuses_changed_creation_lifecycle_and_unassigned_native_identity()
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
     let mut o = opts();
     o.client_order_id = Some("77".into());
@@ -1727,7 +1754,11 @@ fn amendment_refuses_changed_creation_lifecycle_and_unassigned_native_identity()
         },
     );
     assert!(done(&actions, 18).unwrap().is_err());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 
 #[test]
@@ -1860,14 +1891,14 @@ fn terminal_execution_survives_store_removal_through_every_amendment_boundary() 
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order"))),
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))),
             "stage {stage}"
         );
         if stage == 0 {
             assert!(
                 !actions
                     .iter()
-                    .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+                    .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
             );
         }
     }
@@ -1924,7 +1955,7 @@ fn fill_topic_only_execution_aborts_pending_inspection_and_final_proof() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2011,7 +2042,7 @@ fn unchanged_fill_but_older_inspection_or_cancellation_proof_is_rejected() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2046,7 +2077,7 @@ fn cancellation_proof_cannot_predate_the_authoritative_inspection() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
 #[test]
@@ -2112,7 +2143,7 @@ fn authentication_resend_rechecks_execution_progress_for_pending_verify_and_plac
                 .unwrap_err()
                 .contains("execution")
         );
-        assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("/order"))));
+        assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("/order"))));
     }
 }
 const PROXY_REJECTED: &str =
@@ -2134,7 +2165,7 @@ fn exhaust_builder_check(e: &mut Engine<Grvt>, first: HttpRequest) -> Vec<Action
         let actions = reply(e, &check, 403, PROXY_REJECTED);
         assert!(
             !actions.iter().any(
-                |a| matches!(a, Action::Http(r) if r.url.ends_with("get_authorized_builders"))
+                |a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("get_authorized_builders"))
             ),
             "attempt {attempt} retried immediately instead of backing off"
         );
@@ -2205,14 +2236,14 @@ fn cancel_queued_behind_a_held_place_runs_in_fifo_order_after_the_check() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))),
         "write overtook the held place"
     );
     let actions = reply(&mut e, &held.unwrap(), 200, AUTHORIZED);
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
     let create = http(actions, "create_order");
     let actions = reply(&mut e, &create, 200, r#"{"r":{"oi":"0x00"}}"#);
@@ -2429,7 +2460,7 @@ fn typed_builder_approval_failure_survives_placement_and_amend_inspection() {
                 let read = http(actions, "/order");
                 actions = reply(&mut e, &read, 200, OPEN);
             }
-            assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
+            assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
             let error = structured_failure(&actions, 92);
             assert_eq!(error["builderAuthorization"], expected, "amend={amend}");
             assert_eq!(error["outcome"], if amend { "unknown" } else { "notSent" });
@@ -2458,7 +2489,11 @@ fn earlier_grvt_order_validation_does_not_become_an_approval_error() {
             .contains("plain Limit/Market")
     );
     assert!(error.get("builderAuthorization").is_none());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 #[test]
 fn failed_grvt_builder_checks_never_claim_missing_approval() {
@@ -2492,7 +2527,7 @@ fn failed_grvt_builder_checks_never_claim_missing_approval() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2527,7 +2562,9 @@ fn public_rest_book_headers_and_rejections_cannot_replace_private_session() {
         let actions: Vec<_> = drain(&mut e).collect();
         assert!(!actions.iter().any(|a| matches!(
             a,
-            Action::Http(_) | Action::Notice(Notice::AccountAuth { .. })
+            Action::Http(_)
+                | Action::BoundedHttp { .. }
+                | Action::Notice(Notice::AccountAuth { .. })
         )));
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandDone { command, .. } | Notice::CommandFailed { command, .. }) if *command == owner)));
@@ -2650,7 +2687,7 @@ fn protective_start(e: &mut Engine<Grvt>, price: f64) -> HttpRequest {
     assert!(
         actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("/order"))),
         "{actions:?}"
     );
     http(actions, "/order")
@@ -2659,7 +2696,7 @@ fn no_protective_cancel(actions: &[Action], cause: &str) {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order"))),
         "destructive cancel escaped"
     );
     assert!(
@@ -2842,7 +2879,7 @@ fn protective_definitive_refusal_puts_back_exact_standalone_once() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2870,7 +2907,7 @@ fn protective_unknown_replacement_never_puts_back_or_resends() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     assert!(done(&actions, 91).unwrap().is_err());
 }
@@ -2904,7 +2941,7 @@ fn protective_foreign_trigger_without_standalone_provenance_is_not_guessed_back(
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     let error = actions
         .iter()
@@ -2992,7 +3029,7 @@ fn protective_veto_releases_queue_and_does_not_make_follow_up_edit_busy() {
     assert!(
         reply(&mut e, &get, 200, &source)
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
 }
 
@@ -3148,7 +3185,7 @@ fn protective_refused_restore_never_renews_session_or_sends_a_second_restore() {
         "create_order",
     );
     let actions = reply(&mut e, &restore, 401, r#"{"c":1000,"m":"expired"}"#);
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
     let error = actions
         .iter()
         .find_map(|a| {
@@ -3227,7 +3264,7 @@ fn protective_attached_or_extended_native_trigger_cannot_be_guessed_back() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
         let error = actions
             .iter()
@@ -3261,7 +3298,7 @@ fn protective_missing_cancellation_proof_never_places_or_puts_back() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     assert!(done(&actions, 91).unwrap().is_err());
 }
@@ -3318,7 +3355,7 @@ fn protective_put_back_ack_needs_positive_native_state() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -3349,7 +3386,7 @@ fn protective_unknown_response_with_session_code_does_not_refresh_or_resend() {
         503,
         r#"{"c":1000,"m":"uncertain upstream"}"#,
     );
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
     let error = actions
         .iter()
         .find_map(|a| {
@@ -3400,7 +3437,7 @@ fn protective_429_on_replacement_or_put_back_stays_unknown_without_retry_or_prot
                 replacement
             };
             let actions = reply(&mut e, &pending, 429, body);
-            assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order") || r.url.ends_with("auth/api_key/login"))),"{actions:?}");
+            assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order") || r.url.ends_with("auth/api_key/login"))),"{actions:?}");
             let error = actions
                 .iter()
                 .find_map(|a| match a {
@@ -3490,7 +3527,9 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 r#"{"c":1000,"m":"uncertain session refusal"}"#,
             );
             let login = actions.iter().find_map(|action| match action {
-                Action::Http(request) if request.url.ends_with("auth/api_key/login") => {
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("auth/api_key/login") =>
+                {
                     Some(request)
                 }
                 _ => None,
@@ -3508,7 +3547,7 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 replayed = drain(&mut engine)
                     .filter(|action| {
                         matches!(action,
-                            Action::Http(request) if request.url.ends_with("create_order")
+                            Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("create_order")
                         )
                     })
                     .count();
@@ -3579,7 +3618,7 @@ fn assert_ambiguous_write_native_errors(hosted: bool) {
                 "proxy={session_proxy} HTTP {status}"
             );
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("create_order") || request.url.ends_with("auth/api_key/login")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("create_order") || request.url.ends_with("auth/api_key/login")
             )));
         }
     }
@@ -3626,14 +3665,18 @@ fn ambiguous_read_auth_errors_keep_the_existing_session_retry() {
             let reads: Vec<_> = actions
                 .iter()
                 .filter_map(|action| match action {
-                    Action::Http(request) if request.url.ends_with("open_orders") => Some(request),
+                    Action::Http(request) | Action::BoundedHttp { request, .. }
+                        if request.url.ends_with("open_orders") =>
+                    {
+                        Some(request)
+                    }
                     _ => None,
                 })
                 .collect();
             assert_eq!(reads.len(), 1, "proxy={session_proxy} HTTP {status}");
             assert_eq!(reads[0].body, read.body);
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
             )));
         }
     }
@@ -3687,7 +3730,7 @@ fn assert_ambiguous_cancel_and_setting_errors(hosted: bool) {
                         "{path} proxy={session_proxy} HTTP {status} code={native_code}"
                     );
                     assert!(!actions.iter().any(|action| matches!(action,
-                        Action::Http(request) if request.url.ends_with(path) || request.url.ends_with("auth/api_key/login")
+                        Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with(path) || request.url.ends_with("auth/api_key/login")
                     )));
                 }
             }
@@ -3731,7 +3774,7 @@ fn ambiguous_read_native_errors_keep_the_existing_outcome() {
                 "proxy={session_proxy} HTTP {status}"
             );
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
             )));
         }
     }
@@ -3898,7 +3941,11 @@ fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
         done(&actions, 97).unwrap().unwrap_err(),
         "Unknown GRVT order to cancel"
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 
 /// The algos cancel a row the store lost with its symbol (AGT-394). GRVT cancels by
@@ -3946,7 +3993,11 @@ fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
         done(&actions, 103).unwrap().unwrap_err(),
         "Unknown GRVT order to cancel"
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 
 /// GRVT's create ack stores the order's row at once, so `placement_acks` never holds
@@ -4019,7 +4070,9 @@ fn review_b_a_malformed_0x_id_never_seen_is_refused_unsent() {
             },
         );
         assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
             "{id} reached the wire"
         );
     }
@@ -4096,7 +4149,7 @@ fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     assert_eq!(
         e.store().order("42").unwrap().status,

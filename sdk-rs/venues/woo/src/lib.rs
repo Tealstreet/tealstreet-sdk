@@ -172,6 +172,11 @@ impl Woo {
         if self.options.public_data_only {
             return Err("WOO private requests require credentials".into());
         }
+        let native_root = self.native_cleanup_root(&pending).cloned();
+        if let Some(root) = &native_root {
+            cx.validate_native_independent_writes(root)
+                .map_err(|_| "WOO cancellation cleanup deadline or request budget exhausted")?;
+        }
         let mut dispatch = None;
         let request = if self.options.credentials.is_some() {
             use safe_cex_engine::credential_selection::{CredentialRole, SlotPolicy, Slots};
@@ -217,7 +222,12 @@ impl Woo {
         } else {
             format!("{}{}", self.rest, path)
         };
-        let id = cx.request(method, url, request.headers, request.body, pending);
+        let id = if let Some(root) = &native_root {
+            cx.request_native_independent(root, method, url, request.headers, request.body, pending)
+                .map_err(|_| "WOO cancellation cleanup deadline or request budget exhausted")?
+        } else {
+            cx.request(method, url, request.headers, request.body, pending)
+        };
         if let Some((selection, recipe)) = dispatch {
             selection.sign(cx, id, Box::new(recipe));
         }
@@ -653,6 +663,20 @@ impl Venue for Woo {
             account: safe_cex_engine::AccountLookup::Query,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn native_independent_write_plans() -> bool {
+        true
+    }
+    fn on_native_independent_expired(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) {
+        self.expire_native_cleanup(cx, owner, error);
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(read) = &self.options.read_credentials

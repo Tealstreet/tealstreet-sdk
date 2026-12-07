@@ -241,11 +241,12 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
-Running serially, a call that fails before it is sent (for example, signing) or
-ends Unknown stops the command. Every cancel it never attempted then reports not
-cancelled, with that cause, in its `elements` row and in the terminal text. An
-engine-sealed 408/5xx reports the same, through the sealed evidence and the
-plan's failure words.
+After a proven unfilled entry cancel, a failed leg cancel continues bounded
+independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown
+(TEAL-362; `sdk-rs/README.md`). Its original journal outcome remains and that
+cancel is never resent. An entry failure, a failed follow-up read or the cleanup
+deadline still stops with honest warnings for every unresolved or unchecked leg.
+User cancels left unattempted report that cause in their `elements` rows.
 Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.

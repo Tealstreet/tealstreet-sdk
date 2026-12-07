@@ -171,6 +171,13 @@ pub trait Transport {
     /// Run a request, reporting its start, body chunks and end on `events`.
     /// Bound its lifetime and report `HttpFailed` on timeout, including the body.
     fn request(&self, request: HttpRequest, events: Events);
+    /// Opt in only when preparation and the final send enforce the absolute deadline.
+    fn request_bounded(&self, request: HttpRequest, _deadline_ms: f64, events: Events) {
+        let _ = events.send(HostEvent::HttpFailed(
+            request.id,
+            "Bounded HTTP is unsupported".into(),
+        ));
+    }
 }
 
 /// Real sockets (tungstenite over rustls) and HTTP (reqwest), body streamed.
@@ -804,11 +811,20 @@ impl Transport for NetworkTransport {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
+        self.request_legacy(request, events, None);
+    }
+    fn request_bounded(&self, request: HttpRequest, deadline_ms: f64, events: Events) {
+        self.request_legacy(request, events, Some(deadline_ms));
+    }
+}
+
+impl NetworkTransport {
+    fn request_legacy(&self, request: HttpRequest, events: Events, deadline_ms: Option<f64>) {
         // The transitional path uses the same prepared executor. Only its route
         // classification remains legacy until its venue declares context.
         let id = request.id;
         let packet = request.clone();
-        let preparation = http::prepare(self, request, None, None);
+        let preparation = http::prepare_before(self, request, None, None, deadline_ms);
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
