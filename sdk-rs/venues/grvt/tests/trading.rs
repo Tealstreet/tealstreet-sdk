@@ -2391,6 +2391,41 @@ fn failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
         .expect("failed command")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refusal_retains_rate_limit_before_trade_handoff() {
+    let mut e = boot();
+    let request = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            },
+        ),
+        "create_order",
+    );
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(
+        NOW + 4.,
+        request.id,
+        "Allowance reached. Try again shortly.",
+    );
+    let actions = drain(&mut e).collect::<Vec<_>>();
+    assert_eq!(
+        failure(&actions).kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(
+        failure(&actions).outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(!actions.iter().any(|action| matches!(action, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))));
+}
+
 #[test]
 fn write_failures_carry_grvt_outcomes_without_changing_their_text() {
     use safe_cex_engine::Outcome;

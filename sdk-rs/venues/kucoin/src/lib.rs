@@ -1010,6 +1010,14 @@ impl Venue for Kucoin {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Read(request) => self.http_budget_write_owned(&request.pending),
+            Pending::Trade(_) => Some(true),
+            _ => Some(false),
+        }
+    }
     fn http_release_veto(
         &self,
         store: &Store,

@@ -1770,6 +1770,13 @@ impl<V: Venue> Engine<V> {
                         .core
                         .request_contexts
                         .write_owned(managed.lifecycle.context().owner())
+                        || self
+                            .io
+                            .pending
+                            .get(&token.attempt().request)
+                            .is_some_and(|pending| {
+                                self.venue.http_budget_write_owned(&pending.value) == Some(true)
+                            })
                 })
     }
 

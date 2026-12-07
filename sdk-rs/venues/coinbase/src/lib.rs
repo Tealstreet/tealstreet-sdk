@@ -306,7 +306,7 @@ impl Venue for Coinbase {
                 &error.message,
                 error.kind.unwrap_or(safe_cex_engine::ErrorKind::Network),
             ),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            pending => self.on_sign_error(cx, pending, error),
         }
     }
     fn session_bearer(&self, generation: u64) -> safe_cex_engine::request_context::SessionBearer {
@@ -327,6 +327,14 @@ impl Venue for Coinbase {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(match pending {
+            Pending::Trading(_) | Pending::TradingDrb(_) => true,
+            Pending::PrivateDrb(request) => self.drb_authentication_request(request),
+            _ => false,
+        })
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -425,8 +433,10 @@ impl Venue for Coinbase {
         }
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
-        cx.with_startup_request_failure(pending, error, |cx, pending, error| {
-            self.fail_unsent(cx, pending, &error.message);
+        cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trading(request) => self.trading_unsent(cx, request, error),
+            Pending::History(request) => self.history_unsent(cx, request, error),
+            pending => self.fail_unsent(cx, pending, &error.message),
         });
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {

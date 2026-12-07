@@ -3927,3 +3927,32 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
         "{warnings:?}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_write_reserve_and_typed_reason() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 91,
+        orders: vec![order()],
+    });
+    h.metadata(true, "CROSS");
+    let request = h.take("/orders");
+    assert_eq!(
+        h.engine.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    h.engine
+        .legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+    h.engine.drain_actions().for_each(|action| {
+        let action = plain(action, &mut h.failures);
+        h.actions.push(action);
+    });
+    h.pace();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
+}

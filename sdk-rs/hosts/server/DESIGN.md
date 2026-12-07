@@ -1369,7 +1369,9 @@ The native HTTP preparation boundary charges every page and retry before route
 preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
 request timeout/class while using the write reserve. Legacy POST reads use their
 command ancestry rather than HTTP method; write readbacks retain that ancestry
-through response and timer continuations. Read-only venue actions never borrow
+through response and timer continuations. Shared HTTP session authentication
+(Paradex JWT and Coinbase DRB) also uses the write reserve so reads cannot
+prevent renewal needed by queued writes. Read-only venue actions never borrow
 the write reserve. Probes force every class
 onto startup. Typed socket writes charge before claiming their physical handoff;
 opens use startup. Heartbeat, authentication and subscription maintenance on

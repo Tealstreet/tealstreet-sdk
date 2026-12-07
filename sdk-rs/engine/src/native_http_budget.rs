@@ -25,7 +25,7 @@ impl<V: Venue> Engine<V> {
     pub fn legacy_http_budget_class(&self, request: RequestId, url: &str) -> RequestClass {
         if self.io.pending.get(&request).is_some_and(|pending| {
             self.venue
-                .legacy_http_write_owned(&pending.value)
+                .http_budget_write_owned(&pending.value)
                 .unwrap_or(pending.budget_write_owned)
         }) {
             RequestClass::OrderWrite

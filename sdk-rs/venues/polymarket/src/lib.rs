@@ -767,7 +767,7 @@ fn valid_level(price: f64, size: f64) -> bool {
 }
 impl Venue for Polymarket {
     #[cfg(not(target_arch = "wasm32"))]
-    fn legacy_http_write_owned(&self, pending: &Pending) -> Option<bool> {
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         Some(matches!(pending, Pending::Trade(_)))
     }
     fn display_name(&self) -> Option<&str> {

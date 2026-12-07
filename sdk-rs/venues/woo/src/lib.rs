@@ -145,6 +145,13 @@ fn candle(raw: Kline) -> Option<Candle> {
     })
 }
 impl Woo {
+    fn candle_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     fn signed(
         &self,
         cx: &mut Cx<'_, Pending>,
@@ -624,7 +631,7 @@ impl Woo {
 
 impl Venue for Woo {
     #[cfg(not(target_arch = "wasm32"))]
-    fn legacy_http_write_owned(&self, pending: &Pending) -> Option<bool> {
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         Some(matches!(pending, Pending::Trade(request) if request.budget_write_owned()))
     }
     fn display_name(&self) -> Option<&str> {
@@ -1038,7 +1045,7 @@ impl Venue for Woo {
                 if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
                     && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
             {
-                cx.fail(command, error)
+                Self::candle_failed(cx, command, error)
             }
             Pending::Identity(command) => self.identity_sign_failed(cx, command, error),
             Pending::Account(request) => {
@@ -1082,7 +1089,7 @@ impl Venue for Woo {
                     self.book_retry(cx, &symbol);
                 }
             }
-            Pending::Candles { command, .. } => cx.fail(command, error),
+            Pending::Candles { command, .. } => Self::candle_failed(cx, command, error),
         }
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {

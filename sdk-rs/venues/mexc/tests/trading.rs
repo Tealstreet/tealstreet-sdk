@@ -4577,3 +4577,32 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut e = ready();
+    e.handle(
+        101.,
+        Event::Command(Command::PlaceOrders {
+            command: 91,
+            orders: vec![order()],
+        }),
+    );
+    let request = requests(&mut e)
+        .into_iter()
+        .find(|r| r.method == safe_cex_engine::Method::Post)
+        .expect("write");
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(102., request.id, "Allowance reached. Try again shortly.");
+    let errors = failures(&mut e);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+}

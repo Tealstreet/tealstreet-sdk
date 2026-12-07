@@ -585,9 +585,9 @@ fn resolution(interval: Interval) -> Option<&'static str> {
 }
 impl Venue for Kraken {
     #[cfg(not(target_arch = "wasm32"))]
-    fn legacy_http_write_owned(&self, pending: &Pending) -> Option<bool> {
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
-            Pending::Signing(pending, _) => self.legacy_http_write_owned(pending),
+            Pending::Signing(pending, _) => self.http_budget_write_owned(pending),
             Pending::Trade(request) => Some(request.budget_write_owned()),
             _ => Some(false),
         }

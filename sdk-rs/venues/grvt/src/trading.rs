@@ -1891,6 +1891,18 @@ impl Grvt {
         }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
     }
+    pub(crate) fn trade_preparation_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        mut error: VenueError,
+    ) {
+        let outcome = error.outcome.unwrap_or(Outcome::NotSent);
+        if let Effect::Book(check) = &request.step.effect {
+            error.message = check.unreadable().message;
+        }
+        self.trade_failed_error(cx, request, error, outcome);
+    }
     fn trade_failed_error(
         &mut self,
         cx: &mut Cx<'_, Pending>,

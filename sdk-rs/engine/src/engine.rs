@@ -5081,10 +5081,10 @@ pub trait Venue {
     }
     /// Per-request continuation: what to do with the response.
     type Pending;
-    /// Native accounting only: queued legacy jobs can name read/write intent independently
-    /// of the callback draining them. This grants no execution or signing authority.
+    /// Native accounting only: queued jobs and shared session authentication can name
+    /// write prerequisites. This grants no execution or signing authority.
     #[cfg(not(target_arch = "wasm32"))]
-    fn legacy_http_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
+    fn http_budget_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
         None
     }
     /// Observe typed final authentication evidence without changing retry or state.
