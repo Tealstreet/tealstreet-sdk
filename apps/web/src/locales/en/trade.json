@@ -3215,5 +3215,8 @@
   "module-backup-live": "Backed up",
   "module-backup-pending": "Saving to your account…",
   "module-journal": "Journal",
-  "connecting-accounts": "Connecting accounts"
+  "connecting-accounts": "Connecting accounts",
+  "chat.reply": "Reply",
+  "chat.cancelReply": "Cancel reply",
+  "chat.replyUnavailable": "Original message unavailable"
 }
