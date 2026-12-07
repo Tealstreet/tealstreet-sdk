@@ -427,6 +427,7 @@ fn original_timeout_callback_revokes_a_held_binding_even_if_the_wall_clock_rolle
 #[test]
 fn expiring_an_amend_read_cannot_leave_its_wait_or_old_timer_on_the_next_owner() {
     let (mut e, socket) = ready("disabled");
+    subscribe_amend_quote(&mut e, socket, 1500.);
     message(
         &mut e,
         socket,
@@ -514,6 +515,7 @@ fn expiring_an_amend_read_cannot_leave_its_wait_or_old_timer_on_the_next_owner()
 fn amend_read_receipts_use_the_shorter_caller_bound_before_any_timer_delivery() {
     for (delay, allowed) in [(9., true), (10., false), (11., false)] {
         let (mut e, socket) = ready("disabled");
+        subscribe_amend_quote(&mut e, socket, 1500.);
         message(
             &mut e,
             socket,

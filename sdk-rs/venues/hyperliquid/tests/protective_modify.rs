@@ -51,6 +51,45 @@ fn size_reply(e: &mut Engine<Hyperliquid>, read: &HttpRequest, row: &Value) -> V
     reply(e, read, 200, &text);
     prepared_now(e)
 }
+
+#[test]
+fn protective_capture_distinguishes_loading_positions_from_a_closed_position() {
+    for loaded in [false, true] {
+        let row = order("Stop Market", "80", "0");
+        let (mut e, _) = setup(&row);
+        let old = e.store().order("9").unwrap().clone();
+        e.store_mut().reset_account();
+        e.store_mut().upsert_order(old);
+        e.store_mut().set_orders_loaded();
+        if loaded {
+            e.store_mut().set_positions(vec![]);
+        }
+        assert_eq!(e.store().loaded().positions, loaded);
+        let read = amend(&mut e, 75., None);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .expect("visible refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let expected = if loaded {
+            "position not loaded or already closed; order unchanged"
+        } else {
+            "positions still loading; try again"
+        };
+        assert!(error.message.contains(expected), "{loaded}: {error:?}");
+        assert!(e.store().order("9").is_some());
+    }
+}
 fn write(a: &[Action]) -> &HttpRequest {
     a.iter()
         .find_map(|a| match a {

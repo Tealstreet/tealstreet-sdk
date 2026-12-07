@@ -626,3 +626,19 @@ pub fn assert_unknown_projection(event: &safe_cex_engine::LogEvent) {
         Some("unknown")
     );
 }
+
+/// Native modify fixtures supply an actual opposing quote rather than a ticker reference.
+pub fn subscribe_amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
+    e.handle(
+        at,
+        Event::Command(safe_cex_engine::Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        }),
+    );
+    prepared_now(e);
+    amend_quote(e, socket, at);
+    prepared_now(e);
+}
+pub fn amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
+    message(e, socket, at, &serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":at,"bbo":[{"px":"99","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}).to_string());
+}

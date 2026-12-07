@@ -43,6 +43,7 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                     continue;
                 }
                 let (mut e, socket) = ready("disabled");
+                subscribe_amend_quote(&mut e, socket, 1900.);
                 let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"cloid":CLOID,"side":"A","limitPx":"95","origSz":"1","sz":"1","reduceOnly":protective,"orderType":if protective {"Stop Market"} else {"Limit"},"triggerPx":if protective {"80"} else {"0"}},"status":"open"}]});
                 message(&mut e, socket, 1900.0, &row.to_string());
                 prepared_now(&mut e);
@@ -456,6 +457,7 @@ fn amend_cancels_then_replaces_with_fresh_cloid_and_tp_to_sl_only() {
 #[test]
 fn malformed_cancel_ack_stops_replacement_and_keeps_original() {
     let (mut e, s) = ready("disabled");
+    subscribe_amend_quote(&mut e, s, 1900.);
     message(
         &mut e,
         s,

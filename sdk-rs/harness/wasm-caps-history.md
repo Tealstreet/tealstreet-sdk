@@ -4588,3 +4588,32 @@ increases; all new-head Rust checks and executed combined consumers remain requi
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | bitget | 3114299 | 3113984 | 3125248 | **3125248** (+11264) | 10949 |
+
+## 2026-12-07 — #4140 guarded-amend WASM reserve
+
+Canonical Rust SDK run [47756207904](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47756207904)
+sealed family artifacts `16032830735` (Hyperliquid) and `16032019340` (TXFlow)
+at merge-ref source `4353e8287d181a417cfe7da523360b82bd31b3c7`, whose parents
+are master `eb3c255495d1767d797723d38ca40b13126eb601` and runtime head
+`cc2f00016de5932f952bc3b747891309c2031c5b`. The sealed build-input fingerprint
+`dfb008a715b82795606f0c2fe0a54d339d4b91ad23b455f48c1272fa0789db2a`
+matches that runtime head. Combined artifact `16032781462` belongs to the same run.
+
+The unchanged `update-wasm-caps.mjs` validates family source/run, fingerprints,
+pinned tools, flags and seals, and checks each family's Node module against its
+seal. It reads the web and combined modules without checking their hashes against
+a seal; the combined artifact has no seal and is bound only to the same run.
+It generates the minimum whole-KiB caps with the existing 10 KiB reserve.
+Independent comparison confirms web and Node sizes/hashes agree for each module:
+Hyperliquid `c3dcd55252b4af7dcd97db9385cb8c86bdc3bf0d5b8d622707f9762f1def0b2e`,
+TXFlow `4e209f1b17c354c740275ced8fdb8e05dbd328eeefae438d1ed383f063d375fb`,
+combined `b495fa0759d36e7c4882e19d8268f589e5515493ad107c2e9d985a7775edcdde`.
+Other family ceilings, profiles, optimizer flags and budget policy are unchanged.
+Fresh independent exact-head CLEARs must name all three generated raises;
+new-head CI, including executed combined consumers, remains required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19131594 | 19140608 | 19142656 | **19142656** (+2048) | 11062 |
+| hyperliquid | 2598999 | 2600960 | 2610176 | **2610176** (+9216) | 11177 |
+| txflow | 2390242 | 2398208 | 2401280 | **2401280** (+3072) | 11038 |
