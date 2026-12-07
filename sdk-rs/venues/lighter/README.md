@@ -38,6 +38,13 @@ A resolved frame receiver cannot rebind its account, including address selectors
 Each protective edit retains its initiating account through the public read and
 final sends; foreign metadata retires pending edit bindings, even if A returns.
 
+Missing exact standalone original parameters refuse a protective edit before any
+I/O with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput` and `NotSent`. The unchanged
+stop remains visible; refresh open orders before editing again. Sparse native
+rows revoke prior edit provenance rather than borrowing missing fields, and v1
+frames cannot grant it. A complete accepted native row can grant it again.
+The shared engine reports this refusal as a warning only with no write effects.
+
 ## Builder-fee exemptions
 
 Attributed Lighter orders carry Tealstreet's builder fee (`builder()` in
