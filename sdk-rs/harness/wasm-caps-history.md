@@ -7,6 +7,43 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 live cascade authority after the Lighter master merge
+
+Source fix `f626131d4b3db8192b4cfb29313c4362fdb126ca` then plain-merged
+master `6b44b2da202b1a2139fe465f61741036abb7afb5` (#4134 Lighter F1Q)
+without conflicts at `e86021e3a35c6a3ca14898ec1aa61e00faaff40b`, tree
+`10cb9c4ae0429525a9da2b1e677d70a02f77c55f`. Fresh canonical web and Node
+builds on that actual composed tree measure BingX 2,529,898 bytes, SHA256
+`e16384550c14b02f9b0f93063d22a29ec2b4647fe60ac1ecb2e8c3f5ef0561d7`,
+and combined 19,130,056 bytes, SHA256
+`59311b496ff86e5adb74284c3283f6079a563bf408eda3499665d91462dd72da`.
+The input fingerprint is
+`83e073ca819d2f663fbf4e2dc04f77bca6f1547717958fe77dd97f24266c55cb`.
+These retained local canonical measurements are not CI seals.
+
+The unchanged updater generates BingX 2,540,544 bytes (10,646 reserve),
+and combined 19,140,608 bytes (10,552 reserve), each +1 KiB versus the
+preceding proposal. Relative to current master this is +19 KiB BingX and
++23 KiB combined. AsterDEX 2,563,072 and Bitget 3,125,248 remain unchanged.
+Both modules fit the preceding ceilings too; generation restores the normal
+rounded 10 KiB reserve without manually merging or hand-editing cap numbers.
+
+The shipped order-safety bytes preserve capacity-bound leg conflicts, resolve
+confirmed pending IDs before admitting new ones, and retain authoritative
+bracket client IDs after ordinary link-row aging without overriding explicit
+unknown lineage. Live entry/leg authority is rechecked after cancellation and
+read replies and at final HTTP release/re-sign before leg DELETE. A confirmed
+status-restricted plain-order replacement retains its accepted result while
+its later cancellation remains conservative about lost lineage. These bounded
+fixes introduce no new transported identities or supersession protocol.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and two canonical `-Oz` passes per
+target were used, one Cargo process at `-j2`. The unchanged generator APIs
+consume the retained modules and preserve master's other family caps.
+Fresh dual exact-head CLEARs and successful family and both executed combined
+gates remain required; prior-head reviews do not carry through these fixes.
+
 ## 2026-12-07 — #4130 complete imports and separated pending overflow
 
 Final safety source `afe234b99097888a01827b4684aef052dc069b78`, tree
