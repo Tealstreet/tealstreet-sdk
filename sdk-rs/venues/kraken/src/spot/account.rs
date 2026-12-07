@@ -799,8 +799,13 @@ impl KrakenSpot {
                         || (e.contains("EGeneral:Permission denied") && !is_trade)
                         || (signature_refused && request.signature_retries == 1));
                 if credential_refused {
-                    self.reject_auth(cx, error.clone());
-                    cx.startup_read_refused(&error);
+                    let auth_error = if is_trade {
+                        error.clone().kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                    } else {
+                        error.clone()
+                    };
+                    self.reject_auth(cx, auth_error.clone());
+                    cx.startup_read_refused(&auth_error);
                 }
                 // A documented code in a 200 proves nothing rested; other refusals still read.
                 if response.status < 300

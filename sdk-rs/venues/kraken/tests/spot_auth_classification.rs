@@ -1,6 +1,6 @@
 mod spot_support;
 
-use safe_cex_engine::{Action, ErrorKind, Event, Notice, Response};
+use safe_cex_engine::{Action, Command, ErrorKind, Event, Notice, Outcome, Response, VenueAction};
 use spot_support::*;
 
 fn refused_read(path: &str, status: u16, native: &str) -> Vec<Action> {
@@ -164,5 +164,86 @@ fn exhausted_signatures_take_precedence_over_permission_in_either_code_order() {
                     if event.message.contains("requires Kraken API permission")
             )));
         }
+    }
+}
+
+#[test]
+fn pre_startup_cancel_keeps_terminal_auth_diagnostics_and_its_write_classification() {
+    for (status, command_kind, outcome) in [
+        (400, Some(ErrorKind::Rejected), Outcome::Rejected),
+        (403, Some(ErrorKind::AuthPermission), Outcome::Rejected),
+        (200, Some(ErrorKind::AuthInvalid), Outcome::Rejected),
+        (401, Some(ErrorKind::AuthInvalid), Outcome::Rejected),
+        (408, None, Outcome::Unknown),
+        (429, Some(ErrorKind::RateLimited), Outcome::Unknown),
+        (500, None, Outcome::Unknown),
+        (503, None, Outcome::Unknown),
+    ] {
+        let mut engine = safe_cex_engine::test_support::seeded_engine(
+            safe_cex_venue_kraken::KrakenSpot::new(options()),
+        );
+        engine.start(NOW);
+        engine.handle(
+            NOW,
+            Event::Command(Command::Venue {
+                command: 74,
+                action: VenueAction::CancelAccountOrders,
+            }),
+        );
+        let sent = requests(&mut engine)
+            .into_iter()
+            .find(|request| request.url.ends_with("/0/private/CancelAll"))
+            .expect("cancellation is admitted before account reads complete");
+        engine.handle(
+            NOW,
+            Event::HttpResponse {
+                request: sent.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body: r#"{"error":["EAPI:Invalid key"]}"#,
+                },
+            },
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW);
+        let failed = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 74, error }) => Some(error),
+                _ => None,
+            })
+            .expect("cancellation fails with its original classified outcome");
+        assert_eq!(failed.kind, command_kind, "HTTP {status}");
+        assert_eq!(failed.outcome, Some(outcome), "HTTP {status}");
+        let terminal = outcome == Outcome::Rejected;
+        assert_eq!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::StartupFailed { error, .. })
+                    if error.kind == Some(ErrorKind::AuthInvalid)
+            )),
+            terminal,
+            "HTTP {status} must preserve terminal startup classification"
+        );
+        assert_eq!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::Event(event))
+                    if event.code == "auth.rejected"
+                        && event.fields.iter().any(|(name, value)|
+                            *name == "kind" && value.as_str() == Some("authInvalid"))
+            )),
+            terminal,
+            "HTTP {status} must preserve terminal auth classification"
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Notice(Notice::Deactivate))),
+            terminal
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action, Action::Http(request) if request.url.ends_with("/0/private/CancelAll")
+        )));
     }
 }

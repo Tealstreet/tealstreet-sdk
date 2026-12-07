@@ -5,6 +5,8 @@ startup failure and `request.failed`. Permission refusals remain `authPermission
 invalid keys or exhausted signature refusals retain `authInvalid`.
 Definitive read refusals use the native auth codes ahead of HTTP classification;
 invalid keys or signatures take precedence over permission denial in mixed replies.
+Terminal write credential refusals retain `authInvalid` in auth/startup diagnostics;
+the command's own classified error and outcome remain unchanged.
 
 Permission guidance names only the closed private read path and its documented
 Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs
