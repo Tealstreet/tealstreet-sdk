@@ -310,15 +310,22 @@ impl KrakenSpot {
                 }
             }
             Err(e) => {
+                let mut error = super::trading::not_sent(e);
                 if !self.options.public_data_only && self.signer.is_none() {
-                    self.reject_auth(cx, &e);
+                    error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
+                    self.reject_auth(cx, error.clone());
                 }
-                self.private_failed(cx, request, super::trading::not_sent(e));
+                self.private_failed(cx, request, error);
             }
         }
     }
-    pub(super) fn reject_auth(&self, cx: &mut Cx<'_, Pending>, error: &str) {
-        cx.notice(Level::Error, code::AUTH_REJECTED, error);
+    pub(super) fn reject_auth(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        let error = error.into();
+        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
         cx.deactivate();
     }
     pub(super) fn request_private(
@@ -737,7 +744,7 @@ impl KrakenSpot {
         let text = match result(response) {
             Ok(t) => t,
             Err(e) => {
-                let error =
+                let mut error =
                     super::trading::write_failure(response.status, response.body, e.clone());
                 // An ambiguous write response cannot prove a signature refusal.
                 // Reads retain their bounded signature retry policy.
@@ -746,6 +753,29 @@ impl KrakenSpot {
                     && response.status < 500
                     && (response.status != 429 || !is_trade)
                     && (!is_trade || error.outcome == Some(safe_cex_engine::Outcome::Rejected));
+                if !is_trade && definitive {
+                    if e.contains("EAPI:Invalid key")
+                        || e.contains("EAPI:Invalid signature")
+                        || e.contains("EAPI:Invalid nonce")
+                    {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
+                    } else if e.contains("EGeneral:Permission denied") {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthPermission);
+                    }
+                }
+                if !is_trade && error.kind == Some(safe_cex_engine::ErrorKind::AuthPermission) {
+                    let permission = match &request.kind {
+                        Kind::Balance { .. } => "Funds permissions - Query",
+                        Kind::Orders { .. } => "Orders and trades - Query open orders & trades",
+                        Kind::Token { .. } => "WebSocket interface - On",
+                        Kind::Trade(_) => unreachable!("read permission guidance"),
+                    };
+                    let path = request.path;
+                    error.message = format!(
+                        "{}; {path} requires Kraken API permission: {permission}",
+                        error.message
+                    );
+                }
                 let signature_refused = definitive
                     && if is_trade {
                         error.venue_code.as_deref() == Some("EAPI:Invalid signature")
@@ -772,11 +802,13 @@ impl KrakenSpot {
                         || (e.contains("EGeneral:Permission denied") && !is_trade)
                         || (signature_refused && request.signature_retries == 1));
                 if credential_refused {
-                    self.reject_auth(cx, &e);
-                    cx.startup_read_refused(
-                        &safe_cex_engine::VenueError::new(e.clone())
-                            .kind(safe_cex_engine::ErrorKind::AuthInvalid),
-                    );
+                    let auth_error = if is_trade {
+                        error.clone().kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                    } else {
+                        error.clone()
+                    };
+                    self.reject_auth(cx, auth_error.clone());
+                    cx.startup_read_refused(&auth_error);
                 }
                 // A documented code in a 200 proves nothing rested; other refusals still read.
                 if response.status < 300
@@ -885,7 +917,6 @@ impl KrakenSpot {
             return;
         }
         let Kind::Trade(_) = request.kind else {
-            let error = error.message.as_str();
             match request.kind {
                 Kind::Balance { revision } => {
                     self.account.balance_flight.remove(&revision);
@@ -904,7 +935,7 @@ impl KrakenSpot {
                 }
                 Kind::Trade(_) => unreachable!("trade failures return below"),
             }
-            cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+            cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
             return;
         };
         cx.notice(Level::Warn, code::ORDER_REJECTED, &error.message);
