@@ -7,6 +7,46 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 after the independent-write cleanup merge
+
+The maintainer requested a plain merge of master after #4127 (TEAL-362)
+landed its engine-owned independent cascade cleanup and Bitget reserve.
+Merge `fb4a40714a5e7ff3ba33f7676c0e82ddae37c863` has parents
+`8544f088e6166c5d6ce1ff23702cf138f9dcce92` and master
+`15391641549df17240eb2093a4981a66abffc809`, tree
+`e9d084763999a2c145fef52a5e10300dbb9bfa94`. Both cap-history entries were
+preserved; the caps conflict was resolved by the unchanged generator's
+`planWasmCaps` with both parent files, not by choosing numeric literals.
+Master's Bitget cap remains 3,125,248 bytes.
+
+Fresh canonical BingX, AsterDEX and combined builds ran on that actual merged
+tree, with build-input fingerprint
+`e96397de6e0c54114666edf3273ae62352a7e9a7cca3be4d0cdebf647ae53ed8`.
+Both optimized targets measured identically in each build:
+
+| module | measured B | SHA256 | generated cap B | reserve B |
+| --- | ---: | --- | ---: | ---: |
+| BingX | 2,525,239 | `057a1daa088c963c71704a69c1199e2b1109c0fb7fda1ac593b911b3e2a960d5` | 2,536,448 | 11,209 |
+| AsterDEX | 2,552,186 | `a95c9e8fa6ee22c2fbdaea8f5442b38a1edf31723dd0ca3952a32a66170262a0` | 2,563,072 | 10,886 |
+| combined | 19,119,611 | `72b1895e41f575989fabdebe3cbcaef706ac6107841602481a9eccd0a920eefe` | 19,130,368 | 10,757 |
+
+These are local canonical measurements, not CI seals. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated the
+ceilings from the retained modules, keeping the 10 KiB rounded reserve and
+never lowering a parent cap. Relative to master, this raises BingX by 15 KiB,
+AsterDEX by 5 KiB and combined by 17 KiB. The bytes compose shipped BingX
+TP/SL identity, racing-fill fences and retained protection evidence (#4130)
+with independent sibling cleanup after failed leg cancellation (#4127),
+Bybit protective-amend refusal (#4131) and AsterDEX V3 clock recovery (#4132).
+Unknown writes are never retried.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and the canonical two `-Oz` passes per
+target were used, with one Cargo process at `-j2`. No runtime fix, optimizer
+setting, census or inventory allowance was added during this merge. Fresh
+exact-head independent CLEARs and executed successful family/combined gates
+remain required; earlier-head CLEARs are not carried through the conflict.
+
 ## 2026-12-07 — #4130 repairs the composed AsterDEX family ceiling
 
 Master's composition of #4132 V3 clock recovery with #4131 exceeded the
