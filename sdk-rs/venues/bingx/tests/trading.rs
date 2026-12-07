@@ -378,7 +378,10 @@ impl Harness {
                         .as_ref()
                         .and_then(|body| body["clientOrderId"].as_str())
                         .map(|id| OrderIdentityReceipt {
-                            symbol: "BTCUSDT".into(),
+                            symbol: body.as_ref().unwrap()["symbol"]
+                                .as_str()
+                                .unwrap()
+                                .replace('-', ""),
                             kind: OrderIdentityKind::ClientOrderId,
                             identity: id.into(),
                         })

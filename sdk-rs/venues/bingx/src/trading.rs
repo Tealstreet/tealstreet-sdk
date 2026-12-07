@@ -1779,8 +1779,11 @@ impl Trading {
             }
         }
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
-            self.links
-                .remember(id, request.params.text_value("clientOrderId"));
+            self.links.remember_on(
+                id,
+                request.params.text_value("clientOrderId"),
+                request.params.text_value("symbol"),
+            );
             if run.job.replaces_cancelled.is_some()
                 && let Some(guard) = &run.job.guard
             {

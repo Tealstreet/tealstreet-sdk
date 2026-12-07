@@ -4409,7 +4409,7 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     }]}}).to_string();
     let mut h = Harness::ready_with_orders(&orders);
     let state = h.engine.venue().export_venue_state().unwrap();
-    assert_eq!(state[0], 5);
+    assert_eq!(state[0], 6);
     assert!(String::from_utf8_lossy(&state).contains("8389765519993909001"));
     let mut source = safe_cex_engine::Store::default();
     source.set_markets(h.engine.store().markets().to_vec());

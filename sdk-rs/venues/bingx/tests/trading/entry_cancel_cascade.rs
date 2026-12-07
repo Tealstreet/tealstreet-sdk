@@ -1396,6 +1396,59 @@ fn review_pending_overflow_blocks_even_a_retained_native_leg_after_handoff() {
 }
 
 #[test]
+fn retired_pending_placements_only_warn_on_their_symbol_after_handoff() {
+    for (symbol, legacy, warns) in [
+        ("ETHUSDT", false, false),
+        ("BTCUSDT", false, true),
+        ("ETHUSDT", true, true),
+    ] {
+        let mut source = Harness::new(None);
+        let mut placed_market = market();
+        placed_market.id = symbol.replace("USDT", "-USDT");
+        placed_market.symbol = symbol.into();
+        source.engine.store_mut().set_markets(vec![placed_market]);
+        source.place(vec![PlaceOrderOpts {
+            symbol: symbol.into(),
+            stop_loss: Some(90.0),
+            ..opts()
+        }]);
+        source.reply(r#"{"code":0,"data":{"orderId":800}}"#);
+        source.failed();
+        assert!(source.requests.is_empty());
+        let mut state = source.engine.venue().trading.export_venue_state(true);
+        if legacy {
+            state[0] = 5;
+        }
+        let entry = Order {
+            client_order_id: None,
+            ..order()
+        };
+        let mut store = safe_cex_engine::Store::default();
+        store.set_orders(vec![entry.clone()]);
+        let mut trading = Trading::default();
+        assert!(trading.apply_venue_state(&state, &store));
+        let mut h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, trading);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0", SETTLED)
+                .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+        ));
+        assert_open_orders_read(&h);
+        h.reply(&open_orders(&[]));
+        assert!(h.requests.is_empty());
+        assert_eq!(
+            h.done[0].is_err(),
+            warns,
+            "symbol={symbol} legacy={legacy}: {:?}",
+            h.done
+        );
+        if warns {
+            assert!(failure(&h).contains("may still be open"));
+        }
+    }
+}
+
+#[test]
 fn review_pending_survives_an_omitted_later_frame() {
     pending_handoff(true);
 }
@@ -1424,6 +1477,13 @@ fn review_sent_pending_leg_survives_retirement_before_handoff() {
         "only the sent SL, not the unsent TP: {links}"
     );
     assert!(pending[0].as_str().unwrap().ends_with('s'));
+    assert!(
+        links["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scope| scope[0] == pending[0] && scope[1] == "BTCUSDT")
+    );
     let entry = Order {
         client_order_id: None,
         ..order()
@@ -1974,6 +2034,15 @@ fn a_leg_this_client_is_still_placing_is_named() {
 /// cancelling the entry cancels the moved leg.
 #[test]
 fn a_moved_leg_is_followed_to_its_replacement() {
+    moved_leg_handoff(false);
+}
+
+#[test]
+fn a_moved_leg_supersedes_the_imported_predecessor_after_handoff() {
+    moved_leg_handoff(true);
+}
+
+fn moved_leg_handoff(handoff: bool) {
     let mut leg = order();
     leg.kind = OrderType::StopLoss;
     leg.side = OrderSide::Sell;
@@ -1994,6 +2063,12 @@ fn a_moved_leg_is_followed_to_its_replacement() {
     h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 
+    let mut receiver = Trading::default();
+    assert!(receiver.apply_venue_state(
+        &h.engine.venue().trading.export_venue_state(true),
+        h.engine.store()
+    ));
+
     // The stop-loss moves; a position on its side lets the move through.
     h.engine.store_mut().set_positions(vec![position()]);
     h.command(Command::AmendOrder {
@@ -2002,6 +2077,12 @@ fn a_moved_leg_is_followed_to_its_replacement() {
         price: Some(91.0),
         amount: None,
     });
+    if handoff {
+        assert!(receiver.apply_venue_state(
+            &h.engine.venue().trading.export_venue_state(true),
+            h.engine.store()
+        ));
+    }
     assert!(
         url(&h).contains(&format!("orderId={ENTRY}")),
         "{:?}",
@@ -2016,6 +2097,14 @@ fn a_moved_leg_is_followed_to_its_replacement() {
         client_order_id: Some(client.clone()),
         ..order()
     }]);
+    if handoff {
+        let state = h.engine.venue().trading.export_venue_state(true);
+        let entry = h.engine.store().order("800").unwrap().clone();
+        assert!(receiver.apply_venue_state(&state, h.engine.store()));
+        let mut next = Trading::default();
+        assert!(next.apply_venue_state(&receiver.export_venue_state(true), h.engine.store()));
+        h = Harness::with_trading(Some((entry, "LIMIT")), "NEW", None, None, next);
+    }
     h.command(Command::CancelOrders {
         command: 3,
         ids: vec!["800".into()],
@@ -2036,7 +2125,7 @@ fn a_moved_leg_is_followed_to_its_replacement() {
     assert!(url(&h).contains("orderId=5"), "{}", url(&h));
     h.reply(&leg_cancelled(5));
     assert!(h.requests.is_empty(), "{:?}", h.requests);
-    assert!(h.done[2].is_ok(), "{:?}", h.done);
+    assert!(h.done.last().unwrap().is_ok(), "{:?}", h.done);
 }
 
 /// A stop-loss order `ENTRY` (seeded, reconciled TRIGGER_MARKET) moving under a
