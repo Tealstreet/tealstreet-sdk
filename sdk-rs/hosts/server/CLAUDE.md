@@ -93,6 +93,14 @@ there, never error text to the fingerprint. Only `proxy_auth` is an error level.
 
 ## Router lease-fence diagnostics
 
+Authenticated lease heartbeats reserve one fresh renewal per active user every
+ten monotonic seconds. Extra heartbeats have per-user and shared budgets; see
+`DESIGN.md` under Router ownership lease and self-fencing. Keep budget state in
+the bounded lease records, and never let shared exhaustion spend a reservation.
+Validate a whole batch before admission; mixed batches retain independently
+admitted users and exact `accepted`/`untracked` counts. Epoch, expiry, generation,
+grace and boot-bound ACK rules remain unchanged.
+
 Router lease fences snapshot `Running::jobs()` before disposal. The journal
 includes `running_jobs`, `paused_jobs` and `pending_work`. Only a positive running
 algo count logs error and sends `router_lease.fenced` to Sentry with the fixed
