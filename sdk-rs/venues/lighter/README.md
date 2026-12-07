@@ -21,11 +21,20 @@ Acknowledged group legs remain uncertain until individually observed, including
 when a later write fails.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
-or stale proof triggers one unsigned exchangeStats preflight read under the
-initiating owner, bounded to 20 seconds with no retry. Only an accepted target
+or stale proof triggers one unsigned target-market orderBookDetails read under
+the initiating owner, bounded to 20 seconds with no retry. Only an accepted target
 market MARK row grants proof; Last, Index, frame arrival and delayed envelope
 completion cannot renew it. Every final send, including replacement, nonce
 retry and put-back, retains the same pure veto with no I/O inside it.
+
+The reference read consumes `order_book_details` with a native `market_id` and
+`mark_price`; `exchangeStats` has neither field and cannot grant MARK proof.
+See the official [OrderBookStats](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/order_book_stats.py)
+and [PerpsOrderBookDetail](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/perps_order_book_detail.py) models.
+An unavailable/failed/invalid/delayed public reference refuses before any write
+with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent` and refresh guidance.
+The shared warning contract applies only with no write effects; post-cancel
+loss or uncertainty remains unchanged.
 
 Frame state v2 adds the source's exact validated standalone native parameters;
 receivers validate them against the ingested order without importing any MARK
