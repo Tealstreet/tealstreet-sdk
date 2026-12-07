@@ -5181,9 +5181,8 @@ pub(crate) mod tests {
             std::future::poll_fn(|cx| std::task::Poll::Ready(stale.as_mut().poll(cx).is_pending()))
                 .await
         );
-        let fresh = registry
-            .obtain("u", &new, false, 8, None, Arc::new(|_| true))
-            .await;
+        let fresh = registry.obtain("u", &new, false, 8, None, Arc::new(|_| true));
+        let (fresh, stale) = tokio::join!(fresh, stale);
         let expected = prepare(&new, false, Some(SignerLink::new(8, Arc::new(|_| true))))
             .err()
             .unwrap();
@@ -5192,7 +5191,7 @@ pub(crate) mod tests {
             expected,
             "new settings reach ordinary preparation"
         );
-        let error = stale.await.err().expect("superseded init must be refused");
+        let error = stale.err().expect("superseded init must be refused");
         assert!(
             error.contains("superseded"),
             "older settings resumed after a newer init: {error}"
