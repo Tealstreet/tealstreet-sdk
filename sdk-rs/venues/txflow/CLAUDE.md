@@ -28,7 +28,9 @@ cancellation remains available because it does not infer quantity units.
 an algo naming its own lost order (TEAL-25). A missing row without that flag
 refuses the whole batch NotSent before signing or sending. Listed rows supply
 their stored asset; only an algo's rowless reference supplies its named asset.
-The venue's unknown-order response remains Rejected.
+The venue's unknown-order response is Rejected only before any batch effect.
+Cancels split at 200 IDs per write; if an earlier write succeeded, a later
+rejection clears the command outcome to None, so the whole batch is not Rejected.
 
 ## Public topic receipts
 
