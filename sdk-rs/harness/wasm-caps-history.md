@@ -7,6 +7,42 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — #4130 complete imports and separated pending overflow
+
+Final safety source `afe234b99097888a01827b4684aef052dc069b78`, tree
+`cc28f8cc2b2356892f7b9c8b4be207d734e7615f`, retains the prior plain merge
+of master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`. Fresh canonical
+web and Node builds measure BingX 2,528,363 bytes, SHA256
+`05356b7fea60ddf2041ba1d69842c1d12653fa31c7ade5a96f985d57f23de36c`,
+and combined 19,128,484 bytes, SHA256
+`b2c7a8480e28a0977dde998fdcf4862bc6eade6b6b295649c1cb95494337c36a`.
+The input fingerprint is
+`68547d8a6e28a6fbefe049d008519154f751e2b6522ec8cd15f7aeb98e5639d6`.
+These are retained local canonical measurements, not CI seals.
+
+The unchanged updater measures these modules and generates BingX 2,539,520
+bytes (11,157 reserve) and combined 19,139,584 bytes (11,100 reserve).
+Both increase by 2 KiB versus the preceding proposal below, or +18 KiB BingX
+and +22 KiB combined versus current master. AsterDEX 2,563,072 and Bitget
+3,125,248 remain unchanged. Both measured modules also fit the preceding caps;
+the generator restores the rounded 10 KiB reserve, without hand-editing caps.
+
+The additional shipped order-safety code resolves pending only after the full
+incoming placement set has merged, clears local pending only on genuinely new
+unambiguous native confirmation, and distinguishes lineage loss from pending
+overflow. Exact retained legs still cascade under lineage-only uncertainty;
+explicit pending or pending overflow never permits a leg DELETE. Global lost
+lineage remains conservative for aged restricted replacements with plain client
+IDs, while the chosen entry cancellation still proceeds with its Applied result.
+VENUE_STATE version 5 carries the overflow bit; versions 1–4 or missing evidence
+remain pending unknown. No new identities or supersession were introduced.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
 ## 2026-12-07 — #4130 bounded uncertainty after the master-only budget split
 
 The master-only reserve was split into #4135 and merged separately. This
