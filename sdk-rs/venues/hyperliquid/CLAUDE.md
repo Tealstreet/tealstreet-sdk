@@ -37,3 +37,5 @@ venue time at planning, preparation and final claim, preserving raw-time deadlin
 The request-context amend retry control supplies its own fresh quote and a sizing
 reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites out
 of the shared order seed so missing-evidence controls retain their meaning.
+Amend-read deadline controls likewise seed a fresh quote before submitting their
+short-lived intent, so quote admission does not mask the deadline assertions.
