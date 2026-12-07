@@ -444,9 +444,10 @@ impl Links {
         // Shared native IDs across clients cannot prove either relationship.
         if self.superseded.iter().any(|(old, new, known)| {
             known != client
-                && edges
-                    .iter()
-                    .any(|(a, b, _)| old == a || old == b || new == a || new == b)
+                && (next.contains_key(old.as_str())
+                    || destinations.contains(old.as_str())
+                    || next.contains_key(new.as_str())
+                    || destinations.contains(new.as_str()))
         }) {
             return None;
         }
@@ -454,14 +455,16 @@ impl Links {
     }
     /// The native ID a leg this client placed was given.
     fn native(&self, client: &str) -> Option<&str> {
-        if self.superseded.iter().any(|(_, _, known)| known == client) {
+        let predecessors: HashSet<_> = self
+            .superseded
+            .iter()
+            .filter(|(_, _, known)| known == client)
+            .map(|(old, _, _)| old.as_str())
+            .collect();
+        if !predecessors.is_empty() {
             let target = self.target(client)?;
             if self.placed.iter().any(|(id, known)| {
-                let member = id == target
-                    || self
-                        .superseded
-                        .iter()
-                        .any(|(old, _, link)| old == id && link == client);
+                let member = id == target || predecessors.contains(id.as_str());
                 member && known.as_deref() != Some(client)
                     || known.as_deref() == Some(client) && id != target
             }) {

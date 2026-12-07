@@ -320,6 +320,8 @@ At capacity, a resolved chain keeps its newest edge; replaying an older forgotte
 identity makes only that client's candidates ambiguous. This keeps repeated
 confirmed edits from exhausting proof capacity or disabling unrelated cleanup.
 Irreducible proof overflow retains the existing sticky pending-unknown fence.
+Proof membership uses sets per leg query, avoiding repeated full proof scans
+for each retained candidate during frame-state import.
 
 Pending leg provenance includes its normalized market, captured from the admitted
 placement even after a sent Unknown retires. Empty symbol probes and their overlap

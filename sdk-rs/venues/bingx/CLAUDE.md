@@ -33,3 +33,4 @@ the new authority. See README's VENUE_STATE contract (TEAL-374).
 Resolved proof chains compact at capacity, and proofs age with their retained
 or pending leg client. Routine confirmed moves must not exhaust global pending
 capacity; aged identity replay remains a per-client ambiguity.
+Proof membership uses per-query sets to avoid nested proof scans during import.
