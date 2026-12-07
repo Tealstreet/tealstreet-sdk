@@ -7,6 +7,33 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-07 — BingX indexed supersession queries
+
+Source `d8a96131ead0bce6f91eda6b27f2698e68bbc46d`, tree `bbf2d9612c99b5986018f023333d340f64236238`, includes master
+`1b03603f13d70921c69eee74f71f2a5c496b24b5`. Fresh canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `ce962d670dfe37b67ac5ccb60199af1a11730f1f42f3d8f28751aaafa5d6337f`.
+These are retained local measurements, not CI seals.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2551890 | 2563072 | 2563072 | 2563072 | 11182 |
+| combined | 19147447 | 19158016 | 19158016 | 19158016 | 10569 |
+
+- bingx web and Node SHA256: `cfce1c2cef40780214b1d097c3517c25f95ee78b1ec5bdbdc5371f20f3c5f679`.
+- combined web and Node SHA256: `62524d393f11aed82c51c7e44b42d8ab051808c208d295adaf9a1b9e9e221b3a`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions regenerate caps while preserving every existing floor and the
+10 KiB reserve. Native leg queries index predecessor membership once and
+reuse chain key/destination sets for shared-ID checks, removing nested proof
+scans during frame import without changing the refusal predicates. The
+optimized full-capacity correctness case measured 5.41 s before and 0.62 s
+after on the same native toolchain; these local observations are not CI
+performance seals or thresholds. Other family caps, build profiles, optimizer
+and generator remain unchanged.
+
 ## 2026-12-07 — BingX bounded proof retention on composed master
 
 Source `7ec87eaa2593e0de51d8df1ea10981448b72d0c3`, tree `21b0a1d936ae68d63d0cf85ad83d455dc861b580`, includes master
