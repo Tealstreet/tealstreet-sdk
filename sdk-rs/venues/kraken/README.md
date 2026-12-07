@@ -5,7 +5,9 @@
 `CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
 an algo naming its own lost order (TEAL-25). A missing row without that flag
 refuses the whole batch NotSent before enqueueing. The native request still
-cancels by txid alone and sends no pair; an unknown-order reply remains Rejected.
+cancels by txid alone and sends no pair. An unknown-order reply is Rejected
+before any batch effect; after an earlier cancel succeeds, a later failure
+reports Unknown with partial IDs.
 
 ## Futures hosted signing
 
