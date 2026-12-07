@@ -11,13 +11,8 @@ async fn assert_probe_deadline(delegated: bool) {
         Duration::from_secs(60),
     );
     registry.pacer = crate::pacing::Pacer::new(1, Duration::ZERO);
-    // Reserve starts without advancing the clock, leaving this proof paced
-    // beyond its deadline. No fixture request may reach an upstream venue.
-    for _ in 0..40 {
-        let reservation = registry.pacer.admit();
-        tokio::pin!(reservation);
-        let _ = std::future::poll_fn(|cx| Poll::Ready(reservation.as_mut().poll(cx))).await;
-    }
+    // Hold the global pacing boundary beyond this proof's existing deadline.
+    registry.pacer.defer_for_test(Duration::from_secs(40));
     let init = InitPayload {
         account_name: "paced-proof".into(),
         exchange_name: "bybit".into(),
@@ -108,4 +103,87 @@ async fn local_admission_deadline_never_expires_an_admitted_accounts_io_guard() 
         authority.check_admission().is_err(),
         "late account attachment must still refuse"
     );
+}
+
+#[tokio::test]
+async fn different_credentials_share_the_users_proof_concurrency_bound() {
+    let registry = Registry::new(
+        EngineThreads::start(1).unwrap(),
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+    );
+    let mut permits = Vec::new();
+    for index in 0..8 {
+        let init = InitPayload {
+            exchange_name: "bybit".into(),
+            key: format!("key-{index}"),
+            ..Default::default()
+        };
+        permits.push(registry.probe_permit("alice", &init).unwrap());
+    }
+    let init = InitPayload {
+        exchange_name: "bybit".into(),
+        key: "another-key".into(),
+        ..Default::default()
+    };
+    assert!(registry.probe_permit("alice", &init).is_err());
+    assert!(registry.probe_permit("bob", &init).is_ok());
+    drop(permits);
+    assert!(registry.probe_permit("alice", &init).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceled_proof_task_and_timeout_return_the_users_admission_place() {
+    for canceled in [true, false] {
+        let registry = Registry::new(
+            EngineThreads::start(1).unwrap(),
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+        );
+        registry.pacer.defer_for_test(Duration::from_secs(40));
+        let registry = Arc::new(registry);
+        let make = |key: &str| InitPayload {
+            exchange_name: "bybit".into(),
+            key: key.into(),
+            ..Default::default()
+        };
+        let mut held = Vec::new();
+        for index in 0..7 {
+            held.push(
+                registry
+                    .probe_permit("alice", &make(&format!("held-{index}")))
+                    .unwrap(),
+            );
+        }
+        let init = make("waiting");
+        let permit = registry.probe_permit("alice", &init).unwrap();
+        assert!(registry.probe_permit("alice", &make("next")).is_err());
+        let work = registry.clone();
+        let task = tokio::spawn(async move {
+            work.probe_join(
+                "alice",
+                &init,
+                Some(("synthetic-token".into(), now_ms() + 120_000)),
+                None,
+                Some(SignerLink::new(
+                    7,
+                    Arc::new(|_| panic!("no proof IO while paced")),
+                )),
+                7,
+                permit,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        if canceled {
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        } else {
+            tokio::time::advance(proof_timeout() + Duration::from_millis(2)).await;
+            assert!(task.await.unwrap().is_err());
+        }
+        assert!(registry.probe_permit("alice", &make("next")).is_ok());
+        assert!(registry.probe_permit("bob", &make("next")).is_ok());
+        drop(held);
+    }
 }

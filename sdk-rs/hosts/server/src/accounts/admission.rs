@@ -38,8 +38,10 @@ pub(crate) struct ProbePermit {
     pending: PendingInits,
     registry_name: String,
     reservation: Option<proof_queue::Reservation>,
+    fairness: Option<crate::admission_fairness::Permit>,
     strategy: ProofStrategy,
     instance_id: Option<String>,
+    replace_retained_account: Option<String>,
     pub(super) local_deadline: Option<tokio::time::Instant>,
     verified_socket: Option<u64>,
     pub(super) public_join: Option<PublicJoinProof>,
@@ -54,6 +56,7 @@ impl ProbePermit {
             || identity::registry_name(user, init).as_ref() != Ok(&self.registry_name)
             || self.fingerprint != admission_fingerprint(init)
             || self.instance_id != init.instance_id
+            || self.replace_retained_account != init.replace_retained_account
         {
             return Err(ProbeRefusal::INVALID);
         }
@@ -216,6 +219,10 @@ impl Registry {
         let registry_name =
             identity::registry_name(user, init).map_err(|_| ProbeRefusal::INVALID)?;
         let strategy = self.proof_strategy(user, init)?;
+        let fairness = self
+            .fairness
+            .reserve(user)
+            .map_err(|_| ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity))?;
         let (reservation, local_deadline) = match &strategy {
             ProofStrategy::PrivateStartup => (self.proof_queues.reserve(user, init)?, None),
             ProofStrategy::RegisteredSchnorr => (
@@ -260,8 +267,10 @@ impl Registry {
             pending: self.pending_inits.clone(),
             registry_name,
             reservation: Some(reservation),
+            fairness: Some(fairness),
             strategy,
             instance_id: init.instance_id.clone(),
+            replace_retained_account: init.replace_retained_account.clone(),
             local_deadline,
             verified_socket: None,
             public_join,
@@ -447,6 +456,7 @@ impl Registry {
             .local_deadline
             .unwrap_or_else(|| tokio::time::Instant::now() + proof_timeout());
         let work = async {
+            let fairness = permit.fairness.take().ok_or(ProbeRefusal::INVALID)?;
             let active = permit
                 .reservation
                 .take()
@@ -457,7 +467,7 @@ impl Registry {
             let projection = match &permit.strategy {
                 ProofStrategy::Local(projection) => Some(projection.clone()),
                 ProofStrategy::RegisteredSchnorr => {
-                    self.pacer.admit().await;
+                    fairness.admit(&self.pacer).await;
                     permit.check(user, init)?;
                     let projection =
                         lighter::resolve(self, user, init, token.clone(), link.clone(), &permit)
@@ -473,7 +483,7 @@ impl Registry {
             };
             if let Some(projection) = projection {
                 if matches!(permit.strategy, ProofStrategy::Local(_)) {
-                    self.pacer.admit().await;
+                    fairness.admit(&self.pacer).await;
                 }
                 permit.check(user, init)?;
                 return local_proof::verify(
@@ -547,7 +557,7 @@ impl Registry {
             let venue = init.exchange_name.clone();
             #[cfg(test)]
             let e2e_venue = self.e2e_venue.clone();
-            self.pacer.admit().await;
+            fairness.admit(&self.pacer).await;
             permit.check(user, init)?;
             let placed = self.threads.place(move |placement| {
                 tokio::task::spawn_local(async move {
@@ -664,6 +674,13 @@ impl Registry {
                         })
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
+                }
+                if let Some(reason) = crate::envelope::ResidentRefusal::from_message(&error) {
+                    return ProbeRefusal {
+                        resident_limit: Some(reason),
+                        transient: reason == crate::envelope::ResidentRefusal::Box,
+                        ..ProbeRefusal::INVALID
+                    };
                 }
                 // A bar met after the proof is the same answer as one met on arrival.
                 if error == crate::accounts::DELEGATED_RELEASED {

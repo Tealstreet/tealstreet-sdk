@@ -36,6 +36,9 @@ pub struct InitPayload {
     /// this account. Connection-local, like `release_delegated`.
     #[serde(default, skip_serializing)]
     pub claim_delegated: Option<bool>,
+    /// Explicitly replace this owner's disconnected resident after the new proof succeeds.
+    #[serde(default, skip_serializing)]
+    pub replace_retained_account: Option<String>,
     /// TEAL-206: this client dedupes roll notices by `noticeId`, so it hears a pending one on
     /// every join rather than once per user. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
@@ -786,6 +789,46 @@ pub struct InitRefusalMetadata {
     pub stage: Option<InitRefusalStage>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ResidentRefusal {
+    #[serde(rename = "delegated-user-limit")]
+    User,
+    #[serde(rename = "delegated-box-limit")]
+    Box,
+    #[serde(rename = "retained-replacement-unavailable")]
+    Replacement,
+}
+
+impl ResidentRefusal {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::User => {
+                "Your hosted account limit has been reached. Replace a disconnected account to add another"
+            }
+            Self::Box => "Hosted account capacity is full. Please try again shortly",
+            Self::Replacement => {
+                "The retained account is unavailable for replacement. Check that it is disconnected"
+            }
+        }
+    }
+
+    pub(crate) fn from_message(message: &str) -> Option<Self> {
+        [Self::User, Self::Box, Self::Replacement]
+            .into_iter()
+            .find(|reason| reason.message() == message)
+    }
+}
+
+pub(crate) fn init_resident_refused(name: &str, reason: ResidentRefusal) -> String {
+    envelope(
+        "msg",
+        json!({"op":"error", "accountName":name,
+        "data":[reason.message(), {"forceToast":true, "initRefused":true, "kind":"admission",
+        "reason":reason, "transient": reason == ResidentRefusal::Box, "outcome":"notSent", "attached":false}]}),
+    )
+}
+
 pub fn init_unverified(
     account_name: &str,
     transient: bool,
@@ -1274,5 +1317,49 @@ mod mode_state_tests {
             assert_eq!(fields["residentMode"], "cosigned");
             assert!(fields.get("actualMode").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod resident_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_refusals_are_typed_calm_and_do_not_claim_bad_credentials() {
+        for reason in [
+            ResidentRefusal::User,
+            ResidentRefusal::Box,
+            ResidentRefusal::Replacement,
+        ] {
+            let frame: Value =
+                serde_json::from_str(&init_resident_refused("account", reason)).unwrap();
+            let options = &frame["d"]["data"][1];
+            assert_eq!(options["kind"], "admission");
+            assert_eq!(options["reason"], serde_json::to_value(reason).unwrap());
+            assert_eq!(options["outcome"], "notSent");
+            assert_eq!(options["initRefused"], true);
+            assert_eq!(options["attached"], false);
+            assert!(options.get("actualMode").is_none());
+            assert!(options.get("error_kind").is_none());
+        }
+    }
+
+    #[test]
+    fn retained_replacement_is_connection_local_and_not_an_identity_setting() {
+        let init = InitPayload {
+            account_name: "new".into(),
+            exchange_name: "bybit".into(),
+            key: "synthetic-key".into(),
+            ..Default::default()
+        };
+        let mut replacement = init.clone();
+        replacement.replace_retained_account = Some("old".into());
+        assert_eq!(init.fingerprint(), replacement.fingerprint());
+        assert!(
+            serde_json::to_value(replacement)
+                .unwrap()
+                .get("replaceRetainedAccount")
+                .is_none()
+        );
     }
 }

@@ -118,6 +118,8 @@ impl Policy {
 }
 struct State {
     accepted: Option<(u64, u64)>,
+    prune_after_ms: u64,
+    prune_after: Instant,
     not_after: Option<u64>,
     deadline: Option<Instant>,
     generation: u64,
@@ -313,7 +315,7 @@ impl Users {
         if let Some(entry) = entries.get(user) {
             return Some(entry.clone());
         }
-        // Epoch high-water marks are never evicted while this process can accept assertions.
+        // Unexpired high-water marks and records used by sockets/accounts stay tracked.
         if entries.len() >= MAX_TRACKED_USERS {
             return None;
         }
@@ -321,6 +323,10 @@ impl Users {
             policy: self.policy.clone(),
             state: Mutex::new(State {
                 accepted: None,
+                prune_after_ms: (self.clock)()
+                    .saturating_add(self.config.lease_ms / 2 + CLOCK_SKEW_MS),
+                prune_after: Instant::now()
+                    + Duration::from_millis(self.config.lease_ms / 2 + CLOCK_SKEW_MS),
                 not_after: None,
                 deadline: None,
                 generation: 0,
@@ -333,20 +339,40 @@ impl Users {
         entries.insert(user.to_owned(), entry.clone());
         let tracked = entries.len();
         drop(entries);
-        // Entries only grow: each exact threshold is crossed once per process.
+        // Report a threshold crossing; reclamation makes later crossings possible.
         let crossing = [80, 95]
             .into_iter()
             .find(|percent| tracked == (MAX_TRACKED_USERS * percent).div_ceil(100));
         if let Some(percent) = crossing {
             warn(&format!(
-                "router lease inventory reached {percent}% capacity: tracked={tracked} capacity={MAX_TRACKED_USERS} remaining={}; drain/roll before exhaustion",
+                "router lease inventory reached {percent}% capacity: tracked={tracked} capacity={MAX_TRACKED_USERS} remaining={}; expired idle entries are reclaimed",
                 MAX_TRACKED_USERS - tracked,
             ));
         }
         Some(entry)
     }
     pub fn counts(&self, live_users: &HashSet<String>) -> Counts {
-        let entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|user, entry| {
+            if live_users.contains(user) || Arc::strong_count(entry) > 1 {
+                return true;
+            }
+            let _ = entry.status();
+            let state = entry.state.lock().unwrap();
+            if state.permit_issued
+                && state.accepted.is_some()
+                && state
+                    .retired_at
+                    .is_some_and(|at| at.elapsed() < crate::interruption::RETENTION)
+            {
+                return true;
+            }
+            // Both clocks must leave the assertion-validity horizon behind. A
+            // rollback must not let an older epoch become admissible after pruning.
+            !entry.expired(&state)
+                || (self.clock)() <= state.prune_after_ms
+                || Instant::now() <= state.prune_after
+        });
         let mut counts = Counts {
             tracked_users: entries.len(),
             ..Default::default()
@@ -437,6 +463,9 @@ impl Users {
                 state.retired_at = Some(Instant::now());
             }
             state.accepted = Some(incoming);
+            state.prune_after_ms = now.saturating_add(self.config.lease_ms / 2 + CLOCK_SKEW_MS);
+            state.prune_after =
+                Instant::now() + Duration::from_millis(self.config.lease_ms / 2 + CLOCK_SKEW_MS);
             state.not_after = Some(assertion.not_after);
             state.deadline =
                 Some(Instant::now() + Duration::from_millis(assertion.not_after - now));
@@ -497,6 +526,67 @@ mod tests {
             Some(11),
             "existing user after a new one was not renewed: {:?}",
             result.as_ref().map(|ack| ack.accepted)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pruning_preserves_assertion_horizon_and_restore_fences() {
+        let (users, now) = setup(true);
+        let at = now.load(Ordering::Relaxed);
+        users.accept(&beat(at, 1, 1)).unwrap();
+        advance(&now, 45_001).await;
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 1);
+        advance(&now, 5_000).await;
+        now.store(at, Ordering::Relaxed);
+        assert_eq!(
+            users.counts(&HashSet::new()).tracked_users,
+            1,
+            "wall rollback retains the high-water mark"
+        );
+        now.store(at + 50_001, Ordering::Relaxed);
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 0);
+
+        let at = now.load(Ordering::Relaxed);
+        users.accept(&beat(at, 2, 1)).unwrap();
+        let permit = users.get("u").unwrap().permit();
+        advance(&now, 50_001).await;
+        assert!(!permit.allowed());
+        drop(permit);
+        assert_eq!(
+            users.counts(&HashSet::new()).tracked_users,
+            1,
+            "the 24-hour restore fence is still needed"
+        );
+        advance(&now, crate::interruption::RETENTION.as_millis() as u64 + 1).await;
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_idle_inventory_is_reclaimed_but_activity_and_permits_remain() {
+        let (users, now) = setup(true);
+        let at = now.load(Ordering::Relaxed);
+        users.accept(&beat(at, 1, 1)).unwrap();
+        let permit = users.get("pending").unwrap().permit();
+        users.get("socket").unwrap();
+        users.get("resident").unwrap();
+        for index in 4..MAX_TRACKED_USERS {
+            users
+                .get_with_warning(&format!("idle-{index}"), |_| {})
+                .unwrap();
+        }
+        assert!(users.get("new").is_none());
+        advance(&now, 150_001).await;
+        let active = HashSet::from(["socket".to_owned(), "resident".to_owned()]);
+        assert_eq!(users.counts(&active).tracked_users, 3);
+        assert!(users.get("new").is_some());
+        assert!(!permit.allowed());
+        drop(permit);
+        advance(&now, 50_001).await;
+        assert_eq!(users.counts(&active).tracked_users, 2);
+        assert!(users.lookup("u").is_none());
+        assert!(
+            users.accept(&beat(at, 1, 1)).is_err(),
+            "old heartbeat stays expired"
         );
     }
 

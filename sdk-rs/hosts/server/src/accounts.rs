@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod proof_queue;
+mod resident_budget;
 mod retention;
 pub(crate) use admission::ProbePermit;
 pub(crate) mod identity;
@@ -1112,6 +1113,9 @@ struct InitAttempt<'a> {
     published: bool,
     /// Keep the reset registration alive through construction and publication.
     _probe: Option<ProbePermit>,
+    budget: &'a resident_budget::Budget,
+    resident_reservation: Option<resident_budget::Reservation<'a>>,
+    retired_resident: Option<Arc<Account>>,
 }
 
 impl InitAttempt<'_> {
@@ -1147,6 +1151,11 @@ impl InitAttempt<'_> {
         }
         if account.delegated().is_some() {
             self.check_delegated_bar()?;
+            if let Some(reservation) = &self.resident_reservation {
+                self.retired_resident = reservation.commit_replacement(&mut accounts)?;
+            } else {
+                self.budget.check(&accounts, &self.key, None)?;
+            }
             self.lift_delegated_bar();
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
@@ -1201,6 +1210,7 @@ pub struct Registry {
     accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
+    resident_budget: resident_budget::Budget,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1223,6 +1233,7 @@ pub struct Registry {
     algos_ended: Arc<tokio::sync::watch::Sender<u64>>,
     /// 5-10 account starts per second per egress IP, with jitter (DESIGN sizing).
     pacer: crate::pacing::Pacer,
+    fairness: crate::admission_fairness::Fairness,
     /// Why algos stopped while no browser was there to see it, one per
     /// (user, account), for that account's next init.
     notices: Notices,
@@ -1678,6 +1689,7 @@ impl Registry {
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
+            resident_budget: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -1694,6 +1706,7 @@ impl Registry {
             drain: tokio::sync::watch::channel(Drain::Off).0,
             algos_ended: Arc::new(tokio::sync::watch::channel(0).0),
             pacer: crate::pacing::Pacer::new(7, Duration::from_millis(60)),
+            fairness: Default::default(),
             notices: Arc::default(),
             presence: Arc::default(),
             repairs: Mutex::default(),
@@ -2033,6 +2046,9 @@ impl Registry {
             expires_at_ms,
             published: false,
             _probe: None,
+            budget: &self.resident_budget,
+            resident_reservation: None,
+            retired_resident: None,
         })
     }
 
@@ -2314,6 +2330,7 @@ impl Registry {
                                 return Err("Account is retiring; account not attached".into());
                             }
                             attempt.check_delegated_bar()?;
+                            self.resident_budget.check(&accounts, &attempt.key, None)?;
                             let upgraded =
                                 match (public, attempt.authority.proved_registration.as_deref()) {
                                     (Some(proof), _) => account
@@ -2375,6 +2392,14 @@ impl Registry {
                     );
                 }
             }
+        }
+        if delegated {
+            let accounts = self.accounts.lock().unwrap();
+            attempt.resident_reservation = Some(self.resident_budget.reserve(
+                &accounts,
+                key.clone(),
+                init.replace_retained_account.as_deref(),
+            )?);
         }
         let live = Live {
             outbox: outbox.clone(),
@@ -2443,6 +2468,14 @@ impl Registry {
                 return Err(error);
             }
         };
+        if let Some(retired) = attempt.retired_resident.take() {
+            self.dispose_for(
+                &retired,
+                Disposal::Replaced,
+                "retained account replaced by its owner",
+                None,
+            );
+        }
         if let Some(replaced) = replaced {
             // Only current settings can publish; identical inits may still race.
             // Its holders go too, so the losing socket stops calling a stopped account.
@@ -2527,7 +2560,8 @@ impl Registry {
         authority: &InitAuthority,
         setup: Option<DelegatedSetup>,
     ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), String> {
-        self.pacer.admit().await;
+        let admission = self.fairness.reserve(user)?;
+        admission.admit(&self.pacer).await;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(token.as_ref().map(|(_, expires)| *expires), now_ms())?;
         let venue = init.exchange_name.clone();
