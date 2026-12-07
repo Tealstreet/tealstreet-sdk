@@ -1393,6 +1393,11 @@ impl Venue for Grvt {
         if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
             && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
         {
+            if matches!(pending.job, Job::Account(account::Request::Login)) {
+                self.retire_login_session(cx);
+                self.account_login_unavailable(cx, Some(error));
+                return;
+            }
             if let Job::History(request) = pending.job {
                 self.history_rejected(cx, *request, error);
                 return;
@@ -1412,7 +1417,7 @@ impl Venue for Grvt {
             && self.signing.is_some()
         {
             self.retire_login_session(cx);
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         } else {
             self.on_request_failed(cx, pending, &error.message);
         }

@@ -1523,6 +1523,7 @@ impl Venue for Kucoin {
                 self.on_sign_error(cx, pending, error);
             }
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
+            Pending::Band(read) => self.protective_band_failed(cx, read, error),
             Pending::Protective(request) => self.protective_failed(cx, request, error),
             Pending::Identity { command, root } => self.identity_failed(cx, command, root, error),
             Pending::Account(request) => self.account_failed(cx, request, Some(&error)),
@@ -1543,7 +1544,7 @@ impl Venue for Kucoin {
     ) {
         match pending {
             Pending::Protective(request) => self.protective_failed(cx, request, error),
-            Pending::Band(read) => self.protective_band_failed(cx, read),
+            Pending::Band(read) => self.protective_band_failed(cx, read, error),
             other => self.on_request_failed(cx, other, &error.message),
         }
     }
@@ -1574,7 +1575,9 @@ impl Venue for Kucoin {
                 request,
                 safe_cex_engine::VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown),
             ),
-            Pending::Band(read) => self.protective_band_failed(cx, read),
+            Pending::Band(read) => {
+                self.protective_band_failed(cx, read, safe_cex_engine::VenueError::new(error))
+            }
             Pending::History(request) => self.history_response(cx, request, 0, error),
             Pending::Funding(request) => self.funding_response(cx, request, 0, error),
             Pending::Depth { symbol, generation } => {

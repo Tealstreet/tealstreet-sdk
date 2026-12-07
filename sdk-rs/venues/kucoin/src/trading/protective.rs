@@ -600,9 +600,21 @@ impl Kucoin {
         self.trading.protective.runs.insert(read.command, run);
         self.protective_ready(cx, &read.preflight);
     }
-    pub(crate) fn protective_band_failed(&mut self, cx: &mut Cx<'_, Pending>, read: BandRead) {
+    pub(crate) fn protective_band_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: BandRead,
+        error: VenueError,
+    ) {
         if self.band_run(&read).is_some() {
-            let _ = cx.fail_preflight(&read.preflight, not_sent(read.band.unreadable()));
+            let error = if error.kind == Some(ErrorKind::RateLimited)
+                && error.outcome == Some(Outcome::NotSent)
+            {
+                error
+            } else {
+                not_sent(read.band.unreadable())
+            };
+            let _ = cx.fail_preflight(&read.preflight, error);
         }
     }
     pub(crate) fn protective_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {

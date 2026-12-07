@@ -13,7 +13,7 @@ use safe_cex_engine::model::{
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
 use safe_cex_engine::store::Store;
-use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId, VenueError};
+use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId, Venue, VenueError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1439,7 +1439,7 @@ impl Grvt {
         };
         if refused.is_some() {
             self.retire_login_session(cx);
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     pub(crate) fn retire_login_session(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1454,7 +1454,7 @@ impl Grvt {
         if pending.attempts < 5 && !self.account.authentication_failed {
             self.send_login(cx, pending.body, pending.attempts + 1);
         } else {
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     /// Record the answered login before its continuation runs.
@@ -1515,7 +1515,11 @@ impl Grvt {
         self.account.waiting.push(pending);
         self.login(cx);
     }
-    pub(crate) fn account_login_unavailable(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn account_login_unavailable(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        refusal: Option<VenueError>,
+    ) {
         self.account.login_pending = false;
         if self.account.login_retry.is_none() {
             self.account.login_retry = Some(cx.set_timer(5_000.));
@@ -1523,9 +1527,15 @@ impl Grvt {
         cx.notice(
             Level::Warn,
             code::STREAM_UNAVAILABLE,
-            "GRVT login temporarily unavailable after network retries; retrying shortly",
+            "GRVT login is temporarily unavailable; retrying shortly",
         );
-        self.fail_waiting(cx);
+        if let Some(error) = refusal {
+            for pending in std::mem::take(&mut self.account.waiting) {
+                self.on_sign_error(cx, pending, error.clone());
+            }
+        } else {
+            self.fail_waiting(cx);
+        }
     }
     fn connect_private(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.authentication_failed
