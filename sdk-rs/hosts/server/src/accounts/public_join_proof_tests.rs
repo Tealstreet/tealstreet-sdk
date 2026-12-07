@@ -294,7 +294,7 @@ async fn a_completed_proof_cannot_rebuild_an_actor_removed_before_attachment() {
             let Err(error) = result else {
                 panic!("proof from the removed actor must not build a replacement");
             };
-            assert_eq!(error, "Account verification expired");
+            assert_eq!(error.message(), "Account verification expired");
             assert_eq!(registry.account_count(), 0);
             assert!(f.account.delegated().is_none());
             assert!(f.account.handle.disposal_cause().is_none());
@@ -532,7 +532,10 @@ async fn cold_delegated_registration(registered_scalar: u8, refuse: bool) {
                     let Err(error) = result else {
                         panic!("a rotated registration cannot publish a cold DELEGATED provider");
                     };
-                    assert_eq!(error, "Signer registration changed during verification");
+                    assert_eq!(
+                        error.message(),
+                        "Signer registration changed during verification"
+                    );
                     assert_eq!(testing::engine_count(&registry), 0);
                     let seen = observed.lock().unwrap();
                     assert_eq!(seen.reads, 1);

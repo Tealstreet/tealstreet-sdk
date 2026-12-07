@@ -56,6 +56,42 @@ enum DelegatedSetup {
     Resident(Arc<ResidentCopy>),
 }
 
+#[derive(Debug)]
+enum InitError {
+    Message(String),
+    RequestBudget,
+}
+impl From<String> for InitError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+impl From<&str> for InitError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+impl From<crate::admission::RegistrationError> for InitError {
+    fn from(error: crate::admission::RegistrationError) -> Self {
+        match error {
+            crate::admission::RegistrationError::RateLimited => Self::RequestBudget,
+            crate::admission::RegistrationError::Unavailable => {
+                Self::Message("Signer registration unavailable".into())
+            }
+        }
+    }
+}
+impl InitError {
+    fn message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::RequestBudget => safe_cex_native::HttpPrepareError::BudgetRefused
+                .message()
+                .into(),
+        }
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2067,6 +2103,7 @@ impl Registry {
     ) -> Result<Arc<Account>, String> {
         self.obtain_with_pair(user, init, public_only, holder, token, outbox, None, None)
             .await
+            .map_err(InitError::message)
     }
 
     /// Host-only entry point after handover verification. Never opens socket data.
@@ -2083,6 +2120,7 @@ impl Registry {
         pair.validate(init)?;
         self.obtain_with_pair(user, init, false, holder, token, outbox, Some(pair), None)
             .await
+            .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2132,6 +2170,7 @@ impl Registry {
             Some(account),
         )
         .await
+        .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2145,7 +2184,7 @@ impl Registry {
         outbox: Outbox,
         pair: Option<DelegatedPair>,
         proof: Option<ProbePermit>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         self.obtain_with_setup(
             user,
             init,
@@ -2172,7 +2211,7 @@ impl Registry {
         setup: Option<DelegatedSetup>,
         proof: Option<ProbePermit>,
         apply: Option<Arc<Account>>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         let expires_at_ms = token.as_ref().map(|(_, expires)| *expires);
         crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
         if self.stopping.load(Ordering::Relaxed) {
@@ -2189,13 +2228,13 @@ impl Registry {
             self.signing_mode_refusal_detail(user, init, public_only, delegated)
             && (!probed || !matches!(reason, SigningModeRefusalReason::ResidentModeConflict))
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         if public_only
             && let Some(refusal) =
                 self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         let fingerprint = if delegated {
             crate::delegated::fingerprint(init)
@@ -2385,7 +2424,7 @@ impl Registry {
                     && let Some(refusal) =
                         self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
                 {
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
                 if apply.is_none() {
                     self.dispose(
@@ -2428,7 +2467,7 @@ impl Registry {
             if let Some(link) = &account.link {
                 link.mark_unavailable();
             }
-            return Err(error);
+            return Err(error.into());
         }
         self.user_drains.track(
             user,
@@ -2467,7 +2506,7 @@ impl Registry {
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         if let Some(retired) = attempt.retired_resident.take() {
@@ -2502,7 +2541,7 @@ impl Registry {
         plan: &RoutingPlan,
         token: Option<(String, u64)>,
         authority: &InitAuthority,
-    ) -> Result<safe_cex_crypto::admission::PublicKey, String> {
+    ) -> Result<safe_cex_crypto::admission::PublicKey, InitError> {
         let account_index = init
             .application_id
             .as_deref()
@@ -2538,8 +2577,7 @@ impl Registry {
             index,
             allowed,
         )
-        .await
-        .map_err(|_| "Signer registration unavailable")?;
+        .await?;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(expiry, now_ms())?;
         if let Some(expected) = &authority.proved_registration
@@ -2562,7 +2600,7 @@ impl Registry {
         outbox: Outbox,
         authority: &InitAuthority,
         setup: Option<DelegatedSetup>,
-    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), String> {
+    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), InitError> {
         let admission = self.fairness.reserve(user)?;
         admission.admit(&self.pacer).await;
         authority.check_admission()?;

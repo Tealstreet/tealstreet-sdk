@@ -663,6 +663,12 @@ impl Registry {
         self.obtain_with_pair(user, init, false, holder, token, outbox, pair, Some(proof))
             .await
             .map_err(|error| {
+                let error = match error {
+                    InitError::RequestBudget => {
+                        return crate::admission::RegistrationError::RateLimited.probe_refusal();
+                    }
+                    InitError::Message(message) => message,
+                };
                 if error == settings::VERIFIED_SETTINGS_DIFFER {
                     let conflict = self
                         .accounts

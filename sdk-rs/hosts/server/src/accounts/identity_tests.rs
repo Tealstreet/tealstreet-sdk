@@ -9,6 +9,50 @@ fn init() -> InitPayload {
     }
 }
 
+#[tokio::test]
+async fn lighter_final_construction_budget_refusal_stays_typed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let init = InitPayload {
+                exchange_name: "lighter".into(),
+                application_id: Some("42".into()),
+                api_key_index: Some("1".into()),
+                signing_mode: Some("cosigned".into()),
+                ..init()
+            };
+            let proof = registry
+                .probe_permit("u", &init)
+                .unwrap()
+                .verified_fixture(7);
+            let budget = registry.venue_budget.admission("u", "lighter", true);
+            for _ in 0..crate::venue_budget::STARTUP_BURST {
+                assert!(budget(
+                    safe_cex_engine::request_budget::RequestClass::Read,
+                    true
+                ));
+            }
+            let Err(refusal) = registry
+                .obtain_probed_join("u", &init, 7, None, Arc::new(|_| true), None, proof)
+                .await
+            else {
+                panic!("exhausted final lookup must refuse construction")
+            };
+            assert!(refusal.transient);
+            assert_eq!(
+                refusal.error_kind,
+                Some(safe_cex_engine::ErrorKind::RateLimited)
+            );
+            assert_eq!(registry.account_count(), 0);
+            let other = registry.venue_budget.admission("other", "lighter", true);
+            assert!(other(
+                safe_cex_engine::request_budget::RequestClass::Read,
+                true
+            ));
+        })
+        .await;
+}
+
 #[test]
 fn bybit_settings_fingerprint_excludes_primary_credentials() {
     let first = init();
