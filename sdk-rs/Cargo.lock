@@ -4100,6 +4100,7 @@ name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
  "safe-cex-position-math",
+ "safe-cex-scxf-native",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4224,6 +4225,10 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
 ]
+
+[[package]]
+name = "safe-cex-scxf-native"
+version = "0.1.0"
 
 [[package]]
 name = "safe-cex-store-frames"
