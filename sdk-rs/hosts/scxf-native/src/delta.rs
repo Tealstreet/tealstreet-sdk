@@ -51,6 +51,11 @@ pub fn rebuild(
             return Err(Refused);
         }
         out.extend_from_slice(body);
+    } else if let Some(held) = held.filter(|held| held.version == version) {
+        // The same patch decoded again (one frame, two readers) is what it gave before.
+        out.clear();
+        out.extend_from_slice(&held.payload);
+        return Ok(version);
     } else {
         let held = held.filter(|held| held.version == base).ok_or(Refused)?;
         let old = value_of(&held.payload).ok_or(Refused)?;
@@ -179,7 +184,10 @@ fn js_positions(keys: &[&[u8]]) -> Vec<usize> {
 
 /// A container's children as written: `(key, value bytes)`. Keys are a
 /// record's keys or a keyed row's `id`; index arrays have none.
-fn children(old: &[u8], shape: u8) -> Result<Vec<(&[u8], &[u8])>, Refused> {
+/// A child's key and its bytes as written.
+type Child<'a> = (&'a [u8], &'a [u8]);
+
+fn children(old: &[u8], shape: u8) -> Result<Vec<Child<'_>>, Refused> {
     let mut at = 0;
     let tag = take(old, &mut at, 1)?[0];
     if tag != if shape == 0 { 7 } else { 6 } {
@@ -188,7 +196,11 @@ fn children(old: &[u8], shape: u8) -> Result<Vec<(&[u8], &[u8])>, Refused> {
     let n = count(old, &mut at)?;
     let mut out = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        let key = if tag == 7 { text(old, &mut at)? } else { &[][..] };
+        let key = if tag == 7 {
+            text(old, &mut at)?
+        } else {
+            &[][..]
+        };
         let start = at;
         skip(old, &mut at, 1)?;
         let value = &old[start..at];
@@ -220,6 +232,9 @@ fn row_id(row: &[u8]) -> Option<&[u8]> {
     }
     None
 }
+
+/// An output child: its key, and an entry index or its unchanged old bytes.
+type Output<'a> = (&'a [u8], Result<usize, &'a [u8]>);
 
 enum Entry {
     /// A range of the patch.
@@ -326,12 +341,16 @@ fn apply(
         deleted[child] = true;
     }
     let kept = old.len() - deleted.iter().filter(|deleted| **deleted).count();
-    let old_item = |child: usize| (old[child].0, replaced[child].ok_or(old[child].1));
+    let old_item = |child: usize| -> Output { (old[child].0, replaced[child].ok_or(old[child].1)) };
     // Each output child: its key and an entry index, or its unchanged old bytes.
-    let mut order: Vec<(&[u8], Result<usize, &[u8]>)> = Vec::with_capacity(kept + added.len());
+    let mut order: Vec<Output> = Vec::with_capacity(kept + added.len());
     match varint(patch, at)? {
         0 => {
-            order.extend((0..old.len()).filter(|&child| !deleted[child]).map(old_item));
+            order.extend(
+                (0..old.len())
+                    .filter(|&child| !deleted[child])
+                    .map(old_item),
+            );
             order.extend(added.iter().map(|&(entry, key)| (key, Ok(entry))));
         }
         declared => {
@@ -362,7 +381,11 @@ fn apply(
         }
     }
     out.push(if shape == 0 { 7 } else { 6 });
-    out.extend_from_slice(&u32::try_from(order.len()).map_err(|_| Refused)?.to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(order.len())
+            .map_err(|_| Refused)?
+            .to_le_bytes(),
+    );
     for (key, source) in order {
         if shape == 0 {
             out.extend_from_slice(&(key.len() as u32).to_le_bytes());

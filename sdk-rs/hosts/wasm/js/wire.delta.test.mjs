@@ -147,3 +147,13 @@ test('malformed patches refuse and forget only their kind', () => {
   const patch = [8, 0, 2, 2, ...tagged(5), 3, ...text('c').slice(4), ...tagged(6), 0, 0];
   assert.deepEqual(state.read(deltaFrame(SECTION.DISPLAYED_MARGIN, 1, 2, patch), SECTION.DISPLAYED_MARGIN), { 10: 2, b: 5, c: 6 });
 });
+
+test('reading the same patched frame again gives the same table', () => {
+  const [first, second] = corpus();
+  const state = new NativeSectionState();
+  new Frame(first.delta).ordersRisk(state);
+  const frame = new Frame(second.delta);
+  const once = frame.ordersRisk(state);
+  assert.equal(new Frame(second.delta).ordersRisk(state), once);
+  assert.deepEqual(once, new Frame(second.full).ordersRisk());
+});

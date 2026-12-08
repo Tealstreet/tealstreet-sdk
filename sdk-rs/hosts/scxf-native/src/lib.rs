@@ -135,7 +135,10 @@ impl Session {
     /// The revision-1 payload a kind's revision-2 patches now apply to.
     pub fn held(&self, kind: u16) -> Option<&[u8]> {
         let slot = kind.checked_sub(FIRST_KIND)? as usize;
-        self.held.get(slot)?.as_ref().map(|held| held.payload.as_slice())
+        self.held
+            .get(slot)?
+            .as_ref()
+            .map(|held| held.payload.as_slice())
     }
 
     /// Forgets every held section, as a client does on a snapshot.

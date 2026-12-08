@@ -142,7 +142,9 @@ impl SectionDeltas {
 }
 
 fn revision_at(frame: &[u8], header: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(frame.get(header + 2..header + 4)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        frame.get(header + 2..header + 4)?.try_into().ok()?,
+    ))
 }
 
 /// The tagged value of a revision-one payload.
@@ -421,9 +423,7 @@ mod tests {
     #[test]
     fn the_first_section_is_whole_and_later_ones_patch_only_changed_rows() {
         let mut deltas = SectionDeltas::new();
-        let rows = |pnl: f64| {
-            json!([{"id":"a","pnl":pnl,"symbol":"BTCUSDT"},{"id":"b","pnl":1.0,"symbol":"ETHUSDT"}])
-        };
+        let rows = |pnl: f64| json!([{"id":"a","pnl":pnl,"symbol":"BTCUSDT"},{"id":"b","pnl":1.0,"symbol":"ETHUSDT"}]);
         let first = deltas.section(30, &encode(&rows(0.5)), 0.0);
         let full = encode(&rows(0.5));
         assert_eq!(header(&first).1, 0);

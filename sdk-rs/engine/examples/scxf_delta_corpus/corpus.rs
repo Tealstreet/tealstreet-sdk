@@ -97,23 +97,47 @@ pub fn corpus(load: Load, speed: usize, frames: usize) -> Corpus {
         }
         let mut frame = empty(time);
         let mut section = |kind: Section, value: &Value| append(&mut frame, kind, &encode(value));
-        if n % 50 == 0 {
+        if n.is_multiple_of(50) {
             section(
                 Section::SocketHealth,
-                &json!({"publicHealthy": true, "privateHealthy": n % 100 == 0, "publicInitialized": true, "privateInitialized": true}),
+                &json!({"publicHealthy": true, "privateHealthy": n.is_multiple_of(100), "publicInitialized": true, "privateInitialized": true}),
             );
         }
-        section(Section::ActiveChasers, &Value::Array(chasers.iter().map(|&(id, attempts)| chaser(id, attempts, &prices)).collect()));
+        section(
+            Section::ActiveChasers,
+            &Value::Array(
+                chasers
+                    .iter()
+                    .map(|&(id, attempts)| chaser(id, attempts, &prices))
+                    .collect(),
+            ),
+        );
         section(Section::ActiveTwaps, &twaps(load, n, time));
         // A BTreeMap by order id, as the host writes it: new ids land mid-table.
         let mut risk: Vec<(String, Value)> = orders
             .iter()
-            .map(|&(id, symbol, ratio)| (format!("perf-order-{id}"), risk_row(ratio, prices[symbol], n)))
+            .map(|&(id, symbol, ratio)| {
+                (
+                    format!("perf-order-{id}"),
+                    risk_row(ratio, prices[symbol], n),
+                )
+            })
             .collect();
         risk.sort_by(|a, b| a.0.cmp(&b.0));
-        section(Section::OrdersRisk, &Value::Object(risk.into_iter().collect::<Map<_, _>>()));
-        let mut rows: Vec<Value> = positions.iter().map(|&id| position(id, &prices, time, n)).collect();
-        rows.sort_by(|a, b| b["unrealizedPnl"].as_f64().partial_cmp(&a["unrealizedPnl"].as_f64()).unwrap());
+        section(
+            Section::OrdersRisk,
+            &Value::Object(risk.into_iter().collect::<Map<_, _>>()),
+        );
+        let mut rows: Vec<Value> = positions
+            .iter()
+            .map(|&id| position(id, &prices, time, n))
+            .collect();
+        rows.sort_by(|a, b| {
+            b["unrealizedPnl"]
+                .as_f64()
+                .partial_cmp(&a["unrealizedPnl"].as_f64())
+                .unwrap()
+        });
         section(Section::DisplayedPositions, &Value::Array(rows));
         let exposure = prices.iter().sum::<f64>();
         section(
@@ -122,7 +146,11 @@ pub fn corpus(load: Load, speed: usize, frames: usize) -> Corpus {
         );
         section(
             Section::BalanceInfo,
-            &if n % 90 == 89 { Value::Null } else { json!({"equity": 1000.0 + exposure, "currency": "USDT"}) },
+            &if n % 90 == 89 {
+                Value::Null
+            } else {
+                json!({"equity": 1000.0 + exposure, "currency": "USDT"})
+            },
         );
         let mut owners: Vec<(String, Value)> = Vec::new();
         for (index, &(id, attempts)) in chasers.iter().enumerate() {
@@ -134,7 +162,10 @@ pub fn corpus(load: Load, speed: usize, frames: usize) -> Corpus {
         }
         owners.sort_by(|a, b| a.0.cmp(&b.0));
         owners.dedup_by(|a, b| a.0 == b.0);
-        section(Section::ManagedOrders, &Value::Object(owners.into_iter().collect::<Map<_, _>>()));
+        section(
+            Section::ManagedOrders,
+            &Value::Object(owners.into_iter().collect::<Map<_, _>>()),
+        );
         let delta = deltas.rewrite(&frame).expect("native sections");
         out.full.push(frame);
         out.delta.push(delta);
@@ -189,7 +220,9 @@ fn twaps(load: Load, n: usize, time: f64) -> Value {
 /// An order's risk legs: an array without ids, so it patches by index.
 fn risk_row(ratio: f64, price: f64, n: usize) -> Value {
     let level = price * ratio;
-    let mut legs = vec![json!({"orderPnl": (level - price) * 0.001, "positionSize": 0.01, "fee": level * 0.000001, "isLookingLikeAFullStop": false})];
+    let mut legs = vec![
+        json!({"orderPnl": (level - price) * 0.001, "positionSize": 0.01, "fee": level * 0.000001, "isLookingLikeAFullStop": false}),
+    ];
     if n % 20 < 10 && ratio > 1.05 {
         legs.push(json!({"orderPnl": (level - price) * 0.002, "positionSize": 0.02, "fee": level * 0.000002, "isLookingLikeAFullStop": true}));
     }
@@ -212,12 +245,12 @@ fn position(id: usize, prices: &[f64], time: f64, n: usize) -> Value {
         "leverage": 10,
         "marginType": "cross",
         "marginSize": prices[symbol] * 0.001,
-        "liquidationPrice": if n % 30 == 0 { Value::Null } else { json!(entry * 0.5) },
+        "liquidationPrice": if n.is_multiple_of(30) { Value::Null } else { json!(entry * 0.5) },
         "lastUpdate": time,
         "account": ACCOUNT,
         "exchangeName": "bybit",
         "hasFullStop": true,
-        "hasFullTP": id % 3 == 0,
+        "hasFullTP": id.is_multiple_of(3),
         "hasActiveChaser": true,
         "hasActiveTWAP": true,
     })

@@ -17,5 +17,8 @@ fn main() {
     let corpus = corpus::corpus(load, speed, frames);
     let bytes = corpus::write(&corpus);
     std::fs::write(out, &bytes).expect("write corpus");
-    println!("wrote {frames} frames at {speed}x ({} bytes) to {out}", bytes.len());
+    println!(
+        "wrote {frames} frames at {speed}x ({} bytes) to {out}",
+        bytes.len()
+    );
 }

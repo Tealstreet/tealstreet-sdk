@@ -36,15 +36,32 @@ fn patches_rebuild_every_full_table_byte_for_byte() {
             let expected = whole.decode(full).unwrap().to_vec();
             assert_eq!(results.len(), expected.len(), "{speed}x frame {n}");
             for (result, expected) in results.iter().zip(&expected) {
-                assert_eq!(result.status, Status::Decoded as u8, "{speed}x frame {n} kind {}", result.kind);
-                assert_eq!(json(&session, result), json(&whole, expected), "{speed}x frame {n} kind {}", result.kind);
+                assert_eq!(
+                    result.status,
+                    Status::Decoded as u8,
+                    "{speed}x frame {n} kind {}",
+                    result.kind
+                );
+                assert_eq!(
+                    json(&session, result),
+                    json(&whole, expected),
+                    "{speed}x frame {n} kind {}",
+                    result.kind
+                );
             }
             for (kind, payload) in native(full) {
-                assert_eq!(session.held(kind), Some(payload), "{speed}x frame {n} kind {kind} bytes");
+                assert_eq!(
+                    session.held(kind),
+                    Some(payload),
+                    "{speed}x frame {n} kind {kind} bytes"
+                );
             }
         }
         assert!(patched > 1000, "{speed}x patched {patched} sections");
-        assert!(delta_bytes * 2 < full_bytes, "{speed}x: {delta_bytes} of {full_bytes} bytes");
+        assert!(
+            delta_bytes * 2 < full_bytes,
+            "{speed}x: {delta_bytes} of {full_bytes} bytes"
+        );
     }
 }
 
@@ -53,16 +70,29 @@ fn a_gap_refuses_every_patch_until_a_whole_section() {
     let corpus = corpus::corpus(corpus::TORTURE, 5, 40);
     let mut session = Session::new();
     for delta in &corpus.delta[..10] {
-        assert!(session.decode(delta).unwrap().iter().all(|r| r.status == Status::Decoded as u8));
+        assert!(
+            session
+                .decode(delta)
+                .unwrap()
+                .iter()
+                .all(|r| r.status == Status::Decoded as u8)
+        );
     }
     // Frame 10 never arrives: every patched section after it is refused, and
     // stays refused, rather than applied to the wrong table.
     for delta in &corpus.delta[11..14] {
         let results = session.decode(delta).unwrap().to_vec();
         for result in results {
-            let (_, payload) = sections(delta).find(|(kind, _)| *kind == result.kind).unwrap();
+            let (_, payload) = sections(delta)
+                .find(|(kind, _)| *kind == result.kind)
+                .unwrap();
             let whole = u32::from_le_bytes(payload[4..8].try_into().unwrap()) == 0;
-            assert_eq!(result.status == Status::Decoded as u8, whole, "kind {}", result.kind);
+            assert_eq!(
+                result.status == Status::Decoded as u8,
+                whole,
+                "kind {}",
+                result.kind
+            );
         }
     }
     // The snapshot: a new connection baseline starts with whole sections.
@@ -71,7 +101,10 @@ fn a_gap_refuses_every_patch_until_a_whole_section() {
     for (n, full) in corpus.full[14..].iter().enumerate() {
         let delta = deltas.rewrite(full).unwrap();
         let results = session.decode(&delta).unwrap().to_vec();
-        assert!(results.iter().all(|r| r.status == Status::Decoded as u8), "frame {n}");
+        assert!(
+            results.iter().all(|r| r.status == Status::Decoded as u8),
+            "frame {n}"
+        );
         for (kind, payload) in native(full) {
             assert_eq!(session.held(kind), Some(payload));
         }
@@ -102,7 +135,12 @@ fn malformed_patches_refuse_without_touching_other_kinds() {
     bad[offset + 12..offset + 16].copy_from_slice(&77u32.to_le_bytes());
     let results = session.decode(&bad).unwrap().to_vec();
     for result in &results {
-        assert_eq!(result.status == Status::Error as u8, result.kind == kind, "kind {}", result.kind);
+        assert_eq!(
+            result.status == Status::Error as u8,
+            result.kind == kind,
+            "kind {}",
+            result.kind
+        );
     }
     assert!(session.held(kind).is_none());
 }
@@ -118,18 +156,28 @@ fn the_committed_cross_decoder_fixture_is_current() {
 }
 
 #[test]
-#[ignore]
-fn print_section_sizes() {
-    for speed in [1, 5, 10] {
-        let corpus = corpus::corpus(corpus::TORTURE, speed, 200);
-        let mut totals = std::collections::BTreeMap::new();
-        for (full, delta) in corpus.full.iter().zip(&corpus.delta).skip(1) {
-            for ((kind, f), (_, d)) in sections(full).zip(sections(delta)) {
-                let e = totals.entry(kind).or_insert((0, 0));
-                e.0 += f.len();
-                e.1 += d.len();
-            }
-        }
-        println!("{speed}x {totals:?}");
-    }
+fn decoding_the_same_patched_frame_again_gives_the_same_text() {
+    let corpus = corpus::corpus(corpus::SMALL, 1, 3);
+    let mut session = Session::new();
+    session.decode(&corpus.delta[0]).unwrap();
+    let once: Vec<Vec<u8>> = {
+        let results = session.decode(&corpus.delta[1]).unwrap().to_vec();
+        results
+            .iter()
+            .map(|result| json(&session, result))
+            .collect()
+    };
+    let results = session.decode(&corpus.delta[1]).unwrap().to_vec();
+    let again: Vec<Vec<u8>> = results
+        .iter()
+        .map(|result| json(&session, result))
+        .collect();
+    assert_eq!(once, again);
+    assert!(
+        session
+            .decode(&corpus.delta[2])
+            .unwrap()
+            .iter()
+            .all(|r| r.status == Status::Decoded as u8)
+    );
 }

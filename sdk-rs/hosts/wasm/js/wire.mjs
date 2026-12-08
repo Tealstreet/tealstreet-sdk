@@ -580,6 +580,8 @@ export class Frame {
       version = this.view.getUint32(at + 4, true);
       if (version === 0) throw patchError();
       const reader = new NativePatchReader(this, at + 8, end, true);
+      // The same patch read again (one frame, two readers) is what it gave before.
+      if (base !== 0 && held?.version === version) return { value: held.value, version, revision: section.revision };
       if (base === 0) value = reader.value(0);
       else if (held?.version !== base) throw new Error('native store patch base mismatch; snapshot required');
       else value = reader.update(held.value, 0);
