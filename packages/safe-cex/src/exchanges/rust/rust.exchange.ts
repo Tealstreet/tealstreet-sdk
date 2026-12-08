@@ -433,7 +433,8 @@ const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions, skipNonFinite: b
   return (
     [from, to].some((value) => value !== undefined && (value < 0 || value > 8_640_000_000_000_000)) ||
     (limit !== undefined && limit < 0) ||
-    (from !== undefined && to !== undefined && from > to)
+    // Venues read a zero bound as unset (createExchangeCandleFetcher fills a missing `to` with 0).
+    (from !== undefined && to !== undefined && from !== 0 && to !== 0 && from > to)
   );
 };
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;

@@ -343,6 +343,10 @@ export class CandleCache {
 
   async fetchWithExchange(request: CandleCacheExchangeFetchRequest) {
     const { exchange, symbol, useWorker, ...cacheRequest } = request;
+    // A non-finite window has no cache range; the venue's record decides between refusal (Coinbase) and [].
+    if (![request.fromMs, request.toMs, request.limit].every(Number.isFinite)) {
+      return fetchOHLCVWithExchange(request);
+    }
 
     return this.fetch({
       ...cacheRequest,
