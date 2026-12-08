@@ -598,9 +598,11 @@ export class Frame {
     if (align8(end) !== section.offset + section.length) throw new Error('invalid native store section length');
     let value;
     let version = 0;
+    let whole = true;
     if (section.revision === NATIVE_DELTA_REVISION && DELTA_SECTIONS.has(kind)) {
       if (end < at + 8) throw new Error('truncated native store value');
       const base = this.view.getUint32(at, true);
+      whole = base === 0;
       version = this.view.getUint32(at + 4, true);
       if (version === 0) throw patchError();
       const reader = new NativePatchReader(this, at + 8, end, true);
@@ -610,7 +612,7 @@ export class Frame {
         for (let pad = end; pad < section.offset + section.length; pad++) {
           if (bytes[pad] !== 0) throw new Error('invalid native store padding');
         }
-        return { value: held.value, version, revision: section.revision };
+        return { value: held.value, version, revision: section.revision, whole: false };
       }
       if (base === 0) value = reader.value(0);
       else if (held?.version !== base) throw new Error('native store patch base mismatch; snapshot required');
@@ -624,7 +626,7 @@ export class Frame {
     for (at = end; at < section.offset + section.length; at++) {
       if (bytes[at] !== 0) throw new Error('invalid native store padding');
     }
-    return { value, version, revision: section.revision };
+    return { value, version, revision: section.revision, whole };
   }
 
   socketHealth(state) { return this.nativeStoreSection(SECTION.SOCKET_HEALTH, state); }
@@ -1157,6 +1159,37 @@ export class Frame {
  * Owned ticker columns and identities survive transferring source frames.
  * Read `state.columns.last[i]` for ticker row i.
  */
+/** Values equal by `Object.is` at the leaves, with the same own keys in the same order. */
+const sameNative = (a, b) => {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  const other = Object.keys(b);
+  if (keys.length !== other.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] !== other[i] || !sameNative(a[keys[i]], b[keys[i]])) return false;
+  }
+  return true;
+};
+
+/** `next` with each top-level child equal to the old one (by key, row `id`, or index) replaced by the old one. */
+const keepEqualChildren = (old, next) => {
+  if (!old || !next || typeof old !== 'object' || typeof next !== 'object' || Array.isArray(old) !== Array.isArray(next)) return next;
+  if (!Array.isArray(next)) {
+    for (const key of Object.keys(next)) {
+      if (key !== '__proto__' && hasOwn.call(old, key) && sameNative(old[key], next[key])) next[key] = old[key];
+    }
+    return next;
+  }
+  const byId = new Map();
+  for (const row of old) if (typeof row?.id === 'string') byId.set(row.id, row);
+  for (let i = 0; i < next.length; i++) {
+    const before = typeof next[i]?.id === 'string' ? byId.get(next[i].id) : old[i];
+    if (before !== undefined && sameNative(before, next[i])) next[i] = before;
+  }
+  return next;
+};
+
 /**
  * One stream's native-store sections, for revision-2 patches (TEAL-406). Every
  * frame of the stream must be read through it, in order. A revision-1 section
@@ -1176,9 +1209,15 @@ export class NativeSectionState {
     try {
       const section = frame.nativeSection(kind, this.held.get(kind));
       if (section === undefined) return undefined;
-      if (section.revision === NATIVE_DELTA_REVISION) this.held.set(kind, { version: section.version, value: section.value });
-      else this.held.delete(kind);
-      return section.value;
+      if (section.revision !== NATIVE_DELTA_REVISION) {
+        this.held.delete(kind);
+        return section.value;
+      }
+      const previous = this.held.get(kind);
+      // The periodic whole section keeps every equal row's identity, as a patch would.
+      const value = section.whole && previous ? keepEqualChildren(previous.value, section.value) : section.value;
+      this.held.set(kind, { version: section.version, value });
+      return value;
     } catch (error) {
       this.held.delete(kind);
       throw error;

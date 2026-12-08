@@ -69,9 +69,9 @@ cargo run --release --manifest-path sdk-rs/Cargo.toml -p safe-cex-scxf-native --
 ### Whole sections against patches (TEAL-406)
 
 ```bash
-for s in 1 5 10; do cargo run --release -p safe-cex-engine --example scxf_delta_corpus -- /tmp/scxf-${s}x.bin $s 300; done
+for s in 1 5 10; do cargo run --release --manifest-path sdk-rs/Cargo.toml -p safe-cex-engine --example scxf_delta_corpus -- /tmp/scxf-${s}x.bin $s 300; done
 node sdk-rs/hosts/scxf-native/js/delta-bench.mjs /tmp/scxf-1x.bin /tmp/scxf-5x.bin /tmp/scxf-10x.bin --split /tmp
-cargo run --release -p safe-cex-scxf-native --example decode_bench -- /tmp/scxf-1x-delta.bin
+cargo run --release --manifest-path sdk-rs/Cargo.toml -p safe-cex-scxf-native --example decode_bench -- /tmp/scxf-1x-delta.bin
 ```
 
 `--split` writes each corpus's whole (`-full`) and patched (`-delta`) streams for
@@ -84,10 +84,10 @@ each 60 ms frame), whole → patched, per frame:
 
 | Speed | Bytes | Base64 on the wire | V8 decode (wire.mjs) | Hermes decode (wire.mjs) | Native decode (this crate) |
 | ----- | ----- | ------------------ | -------------------- | ------------------------ | -------------------------- |
-| 1x    | 49,696 → 9,963 (−80%)  | 66,264 → 13,288 | 0.336 → 0.137 ms (−59%) | 2.34 → 1.10 ms (−53%) | 0.151 → 0.344 ms |
-| 5x    | 49,920 → 10,669 (−79%) | 66,564 → 14,228 | 0.342 → 0.146 ms (−57%) | 2.34 → 1.15 ms (−51%) | 0.153 → 0.341 ms |
-| 10x   | 50,195 → 11,343 (−77%) | 66,928 → 15,124 | 0.345 → 0.151 ms (−56%) | 2.35 → 1.19 ms (−50%) | 0.156 → 0.346 ms |
+| 1x    | 49,696 → 9,963 (−80%)  | 66,264 → 13,288 | 0.336 → 0.137 ms (−59%) | 2.43 → 1.14 ms (−53%) | 0.151 → 0.344 ms |
+| 5x    | 49,920 → 10,669 (−79%) | 66,564 → 14,228 | 0.342 → 0.146 ms (−57%) | 2.44 → 1.19 ms (−51%) | 0.153 → 0.341 ms |
+| 10x   | 50,195 → 11,343 (−77%) | 66,928 → 15,124 | 0.345 → 0.151 ms (−56%) | 2.38 → 1.17 ms (−51%) | 0.156 → 0.346 ms |
 
-Hermes rows use the first 80 frames. The native decoder rebuilds and writes whole
+All rows use 300 frames. The native decoder rebuilds and writes whole
 tables, so its time rises and its JSON (and the host's `JSON.parse`, 0.39 ms per
 frame on Hermes) is unchanged; a native host gains the transport bytes only.

@@ -172,3 +172,24 @@ test('the JS reader refuses what the native decoder refuses (review A)', () => {
   frame.bytes[section.offset + section.length - 1] = 1;
   assert.throws(() => held.read(frame, kind), /padding/);
 });
+
+test('a whole section keeps the identity of every equal row', () => {
+  const kind = SECTION.DISPLAYED_POSITIONS;
+  const rows = [{ id: 'a', n: 1, nested: { x: -0 } }, { id: 'b', n: 2 }];
+  const state = new NativeSectionState();
+  const first = state.read(deltaFrame(kind, 0, 1, tagged(rows)), kind);
+  const again = state.read(deltaFrame(kind, 0, 2, tagged([{ id: 'b', n: 3 }, rows[0]])), kind);
+  assert.equal(again[1], first[0]);
+  assert.notEqual(again[0], first[1]);
+  assert.deepEqual(again, [{ id: 'b', n: 3 }, rows[0]]);
+  // -0 and 0 are different values, so a row whose -0 became 0 is new.
+  const changed = state.read(deltaFrame(kind, 0, 3, tagged([{ id: 'b', n: 3 }, { id: 'a', n: 1, nested: { x: 0 } }])), kind);
+  assert.notEqual(changed[1], first[0]);
+  assert.equal(changed[0], again[0]);
+  const margin = SECTION.DISPLAYED_MARGIN;
+  const records = new NativeSectionState();
+  const before = records.read(deltaFrame(margin, 0, 1, tagged({ a: { v: 1 }, b: { v: 2 } })), margin);
+  const after = records.read(deltaFrame(margin, 0, 2, tagged({ a: { v: 1 }, b: { v: 3 } })), margin);
+  assert.equal(after.a, before.a);
+  assert.deepEqual(after.b, { v: 3 });
+});
