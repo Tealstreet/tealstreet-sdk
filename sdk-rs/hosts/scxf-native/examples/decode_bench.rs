@@ -2,7 +2,7 @@
 //! where the file holds u32-LE-length-prefixed SCXF frames (js/bench-frames.mjs writes one).
 use std::time::Instant;
 
-use safe_cex_scxf_native::Session;
+use safe_cex_scxf_native::{Session, Status};
 
 fn main() {
     let path = std::env::args().nth(1).expect("frames file");
@@ -21,7 +21,12 @@ fn main() {
         let started = Instant::now();
         let mut text = 0usize;
         for frame in &frames {
-            session.decode(frame).expect("frame");
+            let results = session.decode(frame).expect("frame");
+            // Revision-0 sections are left to wire.mjs; timing refusals is not decoding.
+            assert!(
+                results.iter().all(|r| r.status == Status::Decoded as u8),
+                "every section must decode: write revision-1 frames (bench-frames.mjs <out> 1)"
+            );
             text += session.arena().len();
         }
         samples.push((

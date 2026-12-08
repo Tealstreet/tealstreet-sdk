@@ -65,7 +65,9 @@ pub struct SectionResult {
     pub patch_len: u32,
 }
 
-/// The frame header or section table is not what `new Frame()` accepts.
+/// The frame header or section table cannot be walked. This is not a frame
+/// validator: hosts decode only frames `new Frame()` accepted, which stays the
+/// authority on STRINGS and on other sections' revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameError;
 
@@ -168,7 +170,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-/// The section table, checked as `new Frame()` checks it.
+/// The section table: its layout, and the revisions of the sections decoded here.
 fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
     if frame.len() < 16 || &frame[..4] != b"SCXF" || u16_at(frame, 4) != 1 {
         return Err(FrameError);
@@ -176,14 +178,17 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
     let mut out = Vec::new();
     let mut offset = 16usize;
     for _ in 0..u16_at(frame, 6) {
-        if offset + 8 > frame.len() {
+        if offset.checked_add(8).is_none_or(|end| end > frame.len()) {
             return Err(FrameError);
         }
         let kind = u16_at(frame, offset);
         let revision = u16_at(frame, offset + 2);
         let length = u32_at(frame, offset + 4) as usize;
         let payload = offset + 8;
-        if payload + length > frame.len() {
+        if payload
+            .checked_add(length)
+            .is_none_or(|end| end > frame.len())
+        {
             return Err(FrameError);
         }
         if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > 1 {
@@ -235,7 +240,10 @@ fn decode_section(
         return Err(Refused);
     }
     // Alignment is of absolute offsets, as in the JS reader.
-    let end = section.offset + 4 + u32_at(frame, section.offset) as usize;
+    // Checked: on 32-bit targets (the wasm build) the declared size can overflow.
+    let Some(end) = (section.offset + 4).checked_add(u32_at(frame, section.offset) as usize) else {
+        return Err(Refused);
+    };
     if end > limit || end.div_ceil(8) * 8 != limit {
         return Err(Refused);
     }
@@ -480,7 +488,7 @@ pub unsafe extern "C" fn scxf_session_free(session: *mut Session) {
     }
 }
 
-/// The number of results, or -1 when the frame is not one `new Frame()` accepts.
+/// The number of results, or -1 when the section table cannot be walked.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scxf_session_decode(
     session: *mut Session,

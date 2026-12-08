@@ -32,6 +32,8 @@ interpreted tagged-value reader in `hosts/wasm/js/wire.mjs`
 - **No cache.** Each decode returns fresh text. The hosted server already omits
   an unchanged derived section (`hosts/store-frames`).
 - **C ABI** in `include/scxf_native.h`. A `Session` is not thread-safe.
+- **Not a frame validator.** Hosts decode only frames `new Frame()` accepted; it
+  stays the authority on STRINGS and on other sections' revisions.
 
 ## Equivalence
 
@@ -46,5 +48,5 @@ After a wire.mjs change, run `node sdk-rs/hosts/scxf-native/js/write-golden.mjs`
 
 ```bash
 node sdk-rs/hosts/scxf-native/js/bench-frames.mjs /tmp/scxf-frames.bin 1
-cargo run --release -p safe-cex-scxf-native --example decode_bench -- /tmp/scxf-frames.bin
+cargo run --release --manifest-path sdk-rs/Cargo.toml -p safe-cex-scxf-native --example decode_bench -- /tmp/scxf-frames.bin
 ```

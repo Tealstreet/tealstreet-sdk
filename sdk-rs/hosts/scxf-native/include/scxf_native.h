@@ -30,7 +30,8 @@ typedef struct ScxfSectionResult {
 
 ScxfSession *scxf_session_new(void);
 void scxf_session_free(ScxfSession *session);
-/* The number of results, or -1 when `new Frame()` would refuse the frame. */
+/* The number of results, or -1 when the section table cannot be walked. Not a
+ * frame validator: decode only frames `new Frame()` (wire.mjs) accepted. */
 int32_t scxf_session_decode(ScxfSession *session, const uint8_t *frame, size_t len);
 const ScxfSectionResult *scxf_session_results(const ScxfSession *session);
 const uint8_t *scxf_session_arena(const ScxfSession *session);
