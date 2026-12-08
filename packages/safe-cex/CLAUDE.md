@@ -2691,6 +2691,18 @@ interval set, which excludes seconds and 6h; neither may reach a candle subscrip
 
 ### Candle history across account-worker replacement
 
+CandleCache normalizes seconds/milliseconds before checking order, aligns both
+inclusive endpoints and caps future bars against the request's captured `nowMs`.
+Negative, inverted or exhausted windows return `[]` before persistent hydration
+or exchange I/O (DS4); a single missing candle with equal bounds remains valid.
+`fetch` also returns `[]` for a non-finite window; `fetchWithExchange` forwards
+one to the exchange, whose record decides. Rust `fetchOHLCV` also skips negative, inverted or out-of-range supplied
+bounds/limits before waiting for markets; a zero bound is unset, never inverted.
+NaN/Infinity is skipped only once the record is known, and stays a refusal where
+it sets `finiteCommandNumbers`. A candle command's exact local queue-capacity refusal (EYB) follows
+the existing rate-limited candle warning path while retaining its rejection for
+the chart's retry/backoff; unrelated internal failures and writes still report.
+
 `fetchOHLCVInWorker` is authoritative for Rust mirrors as well as CandleCache.
 Only Bitrue, Lighter and LighterRobinhood opt in. Other mirrors share one
 credential-free public source per JavaScript realm and venue configuration
