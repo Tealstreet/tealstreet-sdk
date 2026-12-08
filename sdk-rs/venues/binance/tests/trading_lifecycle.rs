@@ -858,6 +858,14 @@ fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_order
     }));
 }
 
+/// A COIN-M stand-in carries no client ID, so Binance's row shows whether it was a
+/// linked bracket entry (TEAL-19); a plain one ends there.
+fn plain_stand_in_read(h: &mut Harness) {
+    let read = h.take("/dapi/v1/order");
+    assert_eq!(read.method, Method::Get, "{}", read.url);
+    h.reply(read.id, 200, "", r#"{"orderId":31,"symbol":"BTCUSD_PERP","status":"CANCELED","clientOrderId":"chaser-31","executedQty":"0","side":"BUY","positionSide":"BOTH","time":1}"#);
+}
+
 /// A cancel naming its symbol reaches an order the store holds no row or kept copy
 /// of (AGT-394): a chase or TWAP order whose row was lost can still be cancelled.
 #[test]
@@ -884,6 +892,9 @@ fn an_id_never_listed_is_cancelled_by_its_named_symbol() {
                 r#"{{"symbol":"{symbol}","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#
             ),
         );
+        if variant == Variant::CoinM {
+            plain_stand_in_read(&mut h);
+        }
         assert!(
             h.result(97).unwrap().is_ok(),
             "{variant:?}: {:?}",
@@ -906,6 +917,7 @@ fn an_unknown_answer_to_a_never_listed_ids_cancel_marks_no_row() {
         "",
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    plain_stand_in_read(&mut h);
     assert!(h.result(98).unwrap().is_ok(), "{:?}", h.result(98));
     assert!(h.engine.store().order("31").is_none());
     assert!(h.engine.store().lost_order("31").is_none());

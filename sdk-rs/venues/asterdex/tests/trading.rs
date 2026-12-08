@@ -242,7 +242,10 @@ fn order(id: &str, kind: OrderType) -> Order {
         remaining: 1.0,
         reduce_only: true,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: Some(TimeInForce::PostOnly),
         last_update: 0.0,
         trigger_type: Some(StopTriggerType::LastPrice),
@@ -519,6 +522,69 @@ fn v3_options() -> Options {
         builder_fee_rate_maker: Some("0.0002000".into()),
         builder_fee_rate_taker: Some("0.0003".into()),
         ..Options::default()
+    }
+}
+
+#[test]
+fn v3_slider_orders_sign_the_final_wire_query() {
+    for (symbol, lot, tick) in [("HYPEUSDT", 0.01, 0.001), ("ZECUSDT", 0.001, 0.01)] {
+        let mut harness = Harness::options(v3_options());
+        let mut market = harness.engine.store().market("BTCUSDT").unwrap().clone();
+        market.id = symbol.into();
+        market.symbol = symbol.into();
+        market.precision = Precision {
+            amount: lot,
+            price: tick,
+        };
+        market.limits.amount.max = 6000.0;
+        harness.engine.store_mut().set_markets(vec![market]);
+        for percent in 1..=100 {
+            harness.place(json!({
+                "symbol": symbol, "type": "limit", "side": "buy",
+                "amount": 10.86 * f64::from(percent) / 100.0,
+                "price": 57.054 + f64::from(percent) * 0.00001,
+                "reduceOnly": percent % 2 == 0,
+            }));
+            let request = harness.take(Method::Post);
+            assert!(request.body.is_none());
+            let wire = request.url.split_once('?').unwrap().1;
+            let (message, signature) = wire.rsplit_once("&signature=").unwrap();
+            assert!(!message.contains([' ', '+', '#', '%']));
+            let typed: alloy_dyn_abi::TypedData = serde_json::from_value(json!({
+                "types": {
+                    "EIP712Domain": [
+                        {"name":"name","type":"string"},
+                        {"name":"version","type":"string"},
+                        {"name":"chainId","type":"uint256"},
+                        {"name":"verifyingContract","type":"address"}
+                    ],
+                    "Message": [{"name":"msg","type":"string"}]
+                },
+                "primaryType":"Message",
+                "domain": {"name":"AsterSignTransaction","version":"1","chainId":1666,
+                    "verifyingContract":"0x0000000000000000000000000000000000000000"},
+                "message":{"msg":message}
+            }))
+            .unwrap();
+            let signature: Vec<u8> = signature
+                .strip_prefix("0x")
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            assert!(
+                safe_cex_crypto::ethereum::signed_by(
+                    typed.eip712_signing_hash().unwrap().as_slice(),
+                    &signature,
+                    "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+                ),
+                "{symbol} slider {percent}: {message}"
+            );
+            harness.reply(request, &format!(r#"{{"orderId":{percent}}}"#));
+        }
     }
 }
 
@@ -888,7 +954,12 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 .url
                 .contains(&format!("symbol=BTCUSDT&orderId={id}&"))
         );
-        h.reply(cancel, r#"{"status":"CANCELED","executedQty":"0"}"#);
+        // Live Aster cancel replies carry the order's row with its clientOrderId; a reply
+        // that can't rule out a bracket link names possible legs (TEAL-181).
+        h.reply(
+            cancel,
+            &format!(r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj","price":"9300","origQty":"1.234","executedQty":"0","type":"LIMIT","side":"BUY"}}"#),
+        );
         assert!(h.result(command).is_ok());
         assert!(h.engine.store().order(id).is_none());
     }
@@ -1794,3 +1865,6 @@ fn v3_place_404_keeps_its_existing_classification() {
         error.message
     );
 }
+
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;

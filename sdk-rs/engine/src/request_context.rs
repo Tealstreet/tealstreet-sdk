@@ -1568,6 +1568,7 @@ struct StreamedWrites {
 pub(crate) struct PreparedWriteSeal {
     failure: Option<VenueError>,
     evidence: evidence::EvidenceBudget,
+    venue_unknown: bool,
 }
 #[cfg(feature = "http-plans")]
 impl PreparedWriteSeal {
@@ -1577,6 +1578,11 @@ impl PreparedWriteSeal {
 
     pub(crate) fn failure(&self) -> Option<&VenueError> {
         self.failure.as_ref()
+    }
+
+    /// The venue itself failed this seal Unknown, so it owns the report.
+    pub(crate) fn venue_unknown(&self) -> bool {
+        self.venue_unknown
     }
 
     #[cfg(feature = "plan-element-reports")]
@@ -1636,6 +1642,29 @@ impl CommandWrites {
             stream: None,
         })
     }
+    pub(crate) fn validate_independent_origin(&self, id: RequestId) -> Result<(), Error> {
+        let attempt = self.validate_recorded_attempt(id)?;
+        if !matches!(attempt.result, Some(WriteResult::Accepted { .. })) {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_independent(&mut self, extra: usize) -> Result<(), Error> {
+        let capacity = self
+            .attempts
+            .len()
+            .checked_add(extra)
+            .filter(|size| *size <= 256)
+            .ok_or(Error::Capacity)?;
+        self.attempts
+            .try_reserve(extra)
+            .map_err(|_| Error::Capacity)?;
+        self.legs.try_reserve(extra).map_err(|_| Error::Capacity)?;
+        self.capacity = self.capacity.max(capacity);
+        Ok(())
+    }
+
     pub fn register(&mut self, id: RequestId, leg: u64) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2069,6 +2098,16 @@ impl CommandWrites {
             })
     }
 
+    /// The latest released write, naming a journal-only Unknown that no
+    /// unreleased resend explains. Telemetry only; grants nothing.
+    pub(crate) fn latest_released_source(&self) -> Option<(RequestId, Option<u16>)> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.released)
+            .map(|attempt| (attempt.id, attempt.status))
+    }
+
     /// Record an unproven released response using the same retained-evidence
     /// quota. No native callback runs until the attempt has passed admission.
     pub(crate) fn unproven_result(
@@ -2217,7 +2256,6 @@ impl CommandWrites {
         Ok(())
     }
 
-    #[cfg(feature = "http-plans")]
     fn failed_attempt(&self, id: RequestId) -> Result<&WriteAttempt, Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2236,7 +2274,6 @@ impl CommandWrites {
         Ok(attempt)
     }
 
-    #[cfg(feature = "http-plans")]
     pub(crate) fn failed_attempt_error(&self, id: RequestId) -> Result<VenueError, Error> {
         let attempt = self.failed_attempt(id)?;
         let Some(WriteResult::Failed(error)) = &attempt.result else {
@@ -2518,12 +2555,15 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
-        // An already-gone target is an expected refusal only when nothing else happened.
-        if error.cause_code.is_none() && fallback_cause == Some(crate::error::ErrorCause::OrderGone)
+        // Expected-refusal presentation is safe only when nothing else happened.
+        if error.cause_code.is_none()
+            && fallback_cause.is_some_and(crate::ErrorCause::expected_refusal)
         {
             error.cause_code = fallback_cause;
         }
-        if error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+        if error
+            .cause_code
+            .is_some_and(crate::ErrorCause::expected_refusal)
             && error.outcome != Some(Outcome::Rejected)
         {
             error.cause_code = None;
@@ -2651,6 +2691,7 @@ impl CommandWrites {
         }
         #[cfg(not(feature = "http-plans"))]
         let _ = note;
+        error.clear_unsafe_protective_refusal();
         Ok((error, projected_budget))
     }
 
@@ -2664,8 +2705,12 @@ impl CommandWrites {
             return Ok(PreparedWriteSeal {
                 failure: None,
                 evidence: self.evidence,
+                venue_unknown: false,
             });
         }
+        let venue_unknown = error
+            .as_ref()
+            .is_some_and(|error| error.outcome == Some(Outcome::Unknown));
         let (error, evidence) = self.failure_projection(
             error.unwrap_or_else(|| {
                 VenueError::new("Command writes are not all confirmed accepted")
@@ -2675,6 +2720,7 @@ impl CommandWrites {
         Ok(PreparedWriteSeal {
             failure: Some(error),
             evidence,
+            venue_unknown,
         })
     }
 

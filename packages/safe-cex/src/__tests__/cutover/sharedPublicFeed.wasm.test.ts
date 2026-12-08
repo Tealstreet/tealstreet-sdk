@@ -208,6 +208,7 @@ describe('native public-feed ownership through real private workers', () => {
       balance: true,
       orders: true,
       positions: true,
+      positionsComplete: true,
     });
     expect(account.store.balance).toMatchObject({ total: 1000, free: 900, used: 100 });
     expect(account.store.balance.currencies?.USD).toMatchObject({ total: 1000, free: 900, used: 100 });

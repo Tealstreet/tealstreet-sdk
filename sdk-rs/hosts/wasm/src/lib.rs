@@ -613,6 +613,14 @@ fn encode(actions: &[Action]) -> String {
             Action::Http(request) => ActionOut::Http {
                 packet: HttpPacket::from(request),
             },
+            Action::BoundedHttp {
+                request,
+                deadline_ms,
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },
@@ -1658,6 +1666,12 @@ impl WasmEngine {
         let request = RequestId(request);
         self.inner.handle(now, Event::HttpEnd { request });
         Ok(self.flush())
+    }
+
+    #[wasm_bindgen(js_name = reconnectRoutes)]
+    pub fn reconnect_routes(&mut self, now: f64) -> String {
+        self.inner.handle(now, Event::ReconnectRoutes);
+        self.flush()
     }
 
     #[wasm_bindgen(js_name = httpFailed)]
@@ -3125,6 +3139,25 @@ mod tests {
             rows.iter()
                 .all(|row| row["headers"] == serde_json::json!([]))
         );
+    }
+
+    #[test]
+    fn typed_refusal_causes_cross_the_wasm_command_boundary() {
+        for cause in [
+            safe_cex_engine::ErrorCause::ReduceOnlyNoPosition,
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ] {
+            let encoded = encode(&[Action::Notice(Notice::CommandFailed {
+                command: 1,
+                error: safe_cex_engine::VenueError::new("native words").cause_code(cause),
+            })]);
+            let rows: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(rows[0]["error"], "native words");
+            assert_eq!(
+                rows[0]["detail"]["causeCode"],
+                cause.order_refusal_str().unwrap()
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Preflighted sequential writes. A cancellation ACK alone never permits replacement.
+pub(crate) mod cascade;
 pub(crate) mod protection;
 use crate::account::{BUILDER_MAINNET, BUILDER_TESTNET, BuilderState, decode_order};
 use crate::provider::{Create, Leg, Metadata, Placement, Signature, Trigger, TriggerDetails};
@@ -33,6 +34,7 @@ const UNKNOWN_TEXT: &str =
 
 /// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
 /// Anything else, including another message under 2400, keeps the ordinary classification.
+// Native code and captured text are pinned below; 2400 no-position API reference: https://api-docs.grvt.io/trading_api/
 fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -42,7 +44,9 @@ fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
     (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
         .then(|| {
-            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+            VenueError::reduce_only_refused(refusal.m)
+                .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+                .venue_code(REDUCE_ONLY_CODE.to_string())
         })
 }
 
@@ -53,12 +57,17 @@ pub(crate) struct Trading {
     // A builder check finished after the queued front command started waiting on it.
     builder_checked: bool,
     standalone: HashMap<String, String>,
+    native_roots: HashMap<CommandId, (safe_cex_engine::request_context::Context, Option<String>)>,
 }
 pub struct Request {
     plan: Box<Plan>,
     step: Step,
 }
 impl Request {
+    pub(crate) fn native_root(&self) -> Option<&safe_cex_engine::request_context::Context> {
+        self.plan.root.as_ref()
+    }
+
     pub(crate) fn signing(&self) -> Option<std::sync::Arc<crate::provider::FrozenOrder>> {
         self.step.signing.clone()
     }
@@ -84,7 +93,10 @@ impl Request {
         }
         matches!(
             self.step.effect,
-            Effect::Inspect(_) | Effect::Verify(_) | Effect::ReadSymbol(_)
+            Effect::Inspect(_)
+                | Effect::Verify(_)
+                | Effect::ReadSymbol(_)
+                | Effect::Cascade(cascade::Link::Entry(_) | cascade::Link::Legs(_))
         )
     }
     /// The amend's live book read goes to GRVT's public market data, not the trade API.
@@ -109,6 +121,7 @@ impl Request {
 }
 struct Plan {
     command: CommandId,
+    root: Option<safe_cex_engine::request_context::Context>,
     steps: VecDeque<Step>,
     created: Vec<String>,
     affected: Vec<String>,
@@ -116,9 +129,12 @@ struct Plan {
     protection: Option<protection::Edit>,
     scope: Option<CancelScope>,
     cancel_attempts: Vec<String>,
+    previous_cancel_status: Option<OrderStatus>,
     /// A write step took effect, so a later refusal cannot mean nothing happened.
     effective: bool,
     create_report: Option<CreateReport>,
+    /// Unfilled entries this cancel covers, whose TP/SL legs follow them (TEAL-183).
+    cascade: Option<Box<cascade::Cascade>>,
 }
 struct CreateReport {
     journal: WritePlan,
@@ -128,6 +144,7 @@ impl Plan {
     fn new(command: CommandId) -> Self {
         Self {
             command,
+            root: None,
             steps: VecDeque::new(),
             created: vec![],
             affected: vec![],
@@ -135,8 +152,10 @@ impl Plan {
             protection: None,
             scope: None,
             cancel_attempts: vec![],
+            previous_cancel_status: None,
             effective: false,
             create_report: None,
+            cascade: None,
         }
     }
 }
@@ -160,6 +179,8 @@ enum Effect {
         symbol: String,
         leverage: f64,
     },
+    /// An entry-cancel cascade's read-back, leg read or leg cancel.
+    Cascade(cascade::Link),
 }
 struct CancelScope {
     instrument: String,
@@ -732,6 +753,27 @@ impl Grvt {
         }
         Ok(())
     }
+    /// A cascade leg cancel is gated as it is sent, so also after a login wait or
+    /// a re-authenticated resend: a fill seen, or not ruled out, since the
+    /// entry's read-back keeps the leg (TEAL-183). `None` when it was not sent.
+    pub(crate) fn trade_send_gate(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut pending: Pending,
+    ) -> Option<Pending> {
+        if let Job::Trade(request) = &mut pending.job
+            && let Effect::Cascade(cascade::Link::Cancel(index, kind)) = request.step.effect
+            && let Some(cascade) = &mut request.plan.cascade
+            && !cascade.leg_cancel_allowed(self, cx, index, kind)
+        {
+            let Job::Trade(request) = pending.job else {
+                unreachable!("matched above")
+            };
+            self.trade_step(cx, *request.plan);
+            return None;
+        }
+        Some(pending)
+    }
     pub(crate) fn trade_pending_guard(
         &self,
         cx: &Cx<'_, Pending>,
@@ -786,8 +828,9 @@ impl Grvt {
         execution: Option<(bool, f64)>,
         used: &mut HashSet<String>,
     ) -> Result<Step, VenueError> {
-        self.placement_with_maximum_check(cx, opts, parent, execution, used, true)
+        self.placement_with_maximum_check(cx, opts, parent, execution, used, true, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn placement_with_maximum_check(
         &self,
         cx: &Cx<'_, Pending>,
@@ -796,6 +839,7 @@ impl Grvt {
         execution: Option<(bool, f64)>,
         used: &mut HashSet<String>,
         enforce_maximum: bool,
+        link: Option<String>,
     ) -> Result<Step, VenueError> {
         if opts.stp_mode.is_some() {
             return Err("Per-order self-trade prevention is unsupported on GRVT".into());
@@ -859,8 +903,8 @@ impl Grvt {
                     "GRVT builder authorization could not be checked ({}); retry the order",
                     self.account
                         .builder_error
-                        .as_deref()
-                        .unwrap_or("check pending")
+                        .as_ref()
+                        .map_or("check pending", |error| error.message.as_str())
                 )
                 .into());
             }
@@ -926,9 +970,17 @@ impl Grvt {
             return Err("GRVT market orders cannot be post-only".into());
         }
         let n = nonce(cx, true)?;
-        let client = if let Some(id) = &opts.client_order_id {
+        let client = if let Some(id) = link {
+            id
+        } else if let Some(id) = &opts.client_order_id {
             if !valid_client(id) {
                 return Err("GRVT client order ID must be a canonical integer between 1 and 9223372036854775807".into());
+            }
+            if cascade::reserved(id) {
+                return Err(
+                    "GRVT client order IDs of 19 digits starting 71 are reserved for TP/SL links"
+                        .into(),
+                );
             }
             id.clone()
         } else {
@@ -1132,6 +1184,20 @@ impl Grvt {
                     {
                         return Err("GRVT trigger orders cannot carry attached brackets".into());
                     }
+                    // A bracket shares one client ID stem, so cancelling its unfilled
+                    // entry finds its legs (TEAL-183). Brackets never take caller IDs.
+                    let legs: Vec<OrderType> = [
+                        (OrderType::StopLoss, opts.stop_loss),
+                        (OrderType::TakeProfit, opts.take_profit),
+                    ]
+                    .into_iter()
+                    .filter_map(|(kind, price)| price.map(|_| kind))
+                    .collect();
+                    let stem = if legs.is_empty() || opts.client_order_id.is_some() {
+                        None
+                    } else {
+                        Some(cascade::bracket_stem(cx)?)
+                    };
                     // Legacy TS keeps the maximum guard for caller IDs;
                     // replacement and put-back also stay bounded.
                     let entry = self.placement_with_maximum_check(
@@ -1141,6 +1207,7 @@ impl Grvt {
                         None,
                         &mut used,
                         opts.client_order_id.is_some(),
+                        stem.as_deref().map(|stem| cascade::entry_id(stem, &legs)),
                     )?;
                     let Effect::Place(entry_order) = &entry.effect else {
                         unreachable!()
@@ -1190,6 +1257,7 @@ impl Grvt {
                                 Some((true, 0.)),
                                 &mut used,
                                 false,
+                                stem.as_deref().map(|stem| cascade::leg_id(stem, kind)),
                             )?);
                         }
                     }
@@ -1264,6 +1332,7 @@ impl Grvt {
                         effect: Effect::Cancel(id),
                     });
                 }
+                cascade::attach(self, cx, &mut plan);
             }
             Command::CancelSymbolOrders { symbol, .. } => {
                 #[derive(Serialize)]
@@ -1426,16 +1495,55 @@ impl Grvt {
             }
             _ => {}
         }
-        if !self.awaits_builder(&command)
-            && let Err(error) = self.trade_plan(cx, command.clone())
-        {
-            cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
-            return true;
+        let queued_note = if !self.awaits_builder(&command) {
+            match self.trade_plan(cx, command.clone()) {
+                Ok(plan) => plan.cascade.as_ref().map(|cascade| cascade.queued_note()),
+                Err(error) => {
+                    cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
+        if matches!(command, Command::CancelOrders { .. }) && queued_note.is_some() {
+            let root = match cx.admit_native_independent_writes(120, 120_000) {
+                Ok(root) => root,
+                Err(_) => return true,
+            };
+            self.trading.native_roots.insert(id, (root, queued_note));
         }
         self.trading.queue.push_back(command);
         self.trade_next(cx);
         true
     }
+    pub(crate) fn expire_native_cleanup(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return;
+        };
+        if let Some(pending) = self.take_waiting_trade(id) {
+            let Job::Trade(request) = pending.job else {
+                unreachable!()
+            };
+            self.trade_finish(cx, *request.plan, Some(error));
+        } else if let Some((root, note)) = self.trading.native_roots.remove(&id) {
+            self.trading
+                .queue
+                .retain(|command| command_id(command) != Some(id));
+            let mut error = error;
+            if let Some(note) = note {
+                error.message = format!("{}. {note}", error.message);
+                error.presents = true;
+            }
+            let _ = cx.fail_context(&root, error);
+        }
+    }
+
     fn awaits_builder(&self, command: &Command) -> bool {
         matches!(
             command,
@@ -1465,19 +1573,64 @@ impl Grvt {
             return;
         };
         let id = command_id(&command).unwrap();
-        match self.trade_plan(cx, command) {
-            Ok(plan) => {
+        if let Some((root, _)) = self.trading.native_roots.get(&id)
+            && cx.validate_native_independent_writes(root).is_err()
+        {
+            let owner = root.owner();
+            self.expire_native_cleanup(
+                cx,
+                owner,
+                VenueError::new("GRVT cancellation cleanup reached its deadline")
+                    .kind(ErrorKind::Timeout),
+            );
+            self.trade_next(cx);
+            return;
+        }
+        let plan = if self.awaits_builder(&command)
+            && let Some(error) = &self.account.builder_error
+            && error.kind == Some(ErrorKind::RateLimited)
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            Err(error.clone())
+        } else {
+            self.trade_plan(cx, command)
+        };
+        match plan {
+            Ok(mut plan) => {
+                plan.root = self.trading.native_roots.remove(&id).map(|(root, _)| root);
                 self.trading.busy = true;
                 self.account.orders_revision += 1;
+                self.account
+                    .watch_cascade(plan.cascade.as_ref().map(|c| c.scope()));
                 self.trade_step(cx, plan);
             }
             Err(error) => {
-                cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                let mut error = not_sent(error);
+                error.kind = error.kind.or(Some(ErrorKind::InvalidInput));
+                if let Some((root, _)) = self.trading.native_roots.remove(&id) {
+                    let _ = cx.fail_context(&root, error);
+                } else {
+                    Self::command_failed(cx, id, error);
+                }
                 self.trade_next(cx);
             }
         }
     }
     fn trade_step(&mut self, cx: &mut Cx<'_, Pending>, mut plan: Plan) {
+        if !plan.steps.is_empty()
+            && let Some(root) = &plan.root
+            && let Err(error) = cx.validate_native_independent_writes(root)
+        {
+            self.trade_finish(
+                cx,
+                plan,
+                Some(
+                    VenueError::new(format!("GRVT cancellation cleanup stopped: {error:?}"))
+                        .kind(ErrorKind::Timeout),
+                ),
+            );
+            return;
+        }
         let Some(mut step) = plan.steps.pop_front() else {
             self.trade_finish(cx, plan, None);
             return;
@@ -1504,6 +1657,10 @@ impl Grvt {
             read.executions = self.account.execution_revision;
             read.evidence = self.account.cancellation_evidence();
         }
+        plan.previous_cancel_status = match &step.effect {
+            Effect::CancelExact(target) => cx.store.order(&target.id).map(|order| order.status),
+            _ => None,
+        };
         match &step.effect {
             Effect::CancelExact(target) => {
                 plan.cancel_attempts.push(target.id.clone());
@@ -1522,11 +1679,14 @@ impl Grvt {
                     );
                 }
                 self.account
-                    .record_identity(&order.id, None, order.last_update);
+                    .record_identity(cx.store, &order.id, None, order.last_update);
                 cx.store.upsert_order(*order.clone());
             }
             Effect::Cancel(id) => {
                 cx.store.set_order_status(id, OrderStatus::Canceling);
+                if let Some(cascade) = &mut plan.cascade {
+                    cascade.sent(id);
+                }
             }
             Effect::CancelSymbol(symbol) => {
                 for id in &plan.affected {
@@ -1560,6 +1720,7 @@ impl Grvt {
         for id in &plan.affected {
             if error.is_some()
                 && plan.scope.is_none()
+                && !plan.cascade.as_ref().is_some_and(|c| c.cancelled(id))
                 && cx
                     .store
                     .order(id)
@@ -1585,6 +1746,41 @@ impl Grvt {
         }
         self.account.orders_revision += 1;
         self.trading.busy = false;
+        // Every unresolved leg, and every cancel a failure left unattempted, is
+        // named: a cascade never ends silently while a leg may still be open.
+        // A fill seen after a leg was cancelled is named too (`cascade::finish`).
+        if let Some(cascade) = &mut plan.cascade {
+            cascade.finish(self, cx);
+        }
+        self.account.watch_cascade(None);
+        let mut error = error;
+        if let Some(cascade) = &plan.cascade {
+            let skipped = error
+                .as_ref()
+                .and_then(|error| cascade::skipped_note(&plan.steps, &error.message));
+            let detail = cascade.detail();
+            let headline = detail.as_ref().map(|(headline, _)| *headline);
+            let notes: Vec<String> = detail
+                .map(|(_, text)| text)
+                .into_iter()
+                .chain(skipped)
+                .collect();
+            if !notes.is_empty() {
+                let mut terminal = error.take().unwrap_or_else(|| {
+                    VenueError::new(headline.unwrap_or(
+                        "GRVT cancelled the entry, but not every stop-loss or take-profit placed with it",
+                    ))
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                });
+                terminal.message = format!("{}. {}", terminal.message, notes.join(". "));
+                terminal.presents = true;
+                if cascade.unknown {
+                    terminal.outcome = Some(Outcome::Unknown);
+                }
+                error = Some(terminal);
+            }
+        }
         match error {
             Some(mut error) => {
                 if let Some(edit) = &plan.protection
@@ -1654,12 +1850,25 @@ impl Grvt {
                     let event = crate::unknown_telemetry::native(plan.command, &plan.created);
                     cx.event(event.level, event.code, event.message, event.fields);
                 }
-                cx.fail(plan.command, error);
+                if let Some(root) = &plan.root {
+                    let _ = cx.fail_context(root, error);
+                } else {
+                    cx.fail(plan.command, error);
+                }
             }
-            None => cx.done(
-                plan.command,
-                serde_json::to_string(&plan.created).expect("GRVT result IDs"),
-            ),
+            None => {
+                if let Some(root) = &plan.root {
+                    let _ = cx.done_context(
+                        root,
+                        serde_json::to_string(&plan.created).expect("GRVT result IDs"),
+                    );
+                } else {
+                    cx.done(
+                        plan.command,
+                        serde_json::to_string(&plan.created).expect("GRVT result IDs"),
+                    );
+                }
+            }
         }
         self.refresh_orders(cx);
         self.refresh_positions(cx);
@@ -1699,6 +1908,39 @@ impl Grvt {
         }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
     }
+    pub(crate) fn trade_preparation_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut request: Request,
+        mut error: VenueError,
+    ) {
+        let outcome = error.outcome.unwrap_or(Outcome::NotSent);
+        if outcome == Outcome::NotSent
+            && let Effect::Place(order) = &request.step.effect
+            && cx
+                .store
+                .order(&order.id)
+                .is_some_and(|current| current.status == OrderStatus::Creating)
+        {
+            cx.store.remove_orders(&[&order.id]);
+        }
+        if outcome == Outcome::NotSent
+            && let Effect::CancelExact(target) = &request.step.effect
+        {
+            request.plan.cancel_attempts.retain(|id| id != &target.id);
+            if let Some(status) = request.plan.previous_cancel_status {
+                cx.store.update_order(&target.id, |order| {
+                    if order.status == OrderStatus::Canceling {
+                        order.status = status;
+                    }
+                });
+            }
+        }
+        if let Effect::Book(check) = &request.step.effect {
+            error.message = check.unreadable().message;
+        }
+        self.trade_failed_error(cx, request, error, outcome);
+    }
     fn trade_failed_error(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1707,6 +1949,22 @@ impl Grvt {
         outcome: Outcome,
     ) {
         let mut request = request;
+        if let Effect::Cascade(link) = request.step.effect {
+            // A cascade call never ends the command: its failure is named.
+            if let Some(cascade) = &mut request.plan.cascade {
+                cascade.failed(self, cx, link, &error, outcome);
+            }
+            self.trade_step(cx, *request.plan);
+            return;
+        }
+        if let Effect::Cancel(id) = &request.step.effect
+            && let Some(cascade) = &mut request.plan.cascade
+        {
+            if outcome != Outcome::Unknown {
+                cascade.entry_cancel_refused(id);
+            }
+            cascade.own_cancel_failed(id, &error.message, outcome);
+        }
         if let Effect::Place(order) = &request.step.effect
             && request.plan.protection.is_some()
             && outcome == Outcome::Rejected
@@ -1857,6 +2115,7 @@ impl Grvt {
                     }
                     if !created.id.is_empty() && !matches!(&*created.id, "0" | "0x00" | "0x0") {
                         self.account.record_identity(
+                            cx.store,
                             &order.id,
                             Some(&created.id),
                             order.last_update,
@@ -1910,8 +2169,56 @@ impl Grvt {
                         report.next_index += 1;
                     }
                 }
-                Effect::Cancel(_) => {
+                Effect::Cancel(id) => {
                     require_ack(response.body)?;
+                    if let Some(cascade) = &mut request.plan.cascade {
+                        cascade.own_cancel_acked(id);
+                    }
+                    let read = request
+                        .plan
+                        .cascade
+                        .as_mut()
+                        .and_then(|cascade| cascade.after_entry_cancel(self, id));
+                    if let Some(read) = read {
+                        request.plan.steps.push_front(read);
+                    }
+                }
+                Effect::Cascade(link) => {
+                    let link = *link;
+                    // A read's executions, for any entry, reach the watch before any decision.
+                    if !matches!(link, cascade::Link::Cancel(..)) {
+                        for sighting in cascade::sightings(self, cx, response.body) {
+                            self.account.sighted(cx.store, sighting);
+                        }
+                    }
+                    let cascade = request
+                        .plan
+                        .cascade
+                        .as_mut()
+                        .expect("a cascade call belongs to its cascade");
+                    match link {
+                        cascade::Link::Entry(index) => {
+                            if let Some(read) =
+                                cascade.after_entry_read(self, cx, index, response.body)
+                            {
+                                request.plan.steps.push_front(read);
+                            }
+                        }
+                        cascade::Link::Legs(index) => {
+                            let steps = cascade.after_legs_read(self, cx, index, response.body);
+                            for step in steps.into_iter().rev() {
+                                request.plan.steps.push_front(step);
+                            }
+                        }
+                        cascade::Link::Cancel(index, kind) => {
+                            cascade.after_leg_cancel(index, kind, response.body);
+                        }
+                    }
+                    // A read-back can name an entry's native ID.
+                    let scope = cascade.scope();
+                    if let Some(watch) = &mut self.account.watch {
+                        watch.rescope(scope);
+                    }
                 }
                 Effect::CancelSymbol(_) => {
                     require_ack(response.body)?;
@@ -2217,3 +2524,21 @@ fn not_sent(error: impl Into<VenueError>) -> VenueError {
 }
 
 mod amend_checks;
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 400,
+            headers: "",
+            body: r#"{"c":2400,"m":"Reduce only order with no position"}"#,
+        };
+        let error = reduce_only_refusal(&response).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
+    }
+}

@@ -207,7 +207,9 @@ identities its own clients placed, read through `AccountHandle::placements`
   two notifications with two keys. **Coinbase** (`coinbase`, `coinbasespot`) answers a repeated
   client id with the existing order's id, which may be another login's, so no
   caller-id placement claims there at all (`set_idempotent_client_ids`).
-- **Amends** record their receipts and completion ids (Hyperliquid's
+- **Amends** recognize a native-id prefix only for a fixed full-position SL/TP
+  synthetic row whose native placement proved that kind and closing side;
+  ordinary underscore IDs confer no ownership. They record their receipts and completion ids (Hyperliquid's
   `{orderIds, clientOrderId}` replacement, BingX's new id, OKX's unchanged id)
   only when the amended row's id or client id is already recorded; an id-only
   amend whose id names rows on two symbols records nothing.
@@ -222,42 +224,69 @@ identities its own clients placed, read through `AccountHandle::placements`
   - The joiner: a completion id naming a row already open on its symbol at
     dispatch, and not this login's, records nothing (`held_rows`). A held leg
     row (`{algoId}_sl`) matches its native id; that only ever withholds.
-  - The placer: whenever order rows change, `observe_legs` notes the leg rows
-    of this login's own orders, known by native id, client id or parent (an
-    OKX algo whose ack was lost is known only by its receipt's `algoClOrdId`). A leg new since the last look, added while no
-    own command on that symbol was in flight, makes the order joint; one added
-    during an own command is settled by it (`settle`: its completion must name
-    the order, and the order must have been joinable at dispatch; one the
-    command created that grew in flight is joint). Each id a placement records
-    keeps what each native order that placement sent on its symbol could carry
-    (`leg_kinds`: one order's stop/take-profit/trailing kind and its non-zero attached
-    SL/TP, or a full-position (`amount: 0`) SL and TP on one side, which OKX
-    merges into one `oco`).
-    An order's first look, whenever it comes, is joint unless all its legs fit
-    one of those; a full-position SL/TP row fits only a full order's (one
-    without attached legs; BloFin's attached ones are never full rows) on its
-    side, and several such legs only the merged pair. OKX `_sl`/`_tp` and
-    BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
-    Amends record nothing. A placement that joins an order it could join at dispatch
-    (`joinable`) expects that new leg for a minute, when its ack comes before
-    the row. A joint order's triggered children link to nobody, by its native
-    id or by its rows' client ids and parents, for as long as it stays
-    recorded. A venue that re-keys a row's leg on its own fails open the same way.
-    A reduce-only OKX `trigger` may read as either leg. Not detected: a login
-    whose view lags another login's join of the same algo (both at once, or
-    while its socket reconnects) joins it too; OKX re-prices that leg, and the
-    later joiner, whose ack expects the leg, claims its children. Nor a leg
-    another login swaps for one of the same kind (deleting this login's TP,
-    then joining its own) while this login's view lags both steps: the rows
-    look unchanged, so the order stays this login's. A leg lost while an own
-    join is still provisional makes the order joint, and a join of an order
-    already holding both legs, or one that then loses a leg, expects none. Not
-    detected: a join applied before this login's own in-flight delete of that
-    leg kind, the delete seen before the ack; the next leg anyone adds within
-    a minute counts as this login's. Failing open instead (own claims lost):
-    an own replacement of a full SL/TP leg sent while its own delete is in
-    flight, whose ack lands before that delete's push; and an ack-first own
-    join whose other leg is deleted before the new leg is seen.
+  - The placer: whenever order rows change, `observe_legs` notes this login's
+    own leg rows, known by native id, client id or parent (a lost OKX ack can
+    leave only the receipt's `algoClOrdId`). Fixed full-position SL/TP rows
+    retain their trigger price and closing side as well as their kind.
+    A new leg or a changed price outside this login's own command makes the
+    algo joint. This catches a same-kind leg swapped while the view missed
+    its deletion, and another login's re-price after an own join (TEAL-173).
+    During an own command, each observed change stays provisional: children
+    are unclaimed until `settle` checks the completion's algo id, whether it
+    was joinable at dispatch, and the command's exact kind, side and trigger
+    price. Intervening foreign prices remain evidence even if this login's
+    price appears before the ack. An explicit own full-leg amend supplies the
+    same evidence; command prices use the market's tick adjustment. Another
+    pending own command can still prove its changes, so an unrelated completion
+    does not reject them. Provisional prices are matched after the last eligible
+    pending command ends. Each transition keeps the highest command ID dispatched
+    when observed, including already acknowledged commands; a later dispatch
+    cannot explain an earlier foreign change.
+    Only pending commands within an observation's cutoff defer its settlement.
+    Repeated transitions remain separate, each requiring its own command proof.
+    Ambiguous repeated prices are matched across the full sequence. A bounded
+    journal retains acknowledged proofs and accepted observations while any
+    proof window remains live. Expiry is checked at each observation's time:
+    old proofs still explain old rows, and cannot explain new rows after expiry.
+    Pending batches snapshot in-time proofs and retain their journal through
+    settlement, even when a later acknowledgement outlives those proof windows.
+    Later rows can disambiguate a prior equal-price assignment without reusing a
+    proof or admitting a later dispatch. This also covers all-ack-first edits. Search exhaustion makes the algo joint. Ack-first edits retain individually expiring prices;
+    observing a newer price consumes older expectations for that leg. Repeated
+    prices retain separate command expectations, matched in order; a proven
+    row-first edit also consumes superseded ack-first expectations. Each command
+    retains its actor ID and the commands pending when it was dispatched: a
+    proven edit supersedes only commands already completed before its dispatch.
+    Overlapping own joins retain evidence in either apply/ack order; a delayed
+    completion cannot revive a causally superseded price. A repeated-price
+    expectation also survives intervening commands still pending at its dispatch,
+    even before those commands have acknowledged.
+  - Each placement identity retains what one native order it sent could carry
+    (`leg_kinds`): its stop/take-profit/trailing kind and non-zero attached
+    SL/TP, or a same-side full-position (`amount: 0`) SL and TP merged as an
+    `oco` (one merged group per symbol and closing side, avoiding a Cartesian
+    expansion of a batch's prices). A first look is joint unless all legs fit one group; full SL/TP
+    rows also require that group's side and trigger prices. Full orders with
+    attached legs do not fit full rows (BloFin's attached rows have size -1).
+    OKX `_sl`/`_tp` and BloFin `__stop_loss`/`__take_profit` read as SL/TP;
+    a sized reduce-only OKX `trigger` may read as either kind. Trailing levels
+    are not fixed-price ownership evidence.
+  - An ack-first own join expects only the kind, side and price it sent, for
+    one minute (`OWN_JOIN_WINDOW`). It accepts no different-price leg added
+    after an in-flight delete. A wholly absent algo keeps its last non-empty
+    price baseline through a resync, while remaining unavailable to new joins;
+    unchanged returning rows stay owned, and changed returning prices do not.
+    Deleting the other leg, or an old-price version
+    of the expected leg, preserves this expectation, restoring own claims for
+    both delete/join races. A row already proven during the command leaves no
+    further expectation. Deleting a provisional changed leg makes it joint.
+    Joint status persists while the algo stays recorded; its children link
+    to nobody through native id, row client ids or parents.
+  - Price evidence cannot distinguish a foreign replacement at the exact same
+    price and side, or a foreign join/re-price whose intermediate price was
+    never observed. Such indistinguishable changes have no ownership proof.
+    OKX-generated triggered-child `clOrdId` values do not identify the algo's
+    placing login; ownership depends on the `OrderTriggered` link.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).

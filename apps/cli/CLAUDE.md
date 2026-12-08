@@ -311,7 +311,9 @@ through `src/account-key-display.ts`: those venues, and unknown ones, show the p
 
 ## Auth Flow
 
-1. CLI opens browser → `{web}/cli-login?callback=http://localhost:9876/callback`
+1. CLI opens browser → `{web}/cli-login?callback=http://localhost:9876/callback`.
+   `openLoginPage` prints the link instead when no opener exists (no `xdg-open` on a headless host,
+   TEALSTREET-CLI-7); that is not an error, and the callback server keeps waiting.
 2. User authenticates via Auth0
 3. Browser redirects back with JWT
 4. CLI stores token in config
@@ -510,6 +512,16 @@ keepalive is native ping/pong at 15 s with a 45 s receive silence bound, separat
 from Bybit's 10 s JSON ping/20 s silence and HOW's 5 s RPC ping/25 s silence.
 
 **Convention:** Use `logger.*` for operational details (file only). Use `print()` for user-facing status lines (terminal only).
+
+**Watch messages** (`src/watch-messages.ts`) stay in the scrollable view for the
+whole watch, without a count cap or TTL. After the alternate screen closes,
+`recreateReadline()` drains them to stdout before opening the prompt. Clear
+them BEFORE `stopMonitorFn` on owner changes so the new login cannot replay
+the old user's output. `viewportFrame` scrolls wrapped terminal rows, including
+oversized single lines, and limits the hint to one terminal row.
+Wrapping preserves grapheme clusters (including joined emoji); strip formatter
+clear/home sequences before measuring or emitting a frame. Empty chart views
+still render watch messages while waiting for their first candle.
 
 **Exchange events (`✓ Fill:`, command output, `Exchange error:` / `warning:`) are wired by `setupExchangeListeners`, once per emitter** — `use` on an already enabled account returns the same exchange, and re-wiring it printed every fill once per switch. Add handlers there; never call `exchange.emitter.on(...)` at a call site.
 

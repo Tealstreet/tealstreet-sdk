@@ -1301,7 +1301,7 @@ impl Blofin {
         cx.store.set_positions(
             positions
                 .into_iter()
-                .filter(|p| p.contracts > 0.0)
+                .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                 .collect(),
         );
     }
@@ -1321,6 +1321,7 @@ impl Blofin {
                 ..
             } => match serde_json::from_str::<PositionRow<'_>>(item) {
                 Ok(p) => {
+                    cx.store.invalidate_positions();
                     self.account.position_skips.forget(p.inst_id.as_ref());
                     if (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
                         && p.positions.0 != 0.0
@@ -1352,9 +1353,16 @@ impl Blofin {
                         *used += p.maintenance_margin.0;
                         *upnl += position.unrealized_pnl;
                         positions.push(position);
+                    } else if p.positions.0 != 0.0
+                        && (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
+                    {
+                        positions.reject(Some(p.inst_id.to_string()));
                     }
                 }
-                Err(_) => self.reject_position(cx, positions, failed, unlisted, item),
+                Err(_) => {
+                    cx.store.invalidate_positions();
+                    self.reject_position(cx, positions, failed, unlisted, item);
+                }
             },
             Request::Balance { wallet, failed, .. } => match serde_json::from_str::<AssetRow>(item)
             {
@@ -1740,6 +1748,7 @@ impl Blofin {
                 if positions_revision == self.account.positions_revision {
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
+                    cx.store.reconcile_positions(unlisted.is_empty());
                     self.account
                         .fresh_positions
                         .committed(cx, 0, read, &unlisted);
@@ -2334,6 +2343,8 @@ impl Blofin {
                 }
             }
             "positions" => {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
                 if let Ok(Data { data: rows }) =
                     serde_json::from_str::<Data<Vec<&serde_json::value::RawValue>>>(text)
                 {
@@ -2382,7 +2393,7 @@ impl Blofin {
                             .filter(|position| malformed.contains(&position.symbol))
                             .cloned(),
                     );
-                    self.account.positions_revision += 1;
+
                     self.account.balance_revision += 1;
                     self.commit_positions(cx, positions);
                     if malformed.is_empty() {

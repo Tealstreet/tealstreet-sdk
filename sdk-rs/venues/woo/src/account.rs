@@ -956,6 +956,9 @@ impl Woo {
         })
     }
     pub(crate) fn account_item(&mut self, cx: &mut Cx<'_, Pending>, req: &mut Request, item: &str) {
+        if matches!(req, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         match req {
             Request::Positions {
                 rows, skipped, bad, ..
@@ -969,6 +972,7 @@ impl Woo {
                                 return;
                             }
                             if cx.store.market(&symbol).is_none() {
+                                skipped.add(Some(&symbol));
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -990,6 +994,7 @@ impl Woo {
                     return;
                 }
                 if cx.store.market(&symbol).is_none() {
+                    skipped.add(Some(&symbol));
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -1384,6 +1389,13 @@ impl Woo {
                     }
                 }
                 cx.store.set_positions(rows);
+                // A retained optimistic fill is not a venue-confirmed population.
+                cx.store.reconcile_positions(
+                    !skipped.anonymous()
+                        && skipped.ids().is_empty()
+                        && current
+                        && retry_symbols.is_empty(),
+                );
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {
@@ -1659,7 +1671,11 @@ impl Woo {
         let error = error.into();
         match req {
             Request::Info { .. } => self.account.info_pending = false,
-            Request::Positions { .. } => self.account.positions_pending = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.positions_pending = false;
+            }
             Request::Orders { generation, .. } => {
                 if self
                     .account

@@ -21,6 +21,7 @@ export function readStoreStatus(status: Status): {
       markets: (loaded & LOADED_FLAG.MARKETS) !== 0,
       tickers: (loaded & LOADED_FLAG.TICKERS) !== 0,
       positions: (loaded & LOADED_FLAG.POSITIONS) !== 0,
+      positionsComplete: (loaded & LOADED_FLAG.POSITIONS_COMPLETE) !== 0,
     },
     options: { isHedged: status.hedged },
     latency: status.latency,

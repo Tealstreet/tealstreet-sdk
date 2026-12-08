@@ -335,6 +335,9 @@ fn a_lost_leg_cancel_names_that_leg_and_the_unchecked_one() {
         },
     );
     let out = prepared(&mut e, 7.);
+    assert!(failed(&out).is_none(), "cleanup continues: {out:?}");
+    e.prepare_dispatch(120_007.);
+    let out = prepared(&mut e, 120_007.);
     let message = failed(&out).expect("a visible failure");
     assert!(
         message.contains("stop-loss of cancelled entry 1")
@@ -811,6 +814,9 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg() {
         },
     );
     let out = prepared(&mut e, 7.);
+    assert!(failed(&out).is_none(), "cleanup continues: {out:?}");
+    e.prepare_dispatch(120_007.);
+    let out = prepared(&mut e, 120_007.);
     let message = failed(&out).expect("a visible failure");
     assert!(
         message.contains("stop-loss of cancelled entry 1")
@@ -864,6 +870,9 @@ fn a_large_engine_sealed_cascade_names_its_entries_within_budget() {
         },
     );
     let out = prepared(&mut e, 7.);
+    assert!(failed(&out).is_none(), "cleanup continues: {out:?}");
+    e.prepare_dispatch(120_007.);
+    let out = prepared(&mut e, 120_007.);
     let message = failed(&out).expect("a visible failure");
     assert!(!message.contains("[truncated]"), "{message}");
     assert!(
@@ -1442,4 +1451,33 @@ fn only_a_row_refusing_the_leg_proves_it_absent() {
             "{body}: {message}"
         );
     }
+}
+
+#[test]
+fn independent_cleanup_survives_a_503_leg_cancel() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    let write = request(&out).clone();
+    e.handle(
+        7.,
+        Event::HttpResponse {
+            request: write.id,
+            response: safe_cex_engine::Response {
+                status: 503,
+                headers: "",
+                body: "Service Unavailable",
+            },
+        },
+    );
+    let out = prepared(&mut e, 7.);
+    assert!(failed(&out).is_none(), "{out:?}");
+    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
+    assert!(cancels_algo(&out, "3"));
+    let out = ok_cancel(&mut e, &out, 8.);
+    let text = failed(&out).expect("original Unknown remains");
+    assert!(text.contains("stop-loss"), "{text}");
+    assert!(!text.contains("take-profit"), "{text}");
 }

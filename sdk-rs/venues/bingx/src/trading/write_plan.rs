@@ -5,6 +5,7 @@ use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePl
 pub(super) struct Journals {
     plan: WritePlan,
     next: usize,
+    markets: HashMap<String, String>,
 }
 
 /// A cascade's reads and leg cancels are reported through its notes, not rows.
@@ -136,6 +137,16 @@ impl Journals {
         Self {
             plan: WritePlan::new(rows),
             next: 0,
+            markets: steps
+                .iter()
+                .filter(|step| matches!(step.call, Call::Place))
+                .filter_map(|step| {
+                    Some((
+                        step.params.text_value("clientOrderId")?.to_owned(),
+                        step.params.text_value("symbol")?.to_owned(),
+                    ))
+                })
+                .collect(),
         }
     }
 
@@ -180,6 +191,18 @@ impl Journals {
         self.plan.outcomes().iter().any(|row| {
             row.element.client_order_id.as_deref() == Some(client)
                 && matches!(row.result, ElementResult::Unknown { .. })
+        })
+    }
+
+    pub(super) fn market(&self, client: &str) -> Option<&str> {
+        self.markets.get(client).map(String::as_str)
+    }
+
+    pub(super) fn unresolved_clients(&self) -> impl Iterator<Item = String> {
+        self.plan.outcomes().into_iter().filter_map(|row| {
+            matches!(row.result, ElementResult::Unknown { .. })
+                .then_some(row.element.client_order_id)
+                .flatten()
         })
     }
 

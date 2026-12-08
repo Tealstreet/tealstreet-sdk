@@ -18,6 +18,26 @@ use safe_cex_engine::selected_read::{
 use safe_cex_engine::{Cx, Fill, Method, OrderSnapshotToken, Response, SocketId, TimerId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+fn expiry_refusal(reason: &str) -> Option<safe_cex_engine::VenueError> {
+    use safe_cex_engine::{ErrorCause, VenueError};
+    Some(
+        match reason {
+            // StopWithoutPosition: a trigger cannot close an absent position.
+            // https://docs.backpack.exchange/#tag/Streams/Order-update
+            "StopWithoutPosition" => {
+                VenueError::reduce_only_refused(reason).cause_code(ErrorCause::ReduceOnlyNoPosition)
+            }
+            // PostOnlyTaker: the post-only order would remove liquidity.
+            // https://docs.backpack.exchange/#tag/Streams/Order-update
+            "PostOnlyTaker" => {
+                VenueError::post_only_refused("Backpack post-only order cancelled", reason)
+            }
+            _ => return None,
+        }
+        .venue_code(reason),
+    )
+}
+
 const STALE_SNAPSHOT_LIMIT: u8 = 2;
 const SKIP_LOG_LIMIT: usize = 4_096;
 
@@ -87,6 +107,7 @@ pub struct Account {
     fill_timer: Option<TimerId>,
     last_fill_read: f64,
     order_times: HashMap<String, f64>,
+    pub native_attachments: HashSet<String>,
     position_times: HashMap<String, f64>,
     executions: HashSet<String>,
     execution_order: VecDeque<String>,
@@ -113,6 +134,7 @@ impl Default for Account {
             fill_timer: None,
             last_fill_read: f64::NEG_INFINITY,
             order_times: HashMap::new(),
+            native_attachments: HashSet::new(),
             position_times: HashMap::new(),
             executions: HashSet::new(),
             execution_order: VecDeque::new(),
@@ -263,14 +285,34 @@ pub fn order(row: OrderRow<'_>, store: &safe_cex_engine::Store) -> Result<Order,
         }),
         last_update: row.created_at,
         trigger_type: row.trigger_by.as_deref().and_then(trigger_type),
-        take_profit: None,
-        stop_loss: None,
-        extra: (trigger.is_some() && row.order_type.eq_ignore_ascii_case("Limit")).then_some(
-            OrderExtra {
-                conditional_order_price: Some(row.price),
-                ..Default::default()
-            },
-        ),
+        take_profit: row
+            .attachments
+            .take_profit_trigger_price
+            .as_ref()
+            .map(|n| n.0),
+        stop_loss: row
+            .attachments
+            .stop_loss_trigger_price
+            .as_ref()
+            .map(|n| n.0),
+        extra: (trigger.is_some() && row.order_type.eq_ignore_ascii_case("Limit")
+            || row.attachments.linked())
+        .then_some(OrderExtra {
+            tp_trigger_type: row
+                .attachments
+                .take_profit_trigger_by
+                .as_deref()
+                .and_then(trigger_type),
+            sl_trigger_type: row
+                .attachments
+                .stop_loss_trigger_by
+                .as_deref()
+                .and_then(trigger_type),
+            conditional_order_price: (trigger.is_some()
+                && row.order_type.eq_ignore_ascii_case("Limit"))
+            .then_some(row.price),
+            ..Default::default()
+        }),
     })
 }
 
@@ -538,19 +580,25 @@ impl Backpack {
         }
         match &mut pending.data {
             ReadData::Positions { rows, hold, .. } => {
+                cx.store.invalidate_positions();
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
                     self.reject_position(cx, rows, hold, item);
                     return;
                 };
                 self.account.position_skips.remove(r.symbol.as_ref());
-                if r.net_quantity != 0.0 && cx.store.market(&r.symbol).is_none() {
+                if (r.net_quantity != 0.0 || r.net_exposure_notional != 0.0)
+                    && cx.store.market(&r.symbol).is_none()
+                {
                     // A malformed catalogue row holds the snapshot; a filtered market is skipped.
                     if self.report_skipped_market(cx, &r.symbol) {
                         *hold = true;
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
+                        for side in ["long", "short"] {
+                            rows.reject(Some(format!("{}-{side}", r.symbol)));
+                        }
                     }
-                } else if r.net_quantity != 0.0 {
+                } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
                     rows.push(position(
                         r.symbol.into_owned(),
                         r.net_quantity,
@@ -587,6 +635,9 @@ impl Backpack {
                         self.report_unlisted_market(cx, &r.symbol);
                     }
                 } else {
+                    if r.attachments.linked() {
+                        self.account.native_attachments.insert(r.id.to_string());
+                    }
                     // Prepare a candidate without queuing any side effect. The native
                     // amount still has to pass the shared strict order mapper below.
                     let repair = if r.trigger_price.is_some() && r.trigger_by.is_none() {
@@ -632,6 +683,9 @@ impl Backpack {
                 *hold = true;
             } else {
                 self.report_unlisted_market(cx, &symbol);
+                for side in ["long", "short"] {
+                    rows.reject(Some(format!("{symbol}-{side}")));
+                }
             }
             return;
         }
@@ -746,9 +800,11 @@ impl Backpack {
                             self.account.position_skips.clear();
                         }
                         // A rejected row cannot prove its position flat; keep the stored copy.
+                        let complete = rows.rejected() == 0;
                         let rows =
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
+                        cx.store.reconcile_positions(complete);
                     }
                 }
                 ReadData::Balance {
@@ -937,6 +993,16 @@ impl Backpack {
         cx: &mut Cx<'_, Pending>,
         text: &str,
     ) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            stream: &'a str,
+        }
+        if serde_json::from_str::<Topic<'_>>(text)
+            .is_ok_and(|event| event.stream.starts_with("account.positionUpdate"))
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
+        }
         let envelope: Envelope<'_> = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if let Some(error) = envelope.error {
             if error.code == 4002 {
@@ -969,6 +1035,10 @@ impl Backpack {
                 self.report_skipped_market(cx, &d.s);
                 return Ok(());
             }
+            // Older rows cannot update balances, but still prove unsafe native linkage.
+            if d.attachments.linked() {
+                self.account.native_attachments.insert(d.i.to_string());
+            }
             let amount = d.trigger_quantity.map_or(d.q, |n| n.0);
             let trigger = d.trigger_price.map(|n| n.0);
             let side = side(&d.side);
@@ -983,9 +1053,21 @@ impl Backpack {
                 .get(d.i.as_ref())
                 .is_none_or(|t| *t <= d.event_time)
             {
+                let new_event = self
+                    .account
+                    .order_times
+                    .get(d.i.as_ref())
+                    .is_none_or(|time| *time < d.event_time);
                 self.account
                     .order_times
                     .insert(d.i.to_string(), d.event_time);
+                if new_event
+                    && matches!(d.e.as_ref(), "orderExpired" | "triggerFailed")
+                    && matches!(d.status.as_ref(), "Expired" | "TriggerFailed")
+                    && let Some(error) = expiry_refusal(&d.expiry_reason)
+                {
+                    cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                }
                 let order_kind = kind(cx.store, &d.s, side, &d.o, trigger);
                 if matches!(order_kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && unpriced(cx.store, &d.s)
@@ -1013,14 +1095,31 @@ impl Backpack {
                     }),
                     last_update: (d.event_time / 1000.0).floor(),
                     trigger_type: d.trigger_by.as_deref().and_then(trigger_type),
-                    take_profit: None,
-                    stop_loss: None,
-                    extra: (trigger.is_some() && d.o.eq_ignore_ascii_case("Limit")).then_some(
-                        OrderExtra {
-                            conditional_order_price: d.p.as_ref().map(|n| n.0),
-                            ..Default::default()
-                        },
-                    ),
+                    take_profit: d
+                        .attachments
+                        .take_profit_trigger_price
+                        .as_ref()
+                        .map(|n| n.0),
+                    stop_loss: d.attachments.stop_loss_trigger_price.as_ref().map(|n| n.0),
+                    extra: (trigger.is_some() && d.o.eq_ignore_ascii_case("Limit")
+                        || d.attachments.linked())
+                    .then_some(OrderExtra {
+                        tp_trigger_type: d
+                            .attachments
+                            .take_profit_trigger_by
+                            .as_deref()
+                            .and_then(trigger_type),
+                        sl_trigger_type: d
+                            .attachments
+                            .stop_loss_trigger_by
+                            .as_deref()
+                            .and_then(trigger_type),
+                        conditional_order_price: (trigger.is_some()
+                            && d.o.eq_ignore_ascii_case("Limit"))
+                        .then(|| d.p.as_ref().map(|n| n.0))
+                        .flatten(),
+                        ..Default::default()
+                    }),
                 });
             }
             self.retire_unsafe_replacements(cx);
@@ -1073,14 +1172,15 @@ impl Backpack {
             self.account
                 .position_times
                 .insert(d.s.to_string(), d.event_time);
-            self.account.positions_revision += 1;
+
             self.account.balance_revision += 1;
             cx.store.update_positions(|p| {
                 if p.symbol == d.s {
                     p.contracts = 0.0;
+                    p.notional = 0.0;
                 }
             });
-            if d.q != 0.0 {
+            if d.q != 0.0 || d.n != 0.0 {
                 let leverage = if d.f > 0.0 { (1.0 / d.f).round() } else { 1.0 };
                 cx.store.update_setting(&d.s, |s| {
                     s.leverage = leverage;
@@ -1212,3 +1312,27 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/support/repair_readiness.rs"]
 mod repair_readiness_tests;
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn only_documented_expiry_reasons_are_typed() {
+        for (reason, cause) in [
+            ("StopWithoutPosition", "REDUCE_ONLY_NO_POSITION"),
+            ("PostOnlyTaker", "POST_ONLY_WOULD_TAKE"),
+        ] {
+            let wire = serde_json::to_value(expiry_refusal(reason).unwrap()).unwrap();
+            assert_eq!(wire["causeCode"], cause);
+            assert_eq!(wire["venueCode"], reason);
+        }
+        for reason in [
+            "ReduceOnlyNotReduced",
+            "PostOnlyMode",
+            "Unknown",
+            "new-code",
+        ] {
+            assert!(expiry_refusal(reason).is_none());
+        }
+    }
+}

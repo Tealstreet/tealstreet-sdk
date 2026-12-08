@@ -29,6 +29,22 @@ after a proven refusal; Unknown stops the remaining writes. A failed entry skips
 its own protective children.
 These inherited partial-placement cases remain known issues for Sam.
 
+## Imported native attachments
+
+The [private order stream](https://docs.backpack.exchange/#tag/Streams/Private/Order-update)
+uses `a/b` for attached TP/SL triggers, `d/g` for their price sources, `j/k` for
+execution limits and `I` for a related order ID. REST uses
+`takeProfitTriggerPrice`/`stopLossTriggerPrice`, `takeProfitTriggerBy`/`stopLossTriggerBy`,
+`takeProfitLimitPrice`/`stopLossLimitPrice` and `relatedOrderId`.
+Both decoders admit these fields and expose attached trigger prices and sources.
+
+Cancel-replace and automatic trigger repair cannot recreate these native linked
+contracts faithfully. An observed attachment or related ID fences amendments
+before cancellation with a visible `NotSent` refusal, leaving the native order
+open for editing on Backpack. Later REST or stream omissions do not clear that
+fence during the session. SDK-created standalone limit brackets keep their
+existing client-ID linkage and amend behavior.
+
 ## Limit amends (TEAL-239)
 
 Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
@@ -116,7 +132,11 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
-Running serially, a failed call stops the command. Backpack documents no refusal
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Entry failures, failed follow-up reads and the cleanup
+deadline still stop with unresolved-leg warnings. Backpack documents no refusal
 codes, so every refused write is already Unknown and stopped a cancel batch
 before this change; what is new is that a call that fails before it is sent
 (for example, signing) also stops it, where it used to let later cancels
@@ -142,7 +162,32 @@ side (about one in two million per pair). Backpack refuses a client ID already
 in use, so the second bracket's leg would be refused at placement, and
 cancelling the second entry would then cancel the first bracket's leg.
 
-**Live check: not yet run.**
+**Live check: passed 2026-12-07, 03:16 UTC.** Team key sheet row 48
+(`tsTestBackpack`), mainnet through the Tealstreet tunnel. `yarn keys test 48`
+first authenticated and read about $98.45; it returned Partial because the TS
+order-book consumer rejected unsorted frames. The cascade probe used the Rust
+engine directly and separate signed REST reads, without that book consumer.
+
+TEAL-180 already landed in [#3981](https://github.com/Tealstreet/tealstreet-sdk/pull/3981),
+so the control used its pre-merge master `d2417ba0ffb017be60a24062a48e389d0c77ae9c`;
+the fixed build used `6b44b2da202b1a2139fe465f61741036abb7afb5`.
+Both placed a post-only SOL_USDC_PERP buy of 0.41 at 49.15, with TP 79.87 and
+SL 36.86, and proved zero entry fill before cancelling only the entry:
+
+| Run | Entry | Take-profit | Stop-loss | After entry cancel |
+| --- | --- | --- | --- | --- |
+| Control | `85851406541` | `85851407312` | `85851409207` | Both legs remained `TriggerPending`; separately cancelled during cleanup |
+| Fixed | `85851417232` | `85851417906` | `85851419092` | Both legs cancelled by the same command; no open orders |
+
+The fixed entry carried client ID `4115026953`; its TP and SL carried
+`4115026957` and `4115026956`. The engine queried each untriggered leg by its
+linked client ID and cancelled that leg's native ID. Successful command
+completion also exercised the terminal-row proof on each leg's cancel reply.
+The control's cancel replies reported `clientId: null`. Independent signed
+`GET /api/v1/orders` and `GET /api/v1/position` returned `[]` after each run's
+cleanup: **zero orders, zero positions**. This live check covers zero-fill
+cancellation; partial-fill and lost/unknown-link behavior remain covered by the
+crate's regression tests.
 
 Prepared protective put-backs retain the same rounded quantities without an
 extra rounded-wire bounds check.

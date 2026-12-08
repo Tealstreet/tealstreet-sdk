@@ -30,9 +30,10 @@ const positionRisk = (positionAmt: string) =>
       positionSide: 'BOTH',
       positionAmt,
       entryPrice: '95',
-      unRealizedProfit: '2.5',
+      // A closed row carries no exposure: Binance zeroes its value with its size.
+      unRealizedProfit: Number(positionAmt) === 0 ? '0' : '2.5',
       liquidationPrice: '0',
-      notional: '50',
+      notional: Number(positionAmt) === 0 ? '0' : '50',
       markPrice: '100',
       marginType: 'cross',
       leverage: '20',

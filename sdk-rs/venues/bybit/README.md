@@ -107,6 +107,35 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Unknown public topics
+
+A public `success:false` frame whose `ret_msg` reads `handler not found, topic:<topic>`
+(an expired dated contract's ticker still in the catalogue, TEALSTREET-NEXT-EW1)
+retires each named topic the feed currently wants: it is unsubscribed, not
+replayed on that category's reconnects, and reported once as a warning. The warning
+uses a stable message across symbols, with native text in `venueMessage` and the
+operation in `op`, so unavailable topics group together. A repeat
+refusal of a retired topic is not reported. A refusal naming no wanted topic stays
+an error.
+
+A retired topic lasts as long as the catalogue keeps its market. When a completed
+market refresh drops the market, its retired topics go with it, so a later
+refresh that lists it again (a relisted perpetual) subscribes afresh. While it
+stays listed, its retired topics stay retired rather than being refused again on
+each refresh. The retired set is therefore bounded by the current catalogue's
+topics. An open book, chart or trades view on a market the catalogue no longer
+lists is never subscribed: it waits, unsubscribed, until a refresh lists the
+market again, so a dropped contract is never refused once per refresh.
+
+Before publishing a catalogue or synchronizing public interests (including after
+sleep/reconnect), native derivative `deliveryTime` expiry removes delivered dated
+futures and options from the market and ticker tables and cached ticker seeds.
+Open book, candle and trade views therefore cannot restore those subscriptions.
+A stale refresh still listing the delivered row cannot reintroduce it. Expiry uses
+the existing calibrated protocol clock; no polling or additional requests are added.
+Contracts without usable native expiry keep the unknown-topic retirement behavior
+above. Perpetuals and contracts whose delivery time is still ahead keep streaming.
+
 ## Balance between wallet events
 
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
@@ -146,6 +175,16 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
   overwrites it.
 
 ## Amend acknowledgements (TEAL-226)
+
+Before a Partial TP/SL edit, the guard still requires the captured order (apart
+from its update time), zero execution, and a positive position on the protected
+side. Frame-fed readiness checks these again after each HTTP read; its native
+order proof also checks quantity, trigger, source, position index and Partial
+kind. Changed or triggered originals end the command without a mutation or an
+automatic retry and ask for a refresh. They carry `PROTECTIVE_AMEND_REFUSED`
+with `invalidInput` / `notSent` for warning presentation (TEALSTREET-NEXT-EQT,
+TEALSTREET-NEXT-EYP). Missing proof stays a network failure; these guards do not
+infer that a missing position actually closed during a reconnect.
 
 A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
 every variant it answers the command and moves no row. Amending an order's

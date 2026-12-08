@@ -34,6 +34,49 @@ function rig(prepareHttp) {
   return { host, events, timers, at(value) { now = value; }, wait(value) { until = value; } };
 }
 
+test('a write disconnected before claim is preparation failure; loss after handoff is httpFailed', async () => {
+  for (const beforeSend of [true, false]) {
+    let sent = 0;
+    const disconnect = Object.assign(new Error('TradeTunnel connection lost, reconnecting...'), {
+      name: 'TradeTunnelError', originalError: 'TradeTunnel connection lost, reconnecting...',
+    });
+    const r = rig(() => ({ bind: () => ({
+      ready() { if (beforeSend) throw new HttpPreparationError('stale'); return true; },
+      dispatch() { sent++; return Promise.reject(disconnect); },
+    }) }));
+    const losses = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(sent, beforeSend ? 0 : 1);
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, beforeSend ? 0 : 1);
+    assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), beforeSend ? [['failed', token, 'stale']] : []);
+    assert.deepEqual(losses, beforeSend ? [] : ['HTTP transport request failed (cause: disconnect)']);
+    r.host.dispose();
+  }
+});
+
+test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
+  const r = rig(() => { assert.fail('no transport needed'); });
+  let command;
+  r.host.engine.command = (json) => {
+    command = JSON.parse(json).command;
+    return JSON.stringify([{ op: 'done', command, error: 'unconfirmed',
+      detail: { message: 'unconfirmed', outcome: 'unknown', kind: 'network' } }]);
+  };
+  const seen = [];
+  r.host.handlers.onEvent = (event) => seen.push(event);
+  const failure = await r.host.command({ op: 'amendOrder', id: '12', price: 101 }).catch((error) => error);
+  assert.equal(failure.outcome, 'unknown');
+  assert.equal(failure.commandId, command);
+  assert.equal(r.host.commands.has(command), false);
+  const event = { level: 'info', code: 'order.amend_reconciled', message: 'confirmed',
+    fields: { command, orderId: '12', symbol: 'BTCUSDT', phase: 'reconciliation', outcome: 'applied' } };
+  r.host.execute({ op: 'event', ...event });
+  assert.deepEqual(seen, [event]);
+  assert.equal(failure.outcome, 'unknown');
+  r.host.dispose();
+});
+
 test('command owner fence follows native ownership without timing attribution, including caller timeout', async () => {
   for (const expired of [false, true]) {
     let owner = 'A', command;
@@ -740,4 +783,43 @@ test('error-name descriptor reentry cannot settle a retired preparation', async 
   assert.equal(r.host.managedHttp.resources.size, 0);
   assert.deepEqual(r.events, []);
   r.host.dispose();
+});
+
+
+test('bounded native HTTP refuses a drained packet and late preparation, but sends before expiry', async () => {
+  for (const stage of ['drained', 'preparing', 'ready']) {
+    let resolve, sent = 0, cancelled = 0;
+    const prepared = {
+      bind: () => ({ ready: () => true, dispatch() { sent++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }),
+      cancel() { cancelled++; },
+    };
+    const r = rig(() => stage === 'preparing' ? new Promise((done) => { resolve = done; }) : prepared);
+    r.at(stage === 'drained' ? 51 : 1);
+    r.host.execute({ op: 'http', ...packet, deadlineMs: 51 });
+    await tick();
+    if (stage === 'preparing') { r.at(51); resolve(prepared); await tick(); }
+    assert.equal(sent, stage === 'ready' ? 1 : 0);
+    assert.equal(r.events.some((event) => event[0] === 'httpFailed'), stage !== 'ready');
+    if (stage !== 'drained') assert.equal(cancelled, 1);
+    r.host.dispose();
+  }
+});
+
+test('bounded native proof reads preserve secondary preparation intent', async () => {
+  for (const route of [undefined, 'primary', 'secondary']) {
+    let sent = 0;
+    const r = rig((request) => {
+      assert.equal(request.route, route);
+      assert.equal(request.intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && request.intent !== 'secondary') throw new Error('wrong read egress');
+      return { bind: () => ({ ready: () => true, dispatch() {
+        sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
+      } }) };
+    });
+    r.host.execute({ op: 'http', ...packet, method: 'GET', route, deadlineMs: 51 });
+    await tick();
+    assert.equal(sent, 1);
+    assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
+    r.host.dispose();
+  }
 });

@@ -8,6 +8,7 @@ import { FrameStore } from '../../store/frameStore';
 import { createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 import { OrderSide, OrderType } from '../../types';
 import { consumerFrame } from '../cutover/consumerFrame';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
 const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 2 };
@@ -410,6 +411,13 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     exchange = mirror.exchange;
     exchange.setWorkerOwner(() => ({ ownerId: 'fake-owner-A', generation: 1 }));
     await exchange.frameFedReady;
+    // The worker's mirrored source frames prove its positions census complete.
+    applyReferenceFixture(exchange.store, {
+      orders: [],
+      positions: [],
+      balance: { free: 0, used: 0, total: 0, upnl: 0 },
+      loaded: { orders: true, balance: true, positions: true, positionsComplete: true },
+    });
     await exchange.setAllLeverage(5);
     expect(
       fake.commands.filter(({ op }) => op === 'setLeverage').map(({ command: _command, ...payload }) => payload),

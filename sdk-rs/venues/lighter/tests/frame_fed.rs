@@ -687,6 +687,22 @@ fn v1_frame_keeps_ordinary_writes_without_inventing_native_stop_provenance() {
     );
     let out = run(&mut e, &mut timers, NOW + 1000.0);
     assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed{command:77,error}) if error.outcome==Some(Outcome::NotSent)&&error.message.contains("original unavailable"))),"{out:?}");
+    assert!(
+        out.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 77, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+                    && error.kind == Some(safe_cex_engine::ErrorKind::InvalidInput)
+                    && error.protection.is_none() && error.partial.is_none()
+        )),
+        "{out:?}"
+    );
+    assert!(
+        !out.iter().any(|action| matches!(action,
+            Action::Notice(Notice::Event(event))
+                if event.level == safe_cex_engine::Level::Error
+        )),
+        "{out:?}"
+    );
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
     e.handle(
         NOW + 1000.0,

@@ -14,6 +14,19 @@ in the terminal failure and correlated command diagnostic, and emit one
 uncertain elements and the unsent suffix. It observes the existing dispatch
 policy; payload sizes and write order still follow the legacy TypeScript.
 
+Engine-sealed and venue-decoded Unknowns share the NX #9262 telemetry projection:
+`command` is a `weex.<command ID>` label, `outcome` is `unknown`, and `request`
+is the released decimal engine request ID. `placedOrderIds` and `unknownIndices`
+are CSV strings capped at 16 entries, drawn only from indexed Placed and Unknown
+journal entries. Native IDs must contain 1–32 ASCII digits; indices must fit
+`u16`. Missing journals produce empty lists. Cancellation targets and client IDs
+are excluded. Numeric `status` is included only for HTTP statuses 100–599.
+No raw diagnostic, URL, endpoint, query, body or signed payload is projected.
+Every Plan terminal, the fill-during-cancel replacement guard included, first
+reports a retained native Unknown; bulk cancellation waits for both families and
+yields to engine-owned Unknown publication, so the command emits once. Placed-ID lists
+also stop at a whole ID before the engine's 512-byte string cap.
+
 Orders without a caller client ID send one rounded native payload even above
 the market maximum, matching legacy `weex.exchange.ts:1041,1112`; the venue's
 refusal is surfaced without splitting or retrying. Caller IDs retain the TS
@@ -26,6 +39,15 @@ attached legs. `plan_orders` now refuses the whole command before any write with
 `conditional` entry still carries them as `presetStopLossPrice`/`presetTakeProfitPrice`.
 
 ## Limit amends (TEAL-244)
+
+The private [Order Channel](https://www.weex.com/api-doc/catalog/core-trading-futures/api/ws-streams/private)
+reports `setOpenTp`/`setOpenSl` without the attached trigger prices. Such a row cannot
+authorize cancel-and-replace: an amend refuses before cancellation until each leg's
+presence or absence is explicit. Missing flags are unknown, including on REST
+[Open Orders](https://www.weex.com/api-doc/catalog/core-trading-futures/api/rest-api/transaction-api)
+rows; a subsequent REST omission cannot clear this fence. A socket update can revoke
+that knowledge even for an order placed in this session; cached placement parameters
+do not override it. Imported REST-only orders without protection evidence also refuse.
 
 WEEX documents no modify for a regular futures order (`/capi/v3/modifyTpSlOrder` edits
 only TP/SL plan orders), so a limit amend stays cancel-then-place. If WEEX refused the

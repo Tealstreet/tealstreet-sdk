@@ -83,6 +83,7 @@ pub(crate) struct ProbeRefusal {
     pub venue_code: Option<i64>,
     /// An explicit Cosigned choice barred this DELEGATED join: answered `mode_released`.
     pub released: bool,
+    pub resident_limit: Option<crate::envelope::ResidentRefusal>,
 }
 impl ProbeRefusal {
     pub const INVALID: Self = Self {
@@ -94,6 +95,7 @@ impl ProbeRefusal {
         error_kind: None,
         venue_code: None,
         released: false,
+        resident_limit: None,
     };
     pub const RELEASED: Self = Self {
         released: true,
@@ -138,6 +140,7 @@ impl ProbeRefusal {
             error_kind: Some(kind),
             venue_code: None,
             released: false,
+            resident_limit: None,
         }
     }
 }

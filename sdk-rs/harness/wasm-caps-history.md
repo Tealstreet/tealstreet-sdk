@@ -7,6 +7,420 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-08 — Hyperliquid on-demand amend quotes (EWR/F3N)
+
+PR #4151 source `c6cf9fd01e050ee741f93e0782c8bec619bd8e36`, measured by
+[Rust SDK run 48029447552](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48029447552).
+The sealed family source is the PR test merge
+`5b30628a47f4cf5be5bf6b924d8fa13bb8cbc712`, whose tree is identical to that PR head.
+The family artifact validates against the measured inputs and run. Both combined
+consumer jobs passed 52 capability tests before failing the prior byte ceiling;
+their matching web/Node sizes and hashes below come from their budget logs.
+The failed jobs did not upload a combined package. These are CI measurements,
+not a combined artifact seal.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hyperliquid | 2604676 | 2610176 | 2615296 | **2615296** (+5120) | 10620 |
+| combined | 19161304 | 19158016 | 19172352 | **19172352** (+14336) | 11048 |
+
+- Hyperliquid web/Node SHA256: `8699e091854b5a87a700e970711035b914038fc92a8ed4c9f0114b6bde5c5d26`.
+- Combined web/Node SHA256: `be7abebb2d5fe840a535d5c60658c1cbe938de6c35d48cfd3091b61b33571888`.
+
+The unchanged planWasmCaps/serializeWasmCaps functions calculate both floors
+from these measurements with the existing 10 KiB reserve. The new per-amend
+quote acquisition and owner/deadline controls account for the growth. No other
+family floor, optimizer, profile, construction policy or safety check changes.
+Fresh-head combined consumers must execute successfully, and both independent
+order-path CLEARs must explicitly cover this growth.
+
+## 2026-12-07 — BingX indexed supersession queries
+
+Source `d8a96131ead0bce6f91eda6b27f2698e68bbc46d`, tree `bbf2d9612c99b5986018f023333d340f64236238`, includes master
+`1b03603f13d70921c69eee74f71f2a5c496b24b5`. Fresh canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `ce962d670dfe37b67ac5ccb60199af1a11730f1f42f3d8f28751aaafa5d6337f`.
+These are retained local measurements, not CI seals.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2551890 | 2563072 | 2563072 | 2563072 | 11182 |
+| combined | 19147447 | 19158016 | 19158016 | 19158016 | 10569 |
+
+- bingx web and Node SHA256: `cfce1c2cef40780214b1d097c3517c25f95ee78b1ec5bdbdc5371f20f3c5f679`.
+- combined web and Node SHA256: `62524d393f11aed82c51c7e44b42d8ab051808c208d295adaf9a1b9e9e221b3a`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions regenerate caps while preserving every existing floor and the
+10 KiB reserve. Native leg queries index predecessor membership once and
+reuse chain key/destination sets for shared-ID checks, removing nested proof
+scans during frame import without changing the refusal predicates. The
+optimized full-capacity correctness case measured 5.41 s before and 0.62 s
+after on the same native toolchain; these local observations are not CI
+performance seals or thresholds. Other family caps, build profiles, optimizer
+and generator remain unchanged.
+
+## 2026-12-07 — BingX bounded proof retention on composed master
+
+Source `7ec87eaa2593e0de51d8df1ea10981448b72d0c3`, tree `21b0a1d936ae68d63d0cf85ad83d455dc861b580`, includes master
+`1b03603f13d70921c69eee74f71f2a5c496b24b5`. Canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `4b31fd46eb0b8659e2c21601881f6099ab559da2eab0ea8664555807ed3b6616`.
+These are retained local measurements, not CI seals.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2551848 | 2558976 | 2563072 | **2563072** (+4096) | 11224 |
+| combined | 19147018 | 19152896 | 19158016 | **19158016** (+5120) | 10998 |
+
+- bingx web and Node SHA256: `9db4e178f7e5b2c88432e8f3ec5de856db486d76e0ec8528806cac75d022f9ca`.
+- combined web and Node SHA256: `6fee49eb968bf73309cba67f4dfb225f87e6538840a4fa7d59f6225035b7d4e1`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions regenerate the caps after the master merge, preserving both parent
+floors and the 10 KiB reserve. Resolved supersession chains compact only after
+the complete native transition or imported union; proofs age with retained or
+pending clients. Forks, cycles, shared identities and irreducible overflow
+remain conservative. This avoids exhausting global pending capacity through
+routine confirmed edits, including at the saturated single-edge boundary.
+All other family caps, optimizer, profiles and generator remain unchanged.
+
+## 2026-12-07 — BingX transported supersession and pending market scope
+
+Source `3186da63e94a1d7b605904488fc276e69585024e`, tree `09d44475124e17b90c4800b9a3d4c4e99ad81374`, includes master
+`a51d5a9331`. Canonical local web/Node builds use Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132, the unchanged build script/profiles,
+required optimization with two -Oz passes, and empty Rust flag overrides.
+Input fingerprint: `2c1b990e16608a87ba84bfabadfc0e3e83baa891a6f790c6a0c485aec5c86d03`.
+These are local measurements, not CI seals.
+
+| module   | measured B | cap before | rule-17 target |             cap after | reserve B |
+| -------- | ---------: | ---------: | -------------: | --------------------: | --------: |
+| bingx    |    2548677 |    2540544 |        2558976 |  **2558976** (+18432) |     10299 |
+| combined |   19142129 |   19140608 |       19152896 | **19152896** (+12288) |     10767 |
+
+- bingx web and Node SHA256: `81c24f7e83f551b3f4b2f113a84ffdc276968d7890829b09c2a1cb5be07890d1`.
+- combined web and Node SHA256: `a0102e913f69f1d8b9190c69efc31e8fb734d81ddedde7871f94adc5160b6b51`.
+
+The unchanged measureCombinedArtifact, planWasmCaps and serializeWasmCaps
+functions generated the caps from both retained modules. The 10 KiB reserve,
+all other family floors, inventory, optimizer and generator remain unchanged.
+Growth carries bounded supersession proofs, market-scoped pending placement
+provenance and probe generations, conflict retention, and legacy-state decoding.
+
+## 2026-12-07 — #4130 live cascade authority after the Lighter master merge
+
+Source fix `f626131d4b3db8192b4cfb29313c4362fdb126ca` then plain-merged
+master `6b44b2da202b1a2139fe465f61741036abb7afb5` (#4134 Lighter F1Q)
+without conflicts at `e86021e3a35c6a3ca14898ec1aa61e00faaff40b`, tree
+`10cb9c4ae0429525a9da2b1e677d70a02f77c55f`. Fresh canonical web and Node
+builds on that actual composed tree measure BingX 2,529,898 bytes, SHA256
+`e16384550c14b02f9b0f93063d22a29ec2b4647fe60ac1ecb2e8c3f5ef0561d7`,
+and combined 19,130,056 bytes, SHA256
+`59311b496ff86e5adb74284c3283f6079a563bf408eda3499665d91462dd72da`.
+The input fingerprint is
+`83e073ca819d2f663fbf4e2dc04f77bca6f1547717958fe77dd97f24266c55cb`.
+These retained local canonical measurements are not CI seals.
+
+The unchanged updater generates BingX 2,540,544 bytes (10,646 reserve),
+and combined 19,140,608 bytes (10,552 reserve), each +1 KiB versus the
+preceding proposal. Relative to current master this is +19 KiB BingX and
++23 KiB combined. AsterDEX 2,563,072 and Bitget 3,125,248 remain unchanged.
+Both modules fit the preceding ceilings too; generation restores the normal
+rounded 10 KiB reserve without manually merging or hand-editing cap numbers.
+
+The shipped order-safety bytes preserve capacity-bound leg conflicts, resolve
+confirmed pending IDs before admitting new ones, and retain authoritative
+bracket client IDs after ordinary link-row aging without overriding explicit
+unknown lineage. Live entry/leg authority is rechecked after cancellation and
+read replies and at final HTTP release/re-sign before leg DELETE. A confirmed
+status-restricted plain-order replacement retains its accepted result while
+its later cancellation remains conservative about lost lineage. These bounded
+fixes introduce no new transported identities or supersession protocol.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and two canonical `-Oz` passes per
+target were used, one Cargo process at `-j2`. The unchanged generator APIs
+consume the retained modules and preserve master's other family caps.
+Fresh dual exact-head CLEARs and successful family and both executed combined
+gates remain required; prior-head reviews do not carry through these fixes.
+
+## 2026-12-07 — #4130 complete imports and separated pending overflow
+
+Final safety source `afe234b99097888a01827b4684aef052dc069b78`, tree
+`cc28f8cc2b2356892f7b9c8b4be207d734e7615f`, retains the prior plain merge
+of master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`. Fresh canonical
+web and Node builds measure BingX 2,528,363 bytes, SHA256
+`05356b7fea60ddf2041ba1d69842c1d12653fa31c7ade5a96f985d57f23de36c`,
+and combined 19,128,484 bytes, SHA256
+`b2c7a8480e28a0977dde998fdcf4862bc6eade6b6b295649c1cb95494337c36a`.
+The input fingerprint is
+`68547d8a6e28a6fbefe049d008519154f751e2b6522ec8cd15f7aeb98e5639d6`.
+These are retained local canonical measurements, not CI seals.
+
+The unchanged updater measures these modules and generates BingX 2,539,520
+bytes (11,157 reserve) and combined 19,139,584 bytes (11,100 reserve).
+Both increase by 2 KiB versus the preceding proposal below, or +18 KiB BingX
+and +22 KiB combined versus current master. AsterDEX 2,563,072 and Bitget
+3,125,248 remain unchanged. Both measured modules also fit the preceding caps;
+the generator restores the rounded 10 KiB reserve, without hand-editing caps.
+
+The additional shipped order-safety code resolves pending only after the full
+incoming placement set has merged, clears local pending only on genuinely new
+unambiguous native confirmation, and distinguishes lineage loss from pending
+overflow. Exact retained legs still cascade under lineage-only uncertainty;
+explicit pending or pending overflow never permits a leg DELETE. Global lost
+lineage remains conservative for aged restricted replacements with plain client
+IDs, while the chosen entry cancellation still proceeds with its Applied result.
+VENUE_STATE version 5 carries the overflow bit; versions 1–4 or missing evidence
+remain pending unknown. No new identities or supersession were introduced.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
+## 2026-12-07 — #4130 bounded uncertainty after the master-only budget split
+
+The master-only reserve was split into #4135 and merged separately. This
+BingX fix then plain-merged master `c90a63afd35ae964a02d33be1216935dc6fcf2e0`
+at `800999c62808d60461dd1c0bb0562b33238078bb`, with first parent
+`0f7c4c0b56f91d64dadf791dd1a11b4fac217961` and tree
+`2e7fcdadd60fe4a95042b23263220d0e276648dd`. Both histories were preserved;
+the unchanged generator reconciled both parent cap files before measurement.
+
+Fresh canonical builds of that actual merged tree measured both BingX targets
+at 2,527,060 bytes, SHA256
+`e4bb3d9e29c5b694ba21f6e52df3015a21f1be942ea861178a2deff8490a6822`,
+and both combined targets at 19,127,137 bytes, SHA256
+`50bb245ce1db58ad6536aa8ce866d8bfc6d9904cd044ba2b77053eace0df74cb`.
+The build-input fingerprint is
+`bbe676965c12786647e1778457836d9b065cc80ef687108339dcaf27ab584747`.
+These are local canonical measurements, not CI seals.
+
+The unchanged updater's `measureCombinedArtifact`, `planWasmCaps` and
+`serializeWasmCaps` generate BingX 2,537,472 bytes with 10,412 bytes reserve,
+and combined 19,137,536 bytes with 10,399 bytes reserve. Relative to the new
+master, this is +16 KiB BingX and +20 KiB combined. AsterDEX 2,563,072 and
+Bitget 3,125,248 remain exactly master's values; the earlier proposals below
+are historical, not additional increases in this revision.
+
+The shipped safety code retains unknown lineage when bounded tables overflow
+or age out, preserves sent unresolved legs after command retirement, captures
+row-derived replacement identity before dispatch, and fences placements that
+overlap a symbol probe. Both pending lists and native link lists remain bounded
+to 768 rows, with sticky incomplete evidence instead of a false settled result.
+Explicit leg supersession and market-scoped pending evidence remain fail-closed
+follow-ups in TEAL-374; no leg DELETE is inferred from either missing proof.
+
+The canonical scripts used Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132,
+required optimization, empty Rust flags, unchanged profiles and two `-Oz`
+passes per target, with one Cargo process at `-j2`. No optimizer, census,
+inventory or allowance changed. Fresh dual exact-head CLEARs and executed
+successful family and combined gates remain required before merge.
+
+## 2026-12-07 — #4130 after the independent-write cleanup merge
+
+The maintainer requested a plain merge of master after #4127 (TEAL-362)
+landed its engine-owned independent cascade cleanup and Bitget reserve.
+Merge `fb4a40714a5e7ff3ba33f7676c0e82ddae37c863` has parents
+`8544f088e6166c5d6ce1ff23702cf138f9dcce92` and master
+`15391641549df17240eb2093a4981a66abffc809`, tree
+`e9d084763999a2c145fef52a5e10300dbb9bfa94`. Both cap-history entries were
+preserved; the caps conflict was resolved by the unchanged generator's
+`planWasmCaps` with both parent files, not by choosing numeric literals.
+Master's Bitget cap remains 3,125,248 bytes.
+
+Fresh canonical BingX, AsterDEX and combined builds ran on that actual merged
+tree, with build-input fingerprint
+`e96397de6e0c54114666edf3273ae62352a7e9a7cca3be4d0cdebf647ae53ed8`.
+Both optimized targets measured identically in each build:
+
+| module | measured B | SHA256 | generated cap B | reserve B |
+| --- | ---: | --- | ---: | ---: |
+| BingX | 2,525,239 | `057a1daa088c963c71704a69c1199e2b1109c0fb7fda1ac593b911b3e2a960d5` | 2,536,448 | 11,209 |
+| AsterDEX | 2,552,186 | `a95c9e8fa6ee22c2fbdaea8f5442b38a1edf31723dd0ca3952a32a66170262a0` | 2,563,072 | 10,886 |
+| combined | 19,119,611 | `72b1895e41f575989fabdebe3cbcaef706ac6107841602481a9eccd0a920eefe` | 19,130,368 | 10,757 |
+
+These are local canonical measurements, not CI seals. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated the
+ceilings from the retained modules, keeping the 10 KiB rounded reserve and
+never lowering a parent cap. Relative to master, this raises BingX by 15 KiB,
+AsterDEX by 5 KiB and combined by 17 KiB. The bytes compose shipped BingX
+TP/SL identity, racing-fill fences and retained protection evidence (#4130)
+with independent sibling cleanup after failed leg cancellation (#4127),
+Bybit protective-amend refusal (#4131) and AsterDEX V3 clock recovery (#4132).
+Unknown writes are never retried.
+
+Rust 1.99.0, wasm-bindgen 0.2.129, Binaryen 132, required optimization,
+empty Rust flags, unchanged profiles and the canonical two `-Oz` passes per
+target were used, with one Cargo process at `-j2`. No runtime fix, optimizer
+setting, census or inventory allowance was added during this merge. Fresh
+exact-head independent CLEARs and executed successful family/combined gates
+remain required; earlier-head CLEARs are not carried through the conflict.
+
+## 2026-12-07 — #4130 repairs the composed AsterDEX family ceiling
+
+Master's composition of #4132 V3 clock recovery with #4131 exceeded the
+AsterDEX family ceiling by 383 bytes. The maintainer approved folding its
+generated reserve into #4130, without changing runtime code or build flags.
+PR run [47718954625](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47718954625),
+artifact `16016703446` (`wasm-family-asterdex`), sealed source
+`0e4940f2b0d1a0516b25a6b1b430d67df5dddaa0`, measured both optimized targets
+at 2,542,975 bytes, SHA256
+`029e95c1b20f3022b9304327f70d6281bdb570842a407cfc50296f03e83b18b0`.
+That CI merge has the exact tree of PR head
+`54aaeec67d15e13782ed02b24d1475b472f87a09`, including both earlier PRs;
+its sealed build-input fingerprint is
+`a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+
+The unchanged `update-wasm-caps.mjs` CLI validated the seal, source/run,
+fingerprint, pinned tools and flags, then generated an AsterDEX cap of
+2,553,856 bytes: `ceil((2,542,975 + 10,240) / 1024) * 1024`, an 11 KiB
+increase from 2,542,592 with 10,881 bytes reserve. This restores room for
+shipped V3 clock recovery and its composition with Bybit protective-amend
+refusal, not a diagnostic or optimizer allowance.
+
+The retained canonical combined modules were remeasured at 19,071,190 bytes,
+SHA256 `1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+Replanning from them preserves the 19,082,240-byte combined cap and 11,050-byte
+reserve. Every other family cap is unchanged by this addition. Fresh exact-head
+independent CLEARs and executed successful family/combined gates remain required.
+
+## 2026-12-06 — #4130 after the Bybit and AsterDEX merges
+
+The final merge order is #4131, #4132, then #4130. The maintainer approved a
+generated combined reserve measured with all three changes: shipped BingX TP/SL
+identity, racing-fill cascade fences and protection-state retention (#4130),
+Bybit protective-amend refusal (#4131), and AsterDEX V3 nonce/clock recovery
+without replaying uncertain writes (#4132).
+
+A canonical local build at the actual clean master merge
+`148ca845fb28442d2a815d8975ba2d47e39f0b9e`, atop master
+`fefebe10d9edbf7b5f242dba42b041ab6a972e54`, measured both optimized combined
+targets at 19,071,190 bytes, SHA256
+`1078fad7afd90e70d7de1c078c364bd671fdb2ae82e6c3d2eadb425b9b43f808`.
+The measured tree is `ebd027b9c60400cec5897c278bcfa1ccb663e472`, build-input
+fingerprint `a4c12725b2edfab69a7a6abcbedee21fae9d8cbfa62be7c775c984f2bb2db4ce`.
+This is local canonical evidence, not a CI seal. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,082,240 bytes: `ceil((19,071,190 + 10,240) / 1024) * 1024`, restoring
+11,050 bytes reserve. This adds 4 KiB to the earlier proposed combined cap,
+17 KiB in total above master's 19,064,832-byte cap.
+
+The same source's BingX family measures both targets at 2,518,498 bytes,
+SHA256 `bf7cdb8f9d5731059aceb8026ad7a4a19b599908a357fa487782d3086e8f9a01`,
+within the unchanged 2,523,136-byte family cap by 4,638 bytes. Rust 1.99.0,
+wasm-bindgen 0.2.129, Binaryen 132, required optimization, empty Rust flags,
+unchanged profiles and the canonical script's two `-Oz` passes were used for
+both builds. No family cap, optimizer setting or inventory allowance changed
+in this reserve commit. Final-head independent CLEARs and actually executed
+successful family/combined CI gates remain required.
+
+## 2026-12-06 — #4130/#4131 composed order-safety reserve
+
+The maintainer approved restoring the combined reserve for shipped order-safety
+bytes: BingX TP/SL identity (#4130) and Bybit protective-amend refusal (#4131).
+A canonical local combined build measured optimized web and Node modules at
+19,067,646 bytes, both SHA256
+`9e740575eef5324ae2a3d11e1d74fc9ca5daff9b6a3eef31ab9a8efdf4aae965`.
+This is a local composed measurement, not a CI-sealed artifact. Its source is
+the clean automatic merge of #4130
+`9af1d378ebf33907a1f4029261f3539901e5bf8b` and #4131
+`d8dc063f5b6d1a115372c1a34d67f48499e67505`, over master
+`0a03b62415e719c1ab299cf879adec537ca31bae`, with tree
+`ed3e81a2147f8f264af3c9463a22df41d5827e69`. The temporary no-commit merge was
+removed after retaining the measured packages; #4131's source and family-cap
+change are not included in #4130.
+
+The build ran `SAFE_CEX_WASM_OPT=required CARGO_BUILD_JOBS=2 bash
+sdk-rs/harness/build.sh` with pinned Rust 1.99.0, wasm-bindgen 0.2.129 and
+Binaryen 132 on PATH. Rust flags were empty, profiles unchanged, and the script's
+two `-Oz` passes ran for each target. The unchanged updater's
+`measureCombinedArtifact`, `planWasmCaps` and `serializeWasmCaps` generated
+19,078,144 bytes from this measurement: `ceil((19,067,646 + 10,240) / 1024) *
+1024`, a 13 KiB increase from 19,064,832 with 10,498 bytes reserve. Other family
+ceilings are unchanged by this combined-cap commit.
+
+The attempted bounded pair-comparison validator measured 19,065,112 bytes in
+CI, 52 bytes larger than the original hash-set validator's 19,065,060 bytes;
+that experiment was reverted before this composed build.
+
+The initial plan had #4130 landing first, but #4131 landed first at master
+`c80482b206b614d7344889b0078ea14990141da3`. A clean plain master merge into
+#4130 produced `42316b72086007a775197327462f4c6b886feedd`, tree
+`38909ecc86118065d79ccc0c532e937a44d6a226`, build-input fingerprint
+`015ea88d784d45f1144bcf2337363e4bd5c0c25d2937c94126207ae4fc580bd4`.
+The same canonical build was rerun on that actual merged head: both targets
+again measured 19,067,646 bytes with the identical SHA256 above. Re-running
+the unchanged generator API retained the 19,078,144-byte combined ceiling
+and 10,498-byte reserve. This second measurement is also local, not a CI seal.
+#4130 now lands second; no linear size-composition assumption was used.
+Fresh exact-head independent CLEARs, both actually executed successful
+combined-consumer jobs and final-head size checks remain merge gates.
+
+## 2026-12-06 — #4130 BingX native bracket identity and protection certainty
+
+CI [47709642399](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47709642399),
+artifact `16012399647` (`wasm-family-bingx`), sealed merge source
+`f6a333fab79c00ed91fa1758fed398aaacc960f4` for PR head
+`35bdd31d57bc10357318c426054c6a724e2ca221`, measured optimized web and Node
+modules at 2,512,272 bytes (Node SHA256
+`d8a7e174bc48099d40bdbd16326133d3debb69782318b720a035a94509f263d6`).
+`update-wasm-caps.mjs` validated the seal, source/run, pinned tools/flags and
+unchanged build-input fingerprint, then generated a BingX cap of 2,523,136
+bytes: measured size plus 10 KiB, rounded up to KiB, a 16 KiB cap increase
+with 10,864 bytes reserve. Native entry/leg ID transport, pending-leg tracking
+and conservative protection-evidence validation execute in the shipped order
+path; removing or gating them would restore the EYJ/F06/DZG safety failures.
+The combined ceiling remains 19,064,832 bytes; other families and build flags
+are unchanged. New-head executed combined consumers and size checks remain
+required before merge.
+## 2026-12-07 — master-only composed safety reserve
+
+The maintainer requested a budget-only unblock separate from the unmerged
+BingX identity work in #4130. Fresh canonical builds used master itself,
+`15391641549df17240eb2093a4981a66abffc809`, tree
+`6e01387c09d8ab25add36e04dee3ee6695e3bb36`, input fingerprint
+`5211f2170ddc1119a4f7cfb74270f0336115f98c9b802f9f045a6a81ce3dc55c`.
+No #4130 code is included, and BingX's cap stays 2,521,088 bytes.
+
+The earlier AsterDEX overrun measured 2,542,975 bytes before #4127 landed.
+Current master, including #4131, #4132 and #4127, measures 2,552,186 bytes
+for both AsterDEX targets, SHA256
+`a95c9e8fa6ee22c2fbdaea8f5442b38a1edf31723dd0ca3952a32a66170262a0`.
+Both combined modules measure 19,106,393 bytes, SHA256
+`82da8ce7b02fc2b9bb82df7a54588321d5fecf9dbfa960c3120aab7347a5075e`.
+Both already fit the newer master ceilings, but have less than 10 KiB reserve.
+
+The unchanged updater's `measureCombinedArtifact`, `planWasmCaps` and
+`serializeWasmCaps` generate AsterDEX 2,557,952 → 2,563,072 (+5 KiB),
+leaving 10,886 bytes reserve, and combined 19,112,960 → 19,117,056 (+4 KiB),
+leaving 10,663 bytes reserve. This restores the normal rounded 10 KiB reserve
+for shipped AsterDEX V3 clock recovery (#4132), Bybit protective-amend refusal
+(#4131) and engine-owned independent cleanup (#4127), without uncertain-write
+replay. Other family caps, runtime code and inventories are unchanged.
+
+These are local canonical measurements, not CI seals. Rust 1.99.0,
+wasm-bindgen 0.2.129, Binaryen 132, required optimization, empty Rust flags,
+unchanged profiles and the canonical two `-Oz` passes were used, with one
+Cargo process at `-j2`. One independent CLEAR and successful new-head family
+and combined gates remain required for this budget-only PR.
+
+## 2026-12-04 — #4068 combined position completeness after master merge
+
+CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
+at `ddd57bcac33cc08b4ad86b47af6ee50efe0f9d50` measured the optimized combined
+web and Node modules at 18,930,299 bytes (SHA256
+`c1571085d688e9635573ca9faa51a3ffaa4a22cd39640df023ca9f7a4742b056`). Both
+combined-consumer jobs passed all 52 tests before the byte ceiling failed.
+The position completeness changes composed with master exceed the previous
+18,892,800-byte combined ceiling. Restore the 10 KiB reserve, rounded up to KiB:
+18,940,928 bytes. Family ceilings and build flags are unchanged.
+
 ## Cutover values (2026-11-19, master d68c0f8d2053)
 
 - combined: 18087936
@@ -3356,3 +3770,954 @@ Cause: #3869's Unknown-outcome telemetry in `sdk-rs/venues/binance`, `bingx` and
 | --- | ---: | ---: | ---: |
 | combined | 18755546 (job 144942017180) | 18749440 | 18765824 |
 | bingx | 2484140 (job 144942017396) | 2481152 | 2494464 |
+
+## 2026-12-04 — #4090 typed expected-refusal causes
+
+These initial BingX, OKX and combined caps were set by commit
+`739f49447cca0cfc113e220d08f87ec256c002fe`.
+
+At #4090 head `e00e1ae90dc2d61d72deea271dad8f2628f52cbc`, Rust SDK run
+[47311875437](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47311875437)
+builds GitHub merge ref `6909be6a404ec4dbc96dcb46715abb2545ff3512` over master
+`e2979bc4aeda6503a91aa0fdc3828a1b712b2b84`. Typed refusal classification,
+structured notices and propagation add 583 B to BingX, 1329 B to OKX and 3679 B
+to combined versus that master's run 47303447397. The old caps had 530 B, 482 B
+and 3465 B left, so each crosses its ceiling.
+
+The family artifacts were downloaded and their seals, source/run, module hashes
+and current input fingerprints validated by `update-wasm-caps.mjs`. Combined
+consumers passed 52 tests before the byte-cap gate reported the matching web and
+Node measurement below (SHA-256 `b64c688989d2e4c8354ac2775bcc3361974fe90fa18b4d4ed56217abb833e5a5`).
+Rule 17 restores the 10 KiB reserve, rounded up to KiB; no code/profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2481205 (job 144969977488) | 2481152 | 2492416 |
+| okx | 2348879 (job 144969977854) | 2348032 | 2359296 |
+| combined | 18749654 (job 144969976725) | 18749440 | 18760704 |
+
+## 2026-12-04 — #4090 measured caps after merging master
+
+The cap-setting commit is the direct child of merge
+`fd3a0a7e23c1f43ca849bad96e7e557e587e2fb3` with subject
+`chore(wasm): set merged TEAL-208 caps from CI`; it adds this entry and sets
+the changed caps below. OKX retains its cap from `739f49447cca0cfc113e220d08f87ec256c002fe`;
+the merged measurement gives the same target. Both #3869 and #4090 history entries remain.
+
+Rust SDK run [47316728942](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47316728942)
+measures the merged source through CI merge ref
+`57225daf771cdaac87e9e0c18764260367e40129`. Downloaded family artifacts pass
+seal, run, source fingerprint and module hash validation. Web and Node sizes
+are equal for these modules. Each target is exactly
+`ceil((measured + 10240) / 1024) * 1024`, without taking the branch maximum.
+The combined package is from the same CI run; both modules have SHA-256
+`b3c05762407ac4c6d7eec4f1751f939d2e68d5adf82b577ee6b2b67e5e225b5f`.
+
+Against master `de45f62cbc470f8b91fecdc5219a7a78119d4940` artifacts from run
+47316187277, growth is BingX +576 B (2484140 B), Bitget +1515 B (3085651 B),
+OKX +1329 B (2347550 B), and combined +3668 B (18755546 B). It comes from
+the typed refusal classifiers and structured notice metadata; build profiles
+are unchanged. All family jobs completed; Bitget alone exceeded its ceiling.
+
+| module | measured B | cap at merge | measured cap B |
+| --- | ---: | ---: | ---: |
+| bingx | 2484716 (job 144986761521) | 2494464 | 2495488 |
+| bitget | 3087166 (job 144986761681) | 3086336 | 3097600 |
+| okx | 2348879 (job 144986761582) | 2359296 | 2359296 |
+| combined | 18759214 (job 144986760066) | 18765824 | 18769920 |
+
+## 2026-12-04 — #4087 raises caps at 94f2bfb7
+
+TEAL-292 (#4087) At #4087 head `94f2bfb7`, Rust SDK run 47287678253 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3069296 (job 144889117168) | 3068928 | 3080192 |
+
+## 2026-12-04 — #4087 raises caps at 0a92be89
+
+Bitget lost-row cancel, after the master merge of e2979bc4. At #4087 head `0a92be89`, Rust SDK run 47304514237 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bitget +8471 B (master 3081976 B), combined +8258 B (master 18745975 B).
+Cause: #4087's lost-row cancel and UTA preset routing in `sdk-rs/venues/bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18754233 (job 144945020016) | 18749440 | 18764800 |
+| bitget | 3090447 (job 144945020081) | 3086336 | 3101696 |
+
+## 2026-12-01 — #3870 OKX, KuCoin, BloFin, WEEX and Bitunix Unknown telemetry raises the combined cap
+
+#3870 wires the engine-sealed Unknown telemetry hook into OKX, KuCoin, BloFin, WEEX
+and Bitunix. At PR head `39a396e09f4`, Rust SDK run 46534735399 fails `combined
+consumers` (job 142258414723) and `replay combined consumers`: `combined wasm
+18292574 exceeds 18285568 bytes`. Every family fits. Rule 17 gives
+ceil((18292574 + 10 KiB) / 1 KiB) KiB = 18302976.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18292574 | 18285568 | 18302976 |
+
+## 2026-12-04 — #3870 raises caps at 47ab3a31
+
+unknown-outcome telemetry (#3870) At #3870 head `47ab3a31`, Rust SDK run 47267295700 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18714657 (job 144821658902) | 18703360 | 18725888 |
+
+## 2026-12-04 — #3870 raises caps at 2b166877
+
+unknown-outcome telemetry (#3870) At #3870 head `2b166877`, Rust SDK run 47280941843 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18730332 (job 144867059651) | 18725888 | 18741248 |
+
+## 2026-12-04 — #3870 raises caps at a3742ac5
+
+Engine-sealed Unknown telemetry for okx, kucoin, blofin, weex and bitunix. At #3870 head `a3742ac5`, Rust SDK run 47292428004 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `a7383c42`.
+
+Growth against master `07fe166d` (#3870's base; master run 47290141569 measures bitunix 2234762 B):
+bitunix +2225 B. Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and `sdk-rs/venues/bitunix`.
+Master already sat 1654 B under the cap, short of the 10 KiB reserve, so the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2236987 (job 144904697261) | 2236416 | 2247680 |
+
+## 2026-12-04 — #3870 raises caps at b597ef66
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of e2979bc4. At #3870 head `b597ef66`, Rust SDK run 47303730061 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +13670 B (master 18745975 B), kucoin +5938 B (master 2107121 B), okx +2017 B (master 2347550 B).
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and the okx, kucoin, blofin, weex and bitunix venue crates.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18759645 (job 144942146807) | 18749440 | 18769920 |
+| kucoin | 2113059 (job 144942147435) | 2110464 | 2123776 |
+| okx | 2349567 (job 144942147522) | 2348032 | 2360320 |
+
+## 2026-12-04 — #3870 raises caps at 265383af
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of 36d445df. At #3870 head `265383af`, Rust SDK run 47339676264 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +13718 B.
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crates, in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18772921 (job 145064978646) | 18769920 | 18783232 |
+
+## 2026-12-03 — #4068 raises the combined cap for positions completeness
+
+At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures
+18626379 (job 144468878865) against the branch's provisional 18628608, which leaves less
+than the 10 KiB reserve. The growth is TEAL-294's completeness proof: the STATUS bit,
+the per-venue census grants, and the positions/STATUS framing on every split route. Rule 17
+gives ceil((18626379 + 10 KiB) / 1 KiB) KiB = 18636800.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18626379 | 18588672 | 18636800 |
+
+## 2026-12-03 — #4068 raises the Bitget, Bybit and combined caps at 0bb2a730
+
+After merging master `7c304680` (#4070 and #4078), #4068 head `0bb2a730` measures the Bitget
+family at 3031130 (`wasm family (bitget)` job 144534998387; bitgetusdc shares the module),
+the Bybit family at 2820330 (job 144534998525), and `replay combined consumers` at 18649335
+(job 144534996863). Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3031130 | 3024896 | 3042304 |
+| bybit | 2820330 | 2818048 | 2831360 |
+| combined | 18649335 | 18636800 | 18660352 |
+
+## 2026-12-03 — #4068 raises the Bitunix and combined caps at f6870bcc
+
+After merging master `9e458bbf` (#4042 and #4062), #4068 head `f6870bcc` measures the Bitunix family at
+2213031 (job 144584678811) and `replay combined consumers` at 18667839 (job 144584676383); every other
+family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2213031 | 2210816 | 2224128 |
+| combined | 18667839 | 18660352 | 18678784 |
+
+## 2026-12-03 — #4068 raises the BloFin cap at ccdefdbc
+
+After merging master `c107f21c` (#4082 grew BloFin), #4068 head `ccdefdbc` measures the BloFin family at
+2298152 (job 144628767458); combined and every other family pass. Rule 17 gives
+ceil((2298152 + 10 KiB) / 1 KiB) KiB = 2309120.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2298152 | 2297856 | 2309120 |
+
+## 2026-12-03 — #4068 raises the Backpack and combined caps at b1661750
+
+After merging master `9d787e6e` (#4084 grew Backpack), #4068 head `b1661750` measures the Backpack family at
+2332103 (job 144657420886) and `replay combined consumers` at 18682407 (job 144657420065); the other 26 families
+pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2332103 | 2329600 | 2342912 |
+| combined | 18682407 | 18678784 | 18693120 |
+
+## 2026-12-04 — #4068 raises caps at def532b3
+
+After merging master `73a091de` (#4071 raised every family), TEAL-294's positions-completeness growth stacks on top. At #4068 head `def532b3`, Rust SDK run 47255747925 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18749518 (job 144783070008) | 18703360 | 18760704 |
+| bitget | 3075084 (job 144783070518) | 3068928 | 3086336 |
+
+## 2026-12-04 — #4068 raises caps at 113a11ea
+
+TEAL-294 (#4068) At #4068 head `113a11ea`, Rust SDK run 47280407787 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18765617 (job 144865025807) | 18760704 | 18776064 |
+| lighter | 2520948 (job 144865026588) | 2518016 | 2531328 |
+
+## 2026-12-04 — #4068 raises caps at c518193b
+
+Positions completeness. At #4068 head `c518193b`, Rust SDK run 47290361484 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `e88b3de9`.
+
+Growth against master `07fe166d` (#4068's base; master run 47290141569 measures backpack 2354129 B and
+bitunix 2234762 B): backpack +3716 B, bitunix +4320 B. Cause: #4068's position-completeness reporting in
+`sdk-rs/engine`, `sdk-rs/safe-cex-types` and each venue crate, including `sdk-rs/venues/backpack` and
+`sdk-rs/venues/bitunix`. Master already sat under the 10 KiB reserve for both (1071 B and 1654 B left), so
+the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2357845 (job 144897712638) | 2355200 | 2368512 |
+| bitunix | 2239082 (job 144897712875) | 2236416 | 2249728 |
+
+## 2026-12-04 — #4068 raises caps at 8caa02ad
+
+Positions completeness, after the master merge of e2979bc4. At #4068 head `8caa02ad`, Rust SDK run 47303740980 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): apexomni +3311 B (master 2340705 B), asterdex +1912 B (master 2505309 B), bingx +3580 B (master 2480622 B), bitget +7264 B (master 3081976 B), combined +48627 B (master 18745975 B), okx +4842 B (master 2347550 B), phemex +3598 B (master 2384906 B).
+Cause: #4068's position-completeness reporting in `sdk-rs/engine`, `sdk-rs/safe-cex-types` and every venue crate.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18794602 (job 144942564513) | 18776064 | 18805760 |
+| apexomni | 2344016 (job 144942565423) | 2343936 | 2355200 |
+| asterdex | 2507221 (job 144942565332) | 2506752 | 2518016 |
+| bingx | 2484202 (job 144942565287) | 2481152 | 2494464 |
+| bitget | 3089240 (job 144942565294) | 3086336 | 3099648 |
+| okx | 2352392 (job 144942565606) | 2348032 | 2363392 |
+| phemex | 2388504 (job 144942565730) | 2386944 | 2399232 |
+
+## 2026-12-04 — #4068 raises caps at dfe0ec22
+
+Positions completeness census (TEAL-294). At #4068 head `dfe0ec22`, Rust SDK run 47352768376 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47352768376 measured #4068 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): bitget +7285 B (master 3095650 B), bitrue +1636 B (master 2140769 B), combined +48545 B (master 18767474 B), kucoin +3047 B (master 2107652 B). Combined cap before is this PR's earlier raise (master 18769920); family caps before are master's.
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18816019 (job 145110315572) | 18805760 | 18827264 |
+| bitget | 3102935 (job 145110316927) | 3101696 | 3113984 |
+| bitrue | 2142405 (job 145110317179) | 2142208 | 2153472 |
+| kucoin | 2110699 (job 145110317147) | 2110464 | 2121728 |
+
+## 2026-12-04 — #4068 raises caps at e7e55437
+
+Positions completeness census (TEAL-294), after master 962715d6. At #4068 head `e7e55437`, Rust SDK run 47360656127 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +48580 B (master 18781166 B).
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18829746 (job 145139358533) | 18827264 | 18840576 |
+
+## 2026-12-03 — #3962 raises the Binance family cap
+
+At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
+(job 143971078044) and the five Binance `replay measurement` rows with
+`venue wasm 2547226 exceeds 2532352 bytes`. The growth is the TEAL-178
+entry-cancel TP/SL cascade: bracket links, the entry and leg read-backs, the leg
+cancels and their diagnostics. Rule 17 gives ceil((2547226 + 10 KiB) / 1 KiB)
+KiB = 2557952; every other family keeps its cap.
+
+The same run's `replay combined consumers` (job 143971077674) measured 18520390
+bytes against 18492416. The combined cap is not raised here; it is handed to the
+SDK shepherd. Against master's 18505728 it needs ceil((18520390 + 10 KiB) / 1 KiB)
+KiB = 18531328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2547226 | 2532352 | 2557952 |
+
+## 2026-12-03 — #3962 raises the combined cap
+
+At #3962 merge head `8158a739` (master `779fdafb`, after #3981 and #4026), Rust SDK
+run 47036384713 fails `combined consumers` (job 144014438421) and `replay combined
+consumers` (job 144014438491) with `combined wasm 18553747 exceeds 18541568 bytes`.
+The growth over master is #3962's TEAL-178 Binance entry-cancel cascade. Rule 17
+gives ceil((18553747 + 10 KiB) / 1 KiB) KiB = 18564096; every family keeps its cap.
+#4028 landed after that run, and this commit's CI run re-measures with it.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18553747 | 18541568 | 18564096 |
+
+## 2026-12-03 — #3962 raises the combined cap again after its BLOCK fix
+
+At #3962 head `c47bdfaa` (the TEAL-178 BLOCK fix `3b91df7d` plus master `dc565d7b`
+merged in, carrying #4028 and #4035), Rust SDK run 47045436668 fails `replay
+combined consumers` (job 144044714927) with `combined wasm 18573973 exceeds 18564096
+bytes`. `wasm family (binance)` stays within 2557952. Rule 17 gives
+ceil((18573973 + 10 KiB) / 1 KiB) KiB = 18584576; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18573973 | 18564096 | 18584576 |
+
+## 2026-12-04 — #3962 raises caps at ea287a44
+
+TEAL-178 (#3962) At #3962 head `ea287a44`, Rust SDK run 47280916873 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18817049 (job 144866772574) | 18719744 | 18828288 |
+| binance | 2648411 (job 144866773026) | 2564096 | 2659328 |
+
+## 2026-12-04 — #3962 raises caps at 744e2174
+
+Binance entry-cancel cascade, after the master merge of e2979bc4. At #3962 head `744e2174`, Rust SDK run 47303674327 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +100185 B (master 18745975 B).
+Cause: #3962's entry-cancel TP/SL cascade in `sdk-rs/venues/binance` (and the asterdex `OpenOrder` initializer), in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18846160 (job 144942074152) | 18828288 | 18856960 |
+
+## 2026-12-04 — #3962 raises caps at bea0d616
+
+Binance entry-cancel cascade (TEAL-178). At #3962 head `bea0d616`, Rust SDK run 47352814947 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `90443ddf` (CI's merged master; master run 47352744421): combined +100048 B (master 18767474 B).
+Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18867522 (job 145110375844) | 18856960 | 18878464 |
+
+## 2026-12-04 — #3962 raises caps at 18028f64
+
+Binance entry-cancel cascade (TEAL-178), after master 962715d6. At #3962 head `18028f64`, Rust SDK run 47361385745 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +100588 B (master 18781166 B).
+Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18881754 (job 145142034224) | 18878464 | 18892800 |
+
+## 2026-12-03 — #3989 raises the GRVT family and combined caps
+
+At #3989 head `0ad84a5a` (master `00a46feb` merged in), Rust SDK run 47022687233 fails
+`wasm family (grvt)` (job 143968724987) with `venue wasm 2265281 exceeds 2258944
+bytes`, and `combined consumers` (job 143968724952) with `combined wasm 18511233
+exceeds 18492416 bytes`. Master `00a46feb` alone measures grvt 2247896 B (sealed
+`wasm-family-grvt`, run 46900713205) and combined 18494919 B, so this PR's own growth
+is 17385 B in the family and 16314 B combined: TEAL-183's GRVT entry-cancel TP/SL
+cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| grvt | 2265281 | 2258944 | 2276352 |
+| combined | 18511233 | 18505728 | 18522112 |
+
+## 2026-12-04 — #3989 raises caps at 0caded60
+
+TEAL-183 GRVT entry-cancel cascade (#3989) At #3989 head `0caded60`, Rust SDK run 47270597449 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18747378 (job 144832686776) | 18703360 | 18757632 |
+| grvt | 2326359 (job 144832686777) | 2291712 | 2336768 |
+
+## 2026-12-04 — #3989 raises caps at a8b760ee
+
+TEAL-183 (#3989) At #3989 head `a8b760ee`, Rust SDK run 47286746876 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18767833 (job 144886157748) | 18757632 | 18778112 |
+
+## 2026-12-04 — #3989 raises caps at 0b4648ae
+
+GRVT entry-cancel cascade (round 14). At #3989 head `0b4648ae`, Rust SDK run 47329175892 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `de45f62c` (this PR's base; master run 47316187277): grvt +57133 B (master 2284448 B). Master's combined (job 144984512431) measures 18755546 B: combined +57023 B.
+Cause: #3989's entry-cancel TP/SL cascade and fill-evidence retention in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18812569 (job 145028977529) | 18778112 | 18823168 |
+| grvt | 2341581 (job 145028978174) | 2336768 | 2352128 |
+
+## 2026-12-04 — #3989 raises caps at cfcc05b5
+
+GRVT entry-cancel cascade (TEAL-183). At #3989 head `cfcc05b5`, Rust SDK run 47353295937 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47353295937 measured #3989 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): combined +61410 B (master 18767474 B). Cap before is this PR's earlier raise; master's cap is 18769920.
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18828884 (job 145112457552) | 18823168 | 18839552 |
+
+## 2026-12-04 — #3989 raises caps at 6d52f550
+
+GRVT entry-cancel cascade (TEAL-183), after master 962715d6. At #3989 head `6d52f550`, Rust SDK run 47360637688 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +61444 B (master 18781166 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18842610 (job 145140376867) | 18839552 | 18852864 |
+
+## 2026-12-04 — #3989 raises caps at e695e106
+
+GRVT entry-cancel cascade (TEAL-183), after master 57636bd4. At #3989 head `e695e106`, Rust SDK run 47374956847 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `57636bd4` (CI's merged master; master run 47374568588): combined +61303 B (master 18881754 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
+
+## 2026-12-04 — #4068 position completeness composed with GRVT cascade
+
+CI [47391210550](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47391210550/job/145248325173)
+at `6e73ed7ca0355135867e78b149739c011e6b95e7` measured optimized combined web
+and Node modules at 18,992,919 bytes (SHA256
+`b23f05cf91c025b336308b4625f58ad454c4eaae87e4f3ca15984dd2d23e9804`).
+The replay combined-consumer job passed all 52 tests before its byte ceiling
+failed. Position completeness composed with master's GRVT entry-cancel cascade
+exceeds the retained parent maximum of 18,954,240 bytes by 38,679 bytes.
+Rule 17 restores the 10 KiB reserve, rounded up to KiB: 19,003,392 bytes,
+leaving 10,473 bytes above this measurement. Family ceilings and build flags
+remain unchanged.
+## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
+
+At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
+`wasm family (asterdex)` (job 143968231269) with `venue wasm 2490655 exceeds 2480128
+bytes`, and `combined consumers` (job 143968231214) with `combined wasm 18509508
+exceeds 18492416 bytes`. Master `00a46feb` alone measures asterdex 2469766 B (sealed
+`wasm-family-asterdex`, run 46900713205) and combined 18494919 B, so this PR's own
+growth is 20889 B in the family and 14589 B combined: TEAL-181's AsterDEX entry-cancel
+TP/SL cascade. The job's combined ceiling was 18492416 B; merging master's bot #4014 restore
+(`9788c222`) then raised it to 18505728 B, the cap before this raise. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2490655 | 2480128 | 2501632 |
+| combined | 18509508 | 18505728 | 18520064 |
+
+## 2026-12-04 — #3983 raises the combined cap at fbee299e
+
+TEAL-181 adds the AsterDEX entry-cancel TP/SL cascade. After merging master `a2bf5190`, #3983 head `fbee299e`
+measures `replay combined consumers` at 18648344 (job 144767673005); every venue family passes. Rule 17 gives
+ceil((18648344 + 10 KiB) / 1 KiB) KiB = 18659328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18648344 | 18637824 | 18659328 |
+
+## 2026-12-04 — #3983 raises caps at cb65e3ac
+
+After merging master `73a091de` (#4071 raised every family), TEAL-181's AsterDEX cascade growth stacks on top. At #3983 head `cb65e3ac`, Rust SDK run 47255723978 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18715491 (job 144783298494) | 18703360 | 18725888 |
+| asterdex | 2518091 (job 144783298493) | 2506752 | 2529280 |
+
+## 2026-12-04 — #3983 raises caps at 3cbc5047
+
+TEAL-181 (#3983) At #3983 head `3cbc5047`, Rust SDK run 47280283208 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18735670 (job 144864537805) | 18725888 | 18746368 |
+
+## 2026-12-04 — #3983 raises caps at 9edcaa4a
+
+AsterDEX entry-cancel cascade, after the master merge of e2979bc4. At #3983 head `9edcaa4a`, Rust SDK run 47303687393 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): asterdex +26152 B (master 2505309 B), combined +18741 B (master 18745975 B).
+Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex` (asterdex family and the combined package).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18764716 (job 144942067304) | 18749440 | 18775040 |
+| asterdex | 2531461 (job 144942068323) | 2529280 | 2542592 |
+
+## 2026-12-04 — #3983 raises caps at ff30aae6
+
+AsterDEX entry-cancel cascade, after the master merge of 36d445df. At #3983 head `ff30aae6`, Rust SDK run 47339279986 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +18790 B.
+Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`, in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18777993 (job 145063447305) | 18775040 | 18788352 |
+
+## 2026-12-04 — #3983 raises caps at 1b4f02c2
+
+AsterDEX entry-cancel cascade, after master 962715d6. At #3983 head `1b4f02c2`, Rust SDK run 47360680240 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +18713 B (master 18781166 B).
+Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18799879 (job 145138118291) | 18788352 | 18810880 |
+
+## 2026-12-04 — #3983 raises caps at f89d3c2c
+
+AsterDEX entry-cancel cascade (TEAL-181) final, after master aeb9a994. At #3983 head `f89d3c2c`, Rust SDK run 47390982435 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `aeb9a994` (CI's merged master; master run 47390681594): combined +21343 B (master 18943057 B).
+Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18964400 (job 145245513307) | 18954240 | 18974720 |
+
+## 2026-12-04 — #4068 position completeness composed with Aster cascade
+
+CI [47402124427](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47402124427/job/145284140680)
+at `ad3d737eac5acb47fd9ccc52d6ebc50b43463e09` measured optimized combined web
+and Node modules at 19,014,244 bytes (SHA256
+`f9a7eaa0322b7d862037285eeee492e68cc8c13cad75a5e02c0e285253e78a60`).
+All 52 combined-consumer tests passed before the byte ceiling failed.
+Completeness composed with master's AsterDEX cascade adds 21,325 bytes over
+the previous 18,992,919-byte GRVT composition and exceeds the retained
+19,003,392-byte ceiling by 10,852 bytes. Rule 17 restores the 10 KiB reserve,
+rounded up to KiB: 19,024,896 bytes, leaving 10,652 bytes above this measurement.
+Family ceilings and build flags remain unchanged.
+
+## 2026-12-04 — #4089 raises caps at ad61fdaf
+
+OKX/Bybit retire refused public topics (round 4). At #4089 head `ad61fdaf`, Rust SDK run 47354503818 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47354503818 measured #4089 merged into master `90443ddf` (the CI merge ref); head `0b6d6b01` merges that master, so the trees match.
+Growth against master `90443ddf` (master run 47352744421): combined +5600 B (master 18767474 B). Cap before is master's.
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18773074 (job 145116882228) | 18769920 | 18784256 |
+
+## 2026-12-04 — #4089 raises caps at 139ac089
+
+OKX/Bybit retire refused public topics, after master 962715d6. At #4089 head `139ac089`, Rust SDK run 47360610173 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +5587 B (master 18781166 B).
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18786753 (job 145138819687) | 18784256 | 18797568 |
+
+## 2026-12-05 — SDK #4110 Bitget protection preservation (TEAL-357/EWR)
+
+At head `74af6e9a9077e964a7b3c3758604ee2bca8bfa41`, Rust SDK run
+[47543437947, combined consumers job 145747144109](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47543437947/job/145747144109)
+measures optimized web and Node modules at 19,026,594 bytes (SHA256
+`3fce08eec83db5114b6e2a511f0bf363054661e3ab56446308f5cf0d51e71b21`).
+Bitget's native Classic preset preservation and early replacement-child reconciliation,
+plus UTA WS protection decoding, exceed the 19,024,896-byte ceiling by 1,698 bytes.
+A local `inline(never)` experiment on the reconciliation helper gave no measurable
+shrink: both it and the unchanged local control produced 19,028,059-byte modules,
+1,465 bytes above CI. The experiment was discarded. Raise only combined by 12 KiB to
+19,037,184 bytes: ceil((19,026,594 + 10 KiB) / KiB) KiB, leaving 10,590 bytes.
+Rust behavior, family ceilings, build flags and the 10 KiB reserve target are unchanged.
+
+## 2026-12-05 — #4113 EZ4 native amend reconciliation
+
+The Binance reconciliation path now shares the native modify-response decoder.
+This removes its duplicate serde visitor and saves 1,581 bytes against the
+2,663,812-byte family at `aec2dbaffe4f727bd1955f1593581e2d67a8798f`
+(Rust SDK run 47546665086, sealed source `88117aa74c550564e46bbf32bc41c636a3c616f9`).
+The local post-shrink web and Node modules both measure 2,662,231 bytes using
+pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 with the unchanged
+`build.sh --venue binance` profiles and two `-Oz` passes per module.
+
+`planWasmCaps` generates 2,672,640 bytes from that measurement, restoring the
+10 KiB reserve rounded up to KiB: +13 KiB over 2,659,328, with 10,409 bytes
+remaining. The Binance family package, isolation and alias conformance pass.
+Other family caps, the combined cap and build flags remain unchanged.
+
+## 2026-12-05 — #4122 EZJ confirmed-amend admission fence (EZ4)
+
+At runtime head `29f8c3f92ec895c2d8f9708c3f2e7efc7adf9811`, canonical Rust SDK
+run 47572565383 (sealed source `6b879a36a613e2f6c2c61a4e0b8b9a10c7059cbb`)
+measures Binance at 2,676,834 bytes, 4,194 over the 2,672,640 ceiling. Compact
+command/epoch proof attribution is enabled only by Binance; all 27 family
+artifacts pass the generator's seal validation. A cold-pointer shrink added
+105 bytes against a same-environment local control and was discarded.
+
+`planWasmCaps` raises only Binance to 2,688,000 (+15 KiB), the minimum whole-KiB
+ceiling with the existing 10 KiB reserve: 11,166 bytes remain. No other family
+cap changes. The same CI run's web/Node combined modules are 19,038,339 bytes
+(SHA256 `889b0158c1fccf14c223e9703320ab13f72de0cb7c0e8e01f4e79ae73ae2cc9e`),
+under the unchanged 19,053,568 cap by 15,229 bytes. Profiles, optimizer passes
+and the budget mechanism remain unchanged.
+
+## 2026-12-06 — #4112 Backpack protection-preservation fix
+
+The exact-head replay measurement at `eac92b99c3dbfbfbfb8d46daeb1422c9d4682dbd`
+reports the optimized Backpack module at 2,370,804 bytes, 2,292 bytes above its
+2,368,512-byte cap. A direct-field decoder shrink attempt increased the optimized
+module size and was discarded. Restore the 10 KiB reserve, rounded to KiB:
+2,381,824 bytes (+13 KiB). Only the Backpack ceiling changes; build flags and
+budget mechanism stay unchanged.
+
+## 2026-12-06 — #4114 preserves Hyperliquid order protection
+
+Canonical optimized local web and Node artifacts for runtime head `408e7b03052`
+measure 2,589,746 bytes each (SHA-256
+`777bb1531ae0943e01cbc35f706a1ba03f785e6619d79eee3fb0b23d38e065c3`).
+Sparse WS reduce-only preservation and fail-closed native child/grouping guards
+exceed the prior cap by 1,074 bytes. A typed-child decoder shrink increased size
+and was discarded. The existing updater's measured-size-plus-10-KiB policy rounds
+the cap to 2,600,960 (+12 KiB), leaving 11,214 bytes reserve. Build flags and the
+budget mechanism are unchanged; CI still supplies required fresh-head evidence.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2589746 | 2588672 | 2600960 |
+
+## 2026-12-06 — #4115 preserves BingX linked order protection
+
+Canonical optimized local web and Node artifacts for runtime head `750f1efd9eb`
+each measure 2,496,355 bytes (SHA-256
+`d1bb7b47c1ca3298aaff974611345ac05aa355b22d2432ce003257263f0d6712`).
+Native parent aliases, unknown/positive protection evidence and frame-fed write
+fences exceed the previous cap by 867 bytes. Removing redundant native-payload
+cloning saved 491 bytes and is included in the runtime fix. The existing updater
+rounds measured size plus its 10 KiB reserve to 2,506,752 (+11 KiB), leaving
+10,397 bytes reserve. Build flags and the budget mechanism are unchanged;
+required fresh-head CI remains independent evidence.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2496355 | 2495488 | 2506752 |
+
+## 2026-12-06 — coordinated protection-preservation batch combined cap
+
+The coordinator authorized one +16 KiB combined raise for the 2026-12-05
+protection-preservation batch: #4113 EZ4, #4114 Hyperliquid and #4115 BingX.
+It is applied in #4114 because that PR now lands first; #4115's identical
+ceiling becomes a no-op when master is merged, with one history entry for
+this coordinated raise.
+
+At #4114 merged runtime head `b604f1c3206378b346e88bf01623651045605643`,
+canonical optimized local web/Node combined modules both measure 19,038,424
+bytes (SHA256 `34f3f46b1b9f934beef341356906f5db6f4b31f461967cfd7d5b369b7e1afcd3`),
+1,240 bytes over the inherited 19,037,184 ceiling. The generator merges the
+coordinator's explicit 19,053,568 floor, leaving 15,144 bytes over this
+measurement and room for the batch's subsequent composition. The measured
+rule-17 target is 19,049,472; the full raise is a coordinated batch ceiling.
+
+The earlier #4115 runtime `ccca1dc1f7a66394d6813593a8421a7bf1da3a0a`
+measured 19,038,019 bytes with identical optimized web/Node modules (SHA256
+`1b990db13a1342d459316aa52eeec91047b936ddcf395d864cb759f630ce2d19`),
+835 bytes over the inherited cap. This same floor covers that composition.
+Family caps, profiles, flags, the reserve target and budget mechanism are
+unchanged. Fresh combined-consumer CI remains required.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19038424 | 19037184 | 19053568 |
+
+## 2026-12-06 — #4127 engine-owned independent cascade cleanup (TEAL-362)
+
+All 27 family artifacts from canonical Rust SDK run
+[47644732743](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47644732743)
+pass the generator's seal validation at merge source
+`c951fe32f33d152ac6cae4487e2c9426abe2dde2`. Its build-input fingerprint matches
+runtime head `6d303db001a1393a35f4d7b975e4ce1f9fd7bec0` exactly. The canonical
+local combined web and Node modules at that runtime head each measure
+19,089,616 bytes (SHA256
+`a4c9b76f275b024a7b7c12b71337ad8cf1949fd99b7235094e357d534287f80e`).
+
+Before raising any ceiling, shared admission was factored into CoreCx and optional
+expiry/failure adapters were gated by venue. The five-venue prototype shrank from
+19,116,968 to 19,073,132 bytes before adding the bounded GRVT/WOO native queues.
+The completed seven-venue implementation exceeds the inherited combined ceiling
+by 36,048 bytes. `planWasmCaps` generates only the necessary over-cap family and
+combined increases below, restoring the existing 10 KiB reserve rounded to KiB.
+Under-cap family ceilings, build flags, optimizer passes and construction
+membership remain unchanged. The final plain-cancel test receives formatting only
+after these source-bound measurements; runtime code is unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| asterdex | 2546883 | 2542592 | 2557952 | **2557952** (+15360) | 11069 |
+| bingx | 2509942 | 2506752 | 2521088 | **2521088** (+14336) | 11146 |
+| bitunix | 2249968 | 2249728 | 2260992 | **2260992** (+11264) | 11024 |
+| bybit | 2875889 | 2874368 | 2886656 | **2886656** (+12288) | 10767 |
+| grvt | 2363666 | 2352128 | 2374656 | **2374656** (+22528) | 10990 |
+| lighter | 2532680 | 2531328 | 2543616 | **2543616** (+12288) | 10936 |
+| mexc | 2200849 | 2199552 | 2211840 | **2211840** (+12288) | 10991 |
+| okx | 2367544 | 2363392 | 2378752 | **2378752** (+15360) | 11208 |
+| txflow | 2387492 | 2385920 | 2398208 | **2398208** (+12288) | 10716 |
+| weex | 2271357 | 2270208 | 2282496 | **2282496** (+12288) | 11139 |
+| woo | 3103219 | 3093504 | 3113984 | **3113984** (+20480) | 10765 |
+| combined | 19089616 | 19053568 | 19100672 | **19100672** (+47104) | 11056 |
+
+## 2026-12-06 — #4128 terminal relay route classification and reconnect
+
+CI [47666762142](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47666762142)
+for PR head `4389f302666ec2f1b9238f3e73406f9b51ba86fd` sealed its merge-ref
+source `3641424bc0e6da9feba96649d79b1fcc3a2714eb`. The shared typed refusal
+and explicit reconnect boundary grow five families past their current ceilings
+by 42–683 bytes. `update-wasm-caps.mjs` validated that run's sealed artifacts
+and the byte-identical build-input fingerprint of the PR head, then restored
+the existing 10 KiB reserve, rounded up to KiB. The combined cap and build flags
+are unchanged. Independent exact-head CLEARs must name this cap growth.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| grvt | 2352595 | 2352128 | 2363392 | **2363392** (+11264) | 10797 |
+| lighter | 2531500 | 2531328 | 2542592 | **2542592** (+11264) | 11092 |
+| mexc | 2199680 | 2199552 | 2210816 | **2210816** (+11264) | 11136 |
+| txflow | 2386603 | 2385920 | 2397184 | **2397184** (+11264) | 10581 |
+| weex | 2270250 | 2270208 | 2281472 | **2281472** (+11264) | 11222 |
+
+## 2026-12-06 — #4128 combined route lifecycle reserve
+
+CI [47669902575 / combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47669902575/job/146147177081)
+for PR head `372aeaabc66df7f9df00fd667c0c6ac36501576e` passed all 52 combined
+capability conformance tests, then measured both optimized web and Node modules
+at 19,054,196 bytes (SHA256
+`18df534a147e06575994890d4062e56347229ae1e19339ce07010e2a0c7ceab7`).
+The typed refusal, reconnect and startup-readiness changes exceed the combined
+ceiling by 628 bytes. The size gate stops before artifact upload; the same-run
+budget log supplies both measurements and hashes. `planWasmCaps` restores the
+documented 10 KiB reserve, rounded up to KiB, in this separate cap commit.
+Family caps and build flags are unchanged. New exact-head CLEARs must name this
+combined cap growth as well as the earlier five-family increases.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19054196 | 19053568 | 19064832 | **19064832** (+11264) | 10636 |
+
+## 2026-12-06 — #4127 bounded cleanup after the master merge
+
+Canonical Rust SDK run [47705875692](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47705875692)
+sealed the Crypto.com, Kraken and Paradex family artifacts at merge-ref source
+`2cad9134cc671448cfa3c9efff4226707715b1f7`. The measured input fingerprint
+`a589c18bf8ee68f2b58a38e096a2b8c4047fe821ff44c08a1d874d7a53842ff1`
+matches runtime head `340063e1f24dfe563ad2f3e56396285f1fa4c056` exactly.
+`update-wasm-caps.mjs` validated each seal and Node module hash, measured the
+larger optimized web/Node module, and restored the existing 10 KiB reserve
+rounded up to KiB. These families exceed their inherited ceilings by 869,
+1,268 and 140 bytes respectively. Unmeasured family and combined caps, build
+flags and optimizer settings are unchanged. New exact-head CLEARs must name
+this measured cap growth. Follow-up TxFlow, Bybit and Bitget fixture changes
+only handle the new action variant and change no runtime source.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cryptocom | 2049893 | 2049024 | 2060288 | **2060288** (+11264) | 10395 |
+| kraken | 2526452 | 2525184 | 2537472 | **2537472** (+12288) | 11020 |
+| paradex | 2555020 | 2554880 | 2566144 | **2566144** (+11264) | 11124 |
+
+## 2026-12-06 — #4127 final cleanup lifecycle combined reserve
+
+Canonical Rust SDK run [47711688444 / combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47711688444/job/146279241155)
+for head `7c22d84ec26e626cd894961b0a012f55e220263a` checked out merge-ref
+`df75f0dffaddd7c7b6adb7304f96bc1c85d18d2a` and passed all 52 combined
+capability conformance tests. Both optimized web and Node modules measured
+19,102,687 bytes (SHA256
+`5062890e74dfbc9ca9456e1bcd4e2b1e440f7a20459e3610b9e6b7c1b171e5a9`),
+exceeding the inherited combined ceiling by 2,015 bytes. The size gate stops
+before combined artifact upload; its same-run budget log supplies both module
+measurements and hashes. The run's Binance family seal independently validates
+the merge-ref source and build-input fingerprint
+`edc6a0887a2abae77cd8c3e97908b52a7348aa27c73f2f4b2b6cc34f86b0abe6`
+against the clean PR head. `planWasmCaps` restores the documented 10 KiB reserve,
+rounded up to KiB, in this separate cap commit. Family caps, build flags and
+optimizer settings are unchanged. Fresh exact-head CLEARs must name this
+combined growth as well as the retained earlier increases; new-head CI must
+execute and pass the complete combined-consumer job.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19102687 | 19100672 | 19112960 | **19112960** (+12288) | 10273 |
+
+## 2026-12-06 — #4131 expected protective-amend refusal classification
+
+CI [47708985771](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47708985771)
+for PR head `ae1c835c6c80f53fc0a60566a0305aedd65a1fe1` sealed its merge-ref
+source `2c75cdbdd313e6128e257991dd0f1491a95e0a0c`. Artifact `16012008437`
+measures optimized Bybit web and Node modules at 2,874,456 bytes (SHA256
+`60d0a1a70e99257b305daccac8a090c2cf67dbadb183ea0161b83c3b45440a5e`),
+88 bytes above the family ceiling. These inputs retain the typed protective
+refusal through Bybit planning and strip warning eligibility after effects or
+uncertainty; no order, position or trigger guard is weakened to save bytes.
+
+`update-wasm-caps.mjs` validated the artifact seal, source/run, pinned tools and
+flags, and the byte-identical build-input fingerprint at the PR head. It raises
+only Bybit to 2,885,632 bytes, the minimum whole-KiB ceiling with the existing
+10 KiB reserve, leaving 11,176 bytes. The same run's combined artifact
+`16012779570` measures web and Node at 19,055,315 bytes (SHA256
+`94db2fdf21c37fcfd1dc5bc41d161b3f1c132daa71b6c0d56a83364ff0425839`),
+9,517 below the unchanged 19,064,832 combined cap. Other family caps, profiles,
+optimizer flags and the budget mechanism are unchanged. Fresh exact-head
+Codex and Opus CLEARs must name this family cap growth; successful combined
+consumers at the new head remain required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bybit | 2874456 | 2874368 | 2885632 | **2885632** (+11264) | 11176 |
+
+## 2026-12-06 — #4127 Bitget reserve after protective-refusal merge
+
+Canonical Rust SDK run [47714674190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47714674190)
+sealed Bitget family artifact `16015270560` at merge-ref source
+`797d65a4e4ed5e50dab71e71bab78346fd6dc4c2`. Its build-input fingerprint
+`bb245f6e1b621aa9d6432631fdbb52e33173c0d9f184288791823f927bb824c6`
+matches clean runtime head `1e63f3768422b5db1838c2a0050e6caa81a6cc8b`.
+Both optimized web and Node modules measure 3,114,299 bytes (SHA256
+`c02ccf6fa480f835415b76be93cc44d0c0934591aad2f994c1a205fb5a14be4a`),
+315 bytes above the inherited family ceiling. The same overrun stops the
+Bitget USDC replay before measurement. `update-wasm-caps.mjs` validates the
+artifact seal, source/run identity, pinned tools and flags, and module hashes,
+then restores the existing 10 KiB reserve rounded up to KiB. This separate
+cap commit changes no other ceiling, runtime code or optimizer setting.
+Fresh exact-head CLEARs must name this growth alongside the retained earlier
+increases; all new-head Rust checks and executed combined consumers remain required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bitget | 3114299 | 3113984 | 3125248 | **3125248** (+11264) | 10949 |
+
+## 2026-12-07 — #4140 guarded-amend WASM reserve
+
+Canonical Rust SDK run [47756207904](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47756207904)
+sealed family artifacts `16032830735` (Hyperliquid) and `16032019340` (TXFlow)
+at merge-ref source `4353e8287d181a417cfe7da523360b82bd31b3c7`, whose parents
+are master `eb3c255495d1767d797723d38ca40b13126eb601` and runtime head
+`cc2f00016de5932f952bc3b747891309c2031c5b`. The sealed build-input fingerprint
+`dfb008a715b82795606f0c2fe0a54d339d4b91ad23b455f48c1272fa0789db2a`
+matches that runtime head. Combined artifact `16032781462` belongs to the same run.
+
+The unchanged `update-wasm-caps.mjs` validates family source/run, fingerprints,
+pinned tools, flags and seals, and checks each family's Node module against its
+seal. It reads the web and combined modules without checking their hashes against
+a seal; the combined artifact has no seal and is bound only to the same run.
+It generates the minimum whole-KiB caps with the existing 10 KiB reserve.
+Independent comparison confirms web and Node sizes/hashes agree for each module:
+Hyperliquid `c3dcd55252b4af7dcd97db9385cb8c86bdc3bf0d5b8d622707f9762f1def0b2e`,
+TXFlow `4e209f1b17c354c740275ced8fdb8e05dbd328eeefae438d1ed383f063d375fb`,
+combined `b495fa0759d36e7c4882e19d8268f589e5515493ad107c2e9d985a7775edcdde`.
+Other family ceilings, profiles, optimizer flags and budget policy are unchanged.
+Fresh independent exact-head CLEARs must name all three generated raises;
+new-head CI, including executed combined consumers, remains required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19131594 | 19140608 | 19142656 | **19142656** (+2048) | 11062 |
+| hyperliquid | 2598999 | 2600960 | 2610176 | **2610176** (+9216) | 11177 |
+| txflow | 2390242 | 2398208 | 2401280 | **2401280** (+3072) | 11038 |
+
+## 2026-12-07 — #4146 typed request-refusal WASM reserve
+
+Canonical Rust SDK run [47805347954](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47805347954)
+sealed Coinbase artifact `16054295893` at merge-ref source
+`6e72de6be28b7065f9fa3b12858818bfca2c3635`, whose parents are master
+`eb55d8df956732f7879a37b6a92344c8d0da1ba0` and runtime head
+`1c9a43888e7d023c2a6114d377c3471199ee56f8`. Its build-input fingerprint
+`d80dba6a9c2d25f9e14a232d4115edbb1291042d00b1429ad9eaaca3a6a2f0ef`
+matches that runtime head. Both failing Coinbase checks reported the same
+2,577,345-byte module, 3,009 bytes above the previous cap.
+
+The unchanged `update-wasm-caps.mjs` validates the sealed source/run,
+fingerprint, pinned tools and flags, and the Node module against its seal.
+Independent SHA-256 comparison confirms identical web and Node modules:
+`5b47ec8d163dd9d6e19c85bb81254f71b951b243445d9ea5979885f239103269`.
+The generated cap retains the existing 10 KiB reserve; all other caps,
+profiles, optimizer flags and budget policy stay unchanged. Fresh independent
+exact-head CLEARs must name this growth; new-head CI, including executed
+combined consumers and WASM families, remains required.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| coinbase | 2577345 | 2574336 | 2587648 | **2587648** (+13312) | 10303 |

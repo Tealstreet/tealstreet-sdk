@@ -5,6 +5,14 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Diagnostic formatting
+
+Native journal text, order-audit error text, hosted notices and Sentry use the
+shared `safe_cex_engine::diagnostic` copy policy. Apply it before clipping.
+Credential-bearing envelopes, route plans, responses and events have closed
+Debug forms. The server panic hook emits only code location, including when
+Sentry is disabled. Preserve the existing signer request-ID hash role.
+
 ## Bybit acknowledgement audit
 
 Order audits decode the native legacy error wrapper before their unchanged
@@ -26,6 +34,11 @@ numeric stages here, never identifiers, and never estimate a stage not observed.
 
 ## History reply completeness
 
+On venues with partial-result history contracts, a native later-page request-budget
+refusal keeps accepted rows and adds the closed `requestBudgetRefused` fact. Hosted
+completeness retains `rateLimited/notSent`. Strict-rejection venues such as BingX
+return the typed failure without rows; first-page refusals also fail typed.
+
 Command-owned `history.incomplete` notices retain a closed reason and optional
 later-page failure record in that command's pending reply. Successful hosted
 history rows carry it in `data.completeness`; unknown metadata falls back to the
@@ -34,6 +47,15 @@ Native floating-point and integer JSON command IDs must both name an exact u32;
 malformed or unrelated owners cannot mark another reply or become command zero.
 Replacement assertions clear previous failure detail. Read results, rejection,
 paging, retries, deadlines and write behavior retain their existing contracts.
+
+## Account stop reasons
+
+The additive `account stopped` reason contract is documented in
+`../../README.md` under Hosted account stop diagnostics. Keep the wire reason
+closed and kebab-case, and derive it from the native handle's first disposal
+cause before cleanup. Missing/unclassified causes are `unknown`; only the
+existing actor-cause plus active-drain guard permits `moving`. This metadata
+must not affect resume grace, ownership, signing, retries or teardown.
 
 ## Connection-local public pacing
 
@@ -70,6 +92,14 @@ error capture. A new transport error wording falls into `other` until
 there, never error text to the fingerprint. Only `proxy_auth` is an error level.
 
 ## Router lease-fence diagnostics
+
+Authenticated lease heartbeats reserve one fresh renewal per active user every
+ten monotonic seconds. Extra heartbeats have per-user and shared budgets; see
+`DESIGN.md` under Router ownership lease and self-fencing. Keep budget state in
+the bounded lease records, and never let shared exhaustion spend a reservation.
+Validate a whole batch before admission; mixed batches retain independently
+admitted users and exact `accepted`/`untracked` counts. Epoch, expiry, generation,
+grace and boot-bound ACK rules remain unchanged.
 
 Router lease fences snapshot `Running::jobs()` before disposal. The journal
 includes `running_jobs`, `paused_jobs` and `pending_work`. Only a positive running
@@ -703,8 +733,10 @@ DELEGATED request; otherwise `dispose_for` stops and erases as before. Before th
 one device switching that account to LOCAL/COSIGNED (which disposes first) stopped
 it for every device. What never keeps the key: a COSIGNED tab attached to the
 resident, a parked holder, and the leaving registration's own half-open socket
-(detached with it, so its idle-out cannot start 48 h retention). An unjoined
-socket's `dispose_delegated` stays unconditional: it names no registration.
+(detached with it, so its idle-out cannot start 48 h retention). Dispose requires
+this socket's admitted label; unjoined disposal cancels only local pending work
+and receives a typed refusal. Retained residents must first rejoin through the
+normal proof or resume path.
 Detachment and the keep decision run on EVERY disposed alias, including when the
 socket keeps another alias. A detached label loses command authority through
 `Registry::holds_label`, which session cleanup, order admission and the deferred
@@ -806,3 +838,22 @@ possession proof. See `docs/plans/callers/hosted-account-identity.md` for the ho
 fields and NEEDS-NX requirements. Existing public-only identities remain unchanged.
 The non-Bybit TWAP owner moved from uid to actor digest; roll that release only
 through the pre-roll check in `DESIGN.md` under "Drain and roll".
+
+## Per-user admission and resident limits
+
+`DESIGN.md` documents per-user proof/construction concurrency and pacing, the
+DELEGATED live-plus-retained quota and explicit retained replacement, expired
+idle lease reclamation, and sticky memory-lock health detail. Keep final quota
+checks atomic with publication and mode upgrade; never select a live account
+for capacity replacement. Socket-local topic/registration bounds remain separate.
+
+
+## Per-user venue budgets and notification fairness
+
+`venue_budget` owns host-only request allowances, separately from admission
+concurrency/pacing and global venue limiters. See DESIGN.md for bounds and sizing.
+Every new private transport must capture the registry's same user/family budget;
+probes force startup, and write-owned read prerequisites use the write reserve.
+Preserve typed rateLimited/notSent refusals before handoff and existing partial
+outcome rules. Fill eviction and retry trimming stay within their owner;
+lifecycle notices retain priority over fills at total capacity within the user cap.

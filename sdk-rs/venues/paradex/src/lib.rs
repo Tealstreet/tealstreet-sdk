@@ -91,6 +91,14 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        // JWT renewal serves queued writes even when a polling read triggered it.
+        Some(matches!(
+            pending,
+            Pending::Trade(_) | Pending::Account(account::Request::Auth { .. })
+        ))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Paradex")
     }
@@ -366,6 +374,15 @@ impl Venue for Paradex {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) => {
+                self.trading
+                    .on_refused(cx, &mut self.account, request, error)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::Account(account::Request::Auth { .. }) => {
+                self.account.auth_failed(cx, error);
+                self.failures(cx);
+            }
             Pending::BookQuery(context) => {
                 let _ = cx.fail_context(&context, error);
             }

@@ -313,7 +313,9 @@ fn an_owned_row_outside_the_coinm_catalogue_is_named_and_a_flat_one_is_not() {
         Some(&Ok(r#"{"skipped":["ETHUSD_250926"],"open":[]}"#.to_owned()))
     );
 
-    let flat = unlisted.replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"");
+    let flat = unlisted
+        .replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"")
+        .replace("\"notionalValue\":\"0.05\"", "\"notionalValue\":\"0\"");
     let mut h = coinm();
     read(&mut h, 71);
     answer(&mut h, COIN, &flat);

@@ -54,6 +54,13 @@ const SERIAL: SerialCall = SerialCall {
 pub(crate) const CODES: CodeTable = CodeTable {
     // Rows match first to last, so the exact codes below win over the 51xxx range.
     rows: &[
+        // 51169: No position in this direction to reduce/close.
+        // https://www.okx.com/docs-v5/en/#error-code-trade-class
+        Row {
+            key: Key::Int(51169),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         // docs-v5: filled, canceled or absent. This proves Cancel only, not
         // which terminal state a later order frame or census will publish.
         Row {
@@ -2482,6 +2489,20 @@ impl Okx {
                 let bracket = split.map(|(link, id)| bracket_for(job, link, id));
                 match decided {
                     Ok(Some((link, (side, pos_side), settled))) => {
+                        if let Err(error) =
+                            cx.plan_independent_writes(&request.context, 120, 120_000)
+                        {
+                            let plan = job.plan.clone().expect("admitted cascade");
+                            let mut error = error.venue_error();
+                            error.message = format!(
+                                "{}. {}",
+                                error.message,
+                                job.cascade[index].unconfirmed("cleanup could not be admitted")
+                            );
+                            error.presents = true;
+                            let _ = cx.fail_plan(&plan, error);
+                            return;
+                        }
                         let cascade = &mut job.cascade[index];
                         cascade.link = link.stem;
                         cascade.side = side;
@@ -3525,7 +3546,10 @@ impl Okx {
             }
         }
         let mut error = rejection(message, code, status);
-        if matches!(verdict, Ok(Verdict::Refused(_) | Verdict::RefusedResend(_))) {
+        if matches!(
+            verdict,
+            Ok(Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_))
+        ) {
             // 51503 ("already filled or canceled") refusing an amend that changed nothing.
             if code == Some("51503")
                 && request.path == "/api/v5/trade/amend-order"
@@ -3566,6 +3590,24 @@ impl Okx {
         mut error: VenueError,
         mut uncertain: bool,
     ) {
+        if cx.independent_write_plan_active(&request.context)
+            && let Some(job) = self.trading.jobs.get_mut(&request.command)
+            && let Some(CascadeStep::Cancel(index, kind)) =
+                job.steps.front().and_then(|step| step.cascade)
+        {
+            job.cancel_report
+                .unconfirmed
+                .push(job.cascade[index].leg_unknown(kind, &error.message));
+            job.steps.pop_front();
+            let plan = job.plan.clone().expect("admitted cascade");
+            if !job.steps.is_empty()
+                && let Ok(slot) =
+                    cx.continue_serial_plan(&plan, &request.slot, &request.context, next_call(job))
+            {
+                self.issue(cx, request.command, slot);
+                return;
+            }
+        }
         if let Some(plan) = self
             .trading
             .jobs
@@ -3756,43 +3798,42 @@ impl Okx {
                 Some(note) => format!("{note}; {unknown}"),
                 None => unknown,
             });
-            let indexed_unknown = error.elements.as_ref().and_then(|elements| {
-                elements
-                    .0
-                    .iter()
-                    .find(|element| matches!(element.result, ElementResult::Unknown { .. }))
-            });
-            let identity =
-                reporting_identity(step, indexed_unknown.map(|element| element.element.index));
-            let mut fields = vec![
-                ("command", command.into()),
-                (
-                    "placedCount",
-                    job.ids.iter().map(|_| 1.0).sum::<f64>().into(),
-                ),
-                // Put the unconfirmed identity before the body so the
-                // engine's 512-byte log cap cannot hide a later batch row.
-                (
-                    "unknownRequest",
-                    match &identity {
-                        Some(identity) => format!("{identity}; {}", step.body),
-                        None => step.body.clone(),
+            // Replyless failures are reported once by the engine's #3359 hook.
+            // Native decoded replies keep their existing companion event.
+            if current.is_some() {
+                let indexed_unknown = error.elements.as_ref().and_then(|elements| {
+                    elements
+                        .0
+                        .iter()
+                        .find(|element| matches!(element.result, ElementResult::Unknown { .. }))
+                });
+                let identity =
+                    reporting_identity(step, indexed_unknown.map(|element| element.element.index));
+                let mut fields = vec![
+                    ("command", command.into()),
+                    (
+                        "placedCount",
+                        job.ids.iter().map(|_| 1.0).sum::<f64>().into(),
+                    ),
+                    // Only the unconfirmed identity: telemetry never carries the request body.
+                    (
+                        "unknownRequest",
+                        identity.clone().unwrap_or_default().into(),
+                    ),
+                ];
+                if let Some(element) = indexed_unknown
+                    && let ElementResult::Unknown { error } = &element.result
+                {
+                    fields.push(("index", (element.element.index as f64).into()));
+                    if let Some(identity) = identity {
+                        fields.push(("targetOrderId", identity.into()));
                     }
-                    .into(),
-                ),
-            ];
-            if let Some(element) = indexed_unknown
-                && let ElementResult::Unknown { error } = &element.result
-            {
-                fields.push(("index", (element.element.index as f64).into()));
-                if let Some(identity) = identity {
-                    fields.push(("targetOrderId", identity.into()));
+                    if let Some(code) = &error.venue_code {
+                        fields.push(("venueCode", code.to_string().into()));
+                    }
                 }
-                if let Some(code) = &error.venue_code {
-                    fields.push(("venueCode", code.to_string().into()));
-                }
+                cx.event(Level::Warn, "order.outcome_unknown", unknown_text, fields);
             }
-            cx.event(Level::Warn, "order.outcome_unknown", unknown_text, fields);
         }
         // A sibling rests: the caller must be told even though this call failed.
         if !job.ids.is_empty() {
@@ -3849,6 +3890,13 @@ impl Okx {
         let Some(job) = self.trading.jobs.get(&request.command) else {
             return;
         };
+        if job
+            .steps
+            .front()
+            .is_some_and(|step| matches!(step.cascade, Some(CascadeStep::Cancel(..))))
+        {
+            return;
+        }
         if let Some(writes) = job.writes.as_ref() {
             evidence.write_plan(writes);
         }
@@ -4021,7 +4069,7 @@ fn native_refusal(
     Ok(
         if matches!(
             fact.verdict(),
-            Verdict::Refused(_) | Verdict::RefusedResend(_)
+            Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
         ) {
             ElementResult::NotSent {
                 error: Some(Box::new(error)),
@@ -4629,6 +4677,44 @@ impl PlacementIdentities for [OrderPayload] {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Okx {
+    pub(crate) fn independent_cleanup_expired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        let notes = job
+            .cancel_report
+            .notes()
+            .into_iter()
+            .chain(cascade_notes(job))
+            .collect::<Vec<_>>();
+        if !notes.is_empty() {
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
+            error.presents = true;
+        }
+        if let Some(writes) = &job.writes {
+            error = writes.attach(error);
+        }
+        error
+    }
+}
+
 #[cfg(test)]
 mod code_table_tests {
     use super::*;
@@ -4729,5 +4815,65 @@ mod code_tests {
             CODES.verdict(&native("51999", ""), Intent::Place),
             Verdict::Refused(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(51169, "REDUCE_ONLY_NO_POSITION")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

@@ -64,6 +64,7 @@ pub enum Request {
         dex: String,
         revision: u64,
         settings_revision: u64,
+        position_rejection: u64,
         read: u32,
     },
     Orders {
@@ -89,6 +90,11 @@ pub enum Request {
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
+    },
+    AmendQuote {
+        id: String,
+        amend: crate::trading::AmendRead,
+        symbol: String,
     },
     /// The frame-fed page never ran the startup role read; its amend reads need the account.
     AmendRole {
@@ -117,6 +123,7 @@ impl Request {
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
             Self::AmendSource { .. } => "amendSource",
+            Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
             Self::AmendMark { .. } => "amendMark",
         }
@@ -125,6 +132,7 @@ impl Request {
         match self {
             Self::AmendRole { id, amend }
             | Self::AmendSource { id, amend }
+            | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
             _ => None,
         }
@@ -274,11 +282,14 @@ pub struct Account {
     state_dirty: HashSet<String>,
     state_refresh_timer: Option<TimerId>,
     pub orders_revision: HashMap<String, u64>,
+    pub native_linked_orders: HashSet<String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
+    position_clean_dexes: HashSet<String>,
+    position_rejection: u64,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
     spot_filled: HashMap<String, (String, f64)>,
@@ -413,6 +424,7 @@ impl Hyperliquid {
             match &account_request {
                 Request::Builder { .. }
                 | Request::AmendSource { .. }
+                | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
@@ -420,13 +432,17 @@ impl Hyperliquid {
         }
         let weight = match &account_request {
             Request::Role | Request::AmendRole { .. } => 60,
-            Request::State { .. } | Request::Spot { .. } | Request::AmendSource { .. } => 2,
+            Request::State { .. }
+            | Request::Spot { .. }
+            | Request::AmendSource { .. }
+            | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
         let urgent = std::mem::take(&mut self.account.fence_read)
             || matches!(
                 &account_request,
                 Request::AmendSource { .. }
+                    | Request::AmendQuote { .. }
                     | Request::AmendRole { .. }
                     | Request::AmendMark { .. }
                     | Request::Asset { .. }
@@ -793,6 +809,10 @@ impl Hyperliquid {
             && (self.spot || !self.core_discovery_incomplete || self.options.public_data_only)
         {
             cx.store.set_positions(Vec::new());
+            // A private spot account holds no perp positions: its empty table is complete.
+            cx.store.reconcile_positions(
+                self.spot && self.user().is_some() && !self.options.public_data_only,
+            );
         }
         if self.options.public_data_only {
             cx.store.set_balance(Balance::default());
@@ -1015,6 +1035,29 @@ impl Hyperliquid {
         );
         self.account.fence_read = false;
     }
+    /// Full-precision depth provides amend evidence without a UI subscription.
+    pub(crate) fn read_amend_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: crate::trading::AmendRead,
+        symbol: &str,
+    ) {
+        let Some(coin) = self.coin(cx, symbol) else {
+            self.amend_quote_answered(cx, id, amend, symbol, None);
+            return;
+        };
+        let body = serde_json::json!({"type":"l2Book", "coin":coin}).to_string();
+        self.read_body(
+            cx,
+            body,
+            Request::AmendQuote {
+                id: id.to_owned(),
+                amend,
+                symbol: symbol.to_owned(),
+            },
+        );
+    }
     /// `activeAssetData` carries the coin's current mark.
     pub(crate) fn read_amend_mark(
         &mut self,
@@ -1116,6 +1159,7 @@ impl Hyperliquid {
                 dex: dex.into(),
                 revision,
                 settings_revision: self.account.settings_revision,
+                position_rejection: self.account.position_rejection,
                 read,
             },
             false,
@@ -1535,6 +1579,9 @@ impl Hyperliquid {
                     );
                 }
             }
+            Request::AmendQuote { id, amend, symbol } => {
+                self.amend_quote_answered(cx, &id, amend, &symbol, Some(raw));
+            }
             Request::AmendSource { id, amend } => {
                 if !self.amend_read_pending(cx, &id, amend) {
                     return;
@@ -1619,6 +1666,7 @@ impl Hyperliquid {
                 dex,
                 revision,
                 settings_revision,
+                position_rejection,
                 read,
             } => {
                 self.account.inflight.remove(&format!("state:{dex}"));
@@ -1626,9 +1674,10 @@ impl Hyperliquid {
                 if let Ok(state) = serde_json::from_str::<Clearinghouse>(raw) {
                     let changed =
                         self.account.state_revision.get(&dex).copied().unwrap_or(0) != revision;
-                    if !changed
-                        || (state.server_time.or(state.time).is_some()
-                            && self.account.state_time.contains_key(&dex))
+                    if position_rejection == self.account.position_rejection
+                        && (!changed
+                            || (state.server_time.or(state.time).is_some()
+                                && self.account.state_time.contains_key(&dex)))
                     {
                         applied = self.apply_state(
                             cx,
@@ -1834,6 +1883,9 @@ impl Hyperliquid {
             match serde_json::from_str::<OrderRow>(item) {
                 Ok(row) => {
                     let id = row.oid.to_string();
+                    // Linkage remains relevant even when a cancelled financial row is suppressed.
+                    self.observe_order_links(&row);
+                    self.present_linked_amend(cx);
                     if !seen.insert(id.clone()) {
                         coverage.reject(Some(id));
                         return;
@@ -1961,6 +2013,7 @@ impl Hyperliquid {
             Request::Mode => self.mode_failed(cx),
             Request::Role => self.role_failed(cx, error),
             Request::State { dex, read, .. } => {
+                self.account.position_clean_dexes.remove(&dex);
                 self.account.inflight.remove(&format!("state:{dex}"));
                 if dex.is_empty() {
                     self.retry_bootstrap_read(cx, BootstrapRead::State);
@@ -2013,6 +2066,9 @@ impl Hyperliquid {
                     return;
                 }
                 self.amend_mark_answered(cx, &id, amend, &symbol, Err(error.to_owned()));
+            }
+            Request::AmendQuote { id, amend, symbol } => {
+                self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
             Request::Fees => {}
         }
@@ -2086,6 +2142,7 @@ impl Hyperliquid {
             }
             StateApplied::Held => {}
             StateApplied::Unusable(message) => {
+                self.account.position_clean_dexes.remove(dex);
                 let error = VenueError::new(message);
                 self.account.fresh_positions.failed(cx, key, read, &error);
             }
@@ -2287,6 +2344,8 @@ impl Hyperliquid {
         complete: bool,
         settings_revision: Option<u64>,
     ) -> StateApplied {
+        cx.store.invalidate_positions();
+        self.account.position_clean_dexes.remove(dex);
         if let Some(user) = self.user() {
             cx.record_socket_topic(&["@clearinghouseState|||", user, "|", dex, "|||"]);
         }
@@ -2329,7 +2388,10 @@ impl Hyperliquid {
         let settled = self.discovery_settled();
         for row in &rows {
             let coin = &row.position.coin;
-            if row.position.szi == 0.0 || self.symbol(coin).is_some() || self.excluded_coin(coin) {
+            if (row.position.szi == 0.0 && row.position.position_value == 0.0)
+                || self.symbol(coin).is_some()
+                || self.excluded_coin(coin)
+            {
                 continue;
             }
             if !settled {
@@ -2452,7 +2514,7 @@ impl Hyperliquid {
                 margin = setting.margin_type.unwrap_or(margin);
             }
             positions.retain(|old| old.symbol != symbol);
-            if p.szi == 0.0 {
+            if p.szi == 0.0 && p.position_value == 0.0 {
                 continue;
             }
             let side = if p.szi > 0.0 {
@@ -2511,11 +2573,25 @@ impl Hyperliquid {
         if coverage.rejected() != 0 {
             return StateApplied::Unusable("Hyperliquid positions: a row could not be mapped");
         }
-        let unlisted = rows
+        let unlisted: Vec<String> = rows
             .iter()
-            .filter(|row| row.position.szi != 0.0 && self.excluded_coin(&row.position.coin))
+            .filter(|row| {
+                (row.position.szi != 0.0 || row.position.position_value != 0.0)
+                    && self.excluded_coin(&row.position.coin)
+            })
             .map(|row| row.position.coin.to_string())
             .collect();
+        if unlisted.is_empty() && (authoritative || complete || !dex.is_empty()) {
+            self.account.position_clean_dexes.insert(dex.to_owned());
+        }
+        cx.store.reconcile_positions(
+            self.discovery_settled()
+                && self.account.position_clean_dexes.contains("")
+                && self
+                    .dex_names
+                    .iter()
+                    .all(|dex| self.account.position_clean_dexes.contains(dex)),
+        );
         StateApplied::Committed(unlisted)
     }
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2918,9 +2994,37 @@ impl Hyperliquid {
             .into_iter()
             .find(|price| price.is_finite() && *price > 0.0)
     }
-    pub(crate) fn map_order(&self, cx: &Cx<'_, Pending>, row: &OrderRow<'_>) -> Option<Order> {
+    pub(crate) fn observe_order_links(&mut self, row: &OrderRow<'_>) {
+        if let Some(children) = row
+            .children
+            .as_ref()
+            .filter(|children| !children.is_empty())
+        {
+            self.account
+                .native_linked_orders
+                .insert(row.oid.to_string());
+            #[derive(serde::Deserialize)]
+            struct Child {
+                oid: u64,
+            }
+            for child in children {
+                if let Ok(child) = serde_json::from_str::<Child>(child.get()) {
+                    self.account
+                        .native_linked_orders
+                        .insert(child.oid.to_string());
+                }
+            }
+        }
+    }
+    pub(crate) fn map_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+    ) -> Option<Order> {
         let symbol = self.symbol(&row.coin)?.to_owned();
         let (kind, price) = infer(row);
+        self.observe_order_links(row);
+        self.present_linked_amend(cx);
         Some(Order {
             id: row.oid.to_string(),
             parent_id: None,
@@ -2932,7 +3036,11 @@ impl Hyperliquid {
             amount: row.orig_sz,
             filled: (row.orig_sz - row.sz).max(0.0),
             remaining: row.sz,
-            reduce_only: row.reduce_only,
+            reduce_only: row.reduce_only.unwrap_or_else(|| {
+                cx.store
+                    .order(&row.oid.to_string())
+                    .is_some_and(|old| old.reduce_only)
+            }),
             close: None,
             client_order_id: row
                 .cloid
@@ -2947,11 +3055,26 @@ impl Hyperliquid {
             extra: None,
         })
     }
+    fn reject_position_frame(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.position_clean_dexes.clear();
+        self.account.position_rejection += 1;
+    }
     pub(crate) fn account_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         if self.user().is_none() {
             return;
         }
         let Ok(frame) = serde_json::from_str::<Envelope>(text) else {
+            #[derive(serde::Deserialize)]
+            struct Kind<'a> {
+                channel: &'a str,
+            }
+            if !self.spot
+                && serde_json::from_str::<Kind<'_>>(text)
+                    .is_ok_and(|frame| frame.channel == "clearinghouseState")
+            {
+                self.reject_position_frame(cx);
+            }
             return;
         };
         let raw = frame.data.get();
@@ -2972,9 +3095,21 @@ impl Hyperliquid {
                     && let Some(mut state) = env.clearinghouse_state
                 {
                     state.time = env.server_time.or(env.time).or(state.time);
-                    self.apply_state(cx, &env.dex, &state, false, true, None);
+                    if matches!(
+                        self.apply_state(cx, &env.dex, &state, false, true, None),
+                        StateApplied::Unusable(_)
+                    ) {
+                        self.reject_position_frame(cx);
+                    }
                 } else if let Ok(state) = serde_json::from_str::<Clearinghouse>(raw) {
-                    self.apply_state(cx, "", &state, false, false, None);
+                    if matches!(
+                        self.apply_state(cx, "", &state, false, false, None),
+                        StateApplied::Unusable(_)
+                    ) {
+                        self.reject_position_frame(cx);
+                    }
+                } else {
+                    self.reject_position_frame(cx);
                 }
             }
             "spotState" | "spotClearinghouseState" => {
@@ -3069,12 +3204,14 @@ impl Hyperliquid {
         };
         let dex = self.dex_of(cx, &symbol).to_owned();
         *self.account.orders_revision.entry(dex).or_default() += 1;
+        self.observe_order_links(&row);
+        self.present_linked_amend(cx);
         if terminal(&update.status) {
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
                 && !self.account.suppressed.contains_key(&id)
                 && row.oid != 0
-                && row.reduce_only
+                && row.reduce_only == Some(true)
                 && row.is_trigger
                 && matches!(
                     row.order_type.as_ref(),
@@ -3148,7 +3285,9 @@ impl Hyperliquid {
                 order.kind = record.order.kind;
                 order.price = record.order.price;
             }
-            order.reduce_only = record.order.reduce_only;
+            if row.reduce_only.is_none() && cx.store.order(&id).is_none() {
+                order.reduce_only = record.order.reduce_only;
+            }
             order.time_in_force = order.time_in_force.or(record.order.time_in_force);
             self.account
                 .preplacements
@@ -3166,7 +3305,7 @@ impl Hyperliquid {
                 order.kind = old.kind;
                 order.price = old.price;
                 order.time_in_force = order.time_in_force.or(old.time_in_force);
-            } else if row.reduce_only && !row.is_trigger && !row.coin.contains(':') {
+            } else if row.reduce_only == Some(true) && !row.is_trigger && !row.coin.contains(':') {
                 self.schedule_orders(cx);
                 return;
             } else if let Some(record) = self.match_preplacement(

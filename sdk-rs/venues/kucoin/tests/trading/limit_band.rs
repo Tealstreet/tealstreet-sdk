@@ -233,3 +233,74 @@ fn a_band_refusal_after_the_cancel_says_the_order_was_cancelled() {
     assert_eq!(error.venue_code.as_deref(), Some("300011"));
     assert_ne!(error.outcome, Some(Outcome::Unknown));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_bracket_band_preserves_typed_refusal_before_cancel() {
+    let mut h = Harness::new();
+    h.set_order("parent", OrderType::Limit, 6.0);
+    h.set_order("parent__stop_loss", OrderType::StopLoss, 6.0);
+    let mut position = short_position();
+    position.side = PositionSide::Long;
+    h.engine.store_mut().set_positions(vec![position]);
+    h.engine.store_mut().update_order("parent__stop_loss", |o| {
+        o.side = OrderSide::Sell;
+        o.price = 90.;
+    });
+    h.fresh_ticker(95.);
+    let original = h.engine.store().order("parent").unwrap().clone();
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "parent".into(),
+        price: Some(101.),
+        amount: None,
+    });
+    h.metadata_replies(false, "CROSS");
+    let index = h
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == h.now + 20.))
+        .expect("preflight pacing timer");
+    let Action::SetTimer { timer, at_ms } = h.actions.remove(index) else {
+        unreachable!()
+    };
+    h.now = at_ms;
+    h.engine.handle(h.now, Event::TimerFired { timer });
+    h.engine.prepare_dispatch(h.now);
+    let preparation = h
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("/api/v1/contracts/") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("managed band preparation");
+    assert!(h.engine.http_request_write_owned(preparation));
+    let message = "Allowance reached. Try again shortly.";
+    h.engine.http_preparation_failed(
+        h.now,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new(message)
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    h.actions.extend(
+        h.engine
+            .drain_actions()
+            .map(|action| plain(action, &mut h.failures)),
+    );
+    let error = failure(&h);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.message, message);
+    assert!(writes(&h).is_empty());
+    assert_eq!(h.engine.store().order("parent"), Some(&original));
+}

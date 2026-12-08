@@ -17,10 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
+pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
 mod order_frames;
 mod settings;
+#[cfg(test)]
+use bounds::EARLY_TOPICS;
+use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
 pub(crate) use order_frames::strip_roles;
 
@@ -138,6 +142,7 @@ pub struct Session {
     /// Chart and book subscriptions that arrived before their account joined,
     /// applied at join: the page sends them whenever its chart asks.
     early: HashMap<String, Vec<Topic>>,
+    early_journal: bounds::EarlyJournal,
     /// Moved off a draining box: its accounts are released, never parked here.
     moved: bool,
     /// Captured at connection creation; deployments drain/restart to change it.
@@ -194,10 +199,6 @@ struct Topic {
     /// A chart's forced reset: the upstream stream may be dead, so it is repaired too.
     reset: bool,
 }
-
-/// Per account; a page re-sends its live topics on every init, so this only
-/// needs to outlast one join.
-const EARLY_TOPICS: usize = 64;
 
 /// A page that cannot keep up is re-snapshotted at most this often.
 const REJOIN_AFTER_DROP_MIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -300,6 +301,7 @@ impl Session {
             taken_over: Arc::new(tokio::sync::Notify::new()),
             refused: HashMap::new(),
             early: HashMap::new(),
+            early_journal: bounds::EarlyJournal::default(),
             moved: false,
             order_frames_enabled: crate::order_contract::runtime_enabled(),
             handovers: crate::delegated::Handovers::default(),
@@ -498,7 +500,7 @@ impl Session {
         };
         self.cancel_verification(&completed.account_name);
         if self.token_expired() {
-            self.drop_early(&completed.account_name, "admission expired");
+            self.drop_early(&completed.account_name);
             out.send(envelope::error(
                 Some(&completed.account_name),
                 crate::auth::TOKEN_EXPIRED,
@@ -510,7 +512,7 @@ impl Session {
             return Err(Close::Moved);
         }
         if !self.admission_token_valid() {
-            self.drop_early(&completed.account_name, "verification refused");
+            self.drop_early(&completed.account_name);
             out.send(envelope::init_unverified(
                 &completed.account_name,
                 false,
@@ -569,8 +571,14 @@ impl Session {
                         let previous = std::mem::replace(&mut joined.out, out.clone());
                         previous.retire_order_receipts();
                         previous.finish_registration(&out);
-                        self.resnapshot(&completed.account_name, Some(interval.clone()))
-                            .await;
+                        if self
+                            .resnapshot(&completed.account_name, Some(interval.clone()))
+                            .await
+                        {
+                            self.apply_early(&completed.account_name);
+                        } else {
+                            self.drop_early(&completed.account_name);
+                        }
                     } else {
                         if let Some(previous) = self.joined.remove(&completed.account_name) {
                             previous.out.retire_registration();
@@ -636,13 +644,15 @@ impl Session {
                     if let Some(diagnostic) = &probe.diagnostic {
                         diagnostic.refused(refusal);
                     }
-                    self.drop_early(&completed.account_name, "verification refused");
+                    self.drop_early(&completed.account_name);
                     out.send(if let Some(conflict) = refusal.settings {
                         envelope::init_settings_conflict(
                             &completed.account_name,
                             conflict,
                             refusal.stage,
                         )
+                    } else if let Some(reason) = refusal.resident_limit {
+                        envelope::init_resident_refused(&completed.account_name, reason)
                     } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
                     } else if refusal.released {
@@ -678,7 +688,7 @@ impl Session {
         }
         // Opening-only test completions do not carry venue verification.
         let transient = completed.candidate.is_ok();
-        self.drop_early(&completed.account_name, "verification refused");
+        self.drop_early(&completed.account_name);
         out.send(envelope::init_unverified(
             &completed.account_name,
             transient,
@@ -713,7 +723,7 @@ impl Session {
         });
         if delegated && self.registry.delegated_barred(self.user(), &init) {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated registration was released");
+            self.drop_early(&init.account_name);
             self.handover_out(&init.account_name)
                 .send(envelope::delegated_released(&init.account_name));
             return;
@@ -757,7 +767,7 @@ impl Session {
                 }
             }
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
+            self.drop_early(&init.account_name);
             if signing_mode_reason.is_some() {
                 self.handover_out(&init.account_name)
                     .send(envelope::init_signing_mode_refused(&init.account_name));
@@ -774,7 +784,7 @@ impl Session {
                 diagnostic.refused(ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity));
             }
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "verification capacity reached");
+            self.drop_early(&init.account_name);
             self.refuse_handover(
                 &init.account_name,
                 ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity),
@@ -784,7 +794,7 @@ impl Session {
         // DELEGATED CDP handover remains separate from COSIGNED JWT proof readiness.
         if proof_unavailable || cdp_unavailable {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "proof unavailable");
+            self.drop_early(&init.account_name);
             self.handover_out(&init.account_name)
                 .send(envelope::init_proof_unavailable(&init.account_name));
             return;
@@ -799,7 +809,7 @@ impl Session {
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "verification refused");
+            self.drop_early(&init.account_name);
             self.refuse_handover(
                 &init.account_name,
                 ProbeRefusal::INVALID.at(RefusalStage::HandoverOpen),
@@ -855,7 +865,7 @@ impl Session {
             Err(refusal) => {
                 diagnostic.refused(refusal.at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
-                self.drop_early(&init.account_name, "verification refused");
+                self.drop_early(&init.account_name);
                 self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
                 return;
             }
@@ -863,7 +873,7 @@ impl Session {
         let Some(sealed) = init.sealed.take() else {
             diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::MissingHandover));
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
+            self.drop_early(&init.account_name);
             self.refuse_handover(
                 &init.account_name,
                 ProbeRefusal::INVALID.at(RefusalStage::MissingHandover),
@@ -878,7 +888,7 @@ impl Session {
                 Ok(opening) => opening,
                 Err(_) => {
                     diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt));
-                    self.drop_early(&init.account_name, "delegated init refused");
+                    self.drop_early(&init.account_name);
                     self.refuse_handover(
                         &init.account_name,
                         ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt),
@@ -924,7 +934,7 @@ impl Session {
     fn open_handover(&mut self, mut init: InitPayload) {
         let Some(sealed) = init.sealed.take() else {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
+            self.drop_early(&init.account_name);
             self.refuse_handover(
                 &init.account_name,
                 ProbeRefusal::INVALID.at(RefusalStage::MissingHandover),
@@ -938,7 +948,7 @@ impl Session {
             {
                 Ok(opening) => opening,
                 Err(_) => {
-                    self.drop_early(&init.account_name, "delegated init refused");
+                    self.drop_early(&init.account_name);
                     self.refuse_handover(
                         &init.account_name,
                         ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt),
@@ -1036,7 +1046,9 @@ impl Session {
     }
 
     fn refuse_handover(&self, name: &str, refusal: ProbeRefusal) {
-        let frame = if let Some(conflict) = refusal.settings {
+        let frame = if let Some(reason) = refusal.resident_limit {
+            envelope::init_resident_refused(name, reason)
+        } else if let Some(conflict) = refusal.settings {
             envelope::init_settings_conflict(name, conflict, refusal.stage)
         } else {
             envelope::init_unverified(
@@ -1207,7 +1219,7 @@ impl Session {
                 "delegated resume {name} socket {}: unavailable, handover required",
                 self.socket
             ));
-            self.drop_early(&name, "delegated resume unavailable");
+            self.drop_early(&name);
             // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
             out.account(&name)
                 .send(if self.registry.delegated_bar_set(self.user(), &init) {
@@ -1530,23 +1542,26 @@ impl Session {
                 self.sign_responses.unmatched(&response);
             }
             Inbound::Dispose { account_name } => {
-                if self.pending_verifications.contains_key(&account_name) {
-                    self.drop_early(&account_name, "account disposed during verification");
+                if account_name.len() > SESSION_NAME_BYTES {
+                    self.refuse_session(&account_name, envelope::SessionRefusal::NameTooLong);
+                    return Ok(());
                 }
+                self.forget_disposed();
+                if !self.joined.contains_key(&account_name) {
+                    self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
+                }
+                self.drop_early(&account_name);
                 self.cancel_verification(&account_name);
                 self.handovers.forget(&account_name);
-                Log::info(&format!(
-                    "dispose request {account_name} socket {} session {}",
-                    self.socket,
-                    self.resume_id_prefix()
-                ));
                 self.registration_outputs.remove(&account_name);
                 self.out.retire_account(&account_name);
                 if let Some(joined) = self.joined.remove(&account_name) {
+                    Log::info(&format!(
+                        "dispose admitted label {account_name} socket {}",
+                        self.socket
+                    ));
                     self.metrics.note_dispose();
                     self.leave(joined, Disposal::PageDisposed);
-                } else if let Some(user) = &self.identity.user {
-                    self.registry.dispose_delegated(user, &account_name);
                 }
             }
             Inbound::EchoRes(response) => {
@@ -1589,6 +1604,14 @@ impl Session {
 
     async fn init(&mut self, init: InitPayload) -> Result<(), Close> {
         let out = self.out.with_instance_id(init.instance_id.as_deref());
+        if init.account_name.len() > SESSION_NAME_BYTES {
+            out.send(envelope::session_refused(
+                None,
+                envelope::SessionRefusal::NameTooLong,
+                true,
+            ));
+            return Ok(());
+        }
         let out = if crate::accounts::identity::enabled(&init) {
             out.with_account_label(&init.account_name)
         } else {
@@ -1623,6 +1646,31 @@ impl Session {
                 return Ok(());
             }
         };
+        // Refuse before routing can erase the classification or a rebuild can
+        // dispose a live account with the same saved name.
+        if safe_cex_venues::ConstructionContext::Hosted
+            .validate_venue(&init.exchange_name)
+            .is_err()
+        {
+            self.cancel_verification(&init.account_name);
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            out.send(envelope::init_unsupported(
+                &init.account_name,
+                &init.exchange_name,
+            ));
+            return Ok(());
+        }
+        if !self.registration_outputs.contains_key(&init.account_name)
+            && self.registration_outputs.len() >= SESSION_LABELS
+        {
+            out.send(envelope::session_refused(
+                Some(&init.account_name),
+                envelope::SessionRefusal::RegistrationLimit,
+                true,
+            ));
+            return Ok(());
+        }
         self.registration_outputs
             .insert(init.account_name.clone(), out.clone());
         Log::info(&format!(
@@ -1633,21 +1681,6 @@ impl Session {
             self.resume_id_prefix()
         ));
         self.cancel_verification(&init.account_name);
-        // Refuse before routing can erase the classification or a rebuild can
-        // dispose a live account with the same saved name.
-        if safe_cex_venues::ConstructionContext::Hosted
-            .validate_venue(&init.exchange_name)
-            .is_err()
-        {
-            self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "unsupported venue");
-            out.account(&init.account_name)
-                .send(envelope::init_unsupported(
-                    &init.account_name,
-                    &init.exchange_name,
-                ));
-            return Ok(());
-        }
         if init.signing_mode.as_deref() == Some("delegated") {
             if init.resume == Some(true) {
                 self.resume_delegated(init, out, interval).await;
@@ -1658,7 +1691,7 @@ impl Session {
         }
         self.handovers.forget(&init.account_name);
         if init.sealed.is_some() {
-            self.drop_early(&init.account_name, "sealed init requires delegated signing");
+            self.drop_early(&init.account_name);
             self.refuse_handover(
                 &init.account_name,
                 ProbeRefusal::INVALID.at(RefusalStage::SigningMode),
@@ -1695,7 +1728,7 @@ impl Session {
         let admission_enabled = self.registry.private_join_requires_proof();
         if !public_only && admission_enabled {
             if !self.admission_token_valid() {
-                self.drop_early(&init.account_name, "verification refused");
+                self.drop_early(&init.account_name);
                 self.refuse_handover(
                     &init.account_name,
                     ProbeRefusal::INVALID.at(RefusalStage::Authentication),
@@ -1714,7 +1747,7 @@ impl Session {
         {
             out.account(&init.account_name)
                 .send(envelope::init_refused(&init.account_name, &refusal));
-            self.drop_early(&init.account_name, "init refused for signing mode");
+            self.drop_early(&init.account_name);
             return Ok(());
         }
         if snapshot_only {
@@ -1736,8 +1769,14 @@ impl Session {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
             }
             previous.finish_registration(&out);
-            self.resnapshot(&init.account_name, Some(interval.clone()))
-                .await;
+            if self
+                .resnapshot(&init.account_name, Some(interval.clone()))
+                .await
+            {
+                self.apply_early(&init.account_name);
+            } else {
+                self.drop_early(&init.account_name);
+            }
             // An NX reload re-inits on this socket under a new `instanceId` (#3864):
             // the algo host must attribute this socket's sends and Pongs to it.
             if previous.instance_id() != out.instance_id()
@@ -1785,7 +1824,7 @@ impl Session {
                 out.account(&init.account_name)
                     .send(envelope::init_refused(&init.account_name, &refusal));
             }
-            self.drop_early(&init.account_name, "init refused for other settings");
+            self.drop_early(&init.account_name);
             return Ok(());
         }
         self.refused.remove(&init.account_name);
@@ -1856,7 +1895,7 @@ impl Session {
             }
             Err(error) => {
                 Log::warn(&format!("init {} refused: {error}", init.account_name));
-                self.drop_early(&init.account_name, "init refused");
+                self.drop_early(&init.account_name);
                 out.send(envelope::error(Some(&init.account_name), &error));
             }
         }
@@ -1897,7 +1936,7 @@ impl Session {
                 self.apply_early(&name);
             }
             Err(error) => {
-                self.drop_early(&name, "account did not join");
+                self.drop_early(&name);
                 self.account_stop_error(&account, error, &out);
                 self.registry
                     .release_label(&account, self.socket, &name, Disposal::JoinFailed);
@@ -2002,6 +2041,8 @@ impl Session {
             && self.registry.planned_move(&account.user)
         {
             envelope::moving(&account.name, error)
+        } else if error == "account stopped" {
+            envelope::account_stopped(&account.name, account.stop_reason())
         } else {
             envelope::error(Some(&account.name), error)
         };
@@ -2053,13 +2094,13 @@ impl Session {
             crate::accounts::HoldOutcome::Held => return true,
             // An in-place return to COSIGNED (AGT-383) landed after the join.
             crate::accounts::HoldOutcome::Released => {
-                self.drop_early(name, "delegated registration was released");
+                self.drop_early(name);
                 envelope::delegated_released(name)
             }
             // The DELEGATED account stopped or lost its key after the join.
             crate::accounts::HoldOutcome::Refused => {
-                self.drop_early(name, "account stopped");
-                envelope::error(Some(name), "account stopped")
+                self.drop_early(name);
+                envelope::account_stopped(name, account.stop_reason())
             }
         };
         self.drop_unconfirmed_join(name, account);
@@ -2165,6 +2206,16 @@ impl Session {
     }
 
     async fn msg(&mut self, msg: AccountMsg) {
+        if let Some(name) = msg.account_name.as_deref() {
+            if name.len() > SESSION_NAME_BYTES {
+                self.refuse_session(name, envelope::SessionRefusal::NameTooLong);
+                return;
+            }
+            if let Some(reason) = Self::topic_refusal(&msg) {
+                self.refuse_session(name, reason);
+                return;
+            }
+        }
         if msg.op == "set-publish-interval" {
             self.set_publish_interval(msg);
             return;
@@ -2190,7 +2241,7 @@ impl Session {
                     .refusal_context(&name, venue.as_deref().unwrap_or_default())
                     .refused(ProbeRefusal::INVALID.at(RefusalStage::VenuePolicy));
                 self.handovers.forget(&name);
-                self.drop_early(&name, "delegated init refused");
+                self.drop_early(&name);
                 self.refuse_handover(&name, ProbeRefusal::INVALID.at(RefusalStage::VenuePolicy));
             }
             return;
@@ -2213,6 +2264,14 @@ impl Session {
             ));
             return;
         }
+        self.forget_disposed();
+        let topic = Self::topic_of(&msg);
+        if let Some(topic) = topic.clone()
+            && (self.pending_verifications.contains_key(&name) || !self.joined.contains_key(&name))
+        {
+            self.queue_early(&name, topic);
+            return;
+        }
         if let Some(pending) = self.pending_verifications.get(&name) {
             let out = pending.out.clone();
             if msg.op == "callMethod" {
@@ -2229,14 +2288,6 @@ impl Session {
             } else {
                 out.send(envelope::error(Some(&name), "verifying"));
             }
-            return;
-        }
-        self.forget_disposed();
-        let topic = Self::topic_of(&msg);
-        if !self.joined.contains_key(&name)
-            && let Some(topic) = topic.clone()
-        {
-            self.queue_early(&name, topic);
             return;
         }
         // It only acks, and the page waits on it: answer it joined or not.
@@ -2460,7 +2511,7 @@ impl Session {
             }
             Err(_) => {
                 diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::KeyOffer));
-                self.drop_early(name, "delegated init refused");
+                self.drop_early(name);
                 self.refuse_handover(name, ProbeRefusal::INVALID.at(RefusalStage::KeyOffer));
             }
         }
@@ -2494,29 +2545,6 @@ impl Session {
             topic.interval.as_deref().unwrap_or("-"),
             self.socket
         )
-    }
-
-    fn queue_early(&mut self, name: &str, topic: Topic) {
-        Log::info(&self.topic_line("subscription queued until join", name, &topic));
-        let queue = self.early.entry(name.to_owned()).or_default();
-        queue.push(topic);
-        if queue.len() > EARLY_TOPICS {
-            let oldest = queue.remove(0);
-            Log::warn(&self.topic_line("subscription dropped: early queue full", name, &oldest));
-        }
-    }
-
-    fn apply_early(&mut self, name: &str) {
-        for topic in self.early.remove(name).unwrap_or_default() {
-            Log::info(&self.topic_line("subscription applied at join", name, &topic));
-            self.apply_topic(name, &topic);
-        }
-    }
-
-    fn drop_early(&mut self, name: &str, reason: &str) {
-        for topic in self.early.remove(name).unwrap_or_default() {
-            Log::warn(&self.topic_line(&format!("subscription dropped: {reason}"), name, &topic));
-        }
     }
 
     fn apply_topic(&mut self, name: &str, topic: &Topic) {
@@ -3346,6 +3374,7 @@ impl Session {
 
     /// On close: park private accounts for resumable sockets, release the rest.
     pub fn close(mut self) {
+        self.early_journal.flush(self.socket);
         self.pending_verifications.clear();
         let disposal = if self.moved && self.registry.planned_move(self.user()) {
             Disposal::Moving
@@ -3998,6 +4027,7 @@ mod tests {
     mod local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
+    mod session_bounds;
     mod signing_diagnostics;
     mod token_expiry;
 
@@ -4118,12 +4148,15 @@ mod tests {
         let (mut session, mut sent) = user_session(registry.clone(), "a");
         let mut verified = session.take_verified();
         session.handle(r#"{"t":"msg","d":{"op":"subscribeOHLCV","accountName":"acct","data":{"symbol":"BTCUSDT","interval":"1"}}}"#).await.unwrap();
-        assert_eq!(session.early["acct"].len(), 1);
+        assert!(session.early.is_empty());
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         let (release, wait) = tokio::sync::oneshot::channel();
         session.start_verification("acct".into(), async move {
             wait.await.unwrap();
             Ok(synthetic_candidate())
         });
+        session.msg(chart_subscribe("subscribeOHLCV")).await;
         for (op, data) in [
             (
                 "callMethod",
@@ -4140,6 +4173,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            if op == "subscribeOrderBook" {
+                assert!(sent.try_recv().is_err());
+                continue;
+            }
             let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             if op == "callMethod" {
                 assert_eq!(frame["d"]["op"], "callMethod:done");
@@ -4153,8 +4190,8 @@ mod tests {
         assert!(session.joined.is_empty());
         assert_eq!(
             session.early["acct"].len(),
-            1,
-            "pre-init topics wait for the verification outcome"
+            2,
+            "pending-init topics wait for the verification outcome"
         );
         session.handle(r#"{"t":"ping"}"#).await.unwrap();
         let pong: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
@@ -4239,6 +4276,8 @@ mod tests {
             .await
             .unwrap();
         tokio::task::yield_now().await;
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         assert!(
             release.send(()).is_err(),
             "dispose aborted the pending await"
@@ -4249,6 +4288,8 @@ mod tests {
             .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
             .await
             .unwrap();
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         session.verification_completed(stale).await.unwrap();
         assert!(sent.try_recv().is_err());
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -4991,6 +5032,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_disposal_reasons_reach_account_stopped_frames() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (disposal, reason) in [
+                    (Disposal::NoBrowser, "resume-expired"),
+                    (Disposal::PageDisposed, "removed"),
+                    (Disposal::Orphaned, "removed"),
+                    (Disposal::ModeReleased, "removed"),
+                    (Disposal::SettingsChanged, "replaced"),
+                    (Disposal::PublicData, "replaced"),
+                    (Disposal::Replaced, "replaced"),
+                    (Disposal::SignerFailures, "crashed"),
+                    (Disposal::SocketClosed, "unknown"),
+                    (Disposal::JoinFailed, "unknown"),
+                    (Disposal::NoClient48h, "unknown"),
+                    (Disposal::ProxyTokenExpired, "unknown"),
+                    (Disposal::Moving, "unknown"),
+                ] {
+                    let registry = crate::accounts::tests::registry();
+                    let account =
+                        crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                    registry.dispose(&account, disposal);
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        while account.handle.join(99_997, true).await.is_ok() {
+                            account.handle.leave(99_997);
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the disposed actor ended");
+                    let (mut late, mut frames) = user_session(registry, "u");
+                    late.join(
+                        account,
+                        late.out.clone(),
+                        envelope::AccountSigningMode::Cosigned,
+                        Preferences::default(),
+                    )
+                    .await;
+                    let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                    assert_eq!(frame["t"], "msg");
+                    assert_eq!(frame["d"]["op"], "error");
+                    assert_eq!(frame["d"]["accountName"], "acct");
+                    assert_eq!(
+                        frame["d"]["data"],
+                        json!(["account stopped", {"reason":reason}]),
+                        "{disposal:?}: {frame}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn absent_stop_cause_is_unknown_and_other_errors_stay_unchanged() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let account =
+                    crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                assert_eq!(account.handle.disposal_cause(), None);
+                let (session, mut frames) = user_session(registry.clone(), "u");
+                registry.start_user_drain("u", crate::user_drain::DEFAULT_CAP_MS);
+                session.account_stop_error(&account, "account stopped", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(
+                    frame["d"]["data"],
+                    json!(["account stopped", {"reason":"unknown"}])
+                );
+                session.account_stop_error(&account, "another error", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["d"]["data"], json!(["another error"]));
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn review_3086_crash_before_drain_close_is_not_a_planned_move() {
         tokio::task::LocalSet::new().run_until(async {
             for mode in ["user", "box"] {
@@ -5020,14 +5138,14 @@ mod tests {
                     account, late.out.clone(), envelope::AccountSigningMode::Cosigned, Preferences::default(),
                 ).await;
                 let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
-                assert_eq!(frame["d"]["data"], json!(["account stopped"]),
+                assert_eq!(frame["d"]["data"], json!(["account stopped", {"reason":"unknown"}]),
                     "{mode}: closing a draining session must not relabel an earlier actor crash: {frame}");
             }
         }).await;
     }
 
     #[tokio::test]
-    async fn planned_move_stop_errors_carry_the_reason_but_real_actor_stops_do_not() {
+    async fn planned_move_stop_errors_keep_the_moving_reason() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 for mode in ["user", "box", "crash", "crash_during_drain"] {
@@ -5076,7 +5194,7 @@ mod tests {
                     } else {
                         assert_eq!(
                             frame["d"]["data"],
-                            json!(["account stopped"]),
+                            json!(["account stopped", {"reason":"unknown"}]),
                             "{mode}: {frame}"
                         );
                     }
@@ -5275,6 +5393,7 @@ mod tests {
                     settle().await;
                     let (mut session, _sent) = sign_silent_session(registry);
                     if early {
+                        session.start_verification("acct".into(), std::future::pending());
                         session.msg(chart_subscribe("subscribeOHLCV")).await;
                         assert!(!session.joined.contains_key("acct"));
                         assert_eq!(session.early["acct"].len(), 1);
@@ -5405,10 +5524,11 @@ mod tests {
     #[tokio::test]
     async fn an_early_subscribe_whose_account_never_joins_is_dropped_not_kept() {
         let mut session = early_session(crate::accounts::tests::registry());
+        session.start_verification("acct".into(), std::future::pending());
         session.msg(chart_subscribe("subscribeOHLCV")).await;
         session.msg(chart_subscribe("unsubscribeOHLCV")).await;
         assert_eq!(session.early["acct"].len(), 2);
-        session.drop_early("acct", "init refused");
+        session.drop_early("acct");
         assert!(!session.early.contains_key("acct"));
         for _ in 0..(EARLY_TOPICS + 5) {
             session.msg(chart_subscribe("subscribeOHLCV")).await;

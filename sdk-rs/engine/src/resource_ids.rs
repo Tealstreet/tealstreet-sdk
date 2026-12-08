@@ -99,7 +99,7 @@ pub(crate) fn action_ids_safe(mut action: &crate::Action) -> bool {
             Action::WsConnect { socket, .. }
             | Action::WsSend { socket, .. }
             | Action::WsClose { socket } => safe(socket.0),
-            Action::Http(request) => safe(request.id.0),
+            Action::Http(request) | Action::BoundedHttp { request, .. } => safe(request.id.0),
             Action::Sign { attempt, .. } => safe(attempt.0),
             Action::RetireAddressSetup { task, .. } => safe(task.0),
             Action::SetTimer { timer, .. } | Action::ClearTimer { timer } => safe(timer.0),

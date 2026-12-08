@@ -30,6 +30,7 @@ export class WasmEngine implements WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  reconnectRoutes(now: number): string;
   signingPending(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
   setAddressSetupSupport?(protocol: 'publicAddressOwned'): void;

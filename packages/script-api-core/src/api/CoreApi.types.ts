@@ -229,7 +229,21 @@ export interface UpdateOrderPatch {
   readonly update: { readonly amount: number } | { readonly price: number };
 }
 
+export interface PositionCloseSkipped {
+  readonly id: string;
+  readonly symbol: string;
+  readonly side: PositionSide;
+  readonly reason: 'locked' | 'locked-group';
+}
+
+export interface ClosePositionResult {
+  readonly orderIds: readonly string[];
+  readonly skipped?: readonly PositionCloseSkipped[];
+}
+
 export interface ClosePositionOpts {
+  /** Matches this id in addition to symbol and optional side; never falls back. */
+  readonly id?: string;
   readonly symbol: string;
   readonly side?: PositionSide;
   /** Explicit native contracts; mutually exclusive with percent. */
@@ -344,7 +358,7 @@ export interface CoreExchange {
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
-  closePosition(opts: ClosePositionOpts): Promise<{ orderIds: readonly string[] }>;
+  closePosition(opts: ClosePositionOpts): Promise<ClosePositionResult>;
   /** `side` targets one leg of a hedge-mode position; omitted means the
    *  venue's default, which on one-way accounts is the only leg there is. */
   setLeverage(symbol: string, leverage: number, opts?: { account?: string; side?: PositionSide }): Promise<void>;

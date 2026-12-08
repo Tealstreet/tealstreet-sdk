@@ -632,7 +632,7 @@ impl<P> Cx<'_, P> {
             return Err((pending, Error::Capacity));
         };
         let timer = TimerId(ids.start);
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: owner.deadline(),

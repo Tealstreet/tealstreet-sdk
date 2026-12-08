@@ -8,6 +8,10 @@ pub mod bingx_write_shape;
 use serde::Serialize;
 use std::fmt;
 
+/// Closed host-to-engine failure label; only exact relay refusal evidence produces it.
+pub const UNSUPPORTED_VENUE_ROUTE_FAILURE: &str =
+    "HTTP transport request failed (cause: unsupported-venue-route)";
+
 /// The reason text for a reduce-only order the venue refused. It names no cause: a code
 /// such as Binance -2022 does not say whether any position exists.
 pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a position";
@@ -106,9 +110,15 @@ pub struct BuilderAuthorization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    UnsupportedVenueRoute,
+    /// Native proof that a closing order has no position to reduce.
+    ReduceOnlyNoPosition,
+    /// Native proof of a post-only refusal or auto-cancel because it would match.
+    PostOnlyWouldTake,
     /// The venue says the target order was already filled or cancelled, and this
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
+    ProtectiveAmendRefused,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -121,6 +131,20 @@ pub enum ErrorCause {
     HistoryWindowMismatch,
     HistoryNetwork,
     HistoryTimeout,
+}
+
+impl ErrorCause {
+    pub fn order_refusal_str(self) -> Option<&'static str> {
+        match self {
+            Self::ReduceOnlyNoPosition => Some("REDUCE_ONLY_NO_POSITION"),
+            Self::PostOnlyWouldTake => Some("POST_ONLY_WOULD_TAKE"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expected_refusal(self) -> bool {
+        self == Self::OrderGone || self.order_refusal_str().is_some()
+    }
 }
 
 /// Closed native row schemas; never includes a symbol, identity or response text.
@@ -572,13 +596,16 @@ impl AsRef<str> for VenueMessage {
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Display for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(not(target_arch = "wasm32"))]
+        return fmt::Display::fmt(&crate::diagnostic::scrub(&self.0.text), f);
+        #[cfg(target_arch = "wasm32")]
         fmt::Display::fmt(&self.0.text, f)
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Debug for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0.text, f)
+        f.write_str("VenueMessage { .. }")
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
@@ -605,12 +632,16 @@ impl From<Box<str>> for VenueMessage {
 #[cfg(not(feature = "bingx-write-diagnostics"))]
 pub type VenueMessage = Box<str>;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueError {
     #[cfg(feature = "bingx-write-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bingx_write_shape: Option<bingx_write_shape::BingxWriteShape>,
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_text")
+    )]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ErrorKind>,
@@ -625,6 +656,10 @@ pub struct VenueError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_decode: Option<HistoryDecode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_optional_text")
+    )]
     pub venue_message: Option<VenueMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<f64>,
@@ -644,6 +679,12 @@ pub struct VenueError {
     pub presents: bool,
 }
 
+impl std::fmt::Debug for VenueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VenueError { .. }")
+    }
+}
+
 /// What a refused protective replacement left the position with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
@@ -656,6 +697,46 @@ pub enum Protection {
 }
 
 impl VenueError {
+    pub(crate) fn unsent_without_effects(&self) -> bool {
+        self.outcome == Some(Outcome::NotSent)
+            && self.protection.is_none()
+            && self.partial.as_ref().is_none_or(|partial| {
+                partial.order_ids.is_empty()
+                    && partial.total.is_none()
+                    && partial.failed_index.is_none()
+            })
+            && self.elements.as_ref().is_none_or(|elements| {
+                elements.0.iter().all(|element| match &element.result {
+                    crate::write_plan::ElementResult::NotSent { error } => error
+                        .as_ref()
+                        .is_none_or(|error| error.unsent_without_effects()),
+                    _ => false,
+                })
+            })
+    }
+
+    pub(crate) fn clear_unsafe_protective_refusal(&mut self) {
+        if self.cause_code == Some(ErrorCause::ProtectiveAmendRefused)
+            && !self.unsent_without_effects()
+        {
+            self.cause_code = None;
+        }
+    }
+
+    pub fn unsupported_venue_route() -> Self {
+        Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
+            .kind(ErrorKind::Unsupported)
+            .cause_code(ErrorCause::UnsupportedVenueRoute)
+    }
+
+    pub(crate) fn http_failure(message: &str, kind: ErrorKind) -> Self {
+        if message == UNSUPPORTED_VENUE_ROUTE_FAILURE {
+            Self::unsupported_venue_route()
+        } else {
+            Self::new(message).kind(kind)
+        }
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self::from_message(message.into())
     }
@@ -743,6 +824,7 @@ impl VenueError {
         Self::new(post_only_refused_text(&message.into()))
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
+            .cause_code(ErrorCause::PostOnlyWouldTake)
             .venue_message(venue_text)
     }
 
@@ -960,6 +1042,9 @@ impl VenueError {
 
 impl fmt::Display for VenueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(not(target_arch = "wasm32"))]
+        return f.write_str(&crate::diagnostic::scrub(&self.message));
+        #[cfg(target_arch = "wasm32")]
         f.write_str(&self.message)
     }
 }
@@ -1586,7 +1671,7 @@ mod venue_message_tests {
             serde_json::to_string(&message).unwrap(),
             r#""fixture venue message""#
         );
-        assert_eq!(format!("{message:?}"), r#""fixture venue message""#);
+        assert_eq!(format!("{message:?}"), "VenueMessage { .. }");
         assert_eq!(message.clone().into_string(), "fixture venue message");
         assert_eq!(
             std::mem::size_of::<Option<VenueMessage>>(),
