@@ -198,8 +198,16 @@ test('cached text never outlives a change to its bytes or a full cache', () => {
   const view = new Uint8Array(reused);
   view[view.lastIndexOf('1'.charCodeAt(0))] = '2'.charCodeAt(0);
   assert.equal(new current.Frame(reused).balanceInfo(), 'order-2');
-  // More distinct texts than the cache holds: it starts over and every read stays exact.
-  for (let i = 0; i < 9000; i++) assert.equal(new current.Frame(nativeFrame(current.SECTION.BALANCE_INFO, `id-${i}`, i % 2)).balanceInfo(), `id-${i}`);
+  // More distinct texts than each cache holds: both start over, stay bounded, and every
+  // read stays exact. Revision 1 fills the ASCII cache, revision 0 the UTF-16 cache.
+  for (let i = 0; i < current.TEXT_CACHE_LIMIT + 1000; i++) {
+    for (const revision of [0, 1])
+      assert.equal(new current.Frame(nativeFrame(current.SECTION.BALANCE_INFO, `id-${i}`, revision)).balanceInfo(), `id-${i}`);
+    const sizes = current.textCacheSizes();
+    assert.ok(sizes.ascii <= current.TEXT_CACHE_LIMIT && sizes.utf16 <= current.TEXT_CACHE_LIMIT, `cache bound at ${i}`);
+  }
+  assert.ok(current.textCacheSizes().ascii < current.TEXT_CACHE_LIMIT, 'the ASCII cache started over');
+  assert.ok(current.textCacheSizes().utf16 < current.TEXT_CACHE_LIMIT, 'the UTF-16 cache started over');
   assert.equal(frame('Aa').balanceInfo().Aa, 'Aa');
   assert.equal(frame('BB').balanceInfo().BB, 'BB');
 });

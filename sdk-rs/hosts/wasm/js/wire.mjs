@@ -140,7 +140,7 @@ const SHORT_TEXT_LIMIT = 128;
 // reused only when its exact encoded bytes match. Each cache is bounded and, when
 // full, starts over; a hash collision is a miss that decodes normally. The cache is
 // per realm, so the bound leaves room for a page holding several venues' symbols.
-const TEXT_CACHE_LIMIT = 16384;
+export const TEXT_CACHE_LIMIT = 16384;
 const hasOwn = Object.prototype.hasOwnProperty;
 class TextCache {
   constructor() {
@@ -166,6 +166,8 @@ class TextCache {
 }
 const asciiTexts = new TextCache();
 const utf16Texts = new TextCache();
+/** Entries held by each text cache; for tests of the bound. */
+export const textCacheSizes = () => ({ ascii: asciiTexts.entries.size, utf16: utf16Texts.entries.size });
 /** UTF-8 bytes that are short ASCII, which is also valid under a fatal decoder. */
 const shortAsciiText = (bytes, start, end) => {
   if (end - start > SHORT_TEXT_LIMIT) return undefined;
