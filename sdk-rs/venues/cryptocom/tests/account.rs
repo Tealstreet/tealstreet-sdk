@@ -1515,3 +1515,28 @@ fn rest_polling_continues_without_resetting_a_socket_login_refusal() {
         "successful REST polls must not reset the latch"
     );
 }
+
+#[test]
+fn unreadable_quantity_or_native_cost_cannot_certify_flat() {
+    for (quantity, cost) in [("bad", "0"), ("0", "bad"), ("0", "0")] {
+        let mut h = Harness::new();
+        h.reply("get-positions", &format!(r#"{{"code":0,"result":{{"data":[{{"instrument_name":"BTCUSD-PERP","quantity":"{quantity}","cost":"{cost}"}}]}}}}"#));
+        assert_eq!(
+            h.engine.store().positions_complete(),
+            quantity == "0" && cost == "0"
+        );
+    }
+}
+
+#[test]
+fn missing_position_payload_revokes_completeness() {
+    let mut h = Harness::new();
+    h.reply("get-positions", EMPTY);
+    assert!(h.engine.store().positions_complete());
+    let socket = h.socket(true);
+    h.event(Event::WsMessage {
+        socket,
+        text: r#"{"code":0,"result":{"channel":"user.positions"}}"#,
+    });
+    assert!(!h.engine.store().positions_complete());
+}

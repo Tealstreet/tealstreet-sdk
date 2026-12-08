@@ -24,6 +24,14 @@ Login is signed at dispatch, including after delayed reconnects; retired sockets
 receive no deferred login. Account refreshes, scheduling time and write retries
 are unchanged.
 
+A `30014` is `stream.unavailable` at warn while that sample and the reconnect
+re-sign the login: one signed before a sleep or a frozen page lapses, and is
+no evidence against the key (TEALSTREET-NEXT-ES0). It becomes `auth.rejected`
+when the sample after the previous `30014` answered with Bitget's time, or on
+the third in a row whatever the samples did, so a private stream never goes
+silent; an accepted login resets both. Every other login refusal is
+`auth.rejected` at once and carries its `venueCode`.
+
 Public subscribe and unsubscribe envelopes are packed by their actual serialized
 UTF-8 size, including JSON escaping and envelope overhead, within Classic V2's
 4096-byte limit. Catalogue order and the legacy three-socket ticker partition
@@ -80,6 +88,10 @@ products, so orders are filtered by category and positions by margin coin and
 known market. Combined standalone TP/SL strategies use separate leg identities
 which resolve to their shared native strategy ID.
 
+UTA order WebSocket pushes spell preset prices `takeprofit` / `stoploss`, while
+REST uses `takeProfit` / `stopLoss`. Both spellings build the same preset tree,
+so an entry amend preserves its TP/SL before the next REST refresh.
+
 - [UTA fill channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Fill-Channel)
 - [UTA order channel](https://www.bitget.com/legacy-docs/uta/websocket/private/Order-Channel)
 - [UTA strategy orders](https://www.bitget.com/legacy-docs/uta/websocket/private/Strategy-Order-Channel)
@@ -134,15 +146,30 @@ own symbol routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
 page engine's later source snapshot) is cancelled from that kept copy, by its own
-symbol and plan type, in `CancelOrders` and `CancelOrdersWithSymbols` alike
+symbol and plan type, in `CancelOrders`, `CancelOrdersWithSymbols` and symbol-wide
+`CancelSymbolOrders` alike
 (AGT-394; Sentry TEALSTREET-NEXT-DZG, where Bitget LOCAL users could not cancel
 orders their Open Orders still showed). A trigger order's copy is used only while
 its plan entry still names its route; a later source frame without it leaves the
-copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
+copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
+also prove its regular cancel route from its listed or kept limit parent on the
+same symbol, when neither has strategy metadata. Naming the entry with its
+dropped presets then sends one regular cancel for their shared native identity;
+a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
 it as parent, with no second cancel; a stream frame ending the entry does too.
+A kept copy is not proof the order is open: one a `CancelSymbolOrders` sweeps in
+unnamed ends as done on a per-order or top-level "does not exist" (24056, 25204,
+40768, `notExistend`), without failing the command (TEAL-292). A named copy's answer
+reads as a listed row's. That answer counts only from the endpoint that holds the
+order, so a kept TP/SL leg of a trigger is swept only on its proven strategy route
+(UTA `uta_tpsl`). A Classic `normal_plan` trigger's legs name no cancel-plan type
+and would reach the regular batch, so they stay unsent and kept, named or swept. The sweep sends one cancel per order: an acknowledged
+placement already reached by a listed or kept row under its native, parent or
+client id is not sent again, and a "does not exist" for an order the same command
+already confirmed cancelled is done.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".
@@ -168,6 +195,21 @@ UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.
 UTA entries and Classic/UTA position TP/SL honor Last and Mark; Index refuses.
 See [trigger choices and UI integration](../../../../docs/plans/callers/bitget-tpsl-trigger-types.md).
+
+Classic entry price/size edits retain attached presets through native `modify-order`
+(TEALSTREET-NEXT-EWR). They omit preset prices and trigger selectors: observed
+Last/Mark references are read state, not a new explicit selection. The native API
+keeps an unchanged preset when its field is empty and ignores TPSL changes combined
+with both price and size. The source tree must still agree at dispatch; a refusal
+or Unknown never cancels it as a fallback. A confirmed replacement ID carries the
+preset children and their observed references to the new entry. An early replacement
+push's children are reconciled with eligible detail fills;
+later stream quantities and explicit selectors win, while omitted selectors retain
+the original preset's observed reference. Edits submitted
+before account detection wait for the detected route. Explicit unsupported
+placement selections remain `invalidInput` / `notSent` (the caller's order-rejected
+warning category) with a short action rather than internal account-mode wording.
+See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
 
 A whole-position TP/SL (`pos_loss`/`pos_profit`, or UTA `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it

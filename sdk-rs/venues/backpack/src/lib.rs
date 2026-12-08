@@ -1156,6 +1156,18 @@ impl Venue for Backpack {
             ),
         }
     }
+    fn http_release_veto(
+        &self,
+        _store: &safe_cex_engine::Store,
+        pending: &Pending,
+        _release: &safe_cex_engine::request_context::HttpRelease,
+    ) -> Result<(), safe_cex_engine::VenueError> {
+        match pending {
+            Pending::Trade(request) => self.trade_attachment_veto(request),
+            Pending::Repair(request) => self.repair_attachment_veto(request),
+            _ => Ok(()),
+        }
+    }
     fn unproven_http_evidence(
         &self,
         pending: &Pending,
@@ -1166,6 +1178,19 @@ impl Venue for Backpack {
             self.trade_unproven_evidence(request, response, evidence);
         }
     }
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,

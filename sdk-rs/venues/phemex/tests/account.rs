@@ -2752,3 +2752,31 @@ fn review_a_a_lost_row_a_snapshot_after_reconnect_reports_filled_is_forgotten() 
         "a filled order's stale copy reached the wire: {sent:?}"
     );
 }
+
+#[test]
+fn rejected_first_stream_position_fences_both_older_rest_slices() {
+    let (mut e, actions, socket) = started();
+    seed(&mut e, &actions);
+    authenticate(&mut e, socket);
+    assert!(e.store().positions_complete());
+    let held = refresh(&mut e, NOW + 2000.0);
+    e.handle(
+        NOW + 2100.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"positions_p":[{"symbol":"BTCUSDT","size":"bad"}]}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+    for currency in ["USDT", "USDC"] {
+        let request = request(&held, &format!("currency={currency}"));
+        response(
+            &mut e,
+            NOW + 2200.0,
+            request.id,
+            200,
+            &envelope(currency, 1000.0, 0.0, ""),
+        );
+    }
+    assert!(!e.store().positions_complete());
+}

@@ -464,10 +464,25 @@ A valid batch skips only assertions that cannot fit the inventory, returning
 `untracked` beside `accepted` in the ACK; later existing users still renew.
 An all-overflow batch returns 200 with `accepted:0` and a nonzero `untracked`.
 The router's singleton renewal requires `accepted:1`, so overflow proves no grant.
-A separate bounded peer limiter allows a 1024-request burst and 512 requests/s,
-without consuming the proof endpoint's smaller allowance. There are at most
-4096 tracked users; epoch high-water marks are retained until process exit and
-capacity exhaustion refuses new private starts when enforced. Read-only socket
+Authenticated heartbeats use a per-user lease heartbeat budget. Each active lease
+reserves one fresh renewal every ten monotonic seconds, independently of other
+users and the shared reconnect allowance. Reservations live in the existing lease
+records; replays, expired leases and rejected assertions cannot spend them.
+Extra heartbeats allow a 40-assertion burst and ten assertions/s per user, under
+a shared 1024-assertion burst and 102.4 assertions/s. The 4096 reserved renewals
+and shared allowance total at most 512 assertions/s (`HEARTBEAT_RATE`). The named
+`HEARTBEAT_BURST` is the 4096-lease cap plus the original 1024 reconnect allowance:
+5120 assertions absorb one synchronized renewal for every slot while preserving
+that reconnect burst. Extra traffic never postpones a reserved renewal. New users use
+the shared allowance; a full inventory still reports `untracked` as above.
+A valid mixed batch independently admits each user; rate-limited assertions do
+not renew or increase `accepted`, and an entirely rate-limited batch returns 429.
+Invalid batches still fail validation atomically before admission. Authentication
+precedes user budgeting; refused requests use a separate bounded peer limiter
+(1024-request burst, 512 requests/s) and never spend a user's allowance or the
+proof endpoint's smaller allowance. There are at most 4096 tracked users;
+capacity exhaustion refuses new private starts when enforced.
+Expired entries with no socket, account or outstanding permit are reclaimed. Read-only socket
 fence checks never register users: an unknown user follows explicit missing-user
 grace below capacity, and is fenced whenever enforced at full capacity.
 No raw user IDs are logged.
@@ -485,11 +500,16 @@ same on-box admin guard. It returns only
 fencedUsers, wouldFenceUsers, liveWouldFenceUsers, liveUsersWithoutLease, checkedAt}`;
 no user or account IDs.
 `capacity` stays 4096; `remaining` is capacity minus the same snapshot's
-`trackedUsers`. Inventory holds distinct users for the process lifetime, not
-just active users: accepted epoch/sequence high-water marks are never evicted.
-One count-only journal warning is emitted at each 80% and 95% crossing (3277 and
-3892 users); plan a drain/roll before exhaustion. Safe eviction would require a
-future authenticated router retirement watermark; expiry alone is insufficient.
+`trackedUsers`. The existing lease tick and summary reclaim expired idle entries.
+Sockets, private residents (including disconnected ones), and outstanding permit
+references keep their records. High-water marks remain until both clocks pass
+the last accepted assertion's full validity horizon: half the configured lease
+plus the clock-skew allowance after receipt. This prevents an older captured
+heartbeat from becoming valid again after pruning, including on wall rollback.
+A record that issued account authority also preserves its existing 24-hour
+restore fence after retirement; pruning cannot turn a forced-paused restore into
+a normal restore. Unused and heartbeat-only records need no restore fence.
+Count-only warnings report each 80% and 95% capacity crossing (3277 and 3892 users).
 `wouldFenceUsers` counts the exact per-user `wouldFence` predicate, including
 wall-clock and monotonic expiry, independently of shadow/enforcement mode.
 `fencedUsers` counts the per-user actual `fenced` flag. Hosted users with private
@@ -673,7 +693,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res` | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0) |
 | `echo-res` | `{id}` | Echo RTT sample |
 | `ping` | `{accounts?: string[], link?}` | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose` |
-| `dispose` | `{accountName}` | Releases this socket's hold. The account is disposed when no other holder remains; a DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). A socket that never joined it disposes it outright |
+| `dispose` | `{accountName}` | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf` | `{level}` | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing |
 | `verbose` | `{enabled}` | Authenticated sockets only. Diagnostics |
 
@@ -689,6 +709,51 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `set-active-ticker-symbols` | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
 | `updatePositions` | Answered `updatePositions:done`. Positions are already engine-owned |
 | `exec`, `chaser:*`, `twap:*` | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below |
+
+### Bound pre-admission session state
+
+Book/candle topics wait only for an init pending on the receiving socket, or
+apply to its admitted label. A label without either receives a typed refusal.
+The session constants name these limits and their sizing rationale:
+
+| Constant | Limit | Rationale |
+|---|---|---|
+| `EARLY_TOPICS` | 64 per label | Keeps the existing compatibility allowance, well above the ordinary book/candle pair |
+| `EARLY_NAMES` | 64 per socket | Matches the pending verification/offer allowance |
+| `EARLY_BYTES` | 256 KiB per socket | Retained name/op/symbol/interval UTF-8 bytes; enough for thousands of ordinary short topics, with independent entry limits bounding allocation overhead |
+| `SESSION_LABELS` | 128 fallback registrations | Twice the pending-init allowance; existing labels can re-init at capacity and dispose frees their slot |
+| `SESSION_NAME_BYTES` | 512 | Fits 128 four-byte Unicode characters, matching the account-name observation contract |
+| `TOPIC_SYMBOL_BYTES` | 256 | Twice the ticker-selection symbol allowance |
+| `TOPIC_INTERVAL_BYTES` | 32 | More than ten times the published SDK interval tokens' maximum of three bytes |
+| `EARLY_LOG_EVERY` | 30 seconds | First activity immediately, then coalesced counts at most twice per minute and a final close summary |
+
+On 2026-12-07, the web worker's private-topic admission tests measured **zero**
+topic frames before admission for fresh joins and reconnects. The ordinary
+book/candle case replayed **two** after the admitted snapshot; a pending
+subscribe/unsubscribe pair replayed only the surviving desired topic. The
+scoped `ExchangeServerWorker.test.ts` private-topic group passed 76 tests.
+The server allowance preserves pending-init compatibility with older callers.
+Successful same-resident re-inits replay queued changes after resnapshot too;
+a failed resnapshot drops that queue and returns its budget.
+
+Refusals use `msg/op:error`, `data:[message,{sessionRefused:true,kind:"session",
+reason,outcome:"notSent"}]`. `reason` is a closed enum: `not-admitted`,
+`name-too-long`, `symbol-too-long`, `interval-too-long`, `early-names-limit`,
+`early-topics-limit`, `early-bytes-limit` or `registration-limit`. Init refusals
+also set `initRefused:true`. Oversized names are not echoed. Limits refuse the
+individual operation without a policy close, evicting accepted topics or
+changing another account. Unsupported venues are validated before retaining a
+fallback output; their refusal echoes the attempt's own registration only.
+Early activity journal lines contain socket and queued/refused/applied/dropped
+counts on subsequent activity, with no topic fields. Applying, dropping or
+disposing an early queue returns its entire byte/name budget.
+
+Dispose uses the same socket-local admitted-label holder release as normal
+account teardown. A retained resident must first be rejoined through normal
+proof or valid resume before that socket can dispose it. NX's owning-facade
+dispose sends on its current account socket; late replaced-facade disposal is
+already withheld by the worker. The other-registration DELEGATED holder rules
+remain in force.
 
 ### Connection-local publication interval
 
@@ -708,7 +773,10 @@ Each connection/account pump coalesces ticker values, observation timestamps and
 books, retaining the latest value per field/level and encoding book deletions
 against its own last published baseline. It does not drop raw deltas or queue a
 history of frames. The first snapshot is immediate; a catalogue/readiness barrier
-publishes dependent public rows before announcing readiness. Output sequences
+publishes dependent public rows before announcing readiness. Its `POSITIONS` (with
+dependent greeks/holdings) waits to travel in the same frame as that `STATUS`, so
+no client shows a replacement table under the previous table's completeness proof
+(TEAL-294). Output sequences
 stay contiguous and filtered frames keep their original string references.
 Cadence/deadline maintenance runs after each received item, before another
 receive, so a ready inbox cannot starve publication or live interval updates.
@@ -739,8 +807,8 @@ the source table is replaced or the selection changes; per-row diffs become
 `TICKER_DELTAS` on output rows and observations are remapped to them. Books,
 private sections and every unpaced frame without ticker sections keep their
 original bytes. An unpaced frame with ticker sections is split into its other
-sections, then the selected tickers, then any `STATUS`, so readiness still follows
-public rows. A changed selection publishes at once rather than at the pacing
+sections, then the selected tickers, then any `POSITIONS` unit together with its
+`STATUS`, so readiness still follows public rows and completeness stays with its table. A changed selection publishes at once rather than at the pacing
 deadline; clearing it sends the full table once, after which source frames pass
 through again. Before the snapshot nothing publishes. Resumed sockets and
 re-snapshots follow the interval's rules. An older server ignores the init field
@@ -1069,8 +1137,9 @@ Each joined connection owns its reply output, so devices sharing one account
 receive their own IDs. Same-engine re-init and resume replace that connection's
 output before the new snapshot; queued frames and detached replies retain their
 captured output. Account-holder broadcasts stamp separately for each recipient.
-Each init refreshes fallback reply provenance after the connection's policy
-checks, even when rebuilding is refused or the venue is unsupported. Native
+Each supported, bounded init refreshes fallback reply provenance after the
+connection's policy checks, even when rebuilding is refused. Unsupported init
+refusals use the attempt's output without retaining fallback provenance. Native
 disposal or join cleanup cannot restore an older registration. Explicit client
 disposal removes it. Typed order receipts select the admitted joined registration's
 output, rather than a later refused init's fallback. Pending verification attempts
@@ -1241,6 +1310,126 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - account engines use `PublicFeedPolicy::Shared`, fed through `HostEvent::PublicFeedUpdate`;
   - markets are loaded once per venue.
   - This halves the venue socket fleet and protects public rate limits on mass reconnect.
+
+### Per-user admission fairness and resident capacity
+
+Possession proofs and account construction share `admission_fairness` limits:
+at most eight outstanding operations per authenticated user, across sockets and
+credential identities, and two pacing admissions per second per user. An
+operation canceled before dispatch returns its concurrency place immediately.
+The global pacer still permits at most seven starts per second, with its existing
+up-to-60 ms jitter. It advances only on actual admissions, so canceled or expired
+waiters leave no future timestamp reservations. Per-user pacing happens before
+the global wait; a user's later work cannot reserve the global queue in advance.
+Short disconnects preserve the user's pacing cooldown. Idle pacing records expire
+once no operation or cooldown remains; at most 4096 user records are retained.
+The existing per-identity proof serialization and composed deadline still apply.
+
+DELEGATED residents are bounded by `resident_budget::PER_USER` (64) and
+`PER_BOX` (4096). Both live and retained residents count, as do reserved new
+constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
+settings successors reuse their slot. The sizing check on 2026-12-07 found a
+maximum of eight registered venue accounts per user, with p99 seven across 189
+users; among 101 users seen within 30 days, the maximum was eight and p99 six.
+The user limit leaves eight times that measured maximum; the box limit exceeds
+the existing 1200-account regional sizing by more than three times.
+
+A full user quota refuses the new admission without removing live accounts.
+The closed refusal is `kind:"admission"`, `reason:"delegated-user-limit"`,
+`initRefused:true`, `attached:false`, `outcome:"notSent"`; full box capacity uses
+`delegated-box-limit` and `transient:true`. It makes no credential-validity claim.
+An explicit DELEGATED init may set connection-local `replaceRetainedAccount`
+to one of its owner's disconnected account labels. Only the successful new proof
+and construction can replace it. The target must remain the same retained actor
+with no live holder at final publication, otherwise the request refuses with
+`retained-replacement-unavailable`. Ambiguous and foreign labels refuse. A failed
+proof or construction preserves the old resident. Successful replacement stops
+that retained actor's algos and erases its key through the normal disposal path;
+no live resident is selected automatically. The replacement label is not a setting
+or identity field and remains bound to the exact pending proof.
+
+`/health.delegatedMemory.lockingAvailable` is null before a lock attempt, true
+after successful locking, and sticky false after any failure. A failure emits one
+process-wide warning describing unlocked key memory and the lock-limit action.
+The box keeps serving and zeroizes allocations through the same ownership path.
+
+### Per-user venue request budget and fair notification queue
+
+`venue_budget` shares one allowance per verified user and venue family across
+keys, labels, sockets, proofs, retained residents and settings replacements.
+Sibling products (including Spot/inverse/PM/demo variants) share the same family;
+changing a route, site or network does not reset it. Authenticated public-only
+accounts share their owner's allowance too; only the anonymous shared public
+engine remains outside user attribution. Existing global venue pacing and ban handling
+still apply. This is a host request-count bound, not a replacement for each
+venue's weighted limits.
+
+| Lane | Burst | Refill per second | Named constants |
+|---|---:|---:|---|
+| Admission, startup, socket opens | 192 | 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
+| Live reads, history pages, candles | 240 | 8 | `READ_BURST`, `READ_PER_SECOND` |
+| Writes and their owned read prerequisites | 128 | 16 | `WRITE_BURST`, `WRITE_PER_SECOND` |
+
+Sizing uses the eight-account maximum from the registered-account census above,
+not the 64-resident quota as expected usage. The normal-heavy control admits
+eight eight-read proofs and resident startups plus four socket opens
+per account (160 operations), then eight reads and sixteen write operations per
+second for ten minutes. Read burst headroom permits thirty seconds of those
+reads at once; the write burst permits eight seconds of those operations. These
+are explicit workload allowances, not measured outbound request percentiles.
+The two-per-second startup refill is independent of #4142's existing two
+**admissions** per second: each physical request spends its own unit.
+
+The native HTTP preparation boundary charges every page and retry before route
+preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
+request timeout/class while using the write reserve. Legacy POST reads use their
+command ancestry rather than HTTP method; write readbacks retain that ancestry
+through response and timer continuations. Deferred independent reads do not inherit
+the preceding response's write allowance. Hyperliquid amend sizing/mark/role reads
+and KuCoin trading metadata chains retain their own prerequisite ownership.
+On venues with partial-result history contracts, later-page budget refusals retain
+accepted rows with a closed typed `rateLimited/notSent` completeness record. Strict
+rejection contracts (including BingX) return the typed failure without rows;
+the first page still fails typed.
+Shared HTTP session authentication
+(Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
+reserve so reads cannot prevent prerequisites needed by queued writes. A budget
+refusal of a builder check settles waiting writes with the same typed error;
+its normal network-failure retries remain unchanged. Read-only venue actions never borrow
+the write reserve. Probes force every class
+onto startup. Typed socket writes charge before claiming their physical handoff;
+opens use startup. Heartbeat, authentication and subscription maintenance on
+already admitted sockets remain under the existing engine socket/interest bounds,
+outside the request allowance: exhausting reads or startup cannot kill a live
+socket's heartbeat or deny authentication maintenance. A transport regression
+runs eight accounts' two five-second heartbeat streams for ten minutes with
+the request allowance exhausted. A refused HTTP preparation or
+typed socket write returns `kind:rateLimited`, `outcome:notSent` and the fixed
+calm allowance message, without waiting, automatic replay or retiring its socket.
+Earlier effects of a multi-leg action retain their existing uncertainty rules.
+Command history, funding, identity, leverage and candle reads preserve the typed
+pre-send refusal through venue callbacks instead of entering network retries.
+A budget-denied GRVT login stays temporary under the existing five-second
+session retry; it never marks credentials invalid. Protective band preflight
+reads preserve the same typed allowance refusal before any cancellation.
+No budget failure consumes another user's allowance or installs a venue-wide hold.
+
+`MAX_PAIRS` (32768) covers eight venue families for each of the box's 4096
+possible users. Only entries idle for `IDLE_TTL` (96 seconds, the longest full
+refill) may be reclaimed at capacity; reconnecting never clears debt. Capacity
+or poisoned state refuses the requesting operation and preserves existing entries.
+
+The host notification outbox retains `MAX_OUTBOX` (1000) and `MAX_BATCH` (50).
+`MAX_USER_OUTBOX` (200) gives an eight-account heavy user room for sixteen fill
+notices and three lifecycle notices each (152), plus 48 spare notices. At either
+cap, an incoming fill may replace only its own user's oldest fill or other
+low-priority notice. Lifecycle notices retain priority: within the user cap,
+they can replace another user's fill or low-priority notice at total capacity;
+otherwise they replace their own oldest priority notice when necessary.
+Failed batches return in order with the same user cap and lifecycle priority;
+retried fills cannot evict another user's notice. The existing single in-flight batch adds at most 50
+items outside the queued cap. Delivery, deduplication, retry backoff and bounded
+drain flush remain unchanged.
 
 Account identity:
 
@@ -1603,6 +1792,82 @@ while the public timer is waiting. Catalogue publication avoids references to a
 public catalogue still queued by pacing. Such structural changes are infrequent;
 ordinary quantity changes retain existing pacing. Legacy full-table bytes pass
 unchanged. All private section payloads/string references and their relative order
-remain original; source ticker observations are remapped, never replaced with a
+remain original, and each frame's `STATUS` stays beside its positions table after
+the union; source ticker observations are remapped, never replaced with a
 receipt timestamp. Unreadable financial state uses the existing resnapshot path
 instead of guessing which ticker rows can be removed. No wire or input limit changes.
+
+### Algo Live Activity reads (TEAL-322)
+
+The same `/proof/live-activity/position` route accepts `kind: "algo"`, `jobId`
+and `algoType` (`twap`, `chaser`, `exec`). It resolves one unambiguous hosted
+account label under the user and venue, including COSIGNED accounts. Reads
+return `{status:"algo",algo:{jobId,algoType,symbol,side,status,target,filled,
+averagePrice,endsAt,updatedAt}}` or `unavailable`; they never restore or run a job.
+The account actor retains bounded recent job snapshots for the gateway after
+completion. TWAP/chaser progress uses measured fills; submitted slices do not count.
+Every EXEC instead reports `completedSteps`, `totalSteps`, `currentStepSymbol`
+and `currentStepSide`, including parallel, zero-step and non-order commands.
+The registration symbol stays `EXEC` while the current command's market changes.
+Expired action fences end the activity through a read-only observation; they
+never resume a command or weaken the trading fence.
+Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
+connected clients; `algo:orders` associates acknowledged TWAP slice identities.
+
+Only a completion event reports `completed`, `stopped` or `failed`, and no later
+snapshot replaces those. Terminal `unknown` (with null `endsAt`) marks a TWAP
+halted by a typed `twap:outcome`, which no later snapshot revives; a running job
+missing from the account's complete chaser/TWAP lists, which may run again if a
+restore lists it; a chase whose `isStopped` is set while its cancel settles; and
+any non-terminal row when its algo host stops, whether by dispose, feed end or
+router fence. Once the host stops, later progress or listings cannot make a row
+live again; completions emitted while it settles still refine them.
+
+Each job's order journal is bounded: at most 64 unmeasured owned ids and 1024
+held (measured) orders. Overflow drops the id and withholds `averagePrice`, leaving
+measured fills as a lower bound. A held order retires into cumulative totals once
+the venue closes it, or once it has left both the book and its job's current ids. The
+last 256 retired ids are remembered so a re-listed one is never counted twice.
+A filled order that ends before its executions arrive waits, up to 64 per job,
+for them to price it; overflow folds the oldest in unpriced. The account keeps
+at most 8192 executions from every batch, rejoins included: unmatched ones are
+evicted first, and tracked evidence over half that budget is dropped and marks
+its jobs incomplete. A completion confirming the measured quantity keeps its average.
+
+Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.
+
+### Owner algo observations (TEAL-340)
+
+`POST /proof/live-activity/algos {userId}` uses the same Access verifier and
+returns `{status:"algos",accounts,observedAt,ownerEpoch}` or `unavailable`, with
+`Cache-Control: no-store`. It observes only existing private DELEGATED accounts
+under the complete owner ID. It never joins, restores, holds, parks or renews
+retention, and never dispatches a trading command.
+
+Each account result has its canonical `accountId`, `exchange`, display
+`accountName`, up to two `algos` in Unicode scalar job-ID order and its full active `total`.
+Rows carry job/type/market/side/status, nullable measured fills and average,
+target and market-step display precision; EXEC additionally carries measured
+step progress. Precision preserves the shortest decimal step exactly (up to
+twelve digits); relative floating-point tolerances never drop display digits.
+Idle TWAPs never started and terminal rows are omitted. A late
+EXEC progress event cannot revive a terminal row. Quiet active rows are retained;
+evicting any active snapshot makes complete membership unavailable.
+
+All host observations are queued together under one one-second deadline. Each
+host reads its current chaser/TWAP membership and its event-owned EXEC snapshots,
+without publishing or extending account lifetime. Account membership and every
+candidate's signing generation must remain unchanged across the observation,
+including COSIGNED candidates that could become DELEGATED. Router lease fencing
+or a lease revision change refuses the result. `observedAt` is the request's
+initial wall-clock millisecond timestamp; price reads cannot renew it.
+
+At most 64 owner accounts and 64 KiB of encoded response are allowed. Any failed
+host, invalid active row, missing market precision, poisoned lock, changed
+membership/mode/lease or timeout answers `unavailable`, never a partial empty
+list. `ownerEpoch` is the observed router lease epoch, nullable when none exists;
+it is source metadata and grants no authority. The NX router companion must
+reconcile every possible owner, validate this explicit shape, and deduplicate
+canonical accounts by source epoch without guessing between conflicting copies.
+This is the engine prerequisite for the single price activity's bounded algo
+rows; the legacy per-job proof route remains available during native migration.

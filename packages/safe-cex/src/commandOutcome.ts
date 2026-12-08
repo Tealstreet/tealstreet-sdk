@@ -4,6 +4,7 @@ import type {
   CommandTimeoutEvidence,
   HistoryDecodeDetail,
   OrderIdentityReceipt,
+  OrderRefusalCause,
   VenueErrorDetail,
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ErrorCategory } from './health/errorPatterns';
@@ -221,6 +222,7 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
 
 /** The classified fields of an engine error, for the `'error'` event payload. */
 export type ClassifiedError = {
+  causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE' | 'PROTECTIVE_AMEND_REFUSED';
   kind?: ExchangeErrorKind;
   outcome?: CommandOutcome;
   venueCode?: string;
@@ -234,6 +236,14 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
   if (value === null || typeof value !== 'object') return undefined;
   const { kind, outcome, venueCode, command } = value as { kind?: unknown; outcome?: unknown; venueCode?: unknown; command?: unknown };
   const result: ClassifiedError = {};
+  const { causeCode } = value as { causeCode?: unknown };
+  if (
+    causeCode === 'REDUCE_ONLY_NO_POSITION' ||
+    causeCode === 'POST_ONLY_WOULD_TAKE' ||
+    causeCode === 'PROTECTIVE_AMEND_REFUSED' ||
+    causeCode === 'UNSUPPORTED_VENUE_ROUTE'
+  )
+    result.causeCode = causeCode;
   const operation = writeCommandOf(command);
   if (operation) result.command = operation;
   if (typeof kind === 'string' && KINDS.includes(kind)) result.kind = kind as ExchangeErrorKind;
@@ -277,7 +287,11 @@ export const engineEventClassified = (event: {
 
 // Mirrors engine::ErrorCause. A syntax check alone would admit private uppercase values.
 const ERROR_CAUSES: readonly string[] = [
+  'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
+  'PROTECTIVE_AMEND_REFUSED',
+  'REDUCE_ONLY_NO_POSITION',
+  'POST_ONLY_WOULD_TAKE',
   'HISTORY_RATE_LIMITED',
   'HISTORY_AUTH_INVALID',
   'HISTORY_AUTH_PERMISSION',

@@ -46,6 +46,9 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    pub(super) fn amend_deadline(&self, now: f64) -> f64 {
+        (now + AMEND_READ_MS).min(self.intent_deadline)
+    }
 }
 /// Plain placements of separate commands sharing one `na` order action (AGT-145).
 /// The engine seals each command with its own rows' outcomes.
@@ -107,14 +110,7 @@ impl Hyperliquid {
             }
         };
         job.journal = write_plan::Journal::new(&job.steps);
-        let remaining = if job.amend_source.is_some() {
-            remaining.min(AMEND_READ_MS as u32)
-        } else {
-            remaining
-        };
         let intent_deadline = cx.now + f64::from(remaining);
-        // Read continuations and final cancel Claim copy this one captured bound.
-        job.amend_deadline = job.amend_source.as_ref().map(|_| intent_deadline);
         let preflight = match cx.begin_preflight(PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,
             read_credential: None,
@@ -502,7 +498,10 @@ impl Hyperliquid {
         custody.context = Some(context.clone());
         let committed_effect = effect.clone();
         let command = job.command;
-        let intent_deadline = (!job.effective).then_some(custody.intent_deadline);
+        let intent_deadline =
+            (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
+                at.min(custody.intent_deadline)
+            }));
         let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) {
             job.amend_deadline
         } else {
@@ -546,6 +545,25 @@ impl Hyperliquid {
         }) && cx
             .validate_plan_delivery(&request.plan, &request.context)
             .is_ok()
+    }
+    pub(crate) fn present_linked_amend(&self, cx: &mut Cx<'_, Pending>) {
+        if let Some(job) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
+            .filter(|job| {
+                job.amend_source
+                    .as_ref()
+                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            })
+            && let Some(plan) = job
+                .custody
+                .as_ref()
+                .and_then(|custody| custody.plan.as_ref())
+        {
+            let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+        }
     }
     pub(super) fn finish_trade_owner(
         &self,
@@ -777,7 +795,15 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
     rows: &[
         place_refusal("Insufficient margin to place order."),
-        place_refusal("Post only order would have immediately matched"),
+        // BadAloPx: the normalized native row message proves post-only would match.
+        // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+        safe_cex_engine::classify::Row {
+            key: safe_cex_engine::classify::Key::Message(POST_ONLY),
+            verdict: safe_cex_engine::classify::Verdict::RefusedCause(
+                safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+            ),
+            only: Some(safe_cex_engine::classify::Intent::Place),
+        },
         place_refusal(REDUCE_ONLY),
         place_refusal("Order must have minimum value of $10."),
         place_refusal("Order could not immediately match against any resting orders."),

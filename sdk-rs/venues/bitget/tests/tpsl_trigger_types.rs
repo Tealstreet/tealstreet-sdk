@@ -113,6 +113,51 @@ fn classic_presets_refuse_every_explicit_selector_while_default_is_unproven() {
 }
 
 #[test]
+fn uta_websocket_lowercase_presets_survive_entry_amend() {
+    let mut h = ready(Product::Usdt, true);
+    h.private_message(
+        &json!({"arg":{"instType":"UTA","topic":"order"},"data":[{
+            "category":"usdt-futures","symbol":"BTCUSDT","orderId":"preset","clientOid":"entry",
+            "price":"90","qty":"1","holdMode":"one_way_mode","holdSide":"long",
+            "orderType":"limit","timeInForce":"gtc","side":"buy","marginMode":"crossed",
+            "reduceOnly":"no","cumExecQty":"0","orderStatus":"new",
+            "tpTriggerBy":"market","slTriggerBy":"mark","takeprofit":"120","stoploss":"80"
+        }]})
+        .to_string(),
+    );
+    let parent = h.engine.store().order("preset").unwrap();
+    assert_eq!(parent.take_profit, Some(120.0));
+    assert_eq!(parent.stop_loss, Some(80.0));
+    assert!(h.engine.store().order("preset__take_profit").is_some());
+    assert!(h.engine.store().order("preset__stop_loss").is_some());
+    let socket = h
+        .sockets
+        .iter()
+        .find(|(_, url)| url.ends_with("/public"))
+        .unwrap()
+        .0;
+    h.event(Event::WsMessage { socket, text: r#"{"arg":{"channel":"ticker","instId":"BTCUSDT"},"data":[{"instId":"BTCUSDT","lastPr":"100","markPrice":"100"}]}"# });
+    h.command(Command::AmendOrder {
+        command: 502,
+        id: "preset".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let cancel = h.take("/cancel-order");
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"preset"}}"#,
+    );
+    let replacement = h.take("/api/v3/trade/place-order");
+    let payload: Value = serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["takeProfit"], "120");
+    assert_eq!(payload["stopLoss"], "80");
+    assert_eq!(payload["tpTriggerBy"], "market");
+    assert_eq!(payload["slTriggerBy"], "mark");
+}
+
+#[test]
 fn uta_entries_serialize_each_leg_and_refuse_index_before_io() {
     for product in [Product::Usdt, Product::Usdc] {
         for (tp, sl, expected_tp, expected_sl) in [

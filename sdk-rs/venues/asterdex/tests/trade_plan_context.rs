@@ -226,7 +226,10 @@ fn open(id: &str) -> Order {
         remaining: 1.0,
         reduce_only: false,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: None,
         last_update: 0.0,
         trigger_type: None,
@@ -418,6 +421,87 @@ fn a_timestamp_rejection_resyncs_then_resends_each_write_method_once() {
         assert!(failed.requests.is_empty(), "only one resend");
         let error = terminal(&failed).expect("one terminal").unwrap_err();
         assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    }
+}
+
+#[test]
+fn v3_nonce_write_refusals_refresh_clock_without_resending() {
+    let secret = "04".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
+    for message in [
+        "Signature check failed",
+        "Nonce used",
+        "Your device time must match the actual time. If it’s incorrect, your action will fail",
+    ] {
+        for (command_of, method, path) in [
+            (place as fn() -> Command, Method::Post, "/order"),
+            (cancel as fn() -> Command, Method::Delete, "/order"),
+            (leverage as fn() -> Command, Method::Post, "/leverage"),
+        ] {
+            let mut engine = support::engine(options.clone());
+            engine.store_mut().set_markets(vec![market()]);
+            engine.store_mut().set_orders(vec![open("777")]);
+            let sent = command(&mut engine, command_of());
+            let first = write(&sent, method, path).clone();
+            let refusal = json!({"code":-1000,"msg":message}).to_string();
+            let failed = answer(&mut engine, &first, 400, &refusal);
+            assert!(failed.released.iter().any(|url| url.ends_with("/time")));
+            assert!(
+                failed
+                    .requests
+                    .iter()
+                    .all(|request| request.method == Method::Get)
+            );
+            let error = terminal(&failed).unwrap().unwrap_err();
+            assert_eq!(
+                error.outcome,
+                Some(if message == "Nonce used" {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Rejected
+                })
+            );
+            if message != "Nonce used" {
+                assert_eq!(error.kind, Some(ErrorKind::Rejected));
+                assert!(error.message.contains("device clock"), "{error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v3_nonce_text_on_ambiguous_status_never_authorizes_a_resend() {
+    let secret = "05".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
+    for status in [429, 503] {
+        let mut engine = support::engine(options.clone());
+        engine.store_mut().set_markets(vec![market()]);
+        let sent = command(&mut engine, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let failed = answer(
+            &mut engine,
+            &first,
+            status,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        assert!(
+            failed
+                .requests
+                .iter()
+                .all(|request| request.method == Method::Get)
+        );
+        assert_eq!(
+            terminal(&failed).unwrap().unwrap_err().outcome,
+            Some(Outcome::Unknown)
+        );
     }
 }
 

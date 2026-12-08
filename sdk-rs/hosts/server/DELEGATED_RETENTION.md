@@ -22,8 +22,10 @@ that holder (AGT-79). While a live holder of another client registration that
 requested DELEGATED remains, the account, its algos and the resident signer keep
 running untouched. Otherwise the dispose stops the account and erases the key
 immediately. COSIGNED tabs attached to the resident, parked holders and the
-leaving registration's own stale sockets never keep it. A socket that has not
-joined the account still removes it unconditionally. Expiry, signer failure,
+leaving registration's own stale sockets never keep it. Dispose requires this
+socket's admitted label; a retained account must first be rejoined through
+normal proof or valid resume. An unadmitted dispose cancels local pending work
+and receives a typed refusal. Expiry, signer failure,
 lease fence, drain, settings rebuild and `Registry::dispose` still stop every
 holder. LOCAL and COSIGNED accounts retain their existing lifecycle.
 
@@ -103,11 +105,15 @@ AGT-37). Startup environment:
 | `TEALSTREET_BOX` | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set. |
 
 Delivery uses its own HTTP client (never venue egress), a 5-second timeout and
-a bounded in-memory outbox of 1000 that logs every drop. When full it evicts
-the oldest `fill`, then the oldest other low-priority notice (`orderRejected`);
+a bounded in-memory outbox of 1000, with at most 200 queued per user and
+aggregate drop counts. At either cap, only that user's oldest `fill`, then own
+oldest other low-priority notice (`orderRejected`), can be evicted.
 `delegated.shutdown`, `delegated.shutdownWarning` and `algoStopped` are never
-evicted for those, and an incoming low-priority notice is dropped instead.
-Only a queue holding nothing but priority notices drops its oldest.
+evicted for low-priority notices; incoming priority can replace own oldest
+priority when necessary. Within the user cap, priority notices can replace
+another user's fill or other low-priority notice at total capacity, including
+when a failed batch returns. Fills never evict another user's queued notices.
+Sizing and request budgets are in `DESIGN.md`.
 Batches carry at most 50. Network failures and non-2xx statuses retry the same
 batch in order with backoff from 1 second, doubling to a 10-minute cap; the
 gateway dedupes the at-least-once delivery on `id`. 400/413/422 drop the batch

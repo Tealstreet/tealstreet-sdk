@@ -584,14 +584,19 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
                 &session.joined["synthetic-main"].account,
                 &account
             ));
+            assert_eq!(session.registration_outputs.len(), 1);
+            assert_eq!(
+                session.registration_outputs["synthetic-main"].instance_id(),
+                Some("live")
+            );
 
-            // The rejected registration cannot dispatch, and keeps its own refusal output.
+            // The rejected init retains no output; refusals use the live registration.
             submit(&mut session, 0, Some("refused")).await;
             let ack = order_frame(&mut sent, "order.ack").await;
-            assert_eq!(ack["d"]["instanceId"], "refused");
+            assert_eq!(ack["d"]["instanceId"], "live");
             assert_eq!(ack["d"]["received"], false);
             let denied = order_frame(&mut sent, "order.outcome").await;
-            assert_eq!(denied["d"]["instanceId"], "refused");
+            assert_eq!(denied["d"]["instanceId"], "live");
             assert_eq!(denied["d"]["outcomeSeq"], 1);
             assert_eq!(denied["d"]["outcome"], "refused");
             assert_eq!(*tape.writes.lock().unwrap(), vec!["create"]);
@@ -617,7 +622,7 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
             }
             let completion = order_frame(&mut sent, "order.outcome").await;
             assert_eq!(completion["d"]["instanceId"], "live");
-            assert_eq!(completion["d"]["outcomeSeq"], 1);
+            assert_eq!(completion["d"]["outcomeSeq"], 2);
             assert_eq!(completion["d"]["outcome"], "placed");
             // A new accepted placement must select the same output as admission.
             submit(&mut session, 0, Some("live")).await;
@@ -634,7 +639,7 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
             tape.finish_unknown();
             let completion = order_frame(&mut sent, "order.outcome").await;
             assert_eq!(completion["d"]["instanceId"], "live");
-            assert_eq!(completion["d"]["outcomeSeq"], 2);
+            assert_eq!(completion["d"]["outcomeSeq"], 3);
             assert_eq!(completion["d"]["outcome"], "unknown");
             session
                 .handle(
@@ -648,7 +653,7 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
                 .unwrap();
             let receipt = order_frame(&mut sent, "order.outcome").await;
             assert_eq!(receipt["d"]["instanceId"], "live");
-            assert_eq!(receipt["d"]["outcomeSeq"], 3);
+            assert_eq!(receipt["d"]["outcomeSeq"], 4);
             assert_eq!(receipt["d"]["outcome"], "unknown");
             assert_eq!(*tape.writes.lock().unwrap(), vec!["create", "create"]);
             assert!(b_tape.writes.lock().unwrap().is_empty());

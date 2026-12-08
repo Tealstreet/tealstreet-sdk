@@ -429,7 +429,7 @@ impl crate::engine::CoreCx<'_> {
         state.condition_park = true;
         if let Some((timer, at_ms)) = bound {
             state.condition = Some(timer);
-            self.io.core.timers.insert(timer, ());
+            self.io.core.timers.insert(timer, Default::default());
             self.io
                 .core
                 .request_contexts

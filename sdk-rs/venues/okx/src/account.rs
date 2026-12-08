@@ -752,6 +752,9 @@ impl Okx {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         if !self.account_delivery_current(cx, request) {
             return;
         }
@@ -1437,7 +1440,7 @@ impl Okx {
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts > 0.0 {
+            if position.contracts != 0.0 || position.notional != 0.0 {
                 positions.push(position);
             }
         }
@@ -1449,6 +1452,12 @@ impl Okx {
                 .cloned(),
         );
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions(
+            !rejected
+                && changed.is_empty()
+                && join.unlisted.is_empty()
+                && self.account.revision == join.position_version,
+        );
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -2304,6 +2313,19 @@ impl Okx {
                     self.trading.acknowledged.remove(native_id);
                     if terminal {
                         self.trading.forget_link(native_id);
+                    }
+                    // cancelSource 31: the post-only order would take liquidity.
+                    // https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel
+                    if row.state == "canceled"
+                        && row.cancel_source == "31"
+                        && !self.account.order_final(native_id)
+                    {
+                        let error = safe_cex_engine::VenueError::post_only_refused(
+                            "OKX post-only order cancelled",
+                            "The post-only order will take liquidity in taker orders",
+                        )
+                        .venue_code("31");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
                     }
                     if failed && !self.account.order_final(native_id) {
                         cx.notice(

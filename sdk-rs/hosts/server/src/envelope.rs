@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Account settings and an optional encrypted handover; no plaintext API secret.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitPayload {
     pub account_name: String,
@@ -36,6 +36,9 @@ pub struct InitPayload {
     /// this account. Connection-local, like `release_delegated`.
     #[serde(default, skip_serializing)]
     pub claim_delegated: Option<bool>,
+    /// Explicitly replace this owner's disconnected resident after the new proof succeeds.
+    #[serde(default, skip_serializing)]
+    pub replace_retained_account: Option<String>,
     /// TEAL-206: this client dedupes roll notices by `noticeId`, so it hears a pending one on
     /// every join rather than once per user. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
@@ -106,6 +109,12 @@ pub struct InitPayload {
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
+}
+
+impl std::fmt::Debug for InitPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InitPayload { .. }")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -180,13 +189,19 @@ impl InitPayload {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AccountMsg {
     pub op: String,
     #[serde(default)]
     pub data: Value,
     #[serde(rename = "accountName")]
     pub account_name: Option<String>,
+}
+
+impl std::fmt::Debug for AccountMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountMsg { .. }")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,7 +212,7 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
     #[serde(rename = "order.submit")]
@@ -220,6 +235,12 @@ pub enum Inbound {
     Ping(Option<PingData>),
     Perf(Value),
     Verbose(Value),
+}
+
+impl std::fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Inbound { .. }")
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -330,6 +351,25 @@ pub fn error(account_name: Option<&str>, message: &str) -> String {
     )
 }
 
+/// Diagnostic stop reasons; these never authorize retries or lifecycle changes.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountStopReason {
+    ResumeExpired,
+    Removed,
+    Replaced,
+    Crashed,
+    Unknown,
+}
+
+pub fn account_stopped(account_name: &str, reason: AccountStopReason) -> String {
+    envelope(
+        "msg",
+        json!({"op":"error", "accountName":account_name,
+        "data":["account stopped", {"reason":reason}]}),
+    )
+}
+
 /// Optional error metadata; old clients still receive the original first argument.
 pub fn moving(account_name: &str, message: &str) -> String {
     envelope(
@@ -437,6 +477,38 @@ pub fn init_refused(account_name: &str, message: &str) -> String {
             "accountName": account_name,
             "data": [message, {"forceToast": true, "initRefused": true}],
         }),
+    )
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SessionRefusal {
+    NotAdmitted,
+    NameTooLong,
+    SymbolTooLong,
+    IntervalTooLong,
+    EarlyNamesLimit,
+    EarlyTopicsLimit,
+    EarlyBytesLimit,
+    RegistrationLimit,
+}
+
+pub(crate) fn session_refused(name: Option<&str>, reason: SessionRefusal, init: bool) -> String {
+    let message = match reason {
+        SessionRefusal::NotAdmitted => "Account is not admitted on this connection",
+        SessionRefusal::NameTooLong => "Account name exceeds the connection limit",
+        SessionRefusal::SymbolTooLong => "Topic symbol exceeds the connection limit",
+        SessionRefusal::IntervalTooLong => "Topic interval exceeds the connection limit",
+        _ => "Connection subscription or registration limit reached",
+    };
+    let mut options =
+        json!({"sessionRefused":true,"kind":"session","reason":reason,"outcome":"notSent"});
+    if init {
+        options["initRefused"] = true.into();
+    }
+    envelope(
+        "msg",
+        json!({"op":"error","accountName":name,"data":[message,options]}),
     )
 }
 
@@ -733,6 +805,46 @@ pub struct InitRefusalMetadata {
     pub error_kind: Option<safe_cex_engine::ErrorKind>,
     pub venue_code: Option<i64>,
     pub stage: Option<InitRefusalStage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ResidentRefusal {
+    #[serde(rename = "delegated-user-limit")]
+    User,
+    #[serde(rename = "delegated-box-limit")]
+    Box,
+    #[serde(rename = "retained-replacement-unavailable")]
+    Replacement,
+}
+
+impl ResidentRefusal {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::User => {
+                "Your hosted account limit has been reached. Replace a disconnected account to add another"
+            }
+            Self::Box => "Hosted account capacity is full. Please try again shortly",
+            Self::Replacement => {
+                "The retained account is unavailable for replacement. Check that it is disconnected"
+            }
+        }
+    }
+
+    pub(crate) fn from_message(message: &str) -> Option<Self> {
+        [Self::User, Self::Box, Self::Replacement]
+            .into_iter()
+            .find(|reason| reason.message() == message)
+    }
+}
+
+pub(crate) fn init_resident_refused(name: &str, reason: ResidentRefusal) -> String {
+    envelope(
+        "msg",
+        json!({"op":"error", "accountName":name,
+        "data":[reason.message(), {"forceToast":true, "initRefused":true, "kind":"admission",
+        "reason":reason, "transient": reason == ResidentRefusal::Box, "outcome":"notSent", "attached":false}]}),
+    )
 }
 
 pub fn init_unverified(
@@ -1223,5 +1335,49 @@ mod mode_state_tests {
             assert_eq!(fields["residentMode"], "cosigned");
             assert!(fields.get("actualMode").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod resident_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_refusals_are_typed_calm_and_do_not_claim_bad_credentials() {
+        for reason in [
+            ResidentRefusal::User,
+            ResidentRefusal::Box,
+            ResidentRefusal::Replacement,
+        ] {
+            let frame: Value =
+                serde_json::from_str(&init_resident_refused("account", reason)).unwrap();
+            let options = &frame["d"]["data"][1];
+            assert_eq!(options["kind"], "admission");
+            assert_eq!(options["reason"], serde_json::to_value(reason).unwrap());
+            assert_eq!(options["outcome"], "notSent");
+            assert_eq!(options["initRefused"], true);
+            assert_eq!(options["attached"], false);
+            assert!(options.get("actualMode").is_none());
+            assert!(options.get("error_kind").is_none());
+        }
+    }
+
+    #[test]
+    fn retained_replacement_is_connection_local_and_not_an_identity_setting() {
+        let init = InitPayload {
+            account_name: "new".into(),
+            exchange_name: "bybit".into(),
+            key: "synthetic-key".into(),
+            ..Default::default()
+        };
+        let mut replacement = init.clone();
+        replacement.replace_retained_account = Some("old".into());
+        assert_eq!(init.fingerprint(), replacement.fingerprint());
+        assert!(
+            serde_json::to_value(replacement)
+                .unwrap()
+                .get("replaceRetainedAccount")
+                .is_none()
+        );
     }
 }

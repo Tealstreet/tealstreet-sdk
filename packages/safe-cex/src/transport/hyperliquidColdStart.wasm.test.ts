@@ -160,6 +160,8 @@ it.each([0, 8000])(
               body = state(account, dex);
               break;
             case 'orderStatus':
+              // Full REST orderStatus rows include child/grouping proof, unlike WsBasicOrder:
+              // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status
               body = {
                 status: 'order',
                 order: {
@@ -173,6 +175,9 @@ it.each([0, 8000])(
                     orderType: 'Stop Market',
                     triggerPx: '80',
                     reduceOnly: true,
+                    children: [],
+                    isPositionTpsl: false,
+                    isTrigger: true,
                   },
                   status: 'open',
                 },
@@ -327,7 +332,15 @@ it.each([0, 8000])(
     expect(amendResult).toBeDefined();
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(
-      Array.from({ length: 4 }, () => ({ markets: true, tickers: true, balance: true, orders: true, positions: true })),
+      // Every private scope's census completed cleanly, so each account proves its positions.
+      Array.from({ length: 4 }, () => ({
+        markets: true,
+        tickers: true,
+        balance: true,
+        orders: true,
+        positions: true,
+        positionsComplete: true,
+      })),
     );
     // The initial financial census may spend the critical reserve; fees and builder may not.
     for (let account = 0; account < 4; account++) {

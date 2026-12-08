@@ -141,6 +141,7 @@ pub enum Pending {
     },
     Account(account::Request),
     Trade(trading::Request),
+    ModifyRead(Box<trading::ModifyRead>),
     History(Box<history::Request>),
 }
 
@@ -600,6 +601,7 @@ impl BinanceFutures {
         if channel == Channel::Private {
             self.reset_spot_subscription(cx);
             self.account.resync_orders_on_open = true;
+            self.doubt_cascades(crate::trading::Doubt::Lapse);
         }
         let message = match (reason, close_code) {
             (RetireReason::Closed, Some(code)) => {
@@ -1540,6 +1542,7 @@ impl Venue for BinanceFutures {
         !self.is_options()
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        self.reconcile_modifies(cx);
         if self.is_options() {
             self.options_reconcile(cx);
         } else {
@@ -1555,6 +1558,22 @@ impl Venue for BinanceFutures {
         if let Pending::Trade(request) = pending {
             self.capture_unproven_trade(request, response, evidence);
         }
+    }
+
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        self.take_trade_failure(cx, id, error, None)
     }
 
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
@@ -1919,6 +1938,7 @@ impl Venue for BinanceFutures {
             Pending::Klines { context, candles } => self.on_klines(cx, context, candles, response),
             Pending::Account(request) => self.on_account_response(cx, request, response),
             Pending::Trade(request) => self.on_trade_response(cx, request, Ok(response)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Ok(response)),
             Pending::History(request) => self.on_history_response(cx, *request, response),
         }
     }
@@ -2126,6 +2146,7 @@ impl Venue for BinanceFutures {
             Pending::BookTickers => self.source_finished(cx, source::BOOK, Err(error)),
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Err(error)),
             Pending::Trade(request) => self.on_trade_response(cx, request, Err(error)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Err(error)),
             Pending::History(request) => self.history_failed(
                 cx,
                 *request,

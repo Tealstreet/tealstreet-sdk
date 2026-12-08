@@ -706,3 +706,450 @@ fn a_native_terminal_row_retires_a_visible_cancel_pin() {
         "native terminal evidence wins permanently"
     );
 }
+
+#[test]
+fn symbol_cancel_includes_routable_dropped_rows_only_for_that_symbol() {
+    let mut h = Harness::classic();
+    h.private_message(PLAN);
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 71,
+        symbol: "ETHUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.command(Command::CancelSymbolOrders {
+        command: 72,
+        symbol: "BTCUSDT".into(),
+    });
+    let normal = h.take("/batch-cancel-orders");
+    assert!(normal.body.unwrap().contains(r#""orderId":"1""#));
+    h.reply(normal.id, 200, ACCEPTED);
+    let plan = h.take("/cancel-plan-order");
+    assert!(plan.body.unwrap().contains("pos_loss"));
+}
+
+fn uta() -> Harness {
+    let mut h = Harness::private_started();
+    h.respond(
+        "/account/settings",
+        200,
+        r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+    );
+    h.respond(
+        "/current-position",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    h.respond(
+        "/account/assets",
+        200,
+        r#"{"code":"00000","data":{"accountEquity":"1000","effEquity":"900","unrealisedPnl":"0"}}"#,
+    );
+    h.respond(
+        "/unfilled-orders",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    while h
+        .requests
+        .iter()
+        .any(|r| r.url.contains("/unfilled-strategy-orders"))
+    {
+        h.respond(
+            "/unfilled-strategy-orders",
+            200,
+            r#"{"code":"00000","data":[]}"#,
+        );
+    }
+    h.login();
+    h
+}
+
+#[test]
+fn uta_dropped_presets_named_with_their_entry_use_one_regular_cancel() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
+    assert!(h.engine.store().order("1__stop_loss").is_some());
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    cancel_ids(&mut h, 73, &PRESET_TREE);
+    let request = h.take("/api/v3/trade/cancel-order");
+    assert!(request.body.unwrap().contains(r#""orderId":"1""#));
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"1"}}"#,
+    );
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 73 && result.is_ok())
+    );
+    for id in PRESET_TREE {
+        assert!(h.engine.store().lost_order(id).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn uta_dropped_presets_need_their_regular_parent_and_never_cancel_it_alone() {
+    for keep_parent in [false, true] {
+        let mut h = uta();
+        h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
+        let parent = h.engine.store().order("1").unwrap().clone();
+        h.engine
+            .store_mut()
+            .set_orders(if keep_parent { vec![parent] } else { vec![] });
+        h.requests.clear();
+        cancel(&mut h, 74, "1__stop_loss");
+        assert!(h.requests.is_empty(), "a leg alone must not end its entry");
+        assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+        if keep_parent {
+            cancel_ids(&mut h, 75, &PRESET_TREE);
+            h.take("/api/v3/trade/cancel-order");
+            assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+        } else {
+            h.engine.store_mut().forget_lost_orders(&["1"]);
+            cancel_ids(&mut h, 76, &PRESET_TREE);
+            assert!(h.requests.is_empty());
+            assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+        }
+    }
+}
+
+const ABSENT: &str = r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"ack-only","errorCode":"24056","errorMsg":"not existed"}]}}"#;
+
+/// Classic, with `ack-only` placed and acknowledged; `observed` then lists its live row.
+fn acknowledged_placement(observed: bool) -> Harness {
+    let mut h = Harness::classic();
+    // Isolate the placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_str(
+                r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.0021,"price":90.04}"#,
+            )
+            .unwrap(),
+        ],
+    });
+    let placed = h.take("/batch-place-order");
+    h.reply(
+        placed.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+    );
+    if observed {
+        h.private_message(r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"ack-only","symbol":"BTCUSDT","size":"0.0021","baseVolume":"0","price":"90.04","side":"buy","orderType":"limit","status":"live"}]}"#);
+        assert!(h.engine.store().order("ack-only").is_some());
+    }
+    h.requests.clear();
+    h
+}
+
+/// TEAL-292 review: a placement the stream listed and a snapshot then dropped is both
+/// a kept copy and an acknowledged placement. Its symbol cancel is sent once, and the
+/// confirmed cancel completes rather than waiting on a duplicate Bitget calls gone.
+#[test]
+fn an_observed_then_dropped_placement_is_cancelled_once() {
+    let mut h = acknowledged_placement(true);
+    h.engine.store_mut().set_orders(vec![]);
+    assert!(h.engine.store().lost_order("ack-only").is_some());
+    h.command(Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderIdList":[{"orderId":"ack-only"}]"#)
+    );
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+    );
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("cancel")),
+        "{:?}",
+        h.requests
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 2 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("ack-only").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 3,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// Control: a placement the stream never listed has no kept copy, so its symbol
+/// cancel's "not existed" is a refusal, as before.
+#[test]
+fn an_unobserved_placements_not_existed_still_fails_its_symbol_cancel() {
+    let mut h = acknowledged_placement(false);
+    assert!(h.engine.store().lost_order("ack-only").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    h.reply(request.id, 200, ABSENT);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 2 && r.is_err()),
+        "{:?}",
+        h.done
+    );
+    assert_eq!(failure(&h).outcome, Some(Outcome::Rejected));
+}
+
+/// A kept copy is not proof the order is open: a plan that triggered or was cancelled
+/// while the stream was down answers `notExistend`. The symbol cancel the user did
+/// not name it in completes, and the copy ends rather than failing every later one.
+#[test]
+fn a_stale_dropped_plan_ends_quietly_in_a_symbol_cancel() {
+    let mut h = Harness::classic();
+    h.private_message(PLAN);
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 80,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/cancel-plan-order");
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"target","errorMsg":"notExistend"}]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 80 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("target").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 81,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// Listed `1` with kept copy `2`, which shares its batch cancel.
+fn listed_beside_dropped() -> Harness {
+    let mut h = Harness::classic();
+    let listed = h.engine.store().order("1").unwrap().clone();
+    let mut dropped = listed.clone();
+    dropped.id = "2".into();
+    h.engine
+        .store_mut()
+        .set_orders(vec![listed.clone(), dropped]);
+    h.engine.store_mut().set_orders(vec![listed]);
+    assert!(h.engine.store().lost_order("2").is_some());
+    h.requests.clear();
+    h
+}
+
+/// The regular variant: a kept copy's per-order "does not exist" in the listed rows'
+/// batch ends that copy, and the accepted listed row completes the symbol cancel.
+#[test]
+fn a_stale_dropped_row_in_a_listed_batch_ends_quietly() {
+    for (code, message) in [
+        ("40768", "Order does not exist"),
+        ("25204", "Order does not exist"),
+        ("24056", "not existed"),
+    ] {
+        let mut h = listed_beside_dropped();
+        h.command(Command::CancelSymbolOrders {
+            command: 82,
+            symbol: "BTCUSDT".into(),
+        });
+        let request = h.take("/batch-cancel-orders");
+        assert!(
+            request
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(r#""orderIdList":[{"orderId":"1"},{"orderId":"2"}]"#),
+            "{code}"
+        );
+        let reply = serde_json::json!({"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[{"orderId":"2","errorCode":code,"errorMsg":message}]}});
+        h.reply(request.id, 200, &reply.to_string());
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 82 && r.is_ok()),
+            "{code}: {:?}",
+            h.done
+        );
+        assert!(h.engine.store().lost_order("2").is_none(), "{code}");
+        assert_eq!(
+            h.engine.store().order("1").map(|o| o.status),
+            Some(OrderStatus::Canceled),
+            "{code}"
+        );
+    }
+}
+
+/// Control: a listed row's "does not exist" still fails the symbol cancel, and the
+/// kept copy beside it is only ended by its own answer.
+#[test]
+fn a_listed_rows_does_not_exist_still_fails_the_symbol_cancel() {
+    let mut h = listed_beside_dropped();
+    h.command(Command::CancelSymbolOrders {
+        command: 83,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"2"}],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 83 && r.is_err()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("2").is_none());
+    assert_eq!(
+        h.engine.store().order("1").map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+}
+
+const TRIGGER_LEGS: [&str; 2] = ["trig__stop_loss", "trig__take_profit"];
+
+/// A Classic `normal_plan` trigger with both TP and SL is kept as two legs naming the
+/// plan id. No cancel-plan type proves their route, and the regular batch's "does not
+/// exist" for a plan id proves nothing: the legs stay unsent and kept, named or swept.
+#[test]
+fn a_dropped_normal_plan_triggers_legs_stay_unsent_and_kept() {
+    let mut h = Harness::classic();
+    h.private_message(r#"{"arg":{"channel":"orders-algo"},"data":[{"orderId":"trig","symbol":"BTCUSDT","size":"1","price":"100","triggerPrice":"105","side":"buy","orderType":"limit","planType":"normal_plan","presetStopSurplusPrice":"120","presetStopLossPrice":"80","status":"live"}]}"#);
+    let listed = h.engine.store().order("1").unwrap().clone();
+    h.engine.store_mut().set_orders(vec![listed]);
+    for leg in TRIGGER_LEGS {
+        let kept = h.engine.store().lost_order(leg).expect(leg);
+        assert_eq!(kept.parent_id.as_deref(), Some("trig"), "{leg}");
+    }
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 91,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    let body = request.body.as_deref().unwrap();
+    assert!(
+        body.contains(r#""orderIdList":[{"orderId":"1"}]"#),
+        "{body}"
+    );
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 91 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    for leg in TRIGGER_LEGS {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+    cancel(&mut h, 92, "trig__stop_loss");
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+    assert!(h.engine.store().lost_order("trig__stop_loss").is_some());
+}
+
+/// UTA: a kept TP/SL leg reaches the strategy endpoint under `uta_tpsl`; one whose plan
+/// entry names another type would go to the regular cancel, whose 25204 proves nothing.
+#[test]
+fn uta_dropped_trigger_legs_need_the_strategy_route() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"usdt-futures","orderId":"strat","symbol":"BTCUSDT","qty":"1","side":"sell","posSide":"long","stopLoss":"80","takeProfit":"120","slTriggerBy":"market","tpTriggerBy":"market","slOrderType":"market","tpOrderType":"market","status":"pending"}]}"#);
+    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"trig","symbol":"BTCUSDT","qty":"1","price":"100","triggerPrice":"105","side":"buy","orderType":"limit","planType":"normal_plan","stopLoss":"80","takeProfit":"120","status":"live"}]}"#);
+    h.engine.store_mut().set_orders(vec![]);
+    for leg in ["strat__stop_loss", "strat__take_profit"]
+        .into_iter()
+        .chain(TRIGGER_LEGS)
+    {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 93,
+        symbol: "BTCUSDT".into(),
+    });
+    let strategy = h.take("/api/v3/trade/cancel-strategy-order");
+    assert!(strategy.body.unwrap().contains(r#""orderId":"strat""#));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("/api/v3/trade/cancel-order")),
+        "{:?}",
+        h.requests
+    );
+    h.reply(strategy.id, 200, r#"{"code":"00000","data":null}"#);
+    let symbol = h.take("/api/v3/trade/cancel-symbol-order");
+    h.reply(symbol.id, 200, r#"{"code":"00000","data":{"list":[]}}"#);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 93 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    for leg in TRIGGER_LEGS {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+}
+
+/// UTA sweeps an unnamed kept regular copy by its own cancel; any top-level "does not
+/// exist" ends it, as the symbol cancel alone would have passed. Named, it still fails.
+#[test]
+fn uta_a_stale_dropped_row_ends_quietly_in_a_symbol_cancel() {
+    const ABSENT: &str = r#"{"code":"40768","msg":"Order does not exist"}"#;
+    for named in [false, true] {
+        let mut h = uta();
+        h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"2","symbol":"BTCUSDT","qty":"1","price":"90","side":"buy","orderType":"limit","status":"live"}]}"#);
+        h.engine.store_mut().set_orders(vec![]);
+        h.requests.clear();
+        if named {
+            cancel(&mut h, 95, "2");
+        } else {
+            h.command(Command::CancelSymbolOrders {
+                command: 95,
+                symbol: "BTCUSDT".into(),
+            });
+        }
+        let request = h.take("/api/v3/trade/cancel-order");
+        assert!(request.body.unwrap().contains(r#""orderId":"2""#));
+        h.reply(request.id, 200, ABSENT);
+        if named {
+            assert!(
+                h.done.iter().any(|(id, r)| *id == 95 && r.is_err()),
+                "{:?}",
+                h.done
+            );
+            assert!(h.engine.store().lost_order("2").is_some());
+            continue;
+        }
+        let symbol = h.take("/api/v3/trade/cancel-symbol-order");
+        h.reply(symbol.id, 200, r#"{"code":"00000","data":{"list":[]}}"#);
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 95 && r.is_ok()),
+            "{:?}",
+            h.done
+        );
+        assert!(h.engine.store().lost_order("2").is_none());
+    }
+}

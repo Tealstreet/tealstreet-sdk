@@ -1052,7 +1052,7 @@ async fn reviewer_refused_fresh_registration_does_not_reuse_a_stopped_registrati
 }
 
 #[tokio::test(start_paused = true)]
-async fn unsupported_fresh_registration_replaces_stopped_fallback_provenance() {
+async fn unsupported_fresh_registration_does_not_replace_stopped_fallback_provenance() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (account, mut session, mut sent) = fixture(Some("old-A")).await;
@@ -1072,7 +1072,7 @@ async fn unsupported_fresh_registration_replaces_stopped_fallback_provenance() {
                 "chaser:start",
                 "twap:start",
             ] {
-                stopped_reply(&mut session, &mut sent, op, Some("unsupported-C")).await;
+                stopped_reply(&mut session, &mut sent, op, Some("old-A")).await;
             }
             session.close();
             account.handle.dispose();

@@ -1785,9 +1785,12 @@ impl BybitLinear {
             positions
                 .into_iter()
                 .map(|row| row.position)
-                .filter(|position| position.contracts > 0.0)
+                .filter(|position| position.contracts != 0.0 || position.notional != 0.0)
                 .collect(),
         );
+        // An overtaken snapshot may still publish rows, but never proves absence.
+        cx.store
+            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -1980,6 +1983,8 @@ impl BybitLinear {
 
     /// Drop the in-flight snapshots, releasing their read authority.
     fn drop_account_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.positions_clean.clear();
+        cx.store.invalidate_positions();
         if let Some(join) = self.account.orders.take() {
             Self::finish_read_root(cx, join.root, &join.legs);
         }
@@ -2051,6 +2056,8 @@ impl BybitLinear {
         }
         if self.variant.is_spot() {
             cx.store.set_positions(Vec::new());
+            // A spot account holds no derivative positions: its empty table is complete.
+            cx.store.reconcile_positions(true);
             return;
         }
         if self.account.positions.is_some() {
@@ -2500,6 +2507,8 @@ impl BybitLinear {
                         Level::Warn,
                         "Bybit malformed position frame; awaiting reconciliation",
                     );
+                    self.positions_clean.clear();
+                    cx.store.invalidate_positions();
                     return;
                 };
                 let mut rejected = RowAdmission::default();
@@ -2545,6 +2554,8 @@ impl BybitLinear {
             }
 
             Some("position") => {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 if let Ok(frame) = serde_json::from_str::<TopicFrame<PositionRow>>(text) {
                     if self.variant.is_hyro()
                         && frame.data.iter().any(|row| !valid_hyro_position(row))
@@ -2729,6 +2740,8 @@ impl BybitLinear {
                     && status != "Filled"
                     && !QUIET_REJECT_REASONS.contains(&reason)
                 {
+                    // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
+                    // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
                     if reason == POST_ONLY_REJECT_REASON {
                         let error = VenueError::post_only_refused(reason, reason);
                         cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
@@ -2821,14 +2834,21 @@ impl BybitLinear {
             .iter()
             .filter(|r| self.trades_row(&r.category, &r.symbol))
             .collect();
+        if !rows.is_empty() {
+            self.account.position_version = self.account.position_version.wrapping_add(1);
+        }
         for row in rows {
             // The legs a mode switch left behind: their mode and leverage are stale.
             if present(&row.position_status) == Some("Inactive") {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 continue;
             }
             // A malformed supplied Greek is not an authoritative zero. Validate
             // before changing either the position or its exact-ID metadata.
             if self.category == Category::Option && !valid_position_greeks(row) {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 continue;
             }
             let mapped = self.map_account_position(row, cx.store, cx.now);
@@ -2872,7 +2892,6 @@ impl BybitLinear {
             return;
         }
         cx.store.set_hedged(self.any_hedged());
-        self.account.position_version += 1;
         self.admit_new_rows(cx.store);
         // A wallet with its own PnL base keeps its total; otherwise only the PnL follows.
         if let Some(wallet) = self.wallet
@@ -3092,6 +3111,8 @@ impl BybitLinear {
         rejected: &mut RowAdmission<String>,
         item: &str,
     ) {
+        self.positions_clean.remove(&self.category);
+        cx.store.invalidate_positions();
         let identity = rejected_identity(item);
         if let Some(identity) = &identity
             && let Some(symbol) = identity.symbol.as_deref().filter(|v| !v.is_empty())
@@ -3201,7 +3222,9 @@ impl BybitLinear {
                     return;
                 }
                 if !self.trades_row(&row.category, &row.symbol) {
-                    let flat = present(&row.size).is_some_and(|s| s.parse() == Ok(0.0));
+                    // A supplied nonzero or unreadable value beside zero size is not flat.
+                    let flat = present(&row.size).is_some_and(|s| s.parse() == Ok(0.0))
+                        && present(&row.position_value).is_some_and(|v| v.parse() == Ok(0.0));
                     if !flat && cx.store.market(&row.symbol).is_none() {
                         unlisted.push(row.symbol.to_string());
                     }
@@ -3844,6 +3867,8 @@ impl BybitLinear {
                 self.hyro_read_failed(cx, "positions reconciliation failed");
                 return;
             }
+            self.positions_clean.remove(&self.category);
+            cx.store.invalidate_positions();
             let error = self
                 .account
                 .read_error
@@ -3946,6 +3971,7 @@ impl BybitLinear {
                 && !frame_guarded(&position.symbol)
             {
                 position.contracts = 0.0;
+                position.notional = 0.0;
             }
         });
         // A read's rows were valued when it was sent: a ticker seen since is newer.
@@ -3962,12 +3988,24 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
+        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
+            self.positions_clean.insert(self.category);
+        } else {
+            self.positions_clean.remove(&self.category);
+        }
         if self
             .required_categories()
             .iter()
             .all(|c| self.positions_loaded.contains(c))
         {
             cx.store.set_positions(cx.store.positions().to_vec());
+            cx.store.reconcile_positions(
+                !self.option_degraded
+                    && self
+                        .categories()
+                        .iter()
+                        .all(|c| self.positions_clean.contains(c)),
+            );
         }
         // A REST wallet read sent with this read and landing while it was out saw
         // these rows as the read did: they are its base, at the read's own marks and

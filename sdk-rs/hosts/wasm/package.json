@@ -60,6 +60,8 @@
     "build-wasm": "bash ../../harness/build.sh",
     "test": "node --test js/*.test.mjs",
     "test-host": "node --test js/host.test.mjs",
+    "test-wire": "node --test js/wire.test.mjs js/wire.equivalence.test.mjs",
+    "bench-wire": "node js/wire.bench.mjs",
     "test-host-unit": "node --test js/host*.test.mjs",
     "test-workers-unit": "node --test --test-name-pattern='Workers|notices' js/workers.test.mjs",
     "test-hosted-operation-proof": "node --test js/hosted-operation.integration.mjs"

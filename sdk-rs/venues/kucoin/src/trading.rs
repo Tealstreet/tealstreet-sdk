@@ -8,7 +8,7 @@ use crate::{Kucoin, Pending, api_symbol, encode};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Level, Method, Outcome, RequestId, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, TimerId, VenueError, num,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -152,7 +152,7 @@ struct Step {
     call: Call,
 }
 pub struct Request {
-    command: CommandId,
+    pub(super) command: CommandId,
     step: Step,
     retried: bool,
     /// The released write and reply status a 400005 resend follows.
@@ -170,6 +170,9 @@ struct Job {
     metadata_started: HashSet<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    request_id: Option<safe_cex_engine::RequestId>,
+    /// The first Unknown source; `drive_trading` reports it once at the terminal.
+    unknown_source: Option<crate::unknown_outcome::JobSource>,
     /// The latest signed write this job issued.
     sent: Option<RequestId>,
 }
@@ -194,6 +197,8 @@ impl Job {
 }
 #[derive(Default)]
 pub struct Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    metadata_refusals: bool,
     pub(crate) protective: protective::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
@@ -245,6 +250,8 @@ const REDUCE_ONLY_MESSAGE: &str = "No open positions to close.";
 /// Only the exact captured pair: HTTP 200 with string `code` 300009 and exactly this
 /// `msg`. Anything else, including another message under 300009, keeps its classification.
 /// The TS reference shows KuCoin's own `msg`; here it stays in `venue_message`, as for WOO (#3920).
+// 300009: current position size is zero; exact captured wording retained.
+// https://www.kucoin.com/docs-new/error-code/futures
 fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -252,8 +259,13 @@ fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
         msg: String,
     }
     let refusal = serde_json::from_str::<Refusal>(body).ok()?;
-    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE)
-        .then(|| VenueError::reduce_only_refused(refusal.msg).venue_code(REDUCE_ONLY_CODE))
+    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE).then(
+        || {
+            VenueError::reduce_only_refused(refusal.msg)
+                .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+                .venue_code(REDUCE_ONLY_CODE)
+        },
+    )
 }
 
 fn advanced(kind: OrderType) -> bool {
@@ -1051,6 +1063,8 @@ impl Kucoin {
                 error: None,
                 metadata_started: HashSet::new(),
                 effective: false,
+                request_id: None,
+                unknown_source: None,
                 sent: None,
             },
         );
@@ -1072,14 +1086,44 @@ impl Kucoin {
             _ => vec![],
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn metadata_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+        error: &VenueError,
+    ) {
+        for job in self.trading.jobs.values_mut().filter(|job| {
+            job.input.is_some()
+                && !job.metadata_started.is_empty()
+                && symbol.is_none_or(|symbol| job.metadata_started.contains(symbol))
+        }) {
+            job.input = None;
+            job.steps.clear();
+            job.record(error.clone());
+        }
+        self.protective_metadata_refused(cx, symbol, error);
+        self.trading.metadata_refusals = true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_metadata_refusals(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::take(&mut self.trading.metadata_refusals) {
+            self.finish_protective_metadata_refusals(cx);
+            self.drive_trading(cx);
+        }
+    }
     fn drive_trading(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.active || self.trading.timer.is_some() {
+        if self.trading.active {
             return;
         }
         while let Some(command) = self.trading.queue.pop_front() {
             let Some(job) = self.trading.jobs.get(&command) else {
                 continue;
             };
+            if self.trading.timer.is_some() && (job.input.is_some() || !job.steps.is_empty()) {
+                self.trading.queue.push_front(command);
+                return;
+            }
             if let Some(input) = &job.input {
                 let symbols = self.metadata_symbols(cx, input);
                 let waiting: HashSet<_> = symbols
@@ -1147,9 +1191,24 @@ impl Kucoin {
                     {
                         error.outcome = None;
                     }
+                    if error.outcome == Some(Outcome::Unknown)
+                        && let Some(source) = job.unknown_source
+                    {
+                        source.emit(cx, command, &error, job.ids.iter().map(String::as_str));
+                    }
                     cx.fail(command, error);
                 }
             }
+        }
+    }
+
+    pub(crate) fn trading_request_issued(
+        &mut self,
+        command: CommandId,
+        request: safe_cex_engine::RequestId,
+    ) {
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.request_id = Some(request);
         }
     }
 
@@ -1159,7 +1218,7 @@ impl Kucoin {
         request: Request,
         error: VenueError,
     ) {
-        let error = self.unsent_resend(cx, &request, error);
+        let error = self.unsent_resend(&request, error);
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1185,7 +1244,7 @@ impl Kucoin {
             && self.account_order_filled(id) > *filled
         {
             let error = "KuCoin newer fills invalidated cancellation proof";
-            let error = self.unsent_resend(cx, &request, not_sent(error));
+            let error = self.unsent_resend(&request, not_sent(error));
             cx.command_error(request.command, &error.message);
             let job = self.trading.jobs.get_mut(&request.command).unwrap();
             job.error = Some(error);
@@ -1217,34 +1276,22 @@ impl Kucoin {
             job.sent = Some(sent);
         }
     }
-    /// KuCoin's docs never say 400005 precedes order acceptance, so a resend
-    /// that never leaves keeps the released write's outcome Unknown, as the
-    /// engine journal rules for a refused resend after a released write.
-    fn unsent_resend(
-        &self,
-        cx: &mut Cx<'_, Pending>,
-        request: &Request,
-        mut error: VenueError,
-    ) -> VenueError {
+    /// KuCoin's docs never say 400005 precedes order acceptance, so a resend that
+    /// never leaves keeps the released write Unknown, as the engine journal rules.
+    /// The job's terminal reports it unless an earlier Unknown owns that report.
+    fn unsent_resend(&mut self, request: &Request, mut error: VenueError) -> VenueError {
         let Some((released, status)) = request.resends else {
             return error;
         };
         error.message = safe_cex_engine::error::with_detail(UNCONFIRMED_WRITE, &error.message);
         error.outcome = Some(Outcome::Unknown);
-        let mut fields = vec![
-            ("command", request.command.into()),
-            ("outcome", "unknown".into()),
-        ];
-        if let Some(released) = released {
-            fields.push(("request", released.0.to_string().into()));
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            job.unknown_source
+                .get_or_insert(crate::unknown_outcome::JobSource::UnsentResend {
+                    released,
+                    status,
+                });
         }
-        fields.push(("status", status.into()));
-        cx.event(
-            Level::Warn,
-            "order.outcome_unknown",
-            UNCONFIRMED_WRITE,
-            fields,
-        );
         error
     }
     pub(crate) fn trading_item(
@@ -1594,6 +1641,16 @@ impl Kucoin {
                 };
             }
             cx.command_error(request.command, &error.message);
+            if error.outcome == Some(Outcome::Unknown) && job.unknown_source.is_none() {
+                job.unknown_source = job.request_id.map(|request| {
+                    crate::unknown_outcome::JobSource::Native(
+                        crate::unknown_outcome::NativeSource {
+                            request_id: request,
+                            status: (100..=599).contains(&status).then_some(status),
+                        },
+                    )
+                });
+            }
             job.record(error);
             if !job.keep_going {
                 job.steps.clear();
@@ -1602,5 +1659,23 @@ impl Kucoin {
         self.trading.active = false;
         self.trading.queue.push_front(request.command);
         self.trading.timer = Some(cx.set_timer(delay));
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":"300009","msg":"No open positions to close."}"#,
+        };
+        let error = reduce_only_refusal(response.status, response.body).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
     }
 }

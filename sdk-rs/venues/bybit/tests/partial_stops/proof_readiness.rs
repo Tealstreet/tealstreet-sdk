@@ -66,6 +66,62 @@ fn start(h: &mut Harness, kind: &str) {
     assert!(h.has_request("&orderId=partial"), "{:?}", h.result(91));
 }
 
+#[test]
+fn changed_position_after_read_ends_the_edit_as_an_expected_refusal() {
+    let mut h = frame_fed("StopLoss");
+    let target = original(&h);
+    start(&mut h, "StopLoss");
+    h.engine.store_mut().set_positions(vec![]);
+    page(&mut h, "&orderId=partial", vec![target]);
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::CommandFailed { command: 91, error } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["causeCode"],
+        "PROTECTIVE_AMEND_REFUSED"
+    );
+    assert!(error.message.contains("Refresh"));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == safe_cex_engine::Method::Post)
+    );
+    let completions = h.done.len();
+    h.advance(30_000.0);
+    assert_eq!(h.done.len(), completions);
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == safe_cex_engine::Method::Post)
+    );
+}
+
+#[test]
+fn unchanged_protection_after_reads_still_amends_in_place() {
+    let mut h = frame_fed("StopLoss");
+    let target = original(&h);
+    start(&mut h, "StopLoss");
+    let mut unchanged = h.engine.store().order("partial").unwrap().clone();
+    unchanged.last_update += 1.0;
+    h.engine.store_mut().upsert_order(unchanged);
+    for path in [
+        "&orderId=partial",
+        "&openOnly=0&limit=50",
+        "/v5/order/history",
+    ] {
+        page(&mut h, path, vec![target.clone()]);
+    }
+    h.respond("/v5/order/amend", 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial","orderLinkId":""},"retExtInfo":{}}"#);
+    assert!(matches!(h.result(91), Some(Ok(_))));
+    assert!(!h.has_request(PROFILES[0].cancel_path()));
+}
+
 fn finish(h: &mut Harness, kind: &str, trigger: Option<serde_json::Value>) {
     let mut terminal = original(h);
     terminal["orderStatus"] = "Cancelled".into();
@@ -200,7 +256,7 @@ fn edited_stop_still_requires_its_exact_known_trigger_source_on_every_axis() {
             assert!(
                 h.notices.iter().any(|notice| matches!(notice,
                     safe_cex_engine::Notice::CommandFailed { command:91, error }
-                    if error.kind == Some(safe_cex_engine::ErrorKind::Network)
+                    if matches!(error.kind, Some(safe_cex_engine::ErrorKind::Network | safe_cex_engine::ErrorKind::InvalidInput))
                         && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
                 )),
                 "axis={axis}: {:?}",
@@ -360,12 +416,17 @@ fn live_target_cursor_beside_the_single_row_does_not_refuse_the_edit() {
     }
 }
 
-fn refused_with(h: &Harness, kind: &str, expected: &str) {
+fn refused_with(
+    h: &Harness,
+    kind: &str,
+    expected: &str,
+    expected_kind: safe_cex_engine::ErrorKind,
+) {
     assert!(
         h.notices.iter().any(|notice| matches!(notice,
             safe_cex_engine::Notice::CommandFailed { command:91, error }
             if error.message == expected
-                && error.kind == Some(safe_cex_engine::ErrorKind::Network)
+                && error.kind == Some(expected_kind)
                 && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
         )),
         "{kind}: {:?}",
@@ -424,7 +485,12 @@ fn readiness_without_evidence_says_the_edit_was_not_sent_and_to_try_again() {
                     page(&mut h, "&orderId=partial", vec![own]);
                 }
             }
-            refused_with(&h, &format!("{kind} {answer}"), &expected);
+            refused_with(
+                &h,
+                &format!("{kind} {answer}"),
+                &expected,
+                safe_cex_engine::ErrorKind::Network,
+            );
         }
     }
 }
@@ -476,7 +542,24 @@ fn readiness_on_a_changed_or_triggered_stop_says_so_instead_of_try_again() {
                     break;
                 }
             }
-            refused_with(&h, &format!("{kind} axis={axis} {change}"), &expected);
+            refused_with(
+                &h,
+                &format!("{kind} axis={axis} {change}"),
+                &expected,
+                safe_cex_engine::ErrorKind::InvalidInput,
+            );
+            let error = h
+                .notices
+                .iter()
+                .find_map(|notice| match notice {
+                    safe_cex_engine::Notice::CommandFailed { command: 91, error } => Some(error),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(error).unwrap()["causeCode"],
+                "PROTECTIVE_AMEND_REFUSED"
+            );
         }
     }
 }

@@ -274,7 +274,7 @@ pub struct OrderRow<'a> {
     #[serde(deserialize_with = "number")]
     pub sz: f64,
     #[serde(default)]
-    pub reduce_only: bool,
+    pub reduce_only: Option<bool>,
     #[serde(default, borrow)]
     pub cloid: Option<Cow<'a, str>>,
     #[serde(default, deserialize_with = "nullable_text")]
@@ -290,6 +290,8 @@ pub struct OrderRow<'a> {
     pub is_trigger: bool,
     #[serde(default)]
     pub is_position_tpsl: Option<bool>,
+    #[serde(default, borrow)]
+    pub children: Option<Vec<&'a serde_json::value::RawValue>>,
     #[serde(default)]
     pub timestamp: f64,
 }

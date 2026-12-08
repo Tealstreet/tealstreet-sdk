@@ -100,11 +100,11 @@ const CODES: CodeTable = CodeTable {
         // Price band: min/max buy, min/max sell ("Order maximum sell price is
         // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
         refused(Key::Range(102122, 102125), ErrorKind::Rejected),
-        // "Post-only amend rejected, order would immediately match": the order
-        // stayed resting, unchanged (live capture 2026-12-01).
+        // 102060: post-only amend would match; the order stayed unchanged (capture 2026-12-01).
+        // https://docs.blofin.com/index.html#amend-order
         Row {
             key: Key::Int(102060),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
             only: Some(Intent::Amend),
         },
         // Internal error: proves nothing.
@@ -222,6 +222,7 @@ struct Job {
     verify_reads: u8,
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
+    report: crate::unknown_telemetry::Report,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
@@ -824,6 +825,7 @@ impl Job {
             error = unknown_guidance(error.outcome(Outcome::Unknown));
             error.presents = true;
             unknown_event(cx, self.command, &error.message);
+            self.report.emit(cx, self.command, &error, &self.ids);
         }
         error
     }
@@ -851,6 +853,7 @@ impl Job {
             restoring: false,
             verify_reads: 0,
             amend_reads: 0,
+            report: Default::default(),
         }
     }
 }
@@ -2889,7 +2892,7 @@ impl Blofin {
             effect_write,
         };
         self.trading.active = Some(active);
-        if let Err((pending, reason)) = cx.request_signed_managed(
+        let issued = cx.request_signed_managed(
             context,
             None,
             method,
@@ -2897,9 +2900,17 @@ impl Blofin {
             body,
             Box::new(recipe),
             Pending::Trade(Box::new(request)),
-        ) && let Pending::Trade(request) = pending
-        {
-            self.trade_call_failed(cx, *request, reason.venue_error(), false);
+        );
+        match issued {
+            Ok(request) => {
+                if let Some(active) = &mut self.trading.active {
+                    active.job.report.issued = Some(request);
+                }
+            }
+            Err((Pending::Trade(request), reason)) => {
+                self.trade_call_failed(cx, *request, reason.venue_error(), false);
+            }
+            Err(_) => {}
         }
     }
     /// Restores the job's optimistic rows: Creating removed, Canceling reopened.
@@ -3004,7 +3015,15 @@ impl Blofin {
         let plan = active.plan.as_ref().expect("a job with calls has a Plan");
         if let Some((slot, context)) = current {
             let finished = cx.finish_plan_call(plan, slot, context);
-            debug_assert!(finished.is_ok(), "Plan call seal stranded");
+            // An accepted ID over the engine's field budget leaves the call
+            // unsealable (State); the Plan terminal below seals it Unknown.
+            debug_assert!(
+                matches!(
+                    finished,
+                    Ok(()) | Err(safe_cex_engine::request_context::Error::State)
+                ),
+                "Plan call seal stranded"
+            );
         }
         if active.job.restoring {
             let what = active
@@ -3229,7 +3248,7 @@ impl Blofin {
         mut error: VenueError,
         released: bool,
     ) {
-        let Some(active) = self.trading.active.take() else {
+        let Some(mut active) = self.trading.active.take() else {
             return;
         };
         let Some(plan) = active
@@ -3245,6 +3264,8 @@ impl Blofin {
                 error.outcome = Some(Outcome::NotSent);
             }
             if released {
+                // The engine seals and reports this released call's loss.
+                active.job.report.engine_owned();
                 error.outcome = Some(Outcome::Unknown);
                 if request.step.is_place() {
                     cx.store.invalidate_order_snapshots();
@@ -3403,7 +3424,12 @@ impl Blofin {
                 active.job.restoring = true;
                 return self.drive(cx, active, At::Data(&request.slot, &request.context));
             }
+            active.job.report.answered(response.status);
             return self.end(cx, active, current, error);
+        }
+        if active.job.has_unknown() {
+            // An ignored native row: the journal's Unknown terminal reports this answer.
+            active.job.report.answered(response.status);
         }
         // Native facts are recorded before the TS dispatch policy permits
         // another call, including an ignored row refusal.
@@ -3485,15 +3511,7 @@ impl Blofin {
                 Some(native(&reply.code, &reply.msg)),
                 &mut error,
             );
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_WRITE,
-                vec![
-                    ("command", job.command.into()),
-                    ("outcome", safe_cex_engine::Value::StaticStr("unknown")),
-                ],
-            );
+            // The terminal Unknown path reports this once with the closed projection.
             return Err(error);
         }
         match &request.step.effect {
@@ -4577,5 +4595,65 @@ mod notification_guard_tests {
         assert_eq!(shown.message.matches("Check your open orders").count(), 1);
         let original = VenueError::new("declined").outcome(Outcome::Rejected);
         assert_eq!(unknown_guidance(original.clone()).message, original.message);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(102060, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Amend,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Amend,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

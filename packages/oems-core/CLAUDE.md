@@ -277,27 +277,10 @@ added to the SDK to close.
 
 Consequences that look like bugs and are not:
 
-- **A close is a reduce-only `placeOrder`, not `closePosition`, except on a
-  plain linear market.** `placeOrder`'s `amount` is NATIVE — both the web and
-  CLI adapters pass it straight to safe-cex — while `closePosition` defaults to
-  base `contracts`. The gap is `contractSize`
-  and it goes BOTH ways — over-sending above 1, where reduce-only clamps and
-  hides it, and under-sending below 1, where an OKX `contractSize 0.01` market
-  closes a hundredth of the position and reports success. So the size comes
-  from `position.nativeContracts` and goes out as
-  `placeOrder({ type: 'market', amount, reduceOnly: true }, account)`, which is what
-  `closePosition` does internally minus the unit confusion. A FULL close on a
-  plain linear market still uses `closePosition`, because there the units agree
-  and naming the address lets the host read a size newer than the snapshot.
-  "Plain linear" means `!isInverse && contractSize === 1`; spot is not excluded
-  by that test and does not need to be, since a spot market carries no position
-  to close. Spot is named where it does change an answer: the reduce-only
-  refusal in the place path, and the leverage refusal.
-
-- **On a plain linear market `close_positions` sends no size at all.** It names
-  the address and the host reads the whole size off its own position, which is
-  newer than the snapshot by the time anyone clicks. Elsewhere it has to send a
-  number, for the unit reason above.
+- **Every `close_positions` command uses `closePosition`.** The SDK sizes
+  natively on all markets. Commands retain the optional position id, symbol,
+  side and resolved native amount, including user overrides, so the host close
+  policy sees linear, inverse and contract-sized closes alike.
 - **A reduce is an UPPER bound.** Where `metadata.autoDownSizeReduceOrders` is
   set, `downSizeReduceOrder` shrinks a reduce-only order further against resting
   ones, and the preview cannot know that.
@@ -305,7 +288,7 @@ Consequences that look like bugs and are not:
   is quoted in, what `createMarketOrder` expects, and why the context carries
   `nativeContracts` / `nativeRemaining` alongside the base figures. Unknown
   position native quantity stays null through context bounding and serialization;
-  both close/reduce resolution and the plain-linear fast path refuse it. The schema
+  both close and reduce resolution refuse it. The schema
   says so to the model; a plan that sizes off `contracts` on an OKX-style
   market is off by a hundredfold.
 - **`minAmount` / `maxAmount` are checked only when `contractSize === 1`.**
@@ -449,17 +432,9 @@ Two consequences worth keeping:
   `OemsCommand.step` carries that index. It is stamped centrally in
   `resolveOemsPlan`, because a step resolver does not know its own position in
   the plan — hence `UnstampedCommand` for what the resolvers emit.
-- **An edited `close_positions` leaves the `closePosition` fast path.** That
-  path names the position and lets the host size it, which is better when the
-  size is derived and impossible when it is typed — there is nowhere to put the
-  number. An override drops it to the explicit sized order instead.
-
-  **On a HEDGED position that edit is refused rather than performed.** The fast
-  path is doing a second job there: `closePosition({ symbol, side })` names the
-  leg, and `PlaceOrderOptions` has no field that can, so dropping to a bare
-  reduce-only order could shrink the wrong side. Hedged positions on inverse or
-  contract-sized markets already take the sized path and are unaffected — the
-  refusal is exactly as narrow as the protection the fast path was providing.
+- **An edited `close_positions` retains its address.** The resolved native
+  amount enters `closePosition` with id, symbol and side, including on hedged
+  positions. It never drops to a bare placement to apply an override.
 
 `cancel_orders`, `amend_order` and `set_leverage` take no overrides on purpose:
 a cancel has no size, and an amend's number is the user's request already rather
@@ -478,7 +453,7 @@ symbol for a leverage change, and a view reverse-engineering the resolver's
 output is exactly the drift this package exists to stop. The resolver has these
 values in hand when it builds each command.
 
-Absent on: cancels, amends, leverage changes, and any close of a HEDGED
-position — on both the linear fast path and the sized path, because a bare
-reduce-only order cannot name a leg either way. Absent `price` on a close or a
-market order, both of which the resolver refuses a price for.
+Absent on cancels, amends, leverage changes and hedged `reduce_positions`
+commands, whose bare placement cannot carry a position address. Id-targeted
+`close_positions` commands can retain the address while editing the native amount.
+Closes and market orders omit editable `price`, which the resolver refuses.

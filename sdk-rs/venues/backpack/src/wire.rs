@@ -351,9 +351,51 @@ pub struct PositionRow<'a> {
     #[serde(default, deserialize_with = "number")]
     pub est_liquidation_price: f64,
 }
+/// REST uses descriptive names; account.orderUpdate uses the short aliases.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachments {
+    #[serde(alias = "a")]
+    pub take_profit_trigger_price: Option<Number>,
+    #[serde(alias = "b")]
+    pub stop_loss_trigger_price: Option<Number>,
+    #[serde(alias = "d")]
+    pub take_profit_trigger_by: Option<String>,
+    #[serde(alias = "g")]
+    pub stop_loss_trigger_by: Option<String>,
+    #[serde(alias = "j")]
+    pub take_profit_limit_price: Option<Number>,
+    #[serde(alias = "k")]
+    pub stop_loss_limit_price: Option<Number>,
+    #[serde(alias = "I")]
+    pub related_order_id: Option<String>,
+}
+impl Attachments {
+    pub fn linked(&self) -> bool {
+        self.take_profit_trigger_price.is_some()
+            || self.stop_loss_trigger_price.is_some()
+            || self.take_profit_limit_price.is_some()
+            || self.stop_loss_limit_price.is_some()
+            || self
+                .take_profit_trigger_by
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .stop_loss_trigger_by
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .related_order_id
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderRow<'a> {
+    #[serde(flatten)]
+    pub attachments: Attachments,
     #[serde(borrow)]
     pub id: Str<'a>,
     pub client_id: Option<u32>,
@@ -405,6 +447,10 @@ impl OrderRow<'_> {
 }
 #[derive(Deserialize)]
 pub struct OrderEvent<'a> {
+    #[serde(flatten)]
+    pub attachments: Attachments,
+    #[serde(rename = "R", default, borrow)]
+    pub expiry_reason: Str<'a>,
     #[serde(borrow)]
     pub e: Str<'a>,
     #[serde(borrow)]

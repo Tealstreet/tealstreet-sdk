@@ -10,7 +10,7 @@ use support::*;
 fn order(kind: &str, trigger: &str, size: &str) -> Value {
     json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":trigger,
         "origSz":size,"sz":size,"reduceOnly":true,"orderType":kind,
-        "isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
+        "children":[],"isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
 }
 fn setup(row: &Value) -> (Engine<Hyperliquid>, SocketId) {
     let (mut e, s) = ready("disabled");
@@ -50,6 +50,45 @@ fn size_reply(e: &mut Engine<Hyperliquid>, read: &HttpRequest, row: &Value) -> V
     let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
     reply(e, read, 200, &text);
     prepared_now(e)
+}
+
+#[test]
+fn protective_capture_distinguishes_loading_positions_from_a_closed_position() {
+    for loaded in [false, true] {
+        let row = order("Stop Market", "80", "0");
+        let (mut e, _) = setup(&row);
+        let old = e.store().order("9").unwrap().clone();
+        e.store_mut().reset_account();
+        e.store_mut().upsert_order(old);
+        e.store_mut().set_orders_loaded();
+        if loaded {
+            e.store_mut().set_positions(vec![]);
+        }
+        assert_eq!(e.store().loaded().positions, loaded);
+        let read = amend(&mut e, 75., None);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .expect("visible refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let expected = if loaded {
+            "position not loaded or already closed; order unchanged"
+        } else {
+            "positions still loading; try again"
+        };
+        assert!(error.message.contains(expected), "{loaded}: {error:?}");
+        assert!(e.store().order("9").is_some());
+    }
 }
 fn write(a: &[Action]) -> &HttpRequest {
     a.iter()
@@ -1185,4 +1224,102 @@ fn released_cancel_keeps_replacement_and_restored_result_after_original_intent_e
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 90, .. })))
     );
+}
+
+#[test]
+fn incomplete_trigger_linkage_evidence_refuses_before_cancellation() {
+    for field in ["children", "isPositionTpsl"] {
+        let mut row = order("Stop Market", "80", "1");
+        let (mut e, _) = setup(&row);
+        let read = amend(&mut e, 75., None);
+        row.as_object_mut().unwrap().remove(field);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{field}: {actions:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("grouping"))), "{actions:?}");
+        assert!(e.store().order("9").is_some());
+    }
+}
+
+#[test]
+fn late_linkage_warning_survives_a_successful_protective_put_back() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let row = order("Take Profit Market", "120", "0");
+    let (mut e, socket) = setup(&row);
+    let replacement = fallback_place(&mut e, &row);
+    let mut linked = row.clone();
+    linked["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2335.,
+        &json!({"channel":"orderUpdates","data":[{"order":linked,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &replacement,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2670.);
+    let restore = write(&actions);
+    let restore_cloid = action(restore)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        action(restore)["orders"][0]["t"]["trigger"]["triggerPx"],
+        "120"
+    );
+    reply(
+        &mut e,
+        restore,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+            _ => None,
+        })
+        .expect("accepted put-back still warns about unknown attached protection");
+    assert!(
+        error
+            .message
+            .starts_with("Order placed after the requested change was declined."),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message
+            .contains("Attached protection could not be confirmed; check TP/SL."),
+        "{error:?}"
+    );
+    assert_eq!(error.protection, None);
+    let elements = &error
+        .elements
+        .as_ref()
+        .expect("complete recovery journal")
+        .0;
+    assert!(
+        matches!(elements.as_slice(), [cancel, refusal, restored]
+        if matches!(cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, .. })
+        && matches!(refusal.result, ElementResult::NotSent { .. })
+        && matches!(restored.result, ElementResult::Applied { effect: AppliedEffect::PositionTrigger, .. })),
+        "{error:?}"
+    );
+    assert_eq!(
+        elements[2].element.client_order_id.as_deref(),
+        Some(restore_cloid.as_str())
+    );
+    assert!(!actions.iter().any(
+        |action| matches!(action, Action::Http(request) if request.url.ends_with("/exchange"))
+    ));
 }

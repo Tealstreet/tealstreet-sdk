@@ -17,6 +17,20 @@ const fn row(code: Key, verdict: Verdict) -> Row {
 }
 pub(crate) const BITUNIX: CodeTable = CodeTable {
     rows: &[
+        // 30018: Reduce-only order failed: no position opened.
+        // https://www.bitunix.com/api-docs/futures/ErrorCode/error_code.html
+        Row {
+            key: Key::Int(30018),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 30004: Position does not exist.
+        // https://www.bitunix.com/api-docs/futures/ErrorCode/error_code.html
+        Row {
+            key: Key::Int(30004),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         row(Key::Int(403), Verdict::Refused(ErrorKind::AuthPermission)),
         row(Key::Int(10004), Verdict::Refused(ErrorKind::AuthPermission)),
         row(Key::Int(10003), Verdict::Refused(ErrorKind::AuthInvalid)),
@@ -125,5 +139,68 @@ mod tests {
     #[test]
     fn shared_native_table_is_valid() {
         safe_cex_engine::classify::assert_table(&super::BITUNIX);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [
+            (30004, "REDUCE_ONLY_NO_POSITION"),
+            (30018, "REDUCE_ONLY_NO_POSITION"),
+        ] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &BITUNIX,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &BITUNIX,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

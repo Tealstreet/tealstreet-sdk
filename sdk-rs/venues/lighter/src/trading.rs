@@ -660,9 +660,9 @@ impl Lighter {
                     else {
                         refuse(
                             cx,
-                            not_sent(
-                                "Lighter stop not changed: exact standalone original unavailable",
-                            ),
+                            safe_cex_engine::protective_amend::refused(Some(
+                                "Lighter stop not changed: exact standalone original unavailable. Refresh and check your open orders before editing it.".into(),
+                            )),
                         );
                         return;
                     };

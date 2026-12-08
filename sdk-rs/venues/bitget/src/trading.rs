@@ -53,6 +53,34 @@ fn unproven_cancel_text(message: String) -> String {
 /// a pre-execution refusal.
 pub(crate) const CODES: CodeTable = CodeTable {
     rows: &[
+        // 22002: Classic: no position to close.
+        // https://www.bitget.com/legacy-docs/classic/affiliate/error-code/restapi
+        Row {
+            key: Key::Int(22002),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 31008: Classic: no position for TP/SL.
+        // https://www.bitget.com/legacy-docs/classic/affiliate/error-code/restapi
+        Row {
+            key: Key::Int(31008),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 25227: UTA: no position available to close.
+        // https://www.bitget.com/docs/uta/error-code/restapi
+        Row {
+            key: Key::Int(25227),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 25601: UTA: no position for TP/SL.
+        // https://www.bitget.com/docs/uta/error-code/restapi
+        Row {
+            key: Key::Int(25601),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         Row {
             key: Key::Int(429),
             verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
@@ -244,6 +272,9 @@ struct Job {
     /// The symbol of a plain order this job cancels before placing its replacement.
     replaces_order: Option<String>,
     guard: Option<crate::protective::Guard>,
+    /// Native ids this job already proved cancelled, or a symbol cancel's unnamed kept
+    /// copies: a later per-order "does not exist" for one says it is done (TEAL-292).
+    settled_if_absent: HashSet<String>,
 }
 
 pub struct Request {
@@ -316,6 +347,7 @@ enum Effect {
         price: f64,
         amount: f64,
         client: String,
+        presets: Vec<Order>,
     },
     Place {
         expected: usize,
@@ -337,6 +369,7 @@ enum Effect {
         client: String,
         /// The fill the fallback replacement was sized from.
         filled: f64,
+        presets: Vec<Order>,
     },
     Leverage {
         symbol: String,
@@ -545,13 +578,40 @@ struct Failure {
     error_msg: String,
     /// Which order of the batch this row refuses; anything unreadable names none.
     #[serde(default)]
-    client_oid: Option<FailureClient>,
+    client_oid: Option<FailureId>,
+    #[serde(default)]
+    order_id: Option<FailureId>,
     #[serde(default)]
     error_code: Number,
 }
+impl Failure {
+    fn absent(&self) -> bool {
+        absent(self.error_code.0, &self.error_msg)
+    }
+
+    /// The order this row names by native or client id; an unnamed row names none.
+    fn order<'o>(&self, orders: &'o [Order]) -> Option<&'o Order> {
+        fn named(id: &Option<FailureId>) -> Option<&str> {
+            match id {
+                Some(FailureId::Text(id)) if !id.is_empty() => Some(id),
+                _ => None,
+            }
+        }
+        let (native, client) = (named(&self.order_id), named(&self.client_oid));
+        orders.iter().find(|o| {
+            native.is_some_and(|id| id == native_id(o) || id == o.id)
+                || client.is_some_and(|id| o.client_order_id.as_deref() == Some(id))
+        })
+    }
+}
+/// Bitget's "does not exist" for an order: it already ended, by any means.
+fn absent(code: Option<f64>, msg: &str) -> bool {
+    code.is_some_and(|code| [24056.0, 25204.0, 40768.0].contains(&code))
+        || matches!(msg, "notExistend" | "not existed" | "Order does not exist")
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum FailureClient {
+enum FailureId {
     Text(String),
     Other(serde::de::IgnoredAny),
 }
@@ -796,6 +856,7 @@ impl BitgetFutures {
             replaces_stop: None,
             replaces_order: None,
             guard: None,
+            settled_if_absent: HashSet::new(),
         };
         self.drive(cx, job, At::Entry);
     }
@@ -1481,14 +1542,34 @@ impl BitgetFutures {
         id: &str,
     ) -> Option<&'s Order> {
         store.lost_order(id).filter(|order| {
-            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+            if self.account.uta && is_preset_child(order) {
+                // Presets share a regular entry's native identity, never a strategy's.
+                return order.parent_id.as_deref().is_some_and(|id| {
+                    store
+                        .order(id)
+                        .or_else(|| store.lost_order(id))
+                        .is_some_and(|parent| {
+                            parent.kind == OrderType::Limit
+                                && parent.parent_id.is_none()
+                                && parent.symbol == order.symbol
+                                && !self.account.plans.contains_key(id)
+                                && !self.account.plans.contains_key(&order.id)
+                        })
+                });
+            }
+            if !is_algo(order.kind) || is_preset_child(order) {
                 return true;
             }
-            // UTA routes by the entry itself; Classic needs a plan type it can name.
-            self.account
-                .plans
-                .get(&order.id)
-                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
+            let plan = self.account.plans.get(&order.id).map(String::as_str);
+            match (self.account.uta, order.parent_id.is_some()) {
+                // A strategy's TP/SL leg reaches the strategy endpoint only under `uta_tpsl`.
+                (true, true) => plan == Some("uta_tpsl"),
+                (true, false) => plan.is_some(),
+                // A `normal_plan` trigger's leg would go to the regular batch, where
+                // "does not exist" proves nothing; no cancel-plan type names it.
+                (false, true) => false,
+                (false, false) => plan.is_some_and(|plan| plan_type(plan).is_some()),
+            }
         })
     }
 
@@ -1730,19 +1811,42 @@ impl BitgetFutures {
                 job.calls.extend(clears);
             }
             Command::CancelSymbolOrders { symbol, .. } => {
-                let orders: Vec<_> = cx
+                let mut orders: Vec<_> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|o| o.symbol == *symbol)
                     .cloned()
                     .collect();
+                let listed: HashSet<_> = orders.iter().map(native_id).collect();
+                // A kept copy may have ended while the stream was down; the user did not
+                // name it, so Bitget's "does not exist" ends it as done (TEAL-292).
+                for kept in cx.store.lost_orders().filter(|o| o.symbol == *symbol) {
+                    if let Some(kept) = self.routable_lost_order(cx.store, &kept.id) {
+                        if !listed.contains(&native_id(kept)) {
+                            job.settled_if_absent.insert(native_id(kept));
+                        }
+                        orders.push(kept.clone());
+                    }
+                }
+                // An acknowledged placement already reached by its row, under any id.
+                let reached: HashSet<_> = orders
+                    .iter()
+                    .flat_map(|o| {
+                        [
+                            Some(&o.id),
+                            o.parent_id.as_ref(),
+                            o.client_order_id.as_ref(),
+                        ]
+                    })
+                    .flatten()
+                    .collect();
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
-                for (_, call) in self
+                for (_, (_, call)) in self
                     .trading
                     .acknowledged
-                    .values()
-                    .filter(|(s, _)| s == symbol)
+                    .iter()
+                    .filter(|(id, (s, _))| s == symbol && !reached.contains(id))
                 {
                     if call.path.is_empty() {
                         return Err(
@@ -2120,14 +2224,16 @@ impl BitgetFutures {
         if (is_algo(order.kind) || attached)
             && selections.contains(&Some(StopTriggerType::IndexPrice))
         {
-            return Err("Bitget TP/SL trigger supports Last or Mark, not Index".into());
+            return Err(
+                "Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.".into(),
+            );
         }
         if attached
             && !is_algo(order.kind)
             && selections.iter().any(Option::is_some)
             && !(self.account.detected && self.account.uta)
         {
-            return Err("Bitget entry preset trigger selection requires a detected UTA account; Classic preset default is unproven, omit the selection or use position TP/SL".into());
+            return Err("Bitget cannot choose a trigger price type for this entry’s TP/SL. Clear the trigger selection or use position TP/SL.".into());
         }
         Ok(())
     }
@@ -2684,7 +2790,12 @@ impl BitgetFutures {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
-        if let Effect::ProtectiveAmend { sources, .. } = &request.call.effect {
+        let sources = match &request.call.effect {
+            Effect::ProtectiveAmend { sources, .. } => Some(sources),
+            Effect::Amend { presets, .. } if !presets.is_empty() => Some(presets),
+            _ => None,
+        };
+        if let Some(sources) = sources {
             let unchanged = sources.iter().all(|source| {
                 store.order(&source.id).is_some_and(|current| {
                     let mut expected = source.clone();
@@ -2998,6 +3109,42 @@ impl BitgetFutures {
         {
             return Err(refusal);
         }
+        if !self.account.uta
+            && order.kind == OrderType::Limit
+            && (linked.len() > 1 || order.stop_loss.is_some() || order.take_profit.is_some())
+        {
+            self.live_preset(&order, &linked, OrderType::StopLoss)
+                .ok_or("Bitget TP/SL isn’t confirmed. Refresh Open Orders before editing.")?;
+            self.live_preset(&order, &linked, OrderType::TakeProfit)
+                .ok_or("Bitget TP/SL isn’t confirmed. Refresh Open Orders before editing.")?;
+            if next_amount <= 0.0 {
+                return Err("Bitget amended size must be positive".into());
+            }
+            let client = mint(cx)?;
+            // Price/size edits leave preset fields absent to retain the original values;
+            // Bitget ignores TP/SL changes combined with both price and size.
+            job.calls.push_back(Planned {
+                path: paths::MODIFY_ORDER,
+                payload: Payload {
+                    symbol: Some(order.symbol.clone()),
+                    product_type: Some(self.product().into()),
+                    order_id: Some(order.id.clone()),
+                    new_client_oid: Some(client.clone()),
+                    new_price: Some(num::format(next_price)),
+                    new_size: Some(num::format(next_amount)),
+                    ..Payload::default()
+                },
+                effect: Effect::Amend {
+                    id: order.id,
+                    price: next_price,
+                    amount: next_amount,
+                    client,
+                    filled: order.filled,
+                    presets: linked,
+                },
+            });
+            return Ok(());
+        }
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
@@ -3129,6 +3276,7 @@ impl BitgetFutures {
                     amount: next_amount,
                     client,
                     filled: order.filled,
+                    presets: Vec::new(),
                 },
             });
             job.fallback = Some(fallback);
@@ -3470,16 +3618,26 @@ impl BitgetFutures {
                 .as_ref()
                 .is_ok_and(|reply| reply.code.0 == Some(25204.0))
             && request.call.is_cancel();
+        // A sweep's unnamed kept copies, on their proven route: any "does not exist" ends them.
+        let unnamed_kept = match &request.call.effect {
+            Effect::Cancel { orders, .. } => {
+                !orders.is_empty()
+                    && orders
+                        .iter()
+                        .all(|o| job.settled_if_absent.contains(&native_id(o)))
+            }
+            _ => false,
+        };
         let gone = !is_replacing
             && matches!(request.call.effect, Effect::Cancel { .. })
-            && parsed
-                .as_ref()
-                .is_ok_and(|reply| reply.code.0 == Some(25204.0));
+            && parsed.as_ref().is_ok_and(|reply| {
+                reply.code.0 == Some(25204.0) || unnamed_kept && absent(reply.code.0, &reply.msg)
+            });
         if gone {
             error = None;
             if let Effect::Cancel { orders, .. } = &request.call.effect {
                 for order in orders {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
                 }
             }
         }
@@ -3556,9 +3714,28 @@ impl BitgetFutures {
                     }
                 }
             }
+            let failure_list = data.map_or(&[][..], |d| d.failure_list.as_slice());
+            let ended = |failure: &Failure| {
+                failure.absent()
+                    && failure
+                        .order(orders)
+                        .is_some_and(|o| job.settled_if_absent.contains(&native_id(o)))
+            };
+            accepted.extend(
+                failure_list
+                    .iter()
+                    .filter(|f| ended(f))
+                    .filter_map(|f| f.order(orders))
+                    .map(native_id),
+            );
+            let failures: Vec<_> = failure_messages(failure_list.iter().filter(|f| !ended(f)))
+                .into_iter()
+                .chain(data.map_or_else(Vec::new, |d| listed_failures(&d.list)))
+                .collect();
             for order in orders {
                 if accepted.contains(&native_id(order)) {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
+                    job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
                     if !write_noted {
                         self.note_write(cx);
@@ -3566,14 +3743,7 @@ impl BitgetFutures {
                     }
                 }
             }
-            if let Some(failures) = data
-                .map(|d| {
-                    let mut failures = failure_messages(&d.failure_list);
-                    failures.extend(listed_failures(&d.list));
-                    failures
-                })
-                .filter(|f| !f.is_empty())
-            {
+            if !failures.is_empty() {
                 error = Some(format!(
                     "Bitget cancel failure: {}",
                     failure_text(&failures)
@@ -3592,7 +3762,7 @@ impl BitgetFutures {
             } else if request.call.path == paths::UTA_CANCEL_STRATEGY && data.is_none() {
                 // One strategy's cancel: a success code is its acknowledgement, data null.
                 for order in orders {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
                 }
             } else if (request.call.path == paths::BATCH_CANCEL
                 || request.call.path == paths::CANCEL_PLAN
@@ -3717,7 +3887,7 @@ impl BitgetFutures {
                     let rows = data.map_or(&[][..], |d| d.failure_list.as_slice());
                     for (row, (_, message)) in rows.iter().zip(&mut failures) {
                         let client = match &row.client_oid {
-                            Some(FailureClient::Text(client)) => Some(client.as_str()),
+                            Some(FailureId::Text(client)) => Some(client.as_str()),
                             _ => None,
                         };
                         if let Some(clear) =
@@ -4048,6 +4218,7 @@ impl BitgetFutures {
             }
             Effect::Cancel { orders, .. } if !confirming => {
                 for order in orders {
+                    job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
                 }
             }
@@ -4056,6 +4227,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                presets,
                 ..
             } => {
                 let next = parsed
@@ -4077,6 +4249,7 @@ impl BitgetFutures {
                         ),
                         client,
                     );
+                    self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                     answer = Answer::Accepted(vec![next.clone()]);
                     job.ids.push(next);
                 } else {
@@ -4092,6 +4265,7 @@ impl BitgetFutures {
                             price: *price,
                             amount: *amount,
                             client: client.clone(),
+                            presets: presets.clone(),
                         },
                     });
                 }
@@ -4101,6 +4275,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                presets,
             } => {
                 let next = parsed
                     .as_ref()
@@ -4151,6 +4326,7 @@ impl BitgetFutures {
                         self.mark_canceled(cx, &next);
                     }
                 }
+                self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                 job.ids.push(next);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {
@@ -4237,6 +4413,14 @@ impl BitgetFutures {
             matches!(&fact, WriteFact::Failed { fact, .. } if fact.verdict().is_refusal());
         let grant = cx.http_write_fact(context, fact, None).ok().flatten();
         (refusal, grant, unknown)
+    }
+
+    /// A settled order's placement custody ends under its native and client ids alike.
+    fn retire_acknowledged(&mut self, order: &Order) {
+        self.trading.acknowledged.remove(&native_id(order));
+        if let Some(client) = &order.client_order_id {
+            self.trading.acknowledged.remove(client);
+        }
     }
 
     /// Native placement custody: each acknowledged ID keeps its own cancel call
@@ -4663,6 +4847,91 @@ impl BitgetFutures {
         }
     }
 
+    fn commit_amended_presets(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        old: &str,
+        next: &str,
+        sources: &[Order],
+        stream_revision: u64,
+    ) {
+        if old == next || self.order_terminal(next) {
+            return;
+        }
+        let Some(parent) = cx
+            .store
+            .order(next)
+            .filter(|o| o.status == OrderStatus::Open)
+            .cloned()
+        else {
+            return;
+        };
+        for source in sources.iter().filter(|o| is_preset_child(o)) {
+            let price = if source.kind == OrderType::StopLoss {
+                parent.stop_loss
+            } else {
+                parent.take_profit
+            };
+            if price != Some(source.price) {
+                continue;
+            }
+            let suffix = if source.kind == OrderType::StopLoss {
+                "__stop_loss"
+            } else {
+                "__take_profit"
+            };
+            let id = format!("{next}{suffix}");
+            if self.order_terminal(&id) {
+                continue;
+            }
+            if let Some(existing) = cx.store.order(&id) {
+                if existing.status != OrderStatus::Open
+                    || existing.parent_id.as_deref() != Some(next)
+                    || existing.kind != source.kind
+                    || existing.price != source.price
+                {
+                    continue;
+                }
+                // Detail can advance an early replacement push, but not a later one.
+                // Omitted selectors do not erase the unchanged preset's observed reference.
+                let reconcile_amount = self.order_revision(&id) <= stream_revision;
+                cx.store.update_order(&id, |child| {
+                    if reconcile_amount {
+                        child.amount = parent.amount;
+                        child.filled = parent.filled;
+                        child.remaining = parent.remaining;
+                        child
+                            .extra
+                            .get_or_insert_with(OrderExtra::default)
+                            .remaining_native =
+                            parent.extra.as_ref().and_then(|e| e.remaining_native);
+                    }
+                    if let Some(source_extra) = source.extra.as_ref() {
+                        let extra = child.extra.get_or_insert_with(OrderExtra::default);
+                        extra.sl_trigger_type =
+                            extra.sl_trigger_type.or(source_extra.sl_trigger_type);
+                        extra.tp_trigger_type =
+                            extra.tp_trigger_type.or(source_extra.tp_trigger_type);
+                    }
+                });
+                continue;
+            }
+            let mut child = source.clone();
+            child.id = id.clone();
+            child.parent_id = Some(next.into());
+            child.amount = parent.amount;
+            child.filled = parent.filled;
+            child.remaining = parent.remaining;
+            child.client_order_id = parent.client_order_id.clone();
+            if let Some(extra) = child.extra.as_mut() {
+                extra.remaining_native = parent.extra.as_ref().and_then(|e| e.remaining_native);
+            }
+            child.last_update = cx.now;
+            self.mark_opened(cx.now, &id);
+            cx.store.upsert_order(child);
+        }
+    }
+
     fn commit_amend(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -5066,9 +5335,11 @@ fn failure_text(failures: &[(Option<i64>, String)]) -> String {
 }
 
 /// Each failed row's message and integer code, when Bitget sends one.
-fn failure_messages(failures: &[Failure]) -> Vec<(Option<i64>, String)> {
+fn failure_messages<'f>(
+    failures: impl IntoIterator<Item = &'f Failure>,
+) -> Vec<(Option<i64>, String)> {
     failures
-        .iter()
+        .into_iter()
         .map(|e| {
             let code = e.error_code.0.filter(|code| code.fract() == 0.0);
             (code.map(|code| code as i64), e.error_msg.clone())
@@ -5431,5 +5702,70 @@ mod cancel_display_tests {
         let text = unproven_cancel_text("BTCUSDT target (confirmed [kept])".into());
         assert!(text.contains("target (confirmed [kept])"));
         assert_eq!(text.matches("Check your open orders").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [
+            (22002, "REDUCE_ONLY_NO_POSITION"),
+            (25227, "REDUCE_ONLY_NO_POSITION"),
+            (31008, "REDUCE_ONLY_NO_POSITION"),
+            (25601, "REDUCE_ONLY_NO_POSITION"),
+        ] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

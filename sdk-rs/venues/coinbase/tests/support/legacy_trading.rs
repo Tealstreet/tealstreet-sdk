@@ -3151,3 +3151,28 @@ fn transient_then_mismatched_key_check_still_discovers_the_portfolio() {
     s.collect();
     assert!(!s.deactivated);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut s = Session::new("DEFAULT", true).ready();
+    s.command(Command::PlaceOrders {
+        command: 501,
+        orders: vec![opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.)],
+    });
+    let request = s.write();
+    assert_eq!(
+        s.e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    s.e.legacy_http_budget_refused(s.now, request.id, "Allowance reached. Try again shortly.");
+    assert!(s.done(501).is_err());
+    assert_eq!(
+        s.failures[&501].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(
+        s.failures[&501].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+}

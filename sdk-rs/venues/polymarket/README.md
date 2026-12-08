@@ -1,5 +1,15 @@
 # Polymarket signing
 
+## Rowless named cancellation
+
+`CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
+an algo naming its own lost order (TEAL-25). A missing row without that flag
+refuses the whole batch NotSent before starting a trading job. The native
+request still cancels by id alone and sends no market; `not_canceled` remains
+a failed command rather than a successful cancellation.
+
+## Signing
+
 The connector uses CLOB V2 on Polygon (chain 137): EIP-712 wallet signatures
 for L1 credential derivation and orders, and URL-safe base64 HMAC-SHA256 over
 `seconds + method + path + exact body` for L2 REST authentication. Query strings

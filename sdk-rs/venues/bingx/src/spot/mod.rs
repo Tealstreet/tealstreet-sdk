@@ -446,6 +446,9 @@ impl BingxSpot {
                     .collect();
                 cx.store.set_markets(rows);
                 cx.store.set_positions(vec![]);
+                // A private spot account holds no positions: its empty table is complete.
+                cx.store
+                    .reconcile_positions(self.credentials().is_some() && !cx.frame_fed());
                 cx.store.set_hedged(false);
                 if !cx.frame_fed() {
                     self.public_read(

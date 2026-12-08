@@ -355,44 +355,103 @@ fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(e.store().order("O-100").is_some());
 }
-/// TEAL-25: Kraken Spot cancels by txid alone and never sends the named pair, so a
-/// wrong symbol cannot misroute a rowless named cancel from any caller, and
-/// `EOrder:Unknown order` is a refusal, never a cancel.
 #[test]
-fn a_rowless_named_cancels_unknown_order_answer_is_refused_never_cancelled() {
-    for own_orders in [false, true] {
+fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
+    for ids in [
+        vec!["O-777"],
+        vec!["O-100", "O-777"],
+        vec!["O-777", "O-100"],
+    ] {
         let (mut e, _, _) = ready(false);
-        assert!(e.store().order("O-777").is_none());
         e.handle(
             NOW,
             Event::Command(Command::CancelOrdersWithSymbols {
-                command: 10,
+                command: 11,
+                orders: ids
+                    .iter()
+                    .map(|id| safe_cex_engine::model::CancelOrderRef {
+                        id: (*id).into(),
+                        symbol: "ETH/USD".into(),
+                    })
+                    .collect(),
+                own_orders: false,
+            }),
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+                _ => None,
+            })
+            .expect("rowless cancel must be refused");
+        assert!(error.message.contains("Order O-777 not found"), "{error:?}");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(e.store().order("O-100").is_some());
+    }
+}
+
+#[test]
+fn named_cancel_succeeds_for_algo_rowless_and_either_listed_caller() {
+    for (id, own_orders) in [("O-777", true), ("O-100", false), ("O-100", true)] {
+        let (mut e, _, _) = ready(false);
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 12,
                 orders: vec![safe_cex_engine::model::CancelOrderRef {
-                    id: "O-777".into(),
-                    symbol: "ETH/USD".into(),
+                    id: id.into(),
+                    symbol: "wrong-pair".into(),
                 }],
                 own_orders,
             }),
         );
         let r = requests(&mut e).pop().unwrap();
-        assert!(r.url.ends_with("CancelOrder"), "{}", r.url);
-        let body = r.body.as_deref().unwrap_or_default();
+        assert!(r.url.ends_with("CancelOrder"));
+        let body = r.body.as_deref().unwrap();
         assert!(
-            body.contains("O-777") && !body.contains("ETH") && !body.contains("pair"),
+            body.contains(&format!("txid={id}")) && !body.contains("pair"),
             "{body}"
         );
-        reply(
-            &mut e,
-            &r,
-            r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
-        );
-        let [error] = failures(&mut e).try_into().unwrap();
-        assert_eq!(
-            error.outcome,
-            Some(safe_cex_engine::Outcome::Rejected),
-            "{own_orders}"
-        );
+        reply(&mut e, &r, r#"{"error":[],"result":{"count":1}}"#);
+        assert!(done(&mut e, 12).is_ok());
     }
+}
+
+// An algo's own rowless cancel retains the venue's unknown-order refusal.
+#[test]
+fn a_rowless_named_cancels_unknown_order_answer_is_refused_never_cancelled() {
+    let (mut e, _, _) = ready(false);
+    assert!(e.store().order("O-777").is_none());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 10,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "O-777".into(),
+                symbol: "ETH/USD".into(),
+            }],
+            own_orders: true,
+        }),
+    );
+    let r = requests(&mut e).pop().unwrap();
+    assert!(r.url.ends_with("CancelOrder"), "{}", r.url);
+    let body = r.body.as_deref().unwrap_or_default();
+    assert!(
+        body.contains("O-777") && !body.contains("ETH") && !body.contains("pair"),
+        "{body}"
+    );
+    reply(
+        &mut e,
+        &r,
+        r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
 }
 #[test]
 fn inherited_history_lookup_and_settings_settle_explicitly() {

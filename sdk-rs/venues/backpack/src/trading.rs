@@ -190,6 +190,16 @@ impl Step {
         )
     }
 
+    fn cascade_leg_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        )
+    }
+
     fn cascade_read(&self) -> bool {
         matches!(self, Self::Read { .. })
     }
@@ -316,11 +326,22 @@ fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
             "."
         };
         error.message = format!("{}{stop} {note}", error.message);
+        error.presents = true;
     }
     error
 }
 
 impl Job {
+    fn attachment_target(&self) -> Option<&str> {
+        if !self.amendment {
+            return None;
+        }
+        match self.steps.first()? {
+            Step::Cancel { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     /// What every terminal must name: the cascade's unresolved legs, and the
     /// legs of entries whose link only the venue's reply revealed.
     fn cascade_detail(&self) -> Option<String> {
@@ -996,6 +1017,9 @@ impl Backpack {
                     if matches!(old.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         return Err("Backpack cannot amend a terminal order".into());
                     }
+                    if self.account.native_attachments.contains(&id) {
+                        return Err("Backpack cannot safely amend native attached TP/SL or related orders. Edit this order on Backpack.".into());
+                    }
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
                     }
@@ -1234,11 +1258,48 @@ impl Backpack {
         }
     }
 
+    pub(crate) fn trade_attachment_veto(&self, request: &Request) -> Result<(), VenueError> {
+        let blocked = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(Job::attachment_target)
+            .is_some_and(|id| self.account.native_attachments.contains(id));
+        if blocked {
+            Err(not_sent(
+                "Backpack native attached TP/SL or related order details arrived during amendment; the pending write was not sent. Check the order on Backpack.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn run_trade(&mut self, cx: &mut Cx<'_, Pending>, command: u64) {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
         if job.waiting {
+            return;
+        }
+        if job.next < job.steps.len()
+            && job
+                .attachment_target()
+                .is_some_and(|id| self.account.native_attachments.contains(id))
+        {
+            let error = not_sent(
+                "Backpack native attached TP/SL or related order details arrived during amendment; replacement withheld. Check the order and protection on Backpack.",
+            );
+            for indices in &job.elements[job.next..] {
+                record_failure(&mut job.write_plan, indices, &error);
+            }
+            if let Some(plan) = &job.managed {
+                let error = job.write_plan.attach(if job.next == 0 {
+                    error
+                } else {
+                    VenueError::new(error.message)
+                });
+                let _ = cx.fail_plan(plan, error);
+            }
             return;
         }
         let complete = job.next == job.steps.len();
@@ -1334,7 +1395,12 @@ impl Backpack {
                 VenueError::new(UNKNOWN_TEXT),
                 job.sealed_detail().as_deref(),
             );
-            let _ = cx.present_plan_failure(plan, words.message);
+            let words = if cx.independent_write_plan_active(&context) {
+                UNKNOWN_TEXT.to_owned()
+            } else {
+                words.message
+            };
+            let _ = cx.present_plan_failure(plan, words);
         }
         let managed = ManagedWrite {
             plan: plan.clone(),
@@ -2295,6 +2361,9 @@ impl Backpack {
             .filter(|index| job.cascade.is_some() && job.steps[*index].user_cancel())
             .flat_map(|index| job.elements[index].iter().copied())
             .collect();
+        if request.step.cascade_leg_cancel() {
+            return;
+        }
         if unattempted.is_empty() {
             evidence.write_plan(&job.write_plan);
             return;
@@ -2449,6 +2518,14 @@ impl Backpack {
         };
         if let Some(cascade) = job.cascade.as_mut() {
             let follow = cascade.after_read(link, response.status, response.body);
+            if !follow.is_empty() {
+                let managed = request.managed.as_ref().expect("managed cascade");
+                if let Err(error) = cx.plan_independent_writes(&managed.context, 120, 120_000) {
+                    let error = with_note(error.venue_error(), job.sealed_detail().as_deref());
+                    let _ = cx.fail_plan(&managed.plan, job.write_plan.attach(error));
+                    return;
+                }
+            }
             let at = job.next;
             insert_steps(job, at, follow);
         }
@@ -2468,6 +2545,7 @@ impl Backpack {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        job.waiting = false;
         record_failure(&mut job.write_plan, &job.elements[request.write], &error);
         let refused = data && error.outcome == Some(Outcome::Rejected);
         let not_sent = error.outcome == Some(Outcome::NotSent);
@@ -2494,8 +2572,10 @@ impl Backpack {
                 _ => {}
             }
         }
-        if refused && !request.step.cascade_read() {
-            if request.step.user_cancel() && job.failure.is_none() {
+        let independent_leg =
+            request.step.cascade_leg_cancel() && cx.independent_write_plan_active(&managed.context);
+        if independent_leg || (refused && !request.step.cascade_read()) {
+            if (independent_leg || request.step.user_cancel()) && job.failure.is_none() {
                 job.failure = Some(error);
             }
             return self.advance_serial(cx, &request);
@@ -2618,6 +2698,11 @@ impl Backpack {
             OrderStatus::Closed | OrderStatus::Canceled
         ) {
             return Err("Backpack repair order is already terminal".into());
+        }
+        if row.attachments.linked() || self.account.native_attachments.contains(row.id.as_ref()) {
+            return Err(
+                "Backpack cannot safely repair native attached TP/SL or related orders".into(),
+            );
         }
         let market = cx
             .store
@@ -2972,6 +3057,26 @@ impl Request {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Backpack {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self.trading.jobs.get(&u64::from(id)) else {
+            return error;
+        };
+        if let Some(detail) = job.sealed_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.write_plan.attach(error)
+    }
+}
+
 #[cfg(test)]
 mod managed_repair_gate_tests {
     use super::*;

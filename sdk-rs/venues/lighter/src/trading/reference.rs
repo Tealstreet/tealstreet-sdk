@@ -105,19 +105,20 @@ impl Lighter {
             context,
             None,
             Method::Get,
-            format!("{}/api/v1/exchangeStats", self.host()),
+            format!(
+                "{}/api/v1/orderBookDetails?market_id={}",
+                self.host(),
+                read.market
+            ),
             None,
             Pending::Trade(Request::Reference(Box::new(read))),
         ) {
             Ok(id) => cx.stream_response(
                 id,
                 ArrayAt::Envelope(&[
-                    &["order_book_stats"],
-                    &["data", "order_book_stats"],
-                    &["result", "order_book_stats"],
-                    &["tickers"],
-                    &["data", "tickers"],
-                    &["result", "tickers"],
+                    &["order_book_details"],
+                    &["data", "order_book_details"],
+                    &["result", "order_book_details"],
                 ]),
             ),
             Err((_, error)) => {
@@ -144,10 +145,10 @@ impl Lighter {
             self.trading.inflight = false;
             self.trade_finish(
                 cx,
-                not_sent(format!(
-                    "Lighter stop not changed: reference stale ({})",
+                safe_cex_engine::protective_amend::refused(Some(format!(
+                    "Lighter stop not changed: reference stale ({}). Refresh and check your open orders before editing it.",
                     error.message
-                )),
+                ))),
             );
         }
     }

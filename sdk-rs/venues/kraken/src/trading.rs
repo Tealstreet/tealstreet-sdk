@@ -67,6 +67,12 @@ pub struct Request {
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Request {
+    pub(super) fn budget_write_owned(&self) -> bool {
+        !self.step.is_read()
+    }
+}
 #[derive(Deserialize, Default)]
 struct Reply {
     #[serde(default)]
@@ -1587,11 +1593,16 @@ fn documented_status_refusal(status: &str) -> bool {
 fn status_failure(message: String, status: &str, edit: bool) -> VenueError {
     // A refused post-only send ends with the engine reason (TEAL-209); an edit's
     // postWouldExecute cancels the resting order, a loss that must not read as one.
-    let error = VenueError::new(if status == "postWouldExecute" && !edit {
+    let mut error = VenueError::new(if status == "postWouldExecute" && !edit {
         post_only_refused_text(&message)
     } else {
         message
     });
+    // postWouldExecute: only a send is a harmless refusal; edit cancels the old order.
+    // https://docs.kraken.com/api-reference/order-management/send-order
+    if status == "postWouldExecute" && !edit {
+        error.cause_code = Some(safe_cex_engine::ErrorCause::PostOnlyWouldTake);
+    }
     // A success status with a missing or mismatched id does not prove what happened.
     if status.is_empty() || matches!(status, "placed" | "filled" | "cancelled" | "edited") {
         return error.outcome(Outcome::Unknown);
@@ -1718,5 +1729,22 @@ mod notification_display_tests {
         assert_eq!(rendered.message, original.message);
         assert_eq!(rendered.kind, original.kind);
         assert_eq!(rendered.venue_code, original.venue_code);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn post_only_send_is_typed_but_a_lost_edit_is_not() {
+        for edit in [false, true] {
+            let error = status_failure("native".into(), "postWouldExecute", edit);
+            assert_eq!(error.cause_code.is_some(), !edit);
+        }
+        assert!(
+            status_failure("native".into(), "new-code", false)
+                .cause_code
+                .is_none()
+        );
     }
 }

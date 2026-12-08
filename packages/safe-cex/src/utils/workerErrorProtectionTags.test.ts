@@ -3,12 +3,15 @@ import { describe, expect, it } from 'vitest';
 import { workerErrorProtectionTags } from './workerErrorProtectionTags';
 
 describe('workerErrorProtectionTags', () => {
-  it('retains only a primitive protection fact across the native Error clone boundary', () => {
-    const error = Object.freeze(Object.assign(new Error('replacement refused'), { protection: 'unprotected' }));
+  it.each([
+    ['unprotected', { worker_error_unprotected: true }],
+    ['restored', { worker_error_restored: true }],
+  ] as const)('retains the primitive %s fact across the native Error clone boundary', (protection, tags) => {
+    const error = Object.freeze(Object.assign(new Error('replacement refused'), { protection }));
     const packet = structuredClone({ error, tags: workerErrorProtectionTags(error) });
     expect(packet.error).toBeInstanceOf(Error);
     expect(packet.error).not.toHaveProperty('protection');
-    expect(packet.tags).toEqual({ worker_error_unprotected: true });
+    expect(packet.tags).toEqual(tags);
     expect(Object.isFrozen(error)).toBe(true);
   });
 
@@ -16,11 +19,15 @@ describe('workerErrorProtectionTags', () => {
     expect(workerErrorProtectionTags(value)).toEqual({});
   });
 
-  it.each(['restored', 'UNPROTECTED', 'true', true, false, 1, null, undefined, { private: 'account' }])(
-    'ignores non-loss protection values: %j', (protection) => {
+  it.each(['RESTORED', 'UNPROTECTED', 'true', true, false, 1, null, undefined, { private: 'account' }])(
+    'ignores unknown protection values: %j', (protection) => {
       expect(workerErrorProtectionTags({ protection })).toEqual({});
     },
   );
+
+  it.each([{}, { protection: 'unprotected' }])('omits the restored tag without a proven restore: %j', (error) => {
+    expect(workerErrorProtectionTags(error)).not.toHaveProperty('worker_error_restored');
+  });
 
   it('never emits arbitrary fields or throws on a foreign protection getter', () => {
     expect(workerErrorProtectionTags({ protection: 'unprotected', account: 'private-label', apiKey: 'synthetic-key' }))

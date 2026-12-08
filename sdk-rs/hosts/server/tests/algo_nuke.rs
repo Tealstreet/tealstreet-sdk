@@ -127,6 +127,8 @@ impl Venue for NukeVenue {
             margin_size: None,
             last_update: None,
         }]);
+        // This venue's table is its whole account: absence proves flat.
+        cx.store.reconcile_positions(true);
         cx.connect("test");
     }
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}

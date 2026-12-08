@@ -1593,3 +1593,11 @@ fn a_refused_key_ends_the_start_with_the_reason() {
             .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
     );
 }
+
+#[test]
+fn missing_position_data_revokes_completeness() {
+    let (mut e, socket) = ready();
+    assert!(e.store().positions_complete());
+    ws(&mut e, socket, r#"{"topic":"position"}"#);
+    assert!(!e.store().positions_complete());
+}

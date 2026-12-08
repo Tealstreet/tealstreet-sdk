@@ -399,7 +399,7 @@ mod enabled {
                 let id = core.signing.next_id();
                 let timer = TimerId(core.next_id.next_or_fatal());
                 let deadline = now + BOUND_MS;
-                core.timers.insert(timer, ());
+                core.timers.insert(timer, Default::default());
                 core.actions.push(Action::SetTimer {
                     timer,
                     at_ms: deadline,
@@ -609,7 +609,7 @@ mod enabled {
             if (!now.is_finite() || now < task.deadline) && !task.retiring {
                 core.timers.remove(&timer);
                 task.timer = TimerId(core.next_id.next_or_fatal());
-                core.timers.insert(task.timer, ());
+                core.timers.insert(task.timer, Default::default());
                 core.actions.push(Action::SetTimer {
                     timer: task.timer,
                     at_ms: task.deadline,

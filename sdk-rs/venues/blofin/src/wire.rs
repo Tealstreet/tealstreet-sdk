@@ -319,7 +319,7 @@ pub struct PositionRow<'a> {
     pub margin_mode: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub liquidation_price: Str<'a>,
-    #[serde(default)]
+    #[serde(deserialize_with = "position_size")]
     pub positions: Number,
     #[serde(default)]
     pub average_price: Number,
@@ -331,6 +331,10 @@ pub struct PositionRow<'a> {
     pub leverage: Number,
     #[serde(default)]
     pub maintenance_margin: Number,
+}
+
+fn position_size<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
+    safe_cex_engine::de::number(d).map(Number)
 }
 
 #[derive(Deserialize, Default)]

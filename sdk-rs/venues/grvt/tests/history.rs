@@ -1300,3 +1300,57 @@ fn window_fills_with_no_limit_walk_past_the_default() {
     let next = h.take("fill_history");
     assert!(next.body.as_deref().unwrap().contains(r#""c":"page-2""#));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_command_reads_refuse_once_with_typed_not_sent() {
+    for (command, path) in [
+        (
+            Command::Query {
+                command: 91,
+                query: fills(None, None),
+            },
+            "fill_history",
+        ),
+        (Command::FetchAccount { command: 91 }, "account_summary"),
+        (
+            Command::FetchLeverage {
+                command: 91,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+            "get_all_initial_leverage",
+        ),
+    ] {
+        let mut h = Harness::new(true);
+        h.e.handle(h.now, Event::Command(command));
+        h.collect();
+        let request = h
+            .requests
+            .iter()
+            .rposition(|r| r.url.ends_with(path))
+            .map(|i| h.requests.remove(i))
+            .expect("command read");
+        h.e.legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+        let actions: Vec<_> = h.e.drain_actions().collect();
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{path}");
+        assert_eq!(errors[0].kind, Some(ErrorKind::RateLimited), "{path}");
+        assert_eq!(
+            errors[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{path}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
+            "{path}"
+        );
+    }
+}
