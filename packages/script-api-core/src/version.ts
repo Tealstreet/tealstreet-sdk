@@ -36,5 +36,6 @@
  *         safe-cex ExchangeName union for Binance European options.
  * 1.4.0 — Add `ClosePositionOpts.percent`: partial native closes floor to
  *         the venue step; 100% preserves the full native position size.
+ * 1.5.0 — Add id-targeted closes and optional host close-policy skip results.
  */
-export const CORE_API_VERSION = '1.4.0';
+export const CORE_API_VERSION = '1.5.0';

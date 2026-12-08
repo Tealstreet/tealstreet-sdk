@@ -613,6 +613,14 @@ fn encode(actions: &[Action]) -> String {
             Action::Http(request) => ActionOut::Http {
                 packet: HttpPacket::from(request),
             },
+            Action::BoundedHttp {
+                request,
+                deadline_ms,
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },
@@ -1658,6 +1666,12 @@ impl WasmEngine {
         let request = RequestId(request);
         self.inner.handle(now, Event::HttpEnd { request });
         Ok(self.flush())
+    }
+
+    #[wasm_bindgen(js_name = reconnectRoutes)]
+    pub fn reconnect_routes(&mut self, now: f64) -> String {
+        self.inner.handle(now, Event::ReconnectRoutes);
+        self.flush()
     }
 
     #[wasm_bindgen(js_name = httpFailed)]

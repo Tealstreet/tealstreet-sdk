@@ -50,3 +50,12 @@ Routine reconnect diagnostics use info output. The CLI retains them in
 remain visible. URL providers are never printed, and resolved URL diagnostics
 omit queries, credentials and fragments. Socket debug output omits outgoing
 frames and protocols.
+
+## Unsupported venue routes
+
+Only the exact relay response error string
+`HTTP request error: The URL is not allowed` produces `UnsupportedVenueRouteError`
+with code `UNSUPPORTED_VENUE_ROUTE` and kind `unsupported`. Similar text, nested
+error objects and transport timeouts retain their ordinary failure types.
+The engine boundary preserves the closed cause without copying provider text.
+This refusal never authorizes replaying a dispatched order.

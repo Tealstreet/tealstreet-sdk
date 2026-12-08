@@ -13,7 +13,7 @@ use safe_cex_engine::model::{
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
 use safe_cex_engine::store::Store;
-use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, Response, SocketChannel, SocketId, TimerId, Venue, VenueError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -97,7 +97,7 @@ pub(crate) struct Account {
     login_retry: Option<TimerId>,
     builder_retry: Option<TimerId>,
     builder_attempt: u8,
-    pub builder_error: Option<String>,
+    pub builder_error: Option<VenueError>,
     orders_timer: Option<TimerId>,
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
@@ -1032,16 +1032,17 @@ pub(crate) fn decode_order(text: &str, store: &Store, now: f64) -> Result<Decode
     })
 }
 
-fn position(text: &str, store: &Store, now: f64) -> Result<PositionRecord, String> {
+fn position(text: &str, store: &Store, now: f64, census: bool) -> Result<PositionRecord, String> {
     let wire: PositionWire<'_> = serde_json::from_str(text).map_err(|_| "Invalid GRVT position")?;
     let market = market(store, &wire.instrument)
         .ok_or_else(|| format!("Unknown GRVT position instrument {}", wire.instrument))?;
-    if wire.size.0 != 0.
-        && (wire.entry.is_none()
-            || wire.notional.is_none()
-            || wire.upnl.is_none()
-            || wire.leverage.is_none()
-            || wire.liquidation.is_none())
+    if (census && wire.notional.is_none())
+        || (wire.size.0 != 0.
+            && (wire.entry.is_none()
+                || wire.notional.is_none()
+                || wire.upnl.is_none()
+                || wire.leverage.is_none()
+                || wire.liquidation.is_none()))
     {
         return Err("Incomplete GRVT position".into());
     }
@@ -1290,6 +1291,13 @@ fn selector_account(selector: &str) -> Option<&str> {
     (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())).then_some(head)
 }
 impl Grvt {
+    pub(crate) fn command_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        error: impl Into<VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     pub(crate) fn account_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = vec![("Content-Type", "application/json".into())];
         if let Some(session) = &self.account.session {
@@ -1431,7 +1439,7 @@ impl Grvt {
         };
         if refused.is_some() {
             self.retire_login_session(cx);
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     pub(crate) fn retire_login_session(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1446,7 +1454,7 @@ impl Grvt {
         if pending.attempts < 5 && !self.account.authentication_failed {
             self.send_login(cx, pending.body, pending.attempts + 1);
         } else {
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         }
     }
     /// Record the answered login before its continuation runs.
@@ -1492,6 +1500,13 @@ impl Grvt {
         self.account.supervisor.cancel(cx);
         self.login(cx);
     }
+    pub(crate) fn take_waiting_trade(
+        &mut self,
+        command: safe_cex_engine::CommandId,
+    ) -> Option<Pending> {
+        let index = self.account.waiting.iter().position(|pending| matches!(&pending.job, Job::Trade(request) if request.native_root().is_some_and(|root| matches!(root.owner(), safe_cex_engine::request_context::Owner::Command { id, .. } if id == command))))?;
+        Some(self.account.waiting.remove(index))
+    }
     pub(crate) fn account_defer(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending) {
         if self.account.authentication_failed {
             self.fail_pending(cx, pending, "GRVT authentication failed closed");
@@ -1500,7 +1515,11 @@ impl Grvt {
         self.account.waiting.push(pending);
         self.login(cx);
     }
-    pub(crate) fn account_login_unavailable(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn account_login_unavailable(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        refusal: Option<VenueError>,
+    ) {
         self.account.login_pending = false;
         if self.account.login_retry.is_none() {
             self.account.login_retry = Some(cx.set_timer(5_000.));
@@ -1508,9 +1527,15 @@ impl Grvt {
         cx.notice(
             Level::Warn,
             code::STREAM_UNAVAILABLE,
-            "GRVT login temporarily unavailable after network retries; retrying shortly",
+            "GRVT login is temporarily unavailable; retrying shortly",
         );
-        self.fail_waiting(cx);
+        if let Some(error) = refusal {
+            for pending in std::mem::take(&mut self.account.waiting) {
+                self.on_sign_error(cx, pending, error.clone());
+            }
+        } else {
+            self.fail_waiting(cx);
+        }
     }
     fn connect_private(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.authentication_failed
@@ -1811,32 +1836,38 @@ impl Grvt {
         match request {
             Request::Positions {
                 rows, positions, ..
-            } => match position(item, cx.store, cx.now) {
-                Ok(p) => rows.push(p),
-                Err(_) => {
-                    let listed = serde_json::from_str::<RowInstrument<'_>>(item)
-                        .ok()
-                        .map(|row| match market(cx.store, &row.instrument) {
-                            Some(m) => (m.symbol.clone(), true),
-                            None => (row.instrument.to_string(), false),
-                        });
-                    let symbol = listed.as_ref().map(|(symbol, _)| symbol.clone());
-                    let message = match &symbol {
-                        Some(symbol) => format!("Skipped malformed GRVT position row {symbol}"),
-                        None => "Skipped malformed GRVT position row without an instrument".into(),
-                    };
-                    let key = format!("position:{}", symbol.as_deref().unwrap_or_default());
-                    // An unlisted instrument hides no position the store could show.
-                    let stored = match &listed {
-                        Some((symbol, true)) => cx.store.position(symbol).is_some(),
-                        Some((_, false)) => true,
-                        None => !cx.store.positions().is_empty(),
-                    };
-                    let level = skip_level(stored);
-                    log_skip(cx, &mut self.account.skip_logged, key, level, message);
-                    positions.reject(symbol);
+            } => {
+                cx.store.invalidate_positions();
+                match position(item, cx.store, cx.now, true) {
+                    Ok(p) => rows.push(p),
+                    Err(_) => {
+                        let listed =
+                            serde_json::from_str::<RowInstrument<'_>>(item)
+                                .ok()
+                                .map(|row| match market(cx.store, &row.instrument) {
+                                    Some(m) => (m.symbol.clone(), true),
+                                    None => (row.instrument.to_string(), false),
+                                });
+                        let symbol = listed.as_ref().map(|(symbol, _)| symbol.clone());
+                        let message = match &symbol {
+                            Some(symbol) => format!("Skipped malformed GRVT position row {symbol}"),
+                            None => {
+                                "Skipped malformed GRVT position row without an instrument".into()
+                            }
+                        };
+                        let key = format!("position:{}", symbol.as_deref().unwrap_or_default());
+                        // An unlisted instrument hides no position the store could show.
+                        let stored = match &listed {
+                            Some((symbol, true)) => cx.store.position(symbol).is_some(),
+                            Some((_, false)) => true,
+                            None => !cx.store.positions().is_empty(),
+                        };
+                        let level = skip_level(stored);
+                        log_skip(cx, &mut self.account.skip_logged, key, level, message);
+                        positions.reject(symbol);
+                    }
                 }
-            },
+            }
             Request::Orders { rows, orders, .. } => match decode_order(item, cx.store, cx.now) {
                 Ok(o) => {
                     self.account.staged.insert(o.order.id.clone());
@@ -2247,11 +2278,12 @@ impl Grvt {
                                     s.margin_type = Some(margin)
                                 });
                             }
-                            if position.contracts > 0. {
+                            if position.contracts != 0.0 || position.notional != 0.0 {
                                 positions.push(position);
                             }
                         }
                     }
+                    let complete = positions.rejected() == 0;
                     let accepted =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     seen.extend(accepted.iter().map(|p| p.id.clone()));
@@ -2266,6 +2298,7 @@ impl Grvt {
                         }
                     }
                     cx.store.set_positions(accepted);
+                    cx.store.reconcile_positions(complete);
                     self.sync_balance_upnl(cx);
                 } else {
                     cx.store.set_positions(cx.store.positions().to_vec());
@@ -2404,7 +2437,7 @@ impl Grvt {
                     };
                     match result {
                         Ok(data) => cx.done(command, data),
-                        Err(error) => cx.fail(command, error),
+                        Err(error) => Self::command_failed(cx, command, error),
                     };
                 }
                 if !failed && revision != self.account.settings_revision {
@@ -2470,8 +2503,18 @@ impl Grvt {
         self.send_builder_check(cx);
     }
     // TS budget: three tries with 2s/4s backoff, so queued writes are not held for long.
-    fn builder_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
-        if self.account.builder_attempt < 2 && !self.account.authentication_failed {
+    pub(crate) fn builder_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        error: impl Into<VenueError>,
+    ) {
+        let error = error.into();
+        let budget_refused = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent);
+        if !budget_refused
+            && self.account.builder_attempt < 2
+            && !self.account.authentication_failed
+        {
             self.account.builder_attempt += 1;
             let delay = 2_000. * f64::from(self.account.builder_attempt);
             self.account.builder_retry = Some(cx.set_timer(delay));
@@ -2481,11 +2524,12 @@ impl Grvt {
             Level::Warn,
             code::REQUEST_FAILED,
             format!(
-                "GRVT builder authorization check failed; rechecking before next order: {error}"
+                "GRVT builder authorization check failed; rechecking before next order: {}",
+                error.message
             ),
         );
         self.account.builder = BuilderState::Unknown;
-        self.account.builder_error = Some(error.to_owned());
+        self.account.builder_error = Some(error);
         self.builder_checked(cx);
     }
     fn send_builder_check(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2544,13 +2588,15 @@ impl Grvt {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
+        let error = error.into();
         match request {
             Request::Login => {
                 self.account.login_pending = false;
-                let refused = error.contains("(HTTP 401") || error.contains("(HTTP 403");
-                if refused && error.contains(", code 1008)") {
+                let refused =
+                    error.message.contains("(HTTP 401") || error.message.contains("(HTTP 403");
+                if refused && error.message.contains(", code 1008)") {
                     self.fail_authentication_with(cx, code::AUTH_REJECTED, IP_NOT_WHITELISTED);
                 } else {
                     self.fail_authentication(
@@ -2594,7 +2640,14 @@ impl Grvt {
                         command,
                         "GRVT private request failed; retaining previous account state",
                     );
-                    cx.fail(command, "GRVT leverage request failed");
+                    let error = if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                        && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    {
+                        error
+                    } else {
+                        VenueError::new("GRVT leverage request failed")
+                    };
+                    Self::command_failed(cx, command, error);
                     return;
                 } else {
                     self.account.leverage_pending = false;
@@ -2633,6 +2686,28 @@ impl Grvt {
         if text == "ping" {
             cx.send(socket, ControlFrame::heartbeat("pong"));
             return true;
+        }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            #[serde(borrow, rename = "s", alias = "stream")]
+            stream: Str<'a>,
+            #[serde(borrow, default, rename = "r", alias = "result")]
+            result: Option<&'a RawValue>,
+            #[serde(borrow, default, rename = "first_sequence_number")]
+            first: Option<&'a RawValue>,
+        }
+        if self.account.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                // Only an acknowledgement PrivateMessage would accept skips the fence.
+                let acknowledgement = event.first.is_some_and(|raw| {
+                    serde_json::from_str::<Vec<Text<'_>>>(raw.get())
+                        .is_ok_and(|seq| !seq.is_empty())
+                });
+                event.stream == "v1.position" && event.result.is_none() && !acknowledgement
+            })
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
         }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             self.account.miss(crate::trading::cascade::BLIND);
@@ -2772,10 +2847,9 @@ impl Grvt {
                 self.account.orders_timer = Some(cx.set_timer(1_000.));
             }
             "v1.position" => {
-                match position(feed.get(), cx.store, cx.now) {
+                match position(feed.get(), cx.store, cx.now, false) {
                     Ok(record) => {
                         self.account.healthy_since.get_or_insert(cx.now);
-                        self.account.positions_revision += 1;
                         let time = record.time;
                         let position = record.position;
                         if self

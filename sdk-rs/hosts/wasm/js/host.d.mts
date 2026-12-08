@@ -1,7 +1,8 @@
 export type HistoryFailureDetail = {
-  readonly operation: 'bybitClosedPnl' | 'bybitOrders' | 'bybitFills' | 'bybitIncome' | 'bybitTrades';
+  readonly operation: 'bybitClosedPnl' | 'bybitOrders' | 'bybitFills' | 'bybitIncome' | 'bybitTrades' | 'requestBudget';
   readonly kind: 'rejected' | 'invalidInput' | 'insufficientBalance' | 'authInvalid' | 'authExpired' |
     'authPermission' | 'rateLimited' | 'network' | 'timeout' | 'venueUnavailable' | 'unsupported' | 'internal';
+  readonly outcome?: 'notSent';
   readonly venueCode?: '10000' | '10001' | '10002' | '10003' | '10004' | '10005' | '10006' | '10010' |
     '10016' | '10018' | '10024' | '10027' | '10028' | '10029' | '100028' | '33004' | '429' | 'other';
 };
@@ -151,8 +152,8 @@ export interface Transport {
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
   ): Socket;
-  /** Explicit prepare/bind/claim support is mandatory for managed HTTP. */
-  prepareHttp?(request: HttpPacket & { intent: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
+  /** Explicit prepare/bind/claim support is mandatory for managed and bounded native HTTP. */
+  prepareHttp?(request: HttpPacket & { intent?: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
   request(request: HttpPacket): Promise<HttpResponse>;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -600,6 +601,8 @@ export interface WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Explicit read-route retry; older engines have no terminal route holds. */
+  reconnectRoutes?(now: number): string;
   signingPending?(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
   setAddressSetupSupport?(protocol: 'publicAddressOwned'): void;
@@ -667,6 +670,7 @@ export class EngineHost {
   /** Abnormally close open sockets of `channel` (all when omitted). Recovery
    * bounds retain pre-pause physical receipts until stale, preserving
    * fresh/uninitialized siblings; returns how many sockets were closed. */
+  reconnectRouteReads(): void;
   reconnectSockets(channel?: EngineSocketChannel, recovery?: { staleBefore: number; suspendedBefore?: number }): number;
   /** Sockets waiting out plain backoff redial now; a venue-imposed floor still binds. */
   redialWaitingSockets(): void;

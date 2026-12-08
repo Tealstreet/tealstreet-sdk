@@ -223,6 +223,21 @@ struct Planned {
     roles: Vec<Option<LegRole>>,
 }
 
+#[derive(Clone)]
+struct ModifyIntent {
+    target: CancelTarget,
+    post_only: bool,
+    price: f64,
+    quantity: f64,
+    epoch: u64,
+}
+
+pub struct ModifyRead {
+    command: CommandId,
+    intent: ModifyIntent,
+    orders_revision: u64,
+}
+
 #[derive(Default)]
 struct Job {
     context: Option<Context>,
@@ -236,7 +251,7 @@ struct Job {
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
-    modifying: Option<String>,
+    modifying: Option<ModifyIntent>,
     /// An amend's cancel landed and this stop's replacement is next: any refusal
     /// now leaves the position without it.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -256,10 +271,12 @@ struct Job {
     leg_cancels: HashMap<String, (usize, OrderType)>,
     /// Legs a cascade could not resolve, named for the terminal.
     cascade_notes: Vec<Note>,
+    pending_cascade: Option<String>,
     native_unknown: Option<NativeUnknown>,
     /// A PM algo cancel's acknowledgement while its readback is pending.
     pm_cancel_ack: Option<NativeUnknown>,
     engine_unknown: bool,
+    independent: bool,
     /// A PM leg's cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
 }
@@ -844,6 +861,7 @@ impl Job {
     fn cascade_detail(&self, first: Vec<Note>) -> Option<String> {
         let mut notes = first;
         notes.extend(self.cascade_notes.iter().cloned());
+        notes.extend(self.pending_cascade.iter().cloned().map(Note::Open));
         notes.extend(
             self.steps
                 .iter()
@@ -1007,6 +1025,8 @@ pub struct TradingState {
     /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
     pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
+    mutation_epoch: u64,
+    uncertain_modifies: VecDeque<(CommandId, ModifyIntent)>,
     /// Fills reported for linked orders, kept past their command (TEAL-178).
     reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
@@ -1346,6 +1366,9 @@ impl BinanceFutures {
         } else {
             Operation::Mutation
         };
+        if operation == Operation::Mutation {
+            self.trading.mutation_epoch = self.trading.mutation_epoch.saturating_add(1);
+        }
         if matches!(
             command,
             Command::FetchStpMode { .. }
@@ -1752,7 +1775,10 @@ impl BinanceFutures {
         }
         let Some(step) = step.filter(|step| !step.is_empty()) else {
             self.finish_cascade(cx.store, command);
-            let job = self.trading.jobs.remove(&command).expect("present");
+            let mut job = self.trading.jobs.remove(&command).expect("present");
+            if job.engine_unknown || job.native_unknown.is_some() {
+                self.queue_modify_reconciliation(command, job.modifying.take());
+            }
             let unknown_event = job.native_unknown_event(command);
             let context = job.context.clone().expect("managed job has an authority");
             let error = job.planning_error.clone().or_else(|| {
@@ -1894,6 +1920,13 @@ impl BinanceFutures {
                 );
                 return;
             };
+            if matches!(
+                planned.call,
+                Call::CascadeEntry(_) | Call::CascadeLeg(..) | Call::VerifyPmAlgo { .. }
+            ) {
+                let job = self.trading.jobs.get_mut(&command).expect("present");
+                job.pending_cascade = job.unsent_note(&planned.call);
+            }
             cx.command_progress(command, planned.receipts);
             let elements = self
                 .trading
@@ -1953,7 +1986,7 @@ impl BinanceFutures {
         }
     }
 
-    fn take_trade_failure(
+    pub(crate) fn take_trade_failure(
         &mut self,
         cx: &Cx<'_, Pending>,
         command: CommandId,
@@ -2033,7 +2066,13 @@ impl BinanceFutures {
                             .map(|evidence| c.fence_note(evidence))
                     }),
             );
-            if let Some(detail) = job.cascade_detail(first) {
+            if job.independent {
+                first.sort_by_key(|note| !matches!(note, Note::Unprotected { .. }));
+                if !first.is_empty() {
+                    let entries: Vec<&str> = job.cascade.iter().map(|c| c.entry.as_str()).collect();
+                    evidence.note(&bracket_link::bounded_notes("Binance", &entries, first));
+                }
+            } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
             }
         }
@@ -2137,8 +2176,9 @@ impl BinanceFutures {
             job.context
                 .as_ref()
                 .is_some_and(|context| context.owner() == owner)
-        }) {
-            self.trading.jobs.remove(&id);
+        }) && let Some(job) = self.trading.jobs.remove(&id)
+        {
+            self.queue_modify_reconciliation(id, job.modifying);
         }
     }
 
@@ -2165,6 +2205,12 @@ impl BinanceFutures {
         response: Result<Response<'_>, &str>,
         local_error: Option<VenueError>,
     ) {
+        if local_error.as_ref().is_some_and(|error| {
+            matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+        }) && let Some(job) = self.trading.jobs.get_mut(&request.command)
+        {
+            job.modifying = None;
+        }
         if let Call::VerifyPmAlgo { target, attempt } = &request.call {
             return self.pm_cancel_readback(cx, &request, target.clone(), *attempt, response);
         }
@@ -2413,14 +2459,17 @@ impl BinanceFutures {
                     None
                 }
             },
-            // A cascade leg read NEW: -2011 may mean it is triggering, so it is named.
+            // Absence on the owning endpoint settles a cancel, including a linked
+            // algo leg that ended between its read and cancel.
             (
                 Call::Cancel {
                     ids: canceled,
                     proof,
                 },
-                Err((UNKNOWN_ORDER, _)),
-            ) if !unproven && cascade_leg.is_none() => {
+                Err((code @ (UNKNOWN_ORDER | NO_SUCH_ORDER), _)),
+            ) if !unproven
+                && (code == UNKNOWN_ORDER || matches!(proof, Some(CancelProof::Algo(_)))) =>
+            {
                 if matches!(proof, Some(CancelProof::Strategy(_))) {
                     unproven = true;
                     Some((
@@ -2494,7 +2543,7 @@ impl BinanceFutures {
                 None
             }
             (Call::Modify { target, post_only }, Ok(body)) => {
-                match self.apply_modify_answer(cx, &target, post_only, body) {
+                match self.apply_modify_answer(cx, &target, post_only, body, None) {
                     Some(Ok(())) => {
                         modified = Some(target.id);
                         None
@@ -2541,6 +2590,7 @@ impl BinanceFutures {
             (_, Err(error)) => Some(error),
         };
         let mut native_fact = None;
+        let mut leg_note = None;
         if let Some((code, message)) = error {
             if !batch_reports && !SILENT_CODES.contains(&code) {
                 reports.push(message.clone());
@@ -2644,9 +2694,7 @@ impl BinanceFutures {
                         } else {
                             unconfirmed_leg(name, Some(told))
                         };
-                        if let Some(job) = self.trading.jobs.get_mut(&command) {
-                            job.cascade_notes.push(Note::Open(note.clone()));
-                        }
+                        leg_note = Some(Note::Open(note.clone()));
                         note
                     }
                     None => told,
@@ -2659,10 +2707,8 @@ impl BinanceFutures {
                     fact = fact.order_gone();
                 }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
-            } else if let Some(name) = &leg
-                && let Some(job) = self.trading.jobs.get_mut(&command)
-            {
-                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+            } else if let Some(name) = &leg {
+                leg_note = Some(Note::Open(unconfirmed_leg(
                     name,
                     Some(message.trim_end_matches('.')),
                 )));
@@ -2670,6 +2716,7 @@ impl BinanceFutures {
             if let Some(job) = self.trading.jobs.get_mut(&command)
                 && !continue_after_item_refusal
                 && !restore_planned
+                && cascade_leg.is_none()
             {
                 job.stop = true;
                 if !native_response
@@ -2766,6 +2813,9 @@ impl BinanceFutures {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        // A definitive signature refusal can be re-signed above; only its final
+        // outcome leaves a warning about a leg that may still be open.
+        job.cascade_notes.extend(leg_note);
         if !native_response
             && telemetry_request.is_some()
             && job
@@ -2850,6 +2900,7 @@ impl BinanceFutures {
         if job.outstanding == 0 {
             self.advance(cx, command);
         }
+        self.reconcile_modifies(cx);
     }
 
     /// An unsigned public read under the amend's root: Spot refuses signed parameters here.
@@ -3139,6 +3190,9 @@ impl BinanceFutures {
         attempt: u8,
         response: Result<Response<'_>, &str>,
     ) {
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            job.pending_cascade = None;
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Proof {
@@ -3302,6 +3356,7 @@ impl BinanceFutures {
         let Some(mut job) = self.trading.jobs.remove(&request.command) else {
             return;
         };
+        job.pending_cascade = None;
         let body = match response {
             Err(error) => Err((0, error.to_owned())),
             Ok(response) => match venue_error(&response) {
@@ -3406,7 +3461,11 @@ impl BinanceFutures {
                         {
                             // A fill already seen outranks a read-back reporting none.
                             job.fence(index, evidence);
-                        } else {
+                        } else if cx
+                            .plan_independent_writes(&request.context, 120, 120_000)
+                            .is_ok()
+                        {
+                            job.independent = true;
                             let cascade = &job.cascade[index];
                             for &kind in legs {
                                 follow.push(Planned {
@@ -3425,6 +3484,20 @@ impl BinanceFutures {
                                     roles: Vec::new(),
                                 });
                             }
+                        } else {
+                            for &kind in legs {
+                                let name = format!(
+                                    "{} of cancelled entry {}",
+                                    order_name(kind),
+                                    job.cascade[index].entry
+                                );
+                                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+                                    &name,
+                                    Some("cleanup could not be admitted"),
+                                )));
+                            }
+                            job.planning_error =
+                                Some(VenueError::new("Binance cleanup could not be admitted"));
                         }
                     }
                     Ok(EntryReadBack::Unlinked) => {}
@@ -4132,6 +4205,107 @@ impl BinanceFutures {
             && (!self.options.portfolio_margin || link.entry(Some(&order.id)).is_some())
     }
 
+    fn queue_modify_reconciliation(&mut self, command: CommandId, intent: Option<ModifyIntent>) {
+        if let Some(intent) = intent {
+            if self.trading.uncertain_modifies.len() == 64 {
+                self.trading.uncertain_modifies.pop_front();
+            }
+            self.trading.uncertain_modifies.push_back((command, intent));
+        }
+    }
+
+    pub(crate) fn reconcile_modifies(&mut self, cx: &mut Cx<'_, Pending>) {
+        while let Some((command, intent)) = self.trading.uncertain_modifies.pop_front() {
+            let read = ModifyRead {
+                command,
+                intent,
+                orders_revision: cx.store.orders_revision(),
+            };
+            if cx.frame_fed() || !self.modify_read_current(cx, &read) {
+                self.modify_read_outcome(cx, &read, false);
+                continue;
+            }
+            let target = &read.intent.target;
+            let query = Query::new().str("symbol", &target.symbol).str(
+                "orderId",
+                &target.native.expect("native modify").to_string(),
+            );
+            // One independently owned GET, RetryPolicy::Never, at most 20 seconds.
+            self.background_signed_read(
+                cx,
+                self.paths.order,
+                query,
+                None,
+                Pending::ModifyRead(Box::new(read)),
+            );
+        }
+    }
+
+    fn modify_read_current(&self, cx: &Cx<'_, Pending>, read: &ModifyRead) -> bool {
+        self.trading.mutation_epoch != u64::MAX
+            && self.trading.mutation_epoch == read.intent.epoch
+            && read.orders_revision != u64::MAX
+            && cx.store.orders_revision() == read.orders_revision
+            && self.cancel_target_is_current(cx, &read.intent.target, false)
+    }
+
+    pub(crate) fn modify_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: ModifyRead,
+        response: Result<Response<'_>, &str>,
+    ) {
+        let confirmed = response
+            .ok()
+            .filter(|response| {
+                (200..300).contains(&response.status)
+                    && venue_error(response).is_none()
+                    && self.modify_read_current(cx, &read)
+            })
+            .is_some_and(|response| {
+                self.apply_modify_answer(
+                    cx,
+                    &read.intent.target,
+                    read.intent.post_only,
+                    response.body,
+                    Some((read.intent.price, read.intent.quantity)),
+                )
+                .is_some_and(|result| result.is_ok())
+            });
+        if confirmed {
+            cx.order_command_reconciled(read.command, &read.intent.target.symbol);
+        }
+        self.modify_read_outcome(cx, &read, confirmed);
+    }
+
+    fn modify_read_outcome(&self, cx: &mut Cx<'_, Pending>, read: &ModifyRead, confirmed: bool) {
+        let message = if confirmed {
+            format!(
+                "Binance confirmed your {} order has price {} and size {}",
+                read.intent.target.symbol,
+                number(read.intent.price),
+                number(read.intent.quantity)
+            )
+        } else {
+            UNKNOWN_TEXT.into()
+        };
+        cx.event(
+            Level::Info,
+            "order.amend_reconciled",
+            message,
+            vec![
+                ("command", read.command.into()),
+                ("orderId", read.intent.target.id.clone().into()),
+                ("symbol", read.intent.target.symbol.clone().into()),
+                (
+                    "outcome",
+                    if confirmed { "applied" } else { "unknown" }.into(),
+                ),
+                ("phase", "reconciliation".into()),
+            ],
+        );
+    }
+
     /// Ok when a modify answer proves the order moved, Err with what ended it instead,
     /// None when the answer proves neither for this order.
     fn apply_modify_answer(
@@ -4140,6 +4314,7 @@ impl BinanceFutures {
         target: &CancelTarget,
         post_only: bool,
         body: &str,
+        expected: Option<(f64, f64)>,
     ) -> Option<Result<(), VenueError>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -4161,6 +4336,18 @@ impl BinanceFutures {
             .parse::<f64>()
             .ok()
             .filter(|price| price.is_finite() && *price > 0.0);
+        if let Some((expected_price, quantity)) = expected
+            && (Some(answer.order_id) != target.native
+                || answer.symbol != target.symbol
+                || !matches!(
+                    answer.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "FILLED"
+                )
+                || price != Some(expected_price)
+                || answer.orig_qty.parse::<f64>().ok() != Some(quantity))
+        {
+            return None;
+        }
         let ack = CancelAck {
             order_id: answer.order_id,
             symbol: answer.symbol,
@@ -4313,6 +4500,11 @@ impl BinanceFutures {
         resend: Resend,
     ) {
         let elements = resend.elements.clone();
+        let unsent_note = self
+            .trading
+            .jobs
+            .get(&command)
+            .and_then(|job| job.unsent_note(&call));
         let sent = self
             .credentials
             .select(CredentialRole::Mutation)
@@ -4324,11 +4516,11 @@ impl BinanceFutures {
                     .then_some(())
             });
         if sent.is_none()
-            && let Some(root) = self
-                .trading
-                .jobs
-                .get(&command)
-                .and_then(|job| job.context.clone())
+            && let Some(root) = self.trading.jobs.get_mut(&command).and_then(|job| {
+                // The in-flight leg has left steps, so failure must name it here.
+                job.cascade_notes.extend(unsent_note.map(Note::Open));
+                job.context.clone()
+            })
         {
             self.fail_job(
                 cx,
@@ -5087,7 +5279,9 @@ impl BinanceFutures {
         amount: Option<f64>,
     ) -> Result<Job, String> {
         if self.trading.jobs.values().any(|job| {
-            job.modifying.as_deref() == Some(id)
+            job.modifying
+                .as_ref()
+                .is_some_and(|modify| modify.target.id == id)
                 || job
                     .amendment
                     .as_ref()
@@ -5304,7 +5498,10 @@ impl BinanceFutures {
             Method::Put,
             self.paths.order,
             query,
-            Call::Modify { target, post_only },
+            Call::Modify {
+                target: target.clone(),
+                post_only,
+            },
         );
         // Binance cancels a GTX order whose modified price would execute, so the
         // modify waits for a live quote that shows it would rest.
@@ -5322,7 +5519,13 @@ impl BinanceFutures {
                 roles: Vec::new(),
             }]);
         }
-        job.modifying = Some(order.id.clone());
+        job.modifying = Some(ModifyIntent {
+            target,
+            post_only,
+            price,
+            quantity,
+            epoch: self.trading.mutation_epoch,
+        });
         Ok(job)
     }
 
@@ -7245,6 +7448,198 @@ fn may_resend(stopped_before: bool, job_live: bool) -> bool {
 
 #[cfg(test)]
 mod resend_guard_tests {
+    use super::*;
+    use safe_cex_engine::{Action, Event, Notice, SocketId, Venue, book::Book};
+
+    struct ResendRefusal(BinanceFutures);
+
+    impl Venue for ResendRefusal {
+        type Pending = Pending;
+        fn capture_http_reconciliation(
+            &self,
+            pending: &Pending,
+        ) -> Result<
+            safe_cex_engine::request_context::ReconciliationData,
+            safe_cex_engine::request_context::Error,
+        > {
+            self.0.capture_http_reconciliation(pending)
+        }
+        fn start(&mut self, _: &mut Cx<'_, Pending>) {}
+        fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: &str) {
+            panic!("{error}");
+        }
+        fn on_sign_error(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: VenueError) {
+            panic!("{error:?}");
+        }
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+            let Command::CancelOrders { command, .. } = command else {
+                unreachable!()
+            };
+            let (selection, credentials) =
+                self.0.credentials.select(CredentialRole::Mutation).unwrap();
+            let policy = Policy {
+                operation: Operation::Mutation,
+                credential: Some(selection.credential(credentials.credential.clone())),
+                timeout_ms: 20_000,
+                pacing: None,
+                retry: RetryPolicy::DefinitiveRefusal,
+            };
+            let root = cx.admit_http_command(policy).unwrap();
+            let mut job = Job {
+                context: Some(root),
+                ..Job::default()
+            };
+            job.leg_names.insert(
+                "201".into(),
+                "stop-loss leg 201 of cancelled entry 77".into(),
+            );
+            job.leg_names.insert(
+                "202".into(),
+                "take-profit leg 202 of cancelled entry 77".into(),
+            );
+            for (id, algo) in [("77", false), ("201", true), ("202", true)] {
+                let target = CancelTarget {
+                    id: id.into(),
+                    symbol: "BTCUSDT".into(),
+                    native: id.parse().ok(),
+                };
+                job.steps.push_back(vec![Planned {
+                    receipts: Vec::new(),
+                    method: Method::Delete,
+                    path: if algo {
+                        "/fapi/v1/algoOrder"
+                    } else {
+                        "/fapi/v1/order"
+                    },
+                    query: Query::new().str(if algo { "algoId" } else { "orderId" }, id),
+                    call: Call::Cancel {
+                        ids: vec![id.into()],
+                        proof: Some(if algo {
+                            CancelProof::Algo(target)
+                        } else {
+                            CancelProof::One(target)
+                        }),
+                    },
+                    roles: Vec::new(),
+                }]);
+            }
+            self.0.trading.jobs.insert(command, job);
+            self.0.advance(cx, command);
+        }
+
+        fn on_response(
+            &mut self,
+            cx: &mut Cx<'_, Pending>,
+            pending: Pending,
+            response: Response<'_>,
+        ) {
+            // The first signature refusal is proven, but credentials are no longer
+            // available when its retry tries to select them.
+            if response.status == 400 {
+                self.0.credentials = Default::default();
+            }
+            let Pending::Trade(request) = pending else {
+                unreachable!()
+            };
+            self.0.on_trade_response(cx, request, Ok(response));
+        }
+    }
+
+    #[test]
+    fn a_synchronously_refused_leg_resend_keeps_its_open_order_warning() {
+        let (venue, signer) =
+            crate::test_config::keyed(crate::Variant::UsdM, "api-key", "fixture-seed").build();
+        let mut engine = safe_cex_engine::test_support::seeded_engine(ResendRefusal(venue));
+        engine.set_signer(Some(signer)).unwrap();
+        engine.start(1000.);
+        engine.handle(
+            1000.,
+            Event::Command(Command::CancelOrders {
+                command: 9,
+                ids: vec!["201".into()],
+            }),
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1000.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(1001., Event::HttpResponse { request: requests[0].id, response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"symbol":"BTCUSDT","orderId":77,"origQty":"1","executedQty":"0","status":"CANCELED"}"#,
+        }});
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1001.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(
+            1002.,
+            Event::HttpResponse {
+                request: requests[0].id,
+                response: Response {
+                    status: 400,
+                    headers: "",
+                    body: r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+                },
+            },
+        );
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 9, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{actions:?}");
+        let text = errors[0].legacy_text();
+        assert_eq!(errors[0].venue_code.as_deref(), Some("-1022"));
+        assert!(
+            text.contains("take-profit leg 202 of cancelled entry 77"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Check your open orders and cancel it if it’s still there"),
+            "{text}"
+        );
+        assert!(
+            text.contains("stop-loss leg 201 of cancelled entry 77")
+                && text.contains("may still be open"),
+            "{text}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Http(safe_cex_engine::HttpRequest {
+                    method: Method::Delete,
+                    ..
+                })
+            )),
+            "{actions:?}"
+        );
+    }
+
     #[test]
     fn a_stopping_or_ended_job_never_resends() {
         assert!(super::may_resend(false, true));

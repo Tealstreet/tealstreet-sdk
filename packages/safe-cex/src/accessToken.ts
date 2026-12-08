@@ -168,7 +168,7 @@ export async function getProxyToken(): Promise<string> {
 export function setProxyToken(token: string) {
   tokenGeneration++;
   currentProxyToken = token;
-  setToken(token);
+  setToken(token, true);
 }
 
 /**

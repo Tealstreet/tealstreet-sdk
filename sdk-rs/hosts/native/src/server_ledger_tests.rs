@@ -52,6 +52,7 @@ struct SharedAccount {
     /// A caller-id placement whose ack waits for `ack`: (command, symbol,
     /// client id, native id).
     deferred: Option<(u32, String, String, String)>,
+    deferred_amends: HashMap<u32, String>,
 }
 
 fn resting(id: &str, client: &str) -> Order {
@@ -91,6 +92,21 @@ impl Venue for SharedAccount {
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+        if let Some(price) = text.strip_prefix("algo:") {
+            let mut row = resting("77_tp", "cl77");
+            row.kind = OrderType::TakeProfit;
+            row.amount = 0.0;
+            row.remaining = 0.0;
+            row.price = price.parse().unwrap();
+            cx.store.set_orders(vec![row]);
+            return;
+        }
+        if let Some(id) = text.strip_prefix("ack-amend:") {
+            let command = id.parse().unwrap();
+            let native = self.deferred_amends.remove(&command).unwrap();
+            cx.done(command, format!(r#"["{native}"]"#));
+            return;
+        }
         if text == "ack" {
             let (command, symbol, caller, native) = self.deferred.take().expect("a deferred ack");
             cx.placement_native_id(command, &symbol, &caller, &native);
@@ -224,6 +240,9 @@ impl Venue for SharedAccount {
                     cx.command_progress(command, receipt(BTC, &format!("bx-{fresh}")));
                     cx.done(command, format!(r#"["{fresh}"]"#));
                 }
+                AmendShape::Okx if id == "77_tp" => {
+                    self.deferred_amends.insert(command, id);
+                }
                 AmendShape::Okx => cx.done(command, format!(r#"["{id}"]"#)),
             },
             other => {
@@ -257,6 +276,7 @@ fn login(amend: AmendShape, prefix: &'static str) -> Account<SharedAccount, NoTr
         prefix,
         next: 0,
         deferred: None,
+        deferred_amends: HashMap::new(),
     };
     let mut actor = Account::new(
         Host::new(
@@ -375,6 +395,20 @@ fn an_amend_of_an_unknown_order_records_nothing() {
     amend(&mut b, 2, "venue-ui-1");
     for id in ["missing", "venue-ui-1", "desk", "b1", "0xb1", "b2", "0xb2"] {
         assert!(!claims(&b, id), "{id}");
+    }
+}
+
+#[test]
+fn an_ordinary_underscore_id_cannot_inherit_an_own_prefix() {
+    for shape in [AmendShape::Hyperliquid, AmendShape::BingX, AmendShape::Okx] {
+        let mut a = login(shape, "a");
+        place(&mut a, 1, BTC);
+        sees(&mut a, "a1_foreign", "desk");
+        amend(&mut a, 2, "a1_foreign");
+        assert!(claims(&a, "a1"));
+        for id in ["a1_foreign", "a2", "0xa2", "bx-a2"] {
+            assert!(!claims(&a, id), "{shape:?}: foreign amend claimed {id}");
+        }
     }
 }
 
@@ -546,4 +580,61 @@ fn another_login_reusing_a_client_id_is_never_claimed() {
     place_caller(&mut b, 1, 0.02);
     assert!(claims(&a, "n-a1") && !claims(&a, "n-b1") && !claims(&a, "desk"));
     assert!(claims(&b, "n-b1") && !claims(&b, "n-a1") && !claims(&b, "desk"));
+}
+
+fn full_algo_login() -> Account<SharedAccount, NoTransport> {
+    let mut actor = login(AmendShape::Okx, "a");
+    let orders = serde_json::from_str::<Vec<safe_cex_engine::model::PlaceOrderOpts>>(
+        r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":44000}]"#,
+    ).unwrap();
+    crate::own_placements::lock(&actor.placements).record_completion(
+        &[BTC.into()],
+        &[(BTC.into(), None)],
+        r#"["77"]"#,
+        &[],
+        Some(&crate::own_placements::leg_kinds(&orders)),
+    );
+    stream(&mut actor, "algo:44000");
+    actor
+}
+
+fn full_amend(actor: &mut Account<SharedAccount, NoTransport>, price: f64) {
+    actor.command(
+        CLIENT,
+        Command::AmendOrder {
+            command: actor.next_command + 1,
+            id: "77_tp".into(),
+            price: Some(price),
+            amount: None,
+        },
+    );
+    actor.execute();
+}
+
+fn claims_algo_child(actor: &mut Account<SharedAccount, NoTransport>) -> bool {
+    crate::own_placements::lock(&actor.placements).link(BTC, "child", &["77".into()]);
+    claims(actor, "child")
+}
+
+#[test]
+fn an_acknowledged_command_remains_eligible_for_a_later_observed_row() {
+    let mut actor = full_algo_login();
+    full_amend(&mut actor, 45000.0);
+    full_amend(&mut actor, 46000.0);
+    stream(&mut actor, "algo:45000");
+    stream(&mut actor, "ack-amend:2");
+    stream(&mut actor, "algo:46000");
+    stream(&mut actor, "ack-amend:1");
+    assert!(claims_algo_child(&mut actor));
+}
+
+#[test]
+fn a_later_dispatch_does_not_defer_an_already_proven_change() {
+    let mut actor = full_algo_login();
+    full_amend(&mut actor, 45000.0);
+    stream(&mut actor, "algo:45000");
+    full_amend(&mut actor, 46000.0);
+    stream(&mut actor, "ack-amend:1");
+    assert!(claims_algo_child(&mut actor));
+    stream(&mut actor, "ack-amend:2");
 }

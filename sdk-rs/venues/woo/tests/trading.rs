@@ -43,7 +43,7 @@ fn caller_identity_precedes_write_and_omission_is_preserved() {
         let out = placed(&mut e, vec![o]);
         let http = out
             .iter()
-            .position(|a| matches!(a, Action::Http(_)))
+            .position(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
             .unwrap();
         let receipts: Vec<_> = out
             .iter()
@@ -62,7 +62,7 @@ fn caller_identity_precedes_write_and_omission_is_preserved() {
             })
             .flatten()
             .collect();
-        let Action::Http(request) = &out[http] else {
+        let (Action::Http(request) | Action::BoundedHttp { request, .. }) = &out[http] else {
             unreachable!()
         };
         if supplied {
@@ -102,7 +102,10 @@ fn a_caller_identity_on_a_bracket_is_refused_before_any_write() {
     o.client_order_id = Some("123456789".into());
     o.take_profit = Some(62000.0);
     let out = placed(&mut e, vec![o]);
-    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     assert!(
         result(&out)
             .unwrap_err()
@@ -113,7 +116,7 @@ fn req(actions: &[Action], method: Method, path: &str) -> HttpRequest {
     actions
         .iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 (r.method == method && r.url.split('?').next().unwrap().ends_with(path))
                     .then(|| r.clone())
             } else {
@@ -217,7 +220,10 @@ fn caller_id_batch_preflight_rejects_every_invalid_or_nonplain_leg_before_reads_
         bad.client_order_id = Some(id.into());
         let a = placed(&mut e, vec![opts(), bad]);
         assert!(result(&a).is_err());
-        assert!(!a.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
     for variant in 0..4 {
         let mut e = engine();
@@ -239,7 +245,10 @@ fn caller_id_batch_preflight_rejects_every_invalid_or_nonplain_leg_before_reads_
         };
         let a = placed(&mut e, orders);
         assert!(result(&a).is_err());
-        assert!(!a.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
 }
 
@@ -249,7 +258,7 @@ fn assert_bybit_control_rejected_before_batch_io(bad: PlaceOrderOpts) {
     assert!(
         !actions
             .iter()
-            .any(|action| matches!(action, Action::Http(_))),
+            .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. })),
         "unsupported controls must cause no HTTP"
     );
     assert!(result(&actions).is_err());
@@ -388,7 +397,7 @@ fn legacy_split_lots_match_ts_sequences_and_sums() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
         );
     }
 }
@@ -431,7 +440,7 @@ fn legacy_sized_stop_normalizes_before_splitting() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
     );
 }
 #[test]
@@ -448,7 +457,7 @@ fn market_reads_touch_and_crosses_inside_cap_when_default_slippage_would_miss() 
     let touch = req(&a, Method::Get, "/v1/public/orderbook/PERP_BTC_USDT");
     assert!(
         !a.iter()
-            .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. }if r.method==Method::Post))
     );
     let a = reply(
         &mut e,
@@ -499,7 +508,7 @@ fn postonly_batch_touch_failure_detected_before_earlier_plain_order_can_write() 
     assert!(result(&a).unwrap_err().contains("touch"));
     assert!(
         !a.iter()
-            .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. }if r.method==Method::Post))
     );
 }
 #[test]
@@ -705,7 +714,7 @@ fn global_cancel_attempts_both_families_after_failures_without_retrying() {
         assert!(error.contains("/v3/algo/orders/pending"), "{error}");
         assert!(
             !a.iter()
-                .any(|a| matches!(a, Action::Http(r) if r.method == Method::Delete))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Delete))
         );
         // Finishing the failed command releases the FIFO for the next command.
         let a = placed(&mut e, vec![opts()]);
@@ -788,7 +797,7 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/v1/order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("/v1/order"))),
         "{actions:?}"
     );
     // -1012 is WOO's generic RPC refusal. Without the exact captured shape (the
@@ -929,10 +938,10 @@ fn leverage_readback_without_margin_mode_confirms_only_leverage() {
                 .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1, .. }))),
             "{a:?}"
         );
-        assert!(
-            !a.iter()
-                .any(|a| matches!(a, Action::Http(_) | Action::SetTimer { .. }))
-        );
+        assert!(!a.iter().any(|a| matches!(
+            a,
+            Action::Http(_) | Action::BoundedHttp { .. } | Action::SetTimer { .. }
+        )));
         let setting = e.store().setting("BTCUSDT").unwrap();
         assert_eq!(setting.leverage, 20.0);
         assert_eq!(setting.buy_leverage, Some(20.0));
@@ -984,7 +993,7 @@ fn absent_margin_mode_does_not_relax_leverage_readback_scope_or_value() {
             }
             assert!(
                 !a.iter()
-                    .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+                    .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method != Method::Get))
             );
         }
         let error = failure(&a);
@@ -1013,7 +1022,10 @@ fn margin_mode_mutation_is_not_confirmed_by_a_leverage_only_reply() {
         }),
     );
     let a = e.drain_actions().collect::<Vec<_>>();
-    assert!(!a.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !a.iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert!(
         failure(&a)
@@ -1048,7 +1060,7 @@ fn mode_readback_retries_reads_only_and_never_invents_confirmation() {
             a = tick(&mut e, &a);
             assert!(
                 !a.iter()
-                    .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
+                    .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. }if r.method==Method::Post))
             );
         }
     }
@@ -1064,7 +1076,11 @@ fn positional_engine() -> TestEngine {
     let ticker = early
         .iter()
         .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("/public/futures") => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                if r.url.contains("/public/futures") =>
+            {
+                Some(r.clone())
+            }
             _ => None,
         })
         .unwrap();
@@ -1074,7 +1090,7 @@ fn positional_engine() -> TestEngine {
     let regular = a
         .iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url.contains("/v1/orders?").then(|| r.clone())
             } else {
                 None
@@ -1084,7 +1100,7 @@ fn positional_engine() -> TestEngine {
     let algos = a
         .iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url.contains("/v3/algo/orders?").then(|| r.clone())
             } else {
                 None
@@ -1200,7 +1216,7 @@ fn nested_mutation_failure_is_an_error_and_does_not_send_later_batch_legs() {
     assert!(result(&a).is_err());
     assert!(
         !a.iter()
-            .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. }if r.method==Method::Post))
     );
 }
 #[test]
@@ -1241,7 +1257,10 @@ fn amendments_reject_rounded_zero_prices_and_sized_algo_invalid_lots_without_wri
         );
         let a: Vec<_> = e.drain_actions().collect();
         assert!(result(&a).is_err());
-        assert!(!a.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
 }
 #[test]
@@ -1344,7 +1363,7 @@ fn assert_write_rate_limits_are_unknown(protective: bool) {
         let physical: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();
@@ -1411,7 +1430,7 @@ fn rate_limited_confirmation_reads_still_retry_without_repeating_the_write() {
     req(&a, Method::Get, "/v1/client/futures_leverage");
     assert!(
         !a.iter()
-            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method != Method::Get))
     );
 }
 
@@ -1427,7 +1446,10 @@ fn invalid_orders_remain_not_sent_before_any_signed_request() {
         }
         let a = placed(&mut e, vec![o]);
         assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::NotSent));
-        assert!(!a.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
 }
 
@@ -1522,14 +1544,14 @@ fn unconfirmed_rate_limited_mode_write_keeps_unknown_kind_and_code() {
             assert_eq!(
                 actions
                     .iter()
-                    .filter(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+                    .filter(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
                     .count(),
                 1
             );
             assert_eq!(
                 actions
                     .iter()
-                    .filter(|a| matches!(a, Action::Http(r) if r.method == Method::Get))
+                    .filter(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Get))
                     .count(),
                 3
             );
@@ -1605,7 +1627,7 @@ fn verified_mode_end_state_can_complete_even_after_rate_limit() {
         assert!(e.store().hedged());
         assert!(
             !a.iter()
-                .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method != Method::Get))
         );
     }
 }
@@ -1705,7 +1727,7 @@ fn cancel_all_preserves_rate_limit_kind_code_and_unknown_across_both_legs() {
             assert_eq!(
                 actions
                     .iter()
-                    .filter(|a| matches!(a, Action::Http(r) if r.method == Method::Delete))
+                    .filter(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Delete))
                     .count(),
                 2
             );
@@ -1722,7 +1744,11 @@ fn cancel_all_preserves_rate_limit_kind_code_and_unknown_across_both_legs() {
             assert_eq!(actions.iter().filter(|a| matches!(a,
                 Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
             )).count(), 1, "independent native failures must share one command event");
-            assert!(!answer.iter().any(|a| matches!(a, Action::Http(_))));
+            assert!(
+                !answer
+                    .iter()
+                    .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+            );
         }
     }
 }
@@ -1766,10 +1792,10 @@ fn ambiguous_http_status_keeps_native_rate_limit_kind_without_resending() {
                     Some("-1003")
                 )
             );
-            assert!(
-                !a.iter()
-                    .any(|a| matches!(a, Action::Http(_) | Action::SetTimer { .. }))
-            );
+            assert!(!a.iter().any(|a| matches!(
+                a,
+                Action::Http(_) | Action::BoundedHttp { .. } | Action::SetTimer { .. }
+            )));
         }
     }
 }
@@ -1880,7 +1906,7 @@ fn accepted_leverage_write_reports_unconfirmed_readback_without_resending() {
         }
         assert!(
             !a.iter()
-                .any(|a| matches!(a,Action::Http(r) if r.method==Method::Post))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method==Method::Post))
         );
     }
     let error = failure(&a);
@@ -2180,7 +2206,7 @@ fn assert_split_unknown_contract(sized_stop: bool) {
             assert!(
                 !actions
                     .iter()
-                    .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+                    .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
             );
             history.extend(actions);
             e.handle(
@@ -2279,7 +2305,7 @@ fn parent_cancel_unknown_stops_before_replacement() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
     );
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")).count(), 1);
 }
@@ -2321,7 +2347,8 @@ fn a_stop_or_trailing_entry_with_attached_legs_is_refused_before_any_request() {
                 stop.take_profit = take_profit;
                 let a = placed(&mut e, vec![opts(), stop]);
                 assert!(
-                    !a.iter().any(|a| matches!(a, Action::Http(_))),
+                    !a.iter()
+                        .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
                     "{kind:?} {amount}"
                 );
                 assert_eq!(result(&a).unwrap_err(), refusal, "{kind:?} {amount}");
@@ -2491,7 +2518,10 @@ fn cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
             r#"{"success":true,"symbol":"PERP_BTC_USDT","status":"CANCELLED","order_id":777,"executed":0,"client_order_id":null}"#,
         );
         let mut a = a;
-        if !a.iter().any(|a| matches!(a, Action::Http(_))) {
+        if !a
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        {
             a = tick(&mut e, &a);
         }
         let second = req(&a, Method::Delete, "/v1/order");
@@ -2531,4 +2561,30 @@ fn cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
             events[0].fields
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_mode_readback_keeps_original_ambiguous_error() {
+    let mut e = engine();
+    e.handle(
+        1000.,
+        Event::Command(Command::SetPositionMode {
+            command: 1,
+            hedged: true,
+            symbol: None,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    let write = req(&actions, Method::Post, "/v1/client/position_mode");
+    e.handle(1010., Event::HttpResponse { request: write.id, response: Response { status: 503, headers: "", body: r#"{"success":false,"code":-1000,"message":"position mode remains unchanged"}"# }});
+    let actions: Vec<_> = e.drain_actions().collect();
+    let read = req(&actions, Method::Get, "/v3/accountinfo");
+    e.legacy_http_budget_refused(1020., read.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = failure(&actions);
+    assert_eq!(error.venue_code.as_deref(), Some("-1000"));
+    assert_eq!(error.kind, None);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("Allowance reached"));
 }

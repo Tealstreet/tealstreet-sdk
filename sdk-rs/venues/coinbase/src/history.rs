@@ -748,14 +748,20 @@ impl Coinbase {
         self.history.active.remove(&req.command);
         req.owner.reject(cx, VenueError::new(error));
     }
-    pub(crate) fn history_unsent(&mut self, cx: &mut Cx<'_, Pending>, req: Request, error: &str) {
+    pub(crate) fn history_unsent(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        req: Request,
+        error: impl Into<VenueError>,
+    ) {
+        let mut error = error.into();
+        if error.kind == Some(ErrorKind::RateLimited) && error.outcome == Some(Outcome::NotSent) {
+            self.history_finish(cx, req, Err(error));
+            return;
+        }
         self.history.active.remove(&req.command);
-        req.owner.reject(
-            cx,
-            VenueError::new(error)
-                .kind(ErrorKind::Internal)
-                .outcome(Outcome::NotSent),
-        );
+        error.kind = error.kind.or(Some(ErrorKind::Internal));
+        req.owner.reject(cx, error.outcome(Outcome::NotSent));
     }
 }
 fn history_symbol(cx: &Cx<'_, Pending>, product: &str, requested: Option<&str>) -> String {

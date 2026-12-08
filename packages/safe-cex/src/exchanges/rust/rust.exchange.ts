@@ -1237,6 +1237,15 @@ export class RustEngineExchange extends BaseExchange {
     this.stopWorkerCapabilitySync = this.store.subscribe(this.syncWorkerCapabilities);
   }
 
+  override reconnect = () => {
+    if (!this.isDisposed && classifiedError(this.startupFailure)?.causeCode === 'UNSUPPORTED_VENUE_ROUTE') {
+      this.startupFailure = undefined;
+      if (this.startupState !== 'ready') void this.trackStartup(this.completeStartup()).catch(() => undefined);
+    }
+    this.host?.reconnectRouteReads();
+    this.getAllSockets().forEach((socket) => socket?.reconnect());
+  };
+
   private algoControlWatch?: AlgoControlWatch;
   private seenEndsAccount?: string;
 
@@ -1814,25 +1823,28 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
-  // Startup is single-use, including failures; a retry needs a new account instance.
+  // A refused relay route can resume in place only after explicit reconnect.
   start = (): Promise<void> => {
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    // The worker starts the account; the mirror's store fills from its frames.
     if (this.isWorkerMirror) return Promise.resolve();
-    if (!this.startup) {
-      this.startupState = 'pending';
-      this.startup = this.startEngine().then(
-        () => {
-          this.startupState = 'ready';
-        },
-        (error: unknown) => {
-          this.startupState = 'failed';
-          throw error;
-        },
-      );
-    }
+    if (!this.startup) return this.trackStartup(this.startEngine());
     return this.startup;
   };
+
+  private trackStartup(work: Promise<void>) {
+    this.startupState = 'pending';
+    const startup: Promise<void> = work.then(
+      () => {
+        if (this.startup === startup) this.startupState = 'ready';
+      },
+      (error: unknown) => {
+        if (this.startup === startup) this.startupState = 'failed';
+        throw error;
+      },
+    );
+    this.startup = startup;
+    return startup;
+  }
 
   private ensureHost = (): Promise<void> => {
     if (this.isWorkerMirror) return Promise.reject(new Error(`${this.name} worker mirror never runs an engine`));
@@ -2710,11 +2722,15 @@ export class RustEngineExchange extends BaseExchange {
     if (bookMs < STORE_FLUSH_MS * multiplier) {
       this.flushTimers.push(setInterval(() => this.host?.flush(true), bookMs));
     }
+    await this.completeStartup();
+  };
+
+  private completeStartup = async () => {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
     } catch (error) {
-      this.dispose();
+      if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
     }
     if (this.fetchAccountTier && !this.isPublicDataOnly) {
@@ -3644,7 +3660,10 @@ export class RustEngineExchange extends BaseExchange {
         continue;
       }
       const left = await this.positionsStillOpen();
-      if (!left.length) return;
+      if (!left.length) {
+        if (!this.store.loaded.positionsComplete) throw new Error(NUKE_NOT_CONFIRMED);
+        return;
+      }
       if (round === NUKE_FLAT_ROUNDS - 1)
         throw new Error(`Nuke did not leave the account flat: ${describeOpen(left)} still open`);
     }
@@ -3754,7 +3773,11 @@ export class RustEngineExchange extends BaseExchange {
     }
     const amount = nativePositionSize(position, market);
     if (amount === null || !Number.isFinite(amount) || amount < 0) throw new Error('invalid close size');
-    if (amount === 0) return undefined;
+    if (amount === 0) {
+      // Zero is flat only when neither published quantity says otherwise.
+      if (position.notional !== 0 || position.contracts !== 0) throw new Error('invalid close size');
+      return undefined;
+    }
     return {
       symbol: position.symbol,
       side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
@@ -3776,7 +3799,7 @@ export class RustEngineExchange extends BaseExchange {
     // Unloaded rows are not "none": the failure may be that they never loaded.
     const list = (rows: string, loaded: boolean) => rows || (loaded ? 'none' : 'unknown, not loaded');
     this.log(
-      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positions)}.`,
+      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positionsComplete === true)}.`,
       LogSeverity.Error,
     );
   };
@@ -3854,6 +3877,8 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       if (this.isDisposed) return;
       const liveSymbols = new Set(positions.map((position) => position.symbol));
+      if (!this.store.loaded.positionsComplete)
+        this.rejectPreflight('Positions are incomplete; no leverage changes were sent');
       const flatSymbols = new Set(
         Object.values(this.store.positionSettings ?? {})
           .map((settings) => settings.symbol)
@@ -3967,7 +3992,9 @@ export class RustEngineExchange extends BaseExchange {
       wake();
     });
     // Own the background startup rejection even when one native section finishes first.
-    void this.start().catch((error: unknown) => {
+    const startup = this.start();
+    void startup.catch((error: unknown) => {
+      if (this.startup !== startup) return;
       this.startupFailure ??= error instanceof Error ? error : new Error(String(error));
       for (const wake of this.startupWaiters) wake();
     });

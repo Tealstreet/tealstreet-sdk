@@ -233,7 +233,9 @@ impl OrderRow<'_> {
 #[derive(Deserialize)]
 struct PositionRow<'a> {
     instrument_name: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     quantity: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     cost: &'a str,
     #[serde(default)]
     open_position_pnl: Option<&'a str>,
@@ -247,6 +249,12 @@ struct PositionRow<'a> {
     liquidation_price: Option<&'a str>,
     #[serde(default)]
     update_timestamp_ms: Option<f64>,
+}
+fn position_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    let value = <&str>::deserialize(d)?;
+    num::parse_decimal(value)
+        .ok_or_else(|| serde::de::Error::custom("unreadable position number"))?;
+    Ok(value)
 }
 impl PositionRow<'_> {
     fn position(&self, now: f64) -> Position {
@@ -657,12 +665,16 @@ impl Cryptocom {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request.rows, Rows::Positions(_)) {
+            cx.store.invalidate_positions();
+        }
         let result = match &mut request.rows {
             Rows::Positions(rows) => serde_json::from_str::<PositionRow>(item).map(|row| {
                 self.account.position_skips.forget(row.instrument_name);
                 if cx.store.market(row.instrument_name).is_some() {
                     rows.push(row.position(cx.now));
-                } else if num::parse(row.quantity) != 0.0 {
+                } else if num::parse(row.quantity) != 0.0 || num::parse(row.cost) != 0.0 {
+                    // Native cost beside a zero quantity is still unproven exposure.
                     if self.malformed_markets.contains(row.instrument_name) {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "Crypto.com owned position market unavailable; preserving previous snapshot");
@@ -867,8 +879,17 @@ impl Cryptocom {
                             .or_insert(time);
                     }
                 }
-                cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
+                cx.store.reconcile_positions(
+                    !rejected
+                        && !held
+                        && request.unlisted.is_empty()
+                        && request.revision == self.account.revision,
+                );
                 let read = self.account.positions_read;
                 if rejected {
                     let error = VenueError::new("Crypto.com positions: a row could not be mapped");
@@ -1086,6 +1107,8 @@ impl Cryptocom {
                 })?;
             }
             "user.positions" => {
+                cx.store.invalidate_positions();
+                self.account.revision += 1;
                 each_row(cx, "position", message.data, |cx, row: PositionRow| {
                     if cx.store.market(row.instrument_name).is_none() {
                         return;
@@ -1097,7 +1120,7 @@ impl Cryptocom {
                         .symbol_closures
                         .get(&position.symbol)
                         .map_or(f64::NEG_INFINITY, |(_, t)| *t);
-                    let last = if position.contracts == 0.0 {
+                    let last = if position.contracts == 0.0 && position.notional == 0.0 {
                         self.account
                             .position_times
                             .iter()
@@ -1124,7 +1147,7 @@ impl Cryptocom {
                         return;
                     }
                     self.account.revision += 1;
-                    if position.contracts == 0.0 {
+                    if position.contracts == 0.0 && position.notional == 0.0 {
                         self.account
                             .symbol_closures
                             .insert(position.symbol.clone(), (self.account.revision, time));
@@ -1142,10 +1165,11 @@ impl Cryptocom {
                             s.margin_type = position.margin_type;
                         });
                     }
-                    if position.contracts == 0.0 {
+                    if position.contracts == 0.0 && position.notional == 0.0 {
                         cx.store.update_positions(|p| {
                             if p.symbol == position.symbol {
                                 p.contracts = 0.0;
+                                p.notional = 0.0;
                             }
                         });
                     } else {

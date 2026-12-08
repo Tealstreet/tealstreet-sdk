@@ -2,6 +2,7 @@
 //! share the ordinary order endpoint. Limit amendments modify in place (V3 only);
 //! market-stop amendments cancel before replacing.
 use crate::account::{V1_ROUTE_RETIRED, venue_error};
+use crate::request::NONCE_REJECTED;
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
 use safe_cex_engine::classify::{
@@ -143,7 +144,7 @@ pub(crate) const ASTER: CodeTable = CodeTable {
         },
         Row {
             key: Key::IntMessage(-1000, BAD_SIGNATURE),
-            verdict: Verdict::Refused(ErrorKind::AuthInvalid),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
         Row {
@@ -659,7 +660,14 @@ impl AsterDex {
         if let Some(journal) = &job.journal {
             evidence.write_plan(journal);
         }
-        if let Some(detail) = job.cascade_detail() {
+        if !matches!(
+            request.call,
+            Call::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        ) && let Some(detail) = job.cascade_detail()
+        {
             evidence.note(&detail);
         }
     }
@@ -1798,7 +1806,14 @@ impl AsterDex {
             match &outcome {
                 Ok(()) => job.successes += 1,
                 Err((code, message)) => {
-                    cx.command_error(command, message.clone());
+                    cx.command_error(
+                        command,
+                        if *code == -1000 && known_nonce_refusal(message) {
+                            NONCE_REJECTED.into()
+                        } else {
+                            message.clone()
+                        },
+                    );
                     let mut error = ended
                         .take()
                         .or(transport_error)
@@ -1924,7 +1939,6 @@ impl AsterDex {
                 );
             }
         }
-        job.queue_cascade(follow);
         // A reopened order the store hasn't seen keeps the route its cancel removed,
         // and the leg link a prune may have dropped with it.
         let mut unrouted: Vec<_> = (reopened.iter())
@@ -1949,6 +1963,22 @@ impl AsterDex {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        if !follow.is_empty()
+            && response.is_ok()
+            && let Some(leg) = leg
+            && let Err(error) = cx.plan_independent_writes(leg, 120, 120_000)
+        {
+            let mut error = error.venue_error();
+            if let Some(detail) = job.cascade_detail() {
+                error.message = format!("{}. {detail}", error.message);
+                error.presents = true;
+            }
+            if let Some((plan, _)) = &plan {
+                let _ = cx.fail_plan(plan, job.failure(error));
+            }
+            return;
+        }
+        job.queue_cascade(follow);
         match (leg, &plan) {
             (Some(leg), Some((plan, slot))) if !job.steps.is_empty() => {
                 match cx.continue_serial_plan(plan, slot, leg, next_call(job)) {
@@ -2719,9 +2749,15 @@ const REDUCE_ONLY_REJECT: i64 = -2022;
 fn refusal_text(code: i64, message: &str) -> String {
     if code == REDUCE_ONLY_REJECT {
         safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else if code == -1000 && known_nonce_refusal(message) {
+        NONCE_REJECTED.into()
     } else {
         message.to_owned()
     }
+}
+
+fn known_nonce_refusal(message: &str) -> bool {
+    matches!(refusal_1000(message), Some(BAD_SIGNATURE | DEVICE_TIME))
 }
 
 fn failure(code: i64, message: String) -> VenueError {
@@ -2730,9 +2766,7 @@ fn failure(code: i64, message: String) -> VenueError {
     }
     let (kind, outcome) = match code {
         RETIRED_ROUTE => (Some(ErrorKind::AuthInvalid), Outcome::Rejected),
-        -1000 if refusal_1000(&message) == Some(DEVICE_TIME) => {
-            (Some(ErrorKind::Rejected), Outcome::Rejected)
-        }
+        -1000 if known_nonce_refusal(&message) => (Some(ErrorKind::Rejected), Outcome::Rejected),
         -1000 if refusal_1000(&message).is_some() => {
             (Some(ErrorKind::AuthInvalid), Outcome::Rejected)
         }
@@ -2746,7 +2780,7 @@ fn failure(code: i64, message: String) -> VenueError {
         -1199..=-1100 | -4999..=-4000 => (Some(ErrorKind::InvalidInput), Outcome::Rejected),
         _ => (Some(ErrorKind::Rejected), Outcome::Rejected),
     };
-    let mut error = VenueError::new(message.clone()).outcome(outcome);
+    let mut error = VenueError::new(refusal_text(code, &message)).outcome(outcome);
     error.kind = kind;
     if code != 0 && code != RETIRED_ROUTE {
         error = error.venue_code(code.to_string()).venue_message(message);
@@ -2760,6 +2794,31 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl AsterDex {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        if let Some(detail) = job.cascade_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.failure(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fee_rate;

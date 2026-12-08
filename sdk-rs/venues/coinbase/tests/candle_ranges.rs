@@ -278,3 +278,28 @@ fn failed_later_page_never_publishes_a_prefix_or_starts_another_page() {
         assert!(s.requests.is_empty());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_candle_refusal_keeps_typed_not_sent() {
+    let mut s = Session::new();
+    s.fetch(Interval::M1, Some(10), None, None);
+    let request = s.next();
+    s.engine
+        .legacy_http_budget_refused(s.now, request.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = s.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 71, error }) => Some(error),
+            _ => None,
+        })
+        .expect("typed refusal");
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}

@@ -1401,7 +1401,7 @@ impl Coinbase {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
         self.private_after_write(cx);
         if request.placement_reserved
@@ -1417,8 +1417,9 @@ impl Coinbase {
             }
             self.private_placement_finished(&payload.client_order_id);
         }
-        let error = format!("Coinbase write was not sent: {error}");
-        self.trading_finish_error(cx, request.command, not_sent(error));
+        let mut error = error.into();
+        error.message = format!("Coinbase write was not sent: {}", error.message);
+        self.trading_finish_error(cx, request.command, error.outcome(Outcome::NotSent));
     }
 
     pub(crate) fn trading_response(

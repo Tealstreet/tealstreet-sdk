@@ -332,7 +332,10 @@ export const EXCHANGE_SPECIFIC_PATTERNS: Record<string, ErrorPattern[]> = {
     {
       category: 'order_warning',
       severity: 'warning',
-      patterns: ['The Maker (Post Only) order ensures'],
+      patterns: [
+        'The Maker (Post Only) order ensures',
+        /^BingX order protection is unconfirmed; refresh open orders(?: before changing its price|, then retry changing its price)$/i,
+      ],
     },
   ],
   okx: [

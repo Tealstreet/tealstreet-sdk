@@ -1,4 +1,5 @@
 //! Account reconciliation is split by state domain; failed or stale reads never clear it.
+use crate::request::nonce_refusal;
 use crate::sign::Query;
 use crate::{AsterDex, Pending};
 use safe_cex_engine::ControlFrame;
@@ -795,6 +796,7 @@ impl AsterDex {
                 }
             }
             Request::Positions { rows, settings, .. } => {
+                cx.store.invalidate_positions();
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Identity<'a> {
@@ -859,6 +861,9 @@ impl AsterDex {
                     },
                 ));
                 if amount == 0.0 {
+                    if parse_decimal(&r.notional) != Some(0.0) {
+                        rows.reject(None);
+                    }
                     return;
                 }
                 let values = [
@@ -918,7 +923,12 @@ impl AsterDex {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
-        let mut terminal_signature = false;
+        let nonce_error = self.account.read_error.clone().filter(|error| {
+            error.kind == Some(ErrorKind::Rejected)
+                && error.venue_code.as_deref() == Some("-1000")
+                && error.venue_message.as_deref().is_some_and(nonce_refusal)
+        });
+        let mut terminal_signature = nonce_error.is_some();
         let mut signature_reported = false;
         let error = match &response {
             Ok(r) => match venue_error(r) {
@@ -1091,7 +1101,9 @@ impl AsterDex {
                         cx.notice_error(
                             Level::Error,
                             code::REQUEST_FAILED,
-                            &VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid),
+                            &nonce_error.unwrap_or_else(|| {
+                                VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid)
+                            }),
                         );
                     }
                 } else {
@@ -1173,6 +1185,7 @@ impl AsterDex {
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(!rejected);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
@@ -1269,11 +1282,16 @@ impl AsterDex {
             }
         }
         if let Some(error) = error {
-            cx.notice(
-                Level::Warn,
-                code::REQUEST_FAILED,
-                format!("Aster account read: {error}"),
-            );
+            if let Some(mut typed) = self.account.read_error.clone() {
+                typed.message = format!("Aster account read: {error}");
+                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &typed);
+            } else {
+                cx.notice(
+                    Level::Warn,
+                    code::REQUEST_FAILED,
+                    format!("Aster account read: {error}"),
+                );
+            }
         }
     }
     fn mode_known(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1489,6 +1507,8 @@ impl AsterDex {
                 self.on_legacy_balance(cx, text);
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
+                self.account.position_version += 1;
                 cx.record_socket_topic(&["private"]);
                 self.on_account_event(cx, text);
             }

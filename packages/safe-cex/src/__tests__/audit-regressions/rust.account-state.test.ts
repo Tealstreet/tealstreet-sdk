@@ -25,7 +25,8 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 });
 
 const accounts: BaseExchange[] = [];
-const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true };
+// The mocked engine publishes a whole account: its positions table proves absence.
+const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true, positionsComplete: true };
 const markets: Market[] = ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({
   id: symbol,
   symbol,
@@ -541,6 +542,22 @@ describe('Rust native current-account reads', () => {
       { op: 'setLeverage', symbol: 'BTCUSDT', leverage: 9, side: PositionSide.Long },
       { op: 'setLeverage', symbol: 'ETHUSDT', leverage: 9 },
     ]);
+  });
+
+  it('sends no leverage change and confirms no nuke from an incomplete positions table', async () => {
+    const r = fixture('bybit', { ...loaded, positionsComplete: false });
+    await r.start();
+    r.update({ positions: [position()] });
+    await expect(r.exchange.setAllLeverage(9)).rejects.toThrow(
+      'Positions are incomplete; no leverage changes were sent',
+    );
+    expect(r.commands.filter((c) => c.op === 'setLeverage')).toEqual([]);
+    // Without a fresh read, an empty table after the close is not proof of flat.
+    const read = fixture('mexc', { ...loaded, positionsComplete: false });
+    await read.start();
+    read.update({ positions: [position()] });
+    await expect(read.exchange.nukePositions()).rejects.toThrow('Nuke couldn’t confirm all positions were closed');
+    expect(read.commands.filter((c) => c.op === 'placeOrders')).toHaveLength(1);
   });
 
   it.each(['woo', 'grvt', 'kucoin', 'kucoinspot', 'polymarket'] as ExchangeName[])(

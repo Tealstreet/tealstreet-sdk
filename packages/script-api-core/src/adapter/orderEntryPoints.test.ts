@@ -148,6 +148,8 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
 
   // Lower-level managers and first-party callers.
   'packages/script-api-core/src/proxy/InProcessProxy.ts': 'the SDK’s own proxy seam',
+  // Agent closes retain id/native amount through CoreAdapter's host close hook;
+  // custom scripts omit that policy binding and share the same send body.
   'apps/web/src/components/agent/executeOemsCommands.ts': 'the Agent, through createWebCoreAdapter',
   'packages/safe-cex/src/crossTrade/runtime/crossTradePlaceOrder.ts': 'the cross-trade copier',
   'packages/exchange-mcp/src/tools.ts': 'the MCP server’s place_order, prepared with `prepareCliOrder`',

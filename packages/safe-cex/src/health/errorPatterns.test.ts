@@ -6,6 +6,20 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_ERROR_PATTERNS, EXCHANGE_SPECIFIC_PATTERNS, mergePatterns } from './errorPatterns';
 
 describe('errorPatterns', () => {
+  it('classifies the BingX unsent refresh refusal as a warning without hiding partial protection outcomes', () => {
+    const warning = EXCHANGE_SPECIFIC_PATTERNS.bingx.find((entry) => entry.category === 'order_warning')!;
+    const matches = (message: string) =>
+      warning.patterns.some((pattern) =>
+        typeof pattern === 'string' ? message.toLowerCase().includes(pattern.toLowerCase()) : pattern.test(message),
+      );
+    expect(warning.severity).toBe('warning');
+    expect(matches('BingX order protection is unconfirmed; refresh open orders before changing its price')).toBe(true);
+    expect(matches('BingX order protection is unconfirmed; refresh open orders, then retry changing its price')).toBe(
+      true,
+    );
+    expect(matches('Order replaced. Attached protection could not be confirmed; check TP/SL.')).toBe(false);
+    expect(matches('BingX cancelled the entry, but not every stop-loss or take-profit placed with it.')).toBe(false);
+  });
   describe('DEFAULT_ERROR_PATTERNS', () => {
     it('should have patterns for all main categories', () => {
       const categories = DEFAULT_ERROR_PATTERNS.map((p) => p.category);

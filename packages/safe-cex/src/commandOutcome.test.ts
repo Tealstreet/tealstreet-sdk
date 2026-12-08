@@ -13,6 +13,14 @@ import {
 
 // The worker and normal CLI share this exact allowlist at their clone boundary.
 describe('command outcome serialization', () => {
+  it('preserves the terminal route cause through worker cloning and diagnostic tags', () => {
+    const detail = { kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' };
+    const restored = deserializeCommandError(structuredClone(serializeCommandError({ message: 'route refused', ...detail })));
+    expect(classifiedError(restored)).toMatchObject(detail);
+    expect(engineEventClassified({ code: 'request.failed', fields: detail })).toMatchObject(detail);
+    expect(exchangeErrorTags(restored)).toMatchObject({ cause_code: 'UNSUPPORTED_VENUE_ROUTE' });
+  });
+
   it('preserves reporting state through the shared worker and CLI allowlist', () => {
     const original = new Error('reported');
     markErrorReported(original);
@@ -281,6 +289,7 @@ it('keeps closed history row evidence through worker serialization without extra
 describe('closed history diagnostic tags', () => {
   it.each([
     'ORDER_GONE',
+    'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',
     'HISTORY_RATE_LIMITED',
@@ -372,6 +381,26 @@ it('never copies arbitrary command text into classified error tags', () => {
     expect(classifiedError(error)).not.toHaveProperty('command');
     expect(exchangeErrorTags(error)).not.toHaveProperty('error_command');
   }
+});
+
+it('keeps a protective edit refusal through worker and event classification', () => {
+  const error = {
+    message: 'Refresh and check your open orders',
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  };
+  const serialized = serializeCommandError(error);
+  expect(classifiedError(deserializeCommandError(structuredClone(serialized)))).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
+  expect(engineEventClassified({ code: 'order.rejected', fields: error })).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
 });
 
 it.each(['REDUCE_ONLY_NO_POSITION', 'POST_ONLY_WOULD_TAKE'] as const)('keeps %s through the worker and public error event', (causeCode) => {

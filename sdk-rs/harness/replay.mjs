@@ -843,8 +843,12 @@ async function runTs() {
       await venue.prepareTsReady?.(exchange, { isPrivate });
       await until(() => venue.tsBooksSubscribed(exchange, bookSymbols.length), 'TS book subscriptions');
       if (venue.tsBooksBeforeStart) await until(() => bookSymbols.every((symbol) => finalBooks[symbol]), 'TS first books');
+      // Match Rust replay startup's loaded categories. Completeness is separate
+      // census proof that the retained TS reference adapters do not produce.
       const loaded = () =>
-        accountReady ? Object.values(store.loaded).every(Boolean) : store.loaded.markets && store.loaded.tickers;
+        accountReady
+          ? ['balance', 'orders', 'markets', 'tickers', 'positions'].every((key) => store.loaded[key])
+          : store.loaded.markets && store.loaded.tickers;
       await until(() => !(isPrivate || venue.polling) || loaded(), `TS account startup (${JSON.stringify(store.loaded)})`);
       await until(() => replayTransportReady(venue, tape.open.size), 'TS initial transport');
       await until(() => !tape.audit || tape.audit.ready(accountReady), 'TS protocol readiness');

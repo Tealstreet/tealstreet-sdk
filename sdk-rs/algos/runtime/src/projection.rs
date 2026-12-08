@@ -161,6 +161,7 @@ mod tests {
                 markets: true,
                 tickers: true,
                 positions: true,
+                positions_complete: true,
             },
             coins: None,
             order_minimums: Vec::new(),

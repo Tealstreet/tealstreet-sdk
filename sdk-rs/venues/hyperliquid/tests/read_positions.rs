@@ -261,9 +261,11 @@ fn spot_and_a_public_engine_send_nothing() {
 
 const HIDDEN_META: &str = r#"[{"universe":[{"name":"xyz:FOO","szDecimals":2,"maxLeverage":10},{"name":"xyz:OLD","szDecimals":2,"maxLeverage":10}]},[{"midPx":"50","markPx":"50","oraclePx":"50"},{"midPx":null,"markPx":"50","oraclePx":"50"}]]"#;
 
+/// A flat row values zero; nonzero native value beside zero size is unknown exposure.
 fn hidden_row(size: &str) -> String {
+    let value = if size == "0" { "0" } else { "100" };
     format!(
-        r#"{{"assetPositions":[{{"position":{{"coin":"xyz:OLD","szi":"{size}","entryPx":"50","positionValue":"100","unrealizedPnl":"0","marginUsed":"10","leverage":{{"type":"cross","value":10}}}}}}],"time":2000}}"#
+        r#"{{"assetPositions":[{{"position":{{"coin":"xyz:OLD","szi":"{size}","entryPx":"50","positionValue":"{value}","unrealizedPnl":"0","marginUsed":"10","leverage":{{"type":"cross","value":10}}}}}}],"time":2000}}"#
     )
 }
 

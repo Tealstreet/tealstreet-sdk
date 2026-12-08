@@ -1672,7 +1672,7 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
             id: "unseen".into(),
             symbol: "unknown".into(),
         }],
-        own_orders: false,
+        own_orders: true,
     });
     let request = h.take("/orders");
     assert_eq!(request.method, Method::Delete);
@@ -1680,34 +1680,76 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
     h.respond(request, 200, r#"{"canceled":["unseen"],"not_canceled":{}}"#);
     assert!(matches!(&h.done[..], [(91, Ok(_))]));
 }
-/// TEAL-25: Polymarket cancels by order id alone and never sends the named market,
-/// so a wrong symbol cannot misroute a rowless named cancel from any caller, and a
-/// `not_canceled` answer fails the command (unconfirmed), never reports a cancel.
 #[test]
-fn a_rowless_named_cancels_not_found_answer_fails_never_cancelled() {
+fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
+    for ids in [vec!["unseen"], vec!["o1", "unseen"], vec!["unseen", "o1"]] {
+        let mut h = H::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 93,
+            orders: ids
+                .iter()
+                .map(|id| CancelOrderRef {
+                    id: (*id).into(),
+                    symbol: "wrong-market".into(),
+                })
+                .collect(),
+            own_orders: false,
+        });
+        assert_eq!(h.writes(), 0);
+        assert!(matches!(&h.done[..], [(93, Err(_))]), "{:?}", h.done);
+        let [error] = h.failures.as_slice() else {
+            panic!("{:?}", h.failures)
+        };
+        assert!(
+            error.message.contains("Order unseen not found"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(h.e.store().order("o1").is_some());
+    }
+}
+
+#[test]
+fn listed_named_cancel_succeeds_for_either_caller() {
     for own_orders in [false, true] {
         let mut h = H::new();
         h.command(Command::CancelOrdersWithSymbols {
-            command: 92,
+            command: 94,
             orders: vec![CancelOrderRef {
-                id: "unseen".into(),
+                id: "o1".into(),
                 symbol: "wrong-market".into(),
             }],
             own_orders,
         });
         let request = h.take("/orders");
-        assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
-        h.respond(
-            request,
-            200,
-            r#"{"canceled":[],"not_canceled":{"unseen":"Order not found or already canceled"}}"#,
-        );
-        assert!(
-            matches!(&h.done[..], [(92, Err(_))]),
-            "{own_orders}: {:?}",
-            h.done
-        );
+        assert_eq!(request.method, Method::Delete);
+        assert_eq!(request.body.as_deref(), Some(r#"["o1"]"#));
+        h.respond(request, 200, r#"{"canceled":["o1"],"not_canceled":{}}"#);
+        assert!(matches!(&h.done[..], [(94, Ok(_))]));
+        assert!(h.e.store().order("o1").is_none());
     }
+}
+
+// An algo's own rowless cancel retains the venue's unknown-order refusal.
+#[test]
+fn a_rowless_named_cancels_not_found_answer_fails_never_cancelled() {
+    let mut h = H::new();
+    h.command(Command::CancelOrdersWithSymbols {
+        command: 92,
+        orders: vec![CancelOrderRef {
+            id: "unseen".into(),
+            symbol: "wrong-market".into(),
+        }],
+        own_orders: true,
+    });
+    let request = h.take("/orders");
+    assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
+    h.respond(
+        request,
+        200,
+        r#"{"canceled":[],"not_canceled":{"unseen":"Order not found or already canceled"}}"#,
+    );
+    assert!(matches!(&h.done[..], [(92, Err(_))]), "{:?}", h.done);
 }
 
 #[test]

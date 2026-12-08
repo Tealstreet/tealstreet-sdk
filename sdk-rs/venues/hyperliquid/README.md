@@ -106,7 +106,56 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
 
+## Order stream protection evidence
+
+[WS orderUpdates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+uses `WsBasicOrder`, which omits reduce-only, order type, trigger metadata and
+attached children. REST `frontendOpenOrders` and `orderStatus` include the richer
+[order metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
+Missing stream `reduceOnly` retains an observed value instead of becoming false.
+
+Before any amend write, the fresh status read must confirm the native order type
+and reduce-only value. The outgoing amendment uses that confirmed reduce-only
+value, and final transport release refuses a later change before the first write.
+A plain limit also requires an explicit empty `children` array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
+Missing evidence, a trigger classified as a plain order, or an observed
+attached child refuses visibly before cancellation or modification. Observing a
+parent's `children` fences edits to both parent and listed legs for the session;
+later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
+Frame-fed writers cannot infer an absent entry parent from a child's own empty
+`children` list or `isPositionTpsl: false`. They refuse such protective edits
+before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping remains amendable.
+After a confirmed cancel or supported terminal miss, late linkage cannot veto
+its captured replacement. If a sent cancel's reply is lost, the SDK stops without
+sending a replacement, reports Unknown, and asks the user to check open orders.
+If linkage arrives after a confirmed cancellation or native modify, the accepted
+writes and replacement IDs remain in the result journal, while the command
+reports unconfirmed protection and explicitly asks the user to check replacement
+orders and protection. A definite replacement refusal retains its native reason
+alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
+it cannot claim native attachments were preserved. Known linked
+contracts must be edited on Hyperliquid until reconstruction can preserve them.
+
 ## Native limit amends
+
+Queue custody retains the caller's original deadline (TEALSTREET-NEXT-ENG).
+The five-second amend prerequisite budget begins once the job becomes active
+and starts its first sizing read, bounded by the remaining caller time. Waiting
+behind a prior write cannot consume that read budget. Sizing retries, mark reads
+and the final first-write claim share the captured bound; none restarts it.
+A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
+caller deadline runs out. Once a write is released, its outcome is retained and
+an uncertain send is never retried.
+
+Native amends obtain their own quote evidence when no UI book is subscribed,
+or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision
+`l2Book` read shares the original amend deadline; it adds no subscription and
+does not restart the budget. Its coin, levels, timestamp and rounded wire price
+are checked before preparation and final release. Newer stream evidence wins,
+including at equal timestamps. Failed, unreadable or expired reads leave the
+order unchanged as NotSent, with no Unknown rows or telemetry. Late replies
+cannot authorize a successor. A possible write still retains its actual outcome.
 
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
 cancel-then-replace; this is a deliberate departure. The action never carries
@@ -189,8 +238,21 @@ it. The caller's GTC intent is held only in memory, so after a reload a modified
 GTC rests as ALO with no known intent and is treated as post-only: never sent as a
 crossing modify, never switched to GTC.
 
-The check runs again when the modify is prepared, after the queue wait and sizing
-read. A GTC price that has become executable is refused `notSent` ("the market
+Mid/mark is only the existing path-selection hint. Every native modify (including
+GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
+The quote must be finite, positive, no more than five seconds old and at most one
+second ahead of calibrated venue time;
+missing or stale quotes trigger the bounded on-demand read above; if it cannot
+provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
+DEX markets. The price is rounded exactly as on the wire before comparing it with
+the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+can authorize a modify. Callers need timestamped venue book evidence; an untimed
+shared book alone remains `notSent`. Standalone spot uses its finest retained depth
+tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale
+fine quote. Raw-time command deadlines remain unchanged.
+
+The checks run again when the modify is prepared, after the queue wait and sizing
+read, and the quote check runs at the final HTTP release claim. A GTC price that has become executable is refused `notSent` ("the market
 reached its new price before it was sent"), and a retry plans cancel-then-replace;
 a post-only one gets the post-only refusal.
 
@@ -352,3 +414,8 @@ Spot (the standalone venue and spot pairs in the perp account) has no trigger or
 refuses a spot bracket, limit or market entry, as one row for the whole group: "Placing trigger
 orders is not enabled on spot trading yet." (live 2026-11-21, HYPE/USDC, nothing filled or
 resting). `BATCH` classifies it as a refusal, so the command is refused rather than unknown.
+
+Protective source capture refuses unloaded positions with "positions still loading;
+try again" before any write. Loaded positions with no matching closing-side exposure
+keep the existing "position not loaded or already closed; order unchanged" refusal.
+The frame-fed entry-linkage proof remains the earlier guard in both cases.

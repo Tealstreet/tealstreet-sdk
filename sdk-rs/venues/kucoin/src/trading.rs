@@ -197,6 +197,8 @@ impl Job {
 }
 #[derive(Default)]
 pub struct Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    metadata_refusals: bool,
     pub(crate) protective: protective::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
@@ -1084,14 +1086,44 @@ impl Kucoin {
             _ => vec![],
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn metadata_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+        error: &VenueError,
+    ) {
+        for job in self.trading.jobs.values_mut().filter(|job| {
+            job.input.is_some()
+                && !job.metadata_started.is_empty()
+                && symbol.is_none_or(|symbol| job.metadata_started.contains(symbol))
+        }) {
+            job.input = None;
+            job.steps.clear();
+            job.record(error.clone());
+        }
+        self.protective_metadata_refused(cx, symbol, error);
+        self.trading.metadata_refusals = true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_metadata_refusals(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::take(&mut self.trading.metadata_refusals) {
+            self.finish_protective_metadata_refusals(cx);
+            self.drive_trading(cx);
+        }
+    }
     fn drive_trading(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.active || self.trading.timer.is_some() {
+        if self.trading.active {
             return;
         }
         while let Some(command) = self.trading.queue.pop_front() {
             let Some(job) = self.trading.jobs.get(&command) else {
                 continue;
             };
+            if self.trading.timer.is_some() && (job.input.is_some() || !job.steps.is_empty()) {
+                self.trading.queue.push_front(command);
+                return;
+            }
             if let Some(input) = &job.input {
                 let symbols = self.metadata_symbols(cx, input);
                 let waiting: HashSet<_> = symbols

@@ -3,12 +3,31 @@
 ## Missing public subscriptions
 
 Native public WS `60018` refusals retire only an exact currently desired topic,
-bound by returned `arg` or the native `<channel> subscribe for <instId> doesn't
-exist` message. The adapter refreshes instruments once for each newly retired
-topic and excludes that topic from reconnect replay for this engine's lifetime.
-Cached market identities remain available to financial state; a refreshed
-catalogue can omit the refused instrument without deleting those cached rows.
-Private/business errors, unbound refusals and other public topics are unchanged.
+bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
+exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
+`<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
+from reconnect replay and reported once, as a warning; a repeat refusal of it
+(a reconnect race, the unsubscribe's own refusal) is not reported again.
+Retirement refreshes instruments at most once a minute; a retirement inside that
+window refreshes them when it ends rather than not at all. The newest complete
+catalogue read drops instruments OKX no longer lists, with their last ticker,
+unless the account holds a position or order in them; a partial read, or one a
+newer read superseded, only adds and updates. Partiality belongs to one catalogue
+read, so a newer read never turns an older partial one into a pruning one. A
+superseded read never cancels the newest read's re-read, and a read's product
+metadata (its `index-tickers` underlying) settles with its rows.
+
+Only a topic OKX refuses retires. A held instrument a complete catalogue omits
+keeps its store row and keeps streaming every topic OKX has not refused. A
+retired topic stays retired while its instrument stays in the store and OKX does
+not list it again, so it is never retried on each refresh. Its retired topics
+(and, for `index-tickers`, those of its underlying) are released when the
+instrument leaves the store, or when the newest catalogue lists it again after a
+complete one omitted it; either way a relisting subscribes every channel afresh.
+A topic refused while OKX lists its instrument stays retired. The retired and
+omitted sets only hold store instruments, so both are bounded by the catalogue.
+Private/business errors, unbound refusals and other public topics are unchanged,
+and stay errors.
 
 ## Historical fill fees
 
@@ -241,6 +260,12 @@ absence no longer proves that `cancel-algos` cannot take a hidden sibling.
 Ordinary cancels and leg deletion with a live sibling are unchanged.
 
 ## Entry-cancel TP/SL cascade (TEAL-19)
+
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 503 Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Unresolved and unchecked legs retain manual-check warnings
+at the deadline; confirmed sibling cleanup removes its own warning.
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.

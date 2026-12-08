@@ -1,3 +1,5 @@
+import type { StoreData } from '../generated/StoreData';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
@@ -7,6 +9,24 @@ import { PositionSide } from '../generated/PositionSide';
 import { FrameApplyError, FrameStore } from './frameStore';
 
 const frame = (bytes: number[]) => new Frame(Uint8Array.from(bytes).buffer);
+
+it('preserves legacy loaded categories while absent completeness never proves flat', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  expect(store.loaded).toEqual(Object.fromEntries(Object.keys(loaded).map((key) => [key, false])));
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.reset();
+  expect(Object.values(store.loaded).some(Boolean)).toBe(false);
+  expect(store.loaded).not.toHaveProperty('positionsComplete');
+});
 
 describe('native position notional', () => {
   const positionFrame = (notional: number | null) =>
@@ -181,7 +201,7 @@ it('refuses readiness from the exact 40-byte STATUS-only snapshot, including aft
   view.setUint16(6, 1, true);
   view.setUint16(16, 10, true);
   view.setUint32(20, 16, true);
-  view.setUint32(24, 31, true);
+  view.setUint32(24, 63, true);
   const store = new FrameStore();
   for (const recovered of [false, true]) {
     if (recovered) store.ingest(frame(fixtures.ready), { snapshot: true });
@@ -189,8 +209,109 @@ it('refuses readiness from the exact 40-byte STATUS-only snapshot, including aft
     expect(store.hasMarketIdentity).toBe(false);
     expect(store.hasTickerState).toBe(false);
     expect(store.hasAccountState).toBe(false);
-    expect(store.loaded).toEqual({ markets: false, tickers: false, balance: false, orders: false, positions: false });
+    expect(store.loaded).toEqual({
+      markets: false,
+      tickers: false,
+      balance: false,
+      orders: false,
+      positions: false,
+    });
   }
+});
+
+it('positions loaded without a completeness bit cannot prove flat, and status revokes proof', () => {
+  const store = new FrameStore();
+  store.apply(frame(fixtures.ready));
+  expect(store.loaded.positions).toBe(true);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  const loaded = { ...store.loaded, positionsComplete: true };
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: false } }));
+  expect(store.loaded.positions).toBe(true);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+});
+
+it('a sequence gap revokes published completeness until a recovery snapshot', () => {
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true, seq: 1 });
+  store.ingest(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }), { seq: 2 });
+  expect(store.loaded.positionsComplete).toBe(true);
+  expect(() => store.ingest(frame(fixtures.empty), { seq: 4 })).toThrow('sequence gap');
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  expect(store.loaded.positions).toBe(true);
+});
+
+it('a malformed source frame revokes published proof before recovery', () => {
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  const positions = store.positions;
+  expect(() => new Frame(new ArrayBuffer(1))).toThrow();
+  store.invalidateMarketIdentity();
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  expect(store.positions).toBe(positions);
+  expect(() => store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }))).toThrow(
+    'Market identity requires a snapshot',
+  );
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+});
+
+// Codex on #4068 at 435edbcd: a split route delivered a replacement POSITIONS table
+// before its STATUS, so the table briefly showed the previous population's proof.
+describe('a positions table and its completeness commit together', () => {
+  const proven = () => {
+    const store = new FrameStore();
+    store.ingest(frame(fixtures.ready), { snapshot: true });
+    store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+    expect(store.loaded.positionsComplete).toBe(true);
+    return store;
+  };
+  /** Proof after each message, and whether the replacement table was visible then. */
+  const deliver = (store: FrameStore, messages: Array<Partial<StoreData>>) =>
+    messages.map((data) => {
+      store.apply(nativeFixture(data));
+      return [data.positions !== undefined, store.loaded.positionsComplete === true] as const;
+    });
+  const replaced = (steps: ReadonlyArray<readonly [boolean, boolean]>) =>
+    steps.filter((_, index) => steps.slice(0, index + 1).some(([table]) => table)).map(([, proof]) => proof);
+
+  // Each split route's messages, in order: the table, then display/public data, then STATUS.
+  const routes = (complete: boolean, store: FrameStore) => {
+    const loaded = { ...store.loaded, positionsComplete: complete };
+    return {
+      'native size split': [{ positions: [] }, { balance: store.balance }, { loaded }],
+      'hosted readiness barrier': [{ positions: [], balance: store.balance }, { balance: store.balance }, { loaded }],
+      'senders keeping STATUS with POSITIONS': [{ balance: store.balance }, { positions: [], loaded }],
+    } satisfies Record<string, Array<Partial<StoreData>>>;
+  };
+
+  it.each(Object.keys(routes(false, new FrameStore())))(
+    'never shows an incomplete replacement table with true proof: %s',
+    (route) => {
+      const store = proven();
+      const steps = deliver(store, routes(false, store)[route as keyof ReturnType<typeof routes>]);
+      expect(replaced(steps).length).toBeGreaterThan(0);
+      expect(replaced(steps)).toEqual(replaced(steps).map(() => false));
+      expect(store.positions).toEqual([]);
+    },
+  );
+
+  it.each(Object.keys(routes(true, new FrameStore())))('a healthy table update regains proof: %s', (route) => {
+    const store = proven();
+    const steps = deliver(store, routes(true, store)[route as keyof ReturnType<typeof routes>]);
+    expect(steps.at(-1)).toEqual([expect.any(Boolean), true]);
+  });
+
+  it('keeps proof at every message when STATUS travels with its table', () => {
+    const store = proven();
+    const steps = deliver(store, routes(true, store)['senders keeping STATUS with POSITIONS']);
+    expect(steps.map(([, proof]) => proof)).toEqual([true, true]);
+  });
 });
 
 it('keeps order and position update counters monotonic through snapshot recovery and reset', () => {

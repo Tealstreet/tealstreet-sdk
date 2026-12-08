@@ -32,6 +32,12 @@ const context = (over: Partial<OemsContext> = {}): OemsContext => ({
 });
 
 describe('boundOemsContext', () => {
+  it('preserves the exact position id through bounding and JSON', () => {
+    const id = 'position-' + 'x'.repeat(400);
+    const bounded = boundOemsContext(context({ positions: [{ ...position(0), id }] }));
+    expect(JSON.parse(JSON.stringify(bounded)).positions[0].id).toBe(id);
+  });
+
   it('caps a list rather than refusing the request', () => {
     const positions = Array.from({ length: 500 }, (_, index) => position(index));
     const bounded = boundOemsContext(context({ positions }));

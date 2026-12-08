@@ -1190,7 +1190,7 @@ impl<V: Venue> Engine<V> {
                 };
                 work.armed = true;
                 work.armed_at = now;
-                self.io.core.timers.insert(timer, ());
+                self.io.core.timers.insert(timer, Default::default());
                 self.io
                     .core
                     .actions

@@ -294,7 +294,7 @@ async fn a_completed_proof_cannot_rebuild_an_actor_removed_before_attachment() {
             let Err(error) = result else {
                 panic!("proof from the removed actor must not build a replacement");
             };
-            assert_eq!(error, "Account verification expired");
+            assert_eq!(error.message(), "Account verification expired");
             assert_eq!(registry.account_count(), 0);
             assert!(f.account.delegated().is_none());
             assert!(f.account.handle.disposal_cause().is_none());
@@ -532,7 +532,10 @@ async fn cold_delegated_registration(registered_scalar: u8, refuse: bool) {
                     let Err(error) = result else {
                         panic!("a rotated registration cannot publish a cold DELEGATED provider");
                     };
-                    assert_eq!(error, "Signer registration changed during verification");
+                    assert_eq!(
+                        error.message(),
+                        "Signer registration changed during verification"
+                    );
                     assert_eq!(testing::engine_count(&registry), 0);
                     let seen = observed.lock().unwrap();
                     assert_eq!(seen.reads, 1);
@@ -562,4 +565,34 @@ async fn cold_delegated_registration_rotation_refuses_before_provider_publicatio
 #[tokio::test]
 async fn cold_delegated_matching_registration_keeps_the_original_provider() {
     cold_delegated_registration(7, false).await;
+}
+
+#[tokio::test]
+async fn registered_lookup_budget_refusal_retains_rate_limit_kind() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut f = fixture();
+            f.registry.e2e_venue = None;
+            let permit = permit(&f);
+            let budget = f.registry.venue_budget.admission("alice", "lighter", true);
+            for _ in 0..1024 {
+                let _ = budget(safe_cex_engine::request_budget::RequestClass::Read, true);
+            }
+            assert!(!budget(
+                safe_cex_engine::request_budget::RequestClass::Read,
+                true
+            ));
+            let refusal =
+                super::lighter::resolve(&f.registry, "alice", &f.init, None, None, &permit)
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(
+                refusal.error_kind,
+                Some(safe_cex_engine::ErrorKind::RateLimited)
+            );
+            assert!(refusal.transient);
+            f.account.handle.dispose();
+        })
+        .await;
 }

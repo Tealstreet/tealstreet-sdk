@@ -628,8 +628,9 @@ the page is visible is not counted as a hidden callback.
 
 ## Protection-loss telemetry
 
-`workerErrorProtectionTags` derives only `worker_error_unprotected: true` from the
-closed native `protection: 'unprotected'` fact, and `worker_error_partial: true` from
+`workerErrorProtectionTags` derives `worker_error_unprotected: true` from the
+closed native `protection: 'unprotected'` fact, `worker_error_restored: true` from
+`protection: 'restored'`, and `worker_error_partial: true` from
 non-empty `partialOrderIds`/`partialOrderCount`/`elements` (a write that partly landed,
 so the host never files it as a plain venue refusal; TEAL-288), before diagnostic Error cloning.
 BaseExchange and direct worker error reporting attach it to plain metadata;

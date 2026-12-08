@@ -537,9 +537,9 @@ impl BybitLinear {
         }
         let job = match self.plan_job(cx, &entry.command) {
             Some(Ok(job)) => job,
-            Some(Err(message)) => {
-                cx.command_error(id, message.clone());
-                let _ = cx.fail_preflight(&entry.preflight, not_sent(message));
+            Some(Err(error)) => {
+                cx.command_error(id, error.message.clone());
+                let _ = cx.fail_preflight(&entry.preflight, error);
                 return;
             }
             None => {

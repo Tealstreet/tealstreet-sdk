@@ -266,6 +266,10 @@ Relay failure, readiness, timeout and send-state diagnostics retain only URL
 origin/path; signed queries and outgoing frame bodies/headers are never copied
 into display messages or previews. Original Axios config and signed wire bytes
 remain intact for interceptors and dispatch.
+An exact tunnel allowlist refusal becomes `UnsupportedVenueRouteError`; its
+message includes only the refused URL's hostname so wrapped error reports keep
+the route context. Credentials, port, path, query and fragment stay out of that
+message; absent or invalid URLs retain the generic refusal.
 Diagnostic strings normalize percent/JSON escapes through at most four layers;
 newly exposed secrets or deeper encoding discard the whole string.
 An unquoted or structured value after a credential label, or a credential header

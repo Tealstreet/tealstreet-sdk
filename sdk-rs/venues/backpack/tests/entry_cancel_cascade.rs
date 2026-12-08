@@ -381,6 +381,9 @@ fn a_lost_leg_cancel_stays_unknown_and_names_that_leg_and_the_unchecked_one() {
             error: "connection reset",
         },
     );
+    let pending = next(&mut e);
+    assert!(is_leg_read(&pending, TAKE));
+    e.prepare_dispatch(122_001.);
     let error = finished(&idle(&mut e)).unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
@@ -651,6 +654,9 @@ fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once()
     let r = next(&mut e);
     assert!(is_cancel(&r, "101"));
     reply(&mut e, &r, 503, "unavailable");
+    let pending = next(&mut e);
+    assert!(is_leg_read(&pending, TAKE));
+    e.prepare_dispatch(122_001.);
     let error = finished(&idle(&mut e)).unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     for name in [
@@ -720,4 +726,47 @@ fn a_revealed_link_survives_a_later_unknown_cancel_in_a_plain_command() {
         "{}",
         error.message
     );
+}
+
+#[test]
+fn independent_cleanup_survives_a_503_leg_cancel() {
+    let (mut e, _) = ready_orders(&format!(
+        "[{},{},{}]",
+        entry_row(Some(ENTRY), "0"),
+        leg_row("101", STOP, "130", "TriggerPending"),
+        leg_row("102", TAKE, "150", "TriggerPending")
+    ));
+    cancel(&mut e, &["100"]);
+    let r = next(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        &cancel_reply("100", ENTRY, "Cancelled", "0"),
+    );
+    let r = next(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        &leg_row("101", STOP, "130", "TriggerPending"),
+    );
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "101"));
+    reply(&mut e, &r, 503, "unavailable");
+    let r = next(&mut e);
+    assert!(is_leg_read(&r, TAKE));
+    reply(
+        &mut e,
+        &r,
+        200,
+        &leg_row("102", TAKE, "150", "TriggerPending"),
+    );
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "102"));
+    reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
+    let error = finished(&idle(&mut e)).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("stop-loss"), "{}", error.message);
+    assert!(!error.message.contains("take-profit"), "{}", error.message);
 }

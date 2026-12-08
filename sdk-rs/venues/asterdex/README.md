@@ -104,8 +104,31 @@ still serves, and every V3 404 keep their ordinary retry. A V1 order write
 so it is a refusal carrying the same text, never Unknown and never resent; its
 V1 leverage, margin and mode writes keep their classification. Adding a V1 key
 is refused by `validateAccount` before any engine starts.
-Known signature refusals (`-1022`, or `-1000` with `Signature check failed`)
-report `Aster API key signature rejected: re-create the key (V3)`. Position-mode
+V1 signature refusals and V3 `-1022` report
+`Aster API key signature rejected: re-create the key (V3)`. V3 `-1000` with
+`Signature check failed`, `Nonce used`, or Aster's device-time refusal instead
+refreshes server time. A read re-signs once, using the existing calibrated nonce
+clock; a trading write is never retried for these responses. On mainnet, an otherwise valid account read with a nonce 120 seconds
+old or ahead returns `Signature check failed`; an order returns the explicit
+device-time refusal. Neither proves a bad key or different signed bytes
+(Sentry TEALSTREET-NEXT-EDN). A repeated refusal is typed `Rejected`, retains
+the native code/message, and asks the user to check the device clock and API
+wallet. Writes with the known signature/device-time refusal also return this
+typed error without a resend. `Nonce used` remains Unknown for writes: an earlier
+delivery may have executed, so its uncertainty fence stays in place.
+An unfinished account validation ends with that typed error; position-mode
+retries stop too. A 429/5xx or lost write never authorizes a resend.
+
+Startup and five-minute server calibration already apply to every V3 signing
+path, including background account reads. A delayed background timer or a
+clock discontinuity can precede the next periodic sample; the first nonce
+refusal now forces a new observation instead of treating the key as invalid.
+The affected user's precise clock history is unavailable. Recovery never
+lowers the engine's address-bound nonce sequence: an earlier future nonce can
+therefore remain outside the window after calibration, and the bounded retry
+then returns the same typed error rather than looping.
+
+Position-mode
 refusal is terminal for that account configuration: no retry timer is armed,
 and placement remains held because its mode is still unknown. Listen-key POST/PUT failures retain their independent socket
 recovery and do not terminate pending credential validation.
@@ -118,6 +141,12 @@ vectors pin V3 EIP-712 signatures on both networks; actual WASM fixtures exercis
 V3 vectors, keyless startup/WS, secondary custody and redacted failure paths.
 
 ## Entry-cancel TP/SL cascade (TEAL-181)
+
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 503 Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Unresolved and unchecked legs retain manual-check warnings
+at the deadline; confirmed sibling cleanup removes its own warning.
 
 Attached SL and TP are standalone reduce-only `STOP_MARKET` and
 `TAKE_PROFIT_MARKET` orders, and Aster leaves them open when their entry is

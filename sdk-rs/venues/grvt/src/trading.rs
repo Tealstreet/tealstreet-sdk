@@ -57,12 +57,17 @@ pub(crate) struct Trading {
     // A builder check finished after the queued front command started waiting on it.
     builder_checked: bool,
     standalone: HashMap<String, String>,
+    native_roots: HashMap<CommandId, (safe_cex_engine::request_context::Context, Option<String>)>,
 }
 pub struct Request {
     plan: Box<Plan>,
     step: Step,
 }
 impl Request {
+    pub(crate) fn native_root(&self) -> Option<&safe_cex_engine::request_context::Context> {
+        self.plan.root.as_ref()
+    }
+
     pub(crate) fn signing(&self) -> Option<std::sync::Arc<crate::provider::FrozenOrder>> {
         self.step.signing.clone()
     }
@@ -116,6 +121,7 @@ impl Request {
 }
 struct Plan {
     command: CommandId,
+    root: Option<safe_cex_engine::request_context::Context>,
     steps: VecDeque<Step>,
     created: Vec<String>,
     affected: Vec<String>,
@@ -123,6 +129,7 @@ struct Plan {
     protection: Option<protection::Edit>,
     scope: Option<CancelScope>,
     cancel_attempts: Vec<String>,
+    previous_cancel_status: Option<OrderStatus>,
     /// A write step took effect, so a later refusal cannot mean nothing happened.
     effective: bool,
     create_report: Option<CreateReport>,
@@ -137,6 +144,7 @@ impl Plan {
     fn new(command: CommandId) -> Self {
         Self {
             command,
+            root: None,
             steps: VecDeque::new(),
             created: vec![],
             affected: vec![],
@@ -144,6 +152,7 @@ impl Plan {
             protection: None,
             scope: None,
             cancel_attempts: vec![],
+            previous_cancel_status: None,
             effective: false,
             create_report: None,
             cascade: None,
@@ -894,8 +903,8 @@ impl Grvt {
                     "GRVT builder authorization could not be checked ({}); retry the order",
                     self.account
                         .builder_error
-                        .as_deref()
-                        .unwrap_or("check pending")
+                        .as_ref()
+                        .map_or("check pending", |error| error.message.as_str())
                 )
                 .into());
             }
@@ -1486,16 +1495,55 @@ impl Grvt {
             }
             _ => {}
         }
-        if !self.awaits_builder(&command)
-            && let Err(error) = self.trade_plan(cx, command.clone())
-        {
-            cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
-            return true;
+        let queued_note = if !self.awaits_builder(&command) {
+            match self.trade_plan(cx, command.clone()) {
+                Ok(plan) => plan.cascade.as_ref().map(|cascade| cascade.queued_note()),
+                Err(error) => {
+                    cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
+        if matches!(command, Command::CancelOrders { .. }) && queued_note.is_some() {
+            let root = match cx.admit_native_independent_writes(120, 120_000) {
+                Ok(root) => root,
+                Err(_) => return true,
+            };
+            self.trading.native_roots.insert(id, (root, queued_note));
         }
         self.trading.queue.push_back(command);
         self.trade_next(cx);
         true
     }
+    pub(crate) fn expire_native_cleanup(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return;
+        };
+        if let Some(pending) = self.take_waiting_trade(id) {
+            let Job::Trade(request) = pending.job else {
+                unreachable!()
+            };
+            self.trade_finish(cx, *request.plan, Some(error));
+        } else if let Some((root, note)) = self.trading.native_roots.remove(&id) {
+            self.trading
+                .queue
+                .retain(|command| command_id(command) != Some(id));
+            let mut error = error;
+            if let Some(note) = note {
+                error.message = format!("{}. {note}", error.message);
+                error.presents = true;
+            }
+            let _ = cx.fail_context(&root, error);
+        }
+    }
+
     fn awaits_builder(&self, command: &Command) -> bool {
         matches!(
             command,
@@ -1525,8 +1573,31 @@ impl Grvt {
             return;
         };
         let id = command_id(&command).unwrap();
-        match self.trade_plan(cx, command) {
-            Ok(plan) => {
+        if let Some((root, _)) = self.trading.native_roots.get(&id)
+            && cx.validate_native_independent_writes(root).is_err()
+        {
+            let owner = root.owner();
+            self.expire_native_cleanup(
+                cx,
+                owner,
+                VenueError::new("GRVT cancellation cleanup reached its deadline")
+                    .kind(ErrorKind::Timeout),
+            );
+            self.trade_next(cx);
+            return;
+        }
+        let plan = if self.awaits_builder(&command)
+            && let Some(error) = &self.account.builder_error
+            && error.kind == Some(ErrorKind::RateLimited)
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            Err(error.clone())
+        } else {
+            self.trade_plan(cx, command)
+        };
+        match plan {
+            Ok(mut plan) => {
+                plan.root = self.trading.native_roots.remove(&id).map(|(root, _)| root);
                 self.trading.busy = true;
                 self.account.orders_revision += 1;
                 self.account
@@ -1534,12 +1605,32 @@ impl Grvt {
                 self.trade_step(cx, plan);
             }
             Err(error) => {
-                cx.fail(id, not_sent(error).kind(ErrorKind::InvalidInput));
+                let mut error = not_sent(error);
+                error.kind = error.kind.or(Some(ErrorKind::InvalidInput));
+                if let Some((root, _)) = self.trading.native_roots.remove(&id) {
+                    let _ = cx.fail_context(&root, error);
+                } else {
+                    Self::command_failed(cx, id, error);
+                }
                 self.trade_next(cx);
             }
         }
     }
     fn trade_step(&mut self, cx: &mut Cx<'_, Pending>, mut plan: Plan) {
+        if !plan.steps.is_empty()
+            && let Some(root) = &plan.root
+            && let Err(error) = cx.validate_native_independent_writes(root)
+        {
+            self.trade_finish(
+                cx,
+                plan,
+                Some(
+                    VenueError::new(format!("GRVT cancellation cleanup stopped: {error:?}"))
+                        .kind(ErrorKind::Timeout),
+                ),
+            );
+            return;
+        }
         let Some(mut step) = plan.steps.pop_front() else {
             self.trade_finish(cx, plan, None);
             return;
@@ -1566,6 +1657,10 @@ impl Grvt {
             read.executions = self.account.execution_revision;
             read.evidence = self.account.cancellation_evidence();
         }
+        plan.previous_cancel_status = match &step.effect {
+            Effect::CancelExact(target) => cx.store.order(&target.id).map(|order| order.status),
+            _ => None,
+        };
         match &step.effect {
             Effect::CancelExact(target) => {
                 plan.cancel_attempts.push(target.id.clone());
@@ -1755,12 +1850,25 @@ impl Grvt {
                     let event = crate::unknown_telemetry::native(plan.command, &plan.created);
                     cx.event(event.level, event.code, event.message, event.fields);
                 }
-                cx.fail(plan.command, error);
+                if let Some(root) = &plan.root {
+                    let _ = cx.fail_context(root, error);
+                } else {
+                    cx.fail(plan.command, error);
+                }
             }
-            None => cx.done(
-                plan.command,
-                serde_json::to_string(&plan.created).expect("GRVT result IDs"),
-            ),
+            None => {
+                if let Some(root) = &plan.root {
+                    let _ = cx.done_context(
+                        root,
+                        serde_json::to_string(&plan.created).expect("GRVT result IDs"),
+                    );
+                } else {
+                    cx.done(
+                        plan.command,
+                        serde_json::to_string(&plan.created).expect("GRVT result IDs"),
+                    );
+                }
+            }
         }
         self.refresh_orders(cx);
         self.refresh_positions(cx);
@@ -1799,6 +1907,39 @@ impl Grvt {
             return;
         }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
+    }
+    pub(crate) fn trade_preparation_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut request: Request,
+        mut error: VenueError,
+    ) {
+        let outcome = error.outcome.unwrap_or(Outcome::NotSent);
+        if outcome == Outcome::NotSent
+            && let Effect::Place(order) = &request.step.effect
+            && cx
+                .store
+                .order(&order.id)
+                .is_some_and(|current| current.status == OrderStatus::Creating)
+        {
+            cx.store.remove_orders(&[&order.id]);
+        }
+        if outcome == Outcome::NotSent
+            && let Effect::CancelExact(target) = &request.step.effect
+        {
+            request.plan.cancel_attempts.retain(|id| id != &target.id);
+            if let Some(status) = request.plan.previous_cancel_status {
+                cx.store.update_order(&target.id, |order| {
+                    if order.status == OrderStatus::Canceling {
+                        order.status = status;
+                    }
+                });
+            }
+        }
+        if let Effect::Book(check) = &request.step.effect {
+            error.message = check.unreadable().message;
+        }
+        self.trade_failed_error(cx, request, error, outcome);
     }
     fn trade_failed_error(
         &mut self,

@@ -55,6 +55,11 @@ fingerprints; it adds no production credential holder or crypto primitive.
 
 # Dispatched write rate limits
 
+Native host request allowances refuse legacy reads before HTTP handoff. Keep
+their typed rate limit and not-sent facts through candle/history completion;
+do not turn a refused readback into a transport retry. A prior setting write
+still leaves an unconfirmed readback unknown. Queued jobs name their own intent.
+
 HTTP 429 or WOO code `-1003` after a dispatched write is `RateLimited` with an
 `Unknown` outcome, never proof of refusal or permission to resend. HTTP 429 takes
 precedence over body codes; read retries and pre-send `NotSent` remain separate.

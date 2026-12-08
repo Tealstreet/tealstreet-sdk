@@ -10,6 +10,9 @@ pub(crate) struct OrderLocks {
     /// whole Command is cloned.
     waiting: Vec<(CommandId, String, bool, Option<u64>)>,
     uncertain: HashMap<String, u64>,
+    /// Exclusive Unknown seals, used only by authoritative single-order proofs.
+    #[cfg(feature = "order-command-proofs")]
+    uncertain_commands: Vec<(u64, CommandId)>,
     epoch: u64,
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
@@ -257,7 +260,22 @@ impl OrderLocks {
         let index = self.marks.iter().position(|(id, _)| *id == command)?;
         let (_, symbols) = self.marks.swap_remove(index);
         unknown.then(|| {
+            #[cfg(feature = "order-command-proofs")]
+            let exclusive = symbols.as_ref().is_some_and(|symbols| {
+                !symbols.is_empty()
+                    && symbols
+                        .iter()
+                        .all(|symbol| !self.uncertain.contains_key(symbol))
+            });
             self.fence(symbols.as_deref());
+            #[cfg(feature = "order-command-proofs")]
+            {
+                self.uncertain_commands
+                    .retain(|(epoch, _)| self.uncertain.values().any(|held| held == epoch));
+                if exclusive {
+                    self.uncertain_commands.push((self.epoch, command));
+                }
+            }
             symbols
         })
     }
@@ -527,6 +545,19 @@ impl OrderLocks {
         }
     }
 
+    /// A fresh single-order read proves this command, never a coalesced fence.
+    #[cfg(feature = "order-command-proofs")]
+    pub fn reconciled_command(&mut self, command: CommandId, symbol: &str, token: u64) {
+        if !symbol.is_empty()
+            && token != u64::MAX
+            && self.uncertain.get(symbol).is_some_and(|epoch| {
+                *epoch <= token && self.uncertain_commands.contains(&(*epoch, command))
+            })
+        {
+            self.uncertain.remove(symbol);
+        }
+    }
+
     /// Defer the reconcile read of an absent-order answer to this command's
     /// finish while its placing scope is held (a read now could not clear the
     /// fence). False when the command holds no placing scope.
@@ -688,6 +719,110 @@ impl OrderLocks {
         } else {
             self.uncertain.retain(|_, epoch| *epoch > token);
         }
+    }
+}
+
+#[cfg(all(test, feature = "order-command-proofs"))]
+mod command_proof_tests {
+    use super::*;
+
+    fn admit_amend(locks: &mut OrderLocks, command: CommandId, symbol: &str) {
+        locks
+            .admit_unscoped(
+                &Command::AmendOrderWithSymbol {
+                    command,
+                    id: command.to_string(),
+                    symbol: symbol.into(),
+                    price: Some(1.),
+                    amount: None,
+                },
+                &Store::default(),
+                false,
+                false,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_single_order_proof_lifts_only_its_exclusive_command_fence() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        admit_amend(&mut locks, 1, "BTCUSDT");
+        admit_amend(&mut locks, 2, "ETHUSDT");
+        locks.settle_mark(1, true);
+        locks.settle_mark(2, true);
+        locks.reconciled_command(1, "BTCUSDT", 0);
+        locks.reconciled_command(2, "BTCUSDT", locks.token());
+        assert!(locks.uncertain("BTCUSDT"));
+        locks.reconciled_command(1, "BTCUSDT", locks.token());
+        assert!(!locks.uncertain("BTCUSDT"));
+        assert!(locks.uncertain("ETHUSDT"));
+        admit_amend(&mut locks, 3, "BTCUSDT");
+    }
+
+    #[test]
+    fn single_order_proofs_cannot_clear_coalesced_or_unattributed_fences() {
+        for other in 0..3 {
+            let mut locks = OrderLocks::fencing_placements(true);
+            admit_amend(&mut locks, 1, "BTCUSDT");
+            if other == 0 {
+                admit_amend(&mut locks, 2, "BTCUSDT");
+                locks.settle_mark(2, true);
+            } else if other == 1 {
+                locks.fence(Some(&["BTCUSDT".into()]));
+            }
+            locks.settle_mark(1, true);
+            if other == 2 {
+                locks.fence(Some(&["BTCUSDT".into()]));
+            }
+            locks.reconciled_command(1, "BTCUSDT", locks.token());
+            locks.reconciled_command(2, "BTCUSDT", locks.token());
+            assert!(locks.uncertain("BTCUSDT"), "{other}");
+            locks.reconciled(Some("BTCUSDT"), locks.token());
+            assert!(!locks.uncertain("BTCUSDT"), "full census still lifts");
+        }
+    }
+
+    #[test]
+    fn a_single_order_proof_never_clears_an_account_fence() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        admit_amend(&mut locks, 1, "BTCUSDT");
+        locks.settle_mark(1, true);
+        locks.fence(None);
+        locks.reconciled_command(1, "BTCUSDT", locks.token());
+        locks.reconciled_command(1, "", locks.token());
+        assert!(locks.uncertain("BTCUSDT"));
+        assert!(locks.uncertain("ETHUSDT"));
+    }
+
+    #[test]
+    fn command_reuse_and_epoch_exhaustion_cannot_reuse_an_old_proof() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        admit_amend(&mut locks, 1, "BTCUSDT");
+        locks.settle_mark(1, true);
+        let old_read = locks.token();
+        locks.reconciled(Some("BTCUSDT"), old_read);
+        admit_amend(&mut locks, 1, "BTCUSDT");
+        locks.settle_mark(1, true);
+        locks.reconciled_command(1, "BTCUSDT", old_read);
+        assert!(locks.uncertain("BTCUSDT"));
+        locks.reconciled_command(1, "BTCUSDT", locks.token());
+        assert!(!locks.uncertain("BTCUSDT"));
+        admit_amend(&mut locks, 1, "BTCUSDT");
+        locks.epoch = u64::MAX - 1;
+        locks.settle_mark(1, true);
+        locks.reconciled_command(1, "BTCUSDT", locks.token());
+        assert!(locks.uncertain("BTCUSDT"));
+    }
+
+    #[test]
+    fn duplicate_symbols_in_one_command_keep_exclusive_attribution() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        locks
+            .marks
+            .push((1, Some(vec!["BTCUSDT".into(), "BTCUSDT".into()])));
+        locks.settle_mark(1, true);
+        locks.reconciled_command(1, "BTCUSDT", locks.token());
+        assert!(!locks.uncertain("BTCUSDT"));
     }
 }
 

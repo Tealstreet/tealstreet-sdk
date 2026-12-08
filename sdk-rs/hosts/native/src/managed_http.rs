@@ -58,6 +58,20 @@ impl Requests {
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
+    pub(super) fn execute_legacy_http(
+        &mut self,
+        request: safe_cex_engine::HttpRequest,
+        deadline: Option<f64>,
+    ) {
+        let class = self
+            .engine
+            .legacy_http_budget_class(request.id, &request.url);
+        let startup =
+            self.engine.private_startup_pending() || !self.engine.store().loaded().markets;
+        self.transport
+            .request_account(request, deadline, class, startup, self.events.clone());
+    }
+
     pub(super) fn execute_websocket_write(
         &mut self,
         binding: safe_cex_engine::WebSocketWriteBinding,
@@ -92,16 +106,21 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 .is_ok();
         });
         if binding.is_some() {
-            self.engine.http_preparation_failed(
-                (self.clock)(),
-                preparation,
-                Error::Revoked,
-                VenueError::new("WebSocket writer is not ready; no frame sent"),
-            );
+            let error = if matches!(result, Err(WebSocketWriteError::BudgetRefused)) {
+                VenueError::new(crate::transport::REQUEST_BUDGET_MESSAGE)
+                    .kind(safe_cex_engine::ErrorKind::RateLimited)
+            } else {
+                VenueError::new("WebSocket writer is not ready; no frame sent")
+            };
+            self.engine
+                .http_preparation_failed((self.clock)(), preparation, Error::Revoked, error);
         } else if released && let Err(error) = result {
             let message = match error {
                 WebSocketWriteError::NotReady => {
                     "WebSocket writer refused the claimed frame".into()
+                }
+                WebSocketWriteError::BudgetRefused => {
+                    crate::transport::REQUEST_BUDGET_MESSAGE.into()
                 }
                 WebSocketWriteError::Send(message) => message,
             };
@@ -138,9 +157,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     .engine
                     .http_request_class(preparation)
                     .expect("live preparation has a class");
-                let future = self
-                    .transport
-                    .prepare_http_classified(request, intent, request_class);
+                let future = self.transport.prepare_http_account(
+                    request,
+                    intent,
+                    request_class,
+                    self.engine.private_startup_pending() || !self.engine.store().loaded().markets,
+                    self.engine.http_request_write_owned(preparation),
+                );
                 let events = self.events.clone();
                 let task = tokio::spawn(async move {
                     let result = tokio::select! {
@@ -284,6 +307,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
         let (reason, kind) = match error {
             HttpPrepareError::Expired | HttpPrepareError::ExpiredWithBudget(_) => {
                 (Error::TimedOut, safe_cex_engine::ErrorKind::Timeout)
+            }
+            HttpPrepareError::BudgetRefused => {
+                (Error::Invalid, safe_cex_engine::ErrorKind::RateLimited)
             }
             HttpPrepareError::Unsupported => {
                 (Error::Invalid, safe_cex_engine::ErrorKind::Unsupported)

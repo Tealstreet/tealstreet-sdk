@@ -624,6 +624,39 @@ fn holdings_on_unloaded_markets_are_logged_once_per_asset() {
     );
     assert!(h.e.store().positions().is_empty());
 }
+/// Claude on #4068 at 435edbcd: the catalogue loads only open markets, so every
+/// account holding an old resolved share could never prove its positions complete.
+#[test]
+fn resolved_holdings_on_unloaded_markets_do_not_withhold_completeness() {
+    for (redeemable, complete) in [(true, true), (false, false)] {
+        let mut h = H::new();
+        h.initial();
+        assert!(h.e.store().positions_complete());
+        h.poll();
+        h.response(
+            "/balance-allowance",
+            200,
+            r#"{"balance":"1","allowances":{}}"#,
+        );
+        h.response("/data/orders", 200, r#"{"data":[],"next_cursor":"LTE="}"#);
+        let live = &POSITIONS[1..POSITIONS.len() - 1];
+        h.response(
+            "/positions",
+            200,
+            &format!(
+                r#"[{live},{{"asset":"77","slug":"resolved-last-month","size":3,"avgPrice":0.5,"curPrice":0,"redeemable":{redeemable}}}]"#
+            ),
+        );
+        let store = h.e.store();
+        assert!(store.loaded().positions, "{redeemable}");
+        assert_eq!(store.positions().len(), 1, "{redeemable}");
+        assert_eq!(
+            store.positions_complete(),
+            complete,
+            "redeemable={redeemable}"
+        );
+    }
+}
 #[test]
 fn cursor_orders_commit_atomically_and_cycles_fail_closed() {
     let mut h = H::new();

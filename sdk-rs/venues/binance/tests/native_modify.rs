@@ -317,6 +317,7 @@ fn an_unreadable_or_foreign_200_is_unknown_and_never_resent() {
             amend(&mut h, 91, Some(price), None);
             let modify = take_modify(&mut h, variant);
             h.reply(modify.id, 200, "", &body);
+            assert_eq!(h.take(path(variant)).method, Method::Get);
             assert!(
                 h.only_reconcile_reads(),
                 "{variant:?} {body}: {:?}",
@@ -350,6 +351,7 @@ fn no_answer_a_408_or_a_5xx_is_unknown_and_never_resent() {
                 }),
                 Some(status) => h.reply(modify.id, status, "", "<html>gateway</html>"),
             }
+            assert_eq!(h.take(path(variant)).method, Method::Get);
             assert!(
                 h.only_reconcile_reads(),
                 "{variant:?} {status:?}: {:?}",
@@ -363,6 +365,276 @@ fn no_answer_a_408_or_a_5xx_is_unknown_and_never_resent() {
             );
             assert!(!error.message.contains("not changed"), "{}", error.message);
             assert_eq!(row(&h).status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
+fn a_lost_modify_reply_gets_one_read_only_confirmation() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        let price = base(variant) + 1.0;
+        amend(&mut h, 91, Some(price), Some(8.0));
+        let modify = take_modify(&mut h, variant);
+        h.event(Event::HttpFailed {
+            request: modify.id,
+            error: "HTTP transport request failed (cause: disconnect)",
+        });
+        assert_eq!(failure(&h, 91).outcome, Some(Outcome::Unknown));
+        let query = h.take(path(variant));
+        assert_eq!(query.method, Method::Get);
+        assert_eq!(param(&query.url, "orderId"), Some("12"));
+        assert_eq!(param(&query.url, "symbol"), Some(symbol(variant)));
+        h.reply(
+            query.id,
+            200,
+            "",
+            &answer(variant, 12, "PARTIALLY_FILLED", price, "8", "3"),
+        );
+        assert_eq!(row(&h).price, price);
+        assert_eq!(row(&h).amount, 8.0);
+        assert_eq!(row(&h).filled, 3.0);
+        let event = h
+            .events
+            .iter()
+            .find(|e| e.code == "order.amend_reconciled")
+            .unwrap();
+        assert!(event.fields.contains(&("command", 91u32.into())));
+        assert!(event.fields.contains(&("outcome", "applied".into())));
+        assert!(writes(&h).is_empty());
+        // A later state confirmation never rewrites or duplicates the command terminal.
+        assert_eq!(failure(&h, 91).outcome, Some(Outcome::Unknown));
+        assert_eq!(
+            h.command_notices.iter().filter(|(id, _)| *id == 91).count(),
+            1
+        );
+        amend(&mut h, 92, Some(price + 1.0), Some(8.0));
+        let next = take_modify(&mut h, variant);
+        assert_eq!(next.method, Method::Put, "{variant:?}");
+    }
+}
+
+fn uncertain_modify(variant: Variant, status: Option<u16>) -> Harness {
+    let mut h = ready(variant);
+    amend(&mut h, 91, Some(base(variant) + 1.0), Some(8.0));
+    let modify = take_modify(&mut h, variant);
+    match status {
+        Some(status) => h.reply(modify.id, status, "", "gateway failure"),
+        None => h.event(Event::HttpFailed {
+            request: modify.id,
+            error: "disconnect",
+        }),
+    }
+    assert_eq!(failure(&h, 91).outcome, Some(Outcome::Unknown));
+    h
+}
+
+fn reconciled(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
+    h.events
+        .iter()
+        .filter(|event| event.code == "order.amend_reconciled")
+        .collect()
+}
+
+#[test]
+fn an_engine_sealed_5xx_also_gets_a_single_order_query() {
+    for variant in BOTH {
+        let mut h = uncertain_modify(variant, Some(503));
+        let query = h.take(path(variant));
+        assert_eq!(query.method, Method::Get);
+        h.reply(
+            query.id,
+            200,
+            "",
+            &answer(variant, 12, "FILLED", base(variant) + 1.0, "8", "8"),
+        );
+        assert_eq!(row(&h).status, OrderStatus::Closed);
+        assert_eq!(reconciled(&h).len(), 1);
+        assert!(
+            reconciled(&h)[0]
+                .fields
+                .contains(&("outcome", "applied".into()))
+        );
+        assert!(writes(&h).is_empty());
+    }
+}
+
+#[test]
+fn inconclusive_readbacks_keep_unknown_and_never_retry() {
+    for variant in BOTH {
+        let price = base(variant) + 1.0;
+        for (status, body) in [
+            (200, answer(variant, 12, "NEW", base(variant), "7", "2")),
+            (200, answer(variant, 12, "NEW", price, "7", "2")),
+            (200, answer(variant, 99, "NEW", price, "8", "2")),
+            (
+                200,
+                answer(variant, 12, "NEW", price, "8", "2").replace(symbol(variant), "ETHUSDT"),
+            ),
+            (200, answer(variant, 12, "CANCELED", price, "8", "2")),
+            (200, answer(variant, 12, "WEIRD", price, "8", "2")),
+            (200, answer(variant, 12, "NEW", price, "8", "9")),
+            (200, "not json".into()),
+            (
+                200,
+                format!("[{}]", answer(variant, 12, "NEW", price, "8", "2")),
+            ),
+            (
+                200,
+                answer(variant, 12, "NEW", price, "8", "2")
+                    .replace("\"origQty\":", "\"origQty\":\"8\",\"origQty\":"),
+            ),
+            (
+                200,
+                answer(variant, 12, "NEW", price, "8", "2").replace("{", "{\"code\":-1000,"),
+            ),
+            (429, answer(variant, 12, "NEW", price, "8", "2")),
+            (503, answer(variant, 12, "NEW", price, "8", "2")),
+            (
+                400,
+                r#"{"code":-2013,"msg":"Order does not exist."}"#.into(),
+            ),
+        ] {
+            let mut h = uncertain_modify(variant, None);
+            let query = h.take(path(variant));
+            h.reply(query.id, status, "", &body);
+            assert_eq!(row(&h).price, base(variant), "{variant:?} {status} {body}");
+            assert_eq!(row(&h).amount, 7.0);
+            assert_eq!(reconciled(&h).len(), 1);
+            assert!(
+                reconciled(&h)[0]
+                    .fields
+                    .contains(&("outcome", "unknown".into()))
+            );
+            assert!(!h.requests.iter().any(|request| {
+                request
+                    .url
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .ends_with(path(variant))
+            }));
+            assert!(writes(&h).is_empty());
+            amend(&mut h, 92, Some(price + 1.0), Some(8.0));
+            assert_eq!(failure(&h, 92).outcome, Some(Outcome::NotSent));
+            assert!(failure(&h, 92).message.contains("An earlier order"));
+            assert!(writes(&h).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_failed_or_expired_confirmation_read_keeps_unknown() {
+    for variant in BOTH {
+        for timeout in [false, true] {
+            let mut h = uncertain_modify(variant, None);
+            let query = h.take(path(variant));
+            if timeout {
+                h.advance(20_001.0);
+            } else {
+                h.event(Event::HttpFailed {
+                    request: query.id,
+                    error: "disconnect",
+                });
+            }
+            assert_eq!(reconciled(&h).len(), 1, "{variant:?} timeout={timeout}");
+            assert!(
+                reconciled(&h)[0]
+                    .fields
+                    .contains(&("outcome", "unknown".into()))
+            );
+            assert_eq!(failure(&h, 91).outcome, Some(Outcome::Unknown));
+            assert!(writes(&h).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_modify_refused_before_send_needs_no_reconciliation() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    use safe_cex_engine::{Action, ErrorKind, VenueError};
+    for variant in BOTH {
+        let mut h = ready(variant);
+        h.engine.handle(
+            h.now,
+            Event::Command(Command::AmendOrder {
+                command: 91,
+                id: "12".into(),
+                price: Some(base(variant) + 1.0),
+                amount: None,
+            }),
+        );
+        let token = h
+            .engine
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    HttpAction::Prepare { preparation, .. } => Some(preparation),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        h.engine.http_preparation_failed(
+            h.now,
+            token,
+            Error::State,
+            VenueError::new("tunnel unavailable before send").kind(ErrorKind::Network),
+        );
+        h.collect();
+        assert_eq!(failure(&h, 91).outcome, Some(Outcome::NotSent));
+        assert!(h.requests.is_empty());
+        assert!(reconciled(&h).is_empty());
+    }
+}
+
+#[test]
+fn a_confirmation_cannot_overwrite_a_newer_stream_update_or_later_command() {
+    for variant in BOTH {
+        for later_command in [false, true] {
+            let mut h = uncertain_modify(variant, None);
+            let query = h.take(path(variant));
+            let newer_price = base(variant) + 2.0;
+            if later_command {
+                let open_orders = path(variant).replace("/order", "/openOrders");
+                h.respond(
+                    &open_orders,
+                    200,
+                    &format!(
+                        "[{}]",
+                        answer(variant, 12, "PARTIALLY_FILLED", base(variant), "7", "2")
+                    ),
+                );
+                h.respond(
+                    &path(variant).replace("/order", "/openAlgoOrders"),
+                    200,
+                    "[]",
+                );
+                amend(&mut h, 92, Some(newer_price), None);
+                take_modify(&mut h, variant);
+            } else {
+                let private = if variant == Variant::CoinM {
+                    "/ws/coin-key"
+                } else {
+                    "/private/ws"
+                };
+                h.message(private, &format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"{}","c":"maker","S":"BUY","o":"LIMIT","ot":"LIMIT","f":"GTC","q":"9","p":"{newer_price}","x":"AMENDMENT","X":"PARTIALLY_FILLED","i":12,"l":"0","z":"3","L":"0","t":0}}}}"#, symbol(variant)));
+                assert_eq!(row(&h).price, newer_price);
+            }
+            h.reply(
+                query.id,
+                200,
+                "",
+                &answer(variant, 12, "NEW", base(variant) + 1.0, "8", "2"),
+            );
+            assert_ne!(row(&h).price, base(variant) + 1.0);
+            assert_eq!(reconciled(&h).len(), 1);
+            assert!(
+                reconciled(&h)[0]
+                    .fields
+                    .contains(&("outcome", "unknown".into()))
+            );
+            assert_eq!(failure(&h, 91).outcome, Some(Outcome::Unknown));
         }
     }
 }
@@ -683,6 +955,7 @@ fn a_rate_limited_answer_never_counts_as_nothing_to_change() {
                 same_order_code(variant)
             ),
         );
+        assert_eq!(h.take(path(variant)).method, Method::Get);
         assert!(h.only_reconcile_reads(), "{variant:?}: {:?}", h.paths());
         assert_eq!(
             failure(&h, 91).outcome,
