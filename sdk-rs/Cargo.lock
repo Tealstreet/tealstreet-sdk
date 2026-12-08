@@ -4099,6 +4099,7 @@ dependencies = [
 name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
+ "ryu-js",
  "safe-cex-position-math",
  "serde",
  "serde_json",
@@ -4229,7 +4230,7 @@ dependencies = [
 name = "safe-cex-scxf-native"
 version = "0.1.0"
 dependencies = [
- "ryu-js",
+ "safe-cex-engine",
 ]
 
 [[package]]

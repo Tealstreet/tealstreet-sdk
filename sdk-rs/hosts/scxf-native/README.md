@@ -1,8 +1,12 @@
 # safe-cex-scxf-native
 
-Decodes an SCXF frame's native-store sections (26 to 33: socket health, active
-chasers and TWAPs, orders risk, displayed positions and margin, balance info,
-managed orders) into JSON text, for app hosts whose JSON parser is native.
+A C ABI over `safe_cex_engine::store_frame_json`, which decodes an SCXF frame's
+native UI sections (26 to 33: socket health, active chasers and TWAPs, orders
+risk, displayed positions and margin, balance info, managed orders) into JSON
+text, for app hosts whose JSON parser is native. The decoder sits beside the
+sections' encoder (`engine/src/store_frame_wire.rs`) and round-trips it. The
+engine's frame-fed ingest (`engine/src/ingest.rs`) skips these sections, so
+nothing else in Rust reads them.
 
 The mobile app (tealstreet-mobile `modules/scxf-native`) links the static library
 and calls it over JSI. On Hermes, `JSON.parse` of this text replaces the

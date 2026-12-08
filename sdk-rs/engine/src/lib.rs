@@ -118,6 +118,8 @@ pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 pub use engine::{AddressSetupCleanup, AddressSetupProgress, SetupHostSupport};
 pub use engine::{AddressSetupSlots, SetupRetirement};
 
+/// Those sections decoded to JSON text for native app hosts.
+pub mod store_frame_json;
 /// Native UI sections of the account frame.
 pub mod store_frame_wire;
 
