@@ -136,16 +136,157 @@ let utf8 = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
 let nativeText;
 // Hermes uses a JS TextDecoder polyfill; short ASCII identities need no byte stream.
 const SHORT_TEXT_LIMIT = 128;
+// Ids and keys repeat frame after frame (TEAL-391), so short text decodes once and is
+// reused only when its exact encoded bytes match. Each cache is bounded and, when
+// full, starts over; a hash collision is a miss that decodes normally.
+const TEXT_CACHE_LIMIT = 4096;
+const hasOwn = Object.prototype.hasOwnProperty;
+class TextCache {
+  constructor() {
+    this.entries = new Map();
+  }
+
+  find(hash, bytes, start, end) {
+    const entry = this.entries.get(hash);
+    if (entry === undefined) return undefined;
+    const known = entry.bytes;
+    if (known.length !== end - start) return undefined;
+    // Two bytes per step halves Hermes's loop overhead; an odd tail is checked alone.
+    let i = 0, j = start;
+    for (; j + 1 < end; i += 2, j += 2) if (known[i] !== bytes[j] || known[i + 1] !== bytes[j + 1]) return undefined;
+    if (j < end && known[i] !== bytes[j]) return undefined;
+    return entry.text;
+  }
+
+  remember(hash, bytes, start, end, text) {
+    if (this.entries.size >= TEXT_CACHE_LIMIT) this.entries.clear();
+    this.entries.set(hash, { bytes: bytes.slice(start, end), text });
+  }
+}
+const asciiTexts = new TextCache();
+const utf16Texts = new TextCache();
+/** UTF-8 bytes that are short ASCII, which is also valid under a fatal decoder. */
 const shortAsciiText = (bytes, start, end) => {
   if (end - start > SHORT_TEXT_LIMIT) return undefined;
-  let text = '';
+  let hash = end - start;
   for (let i = start; i < end; i++) {
     const code = bytes[i];
     if (code > 127) return undefined;
-    text += String.fromCharCode(code);
+    hash = (hash * 31 + code) | 0;
   }
+  const known = asciiTexts.find(hash, bytes, start, end);
+  if (known !== undefined) return known;
+  let text = '';
+  for (let i = start; i < end; i++) text += String.fromCharCode(bytes[i]);
+  asciiTexts.remember(hash, bytes, start, end, text);
   return text;
 };
+/** Little-endian UTF-16 code units, preserving lone surrogates. */
+const utf16Text = (bytes, start, units) => {
+  const end = start + units * 2;
+  if (units <= SHORT_TEXT_LIMIT) {
+    // Low bytes only: half the loop, and find() still compares every byte.
+    let hash = units;
+    for (let i = start; i < end; i += 2) hash = (hash * 31 + bytes[i]) | 0;
+    const known = utf16Texts.find(hash, bytes, start, end);
+    if (known !== undefined) return known;
+    let text = '';
+    for (let i = start; i < end; i += 2) text += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    utf16Texts.remember(hash, bytes, start, end, text);
+    return text;
+  }
+  // Bounded calls also support large retained venue info on Hermes.
+  let out = '';
+  for (let i = 0; i < units; i += 4096) {
+    const chunk = [];
+    for (let j = i; j < Math.min(i + 4096, units); j++) chunk.push(bytes[start + j * 2] | (bytes[start + j * 2 + 1] << 8));
+    out += String.fromCharCode(...chunk);
+  }
+  return out;
+};
+
+/** The tagged native-store value grammar, read without per-call closures. */
+class NativeReader {
+  constructor(frame, at, end, utf8Text) {
+    this.buffer = frame.buffer;
+    this.bytes = frame.bytes;
+    this.view = frame.view;
+    this.at = at;
+    this.end = end;
+    this.utf8Text = utf8Text;
+  }
+
+  text() {
+    const { bytes, end } = this;
+    let at = this.at;
+    if (at + 4 > end) throw new Error('truncated native store value');
+    const n = this.view.getUint32(at, true);
+    at += 4;
+    if (this.utf8Text) {
+      if (at + n > end) throw new Error('truncated native store value');
+      this.at = at + n;
+      return shortAsciiText(bytes, at, at + n) ??
+        (nativeText ??= new TextDecoder('utf-8', { fatal: true })).decode(new Uint8Array(this.buffer, at, n));
+    }
+    if (at + n * 2 > end) throw new Error('truncated native store value');
+    this.at = at + n * 2;
+    return utf16Text(bytes, at, n);
+  }
+
+  value(depth) {
+    if (depth > 128) throw new Error('native store nesting limit');
+    const { end } = this;
+    let at = this.at;
+    if (at + 1 > end) throw new Error('truncated native store value');
+    const tag = this.bytes[at++];
+    this.at = at;
+    switch (tag) {
+      case 0: return undefined;
+      case 1: return null;
+      case 2: return false;
+      case 3: return true;
+      case 4:
+        if (at + 8 > end) throw new Error('truncated native store value');
+        this.at = at + 8;
+        return this.view.getFloat64(at, true);
+      case 5: return this.text();
+      case 6: {
+        if (at + 4 > end) throw new Error('truncated native store value');
+        const n = this.view.getUint32(at, true);
+        this.at = at += 4;
+        if (n > end - at) throw new Error('invalid native store array length');
+        const out = [];
+        for (let i = 0; i < n; i++) out.push(this.value(depth + 1));
+        return out;
+      }
+      case 7: {
+        if (at + 4 > end) throw new Error('truncated native store value');
+        const n = this.view.getUint32(at, true);
+        this.at = at += 4;
+        if (n > (end - at) / 5) throw new Error('invalid native store object length');
+        const out = {};
+        // Numbers are most values; reading them here saves Hermes a call each.
+        const inline = depth < 128;
+        for (let i = 0; i < n; i++) {
+          const key = this.text();
+          const known = key in out;
+          if (known && hasOwn.call(out, key)) throw new Error('duplicate native store key');
+          let value;
+          at = this.at;
+          if (inline && this.bytes[at] === 4 && at + 9 <= end) {
+            this.at = at + 9;
+            value = this.view.getFloat64(at + 1, true);
+          } else value = this.value(depth + 1);
+          // An inherited setter must never intercept a decoded own property.
+          if (known) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+          else out[key] = value;
+        }
+        return out;
+      }
+      default: throw new Error('invalid native store tag');
+    }
+  }
+}
 const align8 = (n) => Math.ceil(n / 8) * 8;
 const requireEnd = (section, end) => {
   if (!Number.isSafeInteger(end) || end > section.offset + section.length) throw new Error(`truncated section ${section.kind}`);
@@ -191,7 +332,8 @@ class Strings {
   }
 
   validate(index) {
-    if (!Number.isInteger(index) || index < 0 || index + 1 >= this.offsets.length) throw new Error('invalid string reference');
+    // Only a uint32 survives `>>> 0` unchanged, as Number.isInteger with index >= 0 did.
+    if ((index >>> 0) !== index || index + 1 >= this.offsets.length) throw new Error('invalid string reference');
   }
 
   copy() {
@@ -231,6 +373,7 @@ export class Frame {
     if (header.getUint16(4, true) !== 1) throw new Error(`unsupported frame format ${header.getUint16(4, true)}`);
     this.buffer = buffer;
     this.view = header;
+    this.bytes = new Uint8Array(buffer);
     this.time = header.getFloat64(8, true);
     this.sections = [];
     let offset = 16;
@@ -272,79 +415,21 @@ export class Frame {
   nativeStoreSection(kind) {
     const section = this.first(kind);
     if (!section) return undefined;
-    if ([...this.of(kind)].length !== 1) throw new Error('duplicate native store section');
-    const { view } = this;
+    let sections = 0;
+    for (const candidate of this.sections) if (candidate.kind === kind) sections++;
+    if (sections !== 1) throw new Error('duplicate native store section');
+    const { bytes } = this;
     let at = section.offset;
     requireEnd(section, at + 4);
-    const end = at + 4 + view.getUint32(at, true);
+    const end = at + 4 + this.view.getUint32(at, true);
     at += 4;
     requireEnd(section, end);
     if (align8(end) !== section.offset + section.length) throw new Error('invalid native store section length');
-    const take = (n) => {
-      if (n < 0 || at + n > end) throw new Error('truncated native store value');
-      const offset = at;
-      at += n;
-      return offset;
-    };
-    const count = () => view.getUint32(take(4), true);
-    const text = () => {
-      const n = count();
-      if (section.revision === 1) {
-        const start = take(n);
-        return (nativeText ??= new TextDecoder('utf-8', { fatal: true })).decode(new Uint8Array(this.buffer, start, n));
-      }
-      const start = take(n * 2);
-      let out = '';
-      if (n <= SHORT_TEXT_LIMIT) {
-        for (let i = 0; i < n; i++) out += String.fromCharCode(view.getUint16(start + i * 2, true));
-        return out;
-      }
-      // Bounded calls also support large retained venue info on Hermes.
-      for (let i = 0; i < n; i += 4096) {
-        const units = [];
-        for (let j = i; j < Math.min(i + 4096, n); j++) units.push(view.getUint16(start + j * 2, true));
-        out += String.fromCharCode(...units);
-      }
-      return out;
-    };
-    const read = (depth) => {
-      if (depth > 128) throw new Error('native store nesting limit');
-      const tag = view.getUint8(take(1));
-      switch (tag) {
-        case 0: return undefined;
-        case 1: return null;
-        case 2: return false;
-        case 3: return true;
-        case 4: return view.getFloat64(take(8), true);
-        case 5: return text();
-        case 6: {
-          const n = count();
-          if (n > end - at) throw new Error('invalid native store array length');
-          const out = [];
-          for (let i = 0; i < n; i++) out.push(read(depth + 1));
-          return out;
-        }
-        case 7: {
-          const n = count();
-          if (n > (end - at) / 5) throw new Error('invalid native store object length');
-          const out = {};
-          for (let i = 0; i < n; i++) {
-            const key = text();
-            if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate native store key');
-            const value = read(depth + 1);
-            // An inherited setter must never intercept a decoded own property.
-            if (key in out) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
-            else out[key] = value;
-          }
-          return out;
-        }
-        default: throw new Error('invalid native store tag');
-      }
-    };
-    const value = read(0);
-    if (at !== end) throw new Error('trailing native store value bytes');
-    for (; at < section.offset + section.length; at++) {
-      if (view.getUint8(at) !== 0) throw new Error('invalid native store padding');
+    const reader = new NativeReader(this, at, end, section.revision === 1);
+    const value = reader.value(0);
+    if (reader.at !== end) throw new Error('trailing native store value bytes');
+    for (at = end; at < section.offset + section.length; at++) {
+      if (bytes[at] !== 0) throw new Error('invalid native store padding');
     }
     return value;
   }
