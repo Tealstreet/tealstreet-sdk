@@ -19,3 +19,7 @@ diagnostics. They add no pagination, retry or write authority.
 Balance between wallet events (Bybit never pushes wallet/position on mark moves): 5 s
 wallet+position reads while open, mark-anchored live PnL, `total` against the PnL each
 wallet saw, `free` moved only by marks. See [`sdk-rs/venues/bybit/README.md`](README.md#balance-between-wallet-events).
+
+Bybit public reconnects prune delivered dated contracts using native expiry before
+replaying subscriptions; unknown topics produce one grouped warning. See
+[`README.md`](README.md#unknown-public-topics).
