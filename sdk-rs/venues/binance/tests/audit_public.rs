@@ -143,7 +143,11 @@ fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn assert_integer_candle_bounds(url: &str) {
-    assert_eq!(query_value(url, "startTime"), Some("1700000000000"), "{url}");
+    assert_eq!(
+        query_value(url, "startTime"),
+        Some("1700000000000"),
+        "{url}"
+    );
     assert_eq!(query_value(url, "endTime"), Some("1700000120000"), "{url}");
 }
 
