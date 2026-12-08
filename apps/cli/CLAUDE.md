@@ -311,7 +311,9 @@ through `src/account-key-display.ts`: those venues, and unknown ones, show the p
 
 ## Auth Flow
 
-1. CLI opens browser → `{web}/cli-login?callback=http://localhost:9876/callback`
+1. CLI opens browser → `{web}/cli-login?callback=http://localhost:9876/callback`.
+   `openLoginPage` prints the link instead when no opener exists (no `xdg-open` on a headless host,
+   TEALSTREET-CLI-7); that is not an error, and the callback server keeps waiting.
 2. User authenticates via Auth0
 3. Browser redirects back with JWT
 4. CLI stores token in config
