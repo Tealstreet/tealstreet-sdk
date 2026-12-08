@@ -53,10 +53,11 @@ test('combined consumer assertions run separately from serial, sealed measuremen
   }
   assert.doesNotMatch(wasmConsumers, /session-adapter-fixture|rust:test-server-adapter|rust:test-frame-wire/);
   assert.doesNotMatch(nativeConsumers, /rust:build-wasm|test-wasm/);
+  assert.match(nativeConsumers, /name: Build the offline native session fixture\n        working-directory: sdk-rs\n        run: cargo build --locked -p safe-cex-native --example session-adapter-fixture/);
   const consumers = wasmConsumers + nativeConsumers;
   for (const command of [
     'rust:test-frame-wire',
-    'cargo build --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-native --example session-adapter-fixture',
+    'cargo build --locked -p safe-cex-native --example session-adapter-fixture',
     'rust:test-server-adapter', 'rust:build-wasm',
     'node --test sdk-rs/harness/capabilities-combined.integration.mjs',
     'rust:wasm-budget --combined', 'rust:measure-browser --archive combined',

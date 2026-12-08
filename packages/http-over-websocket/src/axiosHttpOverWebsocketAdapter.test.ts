@@ -58,6 +58,7 @@ import { configureHOW } from './config';
 import {
   TRADE_TUNNEL_RPC_VERSION,
   READINESS_CAP_MS,
+  UnsupportedVenueRouteError,
   createAxiosHttpOverWebsocketAdapter,
   howWebSocketJA,
   howWebSocketSG,
@@ -520,6 +521,36 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
         ...(terminal ? { code: 'UNSUPPORTED_VENUE_ROUTE', kind: 'unsupported' } : {}),
         config,
       });
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it.each([undefined, '/private?signature=fixture-secret', 'invalid fixture-secret'])(
+    'keeps a generic refusal when no absolute URL is available: %j',
+    (url) => {
+      expect(new UnsupportedVenueRouteError(url).message).toBe(
+        'this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+      );
+    },
+  );
+
+  it('keeps only the refused hostname in the unsupported-route message', async () => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, {
+      error: 'HTTP request error: The URL is not allowed',
+    });
+    const config: any = {
+      url: 'https://fixture-user:fixture-password@fapi.asterdex-testnet.com:443/fapi/v3/account?nonce=123&signature=fixture-secret#fragment',
+      method: 'GET',
+      headers: {},
+    };
+    try {
+      await expect(adapter(config)).rejects.toMatchObject({
+        name: 'UnsupportedVenueRouteError',
+        message: 'this venue route (host: fapi.asterdex-testnet.com) is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+      });
+      expect(mockWs.sentMessages[0]?.arg.url).toBe(config.url);
     } finally {
       adapter.dispose();
     }

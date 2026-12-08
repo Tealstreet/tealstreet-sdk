@@ -26,6 +26,7 @@ const context = (over: Partial<OemsContext> = {}): OemsContext => ({
   positions: [
     {
       account: 'binance-main',
+      id: 'btc-long',
       symbol: 'BTCUSDT',
       side: 'long',
       contracts: 1,
@@ -255,12 +256,15 @@ describe('reduce_positions guards', () => {
 });
 
 describe('close_positions', () => {
-  it('sends no contracts, so the host closes what it holds now', () => {
+  it('preserves the position id and requested native amount', () => {
     const result = resolve(plan({ kind: 'close_positions', scope: { accounts: ['binance-main'] } }));
-    expect(result.commands[0].args).toEqual([{ symbol: 'BTCUSDT', side: 'long' }, 'binance-main']);
+    expect(result.commands[0].args).toEqual([
+      { id: 'btc-long', symbol: 'BTCUSDT', side: 'long', amount: 1 },
+      'binance-main',
+    ]);
   });
 
-  it('sizes the close itself on a linear multi-unit contract market too', () => {
+  it('routes a native multi-unit close through closePosition', () => {
     const positions = context().positions.map((position) =>
       position.symbol === 'BTCUSDT' ? { ...position, contracts: 500, nativeContracts: 5 } : position,
     );
@@ -271,7 +275,7 @@ describe('close_positions', () => {
       positions,
       markets,
     });
-    expect(result.commands[0].method).toBe('placeOrder');
+    expect(result.commands[0].method).toBe('closePosition');
     expect(requireRecord(result.commands[0].args[0]).amount).toBe(5);
   });
 
@@ -282,10 +286,10 @@ describe('close_positions', () => {
     expect(result.rejections[0].reason).toMatch(/no market data/);
   });
 
-  it('sizes the close itself on an inverse market, where closePosition would not', () => {
+  it('routes both native inverse closes through closePosition', () => {
     const result = resolve(plan({ kind: 'close_positions', scope: { symbols: ['ETHUSD'] } }));
     expect(result.rejections).toEqual([]);
-    expect(result.commands.map((command) => command.method)).toEqual(['placeOrder', 'placeOrder']);
+    expect(result.commands.map((command) => command.method)).toEqual(['closePosition', 'closePosition']);
     expect(requireRecord(result.commands[0].args[0]).amount).toBe(100);
   });
 });
@@ -732,16 +736,16 @@ describe('user overrides', () => {
     expect(edited.commands[0].args[0]).not.toHaveProperty('price');
   });
 
-  it('routes an edited linear close off the closePosition fast path', () => {
+  it('preserves an edited native amount through closePosition', () => {
     const close = plan({ kind: 'close_positions', scope: { symbols: ['BTCUSDT'] } });
-    // Unedited, a plain linear market takes `closePosition` and carries no size.
+    // Both derived and edited closes keep their position address.
     expect(resolve(close).commands[0].method).toBe('closePosition');
-    // Edited, it must become a sized order or the number has nowhere to go.
+    // The explicit native amount remains inside the close hook.
     const edited = resolveWith(close, [
       { step: 0, symbol: 'BTCUSDT', account: 'binance-main', side: 'sell', amount: 0.25 },
     ]);
-    expect(edited.commands[0].method).toBe('placeOrder');
-    expect(edited.commands[0].args[0]).toMatchObject({ amount: 0.25, reduceOnly: true });
+    expect(edited.commands[0].method).toBe('closePosition');
+    expect(edited.commands[0].args[0]).toMatchObject({ id: 'btc-long', side: 'long', amount: 0.25 });
   });
 
   it('edits ONE step, not every step that shares a symbol and side', () => {
@@ -776,10 +780,7 @@ describe('user overrides', () => {
     expect(resolve(both).commands.map((command) => command.step)).toEqual([0, 1]);
   });
 
-  it('refuses to edit a hedged close rather than guess which leg', () => {
-    // The unedited fast path names the leg via `closePosition({symbol, side})`.
-    // `PlaceOrderOptions` has no field that can, so an edit that dropped to a
-    // bare reduce-only order could shrink the wrong side of a hedge.
+  it('keeps the leg address when editing a hedged close', () => {
     const hedgedLinear = {
       positions: [
         {
@@ -807,8 +808,11 @@ describe('user overrides', () => {
       [{ step: 0, symbol: 'BTCUSDT', account: 'binance-main', side: 'sell', amount: 0.25 }],
       hedgedLinear,
     );
-    expect(edited.commands).toEqual([]);
-    expect(edited.rejections[0].reason).toMatch(/hedged/);
+    expect(edited.rejections).toEqual([]);
+    expect(edited.commands[0]).toMatchObject({
+      method: 'closePosition',
+      args: [{ symbol: 'BTCUSDT', side: 'long', amount: 0.25 }, 'binance-main'],
+    });
   });
 
   it.each([Number.POSITIVE_INFINITY, Number.NaN, 0, -1])('ignores a %s size and keeps the derived one', (bad) => {
@@ -848,7 +852,7 @@ describe('user overrides', () => {
     expect(byMethod.cancelOrders?.editable ?? byMethod.cancelOrder?.editable).toBeUndefined();
   });
 
-  it('does not offer an edit on a hedged close it would refuse', () => {
+  it('offers a native size edit on a hedged close with its leg address', () => {
     const hedgedLinear = {
       positions: [
         {
@@ -869,7 +873,7 @@ describe('user overrides', () => {
     };
     const result = resolve(plan({ kind: 'close_positions', scope: { symbols: ['BTCUSDT'] } }), hedgedLinear);
     expect(result.commands[0].method).toBe('closePosition');
-    expect(result.commands[0].editable).toBeUndefined();
+    expect(result.commands[0].editable).toMatchObject({ amount: 1, side: 'sell' });
   });
 
   it('reports the EDITED number as the row editable value, so editing twice is idempotent', () => {

@@ -69,10 +69,10 @@ earlier nonce refusal. The journal still projects the outcome and retains the
 write evidence; presentation cannot authorize another resend or put-back.
 
 A missing, stale or Store-mismatched MARK receipt now obtains one unsigned
-public exchangeStats read before any destructive admission. It retains the
-original preflight owner/generation and immutable native edit, with one attempt,
+public target-market orderBookDetails read before any destructive admission. It
+retains the original preflight owner/generation and immutable native edit, with one attempt,
 a 20-second bound and no retry or source fallback. The strict target-market
-Stats MARK field must be finite and positive; its actual row receipt must still
+native `mark_price` must be finite and positive; its actual row receipt must still
 be within the unchanged five-second limit when the whole code-200 envelope is
 accepted. Empty, sparse, time-only, duplicate, failed, foreign and delayed reads
 refuse before cancellation. A newer genuine native MARK is preferred. The pure

@@ -1,5 +1,5 @@
-//! TEAL-33: a plain resting limit amends through one native `batchModify`, so a refusal
-//! cannot cost the order the way a refused cancel-then-replace replacement did.
+//! Native modify preflight preserves resting orders before release; venue replies
+//! still distinguish validation refusals from a replacement declined after cancellation.
 mod support;
 use safe_cex_engine::model::{OrderStatus, TimeInForce};
 use safe_cex_engine::write_plan::ElementResult;
@@ -12,6 +12,9 @@ const CLOID: &str = "0x00000000000000000000000000000001";
 const BAND: &str = "Order price cannot be more than 80% away from the reference price";
 
 fn resting(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, row: Value) {
+    if row["coin"] == "BTC" {
+        quote(e, socket, "BTC", 1900., 99., 101.);
+    }
     let frame = json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]});
     message(e, socket, 1900.0, &frame.to_string());
     prepared_now(e);
@@ -84,6 +87,23 @@ fn order_status_read(actions: &[Action]) -> Option<HttpRequest> {
 }
 fn unknown_event(actions: &[Action]) -> bool {
     !safe_cex_engine::test_support::outcome_unknown_events(actions).is_empty()
+}
+fn assert_next_edit_is_not_fenced(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId) {
+    let at = safe_cex_engine::test_support::dispatch_now(e) + 1.;
+    quote(e, socket, "BTC", at, 99., 101.);
+    e.handle_command(
+        at,
+        Command::AmendOrder {
+            command: 8,
+            id: "9".into(),
+            price: Some(85.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let request = write(e);
+    assert_eq!(body(&request)["action"]["type"], "batchModify");
 }
 // Follow only emitted readiness/pacing timers, never the live 20-second call timeout.
 fn fire_timers(e: &mut Engine<Hyperliquid>) -> Vec<Action> {
@@ -1797,4 +1817,281 @@ fn late_rest_linkage_on_a_suppressed_source_warns_after_an_unknown_replacement()
         "{error:?}"
     );
     assert_eq!(exchange_writes(&actions), 0);
+}
+
+fn quote(
+    e: &mut Engine<Hyperliquid>,
+    socket: safe_cex_engine::SocketId,
+    coin: &str,
+    time: f64,
+    bid: f64,
+    ask: f64,
+) {
+    let symbol = if coin == "BTC" {
+        "BTC-PERP"
+    } else {
+        "XYZ|FOO-PERP"
+    };
+    let now = safe_cex_engine::test_support::dispatch_now(e).max(1900.);
+    e.handle(
+        now,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: symbol.into(),
+        }),
+    );
+    prepared_now(e);
+    message(e, socket, now + 1., &json!({"channel":"bbo","data":{"coin":coin,"time":time,"bbo":[{"px":bid.to_string(),"sz":"1","n":1},{"px":ask.to_string(),"sz":"1","n":1}]}}).to_string());
+    prepared_now(e);
+}
+
+#[test]
+fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
+    for (side, price, quote_at, bid, ask) in [
+        ("B", 49.0, Some(1900.), 48., 49.),
+        ("A", 51.0, Some(1900.), 51., 52.),
+        // Both raw prices are passive against the quote; wire rounding crosses.
+        ("B", 49.00051, Some(1900.), 48., 49.001),
+        ("A", 51.00001, Some(1900.), 51., 52.),
+        ("B", 45., None, 48., 49.),
+        ("B", 45., Some(-10_000.), 48., 49.),
+    ] {
+        let (mut e, socket) = ready_with_dex("disabled", true);
+        let mut row = limit(side, if side == "B" { "40" } else { "60" }, "1", "1", "Alo");
+        row["coin"] = json!("xyz:FOO");
+        // Keep mid and mark deceptively passive, as the old preflight did.
+        e.store_mut().update_ticker("XYZ|FOO-PERP", |t| {
+            t.mark = if side == "B" { 100. } else { 1. };
+            t.mid_price = if price == 49. { None } else { Some(t.mark) };
+        });
+        if let Some(at) = quote_at {
+            quote(&mut e, socket, "xyz:FOO", at, bid, ask);
+        }
+        resting(&mut e, socket, row);
+        amend(&mut e, price, None);
+        let mut actions = prepared_now(&mut e);
+        if let Some(read) = order_status_read(&actions) {
+            answer_order_status(&mut e, &read);
+            actions.extend(fire_timers(&mut e));
+        }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            reply(&mut e, &read, 503, "unavailable");
+            actions.extend(fire_timers(&mut e));
+        }
+        assert_eq!(
+            exchange_writes(&actions),
+            0,
+            "{side}/{price}/{quote_at:?}: {actions:?}"
+        );
+        let error = failed(&actions).expect("preflight refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains(if quote_at.is_none() || quote_at == Some(-10_000.) {
+                    "fresh"
+                } else {
+                    "post-only"
+                }),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+    }
+}
+
+#[test]
+fn fresh_hip3_quotes_allow_passive_wire_prices_with_or_without_mid() {
+    for (side, price) in [("B", 45.), ("A", 55.)] {
+        for mid in [None, Some(50.)] {
+            let (mut e, socket) = ready_with_dex("disabled", true);
+            let mut row = limit(side, if side == "B" { "40" } else { "60" }, "1", "1", "Alo");
+            row["coin"] = json!("xyz:FOO");
+            quote(&mut e, socket, "xyz:FOO", 1900., 49., 51.);
+            e.store_mut()
+                .update_ticker("XYZ|FOO-PERP", |t| t.mid_price = mid);
+            resting(&mut e, socket, row);
+            amend(&mut e, price, None);
+            let request = write(&mut e);
+            assert_eq!(body(&request)["action"]["type"], "batchModify");
+            assert_eq!(
+                body(&request)["action"]["modifies"][0]["order"]["p"],
+                price.to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_quote_that_crosses_or_expires_during_sizing_refuses_before_the_modify() {
+    for stale in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        amend(&mut e, 85., None);
+        let issued = prepared_now(&mut e);
+        let read = order_status_read(&issued).expect("sizing");
+        if stale {
+            e.prepare_dispatch(6901.);
+        } else {
+            quote(&mut e, socket, "BTC", 2001., 79., 80.);
+        }
+        answer_order_status(&mut e, &read);
+        let actions = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&actions), 0);
+        let error = failed(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(
+            error
+                .message
+                .contains(if stale { "fresh" } else { "post-only" }),
+            "{error:?}"
+        );
+        assert!(
+            !unknown_event(&actions),
+            "a refusal must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
+    }
+}
+
+#[test]
+fn a_quote_that_crosses_or_expires_after_signing_vetoes_the_final_claim() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for stale in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 85., None);
+        let issued = prepared_now(&mut e);
+        answer_order_status(&mut e, &order_status_read(&issued).expect("sizing"));
+        let (preparation, request) = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("prepared modify");
+        e.http_prepared(
+            2001.,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let permit = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Bind { permit, .. } => Some(permit),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("bound modify");
+        if !stale {
+            quote(&mut e, socket, "BTC", 2001., 79., 80.);
+        }
+        assert!(
+            e.claim_http(if stale { 6901. } else { 2200. }, permit)
+                .is_err()
+        );
+        let actions = prepared_now(&mut e);
+        assert_eq!(exchange_writes(&actions), 0);
+        let error = failed(&actions).expect("visible veto");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(
+            !unknown_event(&actions),
+            "a refused claim must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .message
+                .contains(if stale { "fresh" } else { "post-only" }),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
+    }
+}
+
+#[test]
+fn native_amend_quote_age_uses_corrected_protocol_time() {
+    for (raw, offset) in [(2001., 60_000.), (10_001., -8_000.)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        e.prepare_dispatch(raw - 1.);
+        assert!(e.sync_host_time(raw - 1., raw - 1. + offset));
+        quote(&mut e, socket, "BTC", raw + offset - 101., 99., 101.);
+        e.handle(
+            raw + 1.,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: "9".into(),
+                price: Some(85.),
+                amount: None,
+            }),
+        );
+        let issued = prepared_now(&mut e);
+        let read =
+            order_status_read(&issued).unwrap_or_else(|| panic!("offset={offset}: {issued:?}"));
+        answer_order_status(&mut e, &read);
+        let actions = fire_timers(&mut e);
+        let request = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("offset={offset}: {actions:?}"));
+        assert_eq!(body(request)["action"]["type"], "batchModify");
+    }
+}
+
+#[test]
+fn native_amend_quote_allows_bounded_future_skew_but_refuses_large_skew() {
+    for (quote_time, allowed) in [(2500., true), (4000., false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        quote(&mut e, socket, "BTC", quote_time, 99., 101.);
+        amend(&mut e, 85., None);
+        if allowed {
+            assert_eq!(body(&write(&mut e))["action"]["type"], "batchModify");
+        } else {
+            let mut actions = fire_timers(&mut e);
+            if let Some(read) = order_status_read(&actions) {
+                answer_order_status(&mut e, &read);
+                actions.extend(fire_timers(&mut e));
+            }
+            if let Some(read) = actions.iter().find_map(|a| match a {
+                Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+                _ => None,
+            }) {
+                reply(&mut e, &read, 503, "unavailable");
+                actions.extend(fire_timers(&mut e));
+            }
+            assert_eq!(exchange_writes(&actions), 0);
+            assert_eq!(failed(&actions).unwrap().outcome, Some(Outcome::NotSent));
+        }
+    }
 }

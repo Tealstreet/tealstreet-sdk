@@ -261,6 +261,12 @@ Ordinary cancels and leg deletion with a live sibling are unchanged.
 
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 503 Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Unresolved and unchecked legs retain manual-check warnings
+at the deadline; confirmed sibling cleanup removes its own warning.
+
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
 

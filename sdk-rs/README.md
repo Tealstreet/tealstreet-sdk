@@ -1,5 +1,15 @@
 # safe-cex Rust engine
 
+Protective-amend guards that end before a mutation carry the closed cause
+`PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
+missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
+EQQ, EYP, EZN). The cause survives worker command classification and diagnostic
+tags; a typed `order.rejected` notice is a warning. Command completion and journal
+projection drop it for any other outcome, protection loss/restoration, partial
+counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
+Hosts should show an eligible refusal as a warning and leave the command terminal;
+the cause grants no retry or permission to bypass a guard.
+
 One exchange engine for the browser worker and Cloudflare Workers
 (WebAssembly) and for servers (native). The design, the gates and the banned
 patterns are in [`docs/plans/RUST_REWRITE.md`](../docs/plans/RUST_REWRITE.md).
@@ -458,3 +468,52 @@ The published WEEX and Orderly error tables contain no dedicated codes for eithe
 case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
+
+## Independent cascade cleanup (TEAL-362)
+
+After a venue proves an entry cancelled without a fill, managed cascade calls can
+opt in through `Venue::independent_write_plans` and use
+`Cx::plan_independent_writes` on the exact delivered context. This retains the
+original command and journal. The first activation fixes a maximum of 120 physical
+attempts and a deadline no later than 120 seconds or the original command bound;
+repeated activation cannot replenish either. New calls inherit the deadline.
+
+A transport failure or unproven HTTP envelope records the original Unknown attempt
+before the failure callback. Only that failed leg is retired. A fresh sibling read
+or cancel may continue, while the uncertain cancel's context and resend authority
+remain revoked. Streamed Plans retain these journal rows rather than compacting
+them. Ordinary dependent writes keep their existing stop behavior.
+
+Binance, OKX, BingX, AsterDEX and Backpack use this scope for managed cascades.
+GRVT and WOO retain their native journals and signing/session codecs. Their
+cancellation queues admit an engine-owned native cleanup lease during original
+Cancel dispatch. Every physical request consumes a fixed credit and is attributed
+to that exact owner. The same absolute deadline bounds queued, HTTP, signing,
+login and pacing waits; completion revokes the lease and retires its requests.
+Draining a native cleanup packet produces `Action::BoundedHttp` with its absolute
+engine-clock deadline, including after signing. Native transports must support
+`request_bounded`; browser hosts require prepare/bind/dispatch support and recheck
+the deadline after preparation and immediately before dispatch. Native final sends
+check both the engine clock and the monotonic timeout, including queued HOW sends.
+Unsupported transports refuse the packet. Ordinary native HTTP keeps its existing contract.
+Every venue retains its entry-fill, link, side and protection checks. At the
+cleanup deadline the engine drains active calls through native failure reporting,
+then seals once with per-leg manual-check warnings. Confirmed sibling cleanup
+removes only that sibling's warning, never the original Unknown outcome.
+
+## Diagnostic copies
+
+`safe_cex_engine::diagnostic` is the shared native text policy for journals,
+error formatting, hosted notices and telemetry. It removes credential fields,
+URL queries, long opaque tokens and private-key PEM text before clipping;
+quoted values and nested JSON receive the same bounded inspection. JSON parse
+failures and unsupported encoded text are omitted. Inputs over
+64 KiB or beyond sixteen inspection levels are omitted. Closed signer timeout
+and unmatched-response records retain their existing request-ID hash role;
+admission-refusal records retain validated server-issued attempt IDs or null.
+Legacy error wrappers retain validated numeric, hex and UUID reconciliation IDs.
+Credential-bearing Debug forms omit field values. Diagnostic serialization
+scrubs native error text without mutating engine errors or live signing/transport data.
+Browser error text continues through the caller's TypeScript diagnostic redactor;
+the native text inspector is not linked into WASM.
+The hosted server reports panic locations without forwarding panic payloads.

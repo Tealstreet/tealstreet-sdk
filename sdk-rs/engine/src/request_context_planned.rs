@@ -376,7 +376,9 @@ impl ContextRegistry {
     ) -> Option<VenueError> {
         let plan = self.plan_from_context(&delivery.context)?;
         let body = self.plan_body(&plan).ok()?;
-        if !body.policy.independent_calls || body.policy.operation != Operation::Mutation {
+        if (!body.policy.independent_calls && self.independent_deadline(plan.owner()).is_none())
+            || body.policy.operation != Operation::Mutation
+        {
             return None;
         }
         Some(
@@ -399,6 +401,7 @@ impl ContextRegistry {
             return Err(Error::Invalid);
         }
         let body = self.plan_body(handle)?;
+        self.validate_independent_deadline(handle.owner(), now)?;
         if now >= body.handle.deadline() {
             return Err(Error::TimedOut);
         }
@@ -877,7 +880,10 @@ impl crate::engine::CoreCx<'_> {
         let execution = match (moved, founder_root) {
             (Some((identity, _)), Some(root)) => {
                 let physical = CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: owner.budget_read_only,
                     engine_unknown: None,
+                    independent: None,
                     request_class: owner.request_class,
                     generation: identity,
                     phase: CommandPhase::Planned(State { body }),
@@ -919,7 +925,7 @@ impl crate::engine::CoreCx<'_> {
             }
         };
         registry.reserved_contexts = future;
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.rearm_plan(&handle);
         Ok((handle, execution))
     }
@@ -1288,7 +1294,13 @@ impl crate::engine::CoreCx<'_> {
         {
             return Err(Error::Revoked);
         }
-        let window = entry.terms.window(self.now, plan.deadline())?;
+        let deadline = self
+            .io
+            .core
+            .request_contexts
+            .independent_deadline(plan.owner())
+            .map_or(plan.deadline(), |bound| plan.deadline().min(bound));
+        let window = entry.terms.window(self.now, deadline)?;
         // Which entry rides the login Session is declared per call.
         #[cfg(all(feature = "serial-plans", feature = "session-bearer"))]
         let session_leg = match body.session.as_ref() {

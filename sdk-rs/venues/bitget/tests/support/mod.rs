@@ -102,6 +102,9 @@ impl Harness {
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP requires the prepared test-driver handshake")
                 }
+                Action::BoundedHttp { .. } => {
+                    panic!("Bitget does not emit independent cleanup HTTP")
+                }
                 Action::RetireAddressSetup { .. } => {
                     panic!("unexpected address setup retirement")
                 }

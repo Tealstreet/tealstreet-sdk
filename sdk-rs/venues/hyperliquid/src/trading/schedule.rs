@@ -56,6 +56,8 @@ impl Hyperliquid {
                 cancel_missed: false,
                 amend_total: None,
                 amend_read: false,
+                amend_quote_read: false,
+                amend_quote: None,
                 amend_mark_read: false,
                 amend_deadline: None,
                 builder_checked: false,

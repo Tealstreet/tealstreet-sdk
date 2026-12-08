@@ -1,5 +1,10 @@
 # BingX perpetual swaps
 
+A protective edit whose final check finds no positive position on the closing
+side ends `invalidInput` / `notSent` with `PROTECTIVE_AMEND_REFUSED` and asks
+the user to refresh positions (TEALSTREET-NEXT-EQQ). It sends no cancellation
+or replacement. Missing state never authorizes the edit.
+
 The independent native/fixture-only `bingxspot` variant is described in [BingX Spot](SPOT.md).
 
 A typed sans-I/O venue for `safe-cex-engine`, supporting stablecoin-margined
@@ -207,6 +212,7 @@ or a missing client ID, as for an order placed in the BingX app) is decided by
 ONE read of the symbol's open orders (`GET /openApi/swap/v2/trade/openOrders`,
 TEAL-196), queued after every cancel in the command and shared by every such
 entry on that symbol:
+
 - no conditional order open (every row `LIMIT` or `MARKET`, or one this command
   cancels): no leg can be left, so the cancel succeeds with no warning;
 - any other order open, of any type: the warning stays, naming each candidate's
@@ -225,6 +231,7 @@ link too.
 
 Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
+
 - a refused leg cancel, naming the leg's order ID and BingX's reply;
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a leg this client placed that BingX has no record of (80016, 109421) by its
@@ -236,18 +243,116 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
-Running serially, a call that fails before it is sent (for example, signing) or
-ends Unknown stops the command. Every cancel it never attempted then reports not
-cancelled, with that cause, in its `elements` row and in the terminal text. An
-engine-sealed 408/5xx reports the same, through the sealed evidence and the
-plan's failure words.
+After a proven unfilled entry cancel, a failed leg cancel continues bounded
+independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown
+(TEAL-362; `sdk-rs/README.md`). Its original journal outcome remains and that
+cancel is never resent. An entry failure, a failed follow-up read or the cleanup
+deadline still stops with honest warnings for every unresolved or unchecked leg.
+User cancels left unattempted report that cause in their `elements` rows.
 Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 
-Entries placed before this change, split entries (above the market's maximum
-quantity) and entries whose price was moved with `cancelReplace` (the replacement
-gets a new plain ID) have no link and keep today's behaviour.
+VENUE_STATE version 6 carries the bounded native placement-ID links to frame-fed
+engines, including links for entries whose account rows omit `clientOrderId`.
+Sent, unconfirmed linked leg placements remain pending after command retirement
+and across handoffs; queued legs that never left are not retained. Later snapshots
+cannot clear them by omission. Only a newly confirmed,
+unambiguous native ID resolves pending placement, locally or after an import;
+the entire incoming snapshot is merged before deciding uniqueness. A previously
+known ID does not resolve a pending move. An empty symbol read cannot settle an unresolved
+placement. A receiving engine retains its own placement links even at the 768-row
+capacity; imports add only into free slots, never evict local links. Discarded
+links set a sticky incomplete-lineage marker if their identity cannot fit.
+Confirmed pending IDs are resolved before new pending IDs consume capacity.
+A conflicting leg ID that cannot fit is retained as bounded pending evidence,
+so the older stored native ID never becomes cancellation authority by omission.
+Exact retained native leg IDs still cascade under lineage-only uncertainty;
+an evicted entry link can still be identified by its valid bracket client ID,
+but explicit unknown or conflicting rows always override that client ID.
+The user's chosen entry cancellation always proceeds. An aged restricted
+replacement can have a plain client ID, so lost lineage cannot silently rule
+out its protection: a plain-ID cancellation can retain a partial warning even
+after its entry cancellation is confirmed Applied.
+Both retained and decoded pending lists are bounded to 768 IDs. A separate
+sticky `pending_incomplete` overflow bit prevents exact retained IDs from
+overriding lost pending-placement evidence. Versions 1–4 without that evidence
+import as pending unknown; versions 5 and 6 carry it explicitly. Unresolved pending uncertainty
+stays sticky for the engine session, including after a
+legacy frame is followed by current frames. Lost identity is not restored by omission.
+Overflow and aged
+links remain conservative across handoffs: an unretained replacement cannot use a
+plain client ID to silently rule out its old protection. This may require a symbol
+read or warn about pending legs instead of cascading; it never authorizes a leg DELETE.
+Conflicting
+links for the same native ID become unknown, and conflicting native leg IDs fall
+back to the conservative symbol read. A reserved client ID from a different stem
+cannot prove the retained entry was cancelled unfilled. Successful `cancelReplace` moves an entry's
+link to its replacement ID only when `ONLY_NEW` or `ONLY_PENDING` restricted the
+cancel. An unrestricted `OPEN`/`WORKING` replacement might race a fill of the old
+entry: its replacement's link is stored as unknown (`null` in the placement
+list), never as authority to cancel the old protection. This bounded uncertainty
+survives REST refreshes and engine handoffs, outranks stale known links, and
+propagates through later replacements. Cancelling the replacement reads the
+symbol's open orders and names conditional candidates as "may still be open",
+without cancelling them. A native attachment-absence read cannot prove that the
+old entry's filled position no longer needs those standalone legs.
+Entry lineage and leg identity are rechecked after the entry cancellation and
+leg read, and again at final HTTP release before a leg DELETE. A newly unknown
+entry, pending leg or conflicting native identity keeps the warning, not the DELETE.
+
+Entries placed before link tracking and placements whose native IDs no live engine
+remembers use the conservative symbol read when the entry has no plain client ID
+that rules a bracket link out. Split lots above the market's maximum quantity use
+plain generated client IDs and have no retained single-entry bracket relationship.
+When the store retains that plain ID and lineage has not been lost, cancelling a
+lot does not schedule a symbol read; a standalone split leg can remain open without a warning. Check and cancel
+split protection separately. A reload cannot recover an unreported linkage by
+matching a conditional order's price, side or quantity.
+
+Version 6 also carries bounded `(old native ID, new native ID, leg client ID)`
+supersession proofs from confirmed stop moves. A single consistent chain replaces
+its predecessors with the confirmed final native ID, including at capacity and
+across further handoffs; stale snapshots cannot resurrect a superseded candidate.
+Missing confirmations, forks, cycles, identity conflicts and unrelated candidates
+retain pending uncertainty. Proofs age out with their retained/pending leg clients.
+At capacity, a resolved chain keeps its newest edge; replaying an older forgotten
+identity makes only that client's candidates ambiguous. This keeps repeated
+confirmed edits from exhausting proof capacity or disabling unrelated cleanup.
+Irreducible proof overflow retains the existing sticky pending-unknown fence.
+Proof membership uses sets per leg query, avoiding repeated full proof scans
+for each retained candidate during frame-state import.
+
+Pending leg provenance includes its normalized market, captured from the admitted
+placement even after a sent Unknown retires. Empty symbol probes and their overlap
+generations consider only that market. Missing or conflicting market identity stays
+unscoped and conservative. Scope and generation maps are bounded to 768 entries;
+missing scope or generation capacity falls back to global uncertainty. Versions
+1–5 still import: their links and pending evidence retain their prior meaning,
+without supersession or market authority. Versions 1–4 still imply pending overflow
+uncertainty. No transport Unknown is resent.
+
+## Attachment omissions during amendment (EYJ, F06, DZG)
+
+A complete LIMIT/MARKET WebSocket update with no optional native attachment fields
+preserves prior REST-confirmed absence for the same order, native kind and position
+side only when no exact native replacement provenance would be lost. Protective
+updates that omit that provenance fence the edit until a fresh REST read rather
+than authorize a replacement without its native flags. This prevents a routine
+entry update before a price edit from refusing it, or
+one during `cancelReplace` from reporting an accepted replacement as uncertain.
+The standalone bracket's placement IDs remain the entry/leg linkage evidence.
+Lost lineage alone does not turn a confirmed `ONLY_NEW`/`ONLY_PENDING` plain-order
+replacement into an Unknown outcome. Its accepted result stays intact while
+unknown lineage remains conservative for any later cancellation.
+
+An order seen only on the stream has no REST absence proof. Incomplete, malformed
+or financially invalid updates (including a zero-price LIMIT, but not MARKET)
+still fence price edits until a fresh open-orders
+read; positive native protection stays sticky. The unsent refusal asks for an
+open-orders refresh and retry, and is an SDK order warning. If protection becomes
+uncertain after a destructive request was sent, its partial-outcome message and
+severity remain unchanged, including the accepted replacement ID.
 
 **Residual.** A plain order whose caller ID was crafted in the link shape before
 this change reads as linked. Its legs are not ones this client placed, so the
@@ -307,7 +412,7 @@ parameter and timestamp refusals keep their existing classifications.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including
-only the *names* `timestamp`/`signature`), numeric/numericOverInt64/other/missing
+only the _names_ `timestamp`/`signature`), numeric/numericOverInt64/other/missing
 target-ID class and digit count, closed target kind, symbol-format class and replacement origin.
 No parameter values, native identities, symbols, keys, prices or signatures enter
 this record. Unknown parameter names are omitted and set `hasOtherParameters`.

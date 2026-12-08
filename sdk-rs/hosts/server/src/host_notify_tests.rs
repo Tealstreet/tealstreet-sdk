@@ -258,22 +258,22 @@ fn symbols_and_venues_that_are_not_plain_names_are_omitted() {
 #[test]
 fn outbox_drops_oldest_at_capacity() {
     let notifier = HostNotifier::unstarted();
-    for index in 0..MAX_OUTBOX + 5 {
+    for index in 0..MAX_USER_OUTBOX + 5 {
         notifier.push(notification(&index.to_string()));
     }
     let queued = notifier.queued();
-    assert_eq!(queued.len(), MAX_OUTBOX);
+    assert_eq!(queued.len(), MAX_USER_OUTBOX);
     assert_eq!(queued[0].id, notification("5").id);
     assert_eq!(notifier.shared.queue.lock().unwrap().dropped, 5);
     let mut queue = Queue::default();
-    for index in 0..MAX_OUTBOX {
+    for index in 0..MAX_USER_OUTBOX {
         queue.push(notification(&index.to_string()));
     }
     let batch = queue.take_batch();
     assert_eq!(batch.len(), MAX_BATCH);
     queue.push(notification("late"));
     queue.requeue(batch);
-    assert_eq!(queue.items.len(), MAX_OUTBOX);
+    assert_eq!(queue.items.len(), MAX_USER_OUTBOX);
     assert_eq!(queue.dropped, 1, "a requeue past the cap drops the oldest");
     assert_eq!(queue.items.back().unwrap().id, notification("late").id);
 }
@@ -297,14 +297,14 @@ fn a_full_outbox_evicts_fills_then_rejections_never_shutdown_notices() {
     queue.push(of_kind(Kind::ShutdownWarning, "warning"));
     queue.push(of_kind(Kind::AlgoStopped, "stopped"));
     queue.push(of_kind(Kind::OrderRejected, "rejected"));
-    for index in 0..MAX_OUTBOX - 4 {
+    for index in 0..MAX_USER_OUTBOX - 4 {
         queue.push(of_kind(Kind::Fill, &index.to_string()));
     }
-    for index in 0..MAX_OUTBOX {
+    for index in 0..MAX_USER_OUTBOX {
         queue.push(of_kind(Kind::Fill, &format!("late-{index}")));
     }
     let kinds = |queue: &Queue| queue.items.iter().map(|item| item.kind).collect::<Vec<_>>();
-    assert_eq!(queue.items.len(), MAX_OUTBOX);
+    assert_eq!(queue.items.len(), MAX_USER_OUTBOX);
     assert_eq!(
         kinds(&queue)[..4],
         [
@@ -319,7 +319,7 @@ fn a_full_outbox_evicts_fills_then_rejections_never_shutdown_notices() {
     // No fills left to evict for a priority notice: the rejection goes next.
     let mut queue = Queue::default();
     queue.push(of_kind(Kind::OrderRejected, "rejected"));
-    for index in 0..MAX_OUTBOX - 1 {
+    for index in 0..MAX_USER_OUTBOX - 1 {
         queue.push(of_kind(Kind::AlgoStopped, &index.to_string()));
     }
     queue.push(of_kind(Kind::Shutdown, "shutdown"));
@@ -328,7 +328,7 @@ fn a_full_outbox_evicts_fills_then_rejections_never_shutdown_notices() {
     queue.push(of_kind(Kind::Fill, "dropped"));
     assert!(queue.items.iter().all(|item| item.kind != Kind::Fill));
     queue.push(of_kind(Kind::Shutdown, "newest"));
-    assert_eq!(queue.items.len(), MAX_OUTBOX);
+    assert_eq!(queue.items.len(), MAX_USER_OUTBOX);
     assert_eq!(queue.items[0].id, of_kind(Kind::AlgoStopped, "1").id);
     assert_eq!(
         queue.items.back().unwrap().id,
@@ -484,4 +484,100 @@ async fn http_delivery_sends_the_contract_headers_and_body() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["v"], 1);
     assert_eq!(ids(&body), [notification("a").id]);
+}
+
+#[test]
+fn one_users_fill_burst_preserves_other_users_notifications() {
+    let mut queue = Queue::default();
+    let mut quiet = notification("quiet");
+    quiet.user = "quiet".into();
+    queue.push(quiet.clone());
+    for index in 0..MAX_OUTBOX * 2 {
+        queue.push(notification(&format!("flood-{index}")));
+    }
+    assert!(queue.items.iter().any(|item| item.id == quiet.id));
+    assert!(
+        queue
+            .items
+            .iter()
+            .filter(|item| item.user != "quiet")
+            .count()
+            <= MAX_USER_OUTBOX
+    );
+}
+
+#[test]
+fn failed_batch_cannot_evict_another_users_queued_notice() {
+    let mut queue = Queue::default();
+    for index in 0..MAX_USER_OUTBOX {
+        queue.push(notification(&format!("first-{index}")));
+    }
+    let batch = queue.take_batch();
+    let mut quiet = notification("quiet");
+    quiet.user = "quiet".into();
+    queue.push(quiet.clone());
+    for index in 0..MAX_OUTBOX * 2 {
+        queue.push(notification(&format!("late-{index}")));
+    }
+    queue.requeue(batch);
+    assert!(queue.items.iter().any(|item| item.id == quiet.id));
+    assert!(
+        queue
+            .items
+            .iter()
+            .filter(|item| item.user != "quiet")
+            .count()
+            <= MAX_USER_OUTBOX
+    );
+}
+
+#[test]
+fn normal_heavy_user_keeps_eight_accounts_fill_and_lifecycle_burst() {
+    let mut queue = Queue::default();
+    for index in 0..8 * (16 + 3) {
+        queue.push(notification(&format!("normal-{index}")));
+    }
+    assert_eq!(queue.items.len(), 152);
+    assert_eq!(queue.dropped, 0);
+}
+
+#[test]
+fn total_capacity_preserves_fill_fairness_and_lifecycle_priority_on_push_and_retry() {
+    let mut queue = Queue::default();
+    for user in 0..MAX_OUTBOX / MAX_USER_OUTBOX {
+        for index in 0..MAX_USER_OUTBOX {
+            let mut item = notification(&format!("{user}-{index}"));
+            item.user = user.to_string();
+            queue.push(item);
+        }
+    }
+    let before = queue
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
+    let mut incoming = notification("sixth-user");
+    incoming.user = "sixth".into();
+    queue.push(incoming);
+    assert_eq!(
+        queue
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(queue.dropped, 1);
+    for kind in [Kind::Shutdown, Kind::AlgoStopped, Kind::ShutdownWarning] {
+        let mut priority = of_kind(kind, kind.as_str());
+        priority.user = "sixth".into();
+        queue.push(priority.clone());
+        assert!(queue.items.iter().any(|item| item.id == priority.id));
+        assert_eq!(queue.items.len(), MAX_OUTBOX);
+    }
+    let mut retried = of_kind(Kind::Shutdown, "retry-shutdown");
+    retried.user = "seventh".into();
+    queue.requeue(vec![retried.clone()]);
+    assert_eq!(queue.items.front().unwrap().id, retried.id);
+    assert_eq!(queue.items.len(), MAX_OUTBOX);
 }

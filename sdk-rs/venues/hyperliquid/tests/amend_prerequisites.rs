@@ -632,3 +632,35 @@ fn fresh_mark(e: &mut Engine<Hyperliquid>, socket: SocketId, now: f64) {
     let text = serde_json::json!({"channel":"fastAssetCtxs","data":base64::engine::general_purpose::STANDARD.encode(zipped)}).to_string();
     message(e, socket, now, &text);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sizing_prerequisite_uses_write_reserve() {
+    let (mut e, _, _) = boot(true);
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: OWNER,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    e.prepare_dispatch(NOW);
+    let actions: Vec<_> = e.drain_actions().collect();
+    let mut reads = 0;
+    for action in actions {
+        if let Action::ManagedHttp(action) = action
+            && let safe_cex_engine::request_context::HttpAction::Prepare {
+                preparation,
+                request,
+                ..
+            } = *action
+        {
+            assert_eq!(kind(&request), "orderStatus");
+            assert!(e.http_request_write_owned(preparation));
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 1);
+}

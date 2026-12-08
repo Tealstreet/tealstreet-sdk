@@ -342,6 +342,13 @@ impl Coinbase {
             Err(e) => warn(cx, e),
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drb_authentication_request(&self, request: &Request) -> bool {
+        self.private_drb
+            .pending
+            .get(&request.ticket)
+            .is_some_and(|pending| matches!(pending.kind, Kind::Auth))
+    }
     fn drb_read(&mut self, cx: &mut Cx<'_, Pending>, kind: Kind, method: &str, params: Value) {
         self.private_drb.now = cx.now;
         let authentication = if matches!(kind, Kind::Auth) {

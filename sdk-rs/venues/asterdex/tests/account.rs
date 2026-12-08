@@ -1141,16 +1141,27 @@ fn position_mode_read_retries_are_jittered_below_their_nominal_backoff() {
 }
 
 fn signature_refusal_stops_mode_retries(options: Options) {
+    let v3 = options.application_id.is_some();
     let mut h = H::options_with_orders(options, "[]");
     h.reply(
         "/positionSide/dual",
         r#"{"code":-1000,"msg":"Signature check failed"}"#,
     );
+    if v3 {
+        h.reply("/time", r#"{"serverTime":1700000120000}"#);
+        h.reply(
+            "/positionSide/dual",
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+    }
     assert_eq!(
         h.errors
             .iter()
-            .filter(|message| message
-                .contains("Aster API key signature rejected: re-create the key (V3)"))
+            .filter(|message| message.contains(if v3 {
+                "Check your device clock and API wallet"
+            } else {
+                "Aster API key signature rejected: re-create the key (V3)"
+            }))
             .count(),
         1,
         "one actionable credential error: {:?}",

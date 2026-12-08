@@ -96,6 +96,10 @@ emits only allowlisted `error_command` values. This is caller-operation evidence
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
 
+`classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
+caller warning presentation. Its NotSent/no-effects contract is documented in
+`sdk-rs/README.md`; all-NotSent element reports are not an applied partial.
+
 Hyperliquid `/info` weight is coordinated by the resolved egress, never by account:
 direct clients keep the origin row, Tokyo HOW aliases and HTTP private fallback
 share one private-fleet row, and public CORS has a separate row. New fleet rows

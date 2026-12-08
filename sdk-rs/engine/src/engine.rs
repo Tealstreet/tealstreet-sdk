@@ -425,7 +425,7 @@ pub struct SocketContext {
 }
 
 /// Everything a host needs to open one socket; `Cx::connect` takes it or a bare URL.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct SocketSpec {
     pub url: String,
     /// Logical feed role lets hosts route identical venue URLs independently.
@@ -436,6 +436,12 @@ pub struct SocketSpec {
     pub headers: Vec<(&'static str, String)>,
     /// Binary protocols still receive text control responses through on_message.
     pub binary: bool,
+}
+
+impl std::fmt::Debug for SocketSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocketSpec { .. }")
+    }
 }
 
 impl SocketSpec {
@@ -523,6 +529,11 @@ pub enum Action {
         socket: SocketId,
     },
     Http(HttpRequest),
+    /// Native cleanup: hosts must refuse sends at or after this engine-clock deadline.
+    BoundedHttp {
+        request: HttpRequest,
+        deadline_ms: f64,
+    },
     ManagedHttp(Box<crate::request_context::HttpAction>),
     /// Shared outbound envelope. Drain unwraps nonzero signing attempts;
     /// zero carries a `WebSocketWriteBinding` for the host's final write claim.
@@ -582,6 +593,16 @@ impl PartialEq for Action {
             }
             (Self::WsClose { socket: a }, Self::WsClose { socket: b }) => a == b,
             (Self::Http(a), Self::Http(b)) => a == b,
+            (
+                Self::BoundedHttp {
+                    request: a,
+                    deadline_ms: b,
+                },
+                Self::BoundedHttp {
+                    request: c,
+                    deadline_ms: d,
+                },
+            ) => (a, b) == (c, d),
             (Self::ManagedHttp(a), Self::ManagedHttp(b)) => a == b,
             (
                 Self::SignedOutbound {
@@ -1010,12 +1031,20 @@ pub enum Query {
 }
 
 /// An HTTP response as the host received it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Response<'a> {
     pub status: u16,
     /// Raw `name: value` lines separated by `\n`; names in any case.
     pub headers: &'a str,
     pub body: &'a str,
+}
+
+impl std::fmt::Debug for Response<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Response<'a> {
@@ -1160,7 +1189,19 @@ struct ReadAuth {
     scope: AccountReadScope,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "native_http_budget.rs"]
+mod native_http_budget;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TimerContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
+}
+
 struct PendingHttp<P> {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -1236,7 +1277,7 @@ struct Polls {
 /// The engine timer state a poll change writes to.
 struct TimerSink<'a> {
     next_id: &'a mut crate::resource_ids::ResourceIds,
-    timers: &'a mut crate::IdMap<TimerId, ()>,
+    timers: &'a mut crate::IdMap<TimerId, TimerContext>,
     actions: &'a mut Vec<Action>,
 }
 
@@ -1646,7 +1687,7 @@ impl Polls {
         sink: &mut TimerSink<'_>,
     ) {
         self.entries[index].physical = Some(physical);
-        sink.timers.insert(physical, ());
+        sink.timers.insert(physical, Default::default());
         sink.actions.push(Action::SetTimer {
             timer: physical,
             at_ms,
@@ -1987,6 +2028,8 @@ impl OrdersRefresh {
 
 struct IoCore {
     websocket_write_host: bool,
+    independent_write_plans: bool,
+    native_independent_write_plans: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2013,6 +2056,8 @@ struct IoCore {
     http_plans_declared: bool,
     request_contexts: request_context_registry::ContextRegistry,
     http_delivery: Option<request_context_registry::Delivery>,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_delivery: bool,
     #[cfg(feature = "http-plans")]
     http_history_failure: Option<crate::request_context::Attempt>,
     // Typed cause of the HttpFailed being delivered: Network from the host,
@@ -2142,7 +2187,7 @@ struct IoCore {
     signing_latch: SigningLatch,
     streams: crate::IdMap<RequestId, (ArrayAt, ItemCheck)>,
     incoming: crate::IdMap<RequestId, Incoming>,
-    timers: crate::IdMap<TimerId, ()>,
+    timers: crate::IdMap<TimerId, TimerContext>,
     polls: Polls,
     next_id: crate::resource_ids::ResourceIds,
     /// Retained symbol buffers; only the active prefix belongs to the next frame.
@@ -2304,6 +2349,8 @@ impl Default for IoCore {
     fn default() -> Self {
         Self {
             websocket_write_host: false,
+            independent_write_plans: false,
+            native_independent_write_plans: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -2323,6 +2370,8 @@ impl Default for IoCore {
             http_plans_declared: true,
             request_contexts: Default::default(),
             http_delivery: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_write_delivery: false,
             #[cfg(feature = "http-plans")]
             http_history_failure: None,
             startup_causes: Default::default(),
@@ -2977,6 +3026,8 @@ impl<P> Cx<'_, P> {
         self.io.pending.insert(
             id,
             PendingHttp {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_write_owned: self.io.core.budget_write_owned(),
                 startup,
                 value: pending,
                 auth: None,
@@ -3936,14 +3987,28 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        let protective_refusal = error.cause_code
+            == Some(crate::ErrorCause::ProtectiveAmendRefused)
+            && error.unsent_without_effects();
+        let level = if protective_refusal {
+            Level::Warn
+        } else {
+            level
+        };
         let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
+            Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {
+                Some("PROTECTIVE_AMEND_REFUSED")
+            }
             Some(cause) => cause.order_refusal_str(),
             None => None,
         };
         if let Some(cause) = cause {
             fields.push(("causeCode", cause.into()));
+        }
+        if protective_refusal {
+            fields.push(("outcome", "notSent".into()));
         }
         if let Some(kind) = error.kind {
             fields.push(("kind", kind.as_str().into()));
@@ -4189,6 +4254,9 @@ impl crate::engine::CoreCx<'_> {
             .core
             .visible_cancel_commands
             .retain(|id| *id != command);
+        if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -4261,6 +4329,7 @@ impl crate::engine::CoreCx<'_> {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
                 let mut error = error.with_ip_whitelist_hint();
+                error.clear_unsafe_protective_refusal();
                 if error
                     .cause_code
                     .is_some_and(crate::ErrorCause::expected_refusal)
@@ -4576,6 +4645,32 @@ pub trait Venue {
     /// has sealed and retired it. No Store, response or completion authority.
     fn discard_unproven_http_command(&mut self, _owner: crate::request_context::Owner) {}
 
+    /// Link bounded independent cancellation cleanup only for adopting venues.
+    fn independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Native queues need their own retirement adapter; other venues omit it.
+    fn native_independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Compose unresolved leg warnings at expiry; the view cannot send.
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        error
+    }
+
     /// Finish retained queues outside another command's HTTP delivery.
     /// Context validation and journal projection still govern every completion.
     fn finish_deferred_commands(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
@@ -4716,6 +4811,16 @@ pub trait Venue {
         Self: Sized,
     {
         true
+    }
+
+    /// Retire native deferred/queued cancellation state after its engine bound.
+    /// Physical requests have already been retired; this cannot extend the lease.
+    fn on_native_independent_expired(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        _error: VenueError,
+    ) {
     }
 
     /// Render a journal-classified write failure and its warnings at publication.
@@ -4976,6 +5081,12 @@ pub trait Venue {
     }
     /// Per-request continuation: what to do with the response.
     type Pending;
+    /// Native accounting only: queued jobs and shared session authentication can name
+    /// write prerequisites. This grants no execution or signing authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
+        None
+    }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
     fn account_auth_outcome(
@@ -5463,6 +5574,8 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.independent_write_plans = V::independent_write_plans();
+        core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -6318,7 +6431,22 @@ impl<V: Venue> Engine<V> {
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
         self.assert_live();
+        self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
+        if let Event::TimerFired { timer } = &event
+            && let Some(at_ms) = self
+                .io
+                .core
+                .request_contexts
+                .independent_timer_deadline(*timer)
+            && now < at_ms
+        {
+            self.io.core.actions.push(Action::SetTimer {
+                timer: *timer,
+                at_ms,
+            });
+            return;
+        }
         #[cfg(feature = "address-nonce")]
         {
             self.poll_address_setup(
@@ -6586,6 +6714,23 @@ impl<V: Venue> Engine<V> {
             &mut self.io.core.startup_delivery,
             crate::startup_causes::Delivery::new(sections, status),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_budget = {
+            let write_owned = request
+                .and_then(|id| self.io.pending.get(&id))
+                .map(|pending| pending.budget_write_owned)
+                .or_else(|| match &event {
+                    Event::TimerFired { timer } => self
+                        .io
+                        .core
+                        .timers
+                        .get(timer)
+                        .map(|timer| timer.budget_write_owned),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            std::mem::replace(&mut self.io.core.budget_write_delivery, write_owned)
+        };
         let previous = std::mem::replace(&mut self.io.core.http_delivery, delivery.clone());
         #[cfg(feature = "managed-sockets")]
         let socket_message = self.io.core.socket_message.take();
@@ -6605,6 +6750,10 @@ impl<V: Venue> Engine<V> {
             self.io.core.http_history_failure = None;
         }
         self.io.core.http_delivery = previous;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = previous_budget;
+        }
         #[cfg(feature = "managed-sockets")]
         {
             self.io.core.socket_message = socket_message;
@@ -6879,24 +7028,37 @@ impl<V: Venue> Engine<V> {
                         &make_failure(),
                         false,
                     );
-                    #[cfg(feature = "http-plans")]
-                    {
-                        use request_context_registry::ReleasedReadFailure;
-                        let origin = if kind == ErrorKind::Network {
-                            Some(ReleasedReadFailure::Network)
-                        } else if _physical_timeout && kind == ErrorKind::Timeout {
-                            Some(ReleasedReadFailure::PhysicalTimeout)
-                        } else {
-                            None
-                        };
-                        cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.http_delivery.as_ref().and_then(|delivery| {
+                            cx.io.core.request_contexts.independent_failure(delivery)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        {
+                            use request_context_registry::ReleasedReadFailure;
+                            let origin = if kind == ErrorKind::Network {
+                                Some(ReleasedReadFailure::Network)
+                            } else if _physical_timeout && kind == ErrorKind::Timeout {
+                                Some(ReleasedReadFailure::PhysicalTimeout)
+                            } else {
+                                None
+                            };
+                            cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                                self.venue.on_http_failed(cx, pending.value, make_failure());
+                            });
+                        }
+                        #[cfg(not(feature = "http-plans"))]
+                        cx.with_owned_read_failure(make_failure, |cx| {
                             self.venue.on_http_failed(cx, pending.value, make_failure());
                         });
                     }
-                    #[cfg(not(feature = "http-plans"))]
-                    cx.with_owned_read_failure(make_failure, |cx| {
-                        self.venue.on_http_failed(cx, pending.value, make_failure());
-                    });
                 }
             }
             Event::TimerFired { timer } => {
@@ -6940,7 +7102,20 @@ impl<V: Venue> Engine<V> {
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = !matches!(
+                        action,
+                        VenueAction::ScheduleCancel { .. }
+                            | VenueAction::CancelAccountOrders
+                            | VenueAction::SetAccountTier { .. }
+                    );
+                }
                 self.venue.on_venue_action(&mut cx, command, action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                }
                 cx.io.core.request_contexts.dispatch_class = Default::default();
                 cx.io.core.request_contexts.dispatch = None;
                 cx.io.end_command_entry();
@@ -7396,6 +7571,8 @@ impl<V: Venue> Engine<V> {
         }
         let delivery = self.io.core.http_delivery.take();
         let entry = self.io.core.command_entry.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let budget_delivery = std::mem::take(&mut self.io.core.budget_write_delivery);
         #[cfg(feature = "order-locks")]
         let order_response = self.io.core.order_response_token.take();
         self.venue.finish_deferred_commands(&mut Cx {
@@ -7438,6 +7615,10 @@ impl<V: Venue> Engine<V> {
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = budget_delivery;
+        }
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_response_token = order_response;
@@ -8163,6 +8344,7 @@ impl<V: Venue> Engine<V> {
 
     pub fn prepare_dispatch(&mut self, now: f64) {
         self.assert_live();
+        self.expire_independent_writes(now);
         #[cfg(feature = "address-nonce")]
         self.poll_address_setup(
             now,
@@ -8511,6 +8693,36 @@ impl<V: Venue> Engine<V> {
             self.io.assert_actions_safe();
         }
         self.flush_journal_unknowns();
+        if V::native_independent_write_plans() {
+            // Retirement callbacks can leave packets in dispatch's local queue.
+            let pending = &self.io.pending;
+            self.io.core.actions.retain_mut(|action| {
+                if matches!(action, Action::Http(request) if !pending.contains_key(&request.id)) {
+                    crate::signing_dispatch::wipe(action);
+                    return false;
+                }
+                true
+            });
+            for action in self.io.core.actions.iter_mut() {
+                if let Action::Http(request) = action
+                    && let Some(deadline_ms) = self
+                        .io
+                        .core
+                        .request_contexts
+                        .native_request_deadline(request.id)
+                {
+                    let Action::Http(request) =
+                        std::mem::replace(action, Action::ClearTimer { timer: TimerId(0) })
+                    else {
+                        unreachable!()
+                    };
+                    *action = Action::BoundedHttp {
+                        request,
+                        deadline_ms,
+                    };
+                }
+            }
+        }
         self.io.core.actions.drain(..)
     }
 
@@ -8858,7 +9070,13 @@ impl CoreCx<'_> {
     }
     pub(crate) fn set_timer(&mut self, delay_ms: f64) -> TimerId {
         let timer = TimerId(self.io.next());
-        self.io.core.timers.insert(timer, ());
+        #[cfg(target_arch = "wasm32")]
+        let context = TimerContext::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = TimerContext {
+            budget_write_owned: self.io.core.budget_write_owned(),
+        };
+        self.io.core.timers.insert(timer, context);
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: self.now + delay_ms,
@@ -12183,6 +12401,23 @@ mod public_retry_tests {
                     .contains(&("causeCode", cause.order_refusal_str().unwrap().into()))
             );
         }
+        let guard =
+            crate::protective_amend::refused(Some("the last price reference is stale".into()));
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &guard);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Warn);
+        assert!(
+            notice
+                .fields
+                .contains(&("causeCode", "PROTECTIVE_AMEND_REFUSED".into()))
+        );
+        assert!(notice.fields.contains(&("outcome", "notSent".into())));
+        let mut unprotected = guard;
+        unprotected.protection = Some(crate::error::Protection::Unprotected);
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &unprotected);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Error);
+        assert!(!notice.fields.iter().any(|(key, _)| *key == "causeCode"));
         let balance = VenueError {
             venue_code: Some("-2019".into()),
             venue_message: Some("Margin is insufficient.".into()),

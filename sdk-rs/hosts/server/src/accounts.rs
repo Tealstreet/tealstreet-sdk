@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod proof_queue;
+mod resident_budget;
 mod retention;
 pub(crate) use admission::ProbePermit;
 pub(crate) mod identity;
@@ -53,6 +54,42 @@ pub(crate) enum SigningModeRefusalReason {
 enum DelegatedSetup {
     Pair(DelegatedPair),
     Resident(Arc<ResidentCopy>),
+}
+
+#[derive(Debug)]
+enum InitError {
+    Message(String),
+    RequestBudget,
+}
+impl From<String> for InitError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+impl From<&str> for InitError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+impl From<crate::admission::RegistrationError> for InitError {
+    fn from(error: crate::admission::RegistrationError) -> Self {
+        match error {
+            crate::admission::RegistrationError::RateLimited => Self::RequestBudget,
+            crate::admission::RegistrationError::Unavailable => {
+                Self::Message("Signer registration unavailable".into())
+            }
+        }
+    }
+}
+impl InitError {
+    fn message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::RequestBudget => safe_cex_native::HttpPrepareError::BudgetRefused
+                .message()
+                .into(),
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -1112,6 +1149,9 @@ struct InitAttempt<'a> {
     published: bool,
     /// Keep the reset registration alive through construction and publication.
     _probe: Option<ProbePermit>,
+    budget: &'a resident_budget::Budget,
+    resident_reservation: Option<resident_budget::Reservation<'a>>,
+    retired_resident: Option<Arc<Account>>,
 }
 
 impl InitAttempt<'_> {
@@ -1147,6 +1187,11 @@ impl InitAttempt<'_> {
         }
         if account.delegated().is_some() {
             self.check_delegated_bar()?;
+            if let Some(reservation) = &self.resident_reservation {
+                self.retired_resident = reservation.commit_replacement(&mut accounts)?;
+            } else {
+                self.budget.check(&accounts, &self.key, None)?;
+            }
             self.lift_delegated_bar();
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
@@ -1201,6 +1246,7 @@ pub struct Registry {
     accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
+    resident_budget: resident_budget::Budget,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1223,6 +1269,8 @@ pub struct Registry {
     algos_ended: Arc<tokio::sync::watch::Sender<u64>>,
     /// 5-10 account starts per second per egress IP, with jitter (DESIGN sizing).
     pacer: crate::pacing::Pacer,
+    fairness: crate::admission_fairness::Fairness,
+    venue_budget: Arc<crate::venue_budget::Budget>,
     /// Why algos stopped while no browser was there to see it, one per
     /// (user, account), for that account's next init.
     notices: Notices,
@@ -1678,6 +1726,7 @@ impl Registry {
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
+            resident_budget: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -1694,6 +1743,8 @@ impl Registry {
             drain: tokio::sync::watch::channel(Drain::Off).0,
             algos_ended: Arc::new(tokio::sync::watch::channel(0).0),
             pacer: crate::pacing::Pacer::new(7, Duration::from_millis(60)),
+            fairness: Default::default(),
+            venue_budget: Arc::default(),
             notices: Arc::default(),
             presence: Arc::default(),
             repairs: Mutex::default(),
@@ -2033,6 +2084,9 @@ impl Registry {
             expires_at_ms,
             published: false,
             _probe: None,
+            budget: &self.resident_budget,
+            resident_reservation: None,
+            retired_resident: None,
         })
     }
 
@@ -2049,6 +2103,7 @@ impl Registry {
     ) -> Result<Arc<Account>, String> {
         self.obtain_with_pair(user, init, public_only, holder, token, outbox, None, None)
             .await
+            .map_err(InitError::message)
     }
 
     /// Host-only entry point after handover verification. Never opens socket data.
@@ -2065,6 +2120,7 @@ impl Registry {
         pair.validate(init)?;
         self.obtain_with_pair(user, init, false, holder, token, outbox, Some(pair), None)
             .await
+            .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2114,6 +2170,7 @@ impl Registry {
             Some(account),
         )
         .await
+        .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2127,7 +2184,7 @@ impl Registry {
         outbox: Outbox,
         pair: Option<DelegatedPair>,
         proof: Option<ProbePermit>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         self.obtain_with_setup(
             user,
             init,
@@ -2154,7 +2211,7 @@ impl Registry {
         setup: Option<DelegatedSetup>,
         proof: Option<ProbePermit>,
         apply: Option<Arc<Account>>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         let expires_at_ms = token.as_ref().map(|(_, expires)| *expires);
         crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
         if self.stopping.load(Ordering::Relaxed) {
@@ -2171,13 +2228,13 @@ impl Registry {
             self.signing_mode_refusal_detail(user, init, public_only, delegated)
             && (!probed || !matches!(reason, SigningModeRefusalReason::ResidentModeConflict))
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         if public_only
             && let Some(refusal) =
                 self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         let fingerprint = if delegated {
             crate::delegated::fingerprint(init)
@@ -2314,6 +2371,7 @@ impl Registry {
                                 return Err("Account is retiring; account not attached".into());
                             }
                             attempt.check_delegated_bar()?;
+                            self.resident_budget.check(&accounts, &attempt.key, None)?;
                             let upgraded =
                                 match (public, attempt.authority.proved_registration.as_deref()) {
                                     (Some(proof), _) => account
@@ -2366,7 +2424,7 @@ impl Registry {
                     && let Some(refusal) =
                         self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
                 {
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
                 if apply.is_none() {
                     self.dispose(
@@ -2375,6 +2433,14 @@ impl Registry {
                     );
                 }
             }
+        }
+        if delegated {
+            let accounts = self.accounts.lock().unwrap();
+            attempt.resident_reservation = Some(self.resident_budget.reserve(
+                &accounts,
+                key.clone(),
+                init.replace_retained_account.as_deref(),
+            )?);
         }
         let live = Live {
             outbox: outbox.clone(),
@@ -2401,7 +2467,7 @@ impl Registry {
             if let Some(link) = &account.link {
                 link.mark_unavailable();
             }
-            return Err(error);
+            return Err(error.into());
         }
         self.user_drains.track(
             user,
@@ -2440,9 +2506,17 @@ impl Registry {
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
+        if let Some(retired) = attempt.retired_resident.take() {
+            self.dispose_for(
+                &retired,
+                Disposal::Replaced,
+                "retained account replaced by its owner",
+                None,
+            );
+        }
         if let Some(replaced) = replaced {
             // Only current settings can publish; identical inits may still race.
             // Its holders go too, so the losing socket stops calling a stopped account.
@@ -2467,7 +2541,7 @@ impl Registry {
         plan: &RoutingPlan,
         token: Option<(String, u64)>,
         authority: &InitAuthority,
-    ) -> Result<safe_cex_crypto::admission::PublicKey, String> {
+    ) -> Result<safe_cex_crypto::admission::PublicKey, InitError> {
         let account_index = init
             .application_id
             .as_deref()
@@ -2488,6 +2562,7 @@ impl Registry {
         let transport = NetworkTransport::with_routing(plan.clone(), proxy_token.provider())
             .with_venue(&init.exchange_name)
             .with_report_user(safe_cex_native::report::ReportUser::new(user))
+            .with_request_budget(self.venue_budget.admission(user, &init.exchange_name, true))
             .with_io_guard(allowed.clone());
         #[cfg(test)]
         let transport = crate::delegated_e2e_io::Io::new(transport, self.e2e_venue.clone());
@@ -2502,8 +2577,7 @@ impl Registry {
             index,
             allowed,
         )
-        .await
-        .map_err(|_| "Signer registration unavailable")?;
+        .await?;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(expiry, now_ms())?;
         if let Some(expected) = &authority.proved_registration
@@ -2526,8 +2600,9 @@ impl Registry {
         outbox: Outbox,
         authority: &InitAuthority,
         setup: Option<DelegatedSetup>,
-    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), String> {
-        self.pacer.admit().await;
+    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), InitError> {
+        let admission = self.fairness.reserve(user)?;
+        admission.admit(&self.pacer).await;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(token.as_ref().map(|(_, expires)| *expires), now_ms())?;
         let venue = init.exchange_name.clone();
@@ -2724,12 +2799,17 @@ impl Registry {
         let authority = authority.clone();
         #[cfg(test)]
         let e2e_venue = self.e2e_venue.clone();
+        let request_budget =
+            (!user.is_empty()).then(|| self.venue_budget.admission(user, &venue, false));
         let placed = self.threads.place(move |placement| {
             if let Err(error) = authority.check_admission() {
                 let _ = spawned.send(Err(error));
                 return;
             }
             let mut transport = NetworkTransport::with_routing(plan, tokens).with_venue(&venue);
+            if let Some(budget) = request_budget {
+                transport = transport.with_request_budget(budget);
+            }
             if let Some(user) = &config.report_user {
                 transport = transport.with_report_user(user.clone());
             }
@@ -5147,9 +5227,8 @@ pub(crate) mod tests {
             std::future::poll_fn(|cx| std::task::Poll::Ready(stale.as_mut().poll(cx).is_pending()))
                 .await
         );
-        let fresh = registry
-            .obtain("u", &new, false, 8, None, Arc::new(|_| true))
-            .await;
+        let fresh = registry.obtain("u", &new, false, 8, None, Arc::new(|_| true));
+        let (fresh, stale) = tokio::join!(fresh, stale);
         let expected = prepare(&new, false, Some(SignerLink::new(8, Arc::new(|_| true))))
             .err()
             .unwrap();
@@ -5158,7 +5237,7 @@ pub(crate) mod tests {
             expected,
             "new settings reach ordinary preparation"
         );
-        let error = stale.await.err().expect("superseded init must be refused");
+        let error = stale.err().expect("superseded init must be refused");
         assert!(
             error.contains("superseded"),
             "older settings resumed after a newer init: {error}"

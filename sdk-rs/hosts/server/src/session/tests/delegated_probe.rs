@@ -373,7 +373,17 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     let mut results = session.take_verified();
     let init = payload(&mut session, Some("first"));
     session.init(init).await.unwrap();
+    session
+        .msg(AccountMsg {
+            op: "subscribeOHLCV".into(),
+            data: json!({"symbol":"BTCUSDT","interval":"1m"}),
+            account_name: Some("acct".into()),
+        })
+        .await;
+    assert_eq!(session.early["acct"].len(), 1);
     finish(&mut session, &mut results).await;
+    assert!(session.early.is_empty());
+    assert_eq!(session.joined["acct"].subscriptions.len(), 1);
     let original = f
         .registry
         .held("alice", "acct", session.socket)
@@ -393,7 +403,26 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     let reads = f.private_reads.load(Ordering::SeqCst);
     let init = payload(&mut session, Some("second"));
     session.init(init).await.unwrap();
+    for (op, interval) in [
+        ("unsubscribeOHLCV", "1m"),
+        ("unsubscribeOHLCV", "1m"),
+        ("subscribeOHLCV", "5m"),
+    ] {
+        session
+            .msg(AccountMsg {
+                op: op.into(),
+                data: json!({"symbol":"BTCUSDT","interval":interval}),
+                account_name: Some("acct".into()),
+            })
+            .await;
+    }
+    assert_eq!(session.early["acct"].len(), 3);
+    assert_eq!(session.joined["acct"].subscriptions, subscriptions);
     finish(&mut session, &mut results).await;
+    assert!(
+        session.early.is_empty(),
+        "successful same-resident re-init replays pending topics"
+    );
     assert!(Arc::ptr_eq(
         &original,
         &f.registry.held("alice", "acct", session.socket).unwrap()
@@ -403,7 +432,13 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
         "a running account still requires a fresh probe"
     );
     assert!(original.handle.disposal_cause().is_none());
-    assert_eq!(session.joined["acct"].subscriptions, subscriptions);
+    assert_eq!(
+        session.joined["acct"].subscriptions,
+        HashMap::from([(
+            json!({"op":"subscribeCandles","symbol":"BTCUSDT","interval":"5m"}).to_string(),
+            1
+        )])
+    );
     session.close();
 }
 

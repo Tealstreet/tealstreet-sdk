@@ -21,9 +21,15 @@ export class UnsupportedVenueRouteError extends Error {
   readonly code = 'UNSUPPORTED_VENUE_ROUTE';
   readonly kind = 'unsupported';
 
-  constructor() {
+  constructor(refusedUrl?: string) {
+    let host = '';
+    try {
+      host = refusedUrl ? new URL(refusedUrl).hostname : '';
+    } catch {
+      // Keep the generic refusal when there is no valid absolute URL.
+    }
     super(
-      'this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+      `this venue route${host ? ` (host: ${host})` : ''} is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.`,
     );
   }
 }
@@ -948,7 +954,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                         // Create a proper Error object with URL context for better Sentry tracking
                         const unsupported = data.error === 'HTTP request error: The URL is not allowed';
                         const tunnelError: Error = unsupported
-                          ? new UnsupportedVenueRouteError()
+                          ? new UnsupportedVenueRouteError(websocketRequest.url)
                           : new Error(
                               `${stripDiagnosticUrlQueries(formatTradeTunnelErrorMessage(data.error))} (URL: ${diagnosticUrl(websocketRequest.url)})`,
                             );

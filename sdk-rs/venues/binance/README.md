@@ -174,10 +174,11 @@ An algo cancel's `-2011` or `-2013` on its owning endpoint settles that leg:
 it ended between the read and cancel. A native refusal or ambiguous 2xx reply to
 a cascade leg cancel keeps its original failure in the command journal and names
 that leg as possibly open, but the independent remaining legs are still checked
-and cancelled. Unknown cancels are never resent. A transport failure or HTTP 503
-still seals the command in the engine: the warning names the unchecked TP leg
-and tells the user to check open orders and cancel it if still there. PM retains
-its separate targeted read-back requirement.
+and cancelled. Unknown cancels are never resent. Transport failures and HTTP 503
+also continue bounded sibling cleanup through the engine-owned independent plan
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains. At the
+deadline, unresolved or unchecked legs still ask the user to check open orders
+and cancel them if still there. PM retains its separate targeted read-back requirement.
 If the one allowed signature resend is refused before submission, its in-flight
 leg is named as possibly open alongside queued legs. A successful resend leaves
 no warning about that leg.

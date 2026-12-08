@@ -784,3 +784,42 @@ test('error-name descriptor reentry cannot settle a retired preparation', async 
   assert.deepEqual(r.events, []);
   r.host.dispose();
 });
+
+
+test('bounded native HTTP refuses a drained packet and late preparation, but sends before expiry', async () => {
+  for (const stage of ['drained', 'preparing', 'ready']) {
+    let resolve, sent = 0, cancelled = 0;
+    const prepared = {
+      bind: () => ({ ready: () => true, dispatch() { sent++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }),
+      cancel() { cancelled++; },
+    };
+    const r = rig(() => stage === 'preparing' ? new Promise((done) => { resolve = done; }) : prepared);
+    r.at(stage === 'drained' ? 51 : 1);
+    r.host.execute({ op: 'http', ...packet, deadlineMs: 51 });
+    await tick();
+    if (stage === 'preparing') { r.at(51); resolve(prepared); await tick(); }
+    assert.equal(sent, stage === 'ready' ? 1 : 0);
+    assert.equal(r.events.some((event) => event[0] === 'httpFailed'), stage !== 'ready');
+    if (stage !== 'drained') assert.equal(cancelled, 1);
+    r.host.dispose();
+  }
+});
+
+test('bounded native proof reads preserve secondary preparation intent', async () => {
+  for (const route of [undefined, 'primary', 'secondary']) {
+    let sent = 0;
+    const r = rig((request) => {
+      assert.equal(request.route, route);
+      assert.equal(request.intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && request.intent !== 'secondary') throw new Error('wrong read egress');
+      return { bind: () => ({ ready: () => true, dispatch() {
+        sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
+      } }) };
+    });
+    r.host.execute({ op: 'http', ...packet, method: 'GET', route, deadlineMs: 51 });
+    await tick();
+    assert.equal(sent, 1);
+    assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
+    r.host.dispose();
+  }
+});
