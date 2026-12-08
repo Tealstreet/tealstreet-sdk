@@ -75,7 +75,13 @@ impl SectionDeltas {
             spans.push((offset, is_native));
             offset += 8 + payload.len();
         }
-        if !any || offset != frame.len() {
+        if offset != frame.len() {
+            // Forwarded as it is, so the client now holds whatever it carries:
+            // every later section goes whole until a new baseline.
+            self.sent.clear();
+            return None;
+        }
+        if !any {
             return None;
         }
         let now = f64::from_le_bytes(frame[8..16].try_into().ok()?);
@@ -469,5 +475,15 @@ mod tests {
         assert_eq!(sections.len(), 1);
         assert_eq!(u16::from_le_bytes([rewritten[18], rewritten[19]]), REVISION);
         assert!(deltas.rewrite(&empty(6.0)).is_none());
+        // A frame it cannot walk goes as it is and drops the baseline.
+        let mut torn = frame.clone();
+        torn.push(0);
+        assert!(deltas.rewrite(&torn).is_none());
+        let next = deltas.rewrite(&frame).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(next[28..32].try_into().unwrap()),
+            0,
+            "whole"
+        );
     }
 }

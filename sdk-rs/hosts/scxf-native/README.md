@@ -80,7 +80,9 @@ Babel with `@react-native/babel-preset` and `enableBabelRuntime: false`, as the
 app builds it), prepend `globalThis.scxfCorpus = { speed, rounds, base64 }` with
 one corpus file, and run `hermes -O`. Measured 2026-12-09 on an M-series Mac,
 torture load (200 orders, 25 positions, 20 chasers and TWAPs, every price moving
-each 60 ms frame), whole → patched, per frame:
+each 60 ms frame), whole → patched, per frame. The frames hold only the native
+sections 26–33, so these are those sections' bytes and decode time, not a whole
+hosted frame's: ORDERS, POSITIONS, tickers and books are unchanged and not counted.
 
 | Speed | Bytes | Base64 on the wire | V8 decode (wire.mjs) | Hermes decode (wire.mjs) | Native decode (this crate) |
 | ----- | ----- | ------------------ | -------------------- | ------------------------ | -------------------------- |
