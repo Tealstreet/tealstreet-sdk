@@ -380,7 +380,7 @@ impl Managed {
             return Err(Error::Revoked);
         }
         self.validate(registry, now)?;
-        registry.egress_live(self.lifecycle.context())
+        registry.validate_send(self.lifecycle.context(), now)
     }
 
     pub(super) fn delivery(&self) -> request_context_registry::Delivery {
@@ -928,6 +928,8 @@ impl<P> Cx<'_, P> {
                 self.io.pending.insert(
                     request,
                     PendingHttp {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        budget_write_owned: self.io.core.budget_write_owned(),
                         startup,
                         value: pending,
                         auth: None,
@@ -1240,7 +1242,7 @@ impl crate::engine::CoreCx<'_> {
         {
             bound.push(request);
         }
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: deadline,
@@ -1424,7 +1426,43 @@ impl crate::engine::CoreIo<'_> {
         }
     }
 
+    pub(super) fn retire_native_independent_request(&mut self, request: RequestId) -> bool {
+        let mut unsent = self
+            .core
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(packet) if packet.id == request));
+        self.pending.discard(request);
+        self.core.streams.remove(&request);
+        self.core.incoming.remove(&request);
+        #[cfg(feature = "order-locks")]
+        self.core.order_read_tokens.remove(&request);
+        if let Some(signing) = self.core.signing.remove_request(request) {
+            unsent = true;
+            self.core.actions.push(Action::ClearTimer {
+                timer: signing.timer,
+            });
+        }
+        self.core.actions.retain(|action| match action {
+            Action::Http(packet) => packet.id != request,
+            Action::SignedOutbound { outbound, .. } => {
+                !matches!(&**outbound, Action::Http(packet) if packet.id == request)
+            }
+            _ => true,
+        });
+        unsent
+    }
+
     pub(super) fn retire_http_command(&mut self, command: CommandId) {
+        let requests = self
+            .core
+            .request_contexts
+            .native_independent_requests(command)
+            .to_vec();
+        for request in requests {
+            self.retire_native_independent_request(request);
+        }
+
         #[cfg(feature = "http-plans")]
         if let Some(timer) = self.core.request_contexts.plan_timer(command) {
             self.core.timers.remove(&timer);
@@ -1716,6 +1754,32 @@ impl<V: Venue> Engine<V> {
                 .lifecycle
                 .request_class()
         })
+    }
+
+    /// Read prerequisites of a write spend the host's write reserve, not its read allowance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_request_write_owned(&self, token: Preparation) -> bool {
+        self.http_preparation_pending(token)
+            && self
+                .io
+                .core
+                .managed_http
+                .get(&token.attempt().request)
+                .is_some_and(|managed| {
+                    self.io
+                        .core
+                        .request_contexts
+                        .write_owned(managed.lifecycle.context().owner())
+                        || self
+                            .io
+                            .pending
+                            .get(&token.attempt().request)
+                            .is_some_and(|pending| {
+                                self.venue
+                                    .http_budget_write_owned(&pending.value)
+                                    .unwrap_or(pending.budget_write_owned)
+                            })
+                })
     }
 
     /// Descriptive command ownership for host-side caller fences; grants no send authority.
@@ -2123,6 +2187,11 @@ impl<V: Venue> Engine<V> {
         self.io.core.request_contexts.enter_delivery(&delivery);
         if let Some(pending) = self.io.discard_managed(request) {
             self.begin_event_scope();
+            #[cfg(not(target_arch = "wasm32"))]
+            let previous_budget = std::mem::replace(
+                &mut self.io.core.budget_write_delivery,
+                pending.budget_write_owned,
+            );
             #[cfg(feature = "http-plans")]
             {
                 self.io.core.http_history_failure = None;
@@ -2143,6 +2212,10 @@ impl<V: Venue> Engine<V> {
                 cx.finish_owned_read_failure(&delivery, error);
             });
             self.io.core.http_delivery = previous;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.io.core.budget_write_delivery = previous_budget;
+            }
         }
         self.io.core.request_contexts.exit_delivery(&delivery);
         #[cfg(feature = "repair-mutations")]
@@ -2970,31 +3043,42 @@ impl<V: Venue> Engine<V> {
                         store: &mut self.store,
                         io: &mut self.io,
                     };
-                    #[cfg(feature = "http-plans")]
-                    let sealed = if let Some(failure) = cx
-                        .io
-                        .core
-                        .request_contexts
-                        .independent_plan_failure(&delivery, error.clone())
-                    {
-                        cx.with_independent_plan_failure(
-                            plan.as_ref()
-                                .expect("independent failure belongs to a Plan"),
-                            failure,
-                            |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
-                        )
-                    } else if let Some(plan) = &plan {
-                        cx.fail_plan_owned(plan, error)
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.request_contexts.independent_failure(&delivery)
                     } else {
-                        cx.fail_context(&delivery.context, error)
+                        None
                     };
-                    #[cfg(feature = "http-plans")]
-                    let context_sealed = sealed.is_ok() && plan.is_none();
-                    #[cfg(not(feature = "http-plans"))]
-                    let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
-                    if context_sealed {
-                        self.venue
-                            .discard_unproven_http_command(delivery.context.owner());
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        let sealed = if let Some(failure) = cx
+                            .io
+                            .core
+                            .request_contexts
+                            .independent_plan_failure(&delivery, error.clone())
+                        {
+                            cx.with_independent_plan_failure(
+                                plan.as_ref()
+                                    .expect("independent failure belongs to a Plan"),
+                                failure,
+                                |cx, failure| self.venue.on_http_failed(cx, pending.value, failure),
+                            )
+                        } else if let Some(plan) = &plan {
+                            cx.fail_plan_owned(plan, error)
+                        } else {
+                            cx.fail_context(&delivery.context, error)
+                        };
+                        #[cfg(feature = "http-plans")]
+                        let context_sealed = sealed.is_ok() && plan.is_none();
+                        #[cfg(not(feature = "http-plans"))]
+                        let context_sealed = cx.fail_context(&delivery.context, error).is_ok();
+                        if context_sealed {
+                            self.venue
+                                .discard_unproven_http_command(delivery.context.owner());
+                        }
                     }
                 }
             } else {

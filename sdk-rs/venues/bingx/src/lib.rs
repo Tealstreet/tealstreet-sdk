@@ -241,12 +241,18 @@ impl Bingx {
     }
 
     fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+        for (id, attached) in self.account.drain_protection_evidence() {
+            self.trading.observe_protection_evidence(id, attached);
+        }
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
             self.trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
+        }
+        for id in self.account.drain_terminal_evidence() {
+            self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
     }
@@ -1101,7 +1107,10 @@ impl Venue for Bingx {
                 }
                 self.on_item(cx, &mut signed.inner, item);
             }
-            Pending::Account(request) => self.account.on_item(cx, request, item),
+            Pending::Account(request) => {
+                self.account.on_item(cx, request, item);
+                self.observe_orders(cx);
+            }
             Pending::Trade(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
             Pending::PriceBand(_) => {}
@@ -1590,6 +1599,19 @@ impl Venue for Bingx {
                 safe_cex_engine::VenueError::new(error).kind(safe_cex_engine::ErrorKind::Internal),
             ),
         }
+    }
+
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.trading.independent_cleanup_expired(owner, error)
     }
 
     fn on_http_failed(

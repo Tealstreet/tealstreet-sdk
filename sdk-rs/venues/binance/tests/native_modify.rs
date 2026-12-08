@@ -659,6 +659,9 @@ fn a_lost_modify_reply_gets_one_read_only_confirmation() {
             h.command_notices.iter().filter(|(id, _)| *id == 91).count(),
             1
         );
+        amend(&mut h, 92, Some(price + 1.0), Some(8.0));
+        let next = take_modify(&mut h, variant);
+        assert_eq!(next.method, Method::Put, "{variant:?}");
     }
 }
 
@@ -762,6 +765,10 @@ fn inconclusive_readbacks_keep_unknown_and_never_retry() {
                     .unwrap()
                     .ends_with(path(variant))
             }));
+            assert!(writes(&h).is_empty());
+            amend(&mut h, 92, Some(price + 1.0), Some(8.0));
+            assert_eq!(failure(&h, 92).outcome, Some(Outcome::NotSent));
+            assert!(failure(&h, 92).message.contains("An earlier order"));
             assert!(writes(&h).is_empty());
         }
     }

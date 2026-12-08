@@ -105,8 +105,15 @@ CLI-local credential schemas or exchange support tables.
 Watch modes (wa, wp, wo, wm, watch chart, watch chase) need to "take over" the terminal to:
 
 1. Display live-updating content
-2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args); arrows, PgUp/PgDn and Home/End scroll a frame taller than the terminal (`viewportFrame`)
+2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args); arrows, PgUp/PgDn and Home/End scroll wrapped terminal rows (`viewportFrame`), including a single line taller than the screen
 3. Prevent the REPL prompt from showing
+
+Watch messages remain scrollable for the whole watch. `WatchMessages` drains
+them to stdout in `recreateReadline()` after the alternate screen closes, so
+they stay in session scrollback; login changes clear them before watch cleanup.
+Empty chart views also render their messages. Wrapping preserves grapheme
+clusters and strips redundant formatter clear/home controls before paging or
+redirecting output.
 
 **Exit Keys** (centralized in `utils/exit-keys.ts`):
 

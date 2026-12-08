@@ -188,3 +188,9 @@ under NX strict language options. Native-unit, nullability, transfer, sequence,
 structural-sharing and recovery fixtures must exercise the real wire reader.
 Test producers may encode generated DTOs as SCXF; they must not recreate a
 mutable store API or bypass native decoding with object patches.
+
+The wire reader reuses short decoded text across frames only on an exact byte match
+(TEAL-391). After changing it, run `yarn --cwd sdk-rs/hosts/wasm test-wire`: its
+equivalence test diffs every decode and error against the frozen pre-change reader,
+`wire-reference.fixture.mjs`. `bench-wire` times both readers on the torture
+harness's 200-order account stream; Hermes, not Node, is the number that matters.

@@ -19,6 +19,7 @@ import type {
   AccountInfo,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
@@ -458,16 +459,27 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           throw new ScriptValidationError('Set only one of close amount and percent');
         }
         const candidates = (host.getStore(account)?.positions ?? []).filter(
-          (position) => position.symbol === opts.symbol && (!opts.side || position.side === opts.side),
+          (position) =>
+            position.symbol === opts.symbol &&
+            (!opts.side || position.side === opts.side) &&
+            (opts.id === undefined || position.id === opts.id),
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
         let sentLegs = 0;
-        for (const position of candidates) {
+        const pending = new Set(candidates);
+        let batchOpen = true;
+        let firstFailure: { error: unknown } | undefined;
+        const executions: Promise<void>[] = [];
+        const executePosition = async (position: Position): Promise<readonly string[]> => {
+          if (!batchOpen) throw new ScriptValidationError('Close batch is closed');
+          if (firstFailure) throw firstFailure.error;
+          if (!pending.delete(position))
+            throw new ScriptValidationError('Close candidate is invalid or already executed');
           // The next leg's pre-send fence. A host may refuse here itself (the
           // web throws on a retired binding); either way the catch records the
           // legs already sent without consulting the host again.
-          if (sentLegs > 0 && host.getExchange(account) !== exchange) {
+          if ((host.runPositionCloses || sentLegs > 0) && host.getExchange(account) !== exchange) {
             throw new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
           }
           // `position.contracts` is BASE and `placeOrder.amount` is NATIVE —
@@ -489,7 +501,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           }
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
-            ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side]))
+            ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
@@ -502,9 +514,34 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           );
           sentLegs += 1;
           for (const id of ids ?? []) orderIds.push(id);
+          return Object.freeze([...(ids ?? [])]);
+        };
+        const execute = (position: Position): Promise<readonly string[]> => {
+          const execution = executePosition(position);
+          executions.push(
+            execution.then(
+              () => {},
+              (error) => {
+                firstFailure ??= { error };
+              },
+            ),
+          );
+          return execution;
+        };
+        let result: ClosePositionResult | undefined;
+        try {
+          if (host.runPositionCloses) result = await host.runPositionCloses(account, candidates, execute);
+          else for (const position of candidates) await execute(position);
+        } catch (error) {
+          firstFailure ??= { error };
+        } finally {
+          // A settled hook cannot schedule another send; started sends retain their receipts.
+          batchOpen = false;
+          await Promise.all(executions);
         }
+        if (firstFailure) throw firstFailure.error;
         observe('closePosition', account, summary, true, { orderIds });
-        return { orderIds: Object.freeze(orderIds) };
+        return { orderIds: Object.freeze(orderIds), ...(result?.skipped ? { skipped: result.skipped } : {}) };
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
         observe('closePosition', account, summary, false, { orderIds, error: messageOf(error) });

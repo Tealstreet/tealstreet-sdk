@@ -132,7 +132,11 @@ fn start_with_retry_at(
     let ticker = early
         .iter()
         .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("/public/futures") => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                if r.url.contains("/public/futures") =>
+            {
+                Some(r.clone())
+            }
             _ => None,
         })
         .unwrap();
@@ -166,7 +170,7 @@ fn start_with_retry_at(
     let reads = actions
         .into_iter()
         .filter_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url
                     .contains("/public/")
                     .then_some(())
@@ -1332,7 +1336,11 @@ fn steady_hedged_fills_cannot_starve_position_snapshots() {
         let mut read = None;
         for a in e.drain_actions() {
             match a {
-                Action::Http(r) if r.url.contains("/v3/positions") => read = Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                    if r.url.contains("/v3/positions") =>
+                {
+                    read = Some(r)
+                }
                 Action::SetTimer { timer: t, at_ms } if at_ms == now + 2000.0 => timer = t,
                 _ => {}
             }
@@ -1396,7 +1404,7 @@ fn repeated_skips_and_hidden_exposure_warn_once_per_change() {
         let mut http: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();
@@ -1492,7 +1500,11 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
             },
         );
         let actions: Vec<_> = e.drain_actions().collect();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
         let timers: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -1508,14 +1520,17 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
     }
     for timer in obsolete {
         e.handle(now, Event::TimerFired { timer });
-        assert!(!e.drain_actions().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !e.drain_actions()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
     let (timer, due) = current.unwrap();
     e.handle(due, Event::TimerFired { timer });
     let mut pending: Vec<_> = e
         .drain_actions()
         .filter_map(|a| match a {
-            Action::Http(r) => Some(r),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
             _ => None,
         })
         .collect();
@@ -1558,7 +1573,7 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
                 },
             );
             pending.extend(e.drain_actions().filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             }));
         }
@@ -1823,7 +1838,10 @@ fn partial_catalogue_is_reread_and_releases_the_repaired_market() {
     assert!(
         !after.iter().any(|a| matches!(
             a,
-            Action::Http(_) | Action::WsConnect { .. } | Action::SetTimer { .. }
+            Action::Http(_)
+                | Action::BoundedHttp { .. }
+                | Action::WsConnect { .. }
+                | Action::SetTimer { .. }
         )),
         "the refresh neither restarts the account nor schedules another re-read"
     );
@@ -1924,7 +1942,7 @@ fn skipped_summary_repeats_on_text_change_and_rearms_on_clean_positions() {
         let mut http: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();

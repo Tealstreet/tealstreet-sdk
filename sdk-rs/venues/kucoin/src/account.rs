@@ -26,6 +26,8 @@ pub(crate) enum Read {
     Leverage(String),
 }
 pub struct Request {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) budget_write_owned: bool,
     read: Read,
     revision: u64,
     positions: Vec<Position>,
@@ -43,6 +45,8 @@ pub struct Request {
 impl Request {
     fn new(read: Read, revision: u64) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_write_owned: false,
             read,
             revision,
             positions: vec![],
@@ -55,6 +59,14 @@ impl Request {
             retries: 0,
             invalid: false,
         }
+    }
+    #[allow(unused_mut)]
+    fn prerequisite(mut self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.budget_write_owned = true;
+        }
+        self
     }
     fn path(&self, store: &Store) -> String {
         match &self.read {
@@ -689,11 +701,14 @@ impl Kucoin {
         self.account.busy += 1;
         self.account_issue(
             cx,
-            Request::new(Read::Margin(symbol.into()), self.account.revision),
+            Request::new(Read::Margin(symbol.into()), self.account.revision).prerequisite(),
         );
         if !self.account.mode_known {
             self.account.busy += 1;
-            self.account_issue(cx, Request::new(Read::Mode, self.account.revision));
+            self.account_issue(
+                cx,
+                Request::new(Read::Mode, self.account.revision).prerequisite(),
+            );
         }
     }
     pub(crate) fn account_item(
@@ -826,6 +841,24 @@ impl Kucoin {
         request: Request,
         signing_error: Option<&safe_cex_engine::VenueError>,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if request.budget_write_owned
+            && let Some(error) = signing_error.filter(|error| {
+                error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+            })
+        {
+            let symbol = match &request.read {
+                Read::Margin(symbol) | Read::Leverage(symbol) => Some(symbol.as_str()),
+                _ => None,
+            };
+            if let Some(symbol) = symbol {
+                self.account.metadata.remove(symbol);
+            }
+            self.metadata_refused(cx, symbol, error);
+            self.account_finished(cx);
+            return;
+        }
         let failure = signing_error.map_or(ReadFailure::Transport, ReadFailure::Signing);
         self.account_result(cx, request, 0, "", failure);
     }
@@ -923,7 +956,13 @@ impl Kucoin {
             match &request.read {
                 Read::Mode => {
                     if !self.account.mode_known {
-                        self.account_issue(cx, Request::new(Read::Mode, self.account.revision));
+                        #[allow(unused_mut)]
+                        let mut next = Request::new(Read::Mode, self.account.revision);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            next.budget_write_owned = request.budget_write_owned;
+                        }
+                        self.account_issue(cx, next);
                         return;
                     }
                 }
@@ -1231,7 +1270,7 @@ impl Kucoin {
                 if margin_type == MarginType::Cross {
                     self.account_issue(
                         cx,
-                        Request::new(Read::Leverage(symbol), self.account.revision),
+                        Request::new(Read::Leverage(symbol), self.account.revision).prerequisite(),
                     );
                     return;
                 }

@@ -158,6 +158,24 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
+USD-M places conditional orders with `POST /fapi/v1/algoOrder`; single and
+cascaded leg cancels use `DELETE /fapi/v1/algoOrder` with `algoId` (reads can use
+`clientAlgoId`). Regular entry cancels use `/fapi/v1/order` with `orderId`. Symbol cancel-all sends
+both `DELETE /fapi/v1/allOpenOrders` and `DELETE /fapi/v1/algoOpenOrders`.
+These routes follow [Binance's USD-M trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade).
+An algo cancel's `-2011` or `-2013` on its owning endpoint settles that leg:
+it ended between the read and cancel. A native refusal or ambiguous 2xx reply to
+a cascade leg cancel keeps its original failure in the command journal and names
+that leg as possibly open, but the independent remaining legs are still checked
+and cancelled. Unknown cancels are never resent. Transport failures and HTTP 503
+also continue bounded sibling cleanup through the engine-owned independent plan
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains. At the
+deadline, unresolved or unchecked legs still ask the user to check open orders
+and cancel them if still there. PM retains its separate targeted read-back requirement.
+If the one allowed signature resend is refused before submission, its in-flight
+leg is named as possibly open alongside queued legs. A successful resend leaves
+no warning about that leg.
+
 **A possible fill always wins** (TEAL-178). Every source that can report an
 order's fill calls one intake (`report_execution`) before its own acceptance
 checks run: order updates and `TRADE_LITE` trades, open-orders rows, cancel,
@@ -233,8 +251,8 @@ shows it. Until its row is read it is named as an order, not an entry. Legs come
 from Binance, not the store, so a cancel sent before the private stream delivers
 them still finds them. Each of these ends the command by naming what `may still be
 open`:
-- a refused, lost or engine-sealed leg cancel, including a `-2011` answer to a
-  leg cancel, since a leg read `NEW` may since have started triggering;
+- a refused, lost or engine-sealed leg cancel, other than an algo cancel whose
+  owning endpoint reports it already gone;
 - in a command that covers a linked entry, the user's own algo cancel that fails,
   by its kind and ID (as that entry's leg when its client ID shows it);
 - an entry read-back that fails, belongs to another order, or is not `CANCELED`;
@@ -364,6 +382,12 @@ original command terminal, journal and audit remain Unknown. Hosts forward the
 follow-up after the original command observer retires. Consumers must match its
 command to the original intent and preserve their account/wake/visibility fences;
 the SDK's generic info log alone does not settle an amend toast.
+
+For TEALSTREET-NEXT-EZJ, a proven readback also lifts the original command's
+exclusive symbol admission fence, so a fresh user command can proceed. The
+original Unknown is never rewritten or resent. A fence shared with another
+uncertain write, an unattributed/account fence or a newer fence still requires
+the existing complete order reconciliation; a single-order proof cannot clear it.
 
 The tunnel checks readiness before claim: a known disconnected socket sends
 nothing and follows preparation failure/repreparation. Once dispatched, a lost

@@ -150,163 +150,11 @@ impl Throttle {
     }
 }
 
-/// Key names whose value is a credential, whatever follows them.
-const SENSITIVE_KEYS: &[&str] = &[
-    "authorization",
-    "cookie",
-    "secret",
-    "passphrase",
-    "password",
-    "privatekey",
-    "private_key",
-    "apikey",
-    "api_key",
-    "api-key",
-    "apisecret",
-    "proxykey",
-    "proxytoken",
-    "token",
-    "mnemonic",
-    "seed",
-    "signature",
-];
 const MAX_TEXT: usize = 512;
 
-fn sensitive_key(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
-    SENSITIVE_KEYS.iter().any(|key| word.contains(key))
-}
-
-fn key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
-}
-
-/// 32+ characters of unbroken base64/hex is a key or a JWT segment, not prose.
-/// A run with `/` is redacted whole only when it mixes cases and digits, so a
-/// file path stays readable.
-fn redact_run(run: &str, out: &mut String) {
-    let mixed = run.chars().any(|c| c.is_ascii_lowercase())
-        && run.chars().any(|c| c.is_ascii_uppercase())
-        && run.chars().any(|c| c.is_ascii_digit());
-    if run.contains('/') && run.len() >= 32 && mixed {
-        out.push_str("[redacted]");
-        return;
-    }
-    for (i, segment) in run.split('/').enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        let body = segment.trim_end_matches('=');
-        if body.len() >= 32 && body.chars().all(key_char) {
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(segment);
-        }
-    }
-}
-
-/// Everything after a URL's path (query and fragment) is dropped: a signed
-/// venue request carries its key and signature there.
-fn strip_query(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = ["https://", "http://", "wss://", "ws://"]
-        .iter()
-        .filter_map(|scheme| rest.find(scheme))
-        .min()
-    {
-        out.push_str(&rest[..at]);
-        let url = &rest[at..];
-        let end = url
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']' | ','))
-            .unwrap_or(url.len());
-        let (url, after) = url.split_at(end);
-        match url.find(['?', '#']) {
-            Some(query) => {
-                out.push_str(&url[..query]);
-                out.push_str("?[redacted]");
-            }
-            None => out.push_str(url),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
-}
-
-/// A value runs to whitespace or a delimiter.
-fn value_len(text: &str) -> usize {
-    text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}'))
-        .unwrap_or(text.len())
-}
-
-fn blank_len(text: &str) -> usize {
-    text.find(|c: char| !matches!(c, ' ' | '\t'))
-        .unwrap_or(text.len())
-}
-
-/// A credential named by its key (`api_key = …`, `"secret": "…"`,
-/// `Authorization:\tBearer …`) loses its value. Quotes, spaces and tabs may
-/// surround the `=` or `:`; an auth scheme word needs no separator.
-fn redact_named(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(word_char) {
-        let end = rest[start..]
-            .find(|c: char| !word_char(c))
-            .map_or(rest.len(), |len| start + len);
-        out.push_str(&rest[..end]);
-        let named = sensitive_key(&rest[start..end]);
-        rest = &rest[end..];
-        if !named {
-            continue;
-        }
-        let gap = rest
-            .find(|c: char| !matches!(c, '=' | ':' | '"' | '\'' | ' ' | '\t'))
-            .unwrap_or(rest.len());
-        let after = &rest[gap..];
-        let scheme_len = value_len(after);
-        let scheme =
-            ["bearer", "basic"].contains(&after[..scheme_len].to_ascii_lowercase().as_str());
-        if !scheme && !rest[..gap].contains(['=', ':']) {
-            continue;
-        }
-        out.push_str(&rest[..gap]);
-        rest = after;
-        if scheme {
-            let spaced = scheme_len + blank_len(&rest[scheme_len..]);
-            out.push_str(&rest[..spaced]);
-            rest = &rest[spaced..];
-        }
-        let value = value_len(rest);
-        if value > 0 {
-            out.push_str("[redacted]");
-            rest = &rest[value..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Scrubs diagnostic text; the captured authentication subject is separate.
+/// Shared native diagnostic policy, with the existing telemetry text bound.
 pub fn scrub(text: &str) -> String {
-    let text = redact_named(&strip_query(text));
-    let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    for c in text.chars() {
-        if key_char(c) || c == '/' || c == '=' {
-            run.push(c);
-            continue;
-        }
-        redact_run(&run, &mut out);
-        run.clear();
-        out.push(c);
-    }
-    redact_run(&run, &mut out);
+    let mut out = safe_cex_engine::diagnostic::scrub(text);
     if out.len() > MAX_TEXT {
         let mut cut = MAX_TEXT;
         while !out.is_char_boundary(cut) {
@@ -438,15 +286,22 @@ impl sentry::Integration for PanicCapture {
     }
 
     fn setup(&self, _: &mut sentry::ClientOptions) {
-        static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(|| {
-            let next = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                sentry::Hub::with_active(|hub| hub.capture_event(panic_event(info)));
-                next(info);
-            }));
-        });
+        install_panic_hook();
     }
+}
+
+fn install_panic_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            sentry::Hub::with_active(|hub| hub.capture_event(panic_event(info)));
+            let location = info
+                .location()
+                .map(|at| format!("{}:{}", at.file(), at.line()))
+                .unwrap_or_default();
+            eprintln!("panic at {location}");
+        }));
+    });
 }
 
 fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
@@ -526,6 +381,7 @@ pub fn client_options(dsn: &str, identity: Identity) -> Option<sentry::ClientOpt
 /// every capture is a no-op. Keep the guard for the process's life: dropping it
 /// at shutdown is the only flush, bounded to two seconds.
 pub fn init_from_env() -> Option<sentry::ClientInitGuard> {
+    install_panic_hook();
     let dsn = std::env::var("EXCHANGE_SERVER_SENTRY_DSN")
         .ok()
         .filter(|dsn| !dsn.trim().is_empty())?;

@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 
 const CAPACITY: usize = 256;
 
+#[path = "independent_write_plan.rs"]
+mod independent;
+use independent::IndependentWrites;
+
 #[path = "local_setting.rs"]
 mod local_setting;
 
@@ -57,6 +61,8 @@ mod execution;
 mod background_delivery_tests;
 
 struct CommandOwner {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_read_only: bool,
     request_class: crate::request_budget::RequestClass,
     generation: u64,
     /// Exact logical completion authority survives expired-handle cleanup.
@@ -65,6 +71,7 @@ struct CommandOwner {
     last_deadline: f64,
     writes: Option<CommandWrites>,
     engine_unknown: Option<super::unknown_outcome::UnknownOutcomeSource>,
+    independent: Option<Box<IndependentWrites>>,
     mutation_declared: bool,
     pending: usize,
     deliveries: usize,
@@ -265,6 +272,8 @@ pub(super) struct ContextRegistry {
     bearer_legs: Vec<(u64, u64)>,
     /// The command being dispatched to the venue and its intent.
     pub(super) dispatch: Option<(CommandId, crate::classify::Intent)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) budget_read_only_dispatch: bool,
     pub(super) dispatch_class: crate::request_budget::RequestClass,
     executions: execution::Executions,
     #[cfg(feature = "http-plans")]
@@ -678,6 +687,9 @@ impl ContextRegistry {
         );
         let deadline = until.unwrap_or(now + f64::from(policy.timeout_ms));
         let deadline = parent.map_or(deadline, |parent| parent.deadline().min(deadline));
+        let deadline = self
+            .independent_deadline(owner)
+            .map_or(deadline, |bound| deadline.min(bound));
         if let Owner::Command { id, .. } = owner
             && let Some(root) = self.commands.get(&id).and_then(|owner| match &owner.phase {
                 CommandPhase::Context {
@@ -736,6 +748,8 @@ impl ContextRegistry {
                     owner.credentialed |= context.credential().is_some();
                 })
                 .or_insert(CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: self.budget_read_only_dispatch,
                     request_class: context.request_class(),
                     generation,
                     phase: CommandPhase::Context {
@@ -747,6 +761,7 @@ impl ContextRegistry {
                     last_deadline,
                     writes: None,
                     engine_unknown: None,
+                    independent: None,
                     mutation_declared: context.operation() == Operation::Mutation,
                     pending: 0,
                     deliveries: 0,
@@ -922,6 +937,7 @@ impl ContextRegistry {
     /// sent earlier use plain `validate`, so its outcome stays recordable.
     pub(super) fn validate_send(&self, context: &Context, now: f64) -> Result<(), Error> {
         self.validate(context, now)?;
+        self.validate_independent_deadline(context.owner(), now)?;
         self.egress_live(context)
     }
 
@@ -969,6 +985,16 @@ impl ContextRegistry {
             Owner::Repair { generation } => self.repairs.get(&generation),
             _ => None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn write_owned(&self, owner: Owner) -> bool {
+        self.owner_entry(owner).is_some_and(|owner| {
+            !owner.budget_read_only
+                && owner
+                    .intent
+                    .is_some_and(|intent| intent != crate::classify::Intent::Read)
+        })
     }
 
     fn owner_entry_mut(&mut self, owner: Owner) -> Option<&mut CommandOwner> {
@@ -1042,6 +1068,7 @@ impl ContextRegistry {
         {
             return self.execution_leg_issued(context);
         }
+        self.validate_independent_credit(context, now)?;
         let owner = self.command_mut(context)?;
         let pending = owner.pending.checked_add(1).ok_or(Error::Capacity)?;
         if context.operation() == Operation::Mutation {
@@ -1073,6 +1100,7 @@ impl ContextRegistry {
             }
         }
         owner.pending = pending;
+        self.spend_independent(context);
         Ok(())
     }
 
@@ -1422,6 +1450,16 @@ impl ContextRegistry {
             .is_err()
         {
             return Seal::Stale;
+        }
+        // Native cleanup leases own timing and retirement, not a second journal.
+        // Their existing native projection remains the completion evidence.
+        if self.commands.get(&command).is_some_and(|owner| {
+            owner
+                .independent
+                .as_ref()
+                .is_some_and(|plan| plan.native_requests.is_some())
+        }) {
+            return Seal::Legacy(error);
         }
         let (declared, inherited) = self.commands.get(&command).map_or((false, false), |owner| {
             (owner.mutation_declared, owner.inherited_uncertain)

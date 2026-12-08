@@ -100,7 +100,7 @@ fn http(actions: &[Action]) -> Vec<HttpRequest> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Http(r) => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r.clone()),
             _ => None,
         })
         .collect()
@@ -966,4 +966,156 @@ fn a_lost_cascade_call_names_its_own_request() {
     let r = only(&a, Method::Delete, "/v3/algo/order/13093753");
     let a = lose(&mut e, &r, Some(500));
     check(&a, &r, Some(500));
+}
+
+#[test]
+fn independent_cleanup_deadline_retires_hanging_read_and_late_reply() {
+    let mut e = linked();
+    let a = cancelled_unfilled(&mut e);
+    let r = only(&a, Method::Get, "/v3/positions");
+    e.prepare_dispatch(122_001.);
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = failure(&actions);
+    assert!(
+        error.message.contains("stop-loss and take-profit"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("may still be open"), "{error:?}");
+    e.handle(
+        122_002.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: FLAT,
+            },
+        },
+    );
+    let late: Vec<_> = e.drain_actions().collect();
+    assert!(http(&late).is_empty());
+    assert!(done(&late).is_none());
+}
+
+#[test]
+fn independent_cleanup_deadline_covers_pacing_wait() {
+    let mut e = linked();
+    let reply_at = |e: &mut TestEngine, r: HttpRequest, now, body: &str| {
+        e.handle(
+            now,
+            Event::HttpResponse {
+                request: r.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        e.drain_actions().collect::<Vec<_>>()
+    };
+    let a = cancel(&mut e, &[ENTRY]);
+    let a = reply_at(
+        &mut e,
+        only(&a, Method::Delete, "/v1/order"),
+        1001.,
+        CANCEL_SENT,
+    );
+    let a = reply_at(
+        &mut e,
+        only(&a, Method::Get, ENTRY_PATH),
+        1002.,
+        &read_back("CANCELLED", 0., ENTRY_LINK),
+    );
+    let a = reply_at(&mut e, only(&a, Method::Get, "/v3/positions"), 1003., FLAT);
+    let waiting = reply_at(
+        &mut e,
+        legs_read(&a),
+        1004.,
+        &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+    );
+    assert!(http(&waiting).is_empty());
+    let timer = waiting
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(*timer),
+            _ => None,
+        })
+        .unwrap();
+    e.prepare_dispatch(122_001.);
+    let a: Vec<_> = e.drain_actions().collect();
+    let error = failure(&a);
+    for text in [ENTRY, "stop-loss", "take-profit", "may still be open"] {
+        assert!(error.message.contains(text), "{error:?}");
+    }
+    e.handle(122_002., Event::TimerFired { timer });
+    let late: Vec<_> = e.drain_actions().collect();
+    assert!(http(&late).is_empty());
+}
+
+#[test]
+fn an_unknown_503_cancel_does_not_block_the_next_linked_entry() {
+    let mut e = linked();
+    const SECOND: &str = "95604468172";
+    const SECOND_ROOT: &str = "13093853";
+    let mut second = entry(Some("8000000000004571"));
+    second.id = SECOND.into();
+    e.store_mut().upsert_order(second);
+    let a = cancel(&mut e, &[ENTRY, SECOND]);
+    let a = answer(
+        &mut e,
+        &only(&a, Method::Delete, "/v1/order"),
+        200,
+        CANCEL_SENT,
+    );
+    let a = answer(
+        &mut e,
+        &only(&a, Method::Get, ENTRY_PATH),
+        200,
+        &read_back("CANCELLED", 0., ENTRY_LINK),
+    );
+    let a = answer(&mut e, &only(&a, Method::Get, "/v3/positions"), 200, FLAT);
+    let a = answer(
+        &mut e,
+        &legs_read(&a),
+        200,
+        &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+    );
+    let lost = only(&a, Method::Delete, "/v3/algo/order/13093753");
+    let a = answer(
+        &mut e,
+        &lost,
+        503,
+        r#"{"success":false,"code":-1000,"message":"The server encountered an internal error"}"#,
+    );
+    assert!(done(&a).is_none());
+    let next = only(&a, Method::Delete, "/v1/order");
+    assert!(next.body.as_deref().unwrap().contains(SECOND));
+    let a = answer(&mut e, &next, 200, CANCEL_SENT);
+    let a = answer(
+        &mut e,
+        &only(&a, Method::Get, "/v1/order/95604468172"),
+        200,
+        &read_back("CANCELLED", 0., "8000000000004571").replace(ENTRY, SECOND),
+    );
+    let a = answer(&mut e, &only(&a, Method::Get, "/v3/positions"), 200, FLAT);
+    let a = answer(
+        &mut e,
+        &legs_read(&a),
+        200,
+        &algos(
+            &[algo_row("8000000000004572", "SELL", "CLOSE_POSITION").replace(ROOT, SECOND_ROOT)],
+        ),
+    );
+    let a = answer(
+        &mut e,
+        &only(&a, Method::Delete, "/v3/algo/order/13093853"),
+        200,
+        CANCEL_SENT,
+    );
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains(ENTRY));
+    assert!(!error.message.contains(SECOND), "{error:?}");
+    assert!(http(&a).iter().all(|request| request.id != lost.id));
 }

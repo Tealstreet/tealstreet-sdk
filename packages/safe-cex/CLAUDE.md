@@ -96,6 +96,10 @@ emits only allowlisted `error_command` values. This is caller-operation evidence
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
 
+`classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
+caller warning presentation. Its NotSent/no-effects contract is documented in
+`sdk-rs/README.md`; all-NotSent element reports are not an applied partial.
+
 Hyperliquid `/info` weight is coordinated by the resolved egress, never by account:
 direct clients keep the origin row, Tokyo HOW aliases and HTTP private fallback
 share one private-fleet row, and public CORS has a separate row. New fleet rows
@@ -2413,6 +2417,23 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
+  across callers within one realm; the worker's immediate fallback can overlap
+  a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
+  BroadcastChannel or `setToken`, settling callers immediately and aborting the
+  fetch. Late responses and bodies cannot change the winner or failure cause.
+  Retirement aborts use `AbortError: Request superseded or retired`, matching
+  NX's closed cancellation filter. The detached transport task has a rejection
+  handler, and a successful fetch does not abort its own consumed response.
+  Direct setters retain the last fetch failure and do not emit update callbacks:
+  the facade writes its cached fallback back after a failed refresh, which must
+  not hide a real 401 or retire the host's pending session confirmation.
+  `accessToken.setProxyToken` explicitly retires the prior local session, unlike
+  an ordinary refresh setter; logout disables broadcasts until a trusted local
+  token or fetch establishes the replacement. JWTs have no session-ID claim, so
+  this fences local session changes and known owners, not same-user tab sessions
+  that the host never reports. Keep the 10 s fetch, 15 s private authorization
+  and 30 s discovery deadlines; add no retry loop here.
 - **Static validation**: `exchangeMetadata.test.ts` has invariant tests that catch impossible configurations (e.g., `requiresCors + forbidCors`). Run `yarn test-ci` after changing metadata.
 - **Unknown metadata fails closed**: `getExchangeMetadata` throws for runtime
   names outside the exhaustive registry. Never restore a venue-shaped fallback;
@@ -2924,3 +2945,11 @@ and public error-event classification: `REDUCE_ONLY_NO_POSITION` or
 The mapping and conservative untyped cases are in `sdk-rs/README.md` under
 "Expected order refusal causes". Unknown cause values never enter the closed
 public classification.
+
+Exact tradetunnel URL-allowlist refusals retain `unsupported` and
+`UNSUPPORTED_VENUE_ROUTE` through the host and worker boundaries. A Rust account
+held on this route keeps its engine after startup refusal; explicit `reconnect()`
+resumes held reads in place, while network/wake socket recovery keeps the hold.
+Worker startup also retains this held engine and finishes its startup pipeline
+after explicit reconnect succeeds, without reconstructing the account.
+Other startup failures retain their existing disposal and single-use behavior.

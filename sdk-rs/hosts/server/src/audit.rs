@@ -123,7 +123,11 @@ fn error_fields(detail: &Value) -> Map<String, Value> {
             });
         fields.insert(
             "message".into(),
-            message.chars().take(MAX_TEXT).collect::<String>().into(),
+            safe_cex_engine::diagnostic::scrub(message)
+                .chars()
+                .take(MAX_TEXT)
+                .collect::<String>()
+                .into(),
         );
         if let Some(ack) = acknowledgement::project(message, decoded.as_ref()) {
             fields.insert("bybitBatchAcknowledgement".into(), ack);

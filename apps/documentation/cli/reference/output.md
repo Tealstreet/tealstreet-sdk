@@ -262,6 +262,19 @@ terminals also send `Up`/`Down` for the mouse wheel here. The position is kept
 while the view refreshes. Arrow keys used to exit a watch view; now they only
 scroll, and the [exit keys](#exit-keys) are unchanged.
 
+Scrolling counts wrapped screen rows, so you can read every part of a long
+message even when a single line is taller than the window. Joined emoji stay
+intact when lines wrap. The hint fits the
+terminal width; a one-row terminal uses the whole row for content and keeps
+the same scroll keys without a hint.
+
+Messages received during a watch stay in its scrollable view until you exit.
+Charts also show these messages while waiting for their first candle.
+They no longer disappear after ten seconds or five messages. On exit they
+also print to normal stdout, so your terminal's scrollback keeps them alongside
+earlier session output. Switching login discards the previous user's watch
+messages.
+
 ### Terminal recovery
 
 Watch modes use the alt screen + raw mode. On exit the CLI runs
@@ -303,7 +316,8 @@ Every fill on the active exchange produces a one-liner:
 ```
 
 When you're inside a watch mode, the fill is appended via `addWatchMessage`
-to whichever panel is up. Switching back to an already enabled account still
+to whichever panel is up and printed into session scrollback on exit.
+Switching back to an already enabled account still
 prints each fill once. Source: `apps/cli/src/exchange-listeners.ts`.
 
 ---

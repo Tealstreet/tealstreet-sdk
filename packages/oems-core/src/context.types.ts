@@ -84,6 +84,8 @@ export interface OemsOrderAddress {
  * different positions.
  */
 export interface OemsPositionAddress {
+  /** Exact venue position identity when the producer supplies it. */
+  readonly id?: string;
   readonly account: string;
   readonly symbol: string;
   readonly side: OemsPositionSide;

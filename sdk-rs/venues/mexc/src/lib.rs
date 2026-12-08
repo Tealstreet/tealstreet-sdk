@@ -832,6 +832,14 @@ impl Venue for MexcFutures {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Private { pending, .. } => self.http_budget_write_owned(pending),
+            Pending::Trade(_) => Some(true),
+            _ => Some(false),
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -1457,6 +1465,16 @@ impl Venue for MexcFutures {
                 return;
             }
             match pending {
+                Pending::Trade(request) => {
+                    let error = match &request.call {
+                        trading::Call::ProtectiveRead {
+                            after_cancel: true, ..
+                        } => error.outcome(Outcome::Unknown),
+                        _ => error,
+                    };
+                    self.trade_failed(cx, request.command, error)
+                }
+                Pending::History(request) => self.query_failed(cx, request, error),
                 Pending::Candles { context, .. } => {
                     let _ = cx.fail_context(&context, error);
                 }

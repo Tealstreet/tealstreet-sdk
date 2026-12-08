@@ -1,4 +1,5 @@
 //! Account reconciliation is split by state domain; failed or stale reads never clear it.
+use crate::request::nonce_refusal;
 use crate::sign::Query;
 use crate::{AsterDex, Pending};
 use safe_cex_engine::ControlFrame;
@@ -922,7 +923,12 @@ impl AsterDex {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
-        let mut terminal_signature = false;
+        let nonce_error = self.account.read_error.clone().filter(|error| {
+            error.kind == Some(ErrorKind::Rejected)
+                && error.venue_code.as_deref() == Some("-1000")
+                && error.venue_message.as_deref().is_some_and(nonce_refusal)
+        });
+        let mut terminal_signature = nonce_error.is_some();
         let mut signature_reported = false;
         let error = match &response {
             Ok(r) => match venue_error(r) {
@@ -1095,7 +1101,9 @@ impl AsterDex {
                         cx.notice_error(
                             Level::Error,
                             code::REQUEST_FAILED,
-                            &VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid),
+                            &nonce_error.unwrap_or_else(|| {
+                                VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid)
+                            }),
                         );
                     }
                 } else {
@@ -1274,11 +1282,16 @@ impl AsterDex {
             }
         }
         if let Some(error) = error {
-            cx.notice(
-                Level::Warn,
-                code::REQUEST_FAILED,
-                format!("Aster account read: {error}"),
-            );
+            if let Some(mut typed) = self.account.read_error.clone() {
+                typed.message = format!("Aster account read: {error}");
+                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &typed);
+            } else {
+                cx.notice(
+                    Level::Warn,
+                    code::REQUEST_FAILED,
+                    format!("Aster account read: {error}"),
+                );
+            }
         }
     }
     fn mode_known(&mut self, cx: &mut Cx<'_, Pending>) {

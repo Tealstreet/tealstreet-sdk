@@ -719,14 +719,15 @@ impl Account {
         cx.route_request(id, safe_cex_engine::RequestRoute::Direct);
         sign(cx, id, Box::new(signature));
     }
-    fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
+    pub(crate) fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
+        let error = error.into();
         self.auth_in_flight = false;
         self.token = None;
         self.refresh_at = 0.;
         for queued in self.queue.drain(..) {
-            self.failed.push((queued.pending, VenueError::new(error)));
+            self.failed.push((queued.pending, error.clone()));
         }
-        cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
         if self.retry.is_none() {
             self.retry = Some(cx.set_timer(2_000.));
         }

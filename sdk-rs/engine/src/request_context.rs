@@ -1642,6 +1642,29 @@ impl CommandWrites {
             stream: None,
         })
     }
+    pub(crate) fn validate_independent_origin(&self, id: RequestId) -> Result<(), Error> {
+        let attempt = self.validate_recorded_attempt(id)?;
+        if !matches!(attempt.result, Some(WriteResult::Accepted { .. })) {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_independent(&mut self, extra: usize) -> Result<(), Error> {
+        let capacity = self
+            .attempts
+            .len()
+            .checked_add(extra)
+            .filter(|size| *size <= 256)
+            .ok_or(Error::Capacity)?;
+        self.attempts
+            .try_reserve(extra)
+            .map_err(|_| Error::Capacity)?;
+        self.legs.try_reserve(extra).map_err(|_| Error::Capacity)?;
+        self.capacity = self.capacity.max(capacity);
+        Ok(())
+    }
+
     pub fn register(&mut self, id: RequestId, leg: u64) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2233,7 +2256,6 @@ impl CommandWrites {
         Ok(())
     }
 
-    #[cfg(feature = "http-plans")]
     fn failed_attempt(&self, id: RequestId) -> Result<&WriteAttempt, Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2252,7 +2274,6 @@ impl CommandWrites {
         Ok(attempt)
     }
 
-    #[cfg(feature = "http-plans")]
     pub(crate) fn failed_attempt_error(&self, id: RequestId) -> Result<VenueError, Error> {
         let attempt = self.failed_attempt(id)?;
         let Some(WriteResult::Failed(error)) = &attempt.result else {
@@ -2670,6 +2691,7 @@ impl CommandWrites {
         }
         #[cfg(not(feature = "http-plans"))]
         let _ = note;
+        error.clear_unsafe_protective_refusal();
         Ok((error, projected_budget))
     }
 

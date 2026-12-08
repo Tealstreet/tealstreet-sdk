@@ -15,7 +15,7 @@ fn resident(
     resident_with_identity(registry, user, Some("synthetic-key"))
 }
 
-fn resident_with_identity(
+pub(super) fn resident_with_identity(
     registry: &Registry,
     user: &str,
     key: Option<&str>,
@@ -256,18 +256,19 @@ async fn a_parked_holder_never_keeps_a_disposed_account_resident() {
 async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for unjoined in [false, true] {
+            for rejoined in [false, true] {
                 let registry = tests::registry();
                 let (account, mut inbox) = resident(&registry, "A");
                 hold_requesting(&account, 8, Cosigned, "registration-8");
                 let provider = account.delegated().as_ref().unwrap().provider();
-                if unjoined {
+                if rejoined {
                     registry.release(&account, 7, Disposal::SocketClosed);
-                    registry.dispose_delegated("A", "synthetic-main");
+                    hold(&account, 9);
+                    registry.release(&account, 9, Disposal::PageDisposed);
                 } else {
                     registry.release(&account, 7, Disposal::PageDisposed);
                 }
-                assert_eq!(registry.account_count(), 0, "unjoined={unjoined}");
+                assert_eq!(registry.account_count(), 0, "rejoined={rejoined}");
                 assert!(matches!(
                     inbox.try_recv(),
                     Ok(crate::algos::AlgoInput::Dispose { .. })
@@ -275,7 +276,7 @@ async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
                 assert_eq!(
                     provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
                     Capability::Unsupported,
-                    "unjoined={unjoined}: the last DELEGATED holder's dispose erases the key"
+                    "rejoined={rejoined}: the last DELEGATED holder's dispose erases the key"
                 );
                 assert!(!registry.holds(&account, 8));
             }
@@ -492,13 +493,13 @@ async fn a_detached_label_loses_its_holder_authority_but_the_other_alias_keeps_i
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unjoined_dispose_still_stops_the_account_it_cannot_attribute() {
+async fn an_admitted_dispose_stops_the_account_without_another_delegated_holder() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
             let (account, mut inbox) = resident(&registry, "A");
             let provider = account.delegated().as_ref().unwrap().provider();
-            registry.dispose_delegated("A", "synthetic-main");
+            registry.release(&account, 7, Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 0);
             assert!(matches!(
                 inbox.try_recv(),
@@ -880,7 +881,11 @@ async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace(
             assert!(account.holders.lock().unwrap().retention.is_none());
             registry.release_label(&account, 8, "phone-label", Disposal::SocketClosed);
             assert!(account.holders.lock().unwrap().retention.is_some());
-            registry.dispose_delegated("B", &account.name);
+            assert!(
+                registry
+                    .delegated_by_label("B", "bybit", &account.name)
+                    .is_none()
+            );
             assert_eq!(registry.account_count(), 1);
             assert!(account.hold_label(
                 9,
@@ -910,9 +915,14 @@ async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace(
                     .signing_mode_refusal("B", &public, true, false)
                     .is_none()
             );
-            registry.dispose_delegated("B", "phone-label");
+            assert!(
+                registry
+                    .delegated_by_label("B", "bybit", "phone-label")
+                    .is_none()
+            );
             assert_eq!(registry.account_count(), 1);
-            registry.dispose_delegated("A", "phone-label");
+            hold_alias(&account, 10, "phone-label", Delegated);
+            registry.release_label(&account, 10, "phone-label", Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 0);
             assert_eq!(
                 provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
@@ -965,7 +975,7 @@ async fn retiring_old_settings_preserves_only_the_published_successors_resident(
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_ambiguous_unjoined_label_never_disposes_a_guessed_identity() {
+async fn ambiguous_retained_labels_require_an_exact_account_for_holder_release() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
@@ -979,7 +989,11 @@ async fn an_ambiguous_unjoined_label_never_disposes_a_guessed_identity() {
             registry.release(&second, 8, Disposal::SocketClosed);
             let first_provider = first.delegated().as_ref().unwrap().provider();
             let second_provider = second.delegated().as_ref().unwrap().provider();
-            registry.dispose_delegated("A", &first.name);
+            assert!(
+                registry
+                    .delegated_by_label("A", "bybit", &first.name)
+                    .is_none()
+            );
             assert_eq!(registry.account_count(), 2);
             let key = KeyRef("primary.signing".into());
             assert_eq!(
@@ -992,7 +1006,8 @@ async fn an_ambiguous_unjoined_label_never_disposes_a_guessed_identity() {
             );
             registry.dispose(&first, Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 1);
-            registry.dispose_delegated("A", &second.name);
+            hold(&second, 9);
+            registry.release(&second, 9, Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 0);
             assert_eq!(
                 first_provider.can_sign(&key, Algorithm::HmacSha256),
@@ -1007,7 +1022,7 @@ async fn an_ambiguous_unjoined_label_never_disposes_a_guessed_identity() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn earlier_disconnected_alias_still_revokes_resident_and_does_not_touch_another_user() {
+async fn rejoined_disconnected_alias_disposes_only_its_own_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
             for resumable in [false, true] {
@@ -1034,11 +1049,12 @@ async fn earlier_disconnected_alias_still_revokes_resident_and_does_not_touch_an
                 registry.release(&account, 7, Disposal::SocketClosed);
                 registry.release(&account, 9, Disposal::SocketClosed);
                 advance(Duration::from_secs(61)).await;
-                registry.dispose_delegated("A", "phone");
+                hold_alias(&account, 10, "phone", Delegated);
+                registry.release_label(&account, 10, "phone", Disposal::PageDisposed);
                 assert_eq!(
                     registry.account_count(),
                     1,
-                    "the earlier label must still reach its own retained account"
+                    "the rejoined label releases only its own account"
                 );
                 assert_eq!(
                     provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
@@ -1057,7 +1073,7 @@ async fn earlier_disconnected_alias_still_revokes_resident_and_does_not_touch_an
 }
 
 #[tokio::test(start_paused = true)]
-async fn disconnected_alias_on_a_still_live_socket_keeps_revocation_lookup() {
+async fn disconnected_alias_on_a_still_live_socket_can_rejoin_before_disposal() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
@@ -1075,7 +1091,8 @@ async fn disconnected_alias_on_a_still_live_socket_keeps_revocation_lookup() {
             assert!(registry.holds(&account, 7));
             registry.release(&account, 7, Disposal::SocketClosed);
             advance(Duration::from_secs(61)).await;
-            registry.dispose_delegated("A", "phone");
+            hold_alias(&account, 8, "phone", Delegated);
+            registry.release_label(&account, 8, "phone", Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 0);
             assert_eq!(
                 provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
@@ -2340,6 +2357,45 @@ async fn a_release_records_a_twap_its_snapshot_missed() {
                 "the host records the TWAP its Dispose stops"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn delegated_resident_capacity_refuses_publication_without_evicting_live_accounts() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut live = Vec::new();
+            for index in 0..64 {
+                live.push(
+                    resident_with_identity(&registry, "alice", Some(&format!("key-{index}"))).0,
+                );
+            }
+            let (candidate, _inbox) = resident_with_identity(&registry, "alice", Some("new-key"));
+            registry
+                .accounts
+                .lock()
+                .unwrap()
+                .remove(&(candidate.user.clone(), candidate.registry_name().to_owned()));
+            let mut attempt = registry
+                .begin_init(
+                    "alice",
+                    candidate.registry_name(),
+                    false,
+                    &candidate.fingerprint,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                attempt.publish(&registry.accounts, &candidate).is_err(),
+                "a new resident must refuse at the per-user limit"
+            );
+            assert_eq!(registry.account_count(), 64);
+            for account in live {
+                assert!(account.handle.disposal_cause().is_none());
+                assert!(account.delegated().is_some());
+            }
         })
         .await;
 }

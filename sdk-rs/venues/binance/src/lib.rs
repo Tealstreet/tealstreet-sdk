@@ -1559,6 +1559,22 @@ impl Venue for BinanceFutures {
         }
     }
 
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        self.take_trade_failure(cx, id, error, None)
+    }
+
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
         self.discard_unproven_trade(owner);
     }

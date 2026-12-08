@@ -1,4 +1,3 @@
-import { bingxWriteShapeFromError } from '@tealstreet/safe-cex-wasm/host';
 import type { CommandProgress } from '@tealstreet/safe-cex-wasm/host';
 import type { SerializedCommandError } from '../commandOutcome';
 import type { Exchange } from '../exchanges/base';
@@ -7,6 +6,7 @@ import type { StoreWorkerCommandProgress, StoreWorkerPayload } from './StoreWork
 import type { TwapOwner, TwapWorkerContext } from './twap/TwapOwner';
 
 import { onTunnelLaneFallback, tunnelLanePort } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
+import { bingxWriteShapeFromError } from '@tealstreet/safe-cex-wasm/host';
 import { classifiedError, exchangeErrorTags, historyErrorDiagnostics, isErrorReported } from '../commandOutcome';
 import { WORKER_WRITE_METHODS, workerCallClientOrderIds } from '../exchanges/base';
 import { exchangeRegistry } from '../exchanges/registry';
@@ -136,6 +136,8 @@ export class ExchangeWorker {
   private _recoveryAttempted = false;
   private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private _startTimedOut = false;
+  private _routeHeld = false;
+  private _routeResumePending = false;
   private _startAnswer: string | undefined;
   private _startRetries = 0;
   /** Runs once, when a retried start finally brings the account up. */
@@ -361,6 +363,7 @@ export class ExchangeWorker {
     const startupToken = this._startupToken;
     const generation = ++this._generation;
     this._startTimedOut = false;
+    this._routeHeld = false;
     let startupTimeout: ReturnType<typeof setTimeout> | undefined;
     const cancelledPromise = new Promise<'cancelled'>((resolve) => {
       this._cancelStartup = () => {
@@ -448,18 +451,7 @@ export class ExchangeWorker {
       }
       if (this._exchange?.isDisposed) return false;
 
-      // The engine's Rust algos run this account's chasers, TWAPs and CLI;
-      // start them before the buffered ops that drive them.
-      if (this._exchange instanceof RustEngineExchange) this._exchange.startAlgos(this._accountName);
-      this._flushBufferedMessages();
-      if (startupToken !== this._startupToken || this._exchange?.isDisposed) {
-        return false;
-      }
-
-      this.sendSnapshot();
-      if (this._exchange?.isDisposed) return false;
-      this._started = true;
-      return true;
+      return this._finishStartup(startupToken);
     } catch (e) {
       // Command fencing can retire the adapter before startup resolves or rejects.
       if (!this._twapOwnerCurrent()) {
@@ -479,6 +471,10 @@ export class ExchangeWorker {
         diagnosticConsole.warn(`Error starting exchange (disposed, suppressing): ${this._exchangeName}`, e);
         return false;
       }
+      this._routeHeld =
+        this._exchange instanceof RustEngineExchange &&
+        !this._exchange.isDisposed &&
+        classifiedError(e)?.causeCode === 'UNSUPPORTED_VENUE_ROUTE';
       const detail = e instanceof Error && e.message ? `: ${e.message}` : '';
       // "Error starting exchange" is the LOG MESSAGE, not `error.message`, so
       // nothing downstream can classify a startup failure from the error alone.
@@ -500,6 +496,49 @@ export class ExchangeWorker {
       if (startupToken === this._startupToken) {
         this._cancelStartup = null;
       }
+    }
+  }
+
+  private _finishStartup(startupToken: number): boolean {
+    if (startupToken !== this._startupToken || this._stopped || this._exchange?.isDisposed) return false;
+    if (this._exchange instanceof RustEngineExchange) this._exchange.startAlgos(this._accountName);
+    this._flushBufferedMessages();
+    if (startupToken !== this._startupToken || this._exchange?.isDisposed) return false;
+    this.sendSnapshot();
+    if (this._exchange?.isDisposed) return false;
+    this._started = true;
+    return true;
+  }
+
+  get isRouteHeld() {
+    return this._routeHeld;
+  }
+
+  private async _resumeHeldRoute() {
+    if (this._routeResumePending || !this._routeHeld || !this._exchange) return;
+    this._routeResumePending = true;
+    const token = this._startupToken;
+    try {
+      await this._exchange.start();
+      if (token !== this._startupToken || this._stopped) return;
+      if (!this._twapOwnerCurrent()) {
+        this.dispose();
+        return;
+      }
+      if (!this._finishStartup(token)) return;
+      this._routeHeld = false;
+      this._ctx.postMessage({ op: 'ws-reconnected' });
+      const succeeded = this.onStartRetrySucceeded;
+      this.onStartRetrySucceeded = undefined;
+      succeeded?.();
+    } catch (error) {
+      if (token !== this._startupToken || this._stopped) return;
+      this.logError(`Error starting exchange: ${this._exchangeName}`, error, {
+        sentryTags: { worker_error_phase: 'startup' },
+      });
+      if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
+    } finally {
+      this._routeResumePending = false;
     }
   }
 
@@ -557,6 +596,7 @@ export class ExchangeWorker {
     this._disposed = true;
     this._stopped = true;
     this._started = false;
+    this._routeHeld = false;
     this._recovering = false;
     this._generation++;
     if (this._recoveryTimer !== null) clearTimeout(this._recoveryTimer);
@@ -654,6 +694,9 @@ export class ExchangeWorker {
       default:
         for (let i = 0; i < this._handlers.length; i++) {
           this._handlers[i].handle(payload);
+        }
+        if (this._routeHeld && payload.op === 'callMethod' && payload.data?.method === 'reconnect') {
+          void this._resumeHeldRoute();
         }
     }
   };
@@ -839,8 +882,7 @@ export class ExchangeWorker {
     this._recovering = true;
     this._activeTickerSymbols = [...(this._exchange?.getActiveTickerSymbols() ?? [])];
     this._deferInterruptedRequests({
-      message:
-        'Trading was interrupted before this action was confirmed. Check your open orders before trying again.',
+      message: 'Trading was interrupted before this action was confirmed. Check your open orders before trying again.',
       name: 'EngineDeadError',
       code: 'ENGINE_DEAD',
       kind: 'internal',
@@ -853,9 +895,13 @@ export class ExchangeWorker {
     this._exchange?.dispose();
     this._dropMessageBuffer();
     this._invalidateReadiness();
-    this.log('warn', 'Trading was interrupted before pending changes were confirmed. Check your open orders before trying again.', {
-      reason: error.message,
-    });
+    this.log(
+      'warn',
+      'Trading was interrupted before pending changes were confirmed. Check your open orders before trying again.',
+      {
+        reason: error.message,
+      },
+    );
     if (cannotRecover) {
       this._stopped = true;
       this._recovering = false;
@@ -898,7 +944,8 @@ export class ExchangeWorker {
     this._startRetries++;
     this._recovering = true;
     this._deferInterruptedRequests({
-      message: 'Account startup timed out, and pending actions weren’t confirmed. Check your open orders before trying again.',
+      message:
+        'Account startup timed out, and pending actions weren’t confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
       code: 'ENGINE_DISPOSED',
     });
@@ -942,6 +989,10 @@ export class ExchangeWorker {
     if (!this._twapOwnerCurrent()) {
       this.dispose();
       this._ctx.postMessage({ op: 'warning', data: ['TWAP owner changed; reinitialize the account worker.'] });
+      return;
+    }
+    if (!started && this.isRouteHeld) {
+      this._recovering = false;
       return;
     }
     if (!started && this.retryTimedOutStart()) return;

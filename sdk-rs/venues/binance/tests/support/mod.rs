@@ -302,6 +302,7 @@ impl Harness {
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP preparation is not configured in this harness yet")
                 }
+                Action::BoundedHttp { .. } => panic!("Binance uses managed cleanup HTTP"),
                 Action::Sign { .. } | Action::SignedOutbound { .. } => {
                     panic!("delegated signing is unsupported in the binance test harness")
                 }

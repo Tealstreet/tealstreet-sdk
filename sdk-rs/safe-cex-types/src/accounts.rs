@@ -67,7 +67,7 @@ impl std::fmt::Display for ExchangeAccountConfigError {
     }
 }
 impl std::error::Error for ExchangeAccountConfigError {}
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParseImportResult {
     pub is_valid: bool,
@@ -75,6 +75,12 @@ pub struct ParseImportResult {
     pub data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl std::fmt::Debug for ParseImportResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParseImportResult { .. }")
+    }
 }
 static POLICIES: LazyLock<IndexMap<String, Value>> =
     LazyLock::new(|| serde_json::from_str(include_str!("account_policy.json")).unwrap());

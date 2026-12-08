@@ -65,6 +65,7 @@ async function probe(mode, error, { healthy = false, disposed = false, onSend = 
 }
 
 const samples = [
+  ['unsupported-venue-route', () => named('UnsupportedVenueRouteError', { code: 'UNSUPPORTED_VENUE_ROUTE' })],
   ['timeout', () => named('TradeTunnelTimeoutError')],
   ['timeout', () => named('TradeTunnelReadinessError')],
   ['disconnect', () => named('TradeTunnelError', { originalError: 'TradeTunnel connection lost, reconnecting...' })],

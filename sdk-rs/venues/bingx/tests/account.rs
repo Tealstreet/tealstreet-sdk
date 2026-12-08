@@ -4367,6 +4367,38 @@ fn a_refused_premium_envelope_cannot_renew_a_protective_reference() {
 }
 
 #[test]
+fn review_stream_stop_omission_refuses_edit_without_native_provenance() {
+    let orders = serde_json::json!({"code":0,"data":{"orders":[{
+        "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+        "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+        "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"CONTRACT_PRICE",
+        "stopGuaranteed":false,"priceProtect":true,"positionId":8389765519993909001_u64
+    }]}}).to_string();
+    let mut h = Harness::ready_with_orders(&orders);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","sp":"59000","p":"0","ps":"BOTH","wt":"CONTRACT_PRICE"}}"#);
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 301,
+        id: ORDER_ID.into(),
+        price: Some(59100.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    assert!(
+        h.requests
+            .iter()
+            .all(|request| request.method == Method::Get)
+    );
+    assert!(
+        h.failures.iter().any(|(command, error)| *command == 301
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+            && error.message.contains("protection is unconfirmed")),
+        "{:?}",
+        h.failures
+    );
+}
+
+#[test]
 fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenance() {
     use safe_cex_engine::{Venue, error::Protection};
     let orders = serde_json::json!({"code":0,"data":{"orders":[{
@@ -4377,7 +4409,7 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     }]}}).to_string();
     let mut h = Harness::ready_with_orders(&orders);
     let state = h.engine.venue().export_venue_state().unwrap();
-    assert_eq!(state[0], 2);
+    assert_eq!(state[0], 6);
     assert!(String::from_utf8_lossy(&state).contains("8389765519993909001"));
     let mut source = safe_cex_engine::Store::default();
     source.set_markets(h.engine.store().markets().to_vec());
@@ -4651,6 +4683,1290 @@ fn completeness_review_zero_size_residual_value_is_not_flat() {
         if symbol == "BTC-USDT" {
             let position = &h.engine.store().positions()[0];
             assert_eq!((position.contracts, position.notional), (0.0, 20.0));
+        }
+    }
+}
+
+#[test]
+fn sparse_stream_cannot_authorize_replacing_a_rest_protected_entry() {
+    for sparse in [false, true] {
+        let protected = OPEN.replace(
+            "\"timeInForce\":\"GTC\"",
+            "\"timeInForce\":\"GTC\",\"stopLoss\":{\"stopPrice\":58000}",
+        );
+        let mut h = Harness::ready_with_orders(&protected);
+        if sparse {
+            h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        }
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.url.contains("/trade/cancelReplace")
+                    || (r.method == Method::Delete && r.url.contains("/trade/order"))),
+            "sparse={sparse}: {:?}",
+            h.requests
+        );
+        assert!(
+            h.failures.iter().any(|(id, _)| *id == 89),
+            "{sparse}: failures={:?} requests={:?}",
+            h.failures,
+            h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+        assert!(h.engine.store().order(ORDER_ID).is_some());
+    }
+}
+
+#[test]
+fn atomic_replace_with_late_unknown_keeps_accepted_identity_and_warns_about_protection() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("accepted replacement must warn about attachment uncertainty")
+        .1;
+    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+    assert!(
+        error.message.contains("protection") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(error.presents);
+    assert_eq!(error.protection, None);
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "replacement")),
+        "{error:?}"
+    );
+    assert!(
+        matches!(error.elements.as_ref().unwrap().0.as_slice(), [cancel, placed]
+        if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+        && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["replacement"])),
+        "{error:?}"
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == Method::Post
+                && request.url.contains("/trade/cancelReplace"))
+    );
+}
+
+#[test]
+fn atomic_replace_with_late_unknown_and_lost_response_warns_without_inventing_a_placement() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    h.event(Event::HttpFailed {
+        request: replacement.id,
+        error: "response lost after dispatch",
+    });
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("lost replacement response must warn about attachment uncertainty")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert!(error.message.contains("may still be open"), "{error:?}");
+    assert!(
+        error.message.contains("protection") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|partial| partial.order_ids.is_empty()),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .elements
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|row| matches!(row.result, ElementResult::Unknown { .. })),
+        "{error:?}"
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.method == Method::Post
+                && request.url.contains("/trade/cancelReplace"))
+    );
+}
+
+fn complete_source_link_after_sent_cancel(after_bind: bool) {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for filled in [false, true] {
+        let orders = serde_json::json!({"code":0,"data":{"orders":[{
+            "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+            "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+            "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE"
+        }]}})
+        .to_string();
+        let mut h = Harness::ready_with_orders(&orders);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(59100.0),
+            amount: None,
+        }));
+        let cancel = h.take("/trade/order?");
+        assert_eq!(cancel.method, Method::Delete);
+        let late = serde_json::json!({"e":"TRADE_UPDATE","E":h.now + 1.0,"o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET",
+            "X":if filled && after_bind {"CANCELED"} else if filled {"PARTIALLY_FILLED"} else {"NEW"},
+            "q":"0.1","z":if filled {"0.01"} else {"0"},
+            "sp":"59000","p":"0","L":"59000","ps":"BOTH","wt":"MARK_PRICE","R":true,"cp":false,
+            "li":"8389765519993909001"
+        }}).to_string();
+        if !after_bind {
+            h.message(&late);
+            assert_eq!(
+                h.engine
+                    .store()
+                    .order(ORDER_ID)
+                    .unwrap()
+                    .parent_id
+                    .as_deref(),
+                Some("8389765519993909001")
+            );
+            assert_eq!(
+                h.engine.store().order(ORDER_ID).unwrap().filled,
+                if filled { 0.01 } else { 0.0 }
+            );
+        }
+        let cancel_ack = serde_json::json!({"code":0,"data":{
+            "orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"
+        }})
+        .to_string();
+        let replacement = if after_bind {
+            h.engine.handle(
+                h.now,
+                Event::HttpResponse {
+                    request: cancel.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: &cancel_ack,
+                    },
+                },
+            );
+            let (preparation, request) = h
+                .engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.method == Method::Post
+                            && request.url.contains("/trade/order") =>
+                        {
+                            Some((preparation, request))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement prepared after accepted cancellation");
+            h.engine.http_prepared(
+                h.now,
+                preparation,
+                Prepared {
+                    id: request.id.0,
+                    expires_at: None,
+                },
+            );
+            let (permit, bound) = h
+                .engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Bind {
+                            permit, request, ..
+                        } => Some((permit, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement bound before late linkage");
+            h.message(&late);
+            assert_eq!(
+                h.engine.store().order(ORDER_ID).unwrap().filled,
+                if filled { 0.01 } else { 0.0 }
+            );
+            let claim = h.engine.claim_http(h.now, permit);
+            if filled {
+                assert!(claim.is_err(), "new fill must still veto the replacement");
+                h.collect();
+                assert!(
+                    !h.requests
+                        .iter()
+                        .any(|request| request.method == Method::Post
+                            && request.url.contains("/trade/order"))
+                );
+                continue;
+            }
+            assert!(
+                matches!(claim, Ok(Claim::Released(_))),
+                "parent metadata alone cannot veto a captured replacement: {claim:?}"
+            );
+            bound
+        } else {
+            h.reply(cancel.id, 200, &cancel_ack);
+            let replacement = h
+                .requests
+                .iter()
+                .find(|request| {
+                    request.method == Method::Post && request.url.contains("/trade/order")
+                })
+                .cloned();
+            if filled {
+                assert!(
+                    replacement.is_none(),
+                    "contradictory fill cannot authorize a replacement"
+                );
+                assert!(h.failures.iter().any(|(command, _)| *command == 89));
+                continue;
+            }
+            replacement.unwrap_or_else(|| {
+                panic!(
+                    "parent metadata alone invalidated accepted cancellation: {:?}",
+                    h.failures
+                )
+            })
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stopPrice"], 59100.0);
+        assert_eq!(body["reduceOnly"], true);
+        assert_eq!(body["workingType"], "MARK_PRICE");
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"9003","status":"NEW"}}}"#,
+        );
+        let error = &h
+            .failures
+            .iter()
+            .find(|(command, _)| *command == 89)
+            .expect("accepted replacement must retain its attachment warning")
+            .1;
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "9003")),
+            "{error:?}"
+        );
+        assert!(
+            matches!(error.elements.as_ref().unwrap().0.as_slice(), [cancel, placed]
+            if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+            && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["9003"])),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn complete_source_parent_link_before_cancel_ack_preserves_replacement_but_not_fills() {
+    complete_source_link_after_sent_cancel(false);
+}
+
+#[test]
+fn complete_source_parent_link_after_replacement_bind_preserves_claim_but_not_fills() {
+    complete_source_link_after_sent_cancel(true);
+}
+
+fn finish_protection_price_reads(h: &mut Harness) {
+    for _ in 0..3 {
+        if h.requests.iter().any(|r| r.url.contains("/tradingRules")) {
+            h.respond("/tradingRules", 200, r#"{"code":0,"data":{"buyMinPrice":"0.5","buyMaxPrice":"1.5","sellMinPrice":"0.5","sellMaxPrice":"1.5"}}"#);
+        } else if h
+            .requests
+            .iter()
+            .any(|r| r.url.contains("/quote/premiumIndex"))
+        {
+            h.respond("/quote/premiumIndex", 200, r#"{"code":0,"data":{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}}"#);
+        } else if h.requests.iter().any(|r| r.url.contains("/quote/ticker")) {
+            h.respond("/quote/ticker", 200, r#"{"code":0,"data":{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"}}"#);
+        } else {
+            break;
+        }
+    }
+}
+
+#[test]
+fn stream_parent_link_is_retained_and_refuses_child_replacement() {
+    let mut h = Harness::ready_with_orders(r#"{"code":0,"data":{"orders":[]}}"#);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","sp":"59000","p":"0","ps":"BOTH","wt":"MARK_PRICE","R":true,"li":"8389765519993909001"}}"#);
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .parent_id
+            .as_deref(),
+        Some("8389765519993909001")
+    );
+    h.message(r#"{"e":"TRADE_UPDATE","E":1002,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","sp":"59000","p":"0","ps":"BOTH","wt":"MARK_PRICE"}}"#);
+    assert!(h.engine.store().order(ORDER_ID).unwrap().reduce_only);
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .parent_id
+            .as_deref(),
+        Some("8389765519993909001")
+    );
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    assert!(h.requests.is_empty());
+    assert!(
+        h.failures
+            .iter()
+            .any(|(id, error)| *id == 89 && error.message.contains("linked"))
+    );
+}
+
+#[test]
+fn complete_stream_omission_keeps_rest_confirmed_absence_before_and_during_price_replace() {
+    for before in [true, false] {
+        let mut h = Harness::ready();
+        h.requests.clear();
+        let update = r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#;
+        if before {
+            h.message(update);
+        }
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        let replacement = h.take("/trade/cancelReplace");
+        if !before {
+            h.message(update);
+        }
+        h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+        assert!(
+            !h.failures.iter().any(|(command, _)| *command == 89),
+            "before={before}: {:?}",
+            h.failures
+        );
+    }
+}
+
+#[test]
+fn ws_only_unknown_protection_refuses_price_but_native_quantity_amend_is_safe() {
+    for price in [false, true] {
+        let mut h = Harness::ready_with_orders(r#"{"code":0,"data":{"orders":[]}}"#);
+        h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: price.then_some(58500.0),
+            amount: (!price).then_some(0.3),
+        }));
+        if price {
+            assert!(h.requests.is_empty());
+            assert!(
+                h.failures
+                    .iter()
+                    .any(|(id, error)| *id == 89 && error.message.contains("unconfirmed"))
+            );
+        } else {
+            assert!(h.requests.iter().any(|r| r.url.contains("/trade/amend")));
+        }
+    }
+}
+
+#[test]
+fn late_incomplete_link_evidence_during_price_preflight_prevents_replacement() {
+    for linked in [false, true] {
+        let mut h = Harness::ready();
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        assert!(h.requests.iter().any(|r| r.url.contains("/tradingRules")));
+        if linked {
+            h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","li":"8389765519993909001"}}"#);
+        }
+        finish_protection_price_reads(&mut h);
+        assert_eq!(
+            h.requests
+                .iter()
+                .any(|r| r.url.contains("/trade/cancelReplace")),
+            !linked
+        );
+        if linked {
+            assert!(
+                h.failures
+                    .iter()
+                    .any(|(id, error)| *id == 89 && error.message.contains("protection"))
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_stream_retains_rest_reduce_only_and_close_position_flags() {
+    let orders = OPEN.replace(
+        "\"timeInForce\":\"GTC\"",
+        "\"timeInForce\":\"GTC\",\"reduceOnly\":true,\"closePosition\":true",
+    );
+    let mut h = Harness::ready_with_orders(&orders);
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    let row = h.engine.store().order(ORDER_ID).unwrap();
+    assert!(row.reduce_only);
+    assert_eq!(row.close, Some(true));
+}
+
+#[test]
+fn late_unknown_or_linked_evidence_vetoes_a_bound_cancel_replace() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for linked in [false, true] {
+        let mut h = Harness::ready();
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        h.respond("/tradingRules", 200, r#"{"code":0,"data":{"buyMinPrice":"0.5","buyMaxPrice":"1.5","sellMinPrice":"0.5","sellMaxPrice":"1.5"}}"#);
+        let premium = h.take("/quote/premiumIndex");
+        h.engine.handle(h.now, Event::HttpResponse { request:premium.id, response:Response {status:200,headers:"",body:r#"{"code":0,"data":{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}}"#} });
+        let (preparation, request) = h
+            .engine
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.contains("/trade/cancelReplace") => {
+                        Some((preparation, request))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("destructive replacement prepared");
+        h.engine.http_prepared(
+            h.now,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let permit = h
+            .engine
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Bind { permit, .. } => Some(permit),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("signed replacement bound");
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"BUY"}});
+        if linked {
+            row["o"]["li"] = "8389765519993909001".into();
+        }
+        h.message(&row.to_string());
+        assert!(
+            h.engine.claim_http(h.now, permit).is_err(),
+            "linked={linked}"
+        );
+        h.collect();
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.url.contains("/trade/cancelReplace"))
+        );
+        assert!(h.failures.iter().any(
+            |(id, error)| *id == 89 && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+        ));
+        assert!(h.engine.store().order(ORDER_ID).is_some());
+    }
+}
+
+#[test]
+fn late_protection_after_cancel_preserves_replacement_refusal_and_warns_about_attachments() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for linked in [false, true] {
+        let orders = serde_json::json!({"code":0,"data":{"orders":[{
+            "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+            "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+            "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE"
+        }]}})
+        .to_string();
+        let mut h = Harness::ready_with_orders(&orders);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(59100.0),
+            amount: None,
+        }));
+        let cancel = h.take("/trade/order?");
+        assert_eq!(cancel.method, Method::Delete);
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
+        if linked {
+            row["o"]["i"] = 8389765519993909001_u64.into();
+            row["o"]["li"] = ORDER_ID.into();
+        }
+        h.message(&row.to_string());
+        h.reply(cancel.id,200,&serde_json::json!({"code":0,"data":{"orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"}}).to_string());
+        let replacement = h.take("/trade/order");
+        assert_eq!(replacement.method, Method::Post);
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":110411,"msg":"would immediately trigger"}"#,
+        );
+        let error = &h.failures.iter().find(|(id, _)| *id == 89).unwrap().1;
+        assert_eq!(error.protection, None, "{error:?}");
+        assert!(error.message.contains("Attached protection"), "{error:?}");
+        assert!(
+            error.message.contains("Check open orders and TP/SL"),
+            "{error:?}"
+        );
+        let elements = error
+            .elements
+            .as_ref()
+            .expect("issued cancellation and refused successor");
+        assert!(
+            matches!(&elements[0].result, ElementResult::Applied { effect:AppliedEffect::Cancel, target_order_id:Some(id), .. } if id==ORDER_ID)
+        );
+        assert!(matches!(&elements[1].result, ElementResult::NotSent { .. }));
+    }
+}
+
+#[test]
+fn rejected_financial_progress_cannot_let_an_older_rest_read_clear_unknown_protection() {
+    for quantity in ["-1", "not-a-number"] {
+        for fresh in [false, true] {
+            let mut h = Harness::ready();
+            h.poll_late(26000.0);
+            let stale = h.take(ORDERS);
+            let row = serde_json::json!({"e":"TRADE_UPDATE","E":26001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"PARTIALLY_FILLED","q":"0.2","z":quantity,"p":"59000","ps":"BOTH","f":"GTC"}});
+            h.message(&row.to_string());
+            assert_eq!(h.engine.store().order(ORDER_ID).unwrap().filled, 0.0);
+            h.reply(stale.id, 200, OPEN);
+            if fresh {
+                h.respond(ORDERS, 200, OPEN);
+            }
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert_eq!(
+                h.requests
+                    .iter()
+                    .any(|r| r.url.contains("/trade/cancelReplace")),
+                fresh,
+                "quantity={quantity} fresh={fresh}: {:?}",
+                h.failures
+            );
+        }
+    }
+}
+
+fn rejected_execution_price_protection(before_dispatch: bool, status: &str, filled: &str) {
+    let mut h = Harness::ready();
+    h.requests.clear();
+    let kind = if status == "PARTIALLY_FILLED" {
+        "MARKET"
+    } else {
+        "LIMIT"
+    };
+    let update = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":kind,"S":"BUY","X":status,"q":"0.2","z":filled,"p":"0","ps":"BOTH","f":"GTC"}}).to_string();
+    if before_dispatch {
+        h.message(&update);
+    }
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    if !before_dispatch {
+        let replacement = h.take("/trade/cancelReplace");
+        h.message(&update);
+        h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    }
+    if before_dispatch {
+        assert_eq!(h.engine.store().order(ORDER_ID).unwrap().filled, 0.0);
+        assert!(
+            !h.requests
+                .iter()
+                .any(|request| request.url.contains("/trade/cancelReplace"))
+        );
+    }
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 89)
+        .expect("rejected execution price must retain protection uncertainty")
+        .1;
+    if before_dispatch {
+        assert!(
+            error.message.contains("protection is unconfirmed"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    } else {
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "replacement")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn rejected_execution_price_fences_an_edit_before_dispatch() {
+    rejected_execution_price_protection(true, "PARTIALLY_FILLED", "0.1");
+}
+
+#[test]
+fn rejected_execution_price_preserves_protection_warning_after_dispatch() {
+    rejected_execution_price_protection(false, "PARTIALLY_FILLED", "0.1");
+}
+
+#[test]
+fn review_zero_price_limit_update_fences_before_and_after_dispatch() {
+    for before in [true, false] {
+        rejected_execution_price_protection(before, "NEW", "0");
+    }
+}
+
+#[test]
+fn a_sent_cancel_with_late_protection_keeps_its_captured_stop_replacement() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for linked in [true, false] {
+        let orders = serde_json::json!({"code":0,"data":{"orders":[{
+            "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
+            "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",
+            "positionSide":"BOTH","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE"
+        }]}})
+        .to_string();
+        let mut h = Harness::ready_with_orders(&orders);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(59100.0),
+            amount: None,
+        }));
+        let cancel = h.take("/trade/order?");
+        assert_eq!(cancel.method, Method::Delete);
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","S":"SELL","o":"STOP_MARKET","X":"NEW","z":"0","sp":"59000","ps":"BOTH","wt":"MARK_PRICE"}});
+        if linked {
+            row["o"]["i"] = 8389765519993909001_u64.into();
+            row["o"]["li"] = ORDER_ID.into();
+        }
+        h.message(&row.to_string());
+        h.reply(
+            cancel.id,
+            200,
+            &serde_json::json!({"code":0,"data":{
+                "orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"
+            }})
+            .to_string(),
+        );
+        let replacement = h
+            .requests
+            .iter()
+            .find(|request| request.method == Method::Post && request.url.contains("/trade/order"))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "linked={linked}: sent cancel lost its replacement: {:?}",
+                    h.failures
+                )
+            });
+        let body: serde_json::Value =
+            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stopPrice"], 59100.0);
+        assert_eq!(body["reduceOnly"], true);
+        assert_eq!(body["workingType"], "MARK_PRICE");
+        h.reply(
+            replacement.id,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"9002","status":"NEW"}}}"#,
+        );
+        let error = &h
+            .failures
+            .iter()
+            .find(|(command, _)| *command == 89)
+            .expect("accepted replacement must warn about unconfirmed native protection")
+            .1;
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error.message.contains("protection") && error.message.contains("TP/SL"),
+            "{error:?}"
+        );
+        assert_eq!(error.protection, None);
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.iter().any(|id| id == "9002")),
+            "{error:?}"
+        );
+        let rows = &error
+            .elements
+            .as_ref()
+            .expect("known cancellation and placement")
+            .0;
+        assert!(
+            matches!(rows.as_slice(), [cancel, placed]
+            if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+            && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["9002"])),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_stream_orders_retire_unknown_protection_without_erasing_open_or_linked_fences() {
+    use safe_cex_engine::Venue;
+    let mut h = Harness::ready();
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    let before = h.engine.venue().export_venue_state().unwrap();
+    for id in 7000..7100 {
+        h.message(
+            &serde_json::json!({"e":"TRADE_UPDATE","o":{
+                "i":id,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED",
+                "q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+            }})
+            .to_string(),
+        );
+    }
+    assert_eq!(
+        h.engine.venue().export_venue_state().unwrap(),
+        before,
+        "terminal-only IDs must not accumulate while the open unknown source stays fenced"
+    );
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":7100,"li":"retired-linked-parent","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"CANCELED","q":"0.2","z":"0","sp":"58000","ps":"BOTH"}}"#);
+    let state = h.engine.venue().export_venue_state().unwrap();
+    for id in [ORDER_ID, "7100", "retired-linked-parent"] {
+        assert!(
+            state.windows(id.len()).any(|bytes| bytes == id.as_bytes()),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn terminal_unknown_protection_survives_an_active_amend_then_retires_after_settlement() {
+    use safe_cex_engine::Venue;
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+    assert!(
+        h.engine
+            .venue()
+            .export_venue_state()
+            .unwrap()
+            .windows(ORDER_ID.len())
+            .any(|bytes| bytes == ORDER_ID.as_bytes()),
+        "active source must stay fenced"
+    );
+    h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+    let error = &h.failures.iter().find(|(id, _)| *id == 89).unwrap().1;
+    assert!(
+        error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+        "{error:?}"
+    );
+    assert!(
+        !h.engine
+            .venue()
+            .export_venue_state()
+            .unwrap()
+            .windows(ORDER_ID.len())
+            .any(|bytes| bytes == ORDER_ID.as_bytes()),
+        "settled terminal source must retire its unknown fence"
+    );
+}
+
+#[test]
+fn sparse_terminal_and_suppressed_open_replays_do_not_recreate_unknown_fences() {
+    use safe_cex_engine::Venue;
+    for replay in [false, true] {
+        let mut h = Harness::ready();
+        let before = h.engine.venue().export_venue_state().unwrap();
+        for id in 7200..7300 {
+            let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+                "i":id,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED",
+                "q":"0.2","z":"0","p":"59000","f":"GTC"
+            }});
+            if replay {
+                row["o"]["ps"] = "BOTH".into();
+            }
+            h.message(&row.to_string());
+            if replay {
+                row["o"]["X"] = "NEW".into();
+                h.message(&row.to_string());
+            }
+        }
+        let after = h.engine.venue().export_venue_state().unwrap();
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "replay={replay}: retired unknown IDs accumulated"
+        );
+        assert_eq!(after, before, "replay={replay}");
+    }
+}
+
+#[test]
+fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_warning() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    for prior_unknown in [false, true] {
+        for sparse in [false, true] {
+            for lost_reply in [false, true] {
+                let mut source = Harness::ready();
+                let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+                page.respond("/quote/contracts", 200, MARKETS);
+                let frame = source.engine.snapshot_frame(source.now).to_vec();
+                page.engine.apply_frame(page.now, &frame, true).unwrap();
+                page.collect();
+                page.requests.clear();
+                page.event(Event::Command(Command::AmendOrder {
+                    command: 89,
+                    id: ORDER_ID.into(),
+                    price: Some(58500.0),
+                    amount: None,
+                }));
+                assert!(
+                    page.failures.is_empty(),
+                    "page amend setup: {:?} {:?}",
+                    page.failures,
+                    page.command_errors
+                );
+                finish_protection_price_reads(&mut page);
+                let replacement = page.take("/trade/cancelReplace");
+                let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+                    "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+                    "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+                }});
+                if prior_unknown {
+                    source.message(&row.to_string());
+                    let frame = source.engine.snapshot_frame(source.now).to_vec();
+                    page.engine.apply_frame(page.now, &frame, true).unwrap();
+                    page.collect();
+                }
+                row["o"]["X"] = "CANCELED".into();
+                if sparse {
+                    row["o"].as_object_mut().unwrap().remove("ps");
+                }
+                source.message(&row.to_string());
+                let frame = source.engine.snapshot_frame(source.now).to_vec();
+                page.engine.apply_frame(page.now, &frame, true).unwrap();
+                page.collect();
+                if lost_reply {
+                    page.event(Event::HttpFailed {
+                        request: replacement.id,
+                        error: "reply lost",
+                    });
+                } else {
+                    page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+                }
+                let error = &page.failures.iter().find(|(id, _)| *id == 89)
+                    .unwrap_or_else(|| panic!("warning lost: prior_unknown={prior_unknown} sparse={sparse} lost_reply={lost_reply}: {:?}", page.done)).1;
+                assert!(
+                    error.message.contains("TP/SL")
+                        && error.message.to_lowercase().contains("check"),
+                    "{error:?}"
+                );
+                let rows = &error.elements.as_ref().unwrap().0;
+                if lost_reply {
+                    assert!(error.message.contains("may still be open"), "{error:?}");
+                    assert!(
+                        rows.iter()
+                            .all(|row| matches!(row.result, ElementResult::Unknown { .. }))
+                    );
+                } else {
+                    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+                    assert!(matches!(rows.as_slice(), [cancel, placed]
+                        if matches!(&cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == ORDER_ID)
+                        && matches!(&placed.result, ElementResult::Placed { order_ids } if order_ids == &["replacement"])));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_stream_linkage_survives_fresh_rest_omission_before_replacement() {
+    for field in ["li", "parentOrderId", "groupId", "takeProfit", "stopLoss"] {
+        for malformed in [false, true] {
+            let mut h = Harness::ready();
+            h.poll_late(26000.0);
+            let stale = h.take(ORDERS);
+            let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":26001,"o":{
+                "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+                "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+            }});
+            row["o"][field] = if matches!(field, "takeProfit" | "stopLoss") {
+                serde_json::json!({"stopPrice":58000})
+            } else {
+                "native-link".into()
+            };
+            if malformed {
+                row["o"]["z"] = "not-a-number".into();
+            }
+            h.message(&row.to_string());
+            h.reply(stale.id, 200, OPEN);
+            h.respond(ORDERS, 200, OPEN);
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|request| request.method == Method::Get),
+                "{field} malformed={malformed}: destructive replacement escaped"
+            );
+            assert!(
+                h.failures.iter().any(|(id, error)| *id == 89
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("linked")),
+                "{field} malformed={malformed}: {:?}",
+                h.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_group_links_survive_terminal_retirement_and_suppressed_replay() {
+    use safe_cex_engine::Venue;
+    for status in ["CANCELED", "NEW"] {
+        let mut h = Harness::ready();
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+            "X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+        }});
+        h.message(&row.to_string());
+        row["o"]["X"] = status.into();
+        row["o"]["z"] = "not-a-number".into();
+        row["o"]["groupId"] = "native-group".into();
+        h.message(&row.to_string());
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert_eq!(u32::from_le_bytes(state[2..6].try_into().unwrap()), 0);
+        assert!(
+            state
+                .windows(ORDER_ID.len())
+                .any(|bytes| bytes == ORDER_ID.as_bytes()),
+            "{status}: terminal unknown cleanup erased a positive native group fence"
+        );
+    }
+}
+
+#[test]
+fn readable_rest_protection_survives_degraded_rows_and_fresh_omission() {
+    for field in ["groupId", "takeProfit", "stopLoss", "parentOrderId", "li"] {
+        for malformed in ["", "executedQty", "origQty", "attachment-peer"] {
+            if malformed == "attachment-peer" && !matches!(field, "takeProfit" | "stopLoss") {
+                continue;
+            }
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            let row = &mut orders["data"]["orders"][0];
+            row[field] = if matches!(field, "takeProfit" | "stopLoss") {
+                serde_json::json!({"stopPrice":58000})
+            } else {
+                "native-link".into()
+            };
+            if malformed == "attachment-peer" {
+                row[field]["quantity"] = "not-a-number".into();
+            } else if !malformed.is_empty() {
+                row[malformed] = "not-a-number".into();
+            }
+            let mut h = Harness::ready_with_orders(&orders.to_string());
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, OPEN);
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|request| request.method == Method::Get),
+                "{field}/{malformed}: fresh omission erased readable positive protection"
+            );
+            assert!(
+                h.failures.iter().any(|(id, error)| *id == 89
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("linked")),
+                "{field}/{malformed}: {:?}",
+                h.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn rest_positive_protection_is_retained_even_when_the_financial_row_is_suppressed() {
+    use safe_cex_engine::Venue;
+    for field in ["groupId", "takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+        let row = &mut orders["data"]["orders"][0];
+        row[field] = if field == "groupId" {
+            "native-group".into()
+        } else {
+            serde_json::json!({"stopPrice":58000})
+        };
+        row["executedQty"] = "not-a-number".into();
+        h.poll_late(26000.0);
+        h.respond(ORDERS, 200, &orders.to_string());
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert!(
+            state
+                .windows(ORDER_ID.len())
+                .any(|bytes| bytes == ORDER_ID.as_bytes()),
+            "{field}: financial suppression erased readable positive protection"
+        );
+    }
+}
+
+#[test]
+fn streamed_rest_protection_is_published_before_snapshot_completion() {
+    use safe_cex_engine::Venue;
+    for field in ["groupId", "takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.poll_late(26000.0);
+        let read = h.take(ORDERS);
+        let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+        let row = &mut orders["data"]["orders"][0];
+        row["orderId"] = "9012".into();
+        row[field] = if field == "groupId" {
+            "native-group".into()
+        } else {
+            serde_json::json!({"stopPrice":58000})
+        };
+        row["executedQty"] = "not-a-number".into();
+        let body = orders.to_string();
+        h.event(Event::HttpStart {
+            request: read.id,
+            status: 200,
+            headers: "",
+        });
+        h.event(Event::HttpChunk {
+            request: read.id,
+            data: body.as_bytes(),
+        });
+        assert!(
+            h.engine.store().order("9012").is_none(),
+            "financial snapshot is still pending"
+        );
+        let state = h.engine.venue().export_venue_state().unwrap();
+        assert!(
+            state.windows(4).any(|bytes| bytes == b"9012"),
+            "{field}: known protection must reach write guards before HttpEnd"
+        );
+        h.event(Event::HttpEnd { request: read.id });
+    }
+}
+
+#[test]
+fn stream_attached_price_survives_an_unreadable_peer_field() {
+    for field in ["takeProfit", "stopLoss"] {
+        let mut h = Harness::ready();
+        h.poll_late(26000.0);
+        let stale = h.take(ORDERS);
+        let mut row = serde_json::json!({"e":"TRADE_UPDATE","E":26001,"o":{
+            "i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY",
+            "X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"
+        }});
+        row["o"][field] = serde_json::json!({"stopPrice":58000,"quantity":"not-a-number"});
+        h.message(&row.to_string());
+        h.reply(stale.id, 200, OPEN);
+        h.respond(ORDERS, 200, OPEN);
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        assert!(
+            h.requests
+                .iter()
+                .all(|request| request.method == Method::Get),
+            "{field}: unreadable peer erased a readable positive attachment price"
+        );
+    }
+}
+
+#[test]
+fn unreadable_rest_attachments_cannot_clear_stream_uncertainty() {
+    let mut escaped = Vec::new();
+    for field in ["takeProfit", "stopLoss"] {
+        for attachment in [
+            serde_json::json!({"stopPrice":"not-a-number"}),
+            serde_json::json!({"quantity":{}}),
+            serde_json::json!({"price":[]}),
+            serde_json::json!("not-empty"),
+            serde_json::json!([]),
+            serde_json::json!(false),
+        ] {
+            let mut h = Harness::ready();
+            h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            orders["data"]["orders"][0][field] = attachment.clone();
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, &orders.to_string());
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            if h.requests.iter().any(|r| r.method != Method::Get)
+                || !h.failures.iter().any(|(id, error)| {
+                    *id == 89 && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                })
+            {
+                escaped.push(format!("{field}={attachment}: {:?}", h.failures));
+            }
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "unreadable attachment released replacement: {escaped:?}"
+    );
+}
+
+#[test]
+fn readable_rest_attachment_absence_clears_stream_uncertainty() {
+    for field in ["takeProfit", "stopLoss"] {
+        for attachment in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!({}),
+            serde_json::json!({"stopPrice":"0","price":0,"quantity":"0"}),
+        ] {
+            let mut h = Harness::ready();
+            h.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+            let mut orders: serde_json::Value = serde_json::from_str(OPEN).unwrap();
+            orders["data"]["orders"][0][field] = attachment.clone();
+            h.poll_late(26000.0);
+            h.respond(ORDERS, 200, &orders.to_string());
+            h.requests.clear();
+            h.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(58500.0),
+                amount: None,
+            }));
+            finish_protection_price_reads(&mut h);
+            assert!(
+                h.requests
+                    .iter()
+                    .any(|r| r.method == Method::Post && r.url.contains("/cancelReplace")),
+                "{field}={attachment}: {:?}",
+                h.failures
+            );
         }
     }
 }

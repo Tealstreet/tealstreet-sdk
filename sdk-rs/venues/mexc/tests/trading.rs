@@ -830,9 +830,10 @@ fn a_size_below_one_contract_is_refused_not_rounded_up() {
             "{amount}"
         );
         assert!(
-            actions.iter().any(|a| format!("{a:?}").contains(&format!(
-                "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
-            ))),
+            actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(&format!(
+                    "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
+                )))),
             "{actions:?}"
         );
     }
@@ -924,9 +925,10 @@ fn a_reduce_only_order_below_one_contract_is_refused() {
     assert!(
         actions
             .iter()
-            .any(|a| format!("{a:?}").contains(
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(
                 "Order size 0.02 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
-            )),
+            ))),
         "{actions:?}"
     );
 }
@@ -2097,7 +2099,10 @@ fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
         "{actions:?}"
     );
     assert!(
-        format!("{actions:?}").contains("the order is unchanged"),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.message.contains("the order is unchanged"))
+        ),
         "{actions:?}"
     );
 }
@@ -2188,9 +2193,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC order requires a positive native amount")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC order requires a positive native amount"))
+        ),
         "{actions:?}"
     );
     // Nothing to close on the short side: refused before any send.
@@ -2199,9 +2205,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC close requires an open position")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC close requires an open position"))
+        ),
         "{actions:?}"
     );
 }
@@ -2239,9 +2246,12 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_refused_before_sending() {
         } else {
             assert!(http.is_empty(), "{http:?}");
             assert!(
-                actions.iter().any(|a| format!("{a:?}").contains(
-                    "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
-                )),
+                actions.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                        if error.message.contains(
+                        "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
+                    ))
+                ),
                 "{actions:?}"
             );
         }
@@ -4566,4 +4576,78 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut e = ready();
+    e.handle(
+        101.,
+        Event::Command(Command::PlaceOrders {
+            command: 91,
+            orders: vec![order()],
+        }),
+    );
+    let request = requests(&mut e)
+        .into_iter()
+        .find(|r| r.method == safe_cex_engine::Method::Post)
+        .expect("write");
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(102., request.id, "Allowance reached. Try again shortly.");
+    let errors = failures(&mut e);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_post_cancel_read_does_not_claim_protection_is_gone() {
+    let (mut e, _, _) = guarded_fixture();
+    let read = protective_amend(&mut e, Some(70.), 300.);
+    inspect_reply(&mut e, &read, 310., &protective_plan_row(1));
+    let cancel = requests(&mut e).remove(0);
+    reply(&mut e, &cancel, 320., r#"{"success":true,"code":0}"#);
+    e.prepare_dispatch(330.);
+    let preparation = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("planorder/list/orders") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    e.http_preparation_failed(
+        330.,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let actions = drained(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.protection.is_none());
+    assert!(!error.message.contains("no longer open"));
 }

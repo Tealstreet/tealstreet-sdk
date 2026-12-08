@@ -131,7 +131,9 @@ struct Job {
     amend_read: bool,
     /// A protective amend is re-reading a mark too old to outlast its cancel release.
     amend_mark_read: bool,
-    /// Exclusive absolute bound from command receipt through the cancel release.
+    amend_quote_read: bool,
+    amend_quote: Option<modify::Quote>,
+    /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
     builder_checked: bool,
     /// Optional fee decision captured before the amendment cancels anything.
@@ -677,6 +679,17 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                if limit_amend(&old, &opts)
+                    && (native || post_only(&opts))
+                    && let Err(detail) = self.amend_quote_check(cx, &opts)
+                    && detail != modify::QUOTE_UNAVAILABLE
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        not_sent(modify::unchanged(&old.symbol, detail)),
+                    );
+                    return;
+                }
                 // A crossing ALO modify loses the order; turning it GTC could fill a post-only one.
                 if !native && limit_amend(&old, &opts) && post_only(&opts) {
                     cx.refuse_command(
@@ -767,6 +780,8 @@ impl Hyperliquid {
                 amend_source,
                 amend_total: amend_size,
                 amend_read: false,
+                amend_quote_read: false,
+                amend_quote: None,
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
@@ -1081,6 +1096,8 @@ impl Hyperliquid {
             }
             let job = self.trading.active.as_mut().unwrap();
             job.amend_read = true;
+            // FIFO time uses the caller's bound; only eligible sizing spends this budget.
+            job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
             let amend = job.amend_owner().unwrap();
             self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
             self.trading.amend_issuing = true;
@@ -1353,6 +1370,8 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
+                self.amend_quote_check(cx, &opts)
+                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {
@@ -2088,15 +2107,23 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     fn expire_amend(&mut self, cx: &mut Cx<'_, Pending>) {
-        let message = if self
+        let message = if let Some(Step::Modify { source, .. }) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.amend_quote_read)
+            .and_then(|job| job.steps.front())
+        {
+            modify::unchanged(&source.symbol, modify::QUOTE_UNAVAILABLE)
+        } else if self
             .trading
             .active
             .as_ref()
             .is_some_and(|job| job.amend_mark_read)
         {
-            protective::STALE_MARK
+            protective::STALE_MARK.into()
         } else {
-            "Hyperliquid amendment not sent: the order read did not answer"
+            "Hyperliquid amendment not sent: the order read did not answer".into()
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
@@ -2212,6 +2239,9 @@ impl Hyperliquid {
                     self.trading.active.as_mut().unwrap().amend_mark_read = true;
                     self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
                     self.read_amend_mark(cx, id, amend, &symbol);
+                    return;
+                }
+                if self.read_missing_amend_quote(cx, id, amend) {
                     return;
                 }
                 self.release_trade_builder(cx);

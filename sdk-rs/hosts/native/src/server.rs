@@ -57,7 +57,10 @@ fn bitget_journal_line(
 /// `safe-cex warn hosted.start_failed [user account venue]: kind=… venue_code=… signing_mode=… message="…"`:
 /// fields an alert can match on. The message is the venue's refusal, cut to 200 characters.
 fn start_failure_line(label: &str, signing_mode: Option<&str>, error: &VenueError) -> String {
-    let message: String = error.message.chars().take(200).collect();
+    let message: String = safe_cex_engine::diagnostic::scrub(&error.message)
+        .chars()
+        .take(200)
+        .collect();
     format!(
         "safe-cex warn {START_FAILED_CODE} [{label}]: kind={} venue_code={} signing_mode={} message={message:?}",
         error.kind.map_or("unknown", |kind| kind.as_str()),
@@ -861,6 +864,7 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
     /// A placement, or an amend of an order this account placed: the symbols
@@ -879,8 +883,8 @@ struct Pending {
     /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
     /// join, whose new leg is then its own.
     joinable: Vec<String>,
-    /// A placement's `own_placements::leg_kinds`: the legs each id it records
-    /// may carry. `None` for an amend.
+    /// Placement leg groups or an own fixed full-leg amend's price evidence.
+    /// Other commands carry none.
     leg_kinds: Option<crate::own_placements::LegKinds>,
 }
 
@@ -1191,7 +1195,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &pending.held,
                             pending.leg_kinds.as_ref(),
                         );
-                        placements.settle(symbols, Some(&result), &pending.joinable);
+                        placements.settle(
+                            symbols,
+                            Some(&result),
+                            &pending.joinable,
+                            pending.leg_kinds.as_ref(),
+                            &self.pending_joinable(),
+                            &pending.join_command,
+                        );
                         completed = true;
                     }
                     if let Some(pending) = pending
@@ -1224,7 +1235,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         if let Some(symbols) = &pending.own {
-                            placements.settle(symbols, None, &[]);
+                            placements.settle(
+                                symbols,
+                                None,
+                                &[],
+                                None,
+                                &self.pending_joinable(),
+                                &pending.join_command,
+                            );
                         }
                         completed = true;
                     }
@@ -1486,16 +1504,37 @@ impl<V: Venue, T: Transport> Account<V, T> {
             return;
         }
         self.legs_revision = Some(revision);
-        let in_flight: Vec<&String> = self
-            .pending
-            .values()
-            .filter_map(|pending| pending.own.as_ref())
-            .flatten()
-            .collect();
-        crate::own_placements::lock(&self.placements)
-            .observe_legs(self.host.engine.store().orders(), |symbol| {
-                in_flight.iter().any(|own| *own == symbol)
-            });
+        let dispatched = self.next_command;
+        crate::own_placements::lock(&self.placements).observe_legs(
+            self.host.engine.store().orders(),
+            |symbol| {
+                self.pending
+                    .values()
+                    .any(|pending| pending.own.iter().flatten().any(|own| own == symbol))
+                    .then_some(dispatched)
+            },
+        );
+    }
+
+    /// Algo evidence another pending own command can still prove.
+    fn pending_joinable(&self) -> Vec<(crate::own_placements::Key, u32)> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .leg_kinds
+                    .as_ref()
+                    .is_some_and(|kinds| !kinds.is_empty())
+            })
+            .flat_map(|(id, pending)| {
+                pending.own.iter().flatten().flat_map(move |symbol| {
+                    pending
+                        .joinable
+                        .iter()
+                        .map(move |native| ((symbol.clone(), native.clone()), *id))
+                })
+            })
+            .collect()
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
@@ -1549,6 +1588,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
         message: &str,
         code: Option<&str>,
     ) {
+        let sanitized = safe_cex_engine::diagnostic::scrub(message);
+        let message = sanitized.as_str();
         let label = self.config.log_label.as_deref().unwrap_or("-");
         let structured =
             if let Some(line) = bitget_journal_line(label, level, code, message, &encode) {
@@ -1978,10 +2019,36 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .collect(),
             _ => Vec::new(),
         };
-        let leg_kinds = match &command {
+        let mut leg_kinds = match &command {
             Command::PlaceOrders { orders, .. } => Some(crate::own_placements::leg_kinds(orders)),
+            Command::AmendOrder { id, price, .. }
+            | Command::AmendOrderWithSymbol { id, price, .. }
+                if own.is_some() =>
+            {
+                self.host
+                    .engine
+                    .store()
+                    .orders()
+                    .iter()
+                    .find(|order| {
+                        order.id == *id
+                            && own
+                                .as_ref()
+                                .is_some_and(|symbols| symbols.contains(&order.symbol))
+                    })
+                    .map(|order| crate::own_placements::amend_leg_kinds(order, *price))
+            }
             _ => None,
         };
+        if let Some(kinds) = &mut leg_kinds {
+            crate::own_placements::adjust_leg_prices(kinds, |symbol| {
+                self.host
+                    .engine
+                    .store()
+                    .market(symbol)
+                    .map(|market| market.precision.price)
+            });
+        }
         let (held, joinable) = match (&command, &own) {
             (Command::PlaceOrders { .. }, Some(symbols)) => {
                 let placements = crate::own_placements::lock(&self.placements);
@@ -1990,11 +2057,32 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     placements.joinable(symbols),
                 )
             }
+            (
+                Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. },
+                Some(symbols),
+            ) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                let joinable = placements
+                    .joinable(symbols)
+                    .into_iter()
+                    .filter(|native| {
+                        id == native
+                            || id
+                                .strip_prefix(native)
+                                .is_some_and(|leg| leg.starts_with('_'))
+                    })
+                    .collect();
+                (Vec::new(), joinable)
+            }
             _ => (Vec::new(), Vec::new()),
         };
         self.pending.insert(
             internal,
             Pending {
+                join_command: crate::own_placements::JoinCommand::new(
+                    internal,
+                    &self.pending.keys().copied().collect::<Vec<_>>(),
+                ),
                 client: Some(client),
                 original,
                 own,
@@ -2039,6 +2127,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         let placements = crate::own_placements::lock(&self.placements);
         let ours = placements.placed(&order.symbol, &order.id)
+            || placements.placed_full_leg(order)
             || order
                 .client_order_id
                 .as_deref()
@@ -2184,6 +2273,7 @@ enum ServerNotice<'a> {
     },
     CommandError {
         command: u32,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
     },
     CommandProgress {
@@ -2195,6 +2285,7 @@ enum ServerNotice<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_text")]
         error: Option<std::borrow::Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a VenueError>,
@@ -2202,11 +2293,13 @@ enum ServerNotice<'a> {
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<u32>,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         error: &'a str,
     },
     Event {
         level: &'a str,
         code: &'a str,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
         #[serde(skip_serializing_if = "NoticeFields::is_empty")]
         fields: NoticeFields<'a>,
@@ -2249,8 +2342,14 @@ impl Serialize for NoticeFields<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
+            if safe_cex_engine::diagnostic::sensitive_key(key) {
+                map.serialize_entry(key, safe_cex_engine::log::REDACTED)?;
+                continue;
+            }
             match value {
-                Value::Str(text) => map.serialize_entry(key, text.as_str())?,
+                Value::Str(text) => {
+                    map.serialize_entry(key, &safe_cex_engine::diagnostic::scrub(text))?
+                }
                 Value::StaticStr(text) => map.serialize_entry(key, *text)?,
                 Value::Num(number) if number.is_finite() => map.serialize_entry(key, number)?,
                 Value::Num(_) => map.serialize_entry(key, &())?,
@@ -2537,6 +2636,32 @@ fn valid_symbol(symbol: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{Events, HostEvent};
+
+    #[test]
+    fn credential_fields_never_reach_native_notice_or_start_failure() {
+        let key = concat!("fixture-", "sink-key");
+        let message = format!("api_key={key} passphrase={key}");
+        let error = VenueError::new(message.clone());
+        assert!(
+            !start_failure_line("-", Some("delegated"), &error).contains(key),
+            "credential reached startup journal line"
+        );
+        let fields = [("passphrase", Value::from(key))];
+        let notice = encode_notice(ServerNotice::Event {
+            level: "warn",
+            code: "fixture",
+            message: &message,
+            fields: NoticeFields(&fields),
+        });
+        assert!(
+            !notice.contains(key),
+            "credential reached hosted diagnostic frame"
+        );
+        assert!(
+            error.message.contains(key),
+            "live error data must stay intact"
+        );
+    }
 
     #[test]
     fn a_start_failure_names_the_first_section_not_yet_loaded() {
@@ -3883,7 +4008,7 @@ mod tests {
         let mut actor = stub_account(256);
         let (mut a, a_canceled) = peer(&mut actor, 1);
         let (mut b, b_canceled) = peer(&mut actor, 2);
-        let huge = "x".repeat(1_000);
+        let huge = "ordinary diagnostic text ".repeat(50);
         actor.broadcast(Outgoing::Text(encode_notice(ServerNotice::Event {
             level: "error",
             code: "test.diagnostic",

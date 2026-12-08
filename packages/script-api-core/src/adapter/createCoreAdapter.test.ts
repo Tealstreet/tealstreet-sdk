@@ -726,3 +726,167 @@ describe('createCoreAdapter', () => {
     expect(binance.placeOrder.mock.calls[0][0].amount).toBe(5);
   });
 });
+
+describe('position close hook and id-targeted close', () => {
+  const rows = [
+    position({ id: 'first' }),
+    position({ id: 'second' }),
+    position({ id: 'short', side: PositionSide.Short }),
+  ];
+  const book = () => ({ markets: [market()], positions: rows });
+
+  it('matches id AND symbol/side, with no fallback when the id is absent', async () => {
+    const f = fakeHost({ getStore: book as never });
+    const adapter = createCoreAdapter(f.host);
+    await adapter.closePosition({ symbol: 'BTCUSDT', id: 'second', side: PositionSide.Long }, 'main');
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+    for (const opts of [
+      { symbol: 'BTCUSDT', id: 'missing' },
+      { symbol: 'BTCUSDT', id: 'second', side: PositionSide.Short },
+      { symbol: 'ETHUSDT', id: 'second' },
+    ])
+      await expect(adapter.closePosition(opts, 'main')).resolves.toEqual({ orderIds: [] });
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls the hook once with the candidate batch and returns executed ids and skips', async () => {
+    const skipped = [{ id: 'first', symbol: 'BTCUSDT', side: PositionSide.Long, reason: 'locked' as const }];
+    const hook: NonNullable<HostBindings['runPositionCloses']> = vi.fn(async (account, positions, execute) => {
+      expect(account).toBe('main');
+      expect(positions.map((p) => p.id)).toEqual(['first', 'second']);
+      return { orderIds: await execute(positions[1]), skipped };
+    });
+    const f = fakeHost({ getStore: book as never, runPositionCloses: hook });
+    await expect(
+      createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT', side: PositionSide.Long }, 'main'),
+    ).resolves.toEqual({ orderIds: ['order-1'], skipped });
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+    expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['order-1'] });
+  });
+
+  it('does not size or send a locked candidate with unknown native size', async () => {
+    const f = fakeHost({
+      getStore: (() => ({ markets: [market()], positions: [position({ contracts: NaN })] })) as never,
+      runPositionCloses: async (_account, positions) => ({
+        orderIds: [],
+        skipped: positions.map((p) => ({
+          id: p.id,
+          symbol: p.symbol,
+          side: p.side,
+          reason: 'locked-group' as const,
+        })),
+      }),
+    });
+    const result = await createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main');
+    expect(result).toMatchObject({ orderIds: [], skipped: [{ reason: 'locked-group' }] });
+    expect(f.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('checks the original owner after the hook awaits, before the first send', async () => {
+    const f = fakeHost();
+    const original = f.host.getExchange('main');
+    let current = original;
+    const host: HostBindings = {
+      ...f.host,
+      getExchange: () => current,
+      runPositionCloses: async (_account, positions, execute) => {
+        await Promise.resolve();
+        current = { ...original! };
+        return { orderIds: await execute(positions[0]) };
+      },
+    };
+    await expect(createCoreAdapter(host).closePosition({ symbol: 'BTCUSDT' }, 'main')).rejects.toThrow(/changed/i);
+    expect(f.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('never returns fabricated ids', async () => {
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        await execute(positions[0]);
+        return { orderIds: ['fabricated'] };
+      },
+    });
+    await expect(createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main')).resolves.toEqual({
+      orderIds: ['order-1'],
+    });
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an execute failure even when the hook catches it', async () => {
+    const failure = new Error('unknown outcome');
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        await execute(positions[0]).catch(() => {});
+        return { orderIds: [] };
+      },
+    });
+    f.placeOrder.mockRejectedValueOnce(failure);
+    await expect(createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main')).rejects.toBe(failure);
+    expect(f.placeOrder).toHaveBeenCalledTimes(1);
+    expect(f.writes.at(-1)).toMatchObject({ ok: false, error: 'unknown outcome' });
+  });
+
+  it.each(['resolve', 'reject'] as const)('refuses execute after the hook settles: %s', async (outcome) => {
+    let late: () => Promise<readonly string[]>;
+    const failure = new Error('hook refused');
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        late = () => execute(positions[0]);
+        if (outcome === 'reject') throw failure;
+        return { orderIds: [] };
+      },
+    });
+    const result = createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main');
+    if (outcome === 'reject') await expect(result).rejects.toBe(failure);
+    else await expect(result).resolves.toEqual({ orderIds: [] });
+    await expect(late!()).rejects.toThrow(/closed/);
+    expect(f.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('waits for a started execution even if the hook does not await it', async () => {
+    let finish: (ids: string[]) => void;
+    const f = fakeHost({
+      runPositionCloses: async (_account, positions, execute) => {
+        void execute(positions[0]);
+        return { orderIds: [] };
+      },
+    });
+    f.placeOrder.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    let settled = false;
+    const result = createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .then((value) => {
+        settled = true;
+        return value;
+      });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(f.writes).toEqual([]);
+    finish!(['accepted']);
+    await expect(result).resolves.toEqual({ orderIds: ['accepted'] });
+    expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
+  });
+
+  it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {
+    const failure = new Error('unknown outcome');
+    const f = fakeHost({
+      getStore: book as never,
+      runPositionCloses: async (_account, positions, execute) => {
+        const ids: string[] = [];
+        for (const p of positions) ids.push(...(await execute(p)));
+        return { orderIds: ids };
+      },
+    });
+    f.placeOrder.mockResolvedValueOnce(['accepted']).mockRejectedValueOnce(failure);
+    await expect(createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main')).rejects.toBe(failure);
+    expect(f.placeOrder).toHaveBeenCalledTimes(2);
+    expect(f.writes.at(-1)).toMatchObject({ ok: false, orderIds: ['accepted'] });
+  });
+});

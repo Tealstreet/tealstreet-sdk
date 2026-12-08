@@ -32,11 +32,13 @@ const setup = async (
   venueOverride?: 'blofin' | 'okx' | 'bybit' | 'cryptocom',
   now = () => Date.now(),
   publicSibling = false,
+  refusedAtStartup = false,
 ) => {
   const venue = venueOverride ?? (singleSocket ? 'hyperliquid' : 'bybit');
   const sockets: FakeSocket[] = [];
   const engineCloses: Array<[number, number]> = [];
   let nextSocket = 1;
+  const reconnectRoutes = vi.fn(() => '[]');
   const channels = new Map<number, 'public' | 'private'>();
   let diagnostics: ReturnType<typeof engineTransport.createEngineTransport>['reconnectDiagnostics'] | undefined;
   const createTransport = engineTransport.createEngineTransport;
@@ -60,7 +62,9 @@ const setup = async (
     capabilities: () => engineCapabilities(venue),
     start: () =>
       JSON.stringify(
-        singleSocket
+        refusedAtStartup
+          ? [{ op: 'startupFailed', detail: { message: 'this venue route is unsupported by the Tealstreet relay', kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' } }]
+          : singleSocket
           ? [connect(singleSocket === 'keyed' ? 'private' : 'public')]
           : [connect('public'), connect('private'), ...(publicSibling ? [connect('public')] : [])],
       ),
@@ -72,6 +76,7 @@ const setup = async (
     snapshotFrame: () => new Uint8Array(),
     wsOpen: () => '[]',
     wsMessage: (socket, text) => {
+      if (text === 'route-refused') return JSON.stringify([{ op: 'startupFailed', detail: { message: 'this venue route is unsupported by the Tealstreet relay', kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' } }]);
       if (text === 'deactivate') return JSON.stringify([{ op: 'deactivate' }]);
       if (text === 'rejected-and-deactivated')
         return JSON.stringify([
@@ -92,6 +97,7 @@ const setup = async (
     httpChunk: () => '[]',
     httpEnd: () => '[]',
     httpFailed: () => '[]',
+    reconnectRoutes,
     timer: () => '[]',
   };
   setWasmEngineLoader(async () => ({
@@ -139,7 +145,8 @@ const setup = async (
   exchanges.push(exchange);
   const started = exchange.start();
   if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(500);
-  await started;
+  if (refusedAtStartup) await expect(started).rejects.toMatchObject({ causeCode: 'UNSUPPORTED_VENUE_ROUTE' });
+  else await started;
   const live = (channel: string) => sockets.filter((s) => s.url.includes(`/${channel}/`) && !s.closed).at(-1)!;
   const deliver = (channel: string, text = '{}') => {
     const socket = live(channel);
@@ -147,7 +154,7 @@ const setup = async (
     socket.handlers.onMessage(text);
     exchange.socketHost?.flush();
   };
-  return { exchange, store, sockets, engineCloses, live, deliver };
+  return { exchange, store, sockets, engineCloses, live, deliver, reconnectRoutes };
 };
 
 describe('Rust engine socket health (cutover B5)', () => {
@@ -397,6 +404,40 @@ describe('Rust engine socket health (cutover B5)', () => {
       expect(privateSocket.closed).toBe(false);
     },
   );
+
+  it('explicit reconnect resumes an initially refused account with no engine sockets', async () => {
+    const { exchange, reconnectRoutes, sockets } = await setup(undefined, undefined, () => Date.now(), false, true);
+    expect(sockets).toHaveLength(0);
+    expect(exchange.isDisposed).toBe(false);
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.reconnect();
+    await exchange.start();
+    expect(reconnectRoutes).toHaveBeenCalledTimes(1);
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
+  it('same-turn read and reconnect cannot restore an earlier startup refusal', async () => {
+    const { exchange } = await setup(undefined, undefined, () => Date.now(), false, true);
+    const staleRead = exchange.fetchMarkets();
+    const observed = staleRead.catch(() => undefined);
+    exchange.reconnect();
+    await observed;
+    await exchange.start();
+    expect(await exchange.fetchMarkets()).toEqual(expect.any(Array));
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
+  it('explicit reconnect clears the route failure while network recovery keeps it', async () => {
+    const { exchange, deliver, reconnectRoutes } = await setup();
+    deliver('private', 'route-refused');
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.recoverAfterOffline();
+    expect(reconnectRoutes).not.toHaveBeenCalled();
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.reconnect();
+    expect(reconnectRoutes).toHaveBeenCalledTimes(1);
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
 
   it('reconnect closes every open engine socket and the venue reopens it', async () => {
     const { exchange, store, sockets, engineCloses, deliver } = await setup();

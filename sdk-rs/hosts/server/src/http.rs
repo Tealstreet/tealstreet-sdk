@@ -105,6 +105,7 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
                 return;
             };
             registry.park_expired_router_leases();
+            registry.router_lease_counts();
         }
     });
     routes(app, proof)
@@ -184,6 +185,10 @@ async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
+pub(crate) fn delegated_memory_health() -> serde_json::Value {
+    crate::delegated_memory::health_detail()
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     let (connections, inits, disposes) = app.metrics.snapshot();
     let draining = app.registry.drain_state() != crate::accounts::Drain::Off;
@@ -205,6 +210,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "inits": inits,
         "disposes": disposes,
         "typedOutcomes": crate::audit::typed_outcomes(),
+        "delegatedMemory": delegated_memory_health(),
     });
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE
@@ -588,22 +594,27 @@ async fn router_heartbeat(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if !proof.heartbeat_limiter.allow(peer.ip()) {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
+    let refuse = |status: StatusCode| {
+        if proof.heartbeat_limiter.allow(peer.ip()) {
+            status
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        .into_response()
+    };
     let Some(token) = headers
         .get("Cf-Access-Jwt-Assertion")
         .and_then(|v| v.to_str().ok())
     else {
-        return StatusCode::FORBIDDEN.into_response();
+        return refuse(StatusCode::FORBIDDEN);
     };
     if !proof.verifier.verify(token).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return refuse(StatusCode::FORBIDDEN);
     }
     let Ok(heartbeat) = serde_json::from_slice::<crate::router_lease::Heartbeat>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return refuse(StatusCode::BAD_REQUEST);
     };
-    match proof.registry.router_leases.accept(&heartbeat) {
+    match proof.registry.router_leases.accept_budgeted(&heartbeat) {
         Ok(ack) => {
             let mut response = axum::Json(ack).into_response();
             response
@@ -611,7 +622,10 @@ async fn router_heartbeat(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(crate::router_lease::HeartbeatError::Invalid(_)) => refuse(StatusCode::BAD_REQUEST),
+        Err(crate::router_lease::HeartbeatError::RateLimited) => {
+            StatusCode::TOO_MANY_REQUESTS.into_response()
+        }
     }
 }
 
@@ -1747,6 +1761,154 @@ mod tests {
         );
         headers.remove("X-Tealstreet-Interrupted");
         assert!(trusted_interruption(&verifier, &headers).await.is_none());
+    }
+
+    async fn heartbeat_test_proof(enforce: bool) -> Arc<Proof> {
+        Arc::new(Proof {
+            registry: Arc::new(
+                Registry::new(
+                    crate::threads::EngineThreads::start(1).unwrap(),
+                    Duration::from_millis(60),
+                    Duration::from_secs(60),
+                )
+                .with_router_lease(crate::router_lease::Config {
+                    box_id: Some("exchange-01".into()),
+                    enforce,
+                    ..Default::default()
+                }),
+            ),
+            verifier: Arc::new(crate::access::tests::verifier().await),
+            limiter: crate::access::Limiter::default(),
+            heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
+        })
+    }
+
+    async fn test_heartbeat(proof: &Arc<Proof>, user: &str, sequence: u64) -> Response {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Cf-Access-Jwt-Assertion",
+            HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+        );
+        let now = now_ms();
+        router_heartbeat(
+            State(proof.clone()),
+            ConnectInfo("127.0.0.1:5000".parse().unwrap()),
+            headers,
+            json!({"box":"exchange-01","issuedAt":now,"users":[{
+                "userId":user,"ownerEpoch":1,"sequence":sequence,"notAfter":now+45000
+            }]})
+            .to_string()
+            .into(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_placement_flood_does_not_fence_another_user() {
+        let proof = heartbeat_test_proof(true).await;
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 1).await.status(),
+            StatusCode::OK
+        );
+        let lease = proof.registry.router_leases.get("steady-user").unwrap();
+        let permit = lease.permit();
+        for tick in 1..=6 {
+            let mut limited = 0;
+            for placement in 1..=2048 {
+                let status = test_heartbeat(&proof, "busy-user", tick * 2048 + placement)
+                    .await
+                    .status();
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    limited += 1;
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                }
+            }
+            assert!(limited > 0, "placement traffic must remain bounded");
+            let reply = test_heartbeat(&proof, "steady-user", tick + 1).await;
+            assert_eq!(
+                reply.status(),
+                StatusCode::OK,
+                "another user's traffic must not drop a renewal"
+            );
+            let ack: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ack["accepted"], 1);
+            assert_eq!(ack["enforcing"], true);
+            assert!(ack["graceUntil"].is_null());
+            assert_eq!(ack["bootId"], proof.registry.router_leases.boot_id());
+            tokio::time::advance(Duration::from_secs(10)).await;
+            proof.registry.park_expired_router_leases();
+            assert!(permit.allowed());
+            assert!(!lease.status().fenced);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_active_renewal_survives_shared_budget_exhaustion() {
+        let proof = heartbeat_test_proof(true).await;
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 1).await.status(),
+            StatusCode::OK
+        );
+        let lease = proof.registry.router_leases.lookup("steady-user").unwrap();
+        let permit = lease.permit();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for index in 0..1024 {
+            assert_eq!(
+                test_heartbeat(&proof, &format!("new-user-{index}"), 1)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            test_heartbeat(&proof, "over-budget-new-user", 1)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(
+            proof
+                .registry
+                .router_leases
+                .lookup("over-budget-new-user")
+                .is_none()
+        );
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 2).await.status(),
+            StatusCode::OK
+        );
+        assert!(permit.allowed());
+        assert_eq!(lease.status().sequence, Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_normal_multi_account_reconnects_keep_the_same_lease() {
+        let proof = heartbeat_test_proof(true).await;
+        for user in ["multi-account-user", "second-user"] {
+            assert_eq!(
+                test_heartbeat(&proof, user, 1).await.status(),
+                StatusCode::OK
+            );
+            let lease = proof.registry.router_leases.get(user).unwrap();
+            let permit = lease.permit();
+            let generation = lease.status().generation;
+            for sequence in 2..=33 {
+                let reply = test_heartbeat(&proof, user, sequence).await;
+                assert_eq!(reply.status(), StatusCode::OK);
+                let ack: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(ack["accepted"], 1);
+                assert!(permit.allowed());
+                assert_eq!(lease.status().generation, generation);
+            }
+        }
     }
 
     #[tokio::test]

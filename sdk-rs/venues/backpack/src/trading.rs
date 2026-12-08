@@ -190,6 +190,16 @@ impl Step {
         )
     }
 
+    fn cascade_leg_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        )
+    }
+
     fn cascade_read(&self) -> bool {
         matches!(self, Self::Read { .. })
     }
@@ -316,6 +326,7 @@ fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
             "."
         };
         error.message = format!("{}{stop} {note}", error.message);
+        error.presents = true;
     }
     error
 }
@@ -1384,7 +1395,12 @@ impl Backpack {
                 VenueError::new(UNKNOWN_TEXT),
                 job.sealed_detail().as_deref(),
             );
-            let _ = cx.present_plan_failure(plan, words.message);
+            let words = if cx.independent_write_plan_active(&context) {
+                UNKNOWN_TEXT.to_owned()
+            } else {
+                words.message
+            };
+            let _ = cx.present_plan_failure(plan, words);
         }
         let managed = ManagedWrite {
             plan: plan.clone(),
@@ -2345,6 +2361,9 @@ impl Backpack {
             .filter(|index| job.cascade.is_some() && job.steps[*index].user_cancel())
             .flat_map(|index| job.elements[index].iter().copied())
             .collect();
+        if request.step.cascade_leg_cancel() {
+            return;
+        }
         if unattempted.is_empty() {
             evidence.write_plan(&job.write_plan);
             return;
@@ -2499,6 +2518,14 @@ impl Backpack {
         };
         if let Some(cascade) = job.cascade.as_mut() {
             let follow = cascade.after_read(link, response.status, response.body);
+            if !follow.is_empty() {
+                let managed = request.managed.as_ref().expect("managed cascade");
+                if let Err(error) = cx.plan_independent_writes(&managed.context, 120, 120_000) {
+                    let error = with_note(error.venue_error(), job.sealed_detail().as_deref());
+                    let _ = cx.fail_plan(&managed.plan, job.write_plan.attach(error));
+                    return;
+                }
+            }
             let at = job.next;
             insert_steps(job, at, follow);
         }
@@ -2518,6 +2545,7 @@ impl Backpack {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        job.waiting = false;
         record_failure(&mut job.write_plan, &job.elements[request.write], &error);
         let refused = data && error.outcome == Some(Outcome::Rejected);
         let not_sent = error.outcome == Some(Outcome::NotSent);
@@ -2544,8 +2572,10 @@ impl Backpack {
                 _ => {}
             }
         }
-        if refused && !request.step.cascade_read() {
-            if request.step.user_cancel() && job.failure.is_none() {
+        let independent_leg =
+            request.step.cascade_leg_cancel() && cx.independent_write_plan_active(&managed.context);
+        if independent_leg || (refused && !request.step.cascade_read()) {
+            if (independent_leg || request.step.user_cancel()) && job.failure.is_none() {
                 job.failure = Some(error);
             }
             return self.advance_serial(cx, &request);
@@ -3027,6 +3057,26 @@ impl Request {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Backpack {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self.trading.jobs.get(&u64::from(id)) else {
+            return error;
+        };
+        if let Some(detail) = job.sealed_detail() {
+            error.message = format!("{}. {detail}", error.message);
+            error.presents = true;
+        }
+        job.write_plan.attach(error)
+    }
+}
+
 #[cfg(test)]
 mod managed_repair_gate_tests {
     use super::*;
