@@ -3116,6 +3116,7 @@
     "live-activity-pin-hours_other": "Pin for {{count}} hours",
     "live-activity-pinned_one": "{{symbol}} is on your Lock Screen for the next hour.",
     "live-activity-pinned_other": "{{symbol}} is on your Lock Screen for the next {{count}} hours.",
+    "live-activity-pin-stale": "Your login, account or market changed, so nothing was pinned. Try again.",
     "live-activity-failed-start": "Couldn't pin to the Lock Screen. Check that Live Activities are on for Tealstreet in Settings.",
     "live-activity-failed-unreachable": "Couldn't reach Tealstreet's live updates, so the Lock Screen pin was removed. Try again.",
     "live-activity-failed-unavailable": "Lock Screen pins aren't available right now. Try again later.",
