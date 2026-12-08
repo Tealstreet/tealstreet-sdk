@@ -1430,7 +1430,7 @@ test('native store sections reject malformed lengths, tags, counts, padding and 
   invalid((v) => v.setUint32(24, 1, true), /invalid native store section length/);
   invalid((v) => v.setUint8(39, 1), /padding/);
   assert.throws(() => numericFrame([nativeSection(kind, []), nativeSection(kind, [])]).activeChasers(), /duplicate native store section/);
-  const badRevision = nativeSection(kind, []); badRevision.revision = 2;
+  const badRevision = nativeSection(kind, []); badRevision.revision = 3;
   assert.throws(() => numericFrame([badRevision]), /unsupported section/);
   const section = nativeSection(SECTION.BALANCE_INFO, 'x');
   const frame = numericFrame([section]); frame.view.setUint32(29, 100, true);

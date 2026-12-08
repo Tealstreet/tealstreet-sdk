@@ -20,16 +20,21 @@
 //! Text is the section's validated UTF-8, passed through (one leading byte order
 //! mark dropped per string, as `TextDecoder` does).
 //!
-//! Only revision 1 (UTF-8 text, what `store_frame_wire` writes) is decoded. The
-//! legacy UTF-16 revision 0 comes back as [`Status::Error`], so the JS reader
-//! reads it.
+//! Revision 1 (UTF-8 text, what `store_frame_wire` writes) and revision 2 (its
+//! keyed patches, `store_frame_wire::delta`) are decoded. The legacy UTF-16
+//! revision 0 comes back as [`Status::Error`], so the JS reader reads it.
 //!
-//! There is no cache of earlier payloads: the hosted server appends a derived
-//! section only when it differs from the last one sent (hosts/store-frames), and
-//! a fresh value per frame keeps callers' object identities those of wire.mjs.
+//! A revision-2 section patches the section this session last decoded, so a
+//! session must see every frame of one stream, in order. It keeps each kind's
+//! revision-1 bytes, rebuilds them exactly from each patch and writes the JSON
+//! of the whole section, the same text a revision-1 section would have given. A
+//! patch against a version it does not hold comes back as [`Status::Error`] and
+//! the kind then needs a whole section: the host asks for a snapshot.
 
 use std::collections::HashSet;
 use std::io::Write;
+
+mod delta;
 
 /// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
 pub const FIRST_KIND: u16 = 26;
@@ -79,12 +84,15 @@ struct Span {
     length: usize,
 }
 
-/// Reusable output buffers. Not thread-safe; its owner serializes calls.
+/// Reusable output buffers and the sections revision-2 patches apply to. Not
+/// thread-safe; its owner serializes calls.
 #[derive(Default)]
 pub struct Session {
     results: Vec<SectionResult>,
     arena: Vec<u8>,
     scratch: Scratch,
+    held: [Option<delta::Held>; (LAST_KIND - FIRST_KIND + 1) as usize],
+    rebuilt: Vec<u8>,
 }
 
 impl Session {
@@ -124,6 +132,17 @@ impl Session {
         &self.arena
     }
 
+    /// The revision-1 payload a kind's revision-2 patches now apply to.
+    pub fn held(&self, kind: u16) -> Option<&[u8]> {
+        let slot = kind.checked_sub(FIRST_KIND)? as usize;
+        self.held.get(slot)?.as_ref().map(|held| held.payload.as_slice())
+    }
+
+    /// Forgets every held section, as a client does on a snapshot.
+    pub fn reset(&mut self) {
+        self.held = Default::default();
+    }
+
     fn section(&mut self, frame: &[u8], section: Span) -> SectionResult {
         let error = SectionResult {
             kind: section.kind,
@@ -131,7 +150,34 @@ impl Session {
             ..SectionResult::default()
         };
         let json_offset = self.arena.len();
-        if decode_section(frame, section, &mut self.arena, &mut self.scratch).is_err() {
+        let slot = (section.kind - FIRST_KIND) as usize;
+        let decoded = if section.revision == delta::REVISION {
+            let held = self.held[slot].take();
+            match delta::rebuild(frame, section, held.as_ref(), &mut self.rebuilt) {
+                Ok(version) => {
+                    let whole = Span {
+                        kind: section.kind,
+                        revision: 1,
+                        offset: 0,
+                        length: self.rebuilt.len(),
+                    };
+                    let decoded =
+                        decode_section(&self.rebuilt, whole, &mut self.arena, &mut self.scratch);
+                    if decoded.is_ok() {
+                        let mut held = held.unwrap_or_default();
+                        std::mem::swap(&mut held.payload, &mut self.rebuilt);
+                        held.version = version;
+                        self.held[slot] = Some(held);
+                    }
+                    decoded
+                }
+                Err(refused) => Err(refused),
+            }
+        } else {
+            self.held[slot] = None;
+            decode_section(frame, section, &mut self.arena, &mut self.scratch)
+        };
+        if decoded.is_err() {
             self.arena.truncate(json_offset);
             return error;
         }
@@ -191,7 +237,7 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
         {
             return Err(FrameError);
         }
-        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > 1 {
+        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > delta::REVISION {
             return Err(FrameError);
         }
         out.push(Span {
@@ -209,7 +255,7 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
 }
 
 #[derive(Debug)]
-struct Refused;
+pub(crate) struct Refused;
 
 #[derive(Clone, Copy)]
 enum Step {
