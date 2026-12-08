@@ -82,11 +82,14 @@ test-support = []
 
 [dependencies]
 safe-cex-position-math.workspace = true
-ryu-js.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# Round-trips store_frame_wire through the app-side decoder (tests/store_frame_json.rs).
+safe-cex-scxf-native = { path = "../hosts/scxf-native" }
 
 [lints]
 workspace = true

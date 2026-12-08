@@ -1,13 +1,486 @@
-//! C ABI over the engine's native UI section decoder
-//! ([`safe_cex_engine::store_frame_json`]), for app bindings such as
-//! tealstreet-mobile's JSI module; `include/scxf_native.h` declares it.
+//! Decodes the native UI sections `safe_cex_engine::store_frame_wire` encodes
+//! (26..=33) into JSON text, for app hosts whose JSON parser is native (Hermes
+//! `JSON.parse`, JSI `Value::createFromJsonUtf8`). The engine's frame ingest skips
+//! these sections. This crate depends on nothing but `ryu-js`, so tealstreet-mobile's
+//! `yarn sync` carries its sources without the engine; engine/tests/store_frame_json.rs
+//! round-trips the engine's encoder through it.
 
 #![allow(clippy::missing_safety_doc)]
+//!
+//! The value grammar and every refusal follow `Frame.nativeStoreSection` in
+//! `hosts/wasm/js/wire.mjs`. This decoder never reports its own error text: a
+//! host that gets [`Status::Error`] reads that section with the JS reader, so
+//! what is thrown stays the reader's own.
+//!
+//! JSON cannot carry `undefined`, `NaN` or the infinities. Each is written as
+//! `null` and listed in the section's patch text, `[[code, ...path], ...]`, with
+//! [`PATCH_UNDEFINED`]..[`PATCH_NEG_INFINITY`] codes. Negative zero is written
+//! as `-0`, which `JSON.parse` keeps. Every code unit outside printable ASCII is
+//! escaped, so the JSON text is ASCII and a lone surrogate survives.
+//!
+//! There is no cache of earlier payloads: the hosted server appends a derived
+//! section only when it differs from the last one sent (hosts/store-frames), and
+//! a fresh value per frame keeps callers' object identities those of wire.mjs.
 
-pub use safe_cex_engine::store_frame_json::{
-    FIRST_KIND, FrameError, LAST_KIND, PATCH_INFINITY, PATCH_NAN, PATCH_NEG_INFINITY,
-    PATCH_UNDEFINED, SectionResult, Session, Status,
-};
+use std::collections::HashSet;
+
+/// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
+pub const FIRST_KIND: u16 = 26;
+pub const LAST_KIND: u16 = 33;
+const MAX_DEPTH: u32 = 128;
+/// Linear duplicate-key scans stay cheap up to this many keys.
+const LINEAR_KEY_SCAN: usize = 32;
+
+pub const PATCH_UNDEFINED: u8 = 0;
+pub const PATCH_NAN: u8 = 1;
+pub const PATCH_INFINITY: u8 = 2;
+pub const PATCH_NEG_INFINITY: u8 = 3;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Decoded: the JSON and patch text are in the arena.
+    Decoded = 2,
+    /// Not decodable here: the host must read this section with the JS reader.
+    Error = 3,
+}
+
+/// One present native-store section. Offsets index [`Session::arena`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SectionResult {
+    pub kind: u16,
+    pub status: u8,
+    pub reserved: u8,
+    pub json_offset: u32,
+    pub json_len: u32,
+    pub patch_offset: u32,
+    pub patch_len: u32,
+}
+
+/// The frame header or section table is not what `new Frame()` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameError;
+
+#[derive(Clone, Copy)]
+struct Span {
+    kind: u16,
+    revision: u16,
+    offset: usize,
+    length: usize,
+}
+
+/// Reusable output buffers. Not thread-safe; its owner serializes calls.
+#[derive(Default)]
+pub struct Session {
+    results: Vec<SectionResult>,
+    arena: Vec<u8>,
+    scratch: Scratch,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every native-store section `frame` carries, in kind order.
+    pub fn decode(&mut self, frame: &[u8]) -> Result<&[SectionResult], FrameError> {
+        self.results.clear();
+        self.arena.clear();
+        let sections = sections(frame)?;
+        for kind in FIRST_KIND..=LAST_KIND {
+            let mut found = sections.iter().filter(|section| section.kind == kind);
+            let Some(section) = found.next().copied() else {
+                continue;
+            };
+            let result = if found.next().is_some() {
+                SectionResult {
+                    kind,
+                    status: Status::Error as u8,
+                    ..SectionResult::default()
+                }
+            } else {
+                self.section(frame, section)
+            };
+            self.results.push(result);
+        }
+        Ok(&self.results)
+    }
+
+    pub fn results(&self) -> &[SectionResult] {
+        &self.results
+    }
+
+    pub fn arena(&self) -> &[u8] {
+        &self.arena
+    }
+
+    fn section(&mut self, frame: &[u8], section: Span) -> SectionResult {
+        let error = SectionResult {
+            kind: section.kind,
+            status: Status::Error as u8,
+            ..SectionResult::default()
+        };
+        let json_offset = self.arena.len();
+        if decode_section(frame, section, &mut self.arena, &mut self.scratch).is_err() {
+            self.arena.truncate(json_offset);
+            return error;
+        }
+        let json_end = self.arena.len();
+        if !self.scratch.patches.is_empty() {
+            self.arena.push(b'[');
+            self.arena.extend_from_slice(&self.scratch.patches[1..]);
+            self.arena.push(b']');
+        }
+        let (Ok(json_offset32), Ok(json_len), Ok(patch_offset), Ok(patch_len)) = (
+            u32::try_from(json_offset),
+            u32::try_from(json_end - json_offset),
+            u32::try_from(json_end),
+            u32::try_from(self.arena.len() - json_end),
+        ) else {
+            self.arena.truncate(json_offset);
+            return error;
+        };
+        SectionResult {
+            kind: section.kind,
+            status: Status::Decoded as u8,
+            reserved: 0,
+            json_offset: json_offset32,
+            json_len,
+            patch_offset,
+            patch_len,
+        }
+    }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The section table, checked as `new Frame()` checks it.
+fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
+    if frame.len() < 16 || &frame[..4] != b"SCXF" || u16_at(frame, 4) != 1 {
+        return Err(FrameError);
+    }
+    let mut out = Vec::new();
+    let mut offset = 16usize;
+    for _ in 0..u16_at(frame, 6) {
+        if offset + 8 > frame.len() {
+            return Err(FrameError);
+        }
+        let kind = u16_at(frame, offset);
+        let revision = u16_at(frame, offset + 2);
+        let length = u32_at(frame, offset + 4) as usize;
+        let payload = offset + 8;
+        if payload + length > frame.len() {
+            return Err(FrameError);
+        }
+        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > 1 {
+            return Err(FrameError);
+        }
+        out.push(Span {
+            kind,
+            revision,
+            offset: payload,
+            length,
+        });
+        offset = payload + length;
+    }
+    if offset != frame.len() {
+        return Err(FrameError);
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct Refused;
+
+#[derive(Clone, Copy)]
+enum Step {
+    Index(u32),
+    Key { start: u32, len: u32 },
+}
+
+#[derive(Default)]
+struct Scratch {
+    /// Code units of the keys of every object being read, innermost last.
+    keys: Vec<u16>,
+    units: Vec<u16>,
+    path: Vec<Step>,
+    /// `,[code,...path]` per special value; the leading comma is dropped.
+    patches: Vec<u8>,
+    number: ryu_js::Buffer,
+}
+
+fn decode_section(
+    frame: &[u8],
+    section: Span,
+    out: &mut Vec<u8>,
+    scratch: &mut Scratch,
+) -> Result<(), Refused> {
+    scratch.keys.clear();
+    scratch.path.clear();
+    scratch.patches.clear();
+    let limit = section.offset + section.length;
+    if section.length < 4 {
+        return Err(Refused);
+    }
+    // Alignment is of absolute offsets, as in the JS reader.
+    let end = section.offset + 4 + u32_at(frame, section.offset) as usize;
+    if end > limit || end.div_ceil(8) * 8 != limit {
+        return Err(Refused);
+    }
+    let mut reader = Reader {
+        bytes: frame,
+        at: section.offset + 4,
+        end,
+        utf8: section.revision == 1,
+        out,
+        scratch,
+    };
+    reader.value(0)?;
+    if reader.at != end || frame[end..limit].iter().any(|&byte| byte != 0) {
+        return Err(Refused);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Units {
+    Keys,
+    Value,
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    end: usize,
+    utf8: bool,
+    out: &'a mut Vec<u8>,
+    scratch: &'a mut Scratch,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: u64) -> Result<usize, Refused> {
+        if n > (self.end - self.at) as u64 {
+            return Err(Refused);
+        }
+        let at = self.at;
+        self.at += n as usize;
+        Ok(at)
+    }
+
+    fn count(&mut self) -> Result<u32, Refused> {
+        let at = self.take(4)?;
+        Ok(u32_at(self.bytes, at))
+    }
+
+    /// Appends one text's code units, decoded as the JS reader decodes it.
+    fn text_into(&mut self, units: Units) -> Result<(), Refused> {
+        let n = u64::from(self.count()?);
+        let utf8 = self.utf8;
+        let start = self.take(if utf8 { n } else { n * 2 })?;
+        let bytes = &self.bytes[start..self.at];
+        let target = match units {
+            Units::Keys => &mut self.scratch.keys,
+            Units::Value => &mut self.scratch.units,
+        };
+        if !utf8 {
+            target.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair)),
+            );
+        } else if bytes.is_ascii() {
+            target.extend(bytes.iter().map(|&byte| u16::from(byte)));
+        } else {
+            // A fatal TextDecoder: Rust's UTF-8 validity rules are WHATWG's.
+            let text = std::str::from_utf8(bytes).map_err(|_| Refused)?;
+            // TextDecoder strips one leading byte order mark from each decode.
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            target.extend(text.encode_utf16());
+        }
+        Ok(())
+    }
+
+    fn patch(&mut self, code: u8) {
+        let patches = &mut self.scratch.patches;
+        patches.extend_from_slice(b",[");
+        patches.push(b'0' + code);
+        for step in &self.scratch.path {
+            patches.push(b',');
+            match *step {
+                Step::Index(index) => patches.extend_from_slice(index.to_string().as_bytes()),
+                Step::Key { start, len } => json_string(
+                    patches,
+                    &self.scratch.keys[start as usize..(start + len) as usize],
+                ),
+            }
+        }
+        patches.push(b']');
+    }
+
+    fn value(&mut self, depth: u32) -> Result<(), Refused> {
+        if depth > MAX_DEPTH {
+            return Err(Refused);
+        }
+        let tag = self.bytes[self.take(1)?];
+        match tag {
+            0 => {
+                self.out.extend_from_slice(b"null");
+                self.patch(PATCH_UNDEFINED);
+            }
+            1 => self.out.extend_from_slice(b"null"),
+            2 => self.out.extend_from_slice(b"false"),
+            3 => self.out.extend_from_slice(b"true"),
+            4 => {
+                let at = self.take(8)?;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&self.bytes[at..at + 8]);
+                self.number(f64::from_le_bytes(raw));
+            }
+            5 => {
+                self.scratch.units.clear();
+                self.text_into(Units::Value)?;
+                json_string(self.out, &self.scratch.units);
+            }
+            6 => {
+                let n = self.count()?;
+                if u64::from(n) > (self.end - self.at) as u64 {
+                    return Err(Refused);
+                }
+                self.out.push(b'[');
+                for index in 0..n {
+                    if index > 0 {
+                        self.out.push(b',');
+                    }
+                    self.scratch.path.push(Step::Index(index));
+                    self.value(depth + 1)?;
+                    self.scratch.path.pop();
+                }
+                self.out.push(b']');
+            }
+            7 => {
+                let n = self.count()?;
+                if u64::from(n) * 5 > (self.end - self.at) as u64 {
+                    return Err(Refused);
+                }
+                self.object(n, depth)?;
+            }
+            _ => return Err(Refused),
+        }
+        Ok(())
+    }
+
+    fn object(&mut self, n: u32, depth: u32) -> Result<(), Refused> {
+        let base = self.scratch.keys.len();
+        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n as usize);
+        let mut seen: Option<HashSet<Vec<u16>>> = None;
+        self.out.push(b'{');
+        for index in 0..n {
+            let start = self.scratch.keys.len();
+            self.text_into(Units::Keys)?;
+            let (Ok(start32), Ok(len32)) = (
+                u32::try_from(start),
+                u32::try_from(self.scratch.keys.len() - start),
+            ) else {
+                return Err(Refused);
+            };
+            let keys = &self.scratch.keys;
+            let key = &keys[start..];
+            let duplicate = match &mut seen {
+                Some(seen) => !seen.insert(key.to_vec()),
+                None => {
+                    let duplicate = spans
+                        .iter()
+                        .any(|&(s, l)| &keys[s as usize..(s + l) as usize] == key);
+                    if spans.len() + 1 > LINEAR_KEY_SCAN {
+                        let mut set: HashSet<Vec<u16>> = spans
+                            .iter()
+                            .map(|&(s, l)| keys[s as usize..(s + l) as usize].to_vec())
+                            .collect();
+                        set.insert(key.to_vec());
+                        seen = Some(set);
+                    }
+                    duplicate
+                }
+            };
+            if duplicate {
+                return Err(Refused);
+            }
+            spans.push((start32, len32));
+            if index > 0 {
+                self.out.push(b',');
+            }
+            json_string(self.out, &self.scratch.keys[start..]);
+            self.out.push(b':');
+            self.scratch.path.push(Step::Key {
+                start: start32,
+                len: len32,
+            });
+            self.value(depth + 1)?;
+            self.scratch.path.pop();
+        }
+        self.out.push(b'}');
+        self.scratch.keys.truncate(base);
+        Ok(())
+    }
+
+    fn number(&mut self, value: f64) {
+        if value.is_nan() {
+            self.out.extend_from_slice(b"null");
+            self.patch(PATCH_NAN);
+        } else if value.is_infinite() {
+            self.out.extend_from_slice(b"null");
+            self.patch(if value > 0.0 {
+                PATCH_INFINITY
+            } else {
+                PATCH_NEG_INFINITY
+            });
+        } else if value == 0.0 {
+            self.out.extend_from_slice(if value.is_sign_negative() {
+                b"-0"
+            } else {
+                b"0"
+            });
+        } else {
+            // JS Number#toString digits, which JSON.parse reads back exactly.
+            let text = self.scratch.number.format_finite(value);
+            self.out.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// A JSON string of UTF-16 code units, escaping every unit outside printable ASCII.
+fn json_string(out: &mut Vec<u8>, units: &[u16]) {
+    out.push(b'"');
+    for &unit in units {
+        match unit {
+            0x22 => out.extend_from_slice(b"\\\""),
+            0x5c => out.extend_from_slice(b"\\\\"),
+            0x20..=0x7e => out.push(unit as u8),
+            _ => out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                HEX[usize::from(unit >> 12)],
+                HEX[usize::from((unit >> 8) & 0xf)],
+                HEX[usize::from((unit >> 4) & 0xf)],
+                HEX[usize::from(unit & 0xf)],
+            ]),
+        }
+    }
+    out.push(b'"');
+}
+
+// C ABI for app bindings (JSI) and the wasm build; include/scxf_native.h declares it.
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scxf_session_new() -> *mut Session {
@@ -43,12 +516,12 @@ pub unsafe extern "C" fn scxf_session_decode(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scxf_session_results(session: *const Session) -> *const SectionResult {
-    unsafe { &*session }.results().as_ptr()
+    unsafe { &*session }.results.as_ptr()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scxf_session_arena(session: *const Session) -> *const u8 {
-    unsafe { &*session }.arena().as_ptr()
+    unsafe { &*session }.arena.as_ptr()
 }
 
 /// A buffer the wasm host writes a frame into.
@@ -62,5 +535,108 @@ pub extern "C" fn scxf_alloc(len: usize) -> *mut u8 {
 pub unsafe extern "C" fn scxf_dealloc(buffer: *mut u8, len: usize) {
     if !buffer.is_null() {
         drop(unsafe { Vec::from_raw_parts(buffer, 0, len) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(sections: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"SCXF\x01\0".to_vec();
+        out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0f64.to_le_bytes());
+        for (kind, revision, payload) in sections {
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&revision.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn value(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(body);
+        while !out.len().is_multiple_of(8) {
+            out.push(0);
+        }
+        out
+    }
+
+    fn text(session: &Session, result: &SectionResult) -> (String, String) {
+        let arena = session.arena();
+        let json = &arena[result.json_offset as usize..][..result.json_len as usize];
+        let patch = &arena[result.patch_offset as usize..][..result.patch_len as usize];
+        (
+            String::from_utf8(json.to_vec()).unwrap(),
+            String::from_utf8(patch.to_vec()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn specials_become_patches() {
+        let mut body = vec![6, 3, 0, 0, 0, 0, 4];
+        body.extend_from_slice(&f64::NAN.to_le_bytes());
+        body.push(4);
+        body.extend_from_slice(&(-0f64).to_le_bytes());
+        let bytes = frame(&[(29, 1, value(&body))]);
+        let mut session = Session::new();
+        let results = session.decode(&bytes).unwrap().to_vec();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, Status::Decoded as u8);
+        assert_eq!(
+            text(&session, &results[0]),
+            ("[null,null,-0]".into(), "[[0,0],[1,1]]".into())
+        );
+    }
+
+    #[test]
+    fn revision_one_reads_utf8_and_strips_one_byte_order_mark() {
+        let mut body = vec![5, 9, 0, 0, 0, 0xef, 0xbb, 0xbf];
+        body.extend_from_slice("caf\u{e9}\"".as_bytes());
+        let mut session = Session::new();
+        let results = session
+            .decode(&frame(&[(27, 1, value(&body))]))
+            .unwrap()
+            .to_vec();
+        assert_eq!(text(&session, &results[0]).0, "\"caf\\u00e9\\\"\"");
+    }
+
+    #[test]
+    fn revision_selects_the_text_encoding() {
+        let mut session = Session::new();
+        let payload = value(&[5, 1, 0, 0, 0, b'a', 0]);
+        assert_eq!(
+            session.decode(&frame(&[(26, 0, payload.clone())])).unwrap()[0].status,
+            Status::Decoded as u8,
+        );
+        // Revision one reads the same bytes as UTF-8 and leaves one byte over.
+        assert_eq!(
+            session.decode(&frame(&[(26, 1, payload)])).unwrap()[0].status,
+            Status::Error as u8,
+        );
+    }
+
+    #[test]
+    fn duplicate_sections_and_keys_refuse() {
+        let mut session = Session::new();
+        let one = value(&[1]);
+        let results = session
+            .decode(&frame(&[(31, 1, one.clone()), (31, 1, one)]))
+            .unwrap();
+        assert_eq!(results[0].status, Status::Error as u8);
+        let body = [7, 2, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 1, 0, 0, 0, b'a', 1];
+        let results = session.decode(&frame(&[(32, 1, value(&body))])).unwrap();
+        assert_eq!(results[0].status, Status::Error as u8);
+    }
+
+    #[test]
+    fn bad_frames_refuse() {
+        let mut session = Session::new();
+        assert_eq!(session.decode(b"SCXF"), Err(FrameError));
+        let mut bytes = frame(&[(26, 1, value(&[1]))]);
+        bytes.push(0);
+        assert_eq!(session.decode(&bytes), Err(FrameError));
     }
 }

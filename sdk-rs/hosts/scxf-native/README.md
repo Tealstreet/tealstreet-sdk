@@ -1,12 +1,14 @@
 # safe-cex-scxf-native
 
-A C ABI over `safe_cex_engine::store_frame_json`, which decodes an SCXF frame's
-native UI sections (26 to 33: socket health, active chasers and TWAPs, orders
-risk, displayed positions and margin, balance info, managed orders) into JSON
-text, for app hosts whose JSON parser is native. The decoder sits beside the
-sections' encoder (`engine/src/store_frame_wire.rs`) and round-trips it. The
-engine's frame-fed ingest (`engine/src/ingest.rs`) skips these sections, so
-nothing else in Rust reads them.
+Decodes an SCXF frame's native UI sections (26 to 33: socket health, active
+chasers and TWAPs, orders risk, displayed positions and margin, balance info,
+managed orders) into JSON text, for app hosts whose JSON parser is native.
+`engine/src/store_frame_wire.rs` encodes these sections, and
+`engine/tests/store_frame_json.rs` round-trips it through this crate. The engine's
+frame-fed ingest (`engine/src/ingest.rs`) skips them, so nothing else in Rust reads
+them. The only dependency is `ryu-js`: tealstreet-mobile's `yarn sync` carries
+this crate's sources from the pinned tealstreet-next commit, beside `wire.mjs`,
+without the engine.
 
 The mobile app (tealstreet-mobile `modules/scxf-native`) links the static library
 and calls it over JSI. On Hermes, `JSON.parse` of this text replaces the

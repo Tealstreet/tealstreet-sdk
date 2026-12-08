@@ -3,14 +3,15 @@ name = "safe-cex-scxf-native"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "C ABI over safe-cex-engine's native UI section decoder, for app bindings"
+description = "Decodes SCXF native UI sections to JSON text, with a C ABI for app bindings"
 
 [lib]
 # The mobile binding links the static library; the cdylib serves wasm benchmarks.
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-safe-cex-engine.workspace = true
+# Nothing else: tealstreet-mobile's yarn sync carries this crate on its own.
+ryu-js.workspace = true
 
 [lints]
 workspace = true
