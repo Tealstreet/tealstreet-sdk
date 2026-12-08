@@ -91,6 +91,11 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    AmendQuote {
+        id: String,
+        amend: crate::trading::AmendRead,
+        symbol: String,
+    },
     /// The frame-fed page never ran the startup role read; its amend reads need the account.
     AmendRole {
         id: String,
@@ -118,6 +123,7 @@ impl Request {
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
             Self::AmendSource { .. } => "amendSource",
+            Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
             Self::AmendMark { .. } => "amendMark",
         }
@@ -126,6 +132,7 @@ impl Request {
         match self {
             Self::AmendRole { id, amend }
             | Self::AmendSource { id, amend }
+            | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
             _ => None,
         }
@@ -417,6 +424,7 @@ impl Hyperliquid {
             match &account_request {
                 Request::Builder { .. }
                 | Request::AmendSource { .. }
+                | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
@@ -424,13 +432,17 @@ impl Hyperliquid {
         }
         let weight = match &account_request {
             Request::Role | Request::AmendRole { .. } => 60,
-            Request::State { .. } | Request::Spot { .. } | Request::AmendSource { .. } => 2,
+            Request::State { .. }
+            | Request::Spot { .. }
+            | Request::AmendSource { .. }
+            | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
         let urgent = std::mem::take(&mut self.account.fence_read)
             || matches!(
                 &account_request,
                 Request::AmendSource { .. }
+                    | Request::AmendQuote { .. }
                     | Request::AmendRole { .. }
                     | Request::AmendMark { .. }
                     | Request::Asset { .. }
@@ -1023,6 +1035,29 @@ impl Hyperliquid {
         );
         self.account.fence_read = false;
     }
+    /// Full-precision depth provides amend evidence without a UI subscription.
+    pub(crate) fn read_amend_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: crate::trading::AmendRead,
+        symbol: &str,
+    ) {
+        let Some(coin) = self.coin(cx, symbol) else {
+            self.amend_quote_answered(cx, id, amend, symbol, None);
+            return;
+        };
+        let body = serde_json::json!({"type":"l2Book", "coin":coin}).to_string();
+        self.read_body(
+            cx,
+            body,
+            Request::AmendQuote {
+                id: id.to_owned(),
+                amend,
+                symbol: symbol.to_owned(),
+            },
+        );
+    }
     /// `activeAssetData` carries the coin's current mark.
     pub(crate) fn read_amend_mark(
         &mut self,
@@ -1544,6 +1579,9 @@ impl Hyperliquid {
                     );
                 }
             }
+            Request::AmendQuote { id, amend, symbol } => {
+                self.amend_quote_answered(cx, &id, amend, &symbol, Some(raw));
+            }
             Request::AmendSource { id, amend } => {
                 if !self.amend_read_pending(cx, &id, amend) {
                     return;
@@ -2028,6 +2066,9 @@ impl Hyperliquid {
                     return;
                 }
                 self.amend_mark_answered(cx, &id, amend, &symbol, Err(error.to_owned()));
+            }
+            Request::AmendQuote { id, amend, symbol } => {
+                self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
             Request::Fees => {}
         }

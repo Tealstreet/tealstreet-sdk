@@ -2365,6 +2365,13 @@ fn spot_native_amend_uses_fresh_finest_depth_tier_and_rejects_crossing() {
             support::answer_order_status(&mut e, &read);
             actions.extend(prepared_now(&mut e));
         }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            support::reply(&mut e, &read, 503, "unavailable");
+            actions.extend(prepared_now(&mut e));
+        }
         let sent = actions.iter().find_map(|a| match a {
             Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
             _ => None,
@@ -2379,4 +2386,55 @@ fn spot_native_amend_uses_fresh_finest_depth_tier_and_rejects_crossing() {
         }
         assert!(e.store().order("101").is_some());
     }
+}
+
+#[test]
+fn a_spot_amend_obtains_full_precision_depth_without_a_ui_book() {
+    let (mut e, _) = placed();
+    e.store_mut()
+        .update_order("101", |o| o.time_in_force = Some(TimeInForce::PostOnly));
+    e.handle(
+        4100.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "101".into(),
+            price: Some(0.0008),
+            amount: Some(15000.),
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let source = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing first");
+    support::answer_order_status(&mut e, source);
+    let actions = prepared_now(&mut e);
+    let quote = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r),
+            _ => None,
+        })
+        .expect("on-demand full precision quote");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(quote.body.as_deref().unwrap()).unwrap()["coin"],
+        "@1"
+    );
+    support::reply(
+        &mut e,
+        quote,
+        200,
+        r#"{"coin":"@1","time":4100,"levels":[[{"px":"0.000901","sz":"10000"}],[{"px":"0.000911","sz":"10000"}]]}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+            .count(),
+        1
+    );
 }

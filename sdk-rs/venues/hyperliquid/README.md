@@ -148,6 +148,15 @@ A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
 caller deadline runs out. Once a write is released, its outcome is retained and
 an uncertain send is never retried.
 
+Native amends obtain their own quote evidence when no UI book is subscribed,
+or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision
+`l2Book` read shares the original amend deadline; it adds no subscription and
+does not restart the budget. Its coin, levels, timestamp and rounded wire price
+are checked before preparation and final release. Newer stream evidence wins,
+including at equal timestamps. Failed, unreadable or expired reads leave the
+order unchanged as NotSent, with no Unknown rows or telemetry. Late replies
+cannot authorize a successor. A possible write still retains its actual outcome.
+
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
 cancel-then-replace; this is a deliberate departure. The action never carries
 `always_place`. The row keeps the order's client ID when it has one. An order
@@ -233,7 +242,8 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes refuse `notSent` with fresh-quote guidance, including HIP-3
+missing or stale quotes trigger the bounded on-demand read above; if it cannot
+provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
 the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
 can authorize a modify. Callers need timestamped venue book evidence; an untimed

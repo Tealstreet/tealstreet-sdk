@@ -131,6 +131,8 @@ struct Job {
     amend_read: bool,
     /// A protective amend is re-reading a mark too old to outlast its cancel release.
     amend_mark_read: bool,
+    amend_quote_read: bool,
+    amend_quote: Option<modify::Quote>,
     /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
     builder_checked: bool,
@@ -680,6 +682,7 @@ impl Hyperliquid {
                 if limit_amend(&old, &opts)
                     && (native || post_only(&opts))
                     && let Err(detail) = self.amend_quote_check(cx, &opts)
+                    && detail != modify::QUOTE_UNAVAILABLE
                 {
                     cx.refuse_command(
                         Operation::Mutation,
@@ -777,6 +780,8 @@ impl Hyperliquid {
                 amend_source,
                 amend_total: amend_size,
                 amend_read: false,
+                amend_quote_read: false,
+                amend_quote: None,
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
@@ -2106,6 +2111,13 @@ impl Hyperliquid {
             .trading
             .active
             .as_ref()
+            .is_some_and(|job| job.amend_quote_read)
+        {
+            modify::QUOTE_UNAVAILABLE
+        } else if self
+            .trading
+            .active
+            .as_ref()
             .is_some_and(|job| job.amend_mark_read)
         {
             protective::STALE_MARK
@@ -2226,6 +2238,9 @@ impl Hyperliquid {
                     self.trading.active.as_mut().unwrap().amend_mark_read = true;
                     self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
                     self.read_amend_mark(cx, id, amend, &symbol);
+                    return;
+                }
+                if self.read_missing_amend_quote(cx, id, amend) {
                     return;
                 }
                 self.release_trade_builder(cx);

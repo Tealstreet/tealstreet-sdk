@@ -1856,6 +1856,13 @@ fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
             answer_order_status(&mut e, &read);
             actions.extend(fire_timers(&mut e));
         }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            reply(&mut e, &read, 503, "unavailable");
+            actions.extend(fire_timers(&mut e));
+        }
         assert_eq!(
             exchange_writes(&actions),
             0,
@@ -1923,6 +1930,16 @@ fn a_quote_that_crosses_or_expires_during_sizing_refuses_before_the_modify() {
                 .contains(if stale { "fresh" } else { "post-only" }),
             "{error:?}"
         );
+        assert!(
+            !unknown_event(&actions),
+            "a refusal must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
         assert!(e.store().order("9").is_some());
     }
 }
@@ -1980,6 +1997,16 @@ fn a_quote_that_crosses_or_expires_after_signing_vetoes_the_final_claim() {
         let error = failed(&actions).expect("visible veto");
         assert_eq!(error.outcome, Some(Outcome::NotSent));
         assert!(
+            !unknown_event(&actions),
+            "a refused claim must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
+        assert!(
             error
                 .message
                 .contains(if stale { "fresh" } else { "post-only" }),
@@ -2032,7 +2059,18 @@ fn native_amend_quote_allows_bounded_future_skew_but_refuses_large_skew() {
         if allowed {
             assert_eq!(body(&write(&mut e))["action"]["type"], "batchModify");
         } else {
-            let actions = fire_timers(&mut e);
+            let mut actions = fire_timers(&mut e);
+            if let Some(read) = order_status_read(&actions) {
+                answer_order_status(&mut e, &read);
+                actions.extend(fire_timers(&mut e));
+            }
+            if let Some(read) = actions.iter().find_map(|a| match a {
+                Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+                _ => None,
+            }) {
+                reply(&mut e, &read, 503, "unavailable");
+                actions.extend(fire_timers(&mut e));
+            }
             assert_eq!(exchange_writes(&actions), 0);
             assert_eq!(failed(&actions).unwrap().outcome, Some(Outcome::NotSent));
         }

@@ -22,8 +22,9 @@ own declared rows, and nothing waits for later arrivals. See
 
 Native modify also requires a fresh opposing BBO or depth quote (at most five seconds
 old, with at most one second of future skew in calibrated venue time) for the rounded
-wire price. Mid/mark eligibility alone does not establish passivity. Missing/stale quotes and crossing prices refuse NotSent at
-planning, preparation and final release, including HIP-3; a later venue refusal can
+wire price. Mid/mark eligibility alone does not establish passivity. Missing/stale
+quotes get one bounded on-demand depth read after sizing; unavailable or crossing
+evidence refuses NotSent before release, including HIP-3. A later venue refusal can
 still report a cancelled original. Socket retirement clears retained BBO evidence.
 
 Protective source capture distinguishes positions still loading (NotSent, try again)
