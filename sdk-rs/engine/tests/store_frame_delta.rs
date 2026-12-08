@@ -151,7 +151,7 @@ fn the_committed_cross_decoder_fixture_is_current() {
     let current = corpus::write(&corpus::corpus(corpus::SMALL, 5, 30));
     assert!(
         committed.as_slice() == current.as_slice(),
-        "run: cargo run -p safe-cex-engine --example scxf_delta_corpus -- sdk-rs/hosts/scxf-native/tests/fixtures/delta-corpus.bin 5 30 small"
+        "run: cargo run --manifest-path sdk-rs/Cargo.toml -p safe-cex-engine --example scxf_delta_corpus -- sdk-rs/hosts/scxf-native/tests/fixtures/delta-corpus.bin 5 30 small"
     );
 }
 

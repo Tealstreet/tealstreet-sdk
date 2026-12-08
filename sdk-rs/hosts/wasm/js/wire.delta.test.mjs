@@ -193,3 +193,18 @@ test('a whole section keeps the identity of every equal row', () => {
   assert.equal(after.a, before.a);
   assert.deepEqual(after.b, { v: 3 });
 });
+
+test('an equal whole section, then a one-row patch, keeps every untouched row', () => {
+  const kind = SECTION.ACTIVE_CHASERS;
+  const rows = [{ id: 'a', n: 1 }, { id: 'b', n: 2 }, { id: 'c', n: 3 }];
+  const state = new NativeSectionState();
+  const first = state.read(deltaFrame(kind, 0, 1, tagged(rows)), kind);
+  const whole = state.read(deltaFrame(kind, 0, 2, tagged(rows)), kind);
+  assert.ok(whole.every((row, i) => row === first[i]));
+  // Patch row b only (position 1): a and c stay the objects first decoded.
+  const patched = state.read(deltaFrame(kind, 2, 3, [8, 1, 1, 2, 8, 0, 1, 2, ...tagged(9), 0, 0, 0, 0]), kind);
+  assert.deepEqual(patched, [{ id: 'a', n: 1 }, { id: 'b', n: 9 }, { id: 'c', n: 3 }]);
+  assert.equal(patched[0], first[0]);
+  assert.equal(patched[2], first[2]);
+  assert.notEqual(patched[1], first[1]);
+});
