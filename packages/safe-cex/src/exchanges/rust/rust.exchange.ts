@@ -428,12 +428,14 @@ const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 
 const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
 const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions): boolean =>
-  [from, to].some(
-    (value) => value !== undefined && (!Number.isFinite(value) || value < 0 || value > 8_640_000_000_000_000),
-  ) ||
-  (limit !== undefined && (!Number.isFinite(limit) || limit < 0)) ||
-  (from !== undefined && to !== undefined && from > to);
+const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions, skipNonFinite: boolean): boolean => {
+  if ([from, to, limit].some((value) => value !== undefined && !Number.isFinite(value))) return skipNonFinite;
+  return (
+    [from, to].some((value) => value !== undefined && (value < 0 || value > 8_640_000_000_000_000)) ||
+    (limit !== undefined && limit < 0) ||
+    (from !== undefined && to !== undefined && from > to)
+  );
+};
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;
 /**
  * Engine methods a main-thread worker mirror cannot answer and does not forward:
@@ -4215,8 +4217,14 @@ export class RustEngineExchange extends BaseExchange {
     );
   }
 
+  // NaN/Infinity stays a refusal on a record with finiteCommandNumbers (Coinbase), and waits for the record.
+  private skipsCandleWindow = (opts: OHLCVOptions): boolean => {
+    const record = this.capabilityRecord;
+    return invalidCandleWindow(opts, record !== undefined && record.finiteCommandNumbers !== true);
+  };
+
   private fetchPageCandles = async (opts: OHLCVOptions) => {
-    if (invalidCandleWindow(opts)) return [];
+    if (this.skipsCandleWindow(opts)) return [];
     if (this.isDisposed) throw new Error('Exchange disposed before candle read');
     // Frame-fed engines execute only writes; candles use the realm's credential-free public source.
     const options = pageCandleSourceOptions(this.engineOptions);
@@ -4261,9 +4269,10 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   fetchOHLCV = async (opts: OHLCVOptions) => {
-    if (invalidCandleWindow(opts)) return [];
+    if (this.skipsCandleWindow(opts)) return [];
     // Before its market list an engine refuses the symbol or sends an unmapped id.
     if (!(this.nativeLoaded & LOADED_FLAG.MARKETS)) await this.untilNativeData(LOADED_FLAG.MARKETS, 'markets');
+    if (this.skipsCandleWindow(opts)) return [];
     return this.command<Candle[]>(
       {
         op: 'fetchCandles',

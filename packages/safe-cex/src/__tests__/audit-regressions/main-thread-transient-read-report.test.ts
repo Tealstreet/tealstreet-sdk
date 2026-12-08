@@ -248,6 +248,9 @@ describe('RustEngineExchange invalid candle windows', () => {
       new FrameStore(),
     );
     exchanges.push(exchange);
+    Object.assign(exchange as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('hyperliquid')),
+    });
     const errors = vi.fn();
     exchange.on('error', errors);
     await expect(exchange.fetchOHLCV({ symbol: 'BTCUSDT', interval: '1m', ...invalid })).resolves.toEqual([]);
