@@ -138,8 +138,9 @@ let nativeText;
 const SHORT_TEXT_LIMIT = 128;
 // Ids and keys repeat frame after frame (TEAL-391), so short text decodes once and is
 // reused only when its exact encoded bytes match. Each cache is bounded and, when
-// full, starts over; a hash collision is a miss that decodes normally.
-const TEXT_CACHE_LIMIT = 4096;
+// full, starts over; a hash collision is a miss that decodes normally. The cache is
+// per realm, so the bound leaves room for a page holding several venues' symbols.
+const TEXT_CACHE_LIMIT = 16384;
 const hasOwn = Object.prototype.hasOwnProperty;
 class TextCache {
   constructor() {

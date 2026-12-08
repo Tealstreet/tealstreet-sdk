@@ -136,6 +136,25 @@ test('STRINGS tables decode identically, including invalid UTF-8 and every index
   assertSame(stringsFrame([]), 'empty');
 });
 
+test('object numbers decode identically at the nesting limit and when truncated', () => {
+  // Numbers inside objects take an inline path; its depth and bounds edges must match.
+  for (const revision of [0, 1]) {
+    for (let depth = 124; depth < 131; depth++) {
+      let nested = { n: 1.5, z: -0, x: NaN };
+      for (let d = 0; d < depth; d++) nested = d % 3 ? { d: nested, n: d } : [nested, d];
+      assertSame(nativeFrame(current.SECTION.BALANCE_INFO, nested, revision), `revision ${revision} number depth ${depth}`);
+    }
+    // {a: 1} with its declared value length cut inside, at and past the number.
+    const value = nativeValue({ a: 1 }, revision);
+    const length = new DataView(value.buffer).getUint32(0, true);
+    for (let cut = length - 9; cut <= length; cut++) {
+      const bytes = value.slice();
+      new DataView(bytes.buffer).setUint32(0, cut, true);
+      assertSame(assembleFrame([{ kind: current.SECTION.BALANCE_INFO, revision, bytes }], 1), `revision ${revision} cut ${cut}`);
+    }
+  }
+});
+
 test('invalid UTF-8 in revision one native text fails identically and is never cached', () => {
   for (const bad of [[0xff], [0x61, 0xc3], [0xed, 0xa0, 0x80], [0x41, 0x80]]) {
     const bytes = Uint8Array.from([5, bad.length, 0, 0, 0, ...bad]);
