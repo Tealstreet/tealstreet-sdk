@@ -51,8 +51,8 @@ function readAll(wire, buffer) {
   rows('orders', ['id', 'clientOrderId', 'parentId', 'symbol', 'tpTriggerType', 'slTriggerType']);
   rows('positions', ['id', 'symbol']);
   const count = frame.strings?.offsets.length ?? 0;
-  for (const index of [-1, -0, 0.5, '0', NaN, 2 ** 32, count - 1, count, current.NONE, ...Array.from({ length: Math.min(count, 64) }, (_, i) => i)])
-    out.push([`string ${String(index)}`, outcome(() => frame.string(index))]);
+  for (const index of [-1, -0, 0.5, '0', NaN, 2 ** 32, 0n, 1n, Symbol('index'), null, undefined, {}, true, count - 1, count, current.NONE, ...Array.from({ length: Math.min(count, 64) }, (_, i) => i)])
+    out.push([`string ${typeof index} ${String(index)}`, outcome(() => frame.string(index))]);
   return out;
 }
 

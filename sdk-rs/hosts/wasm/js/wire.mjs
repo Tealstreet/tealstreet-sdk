@@ -332,8 +332,9 @@ class Strings {
   }
 
   validate(index) {
-    // Only a uint32 survives `>>> 0` unchanged, as Number.isInteger with index >= 0 did.
-    if ((index >>> 0) !== index || index + 1 >= this.offsets.length) throw new Error('invalid string reference');
+    // Only a uint32 number survives `>>> 0` unchanged, as Number.isInteger with index >= 0
+    // did; the typeof guard keeps BigInt and Symbol on this error rather than a TypeError.
+    if (typeof index !== 'number' || (index >>> 0) !== index || index + 1 >= this.offsets.length) throw new Error('invalid string reference');
   }
 
   copy() {
