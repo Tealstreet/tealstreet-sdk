@@ -368,7 +368,16 @@ class NativePatchReader extends NativeReader {
         const value = this.value(depth + 1);
         const id = record ? key : value?.id;
         if (shape === 1 && !sameRowId(value, id)) throw patchError();
-        addedKeys ??= new Set(record ? keys : old.map((row) => row?.id));
+        if (!addedKeys) {
+          addedKeys = new Set(record ? keys : undefined);
+          // Keyed rows need distinct string ids, as the native decoder checks.
+          if (!record) {
+            for (const row of old) {
+              if (typeof row?.id !== 'string' || addedKeys.has(row.id)) throw patchError();
+              addedKeys.add(row.id);
+            }
+          }
+        }
         if (addedKeys.has(id)) throw patchError();
         addedKeys.add(id);
         // [entry index, key, value] triples, flat.
@@ -595,8 +604,14 @@ export class Frame {
       version = this.view.getUint32(at + 4, true);
       if (version === 0) throw patchError();
       const reader = new NativePatchReader(this, at + 8, end, true);
-      // The same patch read again (one frame, two readers) is what it gave before.
-      if (base !== 0 && held?.version === version) return { value: held.value, version, revision: section.revision };
+      // The same patch read again (one frame, two readers) is what it gave before,
+      // once its framing checks as the native decoder checks it.
+      if (base !== 0 && held?.version === version) {
+        for (let pad = end; pad < section.offset + section.length; pad++) {
+          if (bytes[pad] !== 0) throw new Error('invalid native store padding');
+        }
+        return { value: held.value, version, revision: section.revision };
+      }
       if (base === 0) value = reader.value(0);
       else if (held?.version !== base) throw new Error('native store patch base mismatch; snapshot required');
       else value = reader.update(held.value, 0);

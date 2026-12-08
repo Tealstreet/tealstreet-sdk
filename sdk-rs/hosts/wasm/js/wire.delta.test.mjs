@@ -157,3 +157,18 @@ test('reading the same patched frame again gives the same table', () => {
   assert.equal(new Frame(second.delta).ordersRisk(state), once);
   assert.deepEqual(once, new Frame(second.full).ordersRisk());
 });
+
+test('the JS reader refuses what the native decoder refuses (review A)', () => {
+  const kind = SECTION.ACTIVE_CHASERS;
+  // A keyed add onto rows without distinct string ids.
+  const state = new NativeSectionState();
+  state.read(deltaFrame(kind, 0, 1, tagged([{ a: 1 }])), kind);
+  assert.throws(() => state.read(deltaFrame(kind, 1, 2, [8, 1, 1, 1, ...tagged({ id: 'x' }), 0, 0]), kind), /invalid native store patch/);
+  // Non-zero padding refuses even on the idempotent re-read path.
+  const held = new NativeSectionState();
+  held.read(deltaFrame(kind, 0, 1, tagged([])), kind);
+  const frame = deltaFrame(kind, 1, 1, [8, 1, 0, 0, 0]);
+  const section = frame.first(kind);
+  frame.bytes[section.offset + section.length - 1] = 1;
+  assert.throws(() => held.read(frame, kind), /padding/);
+});
