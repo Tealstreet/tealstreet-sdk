@@ -2107,22 +2107,23 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     fn expire_amend(&mut self, cx: &mut Cx<'_, Pending>) {
-        let message = if self
+        let message = if let Some(Step::Modify { source, .. }) = self
             .trading
             .active
             .as_ref()
-            .is_some_and(|job| job.amend_quote_read)
+            .filter(|job| job.amend_quote_read)
+            .and_then(|job| job.steps.front())
         {
-            modify::QUOTE_UNAVAILABLE
+            modify::unchanged(&source.symbol, modify::QUOTE_UNAVAILABLE)
         } else if self
             .trading
             .active
             .as_ref()
             .is_some_and(|job| job.amend_mark_read)
         {
-            protective::STALE_MARK
+            protective::STALE_MARK.into()
         } else {
-            "Hyperliquid amendment not sent: the order read did not answer"
+            "Hyperliquid amendment not sent: the order read did not answer".into()
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }

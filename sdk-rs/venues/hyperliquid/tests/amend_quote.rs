@@ -140,6 +140,12 @@ fn missing_quote_waits_only_within_the_original_amend_and_caller_bounds() {
             .expect("bounded failure");
         assert_eq!(failed.outcome, Some(Outcome::NotSent));
         assert!(!failed.message.contains("confirm this change"));
+        if wait == 20_000 {
+            assert_eq!(
+                failed.message,
+                "Your BTC-PERP order was not changed: a fresh opposing quote is unavailable; load the order book and try again"
+            );
+        }
         assert!(safe_cex_engine::test_support::outcome_unknown_events(&actions).is_empty());
         reply(&mut e, &request, 200, &quote_body("BTC", deadline, 51.));
         let actions = prepared_now(&mut e);
