@@ -135,6 +135,18 @@ fn monthly_ranges_subtract_calendar_months_and_clamp_leap_day() {
     }
 }
 
+fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn assert_integer_candle_bounds(url: &str) {
+    assert_eq!(query_value(url, "startTime"), Some("1700000000000"), "{url}");
+    assert_eq!(query_value(url, "endTime"), Some("1700000120000"), "{url}");
+}
+
 #[test]
 fn candle_bounds_are_integer_milliseconds_even_with_a_fractional_clock() {
     for variant in [
@@ -151,10 +163,7 @@ fn candle_bounds_are_integer_milliseconds_even_with_a_fractional_clock() {
                 Some(1_700_000_000_000.75),
                 Some(1_700_000_120_000.75),
             );
-            assert!(
-                url.contains("&startTime=1700000000000&endTime=1700000120000"),
-                "{url}"
-            );
+            assert_integer_candle_bounds(&url);
         }
         let mut harness = Harness::started(Options {
             variant,
@@ -171,9 +180,6 @@ fn candle_bounds_are_integer_milliseconds_even_with_a_fractional_clock() {
             to_ms: None,
         }));
         let url = harness.take("/klines").url;
-        assert!(
-            url.contains("&startTime=1700000000000&endTime=1700000120000"),
-            "{url}"
-        );
+        assert_integer_candle_bounds(&url);
     }
 }
