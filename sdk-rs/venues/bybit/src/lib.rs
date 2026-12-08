@@ -1534,7 +1534,51 @@ impl BybitLinear {
         )
     }
 
+    fn drop_delivered_markets(&mut self, cx: &mut Cx<'_, Pending>) {
+        let now = cx.protocol_now();
+        let expired: HashSet<_> = self
+            .derivatives
+            .iter()
+            .filter(|(_, product)| product.expiry.is_some_and(|expiry| expiry <= now))
+            .map(|(symbol, _)| symbol.as_str())
+            .collect();
+        if !cx
+            .store
+            .markets()
+            .iter()
+            .any(|market| expired.contains(market.symbol.as_str()))
+        {
+            return;
+        }
+        // Cached Trading rows can outlive delivery during sleep; catalogue absence
+        // also keeps open views out of the reconnect's desired interest set.
+        for markets in self.catalogs.values_mut() {
+            markets.retain(|market| !expired.contains(market.symbol.as_str()));
+        }
+        let markets = cx
+            .store
+            .markets()
+            .iter()
+            .filter(|market| !expired.contains(market.symbol.as_str()))
+            .cloned()
+            .collect();
+        cx.store.set_markets(markets);
+        let tickers = cx
+            .store
+            .tickers()
+            .iter()
+            .filter(|ticker| !expired.contains(ticker.symbol.as_str()))
+            .cloned()
+            .collect();
+        cx.store.set_tickers(tickers);
+        for tickers in self.ticker_seeds.values_mut() {
+            tickers.retain(|ticker| !expired.contains(ticker.symbol.as_str()));
+        }
+        publish_product_metadata(cx.store, &self.classification, &self.derivatives);
+    }
+
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.drop_delivered_markets(cx);
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };
@@ -1966,6 +2010,7 @@ impl BybitLinear {
             }
             cx.store.set_markets(markets);
             publish_product_metadata(cx.store, &self.classification, &self.derivatives);
+            self.drop_delivered_markets(cx);
             self.catalog_ready = true;
             if cx.frame_fed() {
                 return;
@@ -2156,17 +2201,23 @@ impl BybitLinear {
             {
                 let op = frame.op.as_deref().unwrap_or_default();
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
-                let level = match self.retire_unknown_topics(cx, message) {
+                match self.retire_unknown_topics(cx, message) {
                     // Already reported: a reconnect race or the unsubscribe's own refusal.
                     Some(false) => return,
                     Some(true) => {
                         self.sync_public_interests(cx);
-                        Level::Warn
+                        cx.event(
+                            Level::Warn,
+                            code::SUBSCRIPTION_REJECTED,
+                            "Bybit public subscription topic is no longer available",
+                            vec![("venueMessage", message.into()), ("op", op.into())],
+                        );
+                        return;
                     }
-                    None => Level::Error,
-                };
+                    None => {}
+                }
                 cx.notice(
-                    level,
+                    Level::Error,
                     code::SUBSCRIPTION_REJECTED,
                     format!("[WS]{op}:{message}"),
                 );

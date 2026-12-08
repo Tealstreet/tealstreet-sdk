@@ -77,7 +77,7 @@ fn an_unknown_ticker_topic_is_reported_once_and_never_replayed() {
         rejections(&h, notices),
         [(
             Level::Warn,
-            format!("[WS]subscribe:error:handler not found, topic:{ticker}")
+            "Bybit public subscription topic is no longer available".to_owned()
         )]
     );
     let released = h.sent_on(PUBLIC)[sent..].to_vec();
@@ -221,5 +221,146 @@ fn a_dropped_contracts_open_views_wait_unsubscribed_until_it_is_relisted() {
         }
         let replay = reconnect(&mut h);
         assert!(subscribes(&replay, &book) && subscribes(&replay, &kline));
+    }
+}
+
+const EXPIRY: f64 = 1_796_371_200_000.0;
+const EWK_DATED: &str = "HYPEUSDT-04DEC26";
+
+fn expiring_catalogue() -> String {
+    let mut body: serde_json::Value = serde_json::from_str(INSTRUMENTS).unwrap();
+    let row = &mut body["result"]["list"][1];
+    row["symbol"] = EWK_DATED.into();
+    row["contractType"] = "LinearFutures".into();
+    row["deliveryTime"] = EXPIRY.to_string().into();
+    body.to_string()
+}
+
+fn stamped(body: &str, time: f64) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["time"] = time.into();
+    body.to_string()
+}
+
+fn expiring_at(time: f64) -> Harness {
+    let mut h = Harness::started(Options {
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.respond("status=PreLaunch", 200, &stamped(PRELAUNCH, time));
+    h.respond(
+        "/v5/market/instruments-info",
+        200,
+        &stamped(&expiring_catalogue(), time),
+    );
+    let tickers = TICKERS.replace("ETHUSDT", EWK_DATED);
+    h.respond("/v5/market/tickers", 200, &stamped(&tickers, time));
+    let socket = h.socket(PUBLIC).expect("public socket");
+    h.event(Event::WsOpened { socket });
+    h.flush_subscriptions();
+    h
+}
+
+#[test]
+fn reconnect_after_delivery_drops_the_cached_contract_and_its_open_views() {
+    for start in [EXPIRY - 30_000.0, EXPIRY - 300_000.0] {
+        let mut h = expiring_at(start);
+        let ticker = format!("tickers.{EWK_DATED}");
+        let book = format!("orderbook.1000.{EWK_DATED}");
+        let candle = format!("kline.60.{EWK_DATED}");
+        h.command(Command::SubscribeOrderBook {
+            symbol: EWK_DATED.into(),
+        });
+        h.command(Command::SubscribeCandles {
+            symbol: EWK_DATED.into(),
+            interval: Interval::H1,
+        });
+        h.flush_subscriptions();
+        assert!(subscribes(&h.sent_on(PUBLIC), &ticker));
+        let notices = h.notices.len();
+        let replay = reconnect(&mut h);
+        let expired = start + 60_000.0 >= EXPIRY;
+        assert_eq!(h.engine.store().market(EWK_DATED).is_none(), expired);
+        for topic in [&ticker, &book, &candle] {
+            assert_eq!(subscribes(&replay, topic), !expired, "{topic}: {replay:?}");
+        }
+        assert!(subscribes(&replay, "tickers.BTCUSDT"));
+        assert!(rejections(&h, notices).is_empty());
+        if expired {
+            assert!(h.engine.store().ticker(EWK_DATED).is_none());
+            assert!(!subscribes(&reconnect(&mut h), &ticker));
+        }
+    }
+}
+
+#[test]
+fn startup_and_refresh_never_publish_an_already_delivered_contract() {
+    let mut h = expiring_at(EXPIRY);
+    assert!(h.engine.store().market(EWK_DATED).is_none());
+    assert!(!subscribes(
+        &h.sent_on(PUBLIC),
+        &format!("tickers.{EWK_DATED}")
+    ));
+    h.command(Command::Venue {
+        command: 80,
+        action: VenueAction::RefreshMarkets,
+    });
+    h.respond("status=PreLaunch", 200, &stamped(PRELAUNCH, EXPIRY));
+    h.respond(
+        "/v5/market/instruments-info",
+        200,
+        &stamped(&expiring_catalogue(), EXPIRY),
+    );
+    assert!(h.result(80).unwrap().is_ok());
+    h.flush_subscriptions();
+    assert!(h.engine.store().market(EWK_DATED).is_none());
+    assert!(!subscribes(
+        &reconnect(&mut h),
+        &format!("tickers.{EWK_DATED}")
+    ));
+}
+
+#[test]
+fn ewk_no_space_refusals_share_one_warning_message_and_never_replay() {
+    for symbol in ["HYPEUSDT-04DEC26", "ETHUSDT-04DEC26"] {
+        let mut h = subscribed();
+        // Unknown topics still retire when a stale row has no usable delivery time.
+        let fixture = catalogue(true).replace(DATED, symbol);
+        h.command(Command::Venue {
+            command: 90,
+            action: VenueAction::RefreshMarkets,
+        });
+        h.respond("status=PreLaunch", 200, PRELAUNCH);
+        h.respond("/v5/market/instruments-info", 200, &fixture);
+        h.flush_subscriptions();
+        let ticker = format!("tickers.{symbol}");
+        let rejection = refusal("subscribe", &ticker).replace(", topic:", ",topic:");
+        let notices = h.notices.len();
+        h.message(PUBLIC, &rejection);
+        h.message(PUBLIC, &rejection);
+        assert_eq!(
+            rejections(&h, notices),
+            [(
+                Level::Warn,
+                "Bybit public subscription topic is no longer available".to_owned()
+            )]
+        );
+        let event = h.notices[notices..]
+            .iter()
+            .find_map(|notice| match notice {
+                Notice::Event(event) if event.code == code::SUBSCRIPTION_REJECTED => Some(event),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            event
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "venueMessage"
+                    && value.as_str()
+                        == Some(format!("error:handler not found,topic:{ticker}").as_str()))
+        );
+        assert!(!subscribes(&reconnect(&mut h), &ticker));
+        assert_eq!(rejections(&h, notices).len(), 1);
     }
 }

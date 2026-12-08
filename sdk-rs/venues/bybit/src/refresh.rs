@@ -476,6 +476,7 @@ impl BybitLinear {
         self.classification = classifications;
         self.derivatives = derivatives;
         self.order_caps = order_caps;
+        self.drop_delivered_markets(cx);
         self.published_catalogs = self.catalogs.len();
         let selected = self.category;
         for category in self.categories() {
