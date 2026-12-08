@@ -1,5 +1,5 @@
 //! Writes the TEAL-406 burst corpus: full and revision-2 frames side by side.
-//! `cargo run --release -p safe-cex-engine --example scxf_delta_corpus -- <out.bin> <speed> [frames] [torture|small]`
+//! `cargo run --release --manifest-path sdk-rs/Cargo.toml -p safe-cex-engine --example scxf_delta_corpus -- <out.bin> <speed> [frames] [torture|small]`
 //! `hosts/scxf-native/js/delta-bench.mjs` and `examples/decode_bench.rs` read it.
 mod corpus;
 
