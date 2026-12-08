@@ -133,7 +133,7 @@ export function corpusFrames() {
 
 /**
  * What wire.mjs makes of each frame: `null` when `new Frame()` refuses it,
- * else `[kind, value | REFUSED]` for each native-store section present.
+ * else `[kind, value | REFUSED, revision]` for each native-store section present.
  */
 export const REFUSED = Symbol('refused');
 export function expectations(Frame, frames) {
@@ -145,10 +145,11 @@ export function expectations(Frame, frames) {
       return null;
     }
     return KINDS.filter((kind) => frame.sections.some((section) => section.kind === kind)).map((kind) => {
+      const { revision } = frame.sections.find((section) => section.kind === kind);
       try {
-        return [kind, frame.nativeStoreSection(kind)];
+        return [kind, frame.nativeStoreSection(kind), revision];
       } catch {
-        return [kind, REFUSED];
+        return [kind, REFUSED, revision];
       }
     });
   });

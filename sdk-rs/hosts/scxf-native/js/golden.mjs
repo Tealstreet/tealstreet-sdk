@@ -3,15 +3,12 @@
 //
 // Layout (little endian): u32 frame count; per frame u32 length and bytes; then
 // per frame u8 1 when `new Frame()` accepts it, then u8 section count and per
-// section u16 kind, u8 status (2 decoded, 3 refused: Status), u32 + JSON, u32 + patches.
+// section u16 kind, u8 status (2 decoded, 3 left to the JS reader: Status), u32 +
+// JSON (UTF-8), u32 + patches. Revision-0 (UTF-16) sections are left to the reader.
 import { corpusFrames, expectations, REFUSED } from './corpus.mjs';
 import { toNativeText } from './reference.mjs';
 
-const ascii = (text) => Uint8Array.from(text, (c) => {
-  const code = c.charCodeAt(0);
-  if (code > 0x7f) throw Error('reference text must be ASCII');
-  return code;
-});
+const utf8 = new TextEncoder();
 
 export function goldenBytes(Frame) {
   const frames = corpusFrames();
@@ -29,9 +26,9 @@ export function goldenBytes(Frame) {
     u8(sections ? 1 : 0);
     if (!sections) continue;
     u8(sections.length);
-    for (const [kind, value] of sections) {
+    for (const [kind, value, revision] of sections) {
       u16(kind);
-      if (value === REFUSED) {
+      if (value === REFUSED || revision !== 1) {
         u8(3);
         blob(new Uint8Array(0));
         blob(new Uint8Array(0));
@@ -39,8 +36,8 @@ export function goldenBytes(Frame) {
       }
       const { json, patches } = toNativeText(value);
       u8(2);
-      blob(ascii(json));
-      blob(ascii(patches));
+      blob(utf8.encode(json));
+      blob(utf8.encode(patches));
     }
   }
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));

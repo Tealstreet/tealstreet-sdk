@@ -6,7 +6,7 @@ managed orders) into JSON text, for app hosts whose JSON parser is native.
 `engine/src/store_frame_wire.rs` encodes these sections, and
 `engine/tests/store_frame_json.rs` round-trips it through this crate. The engine's
 frame-fed ingest (`engine/src/ingest.rs`) skips them, so nothing else in Rust reads
-them. The only dependency is `ryu-js`: tealstreet-mobile's `yarn sync` carries
+them. It has no dependencies: tealstreet-mobile's `yarn sync` carries
 this crate's sources from the pinned tealstreet-next commit, beside `wire.mjs`,
 without the engine.
 
@@ -24,8 +24,11 @@ interpreted tagged-value reader in `hosts/wasm/js/wire.mjs`
   the reader's own.
 - **JSON plus patches.** `undefined`, `NaN` and the infinities are written as
   `null` and listed in a patch array `[[code, ...path], ...]`. `-0` is kept as
-  `-0`. The text is ASCII: every other code unit is a `\u` escape, so lone
-  surrogates survive.
+  `-0`; other numbers use Rust's shortest round-trip `{:e}`, which `JSON.parse`
+  reads back to the same double. Text is the section's validated UTF-8, with one
+  leading byte order mark dropped per string, as `TextDecoder` does.
+- **Revision 1 only.** `store_frame_wire` writes UTF-8 text (revision 1). The
+  legacy UTF-16 revision 0 comes back as `Status::Error`, for wire.mjs to read.
 - **No cache.** Each decode returns fresh text. The hosted server already omits
   an unchanged derived section (`hosts/store-frames`).
 - **C ABI** in `include/scxf_native.h`. A `Session` is not thread-safe.

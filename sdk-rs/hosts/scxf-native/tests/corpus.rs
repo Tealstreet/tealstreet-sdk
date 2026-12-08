@@ -72,5 +72,5 @@ fn native_output_matches_the_js_reader_on_the_corpus() {
         }
     }
     assert_eq!(cursor.at, bytes.len());
-    assert!(decoded > 60, "the corpus decodes {decoded} sections");
+    assert!(decoded > 40, "the corpus decodes {decoded} sections");
 }

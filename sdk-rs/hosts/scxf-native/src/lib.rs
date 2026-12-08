@@ -1,7 +1,7 @@
 //! Decodes the native UI sections `safe_cex_engine::store_frame_wire` encodes
 //! (26..=33) into JSON text, for app hosts whose JSON parser is native (Hermes
 //! `JSON.parse`, JSI `Value::createFromJsonUtf8`). The engine's frame ingest skips
-//! these sections. This crate depends on nothing but `ryu-js`, so tealstreet-mobile's
+//! these sections. This crate has no dependencies, so tealstreet-mobile's
 //! `yarn sync` carries its sources without the engine; engine/tests/store_frame_json.rs
 //! round-trips the engine's encoder through it.
 
@@ -15,14 +15,21 @@
 //! JSON cannot carry `undefined`, `NaN` or the infinities. Each is written as
 //! `null` and listed in the section's patch text, `[[code, ...path], ...]`, with
 //! [`PATCH_UNDEFINED`]..[`PATCH_NEG_INFINITY`] codes. Negative zero is written
-//! as `-0`, which `JSON.parse` keeps. Every code unit outside printable ASCII is
-//! escaped, so the JSON text is ASCII and a lone surrogate survives.
+//! as `-0`, which `JSON.parse` keeps; other numbers use Rust's shortest
+//! round-trip `{:e}` form, which `JSON.parse` reads back to the same double.
+//! Text is the section's validated UTF-8, passed through (one leading byte order
+//! mark dropped per string, as `TextDecoder` does).
+//!
+//! Only revision 1 (UTF-8 text, what `store_frame_wire` writes) is decoded. The
+//! legacy UTF-16 revision 0 comes back as [`Status::Error`], so the JS reader
+//! reads it.
 //!
 //! There is no cache of earlier payloads: the hosted server appends a derived
 //! section only when it differs from the last one sent (hosts/store-frames), and
 //! a fresh value per frame keeps callers' object identities those of wire.mjs.
 
 use std::collections::HashSet;
+use std::io::Write;
 
 /// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
 pub const FIRST_KIND: u16 = 26;
@@ -207,13 +214,11 @@ enum Step {
 
 #[derive(Default)]
 struct Scratch {
-    /// Code units of the keys of every object being read, innermost last.
-    keys: Vec<u16>,
-    units: Vec<u16>,
+    /// UTF-8 bytes of the keys of every object being read, innermost last.
+    keys: Vec<u8>,
     path: Vec<Step>,
     /// `,[code,...path]` per special value; the leading comma is dropped.
     patches: Vec<u8>,
-    number: ryu_js::Buffer,
 }
 
 fn decode_section(
@@ -226,7 +231,7 @@ fn decode_section(
     scratch.path.clear();
     scratch.patches.clear();
     let limit = section.offset + section.length;
-    if section.length < 4 {
+    if section.length < 4 || section.revision != 1 {
         return Err(Refused);
     }
     // Alignment is of absolute offsets, as in the JS reader.
@@ -238,7 +243,6 @@ fn decode_section(
         bytes: frame,
         at: section.offset + 4,
         end,
-        utf8: section.revision == 1,
         out,
         scratch,
     };
@@ -249,17 +253,10 @@ fn decode_section(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Units {
-    Keys,
-    Value,
-}
-
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     end: usize,
-    utf8: bool,
     out: &'a mut Vec<u8>,
     scratch: &'a mut Scratch,
 }
@@ -279,34 +276,24 @@ impl Reader<'_> {
         Ok(u32_at(self.bytes, at))
     }
 
-    /// Appends one text's code units, decoded as the JS reader decodes it.
-    fn text_into(&mut self, units: Units) -> Result<(), Refused> {
+    /// One text as the JS reader's fatal UTF-8 `TextDecoder` reads it: the byte
+    /// range, inside `bytes`, that `JSON.parse` must see. Rust's UTF-8 validity
+    /// rules are the WHATWG decoder's.
+    fn text(&mut self) -> Result<(usize, usize), Refused> {
         let n = u64::from(self.count()?);
-        let utf8 = self.utf8;
-        let start = self.take(if utf8 { n } else { n * 2 })?;
+        let start = self.take(n)?;
         let bytes = &self.bytes[start..self.at];
-        let target = match units {
-            Units::Keys => &mut self.scratch.keys,
-            Units::Value => &mut self.scratch.units,
-        };
-        if !utf8 {
-            target.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| u16::from_le_bytes(*pair)),
-            );
-        } else if bytes.is_ascii() {
-            target.extend(bytes.iter().map(|&byte| u16::from(byte)));
-        } else {
-            // A fatal TextDecoder: Rust's UTF-8 validity rules are WHATWG's.
-            let text = std::str::from_utf8(bytes).map_err(|_| Refused)?;
-            // TextDecoder strips one leading byte order mark from each decode.
-            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            target.extend(text.encode_utf16());
+        if bytes.is_ascii() {
+            return Ok((start, self.at));
         }
-        Ok(())
+        std::str::from_utf8(bytes).map_err(|_| Refused)?;
+        // TextDecoder drops one leading byte order mark from each decode.
+        let skip = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+            3
+        } else {
+            0
+        };
+        Ok((start + skip, self.at))
     }
 
     fn patch(&mut self, code: u8) {
@@ -346,9 +333,8 @@ impl Reader<'_> {
                 self.number(f64::from_le_bytes(raw));
             }
             5 => {
-                self.scratch.units.clear();
-                self.text_into(Units::Value)?;
-                json_string(self.out, &self.scratch.units);
+                let (start, end) = self.text()?;
+                json_string(self.out, &self.bytes[start..end]);
             }
             6 => {
                 let n = self.count()?;
@@ -381,11 +367,12 @@ impl Reader<'_> {
     fn object(&mut self, n: u32, depth: u32) -> Result<(), Refused> {
         let base = self.scratch.keys.len();
         let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n as usize);
-        let mut seen: Option<HashSet<Vec<u16>>> = None;
+        let mut seen: Option<HashSet<Vec<u8>>> = None;
         self.out.push(b'{');
         for index in 0..n {
             let start = self.scratch.keys.len();
-            self.text_into(Units::Keys)?;
+            let (from, to) = self.text()?;
+            self.scratch.keys.extend_from_slice(&self.bytes[from..to]);
             let (Ok(start32), Ok(len32)) = (
                 u32::try_from(start),
                 u32::try_from(self.scratch.keys.len() - start),
@@ -401,7 +388,7 @@ impl Reader<'_> {
                         .iter()
                         .any(|&(s, l)| &keys[s as usize..(s + l) as usize] == key);
                     if spans.len() + 1 > LINEAR_KEY_SCAN {
-                        let mut set: HashSet<Vec<u16>> = spans
+                        let mut set: HashSet<Vec<u8>> = spans
                             .iter()
                             .map(|&(s, l)| keys[s as usize..(s + l) as usize].to_vec())
                             .collect();
@@ -450,31 +437,30 @@ impl Reader<'_> {
                 b"0"
             });
         } else {
-            // JS Number#toString digits, which JSON.parse reads back exactly.
-            let text = self.scratch.number.format_finite(value);
-            self.out.extend_from_slice(text.as_bytes());
+            // Shortest round-trip digits; JSON.parse reads them back exactly.
+            write!(self.out, "{value:e}").expect("writing to a Vec");
         }
     }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// A JSON string of UTF-16 code units, escaping every unit outside printable ASCII.
-fn json_string(out: &mut Vec<u8>, units: &[u16]) {
+/// A JSON string of validated UTF-8, escaping quotes, backslashes and control bytes.
+fn json_string(out: &mut Vec<u8>, text: &[u8]) {
     out.push(b'"');
-    for &unit in units {
-        match unit {
-            0x22 => out.extend_from_slice(b"\\\""),
-            0x5c => out.extend_from_slice(b"\\\\"),
-            0x20..=0x7e => out.push(unit as u8),
-            _ => out.extend_from_slice(&[
+    for &byte in text {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0..0x20 => out.extend_from_slice(&[
                 b'\\',
                 b'u',
-                HEX[usize::from(unit >> 12)],
-                HEX[usize::from((unit >> 8) & 0xf)],
-                HEX[usize::from((unit >> 4) & 0xf)],
-                HEX[usize::from(unit & 0xf)],
+                b'0',
+                b'0',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 0xf)],
             ]),
+            _ => out.push(byte),
         }
     }
     out.push(b'"');
@@ -592,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_one_reads_utf8_and_strips_one_byte_order_mark() {
+    fn utf8_text_passes_through_without_one_byte_order_mark() {
         let mut body = vec![5, 9, 0, 0, 0, 0xef, 0xbb, 0xbf];
         body.extend_from_slice("caf\u{e9}\"".as_bytes());
         let mut session = Session::new();
@@ -600,20 +586,36 @@ mod tests {
             .decode(&frame(&[(27, 1, value(&body))]))
             .unwrap()
             .to_vec();
-        assert_eq!(text(&session, &results[0]).0, "\"caf\\u00e9\\\"\"");
+        assert_eq!(text(&session, &results[0]).0, "\"caf\u{e9}\\\"\"");
     }
 
     #[test]
-    fn revision_selects_the_text_encoding() {
+    fn numbers_read_back_exactly() {
+        let mut session = Session::new();
+        for (number, written) in [
+            (1.5e21, "1.5e21"),
+            (5e-324, "5e-324"),
+            (3.0, "3e0"),
+            (-0.25, "-2.5e-1"),
+        ] {
+            let mut body = vec![4];
+            body.extend_from_slice(&f64::to_le_bytes(number));
+            let results = session
+                .decode(&frame(&[(31, 1, value(&body))]))
+                .unwrap()
+                .to_vec();
+            let (json, _) = text(&session, &results[0]);
+            assert_eq!(json, written);
+            assert_eq!(json.parse::<f64>().unwrap().to_bits(), number.to_bits());
+        }
+    }
+
+    #[test]
+    fn legacy_revision_zero_is_left_to_the_js_reader() {
         let mut session = Session::new();
         let payload = value(&[5, 1, 0, 0, 0, b'a', 0]);
         assert_eq!(
-            session.decode(&frame(&[(26, 0, payload.clone())])).unwrap()[0].status,
-            Status::Decoded as u8,
-        );
-        // Revision one reads the same bytes as UTF-8 and leaves one byte over.
-        assert_eq!(
-            session.decode(&frame(&[(26, 1, payload)])).unwrap()[0].status,
+            session.decode(&frame(&[(26, 0, payload)])).unwrap()[0].status,
             Status::Error as u8,
         );
     }

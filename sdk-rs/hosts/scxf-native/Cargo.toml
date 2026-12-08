@@ -9,9 +9,7 @@ description = "Decodes SCXF native UI sections to JSON text, with a C ABI for ap
 # The mobile binding links the static library; the cdylib serves wasm benchmarks.
 crate-type = ["rlib", "staticlib", "cdylib"]
 
-[dependencies]
-# Nothing else: tealstreet-mobile's yarn sync carries this crate on its own.
-ryu-js.workspace = true
+# No dependencies: tealstreet-mobile's yarn sync carries this crate on its own.
 
 [lints]
 workspace = true

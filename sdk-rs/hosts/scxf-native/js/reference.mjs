@@ -1,4 +1,4 @@
-// The native decoder's output format, written from a value the JS reader decoded,
+// The native decoder's output format (revision-1 sections), written from a value the JS reader decoded,
 // plus the host side that turns that output back into the value. The corpus test
 // checks the Rust decoder against `toNativeText`, and `fromNativeText` against the
 // JS reader, so the two halves together prove the native path equals wire.mjs.
@@ -7,18 +7,21 @@ export const PATCH = { UNDEFINED: 0, NAN: 1, INFINITY: 2, NEG_INFINITY: 3 };
 
 const hex = (unit) => `\\u${unit.toString(16).padStart(4, '0')}`;
 
-/** A JSON string escaping every code unit outside printable ASCII, as the Rust writer does. */
+/** A JSON string escaping quotes, backslashes and control characters, as the Rust writer does. */
 export function jsonString(text) {
   let out = '"';
   for (let i = 0; i < text.length; i++) {
     const unit = text.charCodeAt(i);
     if (unit === 0x22) out += '\\"';
     else if (unit === 0x5c) out += '\\\\';
-    else if (unit >= 0x20 && unit <= 0x7e) out += text[i];
-    else out += hex(unit);
+    else if (unit < 0x20) out += hex(unit);
+    else out += text[i];
   }
   return `${out}"`;
 }
+
+/** Rust's `{:e}`: shortest round-trip digits in exponent form (`1.5e21`, `3e0`). */
+export const numberText = (n) => (Object.is(n, -0) ? '-0' : n === 0 ? '0' : n.toExponential().replace('e+', 'e'));
 
 /** `{ json, patches }` for a decoded native-store value; patches is '' when none. */
 export function toNativeText(value) {
@@ -42,7 +45,7 @@ export function toNativeText(value) {
         patch(v > 0 ? PATCH.INFINITY : PATCH.NEG_INFINITY);
         return 'null';
       }
-      return Object.is(v, -0) ? '-0' : String(v);
+      return numberText(v);
     }
     if (typeof v === 'string') return jsonString(v);
     if (Array.isArray(v)) {
