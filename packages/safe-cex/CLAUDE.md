@@ -2695,8 +2695,9 @@ CandleCache normalizes seconds/milliseconds before checking order, aligns both
 inclusive endpoints and caps future bars against the request's captured `nowMs`.
 Non-finite, negative, inverted or exhausted windows return `[]` before persistent
 hydration or exchange I/O (DS4); a single missing candle with equal bounds remains
-valid. Rust `fetchOHLCV` also skips invalid supplied bounds/limits before waiting
-for markets. A candle command's exact local queue-capacity refusal (EYB) follows
+valid. Rust `fetchOHLCV` also skips negative, inverted or out-of-range supplied
+bounds/limits before waiting for markets; NaN/Infinity is skipped only once the
+record is known, and stays a refusal where it sets `finiteCommandNumbers`. A candle command's exact local queue-capacity refusal (EYB) follows
 the existing rate-limited candle warning path while retaining its rejection for
 the chart's retry/backoff; unrelated internal failures and writes still report.
 
