@@ -7,6 +7,33 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-08 — Hyperliquid on-demand amend quotes (EWR/F3N)
+
+PR #4151 source `c6cf9fd01e050ee741f93e0782c8bec619bd8e36`, measured by
+[Rust SDK run 48029447552](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48029447552).
+The sealed family source is the PR test merge
+`5b30628a47f4cf5be5bf6b924d8fa13bb8cbc712`, whose tree is identical to that PR head.
+The family artifact validates against the measured inputs and run. Both combined
+consumer jobs passed 52 capability tests before failing the prior byte ceiling;
+their matching web/Node sizes and hashes below come from their budget logs.
+The failed jobs did not upload a combined package. These are CI measurements,
+not a combined artifact seal.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hyperliquid | 2604676 | 2610176 | 2615296 | **2615296** (+5120) | 10620 |
+| combined | 19161304 | 19158016 | 19172352 | **19172352** (+14336) | 11048 |
+
+- Hyperliquid web/Node SHA256: `8699e091854b5a87a700e970711035b914038fc92a8ed4c9f0114b6bde5c5d26`.
+- Combined web/Node SHA256: `be7abebb2d5fe840a535d5c60658c1cbe938de6c35d48cfd3091b61b33571888`.
+
+The unchanged planWasmCaps/serializeWasmCaps functions calculate both floors
+from these measurements with the existing 10 KiB reserve. The new per-amend
+quote acquisition and owner/deadline controls account for the growth. No other
+family floor, optimizer, profile, construction policy or safety check changes.
+Fresh-head combined consumers must execute successfully, and both independent
+order-path CLEARs must explicitly cover this growth.
+
 ## 2026-12-07 — BingX indexed supersession queries
 
 Source `d8a96131ead0bce6f91eda6b27f2698e68bbc46d`, tree `bbf2d9612c99b5986018f023333d340f64236238`, includes master

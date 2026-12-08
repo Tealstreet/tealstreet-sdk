@@ -10,6 +10,63 @@ use support::*;
 
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 
+#[test]
+fn a_frame_fed_limit_amend_gets_a_quote_without_a_ui_book() {
+    let (mut source, socket) = ready("disabled");
+    message(
+        &mut source,
+        socket,
+        1500.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Alo"},"status":"open"}]}"#,
+    );
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut page, _) = page_engine();
+    page.apply_frame(1500., &frame, true).unwrap();
+    page.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(85.),
+            amount: None,
+        }),
+    );
+    for expected in ["orderStatus", "l2Book"] {
+        let actions = prepared_now(&mut page);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "{actions:?}");
+        assert_eq!(kind(reads[0]), expected);
+        match expected {
+            "orderStatus" => answer_order_status(&mut page, reads[0]),
+            _ => reply(
+                &mut page,
+                reads[0],
+                200,
+                r#"{"coin":"BTC","time":2000,"levels":[[{"px":"99","sz":"1"}],[{"px":"101","sz":"1"}]]}"#,
+            ),
+        }
+    }
+    let actions = prepared_now(&mut page);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+            .count(),
+        1
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::WsConnect { .. }))
+    );
+}
+
 fn page_engine() -> (Engine<Hyperliquid>, Vec<String>) {
     page_engine_for(Some(ACCOUNT.into()))
 }
