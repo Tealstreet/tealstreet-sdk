@@ -4226,6 +4226,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-scxf-native"
+version = "0.1.0"
+dependencies = [
+ "ryu-js",
+]
+
+[[package]]
 name = "safe-cex-store-frames"
 version = "0.1.0"
 dependencies = [
