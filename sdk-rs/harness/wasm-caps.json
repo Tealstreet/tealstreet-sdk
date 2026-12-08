@@ -17,9 +17,9 @@
     "cryptocom": 2061312,
     "grvt": 2381824,
     "hyperliquid": 2615296,
-    "kraken": 2538496,
+    "kraken": 2537472,
     "kucoin": 2131968,
-    "kucoinspot": 2849792,
+    "kucoinspot": 2848768,
     "lighter": 2545664,
     "mexc": 2213888,
     "okx": 2380800,
@@ -28,7 +28,7 @@
     "phemex": 2404352,
     "polymarket": 1886208,
     "txflow": 2401280,
-    "weex": 2283520,
-    "woo": 3119104
+    "weex": 2282496,
+    "woo": 3118080
   }
 }
