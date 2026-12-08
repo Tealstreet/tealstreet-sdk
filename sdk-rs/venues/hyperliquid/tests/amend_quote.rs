@@ -115,6 +115,95 @@ fn failed_or_unusable_quote_reads_remain_not_sent_without_unknown_telemetry() {
 }
 
 #[test]
+fn repeated_quote_refusals_do_not_fence_a_later_edit_but_a_possible_write_does() {
+    let mut e = begin(false);
+    for command in 7..17 {
+        if command != 7 {
+            e.handle_command(
+                2000. + f64::from(command),
+                Command::AmendOrder {
+                    command,
+                    id: "9".into(),
+                    price: Some(45.),
+                    amount: None,
+                },
+                Some(20_000),
+            )
+            .unwrap();
+        }
+        let (request, issued) = quote_read(&mut e);
+        assert!(
+            !issued
+                .iter()
+                .any(|action| matches!(action, Action::Notice(Notice::CommandFailed { .. }))),
+            "a prior NotSent must not fence the next edit: {issued:?}"
+        );
+        reply(&mut e, &request, 503, "unavailable");
+        let actions = prepared_now(&mut e);
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: id, error })
+                    if *id == command && error.outcome == Some(Outcome::NotSent)
+                        && error.message.contains("fresh opposing quote")
+            )),
+            "{actions:?}"
+        );
+        assert!(safe_cex_engine::test_support::outcome_unknown_events(&actions).is_empty());
+    }
+    e.handle_command(
+        2100.,
+        Command::AmendOrder {
+            command: 17,
+            id: "9".into(),
+            price: Some(45.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let (request, _) = quote_read(&mut e);
+    reply(&mut e, &request, 200, &quote_body("BTC", 2100., 51.));
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2434.);
+    let write = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/exchange") => Some(request),
+            _ => None,
+        })
+        .expect("a fresh quote permits the edit after ten NotSent refusals");
+    reply(&mut e, write, 503, "unavailable");
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 17, error })
+                if error.outcome == Some(Outcome::Unknown)
+        )),
+        "a possible send retains Unknown: {actions:?}"
+    );
+    e.handle_command(
+        2500.,
+        Command::AmendOrder {
+            command: 18,
+            id: "9".into(),
+            price: Some(46.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 18, error })
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message.contains("An earlier order hasn’t been confirmed")
+        )),
+        "a genuine Unknown must still fence a later edit: {actions:?}"
+    );
+}
+
+#[test]
 fn missing_quote_waits_only_within_the_original_amend_and_caller_bounds() {
     for wait in [1000, 20_000] {
         let (mut e, _) = setup(false, None, wait);

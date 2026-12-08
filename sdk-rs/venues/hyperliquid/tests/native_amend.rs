@@ -88,6 +88,23 @@ fn order_status_read(actions: &[Action]) -> Option<HttpRequest> {
 fn unknown_event(actions: &[Action]) -> bool {
     !safe_cex_engine::test_support::outcome_unknown_events(actions).is_empty()
 }
+fn assert_next_edit_is_not_fenced(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId) {
+    let at = safe_cex_engine::test_support::dispatch_now(e) + 1.;
+    quote(e, socket, "BTC", at, 99., 101.);
+    e.handle_command(
+        at,
+        Command::AmendOrder {
+            command: 8,
+            id: "9".into(),
+            price: Some(85.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let request = write(e);
+    assert_eq!(body(&request)["action"]["type"], "batchModify");
+}
 // Follow only emitted readiness/pacing timers, never the live 20-second call timeout.
 fn fire_timers(e: &mut Engine<Hyperliquid>) -> Vec<Action> {
     let actions = e.drain_plain().collect();
@@ -1941,6 +1958,7 @@ fn a_quote_that_crosses_or_expires_during_sizing_refuses_before_the_modify() {
             "{error:?}"
         );
         assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
     }
 }
 
@@ -2013,6 +2031,7 @@ fn a_quote_that_crosses_or_expires_after_signing_vetoes_the_final_claim() {
             "{error:?}"
         );
         assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
     }
 }
 
