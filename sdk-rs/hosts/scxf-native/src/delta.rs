@@ -182,11 +182,11 @@ fn js_positions(keys: &[&[u8]]) -> Vec<usize> {
     positions
 }
 
-/// A container's children as written: `(key, value bytes)`. Keys are a
-/// record's keys or a keyed row's `id`; index arrays have none.
 /// A child's key and its bytes as written.
 type Child<'a> = (&'a [u8], &'a [u8]);
 
+/// A container's children as written: a record's `(key, value bytes)`, an
+/// array's `(empty, value bytes)`.
 fn children(old: &[u8], shape: u8) -> Result<Vec<Child<'_>>, Refused> {
     let mut at = 0;
     let tag = take(old, &mut at, 1)?[0];
@@ -203,13 +203,7 @@ fn children(old: &[u8], shape: u8) -> Result<Vec<Child<'_>>, Refused> {
         };
         let start = at;
         skip(old, &mut at, 1)?;
-        let value = &old[start..at];
-        let key = if shape == 1 {
-            row_id(value).ok_or(Refused)?
-        } else {
-            key
-        };
-        out.push((key, value));
+        out.push((key, &old[start..at]));
     }
     Ok(out)
 }
@@ -258,33 +252,30 @@ fn apply(
         return Err(Refused);
     }
     let old = children(old, shape)?;
-    // An old child by its position: JS property order for a record.
-    let mut by_position: Vec<usize> = (0..old.len()).collect();
-    if shape == 0 {
+    // An old child by its position: JS property order for a record, which moves
+    // only canonical array-index keys.
+    let by_position: Option<Vec<usize>> = (shape == 0
+        && old
+            .iter()
+            .any(|(key, _)| key.first().is_some_and(u8::is_ascii_digit)))
+    .then(|| {
         let keys: Vec<&[u8]> = old.iter().map(|(key, _)| *key).collect();
+        let mut by_position = vec![0; old.len()];
         for (at, position) in js_positions(&keys).into_iter().enumerate() {
             by_position[position] = at;
         }
-    }
-    let old_keys: HashMap<&[u8], usize> = if shape == 2 {
-        HashMap::new()
-    } else {
-        let keys: HashMap<&[u8], usize> = old
-            .iter()
-            .enumerate()
-            .map(|(at, (key, _))| (*key, at))
-            .collect();
-        if keys.len() != old.len() {
-            return Err(Refused);
-        }
-        keys
+        by_position
+    });
+    let old_at = |position: usize| match &by_position {
+        Some(by_position) => by_position.get(position).copied().ok_or(Refused),
+        None => (position < old.len()).then_some(position).ok_or(Refused),
     };
-    let old_at = |position: usize| by_position.get(position).copied().ok_or(Refused);
     // What each old child becomes, and the added children in entry order.
     let mut replaced: Vec<Option<usize>> = vec![None; old.len()];
     let mut entries: Vec<Entry> = Vec::new();
     let mut added: Vec<(usize, &[u8])> = Vec::new();
-    let mut added_keys: HashMap<&[u8], ()> = HashMap::new();
+    // Keys taken, built on the first addition: old keys (or row ids) and added ones.
+    let mut taken: Option<HashMap<&[u8], ()>> = None;
     for _ in 0..varint(patch, at)? {
         let reference = varint(patch, at)?;
         if reference & 1 == 0 {
@@ -295,18 +286,22 @@ fn apply(
             let entry = if patch.get(*at) == Some(&PATCH) {
                 let mut rebuilt = Vec::new();
                 apply(old[child].1, patch, at, &mut rebuilt, depth + 1)?;
-                if shape == 1 && row_id(&rebuilt) != Some(old[child].0) {
-                    return Err(Refused);
-                }
                 Entry::Rebuilt(rebuilt)
             } else {
                 let start = *at;
                 skip(patch, at, depth + 1)?;
-                if shape == 1 && row_id(&patch[start..*at]) != Some(old[child].0) {
-                    return Err(Refused);
-                }
                 Entry::Plain(start, *at)
             };
+            // A keyed row stays under its own id.
+            if shape == 1 {
+                let new = match &entry {
+                    Entry::Plain(from, to) => &patch[*from..*to],
+                    Entry::Rebuilt(bytes) => bytes.as_slice(),
+                };
+                if row_id(new).is_none() || row_id(new) != row_id(old[child].1) {
+                    return Err(Refused);
+                }
+            }
             replaced[child] = Some(entries.len());
             entries.push(entry);
         } else {
@@ -325,7 +320,24 @@ fn apply(
             } else {
                 key
             };
-            if old_keys.contains_key(key) || added_keys.insert(key, ()).is_some() {
+            let taken = match &mut taken {
+                Some(taken) => taken,
+                None => {
+                    let mut keys = HashMap::with_capacity(old.len() + 1);
+                    for (key, value) in &old {
+                        let key = if shape == 1 {
+                            row_id(value).ok_or(Refused)?
+                        } else {
+                            key
+                        };
+                        if keys.insert(key, ()).is_some() {
+                            return Err(Refused);
+                        }
+                    }
+                    taken.insert(keys)
+                }
+            };
+            if taken.insert(key, ()).is_some() {
                 return Err(Refused);
             }
             added.push((entries.len(), key));

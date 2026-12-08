@@ -557,6 +557,12 @@ pub unsafe extern "C" fn scxf_session_decode(
     }
 }
 
+/// Forgets every held section, as a client does on a snapshot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scxf_session_reset(session: *mut Session) {
+    unsafe { &mut *session }.reset();
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scxf_session_results(session: *const Session) -> *const SectionResult {
     unsafe { &*session }.results.as_ptr()

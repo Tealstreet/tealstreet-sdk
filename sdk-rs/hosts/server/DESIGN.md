@@ -814,6 +814,29 @@ through again. Before the snapshot nothing publishes. Resumed sockets and
 re-snapshots follow the interval's rules. An older server ignores the init field
 and logs the live op as an ignored account op, so clients need no capability gate.
 
+### Connection-local native section patches
+
+`init.d.scxfSectionDeltas` is optional (TEAL-406). A number of 2 or more asks
+for the native UI sections (26 to 33: socket health, chasers, TWAPs, orders risk,
+displayed positions and margin, balance info, managed orders) as revision-2
+patches; absent, or any other value, keeps whole revision-1 sections, so old
+clients are unchanged. It is never an engine option or account identity and is
+fixed for the connection (a re-init that carries it applies to its own pump).
+
+Each connection's pump keeps the revision-1 bytes it last sent per section and
+writes the next one as a keyed patch against them (`store_frame_wire::delta`):
+rows added, changed or removed by `id` (or record key, or index), down to the
+changed fields, at the existing flush cadence with nothing dropped or delayed. A
+patch carries `base`, the version it applies to. A whole section (`base` 0) goes
+first, at least every 10 s of frame time, when the clock steps back and whenever a
+patch would not be smaller. Every re-snapshot is a new pump, so it starts whole.
+
+A client must read every frame of the stream in order through one state
+(`NativeSectionState` in `wire.mjs`, or one `hosts/scxf-native` session). A patch
+whose base it does not hold throws; the client asks for a snapshot through the
+existing `fetchAndSetPrivateSnapshot` recovery, as for a sequence gap. The other
+sections (ORDERS, POSITIONS, tickers, books) are unchanged by this option.
+
 ### Server to client
 
 | `t` | `d` | When |

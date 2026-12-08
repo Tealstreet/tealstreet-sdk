@@ -339,85 +339,100 @@ class NativePatchReader extends NativeReader {
     this.at += 2;
     if (shape > 2) throw patchError();
     // Old children by position: JS property order for a record, which is how it is held.
+    const record = shape === 0;
     let keys;
-    if (shape === 0) {
+    if (record) {
       if (!old || typeof old !== 'object' || Array.isArray(old)) throw patchError();
       keys = Object.keys(old);
     } else if (!Array.isArray(old)) throw patchError();
-    const size = shape === 0 ? keys.length : old.length;
-    const oldChild = (position) => (shape === 0 ? old[keys[position]] : old[position]);
-    // replaced[position] is an entry index; entries hold new values.
-    const replaced = new Array(size);
-    const entries = [];
-    const added = [];
+    const size = record ? keys.length : old.length;
+    // values[position]: KEEP, DELETED or the child's new value. Hermes pays per
+    // allocation, so there is one array here and the output, nothing per child.
+    const values = new Array(size).fill(KEEP);
+    let added;
     let addedKeys;
-    for (let n = this.varint(); n > 0; n--) {
+    let entries = 0;
+    for (let n = this.varint(); n > 0; n--, entries++) {
       const reference = this.varint();
       if (reference % 2 === 0) {
         const position = reference / 2;
-        if (position >= size || replaced[position] !== undefined) throw patchError();
-        const value = this.update(oldChild(position), depth + 1);
-        if (shape === 1 && !sameRowId(value, old[position].id)) throw patchError();
-        replaced[position] = entries.length;
-        entries.push(value);
+        if (position >= size || values[position] !== KEEP) throw patchError();
+        const child = record ? old[keys[position]] : old[position];
+        const value = this.bytes[this.at] === 8 ? this.patch(child, depth + 1) : this.value(depth + 1);
+        if (shape === 1 && !sameRowId(value, child?.id)) throw patchError();
+        values[position] = value;
       } else {
         if (shape === 2 || (shape === 1 && reference !== 1)) throw patchError();
-        const key = shape === 0 ? this.key((reference - 1) / 2) : undefined;
+        const key = record ? this.key((reference - 1) / 2) : undefined;
         if (this.bytes[this.at] === 8) throw patchError();
         const value = this.value(depth + 1);
-        const id = shape === 0 ? key : value?.id;
+        const id = record ? key : value?.id;
         if (shape === 1 && !sameRowId(value, id)) throw patchError();
-        addedKeys ??= new Set(shape === 0 ? keys : old.map((row) => row?.id));
+        addedKeys ??= new Set(record ? keys : old.map((row) => row?.id));
         if (addedKeys.has(id)) throw patchError();
         addedKeys.add(id);
-        added.push([entries.length, key]);
-        entries.push(value);
+        // [entry index, key, value] triples, flat.
+        (added ??= []).push(entries, key, value);
       }
     }
-    const deleted = new Array(size);
     let deletions = 0;
     for (let n = this.varint(); n > 0; n--) {
       const position = this.varint();
-      if (shape === 2 || position >= size || deleted[position] || replaced[position] !== undefined) throw patchError();
-      deleted[position] = true;
+      if (shape === 2 || position >= size || values[position] !== KEEP) throw patchError();
+      values[position] = DELETED;
       deletions++;
     }
-    // Output children as [key, value].
-    const order = [];
-    const keep = (position) => order.push([keys?.[position], replaced[position] === undefined ? oldChild(position) : entries[replaced[position]]]);
+    const additions = added ? added.length / 3 : 0;
     const declared = this.varint();
+    const count = size - deletions + additions;
+    const out = record ? {} : new Array(count);
+    let next = 0;
     if (declared === 0) {
-      for (let position = 0; position < size; position++) if (!deleted[position]) keep(position);
-      for (const [entry, key] of added) order.push([key, entries[entry]]);
+      for (let position = 0; position < size; position++) {
+        const value = values[position];
+        if (value === DELETED) continue;
+        if (!record) out[next++] = value === KEEP ? old[position] : value;
+        else {
+          const key = keys[position];
+          if (key === '__proto__') putOwn(out, key, value === KEEP ? old[key] : value);
+          else out[key] = value === KEEP ? old[key] : value;
+        }
+      }
+      for (let i = 0; i < additions; i++) putChild(out, record, next++, added[i * 3 + 1], added[i * 3 + 2]);
     } else {
-      if (shape === 2 || declared - 1 !== size - deletions + added.length) throw patchError();
-      const seen = new Set();
-      for (let n = declared - 1; n > 0; n--) {
+      if (shape === 2 || declared - 1 !== count) throw patchError();
+      const seen = new Uint8Array(size + entries);
+      for (let n = count; n > 0; n--) {
         const reference = this.varint();
         if (reference % 2 === 0) {
           const position = reference / 2;
-          if (position >= size || deleted[position] || seen.has(position)) throw patchError();
-          seen.add(position);
-          keep(position);
+          if (position >= size || values[position] === DELETED || seen[position]) throw patchError();
+          seen[position] = 1;
+          const value = values[position];
+          const key = record ? keys[position] : undefined;
+          putChild(out, record, next++, key, value === KEEP ? (record ? old[key] : old[position]) : value);
         } else {
           const entry = (reference - 1) / 2;
-          const add = added.find(([index]) => index === entry);
-          if (!add || seen.has(-1 - entry)) throw patchError();
-          seen.add(-1 - entry);
-          order.push([add[1], entries[entry]]);
+          let at = -1;
+          for (let i = 0; i < additions; i++) if (added[i * 3] === entry) at = i;
+          if (at < 0 || seen[size + entry]) throw patchError();
+          seen[size + entry] = 1;
+          putChild(out, record, next++, added[at * 3 + 1], added[at * 3 + 2]);
         }
       }
     }
-    if (shape === 0) {
-      const out = {};
-      for (const [key, value] of order) putOwn(out, key, value);
-      return out;
-    }
-    const out = new Array(order.length);
-    for (let i = 0; i < order.length; i++) out[i] = order[i][1];
     return out;
   }
 }
+
+const KEEP = Symbol('keep');
+const DELETED = Symbol('deleted');
+/** One output child: a record's key, or an array's next slot. */
+const putChild = (out, record, index, key, value) => {
+  if (!record) out[index] = value;
+  else if (key === '__proto__') putOwn(out, key, value);
+  else out[key] = value;
+};
 
 /** A keyed row is a record whose own `id` is that text. */
 const sameRowId = (row, id) =>
