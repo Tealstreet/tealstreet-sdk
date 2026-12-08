@@ -475,15 +475,26 @@ mod tests {
         assert_eq!(sections.len(), 1);
         assert_eq!(u16::from_le_bytes([rewritten[18], rewritten[19]]), REVISION);
         assert!(deltas.rewrite(&empty(6.0)).is_none());
-        // A frame it cannot walk goes as it is and drops the baseline.
+        // A frame it cannot walk goes as it is and drops the baseline: the next
+        // section is whole (base 0, version 1) though a patch would be smaller.
+        let mut deltas = SectionDeltas::new();
+        let mut frame = empty(5.0);
+        let rows = json!([{"id": "a", "symbol": "a long unchanged symbol name", "n": 1}]);
+        append(&mut frame, Section::ActiveChasers, &encode(&rows));
+        deltas.rewrite(&frame).unwrap();
         let mut torn = frame.clone();
         torn.push(0);
         assert!(deltas.rewrite(&torn).is_none());
+        let word =
+            |frame: &[u8], at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
         let next = deltas.rewrite(&frame).unwrap();
         assert_eq!(
-            u32::from_le_bytes(next[28..32].try_into().unwrap()),
-            0,
-            "whole"
+            (word(&next, 28), word(&next, 32)),
+            (0, 1),
+            "whole, a new baseline"
         );
+        // Without the torn frame the same section is a patch of version 1.
+        let patched = deltas.rewrite(&frame).unwrap();
+        assert_eq!((word(&patched, 28), word(&patched, 32)), (1, 2));
     }
 }

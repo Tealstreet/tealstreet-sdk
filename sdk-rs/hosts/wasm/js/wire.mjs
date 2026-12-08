@@ -1155,10 +1155,6 @@ export class Frame {
   }
 }
 
-/**
- * Owned ticker columns and identities survive transferring source frames.
- * Read `state.columns.last[i]` for ticker row i.
- */
 /** Values equal by `Object.is` at the leaves, with the same own keys in the same order. */
 const sameNative = (a, b) => {
   if (Object.is(a, b)) return true;
@@ -1225,6 +1221,10 @@ export class NativeSectionState {
   }
 }
 
+/**
+ * Owned ticker columns and identities survive transferring source frames.
+ * Read `state.columns.last[i]` for ticker row i.
+ */
 export class TickerState {
   constructor() {
     this.count = 0;
