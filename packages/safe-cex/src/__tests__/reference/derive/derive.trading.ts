@@ -298,13 +298,15 @@ export class DeriveTrading {
       if (!market) throw new Error('Unknown Derive market');
       const instrument = this.cx.instrument(market.id);
       if (!instrument) throw new Error('Derive market signing data is missing');
-      const price = update.price ?? current.price;
-      checked(price, market.precision.price);
-      const total = update.amount ?? current.amount;
+      if (!market.active) throw new Error('Derive market is not active');
+      // Held to placement's rules: an off-step size is refused, not rounded.
+      const price = checked(update.price ?? current.price, market.precision.price);
+      const total = checked(update.amount ?? current.amount, market.precision.amount);
+      if (market.limits.amount.max > 0 && total > market.limits.amount.max)
+        throw new Error("Derive order size is outside the market's limits");
       const open = Number(adjust(total - current.filled, market.precision.amount));
       if (!(open > 0) || open < market.limits.amount.min)
         throw new Error("Derive amend leaves less than the market's minimum open");
-      checked(open, market.precision.amount);
       const index = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.index ?? 0;
       const params: OrderParams = {
         instrument_name: market.id,
@@ -327,15 +329,18 @@ export class DeriveTrading {
           body,
         ),
       );
-      this.removeOrder(current.id);
       if (replaced?.order?.order_id) {
+        this.removeOrder(current.id);
         this.applyOrder(replaced.order);
         return [replaced.order.order_id];
       }
-      if (replaced?.create_order_error)
+      if (replaced?.create_order_error) {
+        this.removeOrder(current.id);
         throw new Error(
           `Derive cancelled order ${current.id} but refused its replacement (${replaced.create_order_error.code}): ${replaced.create_order_error.message}`,
         );
+      }
+      // Neither field: the outcome is unknown, so the old row stays until a snapshot.
       throw new Error('Derive replace reply has no new order');
     });
 

@@ -370,14 +370,19 @@ impl Derive {
             .signing
             .get(&market.id)
             .ok_or("Derive market signing data is missing")?;
-        let price = price.unwrap_or(order.price);
-        checked(price, market.precision.price)?;
-        let total = amount.unwrap_or(order.amount);
+        if !market.active {
+            return Err("Derive market is not active".into());
+        }
+        // Held to placement's rules: an off-step size is refused, not rounded.
+        let price = checked(price.unwrap_or(order.price), market.precision.price)?;
+        let total = checked(amount.unwrap_or(order.amount), market.precision.amount)?;
+        if market.limits.amount.max > 0. && total > market.limits.amount.max {
+            return Err("Derive order size is outside the market's limits".into());
+        }
         let open = safe_cex_engine::num::adjust(total - order.filled, market.precision.amount);
         if open.is_nan() || open <= 0. || open < market.limits.amount.min {
             return Err("Derive amend leaves less than the market's minimum open".into());
         }
-        checked(open, market.precision.amount)?;
         let time_in_force = match order.time_in_force {
             Some(TimeInForce::PostOnly) => "post_only",
             _ => "gtc",
