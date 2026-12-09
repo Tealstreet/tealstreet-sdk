@@ -900,6 +900,28 @@ mod tests {
     }
 
     #[test]
+    fn an_index_patch_that_repeats_a_row_id_makes_the_next_addition_refuse() {
+        let mut session = Session::new();
+        let whole = array(&[row("a", 1.0), row("b", 2.0)]);
+        decode_one(&mut session, 2, revision2(0, 1, &whole)).unwrap();
+        // Add c: the rows are now known distinct.
+        let mut add_c = vec![8, 1, 1, 1];
+        add_c.extend_from_slice(&row("c", 3.0));
+        add_c.extend_from_slice(&[0, 0]);
+        decode_one(&mut session, 2, revision2(1, 2, &add_c)).unwrap();
+        // By index, row 1 becomes a second "a".
+        let mut index = vec![8, 2, 1, 1 << 1];
+        index.extend_from_slice(&row("a", 4.0));
+        index.extend_from_slice(&[0, 0]);
+        decode_one(&mut session, 2, revision2(2, 3, &index)).unwrap();
+        // Adding d now meets two rows with one id, which the reader refuses.
+        let mut add_d = vec![8, 1, 1, 1];
+        add_d.extend_from_slice(&row("d", 5.0));
+        add_d.extend_from_slice(&[0, 0]);
+        assert!(decode_one(&mut session, 2, revision2(3, 4, &add_d)).is_none());
+    }
+
+    #[test]
     fn an_added_key_whose_text_repeats_refuses() {
         let mut session = Session::new();
         let whole = record(&[("x", number(1.0))]);

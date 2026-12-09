@@ -161,7 +161,7 @@ struct Container<T> {
     /// Special values at or under this node.
     specials: u32,
     /// Children's keys (or row ids) are known distinct; additions and deletions
-    /// keep them so, as replacements keep their key.
+    /// keep them so, as keyed replacements keep their key. An index patch clears it.
     distinct: bool,
 }
 
@@ -697,6 +697,10 @@ fn container<T: Keyed>(
         None => (position < size).then_some(position).ok_or(Refused),
     };
     container.json.clear();
+    // An index patch may give a row another row's id: distinctness is unknown again.
+    if shape == 2 {
+        container.distinct = false;
+    }
     let mut touched = Marks::new(size);
     // Added children with their entry index, in entry order.
     let mut added: Vec<(usize, T)> = Vec::new();
