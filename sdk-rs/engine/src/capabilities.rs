@@ -2,8 +2,9 @@
 //! route their client surface from this record instead of venue names. Snapshot
 //! frames carry it (`section::CAPABILITIES`), so frame consumers learn it too.
 
+use crate::model::{OrderType, PlaceOrderOpts, TimeInForce};
 use crate::wire::{FrameWriter, section};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +30,11 @@ pub struct Capabilities {
     pub amend_with_symbol: bool,
     /// `FetchOrderBook` answers a REST snapshot.
     pub order_book_query: bool,
-    /// Option chains, greeks and IV-priced orders.
-    pub options: bool,
+    /// The option order shapes and reads this venue answers; `None` when it lists
+    /// no options. JSON keeps the `options` boolean beside the record (see
+    /// [`option_keys`]).
+    #[serde(flatten, serialize_with = "option_keys")]
+    pub options: Option<OptionCapabilities>,
     /// The quantity convention of every market's orders and positions.
     pub quantity_units: QuantityUnits,
     /// `FetchAccountTier` / `SetAccountTier` venue actions (Lighter).
@@ -69,6 +73,128 @@ pub struct Capabilities {
     /// The data source writes `ORDERS_READ` read covers, and a page lifts its
     /// uncertain fences on them alone (docs/plans/RUST_FRAME_FED_READ_COVER.md §9).
     pub order_read_covers: bool,
+}
+
+/// What a venue accepts on an option market. The engine refuses any other shape
+/// `NotSent` before I/O; hosts read it to hide controls the venue would refuse.
+/// Each venue fills it from its own documentation, cited where it is declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionCapabilities {
+    /// `FetchOptionChain` and `FetchOptionExpiries` answer.
+    pub chain: bool,
+    pub account_greeks: OptionGreeksSource,
+    /// Limit orders priced by `implied_volatility`, never converted locally.
+    pub iv_orders: bool,
+    pub market_orders: bool,
+    /// Trigger orders, and stop-loss or take-profit legs attached to an entry.
+    pub trigger_orders: bool,
+    /// Reduce-only on an order that can rest (a GTC or post-only limit). Without
+    /// it, reduce-only is accepted only on market, IOC and FOK orders.
+    pub resting_reduce_only: bool,
+    /// An amendment changes the order in place rather than cancelling and placing.
+    pub native_amend: bool,
+    /// The time-in-force values a limit option order may carry.
+    pub time_in_force: &'static [TimeInForce],
+    pub rfq: OptionRfq,
+}
+
+/// Where a venue's account greeks come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OptionGreeksSource {
+    None,
+    /// `FetchAccountGreeks` asks the venue.
+    Venue,
+    /// The venue reports position greeks only; hosts sum them, the engine does not.
+    Derived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OptionRfq {
+    None,
+    Taker,
+}
+
+impl OptionCapabilities {
+    /// Every time-in-force value, in wire bit order.
+    pub const EVERY_TIME_IN_FORCE: [TimeInForce; 4] = [
+        TimeInForce::GoodTillCancel,
+        TimeInForce::ImmediateOrCancel,
+        TimeInForce::FillOrKill,
+        TimeInForce::PostOnly,
+    ];
+
+    /// Why this venue would refuse `order` on an option market, before any I/O.
+    pub fn order_refusal(&self, order: &PlaceOrderOpts) -> Option<&'static str> {
+        if order.implied_volatility.is_some() && !self.iv_orders {
+            return Some("accept no implied-volatility price");
+        }
+        if order.kind == OrderType::Market && !self.market_orders {
+            return Some("accept limit orders only");
+        }
+        let trigger = !matches!(order.kind, OrderType::Limit | OrderType::Market)
+            || order.trigger_price.is_some()
+            || order.has_attached_legs();
+        if trigger && !self.trigger_orders {
+            return Some("accept no trigger, stop-loss or take-profit order");
+        }
+        let time_in_force = order.time_in_force.unwrap_or(TimeInForce::GoodTillCancel);
+        if order.kind == OrderType::Limit && !self.time_in_force.contains(&time_in_force) {
+            return Some("accept no such time in force");
+        }
+        let rests = order.kind != OrderType::Market
+            && matches!(
+                time_in_force,
+                TimeInForce::GoodTillCancel | TimeInForce::PostOnly
+            );
+        if order.reduce_only == Some(true) && rests && !self.resting_reduce_only {
+            return Some("accept reduce-only only on market, IOC and FOK orders");
+        }
+        None
+    }
+
+    /// The record's wire word: flags in bits 0-5, the time-in-force set in 8-11,
+    /// then the greek source and RFQ as four-bit fields at 12 and 16.
+    fn word(&self) -> u32 {
+        let flags = [
+            self.chain,
+            self.iv_orders,
+            self.market_orders,
+            self.trigger_orders,
+            self.resting_reduce_only,
+            self.native_amend,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u32, |bits, (bit, set)| bits | (u32::from(*set) << bit));
+        let time_in_force = Self::EVERY_TIME_IN_FORCE
+            .iter()
+            .enumerate()
+            .filter(|(_, tif)| self.time_in_force.contains(tif))
+            .fold(0u32, |bits, (bit, _)| bits | 1 << (8 + bit));
+        flags | time_in_force | (self.account_greeks as u32) << 12 | (self.rfq as u32) << 16
+    }
+}
+
+/// Deployed DELEGATED clients validate `options` as a boolean, so the record
+/// travels beside it as `optionCapabilities` (null without options).
+fn option_keys<S: Serializer>(
+    options: &Option<OptionCapabilities>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Keys<'a> {
+        options: bool,
+        option_capabilities: &'a Option<OptionCapabilities>,
+    }
+    Keys {
+        options: options.is_some(),
+        option_capabilities: options,
+    }
+    .serialize(serializer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -179,7 +305,7 @@ impl Capabilities {
         cancel_with_symbols: false,
         amend_with_symbol: false,
         order_book_query: false,
-        options: false,
+        options: None,
         quantity_units: QuantityUnits::Base,
         account_tier: false,
         closed_positions: false,
@@ -224,7 +350,8 @@ impl Capabilities {
     /// `order_read_covers`' bit in the CAPABILITIES record's flag word.
     pub const ORDER_READ_COVERS_BIT: u32 = 30;
 
-    /// Two words: boolean flags, then four-bit enum fields (layout in wire.mjs).
+    /// Three words: boolean flags, four-bit enum fields, then the option record
+    /// (zero without options). Readers ignore words they do not know (layout in wire.mjs).
     pub fn write(&self, w: &mut FrameWriter<'_>) {
         let flags = [
             self.client_order_lookup,
@@ -237,7 +364,7 @@ impl Capabilities {
             self.cancel_with_symbols,
             self.amend_with_symbol,
             self.order_book_query,
-            self.options,
+            self.options.is_some(),
             self.account_tier,
             self.closed_positions,
             self.balance_info,
@@ -270,23 +397,196 @@ impl Capabilities {
             | (self.position_history as u32) << 20
             | (self.closed_position_format as u32) << 24
             | (self.fill_history_time as u32) << 28;
+        let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        w.u32s([flags, enums]);
+        w.u32s([flags, enums, options]);
         w.end();
     }
 }
 
 #[cfg(test)]
+#[path = "option_capabilities_tests.rs"]
+mod option_capabilities_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::OrderSide;
     use crate::wire::{FrameWriter, sections};
+
+    /// Binance Options' shape: limit only, no trigger, no IV, cancel-and-place amends.
+    const LIMIT_ONLY: OptionCapabilities = OptionCapabilities {
+        chain: true,
+        account_greeks: OptionGreeksSource::Venue,
+        iv_orders: false,
+        market_orders: false,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: false,
+        time_in_force: &OptionCapabilities::EVERY_TIME_IN_FORCE,
+        rfq: OptionRfq::None,
+    };
+
+    fn order(kind: OrderType) -> PlaceOrderOpts {
+        PlaceOrderOpts {
+            symbol: "BTC-261225-100000-C".into(),
+            kind,
+            side: OrderSide::Buy,
+            amount: 0.1,
+            price: Some(1000.),
+            trigger_price: None,
+            max_slippage_pct: None,
+            stop_loss: None,
+            take_profit: None,
+            reduce_only: None,
+            time_in_force: None,
+            trigger_type: None,
+            tp_trigger_type: None,
+            sl_trigger_type: None,
+            client_order_id: None,
+            close: None,
+            stp_mode: None,
+            bybit_bbo: None,
+            bybit_slippage_tolerance_ticks: None,
+            implied_volatility: None,
+        }
+    }
+
+    #[test]
+    fn option_refusals_name_each_shape_the_record_lacks() {
+        let none = OptionCapabilities {
+            time_in_force: &[TimeInForce::GoodTillCancel, TimeInForce::ImmediateOrCancel],
+            resting_reduce_only: false,
+            ..LIMIT_ONLY
+        };
+        assert_eq!(none.order_refusal(&order(OrderType::Limit)), None);
+        let iv = PlaceOrderOpts {
+            implied_volatility: Some(0.5),
+            ..order(OrderType::Limit)
+        };
+        assert!(
+            none.order_refusal(&iv)
+                .unwrap()
+                .contains("implied-volatility")
+        );
+        assert!(
+            none.order_refusal(&order(OrderType::Market))
+                .unwrap()
+                .contains("limit orders only")
+        );
+        for trigger in [
+            order(OrderType::StopLoss),
+            PlaceOrderOpts {
+                trigger_price: Some(900.),
+                ..order(OrderType::Limit)
+            },
+            PlaceOrderOpts {
+                stop_loss: Some(500.),
+                ..order(OrderType::Limit)
+            },
+        ] {
+            assert!(
+                none.order_refusal(&trigger).unwrap().contains("trigger"),
+                "{trigger:?}"
+            );
+        }
+        // A zero leg is the app's "no leg", not a protective order.
+        let zero_leg = PlaceOrderOpts {
+            take_profit: Some(0.),
+            ..order(OrderType::Limit)
+        };
+        assert_eq!(none.order_refusal(&zero_leg), None);
+        let post_only = PlaceOrderOpts {
+            time_in_force: Some(TimeInForce::PostOnly),
+            ..order(OrderType::Limit)
+        };
+        assert!(
+            none.order_refusal(&post_only)
+                .unwrap()
+                .contains("time in force")
+        );
+        let resting_reduce = PlaceOrderOpts {
+            reduce_only: Some(true),
+            ..order(OrderType::Limit)
+        };
+        assert!(
+            none.order_refusal(&resting_reduce)
+                .unwrap()
+                .contains("reduce-only")
+        );
+        let ioc_reduce = PlaceOrderOpts {
+            time_in_force: Some(TimeInForce::ImmediateOrCancel),
+            ..resting_reduce.clone()
+        };
+        assert_eq!(none.order_refusal(&ioc_reduce), None);
+        assert_eq!(LIMIT_ONLY.order_refusal(&resting_reduce), None);
+        assert_eq!(LIMIT_ONLY.order_refusal(&post_only), None);
+    }
+
+    #[test]
+    fn option_json_keeps_the_boolean_beside_the_record() {
+        let without = serde_json::to_value(Capabilities::BASE).unwrap();
+        assert_eq!(without["options"], false);
+        assert_eq!(without["optionCapabilities"], serde_json::Value::Null);
+        let with = serde_json::to_value(Capabilities {
+            options: Some(OptionCapabilities {
+                account_greeks: OptionGreeksSource::Derived,
+                rfq: OptionRfq::Taker,
+                ..LIMIT_ONLY
+            }),
+            ..Capabilities::BASE
+        })
+        .unwrap();
+        assert_eq!(with["options"], true);
+        assert_eq!(
+            with["optionCapabilities"],
+            serde_json::json!({
+                "chain": true,
+                "accountGreeks": "derived",
+                "ivOrders": false,
+                "marketOrders": false,
+                "triggerOrders": false,
+                "restingReduceOnly": true,
+                "nativeAmend": false,
+                "timeInForce": ["GoodTillCancel", "ImmediateOrCancel", "FillOrKill", "PostOnly"],
+                "rfq": "taker"
+            })
+        );
+        // Flattening keeps the struct's key order, so the record sits where the flag did.
+        let text = serde_json::to_string(&Capabilities::BASE).unwrap();
+        assert!(text.contains(
+            r#""orderBookQuery":false,"options":false,"optionCapabilities":null,"quantityUnits""#
+        ));
+    }
+
+    #[test]
+    fn the_option_word_packs_flags_tif_then_greek_source_and_rfq() {
+        let record = OptionCapabilities {
+            chain: false,
+            account_greeks: OptionGreeksSource::Derived,
+            iv_orders: true,
+            market_orders: true,
+            trigger_orders: true,
+            resting_reduce_only: false,
+            native_amend: true,
+            time_in_force: &[TimeInForce::PostOnly, TimeInForce::GoodTillCancel],
+            rfq: OptionRfq::Taker,
+        };
+        assert_eq!(
+            record.word(),
+            1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 11 | 2 << 12 | 1 << 16
+        );
+        assert_eq!(OptionGreeksSource::None as u32, 0);
+        assert_eq!(OptionGreeksSource::Venue as u32, 1);
+        assert_eq!(OptionRfq::None as u32, 0);
+    }
 
     #[test]
     fn the_wire_record_packs_flags_then_enum_fields() {
         let record = Capabilities {
             account: AccountLookup::AfterLoad,
             client_order_lookup: true,
-            options: true,
+            options: Some(LIMIT_ONLY),
             closed_positions: true,
             market_refresh: true,
             cancel_all: CancelAll::EachPlacedSymbol,
@@ -303,7 +603,12 @@ mod tests {
         let word = |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
         assert_eq!(word(0), 1 | 1 << 10 | 1 << 12 | 1 << 15);
         assert_eq!(word(4), 2 | 1 << 4 | 2 << 8 | 3 << 12 | 4 << 16);
-        assert_eq!(payload.len(), 8);
+        assert_eq!(
+            word(8),
+            1 | 1 << 4 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12
+        );
+        // Sections pad to eight bytes; an older reader stops after its two words.
+        assert_eq!(payload.len(), 16);
         assert_eq!(word(0) & (1 << 14), 0);
         // Append the combined policy without changing any existing wire discriminant.
         assert_eq!(LeverageQuery::Settings as u32, 0);
@@ -340,15 +645,16 @@ mod tests {
         let frame = w.finish();
         let (kind, payload) = sections(&frame).next().unwrap();
         assert_eq!(kind, section::CAPABILITIES);
-        assert_eq!(payload.len(), 8);
+        assert_eq!(payload.len(), 16);
         assert_eq!(
             u32::from_le_bytes(payload[..4].try_into().unwrap()),
             (0x1ff << 16) | (0x3f << 25)
         );
         assert_eq!(
-            u32::from_le_bytes(payload[4..].try_into().unwrap()),
+            u32::from_le_bytes(payload[4..8].try_into().unwrap()),
             6 << 20 | 3 << 24 | 2 << 28
         );
+        assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 0);
     }
 
     #[test]

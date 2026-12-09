@@ -1,6 +1,26 @@
 /** Shared native capability types; keep host declarations independent of SDK store/browser sources. */
 export type QuantityUnits = 'base' | 'nativePlacement' | 'inverseNative' | 'contractCount' | 'inverseContractSized';
 
+/** What a venue accepts on an option market (`safe_cex_engine::OptionCapabilities`). */
+export interface OptionCapabilities {
+  /** `fetchOptionChain` and `fetchOptionExpiries` answer. */
+  chain: boolean;
+  /** `derived`: the venue reports position greeks only, for hosts to sum. */
+  accountGreeks: 'none' | 'venue' | 'derived';
+  /** Limit orders priced by `impliedVolatility`. */
+  ivOrders: boolean;
+  marketOrders: boolean;
+  /** Trigger orders and attached stop-loss / take-profit legs. */
+  triggerOrders: boolean;
+  /** Reduce-only on a GTC or post-only limit; otherwise only on market, IOC and FOK. */
+  restingReduceOnly: boolean;
+  /** Amends change the order in place rather than cancelling and placing. */
+  nativeAmend: boolean;
+  /** The time-in-force values a limit option order may carry. */
+  timeInForce: Array<'GoodTillCancel' | 'ImmediateOrCancel' | 'FillOrKill' | 'PostOnly'>;
+  rfq: 'none' | 'taker';
+}
+
 /** What a venue answers beyond the common commands (`safe_cex_engine::Capabilities`). */
 export interface EngineCapabilities {
   account: 'unsupported' | 'query' | 'afterLoad';
@@ -17,7 +37,10 @@ export interface EngineCapabilities {
   cancelWithSymbols: boolean;
   amendWithSymbol: boolean;
   orderBookQuery: boolean;
+  /** True exactly when `optionCapabilities` is a record; kept for clients that validate it. */
   options: boolean;
+  /** Null without options; absent from engines that predate the record. */
+  optionCapabilities?: OptionCapabilities | null;
   quantityUnits: QuantityUnits;
   accountTier: boolean;
   closedPositions: boolean;

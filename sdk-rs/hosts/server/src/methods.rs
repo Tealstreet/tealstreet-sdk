@@ -1683,7 +1683,17 @@ mod tests {
     #[test]
     fn options_stp_writes_and_rails_max_leverage_stay_unsupported_hosted() {
         let all = Capabilities {
-            options: true,
+            options: Some(safe_cex_engine::OptionCapabilities {
+                chain: true,
+                account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+                iv_orders: true,
+                market_orders: true,
+                trigger_orders: true,
+                resting_reduce_only: true,
+                native_amend: true,
+                time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+                rfq: safe_cex_engine::OptionRfq::None,
+            }),
             stp_controls: true,
             ..caps()
         };

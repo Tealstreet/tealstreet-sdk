@@ -464,7 +464,7 @@ pub(crate) fn placement_capabilities(
         if order.get("stpMode").is_some() && !caps.stp_controls {
             return Err(refused("This venue does not support stpMode"));
         }
-        if order.get("impliedVolatility").is_some() && !caps.options {
+        if order.get("impliedVolatility").is_some() && caps.options.is_none() {
             return Err(refused("Options are not enabled on this account"));
         }
         let bybit_controls =

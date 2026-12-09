@@ -12,6 +12,25 @@ use safe_cex_engine::{Cx, ErrorKind, Level, Response, TimerId, VenueError};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+/// Binance European Options orders, from `POST /eapi/v1/order`
+/// (developers.binance.com/docs/derivatives/option/trade/New-Order): `type` LIMIT
+/// only, with a price; `timeInForce` GTC, IOC or FOK plus the `postOnly` flag;
+/// `reduceOnly` with no time-in-force condition; no trigger, take-profit,
+/// stop-loss or implied-volatility parameter. eapi has no modify endpoint, so
+/// an amend cancels and places. Account greeks come from `/eapi/v1/marginAccount`.
+pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
+    safe_cex_engine::OptionCapabilities {
+        chain: true,
+        account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+        iv_orders: false,
+        market_orders: false,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: false,
+        time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+        rfq: safe_cex_engine::OptionRfq::None,
+    };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Markets,
