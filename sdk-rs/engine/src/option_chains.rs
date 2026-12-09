@@ -253,9 +253,9 @@ mod tests {
                 "style":"european","settlement":"cash","premiumAsset":"USDC","settleAsset":"USDC",
                 "chain":"BTCUSDC","index":"BTCUSDC","settlementPrice":101000.0})
         );
-        assert_eq!(
-            serde_json::to_value(terms(&usdc, &market).unwrap()).unwrap()["settlementPrice"],
-            serde_json::Value::Null
+        assert!(
+            serde_json::to_value(terms(&usdc, &market).unwrap()).unwrap()["settlementPrice"]
+                .is_null()
         );
         let mut unindexed = usdc;
         unindexed.index = None;
