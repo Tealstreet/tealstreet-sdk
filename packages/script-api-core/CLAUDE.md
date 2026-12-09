@@ -81,8 +81,10 @@ before editing:
   reduce-only, being cancelled, nothing left), it refuses (`unknownSize`,
   `noPrice`, `stopNotFound`). The max-loss price is a fitting tick, never one
   past the max loss: the farthest where loss grows monotonically with distance
-  (it need not, so a bisection can land on a nearer fitting tick). A short's
-  far bound is rounded toward the market to the tick.
+  (it need not, so a bisection can land on a nearer fitting tick). The search
+  starts at the first tick strictly on the stop's side of the market, so an
+  off-tick last price never makes it test an off-tick price first, and a
+  short's far bound is rounded toward the market to the tick.
 - **A trigger order fills no earlier than its trigger, at its own limit.** A
   working entry whose type is not `Limit` or `Market` is walked from its
   trigger (`price`); a stop-limit's `extra.conditionalOrderPrice` beyond the
@@ -140,7 +142,15 @@ before editing:
   slower than a laptop).
 - **A release needs growth covering the send's whole size.** The float slack
   in the growth checks is relative to the send and a few ulps of the position
-  values, so zero growth never releases a send, however small.
+  values, and only covers measured growth short by rounding: a new release
+  needs positive growth since its send and in the side's remaining room, so
+  zero growth never releases a send, however small (a `1e-12` send at a
+  position of 1,000 included).
+- **An Unknown conditional send keeps its trigger.** A reservation carries
+  the admitted leg's `trigger`, and `reservedEntries` passes it on, so the
+  walk places the send at its trigger as it does a working conditional entry.
+  Without one, a conditional market buy would read as an immediate fill and
+  could pass a stop it activates beyond. Ordinary sends carry none.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
