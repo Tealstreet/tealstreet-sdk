@@ -473,7 +473,8 @@ impl Derive {
             })
             .ok()?;
         let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
-        if !ready && cx.park_preflight_for(&preflight, None).is_err() {
+        if !ready && let Err(reason) = cx.park_preflight_for(&preflight, None) {
+            let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
             return None;
         }
         Some(Custody {
@@ -1014,8 +1015,10 @@ enum Detail {
     Other(serde::de::IgnoredAny),
 }
 
-/// JSON-RPC internal error: the server may have acted before failing.
-const INTERNAL_ERROR: i64 = -32603;
+/// Error codes after which the venue may have acted: JSON-RPC internal error, and
+/// Derive's order and engine confirmation timeouts (9000, 9001), whose docs say the
+/// order was accepted and its state must be queried before resubmitting.
+const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
 
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.
@@ -1024,7 +1027,7 @@ fn parse_reply(response: Response<'_>) -> Result<&str, Box<(VenueError, Option<i
     match reply {
         Some(Reply {
             error: Some(error), ..
-        }) if response.status < 500 && error.code != INTERNAL_ERROR => {
+        }) if response.status < 500 && !MAY_HAVE_ACTED.contains(&error.code) => {
             let detail = match &error.data {
                 Some(Detail::Text(text)) if !text.is_empty() => {
                     format!(": {text}")
@@ -1094,13 +1097,18 @@ fn ceil_to(value: f64, step: f64) -> f64 {
 }
 
 /// A plain decimal with at most twelve fractional digits, as Derive signs it.
+/// Rounded to twelve digits first, then printed shortest: `{:.12}` alone prints
+/// binary noise past about 8192 (90000.1 as 90000.100000000006, off the tick).
 fn decimal(value: f64) -> Result<String, String> {
-    if !value.is_finite() || value <= 0. {
+    let rounded = if value.is_finite() {
+        format!("{value:.12}").parse::<f64>().unwrap_or(0.)
+    } else {
+        0.
+    };
+    if rounded <= 0. {
         return Err("Invalid Derive order number".into());
     }
-    let text = format!("{value:.12}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    crate::sign::E18::parse(text)
+    crate::sign::E18::parse(&rounded.to_string())
         .map(|word| word.wire())
         .map_err(|_| "Derive order number exceeds supported precision".into())
 }
@@ -1147,7 +1155,11 @@ mod tests {
     fn decimals_are_plain_and_bounded() {
         assert_eq!(decimal(0.1 + 0.2).unwrap(), "0.3");
         assert_eq!(decimal(90_000.).unwrap(), "90000");
+        assert_eq!(decimal(90_000.1).unwrap(), "90000.1");
+        assert_eq!(decimal(103_456.7).unwrap(), "103456.7");
+        assert_eq!(decimal(0.000_000_000_001).unwrap(), "0.000000000001");
         assert!(decimal(0.).is_err());
+        assert!(decimal(1e-13).is_err());
     }
 
     #[test]
@@ -1172,9 +1184,14 @@ mod tests {
             (error.outcome, code),
             (Some(Outcome::Rejected), Some(11000))
         );
-        let (error, _) =
-            *ok(r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#).unwrap_err();
-        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        for body in [
+            r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#,
+            r#"{"id":1,"error":{"code":9000,"message":"Order confirmation timeout"}}"#,
+            r#"{"id":1,"error":{"code":9001,"message":"Engine confirmation timeout"}}"#,
+        ] {
+            let (error, _) = *ok(body).unwrap_err();
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{body}");
+        }
         let (error, _) = *parse_reply(Response {
             status: 502,
             headers: "",
