@@ -1928,9 +1928,12 @@ pub(crate) async fn run_with_identity(
                         }
                         None => serde_json::json!({"message": "unhandled op"}),
                     };
-                    let amend_refusal = if matches!(op.as_str(), "chaser:amend" | "twap:amend") {
-                        match &dispatched { Some(Err(error)) => Some(error.clone()), _ => None }
-                    } else { None };
+                    // An option refusal at start (TEAL-426) also started nothing.
+                    let amend_refusal = match &dispatched {
+                        Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
+                            || safe_cex_algos::is_option_refusal(error) => Some(error.clone()),
+                        _ => None,
+                    };
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());

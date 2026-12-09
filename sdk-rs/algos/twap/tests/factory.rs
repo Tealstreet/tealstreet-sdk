@@ -3144,3 +3144,31 @@ async fn typed_start_after_a_nuke_keeps_its_cancels_bounded_by_their_own_8s() {
             .await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_option_twap_start_is_refused_as_the_ops_error() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.store
+                .borrow_mut()
+                .option_symbols
+                .insert("BTCUSDT".into());
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+            let refused = factory
+                .handle("twap:start", &twap_options(json!({})), &cx)
+                .unwrap_err();
+            assert!(safe_cex_algos::is_option_refusal(&refused), "{refused}");
+            assert!(refused.starts_with("TWAP isn’t available for options: BTCUSDT"));
+            let options: safe_cex_algo_twap::TwapOptions =
+                serde_json::from_str(&twap_options(json!({ "origin": "cli" }))).unwrap();
+            let typed = factory.start(options).unwrap_err();
+            assert!(safe_cex_algos::is_option_refusal(&typed.message), "{typed:?}");
+            assert_eq!(typed.outcome, Some(safe_cex_engine::error::Outcome::NotSent));
+            settle().await;
+            assert!(placed_amounts(&port).is_empty());
+            assert!(factory.active_twaps("a").is_empty());
+        })
+        .await;
+}

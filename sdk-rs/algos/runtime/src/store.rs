@@ -37,6 +37,19 @@ pub struct AlgoStore {
     pub option_symbols: HashSet<String>,
 }
 
+/// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option
+/// symbols at start. `algo` names it as users read it ("Chase", "TWAP").
+pub fn option_refusal(algo: &str, symbol: &str) -> String {
+    format!("{algo}{OPTION_REFUSAL_MARK}{symbol} is an option market. Place a limit order instead.")
+}
+
+/// The refusal came from [`option_refusal`]: nothing started, nothing was sent.
+pub fn is_option_refusal(message: &str) -> bool {
+    message.contains(OPTION_REFUSAL_MARK)
+}
+
+const OPTION_REFUSAL_MARK: &str = " isn’t available for options: ";
+
 /// The private socket's health as the TS `store.socketHealth` reports it.
 /// All false until the port learns otherwise; absent telemetry is not failure.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

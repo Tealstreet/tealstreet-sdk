@@ -75,6 +75,11 @@ pub trait TwapMarketView {
     fn amount_rules(&self, _symbol: &str, _kind: OrderKind) -> Option<(f64, f64)> {
         None
     }
+    /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither
+    /// starts nor restores on it (TEAL-426).
+    fn is_option(&self, _symbol: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +366,7 @@ impl TwapBook {
             "twap:cleanup" => self.with_id(data, TwapInstance::cleanup),
             "twap:pause" => self.with_id(data, TwapInstance::pause),
             "twap:stop" => self.with_id(data, TwapInstance::stop),
-            "twap:state" => self.restore(data, env, &mut effects),
+            "twap:state" => self.restore(data, env, view, &mut effects),
             _ => {}
         }
         self.settle(&mut effects);
@@ -423,6 +428,9 @@ impl TwapBook {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) -> Result<String, String> {
+        if view.is_option(options.symbol()) {
+            return Err(safe_cex_algos::option_refusal("TWAP", options.symbol()));
+        }
         validate::options(&options)
             .and_then(|()| self.owns_account(&options))
             .and_then(|()| self.has_capacity())
@@ -720,7 +728,13 @@ impl TwapBook {
         }
     }
 
-    fn restore(&mut self, data: &Value, env: &mut dyn TwapEnv, effects: &mut Vec<TwapEffect>) {
+    fn restore(
+        &mut self,
+        data: &Value,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
         let Some(persisted) = data.as_array() else {
             effects.push(TwapEffect::Diagnostic {
                 message: "twap:state expects an array".to_owned(),
@@ -776,6 +790,17 @@ impl TwapBook {
             if self.retired_set.contains(&entry.id) {
                 effects.push(TwapEffect::Diagnostic {
                     message: format!("TWAP {} not restored: it already finished", entry.id),
+                });
+                continue;
+            }
+            if view.is_option(entry.options.symbol()) {
+                effects.push(TwapEffect::Log {
+                    message: format!(
+                        "TWAP {} not restored: {}{}",
+                        entry.options.symbol(),
+                        safe_cex_algos::option_refusal("TWAP", entry.options.symbol()),
+                        still_open(&entry)
+                    ),
                 });
                 continue;
             }

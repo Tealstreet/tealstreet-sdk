@@ -18,6 +18,6 @@ pub use port::{
 };
 pub use registry::{AlgoFactory, Registry};
 pub use scope::{AlgoCx, Scope};
-pub use store::{AlgoStore, PrivateSocketHealth};
+pub use store::{AlgoStore, PrivateSocketHealth, is_option_refusal, option_refusal};
 /// The channels a port subscribes algos and completes their commands with.
 pub use tokio::sync::{mpsc, oneshot};

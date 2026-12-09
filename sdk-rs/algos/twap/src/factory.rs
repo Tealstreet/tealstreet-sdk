@@ -308,6 +308,13 @@ impl AlgoFactory for TwapFactory {
         }
         Inner::refresh_owner(&self.inner, cx);
         let data: Value = serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))?;
+        // Refused as the op's error, not a logged effect, so a receipt reads notSent.
+        if op == "twap:start"
+            && let Some(symbol) = data["activeMarket"]["symbol"].as_str()
+            && cx.port.store().is_option(symbol)
+        {
+            return Err(safe_cex_algos::option_refusal("TWAP", symbol));
+        }
         if op == "twap:amend" {
             let amendment = crate::TwapAmendment::parse(&data)?;
             let mut env = self.inner.env.borrow_mut();
@@ -823,6 +830,10 @@ impl TwapMarketView for CxView<'_> {
         self.chasers.start_with_id(self.cx, request)?;
         self.chaser_dispatched.set(true);
         Ok(())
+    }
+
+    fn is_option(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_option(symbol)
     }
 
     fn amount_rules(&self, symbol: &str, kind: OrderKind) -> Option<(f64, f64)> {
