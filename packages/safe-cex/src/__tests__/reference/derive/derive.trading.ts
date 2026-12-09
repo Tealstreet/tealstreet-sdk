@@ -18,7 +18,9 @@ const MATCHING = '0xeB8d770ec18DB98Db922E9D83260A585b9F0DeAD';
 const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
 const RESTING_LIFETIME_SEC = 100 * 86_400;
 const IMMEDIATE_LIFETIME_SEC = 300;
-const INTERNAL_ERROR = -32603;
+// Codes after which the venue may have acted: JSON-RPC internal error and the
+// order/engine confirmation timeouts, which Derive documents as accepted.
+const MAY_HAVE_ACTED = [-32603, 9000, 9001];
 const ACTION_TYPES = {
   Action: [
     { name: 'subaccountId', type: 'uint256' },
@@ -226,7 +228,7 @@ export class DeriveTrading {
       throw new Error(`Derive didn’t confirm this change: ${String(error)}`);
     }
     const reply = response.data as { result?: T; error?: { code: number; message: string; data?: unknown } };
-    if (reply?.error && response.status < 500 && reply.error.code !== INTERNAL_ERROR) {
+    if (reply?.error && response.status < 500 && !MAY_HAVE_ACTED.includes(reply.error.code)) {
       const detail = typeof reply.error.data === 'string' && reply.error.data ? `: ${reply.error.data}` : '';
       throw new Error(`Derive refused the request (${reply.error.code}): ${reply.error.message}${detail}`);
     }
