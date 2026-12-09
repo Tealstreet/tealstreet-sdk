@@ -1,6 +1,7 @@
 use safe_cex_types::{
     AccountGreeks, ExchangeOptions, GreekConvention, Market, OptionChainRow, OptionRight,
-    OptionTermsSettlement, OptionTermsStyle, PlaceOrderOpts, Position, Ticker,
+    OptionSettlementStatus, OptionTermsSettlement, OptionTermsStyle, PlaceOrderOpts, Position,
+    Ticker,
 };
 use serde_json::{Value, json};
 
@@ -139,8 +140,29 @@ fn position_greeks_order_iv_and_market_toggles_decode_natively() {
         "entryPrice":1, "notional":2, "leverage":1, "unrealizedPnl":0, "contracts":1,
         "liquidationPrice":0,
         "option":{"greeks":{"delta":0.5,"gamma":0.01,"vega":3,"theta":-4,"rho":null,
-            "convention":"bsQuote","units":"per-1-vol"}}}))
+            "convention":"bsQuote","units":"per-1-vol"},
+            "markIv":null, "maintenanceMargin":0,
+            "settlement":{"status":"settled","price":97000}}}))
     .unwrap();
+    let option = position.option.as_ref().unwrap();
+    assert_eq!(option.mark_iv, None, "POSITION unknown IV stays null");
+    assert_eq!(
+        option.maintenance_margin,
+        Some(0.0),
+        "POSITION a published zero margin"
+    );
+    let settlement = option.settlement.as_ref().unwrap();
+    assert_eq!(settlement.status, OptionSettlementStatus::Settled);
+    assert_eq!(settlement.price, Some(97_000.0));
+    // Unknown is written as null, never left out: a missing key is a malformed record.
+    for key in ["markIv", "maintenanceMargin"] {
+        let mut option = json!({"markIv":0.6, "maintenanceMargin":null});
+        option.as_object_mut().unwrap().remove(key);
+        assert!(
+            serde_json::from_value::<safe_cex_types::PositionOption>(option).is_err(),
+            "POSITION option requires {key}"
+        );
+    }
     let greeks = position
         .option
         .as_ref()

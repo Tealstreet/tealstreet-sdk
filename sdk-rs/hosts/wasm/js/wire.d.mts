@@ -328,8 +328,8 @@ export class Frame {
 }
 
 /** POSITION_GREEKS convention codes; NaN greek columns are unpublished. */
-/** POSITION_GREEKS flags bits 1-2; undefined is a live option. */
 export const GREEK_CONVENTIONS: readonly ['unmeasured', 'bsQuote', 'paPremium'];
+/** POSITION_GREEKS flags bits 1-2; undefined is a live option. */
 export const SETTLEMENT_STATUSES: readonly [undefined, 'pending', 'settled', undefined];
 /** The revision native-store sections take as keyed patches (TEAL-406). */
 export const NATIVE_DELTA_REVISION: 2;

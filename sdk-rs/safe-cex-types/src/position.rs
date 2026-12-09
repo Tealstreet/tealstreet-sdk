@@ -23,9 +23,11 @@ pub struct PositionOption {
     )]
     pub greeks: Option<OptionGreeks>,
     /// A fraction: 0.62 is 62%.
+    #[serde(deserialize_with = "required_nullable_number")]
     #[ts(type = "number | null")]
     pub mark_iv: Option<f64>,
     /// Quote currency.
+    #[serde(deserialize_with = "required_nullable_number")]
     #[ts(type = "number | null")]
     pub maintenance_margin: Option<f64>,
     /// Absent while the option is live.
