@@ -1644,6 +1644,31 @@ describe('the solve and the stop-edit cap', () => {
     expect(lossAt(57_650.4)).toBeGreaterThan(100);
   });
 
+  it('CodeRabbit: the search starts at the first tick past an off-tick market price', () => {
+    // short 1 @ 100, last 100.1, tick 1, no costs, $1.05: 101 loses $1 and fits; 101.1 is no tick
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+    const book = enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      maxLoss: { kind: 'amount', value: 1.05 },
+      referencePrice: 100.1,
+      positions: [openPosition(SHORT, 1, 100, market)],
+      orders: [stopOrder(SHORT, 101, 0, { id: 'stop' })],
+    });
+    expect(maxLossStopPrice(book, SHORT, 'stop')).toBe(101);
+    expect(editStop(book, SHORT, 'stop', 102, 'snap')).toEqual({ kind: 'snap', price: 101 });
+    // the long mirror: long 1 @ 100, last 99.9, $1.05: 99 fits
+    const long = enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      maxLoss: { kind: 'amount', value: 1.05 },
+      referencePrice: 99.9,
+      positions: [openPosition(LONG, 1, 100, market)],
+      orders: [stopOrder(LONG, 99, 0, { id: 'stop' })],
+    });
+    expect(maxLossStopPrice(long, LONG, 'stop')).toBe(99);
+  });
+
   it("a short's far bound is a tick, rounded toward the market", () => {
     // a reference off the tick: 100 times it is 6,000,012.34, which is no price the venue takes
     const book = enforcedRiskBook({

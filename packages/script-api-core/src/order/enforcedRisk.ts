@@ -860,7 +860,16 @@ export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, sto
     const model = modelTrade(book, side, policy, position, { stopPriceOverride: { orderId: stopOrderId, price } });
     return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + EPSILON;
   };
-  let near = isLong ? reference - tick : reference + tick;
+  // the first tick strictly on the stop's side of the market, whether or not the reference is on one
+  const nearestLong = roundDownToMultiple(reference, tick);
+  const nearestShort = roundUpToMultiple(reference, tick);
+  let near = isLong
+    ? nearestLong < reference
+      ? nearestLong
+      : roundToNearestMultiple(nearestLong - tick, tick)
+    : nearestShort > reference
+      ? nearestShort
+      : roundToNearestMultiple(nearestShort + tick, tick);
   // rounded toward the market, so the far bound is itself a tick
   let far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   if (!(near > 0) || !fitsAt(near)) return null;
