@@ -932,23 +932,17 @@ fn binance_options_raw_and_explicit_setups_start_eapi_with_the_binance_provider_
 
 #[cfg(feature = "derive")]
 #[test]
-fn derive_is_public_only() {
+fn derive_private_requires_wallet_and_session_key() {
     construct("derive", r#"{"publicDataOnly":true}"#).unwrap();
     construct("derive", r#"{"publicDataOnly":true,"testnet":true}"#).unwrap();
     assert_eq!(
         rejected("derive", r#"{"publicDataOnly":false}"#),
-        "Derive private accounts are not supported"
-    );
-    assert_eq!(
-        rejected(
-            "derive",
-            r#"{"publicDataOnly":true,"publicMode":{"requested":false}}"#
-        ),
-        "Derive private accounts are not supported"
+        "Derive requires the owner wallet address"
     );
     let options: EngineOptions =
-        serde_json::from_str(r#"{"key":"key","secret":"secret","publicMode":{}}"#).unwrap();
+        serde_json::from_str(r#"{"key":"0x06964A7Cf1f1Ab3De28c711a6B1de5Fc6EAEcA75","secret":"secret","deriveSubaccountId":9,"publicMode":{}}"#)
+            .unwrap();
+    assert_eq!(options.derive_subaccount_id, Some(9));
     let mode = options.construction("derive");
-    assert_eq!(mode.can_sign, Some(false));
-    assert_eq!(mode.public_data_only, Some(true));
+    assert_eq!(mode.can_sign, Some(true));
 }

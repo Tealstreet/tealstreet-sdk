@@ -1856,21 +1856,30 @@ pub fn build_with_signer_in_context<T: Visit>(
     match venue {
         #[cfg(feature = "derive")]
         "derive" => {
-            if !options.public_data_only
-                || options.private_only
-                || options.account_startup
-                || options.signing.is_some()
-                || signer.is_some()
+            if options.secret.is_some()
+                || options.passphrase.is_some()
+                || options.read_credentials.is_some()
             {
-                return Err(invalid("Derive private accounts are not supported"));
+                return Err(invalid("Derive session keys belong in signer setup"));
             }
-            let engine = Engine::new(
-                safe_cex_venue_derive::Derive::new(safe_cex_venue_derive::Options {
-                    testnet: options.testnet,
-                    public_data_only: true,
-                }),
-                entropy,
-            )?;
+            let mut identities = options.signing.take().unwrap_or_default();
+            if options.public_data_only {
+                identities.primary = None;
+            }
+            if identities.secondary.is_some() || identities.primary.is_some() && signer.is_none() {
+                return Err(invalid("Derive requires its session-key signing provider"));
+            }
+            let config = safe_cex_venue_derive::Options {
+                testnet: options.testnet,
+                public_data_only: options.public_data_only,
+                wallet: options.key.take(),
+                credentials: identities.primary.clone(),
+                subaccount_id: options.derive_subaccount_id,
+            };
+            config.validate().map_err(|error| invalid(&error))?;
+            let mut engine = Engine::new(safe_cex_venue_derive::Derive::new(config), entropy)?;
+            engine.set_signer(signer)?;
+            engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
         }
         #[cfg(feature = "grvt")]
@@ -3069,6 +3078,10 @@ pub struct EngineOptions {
     #[cfg(feature = "weex")]
     #[serde(default)]
     pub private_ws_headers: bool,
+    /// Selects the subaccount of a Derive wallet that holds several.
+    #[cfg(feature = "derive")]
+    #[serde(default)]
+    pub derive_subaccount_id: Option<u64>,
     #[cfg(feature = "grvt")]
     #[serde(default)]
     pub grvt_trading_account_id: Option<String>,
