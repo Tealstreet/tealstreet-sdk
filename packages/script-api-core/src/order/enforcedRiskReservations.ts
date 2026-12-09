@@ -90,6 +90,11 @@ export interface EnforcedRiskReservation extends ReservationTerms {
    */
   readonly knownBrackets?: readonly number[];
   /**
+   * An answered amend removed a bracket nobody had read (`bracketStop` was unknown, now null): the order, had the
+   * venue not applied it, or lots it filled before may still carry that bracket. Open, it prices at the record too.
+   */
+  readonly bracketUnread?: true;
+  /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
    * closing credit for what it may close. Unsized (`nativeSize` 0 or unreadable, a close with no quantity), it
@@ -252,6 +257,9 @@ const widerBracket = (side: OrderSide, current: number | null | undefined, next:
   if (!validPrice(current) || !validPrice(next)) return current;
   return side === OrderSide.Buy ? Math.min(current, next) : Math.max(current, next);
 };
+/** A removal over a bracket nobody read leaves it possible: null alone would read as carrying none. */
+const bracketUnreadOf = (holder: EnforcedRiskReservation, stop: number | null | undefined) =>
+  holder.bracketUnread === true || (stop === null && holder.bracketStop !== null && !validPrice(holder.bracketStop));
 /** The readable brackets among those given, each once. */
 const knownBracketsOf = (brackets: readonly (number | null | undefined)[]) => [
   ...new Set(brackets.filter((stop): stop is number => stop !== null && validPrice(stop))),
@@ -516,6 +524,7 @@ export const acknowledgeSend = (
     ...applied,
     ...(bracketStop === undefined ? {} : { bracketStop }),
     ...(knownBrackets.length > 0 ? { knownBrackets } : {}),
+    ...(bracketUnreadOf(holder, bracketStop) ? { bracketUnread: true as const } : {}),
   };
   return replaceSend(state, holder, withTerms({ ...bracketed, priorFill }, settled, pending.slice(at + 1)));
 };
@@ -1085,6 +1094,7 @@ export const withReservations = (
   if (held.length === 0 && unowned.length === 0) return book;
   const brackets = new Map<Order, number | null>();
   const known = new Map<Order, readonly number[]>();
+  const unread = new Set<Order>();
   const worstFills = new Map<Order, ReservationPriorFill>();
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
@@ -1103,13 +1113,16 @@ export const withReservations = (
       r.bracketStop,
       ...(r.pendingAmends ?? []).map((a) => a.bracketStop),
     ]);
+    const bracketUnread = bracketUnreadOf(r, stop);
     const bracket = {
       ...(stop === null || validPrice(stop) ? { stop } : {}),
       ...(knownStops.length > 0 ? { knownStops } : {}),
+      ...(bracketUnread ? { bracketUnread: true as const } : {}),
       ...(r.closeOnly ? { closeOnly: true as const } : {}),
     };
     if (row && bracket.stop !== undefined) brackets.set(row, bracket.stop);
     if (row && knownStops.length > 0) known.set(row, knownStops);
+    if (row && bracketUnread) unread.add(row);
     if (row) {
       // a stale row's remaining may hold lots filled unheard under worse terms: it pays that until a read
       const worst = worstFillOf(r);
@@ -1163,6 +1176,7 @@ export const withReservations = (
   const hostBracket = book.bracketStopOf;
   const hostKnown = book.knownStopsOf;
   const hostWorst = book.worstFillOf;
+  const hostUnread = book.bracketUnreadOf;
   return {
     ...book,
     extraEntries: [...(book.extraEntries ?? []), ...entries],
@@ -1170,6 +1184,9 @@ export const withReservations = (
       ? { bracketStopOf: (order: Order) => (brackets.has(order) ? brackets.get(order) : hostBracket?.(order)) }
       : {}),
     ...(known.size > 0 ? { knownStopsOf: (order: Order) => known.get(order) ?? hostKnown?.(order) } : {}),
+    ...(unread.size > 0
+      ? { bracketUnreadOf: (order: Order) => unread.has(order) || hostUnread?.(order) === true }
+      : {}),
     ...(worstFills.size > 0 ? { worstFillOf: (order: Order) => worstFills.get(order) ?? hostWorst?.(order) } : {}),
   };
 };
