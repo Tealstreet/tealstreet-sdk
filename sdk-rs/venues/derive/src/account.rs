@@ -123,7 +123,7 @@ struct WirePosition {
 #[derive(Deserialize)]
 pub(crate) struct WireOrder {
     pub(crate) order_id: String,
-    instrument_name: String,
+    pub(crate) instrument_name: String,
     direction: String,
     order_type: String,
     order_status: String,
@@ -238,7 +238,7 @@ impl Derive {
     pub(crate) fn private(&self) -> bool {
         !self.options.public_data_only
     }
-    fn slots(&self) -> Slots<safe_cex_engine::signing::Identity> {
+    pub(crate) fn slots(&self) -> Slots<safe_cex_engine::signing::Identity> {
         Slots::new(
             self.options.credentials.clone(),
             None,
