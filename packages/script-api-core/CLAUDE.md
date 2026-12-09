@@ -210,13 +210,29 @@ before editing:
   still resting once flat, has no stop (every opening on the side refuses
   until it leaves). Known v1 limit (lead-accepted): adding to an open
   position with a farther attached stop prices the whole position at that
-  stop. Open question (round 14): while open, an entry whose bracket is
-  unknown (its row shows no `stopLoss` and no reservation holds one: placed
-  elsewhere or before a reload) is read as carrying none, so on a venue whose
-  rows do not report the attached stop, such an entry's farther whole-position
-  bracket is not priced. Pricing those at `farthestBrackets` as when flat is
-  the fail-closed fix; it is held for the lead because it refuses or
-  re-prices every plain resting add beside an open position.
+  stop.
+- **Open, an entry whose stop is unknown prices at the record too** (round
+  15, lead decision closing round 14's open question, fail-closed). Unknown
+  means its row shows no `stopLoss`, no reservation holds a bracket for it
+  and no amend named one (placed elsewhere, or before a reload on a venue
+  whose rows do not report the attached stop), or an amend removed a stop
+  nobody read (the reservation's `bracketUnread`, through `bracketUnreadOf`
+  or a working entry's `bracketUnread`). Such an entry may carry any bracket
+  no farther than `farthestBrackets`, a nearer one, or none: it joins the
+  whole-position pricing at the record, its unread stop may flatten the trade
+  just past its fill (so an entry with no bracket of its own that fills after
+  it is `beyondLastStop`), and with no bracket of its own it is beyond once
+  another entry's bracket may have flattened the trade. With no readable
+  record for the side, every opening on the side refuses `unknownBracket`, as
+  when flat; reduce-only orders and closes always pass. The refusal names
+  each entry (`unknownBracketEntries`: order id when known, side, price,
+  native size) and its message says how to unblock: add a stop loss to the
+  entry, or cancel it (`unknownBracketMessage`). Known v1 limits
+  (lead-accepted): with a position open, a resting entry whose stop the gate
+  cannot read prices the whole position at the farthest bracket on record;
+  with no record, openings on that side refuse until the trader adds a stop
+  to it or cancels it. A riding entry that fills after such an entry, or two
+  such entries, read as unbounded until one of them carries a readable stop.
 - **`attachedStop` premise: atomic AND order-scoped, as defence in depth**
   (round 12, NX; round 13; round 14). No guarantee rests on the stop being
   order-scoped: flat and open, the gate prices every bracket as if it could
@@ -248,7 +264,7 @@ before editing:
   pass. With no planned stop (round 12, CodeRabbit), an order riding no stop
   has none (`noStop`): only one with its own `attachedStop` is admitted. Once
   a position is open, the venue's stop rows and every known bracket on the
-  side price as above. A row's `knownStops` (`withReservations` supplies them
+  side price as above, and every unknown one at the record (round 15). A row's `knownStops` (`withReservations` supplies them
   through `knownStopsOf`) are every bracket its send and amends carried, kept
   in the reservation's `knownBrackets` once answered: a row showing one
   amend's bracket still prices at the farthest of them.
@@ -259,7 +275,8 @@ before editing:
   old and new brackets, answered or not; a refused amend (`releaseNotSent`)
   reverts it, and an unknown old bracket stays unknown. Removed, the entry
   may have no stop: flat, the side has no bound and every opening refuses
-  (`beyondLastStop`). Before sending, the host passes the book read without
+  (`beyondLastStop`). Removing a stop nobody read keeps that stop possible
+  (`bracketUnread`): open, the entry still prices at the record. Before sending, the host passes the book read without
   and with the reserved amend to `decideEntryStopAmend`: closer always passes,
   farther or removed passes only within the max loss (an over-risked book may
   count more than the venue holds, so it bounds nothing), and otherwise it
@@ -273,6 +290,8 @@ before editing:
   stops at 0 until activated lock openings on those accounts.
 - **Refusals carry their message.** `enforceOpeningRisk`'s `send: false` and a
   refused stop edit both return `message`, so every client says the same thing.
+  An `unknownBracket` refusal also carries `unknownBracketEntries`, so a host
+  can point at the entry the message names.
   A refused one-way flip sends nothing; its message says a reduce-only close
   goes through.
 - **Every admitted opening send reserves** (design §4.4): market, limit,
@@ -478,7 +497,12 @@ account, symbol, { at, hedged })` reserves each working opening row no
   take the venue past the max loss under per-order or whole-position stops
   (the last bracket to fill replacing the position's stop, a flattened trade
   keeping none), over every set of entries the trader may cancel, and the
-  gate counts at least that, or no bound when there is none. A second send inside
+  gate counts at least that, or no bound when there is none. Since round 15
+  half its runs use a venue whose rows never report the attached stop (a
+  reload leaves every stop unknown), another device places entries this one
+  never reserved, the host folds every bracket into the record and one read
+  in ten cannot see it, where the gate must refuse every opening
+  (`unknownBracket`). A second send inside
   an amend's gap (6,000 runs), the amend pending, accepted or timed out and a
   venue read maybe issued after its answer, never takes the venue past the
   max loss under any terms the order may still hold.
@@ -506,8 +530,8 @@ account, symbol, { at, hedged })` reserves each working opening row no
   goes through `reserveAmend` with its `bracketStop` and
   `decideEntryStopAmend` (round 13); a part whose outcome names
   `bracketStop: null` is sent with no stop and reserved with null, never
-  with a stop the host chose (round 14); and, while open, a row reports the
-  attached stop the venue holds for it (round 14's open question above).
+  with a stop the host chose (round 14). Since round 15 no premise asks a row
+  to report its attached stop: an unread stop prices at the record.
   Absorption
   waits while overlapping sends' possible unheard fills could explain the
   move, and the send then double-counts until rule 4 or 5 releases it. A
