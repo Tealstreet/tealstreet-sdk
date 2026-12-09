@@ -458,6 +458,7 @@ fn an_amend_unknown_fence_clears_once_a_fresh_orders_read_settles_it() {
     }])
     .to_string();
     let mut now = 2400.;
+    let mut settled = 0;
     for _ in 0..4 {
         let reads: Vec<_> = actions
             .iter()
@@ -468,6 +469,7 @@ fn an_amend_unknown_fence_clears_once_a_fresh_orders_read_settles_it() {
             .collect();
         actions = Vec::new();
         for r in reads {
+            settled += 1;
             now += 100.;
             e.handle(
                 now,
@@ -496,12 +498,17 @@ fn an_amend_unknown_fence_clears_once_a_fresh_orders_read_settles_it() {
         Some(20_000),
     )
     .unwrap();
+    assert!(settled > 0, "the Unknown owes a fresh orders read");
     let actions = prepared_now(&mut e);
     assert!(
-        !actions.iter().any(|action| matches!(action,
-            Action::Notice(Notice::CommandFailed { command: 8, error })
-                if error.message.contains("An earlier order hasn’t been confirmed")
+        !actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 8, .. })
         )),
         "a reconciled amend Unknown must not fence every later edit (F3R): {actions:?}"
+    );
+    assert!(
+        read(&actions, "orderStatus").is_some(),
+        "the next edit starts its sizing read: {actions:?}"
     );
 }

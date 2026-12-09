@@ -6,7 +6,7 @@ use safe_cex_engine::error::Protection;
 
 /// Known native linkage cannot be rebuilt by an edit, so these refuse NotSent as typed
 /// protective-amend warnings (DZG, F1W): expected, with a way forward in the text.
-pub(crate) const LINKED_CHILDREN: &str = "Hyperliquid can't safely edit an order with attached TP/SL; order unchanged. Edit it on Hyperliquid, or cancel it and place it again with its TP/SL.";
+pub(crate) const LINKED_CHILDREN: &str = "Hyperliquid can't safely edit an order attached to TP/SL or to its entry; order unchanged. Edit it on Hyperliquid.";
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";

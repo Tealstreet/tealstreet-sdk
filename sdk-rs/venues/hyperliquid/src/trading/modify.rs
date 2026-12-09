@@ -206,10 +206,9 @@ impl Hyperliquid {
             });
         self.trading.active.as_mut().unwrap().amend_quote = quote;
         let job = self.trading.active.as_ref().unwrap();
+        // A failed read leaves any streamed quote that is still fresh as the evidence.
         let detail = match job.steps.front() {
-            Some(Step::Modify { opts, .. }) if job.amend_quote.is_some() => {
-                self.amend_quote_check(cx, opts).err()
-            }
+            Some(Step::Modify { opts, .. }) => self.amend_quote_check(cx, opts).err(),
             _ => Some(QUOTE_UNAVAILABLE),
         };
         if let Some((timer, _)) = self.trading.amend_wait.take() {

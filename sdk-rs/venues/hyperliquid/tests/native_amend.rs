@@ -2189,3 +2189,28 @@ fn a_streamed_quote_too_old_to_last_until_release_is_reread_before_the_write() {
     let output = fire_timers(&mut e);
     assert_eq!(exchange_writes(&output), 1, "{output:?}");
 }
+
+#[test]
+fn a_failed_headroom_read_still_uses_a_streamed_quote_that_is_fresh() {
+    let (mut e, socket) = ready("disabled");
+    let frame = json!({"channel":"orderUpdates","data":[{"order":limit("B", "90", "1", "1", "Gtc"),"status":"open"}]});
+    message(&mut e, socket, 1900.0, &frame.to_string());
+    prepared_now(&mut e);
+    quote(&mut e, socket, "BTC", 2001. - 4_300., 99., 101.);
+    amend(&mut e, 85.0, None);
+    let issued = fire_timers(&mut e);
+    let read = order_status_read(&issued).expect("sizing read");
+    answer_order_status(&mut e, &read);
+    let output = fire_timers(&mut e);
+    let depth = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("headroom read");
+    reply(&mut e, &depth, 429, "rate limited");
+    let output = fire_timers(&mut e);
+    assert!(failed(&output).is_none(), "{output:?}");
+    assert_eq!(exchange_writes(&output), 1, "{output:?}");
+}
