@@ -2356,8 +2356,9 @@ perp ticker path is unchanged when options are on.
 
 **`Market.option.chain` is how one underlying carries several chains** (different
 settlement, index or Derive risk universe). A `fetchOptionChain` query that names no
-`chain` when its underlying lists more than one is refused `invalidInput`/`notSent`
-by the engine (`safe_cex_engine::option_chains::ambiguous_chain`) before any request.
+`chain` takes its underlying's only listed chain; when the underlying lists more than
+one, or none yet (catalogue not loaded), it is refused `invalidInput`/`notSent` by the
+engine (`safe_cex_engine::option_chains::resolve_chain`) before any request.
 **Every option market reports `isInverse: false`**: a coin-settled option is a fixed
 size of the underlying, and `isInverse` would send its sizing down the inverse-contract
 branch; settlement currency lives in `option.settleAsset`. The frame decoder sets it
