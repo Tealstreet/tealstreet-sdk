@@ -408,7 +408,11 @@ export const CORE_READ_BINDINGS: Readonly<Record<ReadMethodName, ReadBinding>> =
       underlying: text('Underlying asset, e.g. BTC.'),
       chain: nullableText('Chain id from getOptionChains. Required when the underlying has more than one chain.'),
       expiry: nullableCount('One expiry, epoch milliseconds, from getOptionChains. Null means every expiry.'),
-      right: { type: ['string', 'null'], enum: ['call', 'put', null], description: 'Calls or puts only. Null means both.' },
+      right: {
+        type: ['string', 'null'],
+        enum: ['call', 'put', null],
+        description: 'Calls or puts only. Null means both.',
+      },
       strikeMin: nullableCount('Lowest strike to include. Null means no lower bound.'),
       strikeMax: nullableCount('Highest strike to include. Null means no upper bound.'),
     }),
