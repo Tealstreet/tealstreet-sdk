@@ -147,8 +147,12 @@ export class ExchangeWorker {
   private readonly _pendingRequests = new Map<string, { payload: StoreWorkerPayload; generation: number }>();
   private _pendingFailureTimer: ReturnType<typeof setTimeout> | null = null;
   private _activeTickerSymbols: string[] = [];
-  /** Open chain views' option windows, kept across engine recovery (TEAL-429). */
-  private _optionInterest: Array<[viewId: string, symbols: readonly string[]]> = [];
+  /**
+   * Every open chain view's option window from `ui:state` (TEAL-429). Each message names
+   * one view, so replaying only the latest `ui:state` would drop the others: every new
+   * exchange (engine recovery, start-timeout retry) registers them all again.
+   */
+  private readonly _optionInterest = new Map<string, string[]>();
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -403,7 +407,7 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
-      if (this._recoveryAttempted && this._exchange instanceof RustEngineExchange)
+      if (this._exchange instanceof RustEngineExchange)
         for (const [viewId, symbols] of this._optionInterest) this._exchange.setOptionInterest(viewId, symbols);
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
@@ -607,6 +611,7 @@ export class ExchangeWorker {
     this._recoveryTimer = null;
     this._publicDemand.clear();
     this._latestUiState = null;
+    this._optionInterest.clear();
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
@@ -650,7 +655,10 @@ export class ExchangeWorker {
     }
     const isDemand = this._recordPublicDemand(payload);
     const isUiState = payload.op === 'ui:state';
-    if (isUiState) this._latestUiState = { ...payload, data: { ...payload.data } };
+    if (isUiState) {
+      this._latestUiState = { ...payload, data: { ...payload.data } };
+      this._recordOptionInterest(payload.data);
+    }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
       if (!isDemand && !isUiState) this._rejectUndispatched(payload);
@@ -885,7 +893,6 @@ export class ExchangeWorker {
     this._started = false;
     this._recovering = true;
     this._activeTickerSymbols = [...(this._exchange?.getActiveTickerSymbols() ?? [])];
-    this._optionInterest = this._exchange instanceof RustEngineExchange ? this._exchange.getOptionInterest() : [];
     this._deferInterruptedRequests({
       message: 'Trading was interrupted before this action was confirmed. Check your open orders before trying again.',
       name: 'EngineDeadError',
@@ -928,6 +935,14 @@ export class ExchangeWorker {
         this.logError('Trading couldn’t reconnect. Reload the account.', failure);
       });
     }, 500);
+  }
+
+  private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    if (symbols.length) this._optionInterest.set(interest.viewId, symbols);
+    else this._optionInterest.delete(interest.viewId);
   }
 
   /**

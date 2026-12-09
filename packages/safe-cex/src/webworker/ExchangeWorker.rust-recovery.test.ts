@@ -447,6 +447,12 @@ describe('Rust worker engine ownership', () => {
     worker.handlePayload({ op: 'subscribeOrderBook', data: { symbol: 'BTCUSDT', subId: 'keep' } });
     worker.handlePayload({ op: 'subscribeOHLCV', data: { symbol: 'BTCUSDT', interval: '1m', subId: 'remove' } });
     await panic(sources[0]);
+    // A view opened mid-recovery, then an unrelated ui:state that becomes the latest one.
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-c', symbols: ['BTC-25DEC26-110000-C-USDT'] } },
+    });
+    worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
     const boundary = messages.length;
     oldStore.apply(
       nativeFixture(
@@ -475,6 +481,7 @@ describe('Rust worker engine ownership', () => {
     ).toEqual([
       ['chain-a', ['BTC-25DEC26-100000-C-USDT']],
       ['chain-b', ['BTC-25DEC26-90000-P-USDT']],
+      ['chain-c', ['BTC-25DEC26-110000-C-USDT']],
     ]);
     expect(messages.slice(boundary).some((m) => m.data === 'stale generation')).toBe(false);
     expect(messages.slice(boundary).some((m) => m.op === 'frame' && m.data.byteLength === 1)).toBe(false);
