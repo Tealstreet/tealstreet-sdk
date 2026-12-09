@@ -17,6 +17,7 @@ hosted-wallet = ["dispatch-signing"]
 hosted-join-proof = ["dispatch-signing", "safe-cex-crypto/admission", "dep:serde_json"]
 default = [
     "bitunix",
+    "derive",
     "grvt",
     "polymarket",
     "coinbase",
@@ -44,6 +45,7 @@ default = [
     "okx",
     "orderly"
 ]
+derive = ["dep:safe-cex-venue-derive"]
 grvt = ["dep:safe-cex-venue-grvt", "dispatch-signing", "hosted-wallet", "safe-cex-crypto/secp256k1", "dep:serde_json"]
 polymarket = ["dep:safe-cex-venue-polymarket"]
 coinbase = ["dep:safe-cex-venue-coinbase", "dispatch-signing", "hosted-signing", "dep:serde_json"]
@@ -79,6 +81,7 @@ safe-cex-crypto = { workspace = true, optional = true }
 safe-cex-engine.workspace = true
 serde.workspace = true
 zeroize.workspace = true
+safe-cex-venue-derive = { path = "../venues/derive", optional = true }
 safe-cex-venue-grvt = { workspace = true, optional = true }
 safe-cex-venue-polymarket = { path = "../venues/polymarket", optional = true }
 safe-cex-venue-coinbase = { path = "../venues/coinbase", optional = true }

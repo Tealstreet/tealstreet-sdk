@@ -452,6 +452,7 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
         // Spot has its own native startup/origin; neither KuCoin name supports testnet.
         "kucoinspot" if !testnet => "https://api.kucoin.com",
         "backpack" if !testnet => "https://api.backpack.exchange",
+        "derive" => pick("https://api.derive.xyz", "https://testnet.api.derive.xyz"),
         "grvt" => pick("https://trades.grvt.io", "https://trades.testnet.grvt.io"),
         _ => return Err(RoutingError::NoBaseUrl(name.into())),
     })
@@ -892,7 +893,7 @@ pub fn resolve_routing_plan(
     };
     let private = !o.public_data_only.unwrap_or(false) && o.has_key;
     let public_cors_http =
-        (tealstreet && matches!(name, "asterdex" | "txflow")).then(|| HttpRoute {
+        (tealstreet && matches!(name, "asterdex" | "derive" | "txflow")).then(|| HttpRoute {
             prefix: table().hosts.public_cors_proxy.clone(),
             authorization_header: proxy_authorization_header(name).into(),
             ..HttpRoute::default()

@@ -11,6 +11,7 @@ mod hosted_operation_proof;
 #[cfg(feature = "kraken")]
 mod hosted_operations;
 #[cfg(not(any(
+    feature = "derive",
     feature = "grvt",
     feature = "paradex",
     feature = "bitrue",
@@ -40,7 +41,7 @@ mod hosted_operations;
     feature = "okx"
 )))]
 compile_error!(
-    "safe-cex-wasm requires at least one venue feature: paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
+    "safe-cex-wasm requires at least one venue feature: derive, paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
 );
 
 use safe_cex_engine::{
@@ -1116,6 +1117,7 @@ impl WasmEngine {
         feature = "bingx",
         feature = "mexc",
         feature = "bitget",
+        feature = "derive",
         feature = "grvt",
         feature = "bitrue",
         feature = "bitunix",
@@ -2436,6 +2438,7 @@ mod tests {
         feature = "bybit",
         feature = "coinbase",
         feature = "cryptocom",
+        feature = "derive",
         feature = "grvt",
         feature = "hyperliquid",
         feature = "kraken",

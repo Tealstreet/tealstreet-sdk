@@ -929,3 +929,26 @@ fn binance_options_raw_and_explicit_setups_start_eapi_with_the_binance_provider_
         &serde_json::from_str("{}").unwrap()
     ));
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_is_public_only() {
+    construct("derive", r#"{"publicDataOnly":true}"#).unwrap();
+    construct("derive", r#"{"publicDataOnly":true,"testnet":true}"#).unwrap();
+    assert_eq!(
+        rejected("derive", r#"{"publicDataOnly":false}"#),
+        "Derive private accounts are not supported"
+    );
+    assert_eq!(
+        rejected(
+            "derive",
+            r#"{"publicDataOnly":true,"publicMode":{"requested":false}}"#
+        ),
+        "Derive private accounts are not supported"
+    );
+    let options: EngineOptions =
+        serde_json::from_str(r#"{"key":"key","secret":"secret","publicMode":{}}"#).unwrap();
+    let mode = options.construction("derive");
+    assert_eq!(mode.can_sign, Some(false));
+    assert_eq!(mode.public_data_only, Some(true));
+}
