@@ -1,11 +1,11 @@
 import type { AxiosInstance } from 'axios';
 import type { Candle, ExchangeName, ExchangeOptions, OHLCVOptions, OrderBook } from '../../../types';
+import type { DeriveCandleWindow } from './derive.public';
 
 import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { createPublicAPI, deriveCall } from './derive.api';
-import type { DeriveCandleWindow } from './derive.public';
 import {
   deriveCandleWindow,
   emptyDeriveTicker,
