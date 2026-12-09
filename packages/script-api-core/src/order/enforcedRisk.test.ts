@@ -2567,6 +2567,38 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       ).toBeGreaterThanOrEqual((readEnforcedRiskBudget(paid, LONG)?.committedLoss ?? NaN) - 1e-9);
     });
 
+    it('after a drag back that was not accepted, a trigger past the stop may still be where the order rests', () => {
+      const position = [openPosition(LONG, 0.01, 60_000)];
+      // a buy conditional at 59,600/59,500 is dragged past the stop to 58,500/58,400, accepted
+      let state = reserveAll(send('c1', 0.01, { price: 59_500, trigger: 59_600, marketFilled: false }));
+      state = acknowledgeSend(state, 'c1', { venueOrderIds: ['v1'], readAfter: 1 });
+      state = reserveAmend(state, amendOf('a1', 58_400, 0.01, { trigger: 58_500 }));
+      state = acknowledgeSend(state, 'a1', { readAfter: 2, accepted: true });
+      // dragged back inside the stop, the amend times out: the venue may still hold 58,500/58,400
+      state = reserveAmend(state, amendOf('a2', 59_500, 0.01, { trigger: 59_600 }));
+      state = acknowledgeSend(state, 'a2', { readAfter: 3 });
+      expect(state.sends[0]).toMatchObject({ settledUnaccepted: true, olderRest: 58_400 });
+      // its row leaves (a read issued after the answer changes nothing): it may trigger past the stop
+      for (const s of [state, applyVenueRead(state, ACCOUNT, SYMBOL, read(4, 0.01, [OPEN_V1]))]) {
+        const book = withReservations(enforcedRiskBook({ positions: position, orders: [STOP] }), s, ACCOUNT, SYMBOL);
+        expect(readEnforcedRiskBudget(book, LONG)?.entriesBeyondLastStop).toBe(1);
+        expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+      }
+      // an accepted drag back settles it inside the stop
+      const back = acknowledgeSend(reserveAmend(state, amendOf('a3', 59_500, 0.01, { trigger: 59_600 })), 'a3', {
+        readAfter: 5,
+        accepted: true,
+      });
+      expect(back.sends[0]).not.toHaveProperty('olderRest');
+      const settled = withReservations(
+        enforcedRiskBook({ positions: position, orders: [STOP] }),
+        back,
+        ACCOUNT,
+        SYMBOL,
+      );
+      expect(readEnforcedRiskBudget(settled, LONG)?.entriesBeyondLastStop).toBe(0);
+    });
+
     it("an unsized close's possible move keeps another send's fill from being absorbed by guess", () => {
       const book = enforcedRiskBook({
         positions: [openPosition(LONG, 0.04, 60_000)],

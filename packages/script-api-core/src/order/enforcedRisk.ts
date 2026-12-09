@@ -51,6 +51,11 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
    * trigger included, since it may rest there) and pays no better than this fill.
    */
   readonly worstFill?: EnforcedRiskFill;
+  /**
+   * It may still rest at older terms that start filling only once price reaches this on the loss side: it is
+   * walked no earlier. Infinite when those all fill at once.
+   */
+  readonly latestRest?: number;
 }
 
 export interface EnforcedRiskCandidate {
@@ -302,6 +307,9 @@ const pendingCloseSize = (book: EnforcedRiskBook, side: OrderSide): number => {
   return total;
 };
 
+/** A working entry as the walk places it. */
+type WalkedLeg = EnforcedRiskLeg & Pick<EnforcedRiskWorkingEntry, 'worstFill' | 'latestRest'>;
+
 /** `price` places the entry on the walk; `fillPrice` is what it pays once it fills. */
 type WalkEntry = LossWalkOrder & { role: 'entry'; candidate: boolean; fillPrice: number };
 type WalkStop = LossWalkOrder & { role: 'stop'; orderId?: string; exitPrice: number; marketExit: boolean };
@@ -377,17 +385,29 @@ const modelTrade = (
   const flat = position.nativeSize <= 0;
   /**
    * Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. Placed by its
-   * own terms; with a `worstFill` it pays the worse of that and its own fill.
+   * own terms, no earlier than a loss-side `latestRest`; with a `worstFill` it pays the worse of that and its own
+   * fill. Later on the walk and at a worse price, it never prices less loss than any of those terms.
    */
   const placeEntry = (
-    leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill },
+    leg: WalkedLeg,
   ): { readonly fillPrice: number; readonly walkAt?: number } | { readonly unknown: 'unknownSize' | 'noPrice' } => {
     const placed = placeOwnTerms(leg);
-    const { worstFill } = leg;
-    if (!worstFill || 'unknown' in placed) return placed;
-    if (!validPrice(worstFill.price)) return { unknown: 'noPrice' };
-    const worst = entryFill(worstFill.price, worstFill.marketFilled);
-    return { ...placed, fillPrice: isLong ? Math.max(placed.fillPrice, worst) : Math.min(placed.fillPrice, worst) };
+    if ('unknown' in placed) return placed;
+    const { worstFill, latestRest } = leg;
+    let { fillPrice, walkAt } = placed;
+    if (worstFill) {
+      if (!validPrice(worstFill.price)) return { unknown: 'noPrice' };
+      const worst = entryFill(worstFill.price, worstFill.marketFilled);
+      fillPrice = isLong ? Math.max(fillPrice, worst) : Math.min(fillPrice, worst);
+    }
+    if (latestRest !== undefined) {
+      if (Number.isNaN(latestRest) || latestRest <= 0) return { unknown: 'noPrice' };
+      if (Number.isFinite(latestRest) && onLossSide(latestRest)) {
+        walkAt =
+          walkAt === undefined ? latestRest : isLong ? Math.min(walkAt, latestRest) : Math.max(walkAt, latestRest);
+      }
+    }
+    return walkAt === undefined ? { fillPrice } : { fillPrice, walkAt };
   };
   const placeOwnTerms = (
     leg: EnforcedRiskLeg,
@@ -421,7 +441,7 @@ const modelTrade = (
   let committed = 0;
   let unknown: ModelUnknown | undefined;
   const walkItems: WalkItem[] = [];
-  const addEntry = (leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill }, candidate: boolean) => {
+  const addEntry = (leg: WalkedLeg, candidate: boolean) => {
     if (leg.nativeSize === 0) return;
     const placed = placeEntry(leg);
     if ('unknown' in placed) {
@@ -448,7 +468,7 @@ const modelTrade = (
     committed += fee(leg.nativeSize, fillPrice);
   };
 
-  const restingEntries: (EnforcedRiskLeg & { readonly stop?: number; readonly worstFill?: EnforcedRiskFill })[] = [];
+  const restingEntries: (WalkedLeg & { readonly stop?: number })[] = [];
   let hasVenueStop = false;
   let overrideStopPriced = false;
   for (const order of book.orders) {
@@ -556,11 +576,7 @@ const modelTrade = (
     let beyondEntries = 0;
     let candidateBeyond = false;
     let candidateUnstopped = false;
-    const priceAlone = (
-      leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill },
-      candidate: boolean,
-      stop: number,
-    ) => {
+    const priceAlone = (leg: WalkedLeg, candidate: boolean, stop: number) => {
       if (leg.nativeSize === 0) return;
       const placed = placeEntry(leg);
       if ('unknown' in placed) {

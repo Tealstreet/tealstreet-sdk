@@ -117,6 +117,12 @@ export interface EnforcedRiskReservation extends ReservationTerms {
    * nothing): the order may still rest at the terms `priorFill` holds, so no venue read drops it.
    */
   readonly settledUnaccepted?: true;
+  /**
+   * Set with `settledUnaccepted`: where the walk reaches the older terms the order may still rest at (a
+   * buy's lowest activation, a sell's highest; infinite when they all fill at once), so its settled terms
+   * are walked no earlier than this.
+   */
+  readonly olderRest?: number;
 }
 
 export interface ReservationFill {
@@ -232,6 +238,20 @@ const worseFill = (
   b: ReservationPriorFill,
 ): ReservationPriorFill =>
   a ? { price: worsePrice(side, a.price, b.price), marketFilled: a.marketFilled || b.marketFilled } : b;
+
+/**
+ * Where the walk reaches a set of terms resting on the loss side: a trigger's activation (and a limit beyond
+ * it), or a limit. A market fill with no trigger is at once: infinitely early.
+ */
+const restOf = (side: OrderSide, terms: ReservationTerms) => {
+  const buy = side === OrderSide.Buy;
+  if (terms.trigger === undefined) return terms.marketFilled ? (buy ? Infinity : -Infinity) : terms.price;
+  if (terms.marketFilled) return terms.trigger;
+  return buy ? Math.min(terms.trigger, terms.price) : Math.max(terms.trigger, terms.price);
+};
+/** The later of two places on the walk: a buy's lower, a sell's higher. */
+const laterRest = (side: OrderSide, a: number | undefined, b: number) =>
+  a === undefined ? b : side === OrderSide.Buy ? Math.min(a, b) : Math.max(a, b);
 
 /** `a` fills no worse than `b`: no worse a price, and buffered only if `b` is. */
 const noWorse = (side: OrderSide, a: ReservationPriorFill, b: ReservationPriorFill) =>
@@ -380,6 +400,7 @@ export type NewReservation = Omit<
   | 'filledUnconfirmed'
   | 'priorFill'
   | 'settledUnaccepted'
+  | 'olderRest'
 > & { readonly venueOrderIds?: readonly string[] };
 
 /**
@@ -448,8 +469,15 @@ export const acknowledgeSend = (
     (worst, terms) => worseFill(holder.side, worst, fillOf(holder.side, terms)),
     holder.priorFill,
   );
-  const { settledUnaccepted: _u, ...rest } = answered;
-  const applied = ack.accepted ? rest : { ...rest, settledUnaccepted: true as const };
+  const { settledUnaccepted: _u, olderRest: _o, ...rest } = answered;
+  // not accepted, the order may still rest at any terms since the last accepted answer
+  const olderRest = [before, ...pending.slice(0, at).map((a) => a.terms)].reduce<number | undefined>(
+    (later, terms) => laterRest(holder.side, later, restOf(holder.side, terms)),
+    holder.settledUnaccepted ? holder.olderRest : undefined,
+  );
+  const applied = ack.accepted
+    ? rest
+    : { ...rest, settledUnaccepted: true as const, ...(olderRest === undefined ? {} : { olderRest }) };
   return replaceSend(state, holder, withTerms({ ...applied, priorFill }, settled, pending.slice(at + 1)));
 };
 
@@ -962,7 +990,9 @@ const rowFillOf = (order: Order): ReservationPriorFill => {
  * Every set of terms its order may rest at (the settled terms, then each pending amend's) counts on its
  * own, less those fills and less its row where the row shows those terms. What is left of a layer may
  * include lots filled unheard under older terms, so it is walked at its own terms (trigger included) and
- * pays no worse a price than the worst of them; a row whose order rested at worse terms does the same. A
+ * pays no worse a price than the worst of them; a row whose order rested at worse terms does the same. After
+ * an amend that was not accepted the order may still rest at older terms, so its settled terms are walked no
+ * earlier than they would be (`olderRest`). A
  * row showing none, such as the old terms during an amend, stays in the book at its own terms. A chase
  * or TWAP entry in `extraEntries` with the send's algo id deduplicates like a row. Each carries the
  * send's bracket, and its row gets it through `bracketStopOf`. A cleared send's fills, and every heard
@@ -1028,13 +1058,21 @@ export const withReservations = (
     }
     const filled = r.absorbedNative + sumAbs(fills) - unconfirmedFilled(r);
     let prior = r.priorFill;
-    for (const layer of layersOf(r)) {
+    for (const [i, layer] of layersOf(r).entries()) {
       const covered =
         entryRemaining +
         (row && covers(layer, row, r.pendingAmends !== undefined) && validSize(rowRemaining) ? rowRemaining : 0);
       const pending = layer.nativeSize - filled - covered;
       if (pending > noise(layer.nativeSize)) {
-        entries.push({ side: r.side, nativeSize: pending, ...pricedAt(r.side, layer, prior), ...bracket });
+        // the settled terms are the first layer: the order may still rest at older ones instead
+        const olderRest = i === 0 && r.olderRest !== undefined ? { latestRest: r.olderRest } : {};
+        entries.push({
+          side: r.side,
+          nativeSize: pending,
+          ...pricedAt(r.side, layer, prior),
+          ...olderRest,
+          ...bracket,
+        });
       }
       prior = worseFill(r.side, prior, fillOf(r.side, layer));
     }
