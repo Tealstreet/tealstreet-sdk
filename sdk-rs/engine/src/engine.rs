@@ -751,8 +751,7 @@ fn option_refusal(
     command: &Command,
 ) -> Option<(CommandId, &'static str)> {
     match command {
-        Command::FetchOptionChain { command, .. }
-        | Command::FetchOptionChains { command, .. }
+        Command::FetchOptionChain { command, .. } | Command::FetchOptionChains { command, .. }
             if !options.chain =>
         {
             Some((*command, "publish no option chain"))
