@@ -106,7 +106,7 @@ import {
   buildOptionChain,
   isBybitOptionSymbol,
   mapBybitCoinGreeks,
-  mapBybitOptionGreeks,
+  mapBybitPositionGreeks,
   mapBybitOptionInstrument,
   mapBybitOptionTicker,
   optionChains,
@@ -3817,7 +3817,7 @@ export class BybitExchange extends BaseExchange {
       lastUpdate: virtualClock.getCurrentTimeMs(),
     };
     if (isBybitOptionSymbol(p.symbol)) {
-      const greeks = mapBybitOptionGreeks(p);
+      const greeks = mapBybitPositionGreeks(p);
       // Options carry no leverage; 1 (not 0) keeps notional / leverage finite for margin math.
       return { ...position, leverage: 1, liquidationPrice: null, option: greeks ? { greeks } : {} };
     }

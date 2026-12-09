@@ -54,6 +54,8 @@ const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== 
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
 const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 export const NATIVE_DELTA_REVISION = 2;
+/** POSITION_GREEKS convention codes (`Store::write_position_greeks`); NaN columns are unpublished. */
+export const GREEK_CONVENTIONS = Object.freeze(['unmeasured', 'bsQuote', 'paPremium']);
 
 export const MARKET_COLUMNS = [
   'precisionAmount', 'precisionPrice', 'minAmount', 'maxAmount', 'minLeverage',
@@ -810,9 +812,15 @@ export class Frame {
     const data = align8(section.offset + 4 + count * 8);
     if (data + count * 32 > section.offset + section.length) throw new Error('Truncated position Greeks');
     const refs = new Uint32Array(this.buffer, section.offset + 4, count * 2);
-    return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']),
+    // Rho and convention codes trail the original columns; an older frame reads unpublished, unmeasured.
+    const tail = data + count * 32;
+    const extended = tail + count * 12 <= section.offset + section.length;
+    const rho = extended ? new Float64Array(this.buffer, tail, count) : new Float64Array(count).fill(NaN);
+    const codes = extended ? new Uint32Array(this.buffer, tail + count * 8, count) : undefined;
+    return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']), rho,
       positionId: (i) => requiredString(this, refs[i * 2]),
       units: (i) => requiredString(this, refs[i * 2 + 1]),
+      convention: (i) => GREEK_CONVENTIONS[codes?.[i] ?? 0] ?? 'unmeasured',
     };
   }
 

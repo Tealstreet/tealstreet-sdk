@@ -370,12 +370,25 @@ pub struct DerivativeProduct {
     pub settlement_price: Option<f64>,
 }
 
+/// The scale a venue's greeks are in (TS `GreekConvention`). A venue
+/// claims one only from a measurement or its own documents; nothing sums across them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GreekConvention {
+    BsQuote,
+    PaPremium,
+    Unmeasured,
+}
+
+/// Greeks as the venue publishes them; `None` is unpublished, never zero.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OptionGreeks {
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
+    pub delta: Option<f64>,
+    pub gamma: Option<f64>,
+    pub vega: Option<f64>,
+    pub theta: Option<f64>,
+    pub rho: Option<f64>,
+    pub convention: GreekConvention,
     pub units: String,
 }
 

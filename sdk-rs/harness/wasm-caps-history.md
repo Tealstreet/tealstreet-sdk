@@ -4761,3 +4761,16 @@ Cause: TEAL-422 option chain/index/settlementPrice terms plus the merged TEAL-42
 | --- | ---: | ---: | ---: |
 | combined | 19174551 (job 148075856969) | 19172352 | 19185664 |
 | bybit | 2893888 (job 148075858145) | 2891776 | 2905088 |
+
+## 2026-12-09 — #4172 raises caps at d11b0baa
+
+At #4172 head `d11b0baa`, Rust SDK run 48282016601 measures the module below over
+its cap; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth against base `8a35c16a` (local `build.sh --venue binance`, binaryen 132): binance +4751 B (2697153 B to 2701904 B).
+Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention, rho) in `sdk-rs/venues/binance` and the engine's shared option-chain module.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2700433 (job 148227738883) | 2697216 | 2711552 |

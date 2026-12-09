@@ -561,7 +561,7 @@ function rustAccount({ markets, orders, positions, positionGreeks, balance, sett
       if (column !== 'contractsNative' && column !== 'unrealizedPnlNative') row[column] = positions[column][i];
     }
     const greekIndex = positionGreeks && Array.from({ length: positionGreeks.count }, (_, index) => index).find((index) => positionGreeks.positionId(index) === positions.id(i));
-    if (greekIndex !== undefined) row.option = { greeks: { delta: positionGreeks.delta[greekIndex], gamma: positionGreeks.gamma[greekIndex], vega: positionGreeks.vega[greekIndex], theta: positionGreeks.theta[greekIndex], units: positionGreeks.units(greekIndex) } };
+    if (greekIndex !== undefined) row.option = { greeks: { ...Object.fromEntries(['delta', 'gamma', 'vega', 'theta', 'rho'].map((name) => [name, Number.isNaN(positionGreeks[name][greekIndex]) ? null : positionGreeks[name][greekIndex]])), convention: positionGreeks.convention(greekIndex), units: positionGreeks.units(greekIndex) } };
     if (positions.contractsNative[i] !== undefined || positions.unrealizedPnlNative[i] !== undefined) {
       row.extra = { contractsNative: positions.contractsNative[i], unrealizedPnlNative: positions.unrealizedPnlNative[i] };
     }

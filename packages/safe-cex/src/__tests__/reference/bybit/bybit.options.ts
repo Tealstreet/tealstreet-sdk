@@ -4,17 +4,22 @@ import type {
   OptionChainQuery,
   OptionChainRow,
   OptionChainSummary,
+  GreekConvention,
   OptionGreeks,
-  OptionQuote,
+  Ticker,
 } from '../../../types';
 
 /**
- * Measured on 2026-10-14 against Black-Scholes on mainnet BTC options, where Bybit's
- * numbers matched to four figures (e.g. vega 84.168 vs 84.163, theta -63.719 vs -63.720).
- * Bybit's docs do not state them.
+ * `bsQuote`. Measured on 2026-10-14 against Black-Scholes on mainnet BTC options, where Bybit's
+ * numbers matched to four figures (e.g. vega 84.168 vs 84.163, theta -63.719 vs -63.720), and
+ * again on 2026-12-09 over 652 rows (median relative error at most 0.03%). Bybit's docs do not state them.
  */
 export const BYBIT_GREEK_UNITS =
   'Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day';
+/** Position and coin totals are not the measured per-unit ticker figures. */
+export const BYBIT_POSITION_GREEK_UNITS =
+  'As /v5/position/list reports them for the whole position; scale not measured';
+export const BYBIT_ACCOUNT_GREEK_UNITS = 'As /v5/asset/coin-greeks reports them; scale not measured';
 
 const num = (value: unknown): number => {
   const parsed = parseFloat(String(value ?? ''));
@@ -68,41 +73,83 @@ export const mapBybitOptionInstrument = (raw: Record<string, any>): Market | und
   };
 };
 
-export const mapBybitOptionGreeks = (raw: Record<string, any>): OptionGreeks | undefined =>
-  raw.delta === undefined || raw.delta === ''
-    ? undefined
-    : {
-        delta: num(raw.delta),
-        gamma: num(raw.gamma),
-        vega: num(raw.vega),
-        theta: num(raw.theta),
-        units: BYBIT_GREEK_UNITS,
-      };
+/** A published finite number; absent or empty is unknown, never zero. */
+const known = (value: unknown): number | null => {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = parseFloat(String(value));
+  return Number.isFinite(parsed) ? parsed : null;
+};
 
-/** A `tickers?category=option` row as a quote. */
-export const mapBybitOptionTicker = (raw: Record<string, any>): OptionQuote => {
-  const greeks = mapBybitOptionGreeks(raw);
+/** No option trades at zero volatility: Bybit's "0" IV is no quote. */
+const impliedVolatility = (value: unknown): number | null => {
+  const parsed = known(value);
+  return parsed !== null && parsed > 0 ? parsed : null;
+};
+
+/** Bybit publishes no rho; undefined when it published no greek at all. */
+export const mapBybitOptionGreeks = (
+  raw: Record<string, any>,
+  convention: GreekConvention = 'bsQuote',
+  units: string = BYBIT_GREEK_UNITS,
+): OptionGreeks | undefined => {
+  const greeks = {
+    delta: known(raw.delta),
+    gamma: known(raw.gamma),
+    vega: known(raw.vega),
+    theta: known(raw.theta),
+    rho: null,
+    convention,
+    units,
+  };
+  return [greeks.delta, greeks.gamma, greeks.vega, greeks.theta].some((v) => v !== null) ? greeks : undefined;
+};
+
+/** A `/v5/position/list` option row's greeks: totals for the whole position. */
+export const mapBybitPositionGreeks = (raw: Record<string, any>): OptionGreeks | undefined =>
+  mapBybitOptionGreeks(raw, 'unmeasured', BYBIT_POSITION_GREEK_UNITS);
+
+/** A `tickers?category=option` row as a ticker carrying `option`. Bybit publishes no forward or price band. */
+export const mapBybitOptionTicker = (raw: Record<string, any>): Ticker => {
+  const underlying = known(raw.underlyingPrice);
   return {
+    id: raw.symbol,
     symbol: raw.symbol,
     bid: num(raw.bid1Price),
     ask: num(raw.ask1Price),
+    last: num(raw.lastPrice),
     mark: num(raw.markPrice),
-    markIv: num(raw.markIv),
-    bidIv: num(raw.bid1Iv),
-    askIv: num(raw.ask1Iv),
-    underlyingPrice: num(raw.underlyingPrice),
-    ...(greeks ? { greeks } : {}),
+    index: num(raw.indexPrice),
+    percentage: num(raw.change24h) * 100,
+    openInterest: num(raw.openInterest),
+    fundingRate: 0,
+    fundingTime: 0,
+    volume: num(raw.volume24h),
+    quoteVolume: num(raw.turnover24h),
+    option: {
+      markIv: impliedVolatility(raw.markIv),
+      bidIv: impliedVolatility(raw.bid1Iv),
+      askIv: impliedVolatility(raw.ask1Iv),
+      bidSize: known(raw.bid1Size),
+      askSize: known(raw.ask1Size),
+      underlyingPrice: underlying !== null && underlying > 0 ? underlying : null,
+      forwardPrice: null,
+      greeks: mapBybitOptionGreeks(raw) ?? null,
+      minPrice: null,
+      maxPrice: null,
+    },
   };
 };
 
 /** A `/v5/asset/coin-greeks` row. */
 export const mapBybitCoinGreeks = (raw: Record<string, any>): AccountGreeks => ({
   underlying: raw.baseCoin,
-  delta: num(raw.totalDelta),
-  gamma: num(raw.totalGamma),
-  vega: num(raw.totalVega),
-  theta: num(raw.totalTheta),
-  units: BYBIT_GREEK_UNITS,
+  delta: known(raw.totalDelta),
+  gamma: known(raw.totalGamma),
+  vega: known(raw.totalVega),
+  theta: known(raw.totalTheta),
+  rho: null,
+  convention: 'unmeasured',
+  units: BYBIT_ACCOUNT_GREEK_UNITS,
 });
 
 export const matchesOptionQuery = (market: Market, query: OptionChainQuery): boolean => {
@@ -116,18 +163,18 @@ export const matchesOptionQuery = (market: Market, query: OptionChainQuery): boo
   return true;
 };
 
-/** Joins markets and quotes for one query, sorted by expiry, then strike, calls before puts. */
+/** Joins markets and tickers for one query, sorted by expiry, then strike, calls before puts. */
 export const buildOptionChain = (
   markets: readonly Market[],
-  quotes: readonly OptionQuote[],
+  tickers: readonly Ticker[],
   query: OptionChainQuery,
 ): OptionChainRow[] => {
-  const quoteBySymbol = new Map(quotes.map((q) => [q.symbol, q]));
+  const tickerBySymbol = new Map(tickers.map((t) => [t.symbol, t]));
   return markets
     .filter((m) => matchesOptionQuery(m, query))
     .flatMap((market) => {
-      const quote = quoteBySymbol.get(market.symbol);
-      return quote ? [{ market, quote }] : [];
+      const ticker = tickerBySymbol.get(market.symbol);
+      return ticker ? [{ market, ticker }] : [];
     })
     .sort(
       (a, b) =>
