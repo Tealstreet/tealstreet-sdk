@@ -79,23 +79,30 @@ before editing:
   priced when it can be; with positions unloaded, a size unreadable, no price
   (a quanto BTC price included), or a stop the walk cannot price (missing, not
   reduce-only, being cancelled, nothing left), it refuses (`unknownSize`,
-  `noPrice`, `stopNotFound`). The max-loss price is the farthest tick that
-  fits, never one past the max loss.
+  `noPrice`, `stopNotFound`). The max-loss price is a fitting tick, never one
+  past the max loss: the farthest where loss grows monotonically with distance
+  (it need not, so a bisection can land on a nearer fitting tick). A short's
+  far bound is rounded toward the market to the tick.
 - **A trigger order fills no earlier than its trigger, at its own limit.** A
   working entry whose type is not `Limit` or `Market` is walked from its
   trigger (`price`); a stop-limit's `extra.conditionalOrderPrice` beyond the
   trigger rests until price reaches it, and either way it pays the limit (a
   market one pays the trigger plus the buffer). A trigger on the profit side
   activates first and is an ordinary leg. A candidate leg says the same with
-  `trigger`. A protective stop of any type with a limit worse than its trigger
-  exits at that limit (Bybit's protective stop-limit is `StopLoss`); a limit
-  better than the trigger may never fill, so it exits at the trigger as a
-  market exit.
+  `trigger`. A protective stop of any type exits at the worse of its limit and
+  a market exit at its trigger, buffer included (Bybit's protective stop-limit
+  is `StopLoss`): a limit within the buffer of the trigger never prices less
+  loss than a market stop there, and a limit better than the trigger may never
+  fill, so it exits at the trigger as a market exit.
 - **One-way: an entry that closes the other side opens its excess here.** This
-  side's resting and reserved entries close the open opposite position first,
-  in order; the candidate's own reducing part has already closed its share, so
-  after it the rest open in full. The reducing part itself still always goes
-  through (R3).
+  side's resting and reserved entries close the open opposite position in the
+  order they fill, never the order they are listed: at-once fills (market,
+  profit-side) first, then the walk's by price. Fills whose order cannot be
+  told apart close with their best prices first, leaving the worst open. The
+  candidate's own reducing part has already closed its share, so after it the
+  rest open in full. An entry whose price or trigger cannot be read refuses
+  (`noPrice`) whatever it would close, so a flip never sends past it; the
+  reducing part itself still always goes through in cap mode (R3).
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a
@@ -120,14 +127,20 @@ before editing:
   again until one is known. A send also needs growth of its own size since it
   went Unknown.
 - **A dismissal counts as a fill.** `dismissReservation` keeps the send as a
-  seen order that filled its whole size: that size is spent, so a release that
-  may have been its fill is reserved again, and the row stays until its order
-  is final or absent from the store. Dismissing the send that really filled
-  therefore never leaves another live send unreserved. Re-recording a send
-  keeps what its ledger already charged (`chargedGrowth`), so its next
+  seen order that filled its whole size: that size is spent, and the row stays
+  until its order is final or absent from the store. Every growth release on
+  its side is reserved again in the dismissal itself, since any of them may
+  have been its fill; the next reconcile releases those the remaining growth
+  still covers. Dismissing the send that really filled therefore never leaves
+  another live send unreserved, not even until the next reconcile. Re-recording
+  a send keeps what its ledger already charged (`chargedGrowth`), so its next
   sighting settles against that charge. `enforcedRisk.test.ts` checks the
-  reserved total against a venue simulator over random interleavings,
-  truthful dismissals included.
+  reserved total against a venue simulator over 20,000 random interleavings,
+  after every reconcile and every truthful dismissal (60 s timeout: CI is far
+  slower than a laptop).
+- **A release needs growth covering the send's whole size.** The float slack
+  in the growth checks is relative to the send and a few ulps of the position
+  values, so zero growth never releases a send, however small.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
