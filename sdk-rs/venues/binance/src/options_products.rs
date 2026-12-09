@@ -1,7 +1,8 @@
 //! Caller-owned option chain observations and account Greeks.
 use crate::{BinanceFutures, Pending, Query, reads};
 use safe_cex_engine::credential_selection::CredentialRole;
-use safe_cex_engine::model::{Market, OptionChainQuery, OptionGreeks, OptionRight, ProductKind};
+use safe_cex_engine::model::{Market, OptionChainQuery, OptionGreeks};
+use safe_cex_engine::option_chains::{self, OptionTerms};
 use safe_cex_engine::request_context::Context;
 use safe_cex_engine::{Command, Cx, ErrorKind, Response, VenueError};
 use serde::{Deserialize, Serialize};
@@ -75,22 +76,10 @@ struct Quote {
     greeks: Option<OptionGreeks>,
 }
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Terms<'a> {
-    underlying: &'a str,
-    expiry: f64,
-    strike: f64,
-    right: &'static str,
-    style: &'static str,
-    settlement: &'static str,
-    premium_asset: &'a str,
-    settle_asset: &'a str,
-}
-#[derive(Serialize)]
 struct OptionMarket<'a> {
     #[serde(flatten)]
     market: &'a Market,
-    option: Terms<'a>,
+    option: OptionTerms<'a>,
 }
 #[derive(Serialize)]
 struct ChainRow<'a> {
@@ -118,21 +107,14 @@ impl BinanceFutures {
         command: Command,
     ) -> Result<(), Command> {
         match command {
-            Command::FetchOptionExpiries { underlying, .. } => {
+            Command::FetchOptionChains { .. } => {
                 let Ok(root) = Self::read_context(cx, None) else {
                     return Ok(());
                 };
-                let mut expiries: Vec<f64> = cx
-                    .store
-                    .derivative_products()
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| p.underlying == underlying)
-                    .filter_map(|p| p.expiry)
-                    .collect();
-                expiries.sort_by(f64::total_cmp);
-                expiries.dedup();
-                match encode(&expiries) {
+                let chains = option_chains::option_chains(
+                    cx.store.derivative_products().unwrap_or_default(),
+                );
+                match encode(&chains) {
                     Ok(result) => {
                         let _ = cx.done_context(&root, result);
                     }
@@ -141,7 +123,7 @@ impl BinanceFutures {
                     }
                 }
             }
-            Command::FetchOptionChain { query, .. } => {
+            Command::FetchOptionChain { mut query, .. } => {
                 let Ok(root) = Self::read_context(cx, None) else {
                     return Ok(());
                 };
@@ -153,6 +135,12 @@ impl BinanceFutures {
                     || matches!((query.strike_min,query.strike_max),(Some(a),Some(b)) if a>b)
                 {
                     let _ = cx.fail_context(&root, error("Invalid option chain query"));
+                    return Ok(());
+                }
+                if let Err(refusal) =
+                    option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
+                {
+                    let _ = cx.fail_context(&root, refusal);
                     return Ok(());
                 }
                 self.issue_option_product(cx, root, Stage::Tickers(query));
@@ -306,28 +294,7 @@ impl BinanceFutures {
             serde_json::from_str(body).map_err(|_| error("Malformed option marks"))?;
         let mut rows = Vec::new();
         for product in cx.store.derivative_products().into_iter().flatten() {
-            if product.underlying != query.underlying
-                || query.expiry.is_some_and(|v| Some(v) != product.expiry)
-                || query
-                    .strike_min
-                    .is_some_and(|v| product.strike.is_none_or(|s| s < v))
-                || query
-                    .strike_max
-                    .is_some_and(|v| product.strike.is_none_or(|s| s > v))
-            {
-                continue;
-            }
-            let right = match product.kind {
-                ProductKind::Call => "call",
-                ProductKind::Put => "put",
-                _ => continue,
-            };
-            if query.right.is_some_and(|r| {
-                matches!(
-                    (r, product.kind),
-                    (OptionRight::Call, ProductKind::Put) | (OptionRight::Put, ProductKind::Call)
-                )
-            }) {
+            if !option_chains::matches(product, query) {
                 continue;
             }
             let Some(market) = cx.store.markets().get(product.market as usize) else {
@@ -371,20 +338,8 @@ impl BinanceFutures {
             rows.push(ChainRow {
                 market: OptionMarket {
                     market,
-                    option: Terms {
-                        underlying: &product.underlying,
-                        expiry: product
-                            .expiry
-                            .ok_or_else(|| error("Missing option expiry"))?,
-                        strike: product
-                            .strike
-                            .ok_or_else(|| error("Missing option strike"))?,
-                        right,
-                        style: "european",
-                        settlement: "cash",
-                        premium_asset: product.premium_asset.as_deref().unwrap_or(&market.quote),
-                        settle_asset: product.settlement_asset.as_deref().unwrap_or(&market.quote),
-                    },
+                    option: option_chains::terms(product, market)
+                        .ok_or_else(|| error("Incomplete option terms"))?,
                 },
                 quote,
             });

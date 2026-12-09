@@ -657,7 +657,7 @@ fn full_context_pool_refuses_before_transport_and_recovers_with_all_peers() {
 fn option_refused(command: Command) {
     let (mut e, a) = boot(false, true);
     assert!(a.is_empty());
-    assert!(!e.venue().capabilities().options);
+    assert!(e.venue().capabilities().options.is_none());
     e.handle_command(NOW, command, Some(60_000)).unwrap();
     let a = drain(&mut e);
     no_outbound(&a);
@@ -692,11 +692,8 @@ fn option_chain_is_refused_before_venue_entry() {
     });
 }
 #[test]
-fn option_expiries_are_refused_before_venue_entry() {
-    option_refused(Command::FetchOptionExpiries {
-        command: 700,
-        underlying: "BTC".into(),
-    });
+fn option_chains_are_refused_before_venue_entry() {
+    option_refused(Command::FetchOptionChains { command: 700 });
 }
 #[test]
 fn account_greeks_are_refused_before_venue_entry() {

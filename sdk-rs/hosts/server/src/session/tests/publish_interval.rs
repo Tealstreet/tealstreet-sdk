@@ -519,6 +519,102 @@ fn publication_metadata_is_not_an_engine_option_or_account_identity() {
     }
 }
 
+#[test]
+fn section_deltas_are_connection_local_and_need_revision_two() {
+    let plain = acct_init();
+    assert!(!plain.publication().ok().unwrap().section_deltas);
+    for (value, enabled) in [
+        (json!(2), true),
+        (json!(3), true),
+        (json!(1), false),
+        (json!("2"), false),
+        (json!(null), false),
+    ] {
+        let mut init = plain.clone();
+        init.scxf_section_deltas = Some(value);
+        assert_eq!(init.publication().ok().unwrap().section_deltas, enabled);
+        assert_eq!(plain.fingerprint(), init.fingerprint());
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::to_value(&init).unwrap()
+        );
+    }
+}
+
+/// TEAL-406: a negotiated pump sends native sections as revision-2 patches
+/// against its own last send, starting whole; another pump keeps revision one.
+#[tokio::test]
+async fn a_negotiated_pump_patches_native_sections_against_its_own_last_send() {
+    tokio::task::LocalSet::new().run_until(async {
+        use safe_cex_engine::store_frame_wire::{Section, append, delta, encode};
+        let (session, _unused, account, snapshot) = setup(None).await;
+        for negotiated in [true, false] {
+            let (input, outgoing) = tokio::sync::mpsc::channel(8);
+            let (_cancel, canceled) = tokio::sync::watch::channel(false);
+            let (out, mut sent, _) = Out::channel(64);
+            let (dropped, _dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_rate, rate_rx) = tokio::sync::watch::channel(Preferences {
+                section_deltas: negotiated,
+                ..Preferences::default()
+            });
+            let task = tokio::task::spawn_local(pump(
+                safe_cex_native::ClientLink { outgoing, canceled },
+                1,
+                dropped,
+                account.handle.clone(),
+                "acct".into(),
+                "acct".into(),
+                out,
+                Arc::default(),
+                Arc::default(),
+                None,
+                rate_rx,
+            ));
+            let rows = |pnl: f64| {
+                encode(&json!([{"id": "p1", "symbol": "BTCUSDT", "pnl": pnl}, {"id": "p2", "symbol": "ETHUSDT", "pnl": 0.0}]))
+            };
+            // The snapshot carries every native section; then two updates of one.
+            let first_frame = bytes(&snapshot);
+            let time = f64::from_le_bytes(first_frame[8..16].try_into().unwrap());
+            let mut frames = vec![first_frame];
+            for (step, pnl) in [1.0, 2.0].into_iter().enumerate() {
+                let mut frame = safe_cex_engine::store_frame_wire::empty(time + 60.0 * (step + 1) as f64);
+                append(&mut frame, Section::DisplayedPositions, &rows(pnl));
+                frames.push(frame);
+            }
+            for frame in frames {
+                input.send(Outgoing::Frame(frame.into())).await.unwrap();
+            }
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                let message: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if message["d"]["op"] != "frame" {
+                    continue;
+                }
+                let data = bytes(&message);
+                let mut at = 16;
+                for (kind, payload) in safe_cex_engine::wire::sections(&data) {
+                    if kind == Section::DisplayedPositions as u16 {
+                        let revision = u16::from_le_bytes([data[at + 2], data[at + 3]]);
+                        let header = |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
+                        seen.push((revision, (revision == delta::REVISION).then(|| (header(4), header(8)))));
+                    }
+                    at += 8 + payload.len();
+                }
+            }
+            if negotiated {
+                assert_eq!(seen[0], (delta::REVISION, Some((0, 1))));
+                assert_eq!(seen[2], (delta::REVISION, Some((2, 3))), "the last update is a patch");
+            } else {
+                assert!(seen.iter().all(|section| *section == (1, None)), "{seen:?}");
+            }
+            task.abort();
+        }
+        session.close();
+        account.handle.dispose();
+    }).await;
+}
+
 async fn saturated_pump(change_interval: bool) {
     let backlog = safe_cex_native::ServerConfig::default().client_queue_capacity;
     let (session, _unused, account, snapshot) = setup(None).await;
@@ -530,6 +626,7 @@ async fn saturated_pump(change_interval: bool) {
     let (rate, rate_rx) = tokio::sync::watch::channel(Preferences {
         interval: if change_interval { 5000 } else { 50 },
         tickers: None,
+        section_deltas: false,
     });
     let task = tokio::task::spawn_local(pump(
         safe_cex_native::ClientLink { outgoing, canceled },

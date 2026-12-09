@@ -14,6 +14,7 @@ import type {
   OHLCVOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderHistoryOptions,
   PlaceOrderOpts,
@@ -36,7 +37,7 @@ import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { buildOptionChain, optionExpiries } from '../bybit/bybit.options';
+import { ambiguousChainError, buildOptionChain, optionChains } from '../bybit/bybit.options';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './binanceoptions.api';
 import {
@@ -187,13 +188,15 @@ export class BinanceOptionsExchange extends BaseExchange {
   };
 
   fetchOptionChain = async (query: OptionChainQuery): Promise<OptionChainRow[]> => {
+    const ambiguous = ambiguousChainError(this.store.markets, query);
+    if (ambiguous) throw ambiguous;
     const { tickers, marks } = await this.fetchTickerAndMarkRows();
     const tickerBySymbol = new Map(tickers.map((t) => [t.symbol, t]));
     const quotes = marks.map((m) => mapBinanceOptionQuote(m, tickerBySymbol.get(m.symbol)));
     return buildOptionChain(this.store.markets, quotes, query);
   };
 
-  fetchOptionExpiries = async (underlying: string): Promise<number[]> => optionExpiries(this.store.markets, underlying);
+  fetchOptionChains = async (): Promise<OptionChainSummary[]> => optionChains(this.store.markets);
 
   fetchAccountGreeks = async (): Promise<AccountGreeks[]> => {
     const { data } = await this.xhr.get<Row>(ENDPOINTS.ACCOUNT);

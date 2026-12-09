@@ -47,11 +47,20 @@ fn catalogue_and_tickers_keep_option_terms_and_native_contract_units() {
     assert_eq!(market.precision.price, 5.);
     assert_eq!(market.contract_size, Some(1.));
     assert_eq!(market.is_expiring, Some(true));
+    assert_eq!(market.is_inverse, Some(false));
     let product = &store.derivative_products().unwrap()[0];
     assert_eq!(product.kind, ProductKind::Call);
     assert_eq!(
         (product.underlying.as_str(), product.expiry, product.strike),
         ("BTC", Some(1798185600000.), Some(85000.))
+    );
+    assert_eq!(
+        (
+            product.chain.as_deref(),
+            product.index.as_deref(),
+            product.settlement_price
+        ),
+        (Some("BTCUSDT"), Some("BTCUSDT"), None)
     );
     let ticker = &store.tickers()[0];
     assert_eq!(
@@ -154,6 +163,66 @@ fn invalid_member_refuses_the_whole_batch_before_any_write() {
         assert_eq!(h.failures.len(), 1);
         assert_eq!(h.failures[0].1.outcome, Some(Outcome::NotSent));
     }
+}
+#[test]
+fn the_option_record_declares_eapi_limit_only_orders_and_refuses_before_any_write() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_engine::{ErrorKind, OptionGreeksSource, OptionRfq};
+    let mut h = started(true);
+    let record = h.engine.venue().capabilities().options.expect("options");
+    assert!(record.chain);
+    assert_eq!(record.account_greeks, OptionGreeksSource::Venue);
+    assert!(!record.iv_orders && !record.market_orders && !record.trigger_orders);
+    assert!(record.resting_reduce_only);
+    assert!(!record.native_amend);
+    assert_eq!(
+        record.time_in_force,
+        [
+            TimeInForce::GoodTillCancel,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill,
+            TimeInForce::PostOnly
+        ]
+    );
+    assert_eq!(record.rfq, OptionRfq::None);
+    h.requests.clear();
+    for (command, order, reason) in [
+        (
+            81,
+            PlaceOrderOpts {
+                kind: OrderType::Market,
+                ..limit()
+            },
+            "accept limit orders only",
+        ),
+        (
+            82,
+            PlaceOrderOpts {
+                implied_volatility: Some(0.55),
+                ..limit()
+            },
+            "accept no implied-volatility price",
+        ),
+        (
+            83,
+            PlaceOrderOpts {
+                stop_loss: Some(800.),
+                ..limit()
+            },
+            "accept no trigger, stop-loss or take-profit order",
+        ),
+    ] {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![order],
+        }));
+        let (id, error) = h.failures.pop().expect("refused");
+        assert_eq!(id, command);
+        assert_eq!(error.message, format!("Binance options {reason}"));
+        assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+    assert!(h.requests.is_empty());
 }
 #[test]
 fn maximum_is_refused_without_splitting_or_reusing_client_identity() {
@@ -447,6 +516,7 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         command: 101,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -465,11 +535,58 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         .as_ref()
         .unwrap();
     assert!(result.contains("\"right\":\"call\""));
+    assert!(
+        result.contains("\"chain\":\"BTCUSDT\",\"index\":\"BTCUSDT\",\"settlementPrice\":null")
+    );
+    assert!(result.contains("\"isInverse\":false"));
     assert!(result.contains("\"askIv\":0.0"));
     assert!(result.contains("\"vega\":137.16680603"));
     assert!(result.contains("\"underlyingPrice\":81565.34009019"));
     assert!(h.requests.is_empty());
     assert!(h.sockets.is_empty());
+}
+#[test]
+fn an_unqualified_option_chain_query_before_the_catalogue_loads_is_refused_before_sending() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Options,
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.requests.clear();
+    h.event(Event::Command(Command::FetchOptionChain {
+        command: 105,
+        query: safe_cex_engine::model::OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    }));
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 105).unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(!h.has_request("/eapi/v1/ticker"), "nothing is sent");
+}
+#[test]
+fn option_chains_list_each_chain_with_its_expiries_without_io() {
+    let mut h = started(false);
+    h.event(Event::Command(Command::FetchOptionChains { command: 104 }));
+    let result = h
+        .done
+        .iter()
+        .find(|(id, _)| *id == 104)
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result).unwrap(),
+        serde_json::json!([{"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT",
+            "premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]}])
+    );
+    assert!(h.requests.is_empty());
 }
 #[test]
 fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
@@ -478,6 +595,7 @@ fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
         command: 102,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -489,10 +607,7 @@ fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
     h.reply(first.id, 200, "", DAILY);
     assert!(!h.has_request("/eapi/v1/mark"));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 102).count(), 1);
-    h.event(Event::Command(Command::FetchOptionExpiries {
-        command: 102,
-        underlying: "BTC".into(),
-    }));
+    h.event(Event::Command(Command::FetchOptionChains { command: 102 }));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 102).count(), 2);
 }
 #[test]
@@ -606,6 +721,7 @@ fn chain_sorts_expiry_then_strike_then_call_before_put() {
         command: 104,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -712,10 +828,7 @@ fn advertised_option_commands_cross_the_compiled_json_ingress() {
             r#"{"op":"fetchOptionChain","command":901,"query":{"underlying":"BTC"}}"#,
             Some("/eapi/v1/ticker"),
         ),
-        (
-            r#"{"op":"fetchOptionExpiries","command":901,"underlying":"BTC"}"#,
-            None,
-        ),
+        (r#"{"op":"fetchOptionChains","command":901}"#, None),
         (
             r#"{"op":"fetchAccountGreeks","command":901}"#,
             Some("/eapi/v1/marginAccount"),

@@ -195,5 +195,5 @@ it('keeps native policy unknown before a record arrives and retains the base met
   expect(exchange.engineCapabilities).toBeUndefined();
   expect(exchange.capabilities).not.toHaveProperty('orderHistoryNeedsSymbol');
   expect(exchange.capabilities).toHaveProperty('startup', true);
-  expect(exchange.capabilities).toMatchObject({ optionChain: false, optionExpiries: false, accountGreeks: false });
+  expect(exchange.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
 });

@@ -6,9 +6,8 @@ use crate::wire::*;
 use crate::{BybitLinear, Category, MARKETS_PATH, Pending, Rest, Then, venue_error};
 use safe_cex_engine::classify::{self, Native, NativeCode, ReadRetry, Released};
 use safe_cex_engine::json::ArrayAt;
-use safe_cex_engine::model::{
-    DerivativeProduct, Market, OptionChainQuery, OptionGreeks, OptionRight, ProductKind,
-};
+use safe_cex_engine::model::{OptionChainQuery, OptionGreeks};
+use safe_cex_engine::option_chains::{self, OptionTerms};
 use safe_cex_engine::request_context::{
     Context, Credential, Operation, Policy, RetryEvidence, RetryPolicy,
 };
@@ -18,6 +17,28 @@ use serde::{Deserialize, Serialize};
 type Opt<'a> = Option<Str<'a>>;
 
 pub(crate) const GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day";
+
+/// Bybit option orders, from `POST /v5/order/create` and `/v5/order/amend`
+/// (bybit-exchange.github.io/docs/v5/order/create-order): `orderType` Market or
+/// Limit; `timeInForce` GTC, IOC, FOK or PostOnly (verified live on mainnet
+/// 2026-12-09: a resting option PostOnly reports `PostOnly` back, a crossing one
+/// cancels with `EC_PostOnlyWillTakeLiquidity`); `orderIv` is option only; `triggerPrice`
+/// is linear and inverse only, and option orders carry only full-size market
+/// TP/SL, which this SDK does not send; `reduceOnly` is valid for option with no
+/// time-in-force condition. Amends
+/// go through `/v5/order/amend`; greeks come from `/v5/asset/coin-greeks`.
+pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
+    safe_cex_engine::OptionCapabilities {
+        chain: true,
+        account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+        iv_orders: true,
+        market_orders: true,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: true,
+        time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+        rfq: safe_cex_engine::OptionRfq::None,
+    };
 
 /// One option query in flight under its command's Read Context.
 pub enum Request {
@@ -179,49 +200,16 @@ pub(crate) fn on_item(request: &mut Request, item: &str) {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Terms<'a> {
-    underlying: &'a str,
-    expiry: f64,
-    strike: f64,
-    right: &'static str,
-    style: &'static str,
-    settlement: &'static str,
-    premium_asset: &'a str,
-    settle_asset: &'a str,
-}
-
-#[derive(Serialize)]
 struct OptionMarket<'a> {
     #[serde(flatten)]
-    market: &'a Market,
-    option: Terms<'a>,
+    market: &'a safe_cex_engine::model::Market,
+    option: OptionTerms<'a>,
 }
 
 #[derive(Serialize)]
 struct ChainRow<'a> {
     market: OptionMarket<'a>,
     quote: &'a Quote,
-}
-
-fn matches(product: &DerivativeProduct, query: &OptionChainQuery) -> bool {
-    product.underlying == query.underlying
-        && matches!(product.kind, ProductKind::Call | ProductKind::Put)
-        && query
-            .expiry
-            .is_none_or(|expiry| product.expiry == Some(expiry))
-        && query.right.is_none_or(|right| {
-            matches!(
-                (right, product.kind),
-                (OptionRight::Call, ProductKind::Call) | (OptionRight::Put, ProductKind::Put)
-            )
-        })
-        && query
-            .strike_min
-            .is_none_or(|min| product.strike.is_some_and(|strike| strike >= min))
-        && query
-            .strike_max
-            .is_none_or(|max| product.strike.is_some_and(|strike| strike <= max))
 }
 
 impl BybitLinear {
@@ -238,7 +226,11 @@ impl BybitLinear {
         false
     }
 
-    pub(crate) fn fetch_option_chain(&mut self, cx: &mut Cx<'_, Pending>, query: OptionChainQuery) {
+    pub(crate) fn fetch_option_chain(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut query: OptionChainQuery,
+    ) {
         // The engine owns an initial admission refusal.
         let Ok(context) = cx.admit_http_command(read_policy()) else {
             return;
@@ -254,6 +246,12 @@ impl BybitLinear {
             || matches!((query.strike_min, query.strike_max), (Some(min), Some(max)) if min > max)
         {
             let refusal = refused("Invalid Bybit option chain query", ErrorKind::InvalidInput);
+            let _ = cx.fail_context(&context, refusal);
+            return;
+        }
+        if let Err(refusal) =
+            option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
+        {
             let _ = cx.fail_context(&context, refusal);
             return;
         }
@@ -291,30 +289,16 @@ impl BybitLinear {
     }
 
     /// Answered from the catalogue under the command's own authority.
-    pub(crate) fn fetch_option_expiries(&self, cx: &mut Cx<'_, Pending>, underlying: &str) {
+    pub(crate) fn fetch_option_chains(&self, cx: &mut Cx<'_, Pending>) {
         let Ok(context) = cx.admit_http_command(entry_policy(Operation::Read)) else {
             return;
         };
         if !self.options_enabled(cx, &context) {
             return;
         }
-        let mut expiries: Vec<f64> = cx
-            .store
-            .derivative_products()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                row.underlying == underlying
-                    && matches!(row.kind, ProductKind::Call | ProductKind::Put)
-            })
-            .filter_map(|row| row.expiry)
-            .collect();
-        expiries.sort_by(f64::total_cmp);
-        expiries.dedup();
-        let _ = cx.done_context(
-            &context,
-            serde_json::to_string(&expiries).unwrap_or_default(),
-        );
+        let chains =
+            option_chains::option_chains(cx.store.derivative_products().unwrap_or_default());
+        let _ = cx.done_context(&context, serde_json::to_string(&chains).unwrap_or_default());
     }
 
     /// The GET credential: the read key when configured, else the primary.
@@ -468,33 +452,14 @@ impl BybitLinear {
                     .derivative_products()
                     .into_iter()
                     .flatten()
-                    .filter(|row| matches(row, &query))
+                    .filter(|row| option_chains::matches(row, &query))
                     .filter_map(|product| {
                         let market = cx.store.markets().get(product.market as usize)?;
                         let quote = quotes.iter().find(|quote| quote.symbol == market.symbol)?;
                         Some(ChainRow {
                             market: OptionMarket {
                                 market,
-                                option: Terms {
-                                    underlying: &product.underlying,
-                                    expiry: product.expiry?,
-                                    strike: product.strike?,
-                                    right: if product.kind == ProductKind::Call {
-                                        "call"
-                                    } else {
-                                        "put"
-                                    },
-                                    style: "european",
-                                    settlement: "cash",
-                                    premium_asset: product
-                                        .premium_asset
-                                        .as_deref()
-                                        .unwrap_or(&market.quote),
-                                    settle_asset: product
-                                        .settlement_asset
-                                        .as_deref()
-                                        .unwrap_or(&market.quote),
-                                },
+                                option: option_chains::terms(product, market)?,
                             },
                             quote,
                         })

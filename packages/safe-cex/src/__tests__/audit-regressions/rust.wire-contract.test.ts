@@ -135,6 +135,9 @@ it('refuses unknown fill sides and leaves unknown derivative kinds absent', () =
     settlement: () => 'cash',
     settleAsset: () => 'USD',
     premiumAsset: () => 'USD',
+    settlementPrice: Float64Array.of(Number.NaN),
+    chain: () => 'A',
+    index: () => 'A',
   };
   const current = frame({
     markets: () => markets(['A']),

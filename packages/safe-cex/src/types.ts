@@ -165,6 +165,8 @@ export type OptionQuote = {
 
 export type OptionChainQuery = {
   readonly underlying: string;
+  /** Required when the underlying has more than one chain. */
+  readonly chain?: string;
   readonly expiry?: number;
   readonly right?: OptionRight;
   readonly strikeMin?: number;
@@ -174,6 +176,17 @@ export type OptionChainQuery = {
 export type OptionChainRow = {
   readonly market: Market;
   readonly quote: OptionQuote;
+};
+
+/** One option chain on a venue and its listed expiries, from the catalogue. */
+export type OptionChainSummary = {
+  readonly chain: string;
+  readonly underlying: string;
+  readonly index: string;
+  readonly premiumAsset: string;
+  readonly settleAsset: string;
+  /** Ascending, ms since epoch. */
+  readonly expiries: number[];
 };
 
 export type AccountGreeks = {

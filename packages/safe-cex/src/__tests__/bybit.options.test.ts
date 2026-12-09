@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ambiguousChainError,
   buildOptionChain,
   BYBIT_GREEK_UNITS,
   mapBybitCoinGreeks,
   mapBybitOptionInstrument,
   mapBybitOptionTicker,
-  optionExpiries,
+  optionChains,
 } from './reference/bybit/bybit.options';
 
 // Recorded from api.bybit.com on 2026-10-14.
@@ -57,7 +58,11 @@ describe('mapBybitOptionInstrument', () => {
       settlement: 'cash',
       premiumAsset: 'USDT',
       settleAsset: 'USDT',
+      chain: 'BTCUSDT',
+      index: 'BTCUSDT',
+      settlementPrice: null,
     });
+    expect(market.isInverse).toBe(false);
     expect(market.precision).toEqual({ amount: 0.01, price: 5 });
     expect(market.limits.price).toEqual({ min: 5 });
     expect(market.limits.amount).toEqual({ min: 0.01, max: 500 });
@@ -122,8 +127,35 @@ describe('buildOptionChain', () => {
     expect(buildOptionChain(markets, quotes.slice(1), { underlying: 'BTC' })).toHaveLength(2);
   });
 
-  it('lists distinct expiries in order', () => {
-    expect(optionExpiries(markets, 'BTC')).toEqual([1793952000000, 1795766400000]);
+  it('lists each chain with its distinct expiries in order', () => {
+    expect(optionChains(markets)).toEqual([
+      {
+        chain: 'BTCUSDT',
+        underlying: 'BTC',
+        index: 'BTCUSDT',
+        premiumAsset: 'USDT',
+        settleAsset: 'USDT',
+        expiries: [1793952000000, 1795766400000],
+      },
+    ]);
+  });
+
+  it('needs a query to name one of several chains on an underlying', () => {
+    const usdc = mapBybitOptionInstrument({
+      ...CALL,
+      symbol: 'BTC-6NOV26-84000-C',
+      quoteCoin: 'USDC',
+      settleCoin: 'USDC',
+    })!;
+    const both = [...markets, usdc];
+    expect(optionChains(both).map((c) => c.chain)).toEqual(['BTCUSDC', 'BTCUSDT']);
+    expect(ambiguousChainError(markets, { underlying: 'BTC' })).toBeUndefined();
+    expect(ambiguousChainError(both, { underlying: 'BTC' })?.message).toMatch(/BTCUSDC, BTCUSDT/);
+    expect(ambiguousChainError(both, { underlying: 'BTC', chain: 'BTCUSDC' })).toBeUndefined();
+    const quote = mapBybitOptionTicker({ ...CALL_TICKER, symbol: usdc.symbol });
+    expect(
+      buildOptionChain(both, [...quotes, quote], { underlying: 'BTC', chain: 'BTCUSDC' }).map((r) => r.market.symbol),
+    ).toEqual([usdc.symbol]);
   });
 });
 

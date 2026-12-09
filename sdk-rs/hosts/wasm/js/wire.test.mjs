@@ -752,6 +752,25 @@ test('optional NONE references remain absent independently of required identitie
   assert.throws(() => legacy.positions(), /unsupported POSITIONS revision/);
 });
 
+test('derivative products read the appended option chain columns, absent from an older producer', () => {
+  const legacy = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 48, write(view, offset) {
+    view.setUint32(offset, 1, true);
+  } }]), ['BTC']).derivativeProducts();
+  assert.equal(legacy.settlementPrice, undefined);
+  assert.equal(legacy.chain(0), undefined);
+  assert.equal(legacy.index(0), undefined);
+  const products = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 64, write(view, offset) {
+    view.setUint32(offset, 1, true);
+    view.setFloat64(offset + 48, 101250.5, true);
+    view.setUint32(offset + 56, 1, true);
+    view.setUint32(offset + 60, NONE, true);
+  } }]), ['BTC', 'BTCUSDT']).derivativeProducts();
+  assert.equal(products.underlying(0), 'BTC');
+  assert.deepEqual([...products.settlementPrice], [101250.5]);
+  assert.equal(products.chain(0), 'BTCUSDT');
+  assert.equal(products.index(0), undefined);
+});
+
 test('revision one preserves pretty symbols, independent order fields and orphan symbols', () => {
   const frame = withStrings(numericFrame([SECTION.MARKETS, SECTION.TICKERS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.SETTINGS, SECTION.FILLS].map((kind) => revisedTable(kind))));
   assert.equal(frame.markets().prettySymbol(0), 'BTC-USD');
@@ -1172,6 +1191,35 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   assert.equal(numericFrame([]).capabilities(), undefined);
 });
 
+test('the option record decodes from the third capabilities word', () => {
+  const capabilities = (flags, options, length = 16) =>
+    numericFrame([{ kind: SECTION.CAPABILITIES, length, write: (view, at) => {
+      view.setUint32(at, flags, true);
+      view.setUint32(at + 4, 0, true);
+      if (length >= 12) view.setUint32(at + 8, options, true);
+    } }]).capabilities();
+  // Matches `the_option_word_packs_flags_tif_then_greek_source_and_rfq` in capabilities.rs.
+  const word = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (2 << 12) | (1 << 16);
+  assert.deepEqual(capabilities(1 << 10, word).optionCapabilities, {
+    chain: false,
+    ivOrders: true,
+    marketOrders: true,
+    triggerOrders: true,
+    restingReduceOnly: false,
+    nativeAmend: true,
+    timeInForce: ['GoodTillCancel', 'PostOnly'],
+    accountGreeks: 'derived',
+    rfq: 'taker',
+  });
+  assert.equal(capabilities(1 << 10, word).options, true);
+  // Without options the word is zero and the record is null.
+  assert.equal(capabilities(0, 0).optionCapabilities, null);
+  // An engine that predates the record writes two words: the record is absent, not null.
+  assert.equal(Object.hasOwn(capabilities(1 << 10, 0, 8), 'optionCapabilities'), false);
+  assert.throws(() => capabilities(1 << 10, 3 << 12), /optionCapabilities.accountGreeks/);
+  assert.throws(() => capabilities(1 << 10, 2 << 16), /optionCapabilities.rfq/);
+});
+
 test('market flags carry quantity units in bits 8..12', () => {
   assert.equal(marketQuantityUnits(1), 'base');
   assert.equal(marketQuantityUnits(1 | (3 << 8)), 'contractCount');
@@ -1430,7 +1478,7 @@ test('native store sections reject malformed lengths, tags, counts, padding and 
   invalid((v) => v.setUint32(24, 1, true), /invalid native store section length/);
   invalid((v) => v.setUint8(39, 1), /padding/);
   assert.throws(() => numericFrame([nativeSection(kind, []), nativeSection(kind, [])]).activeChasers(), /duplicate native store section/);
-  const badRevision = nativeSection(kind, []); badRevision.revision = 2;
+  const badRevision = nativeSection(kind, []); badRevision.revision = 3;
   assert.throws(() => numericFrame([badRevision]), /unsupported section/);
   const section = nativeSection(SECTION.BALANCE_INFO, 'x');
   const frame = numericFrame([section]); frame.view.setUint32(29, 100, true);

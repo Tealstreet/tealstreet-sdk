@@ -16,7 +16,7 @@ fn market_option_terms_and_price_limit_decode_natively_and_round_trip() {
     input["limits"]["price"] = json!({"min": 5});
     input["option"] = json!({"underlying":"BTC", "expiry":1798358400000.0_f64, "strike":100000,
         "right":"call", "style":"european", "settlement":"cash", "premiumAsset":"USDC",
-        "settleAsset":"USDC"});
+        "settleAsset":"USDC", "chain":"BTCUSDC", "index":"BTCUSD", "settlementPrice":null});
     let native: Market = serde_json::from_value(input.clone()).unwrap();
     let option = native.option.as_ref().expect("OPTION native terms");
     assert_eq!(option.underlying, "BTC", "OPTION native underlying");
@@ -43,6 +43,9 @@ fn market_option_terms_and_price_limit_decode_natively_and_round_trip() {
     );
     assert_eq!(option.premium_asset, "USDC", "OPTION native premium asset");
     assert_eq!(option.settle_asset, "USDC", "OPTION native settle asset");
+    assert_eq!(option.chain, "BTCUSDC", "OPTION native chain");
+    assert_eq!(option.index, "BTCUSD", "OPTION native index");
+    assert_eq!(option.settlement_price, None, "OPTION unsettled price");
     assert_eq!(
         native.limits.price.as_ref().map(|p| p.min.to_bits()),
         Some(5.0_f64.to_bits()),
@@ -99,6 +102,27 @@ fn market_option_terms_and_price_limit_decode_natively_and_round_trip() {
         assert!(
             serde_json::from_value::<Market>(bad).is_err(),
             "OPTION refuses unknown {path}"
+        );
+    }
+    let mut settled = input.clone();
+    settled["option"]["settlementPrice"] = json!(101_250.5);
+    let settled: Market = serde_json::from_value(settled).unwrap();
+    assert_eq!(
+        settled.option.as_ref().unwrap().settlement_price,
+        Some(101_250.5),
+        "OPTION published settlement price"
+    );
+    assert_eq!(
+        serde_json::to_value(&native).unwrap()["option"]["settlementPrice"],
+        Value::Null,
+        "OPTION unsettled price stays an explicit null"
+    );
+    for path in ["chain", "index", "settlementPrice"] {
+        let mut missing = input.clone();
+        missing["option"].as_object_mut().unwrap().remove(path);
+        assert!(
+            serde_json::from_value::<Market>(missing).is_err(),
+            "OPTION requires {path}"
         );
     }
     let mut null = input.clone();

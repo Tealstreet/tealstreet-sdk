@@ -16,7 +16,9 @@ measurement replaces it if it differs, and later Derive PRs raise it as they add
 
 The combined engine now includes the Derive feature. A local combined build with the same
 toolchain measured 19397053 B against a cap of 19172352 B; rule 17 gives
-ceil((19397053 + 10 KiB) / 1 KiB) KiB = 19407872 B.
+ceil((19397053 + 10 KiB) / 1 KiB) KiB = 19407872 B. Merging master after #4161 raised the
+base combined cap by 13312 B (19172352 to 19185664), so the Derive delta of 235520 B now sits
+on that base: 19421184 B. CI's combined measurement replaces it if it differs.
 
 ## 2026-12-08 — Hyperliquid on-demand amend quotes (EWR/F3N)
 
@@ -4745,3 +4747,17 @@ Cause: #4093's BloFin amend read-back retry in `sdk-rs/venues/blofin`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | blofin | 2341912 (job 147799423668) | 2341888 | 2353152 |
+
+## 2026-12-09 — #4161 raises caps at b0c6ca62
+
+At #4161 head `b0c6ca62`, Rust SDK run 48237157134 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `1ee03f55` (CI's merged master; master run 48233171921): bybit +9659 B (master 2884229 B), combined +5226 B (master 19169325 B).
+Cause: TEAL-422 option chain/index/settlementPrice terms plus the merged TEAL-423 option record.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19174551 (job 148075856969) | 19172352 | 19185664 |
+| bybit | 2893888 (job 148075858145) | 2891776 | 2905088 |

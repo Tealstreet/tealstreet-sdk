@@ -349,6 +349,23 @@ impl Store {
         self.derivative_products.as_deref()
     }
 
+    /// The symbol's derivative terms name a call or a put.
+    #[cfg(any(test, feature = "product-semantics"))]
+    pub fn is_option_market(&self, symbol: &str) -> bool {
+        let Some(&market) = self.market_by_symbol.get(symbol) else {
+            return false;
+        };
+        self.derivative_products.as_ref().is_some_and(|products| {
+            products.iter().any(|product| {
+                product.market == market
+                    && matches!(
+                        product.kind,
+                        crate::model::ProductKind::Call | crate::model::ProductKind::Put
+                    )
+            })
+        })
+    }
+
     #[cfg(any(test, feature = "product-semantics"))]
     pub fn set_derivative_products(&mut self, products: Vec<DerivativeProduct>) {
         if self.derivative_products.as_ref() != Some(&products) {
@@ -1998,6 +2015,18 @@ impl Store {
             rows.iter()
                 .map(|row| crate::market_output::optional(row.strike)),
         );
+        // Appended after the original columns, so older readers ignore them.
+        w.f64s(
+            rows.iter()
+                .map(|row| crate::market_output::optional(row.settlement_price)),
+        );
+        for row in rows {
+            let refs = [
+                w.optional_string(row.chain.as_deref()),
+                w.optional_string(row.index.as_deref()),
+            ];
+            w.u32s(refs);
+        }
         w.end();
     }
 
@@ -4153,6 +4182,9 @@ mod tests {
             premium_asset: None,
             style: None,
             settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
         }]);
         let metadata = PositionGreeks {
             position_id: store.positions[0].id.clone(),

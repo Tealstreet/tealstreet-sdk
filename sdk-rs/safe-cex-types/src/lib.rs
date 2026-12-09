@@ -126,6 +126,15 @@ pub struct OptionTerms {
     /// The asset the premium is quoted in, which is the unit of `price` on an option order.
     pub premium_asset: String,
     pub settle_asset: String,
+    /// Venue-scoped ID of the option chain: every expiry and strike sharing underlying,
+    /// index and settlement. Unrelated to an EIP-712 chain ID.
+    pub chain: String,
+    /// The price index the option settles against.
+    pub index: String,
+    /// Published after settlement, null before.
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub settlement_price: Option<f64>,
 }
 
 /// Greeks as the venue publishes them; `units` records what was measured.
@@ -346,6 +355,13 @@ pub struct OptionQuote {
 #[ts(optional_fields)]
 pub struct OptionChainQuery {
     pub underlying: String,
+    /// Required when the underlying has more than one chain.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chain: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -378,6 +394,20 @@ pub struct OptionChainQuery {
 pub struct OptionChainRow {
     pub market: Market,
     pub quote: OptionQuote,
+}
+
+/// One option chain on a venue and its listed expiries, from the catalogue.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct OptionChainSummary {
+    pub chain: String,
+    pub underlying: String,
+    pub index: String,
+    pub premium_asset: String,
+    pub settle_asset: String,
+    /// Ascending, ms since epoch.
+    pub expiries: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -1334,9 +1364,10 @@ mod strict_codecs {
         AccountGreeks, BothPositionSide, Candle, ClosedPnlEntry, Execution, ExecutionsOptions,
         ExtendedTimeframe, HistoricalOrder, HistoricalTrade, HistoricalTradeOptions,
         IncomeHistoryOptions, IncomeRecord, MarginType, MessageHandlerStatsType, OHLCVOptions,
-        OHLCVSOptions, OptionChainQuery, OptionChainRow, OptionGreeks, OptionQuote, OrderBook,
-        OrderHistoryOptions, OrderRiskProfile, PositionMode, PublicExchangeOptions, PublicTrade,
-        RequestOutcome, RequestOutcomeCounts, SecondsTimeframe, Ticker, ValidateAccountResult,
+        OHLCVSOptions, OptionChainQuery, OptionChainRow, OptionChainSummary, OptionGreeks,
+        OptionQuote, OrderBook, OrderHistoryOptions, OrderRiskProfile, PositionMode,
+        PublicExchangeOptions, PublicTrade, RequestOutcome, RequestOutcomeCounts, SecondsTimeframe,
+        Ticker, ValidateAccountResult,
     };
     use super::{
         AccountValidationError, AnyTimeframe, Balance, ExchangeOptionsAuth,
@@ -1639,6 +1670,17 @@ mod strict_codecs {
         settlement: OptionTermsSettlement,
         premium_asset: String,
         settle_asset: String,
+        chain: String,
+        index: String,
+        #[serde(deserialize_with = "required_nullable_number")]
+        settlement_price: Option<f64>,
+    }
+
+    // Present on every option, null until settlement: absence is a malformed record.
+    fn required_nullable_number<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<f64>, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
     }
 
     impl<'de> serde::Deserialize<'de> for super::OptionTerms {
@@ -1812,6 +1854,12 @@ mod strict_codecs {
             deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
+        chain: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
         expiry: Option<f64>,
         #[serde(
             default,
@@ -1850,6 +1898,24 @@ mod strict_codecs {
     impl<'de> serde::Deserialize<'de> for super::OptionChainRow {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             WireOptionChainRow::deserialize(crate::strict_decode::object(deserializer))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OptionChainSummary")]
+    #[serde(rename_all = "camelCase")]
+    struct WireOptionChainSummary {
+        chain: String,
+        underlying: String,
+        index: String,
+        premium_asset: String,
+        settle_asset: String,
+        expiries: Vec<f64>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OptionChainSummary {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            WireOptionChainSummary::deserialize(crate::strict_decode::object(deserializer))
         }
     }
 
@@ -2923,6 +2989,7 @@ mod strict_codecs {
             crate::strict_decode::tests::record::<OptionQuote>("OptionQuote");
             crate::strict_decode::tests::record::<OptionChainQuery>("OptionChainQuery");
             crate::strict_decode::tests::record::<OptionChainRow>("OptionChainRow");
+            crate::strict_decode::tests::record::<OptionChainSummary>("OptionChainSummary");
             crate::strict_decode::tests::record::<AccountGreeks>("AccountGreeks");
             crate::strict_decode::tests::record::<Candle>("Candle");
             crate::strict_decode::tests::record::<Execution>("Execution");

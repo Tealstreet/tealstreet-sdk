@@ -221,9 +221,13 @@ describe('binanceoptions mappers', () => {
         settlement: 'cash',
         premiumAsset: 'USDT',
         settleAsset: 'USDT',
+        chain: 'BTCUSDT',
+        index: 'BTCUSDT',
+        settlementPrice: null,
       },
       contractSize: 1,
       isExpiring: true,
+      isInverse: false,
     });
     expect(dogeMarket.option).toMatchObject({ underlying: 'DOGE', strike: 0.08 });
   });
@@ -527,7 +531,24 @@ describe('BinanceOptionsExchange requests', () => {
     const { exchange } = create();
     const rows = await exchange.fetchOptionChain({ underlying: 'BTC' });
     expect(rows.map((r) => [r.market.symbol, r.quote.bid, r.quote.markIv])).toEqual([[BTC, 3885, 0.36]]);
-    expect(await exchange.fetchOptionExpiries('DOGE')).toEqual([1792742400000]);
+    expect(await exchange.fetchOptionChains()).toEqual([
+      {
+        chain: 'BTCUSDT',
+        underlying: 'BTC',
+        index: 'BTCUSDT',
+        premiumAsset: 'USDT',
+        settleAsset: 'USDT',
+        expiries: [1798185600000],
+      },
+      {
+        chain: 'DOGEUSDT',
+        underlying: 'DOGE',
+        index: 'DOGEUSDT',
+        premiumAsset: 'USDT',
+        settleAsset: 'USDT',
+        expiries: [1792742400000],
+      },
+    ]);
   });
 
   it('returns open positions with greeks, leaving out flat rows', async () => {
