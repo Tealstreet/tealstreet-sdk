@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 const CALL: &str = "BTC-27DEC26-100000-C";
+/// An option the account holds no position on.
+const PUT: &str = "BTC-27DEC26-90000-P";
 const PERP: &str = "BTCUSDT";
 
 type Responder = Box<dyn Fn(&Command, &Port) -> Result<String, VenueError>>;
@@ -29,6 +31,7 @@ struct Port {
     responder: RefCell<Responder>,
     options: Cell<Option<OptionCapabilities>>,
     fresh_positions: Cell<bool>,
+    account_cancel: Cell<bool>,
     events: RefCell<Vec<(String, Value)>>,
 }
 
@@ -56,6 +59,7 @@ impl AccountPort for Port {
         safe_cex_engine::Capabilities {
             options: self.options.get(),
             fresh_positions: self.fresh_positions.get(),
+            nuke_account_cancel: self.account_cancel.get(),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -141,8 +145,10 @@ fn port(positions: Vec<Position>, band: Option<f64>) -> Rc<Port> {
         ..AlgoStore::default()
     };
     store.markets.insert(CALL.into(), market(CALL, 5., band));
+    store.markets.insert(PUT.into(), market(PUT, 5., band));
     store.markets.insert(PERP.into(), market(PERP, 0.1, None));
     store.option_symbols.insert(CALL.into());
+    store.option_symbols.insert(PUT.into());
     Rc::new(Port {
         store: RefCell::new(store),
         next: Cell::new(0),
@@ -160,6 +166,7 @@ fn port(positions: Vec<Position>, band: Option<f64>) -> Rc<Port> {
         })),
         options: Cell::new(Some(IOC_OPTIONS)),
         fresh_positions: Cell::new(false),
+        account_cancel: Cell::new(false),
         events: RefCell::default(),
     })
 }
@@ -180,6 +187,31 @@ fn placements(port: &Port) -> Vec<safe_cex_engine::model::PlaceOrderOpts> {
             _ => None,
         })
         .collect()
+}
+
+fn resting(symbol: &str) -> safe_cex_engine::model::Order {
+    use safe_cex_engine::model::{Order, OrderStatus};
+    Order {
+        id: format!("{symbol}-order"),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: symbol.into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 10.,
+        amount: 0.1,
+        filled: 0.,
+        remaining: 0.1,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }
 }
 
 fn message(error: &Value) -> &str {
@@ -350,7 +382,7 @@ async fn a_perp_beside_an_option_still_closes_at_market() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn close_all_cancels_the_option_orders_first_and_only_those() {
+async fn close_all_cancels_every_option_order_first_and_only_those() {
     LocalSet::new()
         .run_until(async {
             let port = port(
@@ -360,6 +392,8 @@ async fn close_all_cancels_the_option_orders_first_and_only_those() {
                 ],
                 Some(5.),
             );
+            // PUT rests an order with no position; the perp's order stays.
+            port.store.borrow_mut().orders = vec![resting(PUT), resting(PERP)];
             nuke(&port, "pos").await.unwrap();
             let commands = port.commands.borrow();
             let cancels: Vec<&str> = commands
@@ -369,8 +403,13 @@ async fn close_all_cancels_the_option_orders_first_and_only_those() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(cancels, [CALL], "a perp close-all still cancels nothing");
+            assert_eq!(
+                cancels,
+                [CALL, PUT],
+                "every option symbol, positionless too; a perp close-all still cancels nothing"
+            );
             assert!(matches!(commands[0], Command::CancelSymbolOrders { .. }));
+            assert!(matches!(commands[1], Command::CancelSymbolOrders { .. }));
         })
         .await;
 }
@@ -392,6 +431,52 @@ async fn an_option_whose_cancel_failed_is_not_closed() {
                     && text.contains("weren’t confirmed cancelled"),
                 "{text}"
             );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_account_wide_cancel_blocks_every_option_close() {
+    LocalSet::new()
+        .run_until(async {
+            let port = port(
+                vec![
+                    position(PERP, PositionSide::Long, 0.02),
+                    position(CALL, PositionSide::Long, 0.5),
+                ],
+                Some(5.),
+            );
+            port.account_cancel.set(true);
+            *port.responder.borrow_mut() = Box::new(|command, port| match command {
+                Command::Venue { .. } => Err(VenueError::new("account cancel down")),
+                Command::PlaceOrders { orders, .. } => {
+                    let symbol = orders[0].symbol.clone();
+                    port.store
+                        .borrow_mut()
+                        .positions
+                        .retain(|p| p.symbol != symbol);
+                    Ok(r#"["placed"]"#.into())
+                }
+                _ => Ok("null".into()),
+            });
+            let error = nuke(&port, "all").await.unwrap_err();
+            let placed = placements(&port);
+            assert_eq!(placed.len(), 1, "only the perp closes: {placed:?}");
+            assert_eq!(placed[0].symbol, PERP);
+            let text = message(&error);
+            assert!(
+                text.contains("account cancel down")
+                    && text.contains(&format!("{CALL} long option position of 0.5 was left open"))
+                    && text.contains("weren’t confirmed cancelled"),
+                "{text}"
+            );
+            let left = error["failedLegs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|leg| leg["option"] == true)
+                .unwrap();
+            assert_eq!(left["outcome"], "notSent");
         })
         .await;
 }

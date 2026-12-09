@@ -79,12 +79,14 @@ sequential callers without reqId receive the TS worker's refusal-log fallback.
 
 **Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
 symbol in `AlgoStore::option_symbols` (engine derivative products naming a call
-or put), never a guess from its text. Its orders are cancelled first (close-all
-cancels only option symbols), then each option gets ONE reduce-only
-ImmediateOrCancel limit at the band edge: a long sells at `limits.price.min`, or
-one price tick without it. No venue publishes an upper band, so a short is not
-sent; nor is anything on a venue whose option record lacks IOC, or whose cancel
-failed. Option closes are never retried and
+or put), never a guess from its text. Its orders are cancelled first: a nuke
+cancels everything, and close-all cancels every option symbol with a live
+order, an open position or a host placement, positionless ones included, and no
+other symbol. Then each option gets ONE reduce-only ImmediateOrCancel limit at
+the band edge: a long sells at `limits.price.min`, or one price tick without
+it. No venue publishes an upper band, so a short is not sent; nor is anything
+on a venue whose option record lacks IOC, or after a failed cancel of its
+symbol, of all symbols or of the account. Option closes are never retried and
 never sent at market; every option still open after settling is a named
 `option: true` failure saying why. Perp and spot closes, retries and messages
 are unchanged.

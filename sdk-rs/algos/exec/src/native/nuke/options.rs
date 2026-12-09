@@ -1,8 +1,10 @@
 //! TEAL-426 (Sam, 2026-12-09): nuke and close-all cancel every option order, then
 //! close each option position once with a reduce-only IOC limit at the band edge.
 //! Never at market, never retried; whatever stays open is reported.
-use super::{NUKE_CLOSE_RETRY_MS, NUKE_FLAT_SETTLE_MS, OpenRow, named, open_positions};
-use crate::native::Adapter;
+use super::{
+    ACCOUNT_TARGET, NUKE_CLOSE_RETRY_MS, NUKE_FLAT_SETTLE_MS, OpenRow, named, open_positions,
+};
+use crate::native::{Adapter, CancelAllScope};
 use crate::{Host, placement, rows};
 use safe_cex_engine::command::decode_command;
 use serde_json::{Value, json};
@@ -86,11 +88,21 @@ impl Adapter {
         }
         Ok(round)
     }
-    /// The option positions' symbols, each cancelled once.
+    /// Every option symbol that may hold a resting order: the store's live orders,
+    /// the option positions and the host's attempted placements, positionless or not.
     fn option_order_symbols(&self, positions: &[Value]) -> Vec<String> {
-        let mut symbols: Vec<String> = positions
+        let placed = match self.cancel_all.as_ref().map(|scopes| scopes()) {
+            Some(CancelAllScope::Symbols(placed)) => placed,
+            _ => Vec::new(),
+        };
+        let snapshot = self.snapshot();
+        let store = self.cx.port.store();
+        let mut symbols: Vec<String> = rows(&snapshot, "orders")
             .iter()
-            .filter_map(|p| p["symbol"].as_str().map(str::to_owned))
+            .chain(positions)
+            .filter_map(|row| row["symbol"].as_str().map(str::to_owned))
+            .chain(placed)
+            .filter(|symbol| store.is_option(symbol))
             .collect();
         symbols.sort();
         symbols.dedup();
@@ -124,9 +136,10 @@ impl Adapter {
     /// (`limits.price.min`), so a short's buy has no edge to price at.
     fn option_close(&self, position: &Value, uncancelled: &[String]) -> Result<Value, String> {
         let symbol = position["symbol"].as_str().unwrap_or("unknown");
+        // A failed symbol, venue-wide or account-wide cancel may have left its orders.
         if uncancelled
             .iter()
-            .any(|target| target == symbol || target == "all symbols")
+            .any(|target| target == symbol || target == "all symbols" || target == ACCOUNT_TARGET)
         {
             return Err(OPTION_UNCANCELLED.into());
         }
