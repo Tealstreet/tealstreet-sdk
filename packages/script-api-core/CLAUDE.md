@@ -183,21 +183,53 @@ before editing:
   tight-stop add next to a wide-stop resting entry is priced at the wide
   stop, where per-order stops would have allowed more. The venue-behaviour
   follow-up is TEAL-478, the per-venue attached-stop scope audit.
-- **`attachedStop` premise: atomic AND order-scoped** (round 12, NX; round
-  13). A host passes `attachedStop` ONLY when the venue places that stop
-  atomically with the entry (accepted or refused together) and scopes it to
-  the order: it applies to that entry's own size and never replaces the
-  position's stop. Where the venue sends the bracket as separate orders after
-  the fill, or where atomicity or scope is not known, the host passes no
-  `attachedStop`, and a flat order with no planned stop refuses `noStop`.
-  Bybit's builder sends `stopLoss` with no `tpslMode`
+- **Open, the whole position prices at the farthest bracket too** (round 14,
+  lead decision closing round 13's open question). The venue truth is the
+  worse of per-order stops and whole-position stops: a bracket may replace
+  the position's stop once its entry fills. So while any known bracket is in
+  play (the candidate's `attachedStop`, a working row's `stopLoss`, a
+  reservation's `bracketStop`, or any bracket an amend may not yet have
+  replaced, `knownStops`), the gate also prices the whole position, its lots
+  plus every working and reserved entry on the side plus the candidate, at
+  the farthest of the position's stops and those brackets, and counts the
+  worse of that and the per-order walk. Repro: stopped at 59,800, an add with
+  an attached 59,000 used to count about 120 against a true 200 and now
+  counts the 200. Sized and laddered stops read fail-closed: which of them a
+  whole-position bracket replaces is venue-specific and unmeasured, so every
+  lot is priced at the farthest stop of any size (Q6's sized ladder now
+  refuses an add with its own nearer stop when the held position at the last
+  sized stop is over the max loss). An entry with no bracket of its own
+  (riding, unknown, or one an amend may have removed) that fills only after
+  another entry's nearest possible bracket may have flattened the trade has
+  nothing to close it: `beyondLastStop`, also when the candidate's bracket is
+  the one that may flatten it. A flattened trade keeps no stop. Hedge legs
+  price on their own. `decideEntryStopAmend` and stop edits see the same
+  pricing. A part admitted riding an open position's stops carries no
+  bracket: the outcome names `bracketStop: null`, the host sends no stop and
+  reserves it with `bracketStop: null`, so it widens nothing while open and,
+  still resting once flat, has no stop (every opening on the side refuses
+  until it leaves). Known v1 limit (lead-accepted): adding to an open
+  position with a farther attached stop prices the whole position at that
+  stop. Open question (round 14): while open, an entry whose bracket is
+  unknown (its row shows no `stopLoss` and no reservation holds one: placed
+  elsewhere or before a reload) is read as carrying none, so on a venue whose
+  rows do not report the attached stop, such an entry's farther whole-position
+  bracket is not priced. Pricing those at `farthestBrackets` as when flat is
+  the fail-closed fix; it is held for the lead because it refuses or
+  re-prices every plain resting add beside an open position.
+- **`attachedStop` premise: atomic AND order-scoped, as defence in depth**
+  (round 12, NX; round 13; round 14). No guarantee rests on the stop being
+  order-scoped: flat and open, the gate prices every bracket as if it could
+  govern the whole position. A host still passes `attachedStop` ONLY when the
+  venue places that stop atomically with the entry (accepted or refused
+  together) and scopes it to the order. Where the venue sends the bracket as
+  separate orders after the fill, or where atomicity or scope is not known,
+  the host passes no `attachedStop`, and a flat order with no planned stop
+  refuses `noStop`. Bybit's builder sends `stopLoss` with no `tpslMode`
   (`sdk-rs/venues/bybit/src/trading.rs`), which Bybit documents as defaulting
   to Full (position-level, replacing the position's stop), so Bybit and
   Phemex are out of the atomic list until they are measured (TEAL-478 owns the
-  `tpslMode: Partial` builder work). Farthest-bracket pricing keeps the flat
-  gate safe even where the premise fails; once a position is open the walk
-  prices the candidate's `attachedStop` on its own size alone, which only the
-  premise makes safe.
+  `tpslMode: Partial` builder work).
 - **Brackets: the row, its reservation and the record.** A row's bracket is
   the farther of its own `stopLoss` and its reservation's (`withReservations`
   hands a deduplicated row its send's through `bracketStopOf`). An entry with
@@ -215,8 +247,11 @@ before editing:
   order brings its own stop) and the budget reads null; reducing orders still
   pass. With no planned stop (round 12, CodeRabbit), an order riding no stop
   has none (`noStop`): only one with its own `attachedStop` is admitted. Once
-  a position is open its brackets are venue stop rows and the walk prices
-  them.
+  a position is open, the venue's stop rows and every known bracket on the
+  side price as above. A row's `knownStops` (`withReservations` supplies them
+  through `knownStopsOf`) are every bracket its send and amends carried, kept
+  in the reservation's `knownBrackets` once answered: a row showing one
+  amend's bracket still prices at the farthest of them.
 - **An amend of an entry's attached stop is gated and keeps the farther
   bracket** (round 13, review A N4). The host passes the new bracket to
   `reserveAmend` as `bracketStop` (a price, or null when the amend removes
@@ -408,7 +443,7 @@ account, symbol, { at, hedged })` reserves each working opening row no
 - **State shape:** `{ sends, journals }` from `NO_RESERVATIONS`. A send carries
   `sendId`, `venueOrderIds`, `clientIds`, trade, `side`, `leg`, terms
   (`price`, `nativeSize`, `marketFilled`, `trigger?`, `amended?`),
-  `bracketStop?`, `closeOnly?`, `readAfter?`, `absorbedNative`,
+  `bracketStop?`, `knownBrackets?`, `closeOnly?`, `readAfter?`, `absorbedNative`,
   `filledBeforeReserved?`, `filledUnconfirmed?`, `pendingAmends?`, `settled?`,
   `priorFill?`, `settledUnaccepted?` and `olderRest?`. A
   journal per trade leg carries `baseline` (null while blind), `baselineAt`
@@ -435,7 +470,15 @@ account, symbol, { at, hedged })` reserves each working opening row no
   later or never; answered accepted, timed out or refused; the row showing
   either bracket or none), and market buys gated beside the entries (6,000
   runs), never take the entries' loss past the max loss, per order or with
-  any entry's bracket acting on the whole position. A second send inside
+  any entry's bracket acting on the whole position. Open positions (round 14,
+  3,000 runs, long and short) with a full stop the trader tightens, limit
+  entries riding it or with their own nearer or farther stops, reloads,
+  amends moving or removing an entry's stop (applied at once, later or never;
+  accepted, timed out or refused) and market adds gated beside them, never
+  take the venue past the max loss under per-order or whole-position stops
+  (the last bracket to fill replacing the position's stop, a flattened trade
+  keeping none), over every set of entries the trader may cancel, and the
+  gate counts at least that, or no bound when there is none. A second send inside
   an amend's gap (6,000 runs), the amend pending, accepted or timed out and a
   venue read maybe issued after its answer, never takes the venue past the
   max loss under any terms the order may still hold.
@@ -458,9 +501,13 @@ account, symbol, { at, hedged })` reserves each working opening row no
   timeout is the venue's own; amends send a new total quantity, or
   `nativeRemaining` covers what the old order can still fill before a replace
   lands, and the venue never accepts a new total below what the order filled;
-  `attachedStop` is passed only for an atomic, order-scoped stop; and every
-  amend of a resting entry's attached stop goes through `reserveAmend` with
-  its `bracketStop` and `decideEntryStopAmend` (round 13).
+  `attachedStop` is passed only for an atomic, order-scoped stop (defence in
+  depth only since round 14); every amend of a resting entry's attached stop
+  goes through `reserveAmend` with its `bracketStop` and
+  `decideEntryStopAmend` (round 13); a part whose outcome names
+  `bracketStop: null` is sent with no stop and reserved with null, never
+  with a stop the host chose (round 14); and, while open, a row reports the
+  attached stop the venue holds for it (round 14's open question above).
   Absorption
   waits while overlapping sends' possible unheard fills could explain the
   move, and the send then double-counts until rule 4 or 5 releases it. A
