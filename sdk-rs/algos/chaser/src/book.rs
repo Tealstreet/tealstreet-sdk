@@ -300,6 +300,7 @@ impl ChaserBook {
             ));
         }
         // Also every chase a TWAP slice starts: both enter here.
+        #[cfg(feature = "options")]
         if self.cx.port.store().is_option(&options.symbol) {
             return Err(safe_cex_algos::option_refusal("Chase", &options.symbol));
         }

@@ -3789,6 +3789,7 @@ async fn review_a_an_okx_fill_of_its_lot_rounded_size_refused_at_once_says_settl
     .await;
 }
 
+#[cfg(feature = "options")]
 #[tokio::test(start_paused = true)]
 async fn an_option_symbol_is_refused_at_start_and_a_perp_still_chases() {
     local(async {

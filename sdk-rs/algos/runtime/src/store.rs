@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "product-semantics")]
+use std::collections::HashSet;
 
 use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
@@ -32,22 +34,26 @@ pub struct AlgoStore {
     /// `limits.amount.min` alone mixes units on contract venues (OKX, BloFin, MEXC).
     pub order_minimums: HashMap<String, OrderMinimums>,
     /// Symbols whose derivative terms name a call or a put (engine
-    /// `Store::is_option_market`). Empty without `product-semantics`, so a build
-    /// without it treats every market as a non-option.
+    /// `Store::is_option_market`). Only the option families (`product-semantics`)
+    /// carry it, so no other venue's wasm links the option code (TEAL-426).
+    #[cfg(feature = "product-semantics")]
     pub option_symbols: HashSet<String>,
 }
 
 /// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option
 /// symbols at start. `algo` names it as users read it ("Chase", "TWAP").
+#[cfg(feature = "product-semantics")]
 pub fn option_refusal(algo: &str, symbol: &str) -> String {
     format!("{algo}{OPTION_REFUSAL_MARK}{symbol} is an option market. Place a limit order instead.")
 }
 
 /// The refusal came from [`option_refusal`]: nothing started, nothing was sent.
+#[cfg(feature = "product-semantics")]
 pub fn is_option_refusal(message: &str) -> bool {
     message.contains(OPTION_REFUSAL_MARK)
 }
 
+#[cfg(feature = "product-semantics")]
 const OPTION_REFUSAL_MARK: &str = " isn’t available for options: ";
 
 /// The private socket's health as the TS `store.socketHealth` reports it.
@@ -67,6 +73,7 @@ impl AlgoStore {
     }
 
     /// The symbol is an option market: nuke, chase and TWAP treat it differently.
+    #[cfg(feature = "product-semantics")]
     pub fn is_option(&self, symbol: &str) -> bool {
         self.option_symbols.contains(symbol)
     }

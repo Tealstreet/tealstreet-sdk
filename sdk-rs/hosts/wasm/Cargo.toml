@@ -84,10 +84,10 @@ default = [
     "phemex",
 ]
 cryptocom = ["safe-cex-venues/cryptocom", "text-ingress", "dispatch-signing", "hosted-signing"]
-binance = ["safe-cex-venues/binance", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics"]
+binance = ["safe-cex-venues/binance", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics", "safe-cex-chaser?/options", "safe-cex-algo-twap?/options", "safe-cex-exec?/options"]
 kucoin = ["safe-cex-venues/kucoin", "dispatch-signing", "text-ingress", "hosted-signing"]
 kucoinspot = ["safe-cex-venues/kucoinspot", "dispatch-signing", "hosted-signing", "text-ingress", "safe-cex-engine/command-kucoinspot"]
-bybit = ["safe-cex-venues/bybit", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics"]
+bybit = ["safe-cex-venues/bybit", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics", "safe-cex-chaser?/options", "safe-cex-algo-twap?/options", "safe-cex-exec?/options"]
 hyperliquid = ["safe-cex-venues/hyperliquid", "text-ingress", "dispatch-signing", "address-nonce", "hosted-wallet", "hosted-join-proof"]
 okx = ["safe-cex-venues/okx", "text-ingress", "dispatch-signing", "hosted-signing"]
 orderly = ["safe-cex-venues/orderly", "text-ingress"]

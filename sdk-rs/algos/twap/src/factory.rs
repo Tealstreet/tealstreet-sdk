@@ -309,6 +309,7 @@ impl AlgoFactory for TwapFactory {
         Inner::refresh_owner(&self.inner, cx);
         let data: Value = serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))?;
         // Refused as the op's error, not a logged effect, so a receipt reads notSent.
+        #[cfg(feature = "options")]
         if op == "twap:start"
             && let Some(symbol) = data["activeMarket"]["symbol"].as_str()
             && cx.port.store().is_option(symbol)
@@ -832,6 +833,7 @@ impl TwapMarketView for CxView<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "options")]
     fn is_option(&self, symbol: &str) -> bool {
         self.cx.port.store().is_option(symbol)
     }

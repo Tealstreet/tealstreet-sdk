@@ -1,7 +1,7 @@
 //! TEAL-426 (Sam, 2026-12-09): nuke and close-all cancel every option order, then
 //! close each option position with one reduce-only IOC limit at the edge of the
 //! venue's price band, never at market and never retried, and name what stays open.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "options"))]
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
 use safe_cex_engine::engine::{Command, CommandId};
 use safe_cex_engine::error::VenueError;

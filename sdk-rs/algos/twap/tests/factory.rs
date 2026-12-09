@@ -3145,6 +3145,7 @@ async fn typed_start_after_a_nuke_keeps_its_cancels_bounded_by_their_own_8s() {
     }
 }
 
+#[cfg(feature = "options")]
 #[tokio::test(start_paused = true)]
 async fn an_option_twap_start_is_refused_as_the_ops_error() {
     LocalSet::new()

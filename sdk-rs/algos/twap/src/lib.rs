@@ -77,6 +77,7 @@ pub trait TwapMarketView {
     }
     /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither
     /// starts nor restores on it (TEAL-426).
+    #[cfg(feature = "options")]
     fn is_option(&self, _symbol: &str) -> bool {
         false
     }
@@ -428,6 +429,7 @@ impl TwapBook {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) -> Result<String, String> {
+        #[cfg(feature = "options")]
         if view.is_option(options.symbol()) {
             return Err(safe_cex_algos::option_refusal("TWAP", options.symbol()));
         }
@@ -732,7 +734,7 @@ impl TwapBook {
         &mut self,
         data: &Value,
         env: &mut dyn TwapEnv,
-        view: &dyn TwapMarketView,
+        #[cfg_attr(not(feature = "options"), allow(unused_variables))] view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) {
         let Some(persisted) = data.as_array() else {
@@ -793,6 +795,7 @@ impl TwapBook {
                 });
                 continue;
             }
+            #[cfg(feature = "options")]
             if view.is_option(entry.options.symbol()) {
                 effects.push(TwapEffect::Log {
                     message: format!(

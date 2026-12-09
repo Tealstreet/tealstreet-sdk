@@ -825,7 +825,8 @@ names live in docs/plans/callers/delegated-action-frames.md.
 
 A `chaser:start` or `twap:start` refused for an option symbol (TEAL-426,
 `safe_cex_algos::is_option_refusal`) also settles notSent: nothing started.
-Every other start refusal keeps the existing unknown receipt.
+Every other start refusal keeps the existing unknown receipt. The server
+enables the algo crates' `options` feature.
 
 ## Hosted private identity
 

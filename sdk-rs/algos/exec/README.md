@@ -84,6 +84,15 @@ cancels only option symbols), then each option gets ONE reduce-only
 ImmediateOrCancel limit at the band edge: a long sells at `limits.price.min`, or
 one price tick without it. No venue publishes an upper band, so a short is not
 sent; nor is anything on a venue whose option record lacks IOC, or whose cancel
-failed. Option closes are never retried and never sent at market; every option
-still open after settling is a named `option: true` failure saying why. Perp
-and spot closes, retries and messages are unchanged.
+failed. Option closes are never retried and
+never sent at market; every option still open after settling is a named
+`option: true` failure saying why. Perp and spot closes, retries and messages
+are unchanged.
+
+**The option code is behind the `options` feature** (here and on
+safe-cex-chaser and safe-cex-algo-twap, which need safe-cex-algos'
+`product-semantics`). Only the option families (Binance, Bybit) and the server
+enable it, so every other venue's wasm links none of it and stays within its
+size cap. Its tests (`tests/nuke_options.rs` and the option cases elsewhere)
+run under the workspace test, where the server unifies the feature on; run a
+single crate with `--features options`.

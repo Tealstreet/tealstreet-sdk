@@ -26,6 +26,7 @@ pub struct Snapshot {
     /// The venue's minimum per market, as the engine refuses commands below it.
     pub order_minimums: Vec<OrderMinimums>,
     /// The option markets' symbols, read from the engine's derivative products.
+    #[cfg(feature = "product-semantics")]
     pub option_symbols: Vec<String>,
 }
 
@@ -48,6 +49,7 @@ pub fn project(
         #[cfg(not(feature = "product-semantics"))]
         classifications: None,
         coins: store.coin_balances().map(<[_]>::to_vec),
+        #[cfg(feature = "product-semantics")]
         option_symbols: option_symbols(store),
     }
 }
@@ -66,11 +68,6 @@ fn option_symbols(store: &safe_cex_engine::Store) -> Vec<String> {
         .filter_map(|product| markets.get(product.market as usize))
         .map(|market| market.symbol.clone())
         .collect()
-}
-
-#[cfg(not(feature = "product-semantics"))]
-fn option_symbols(_: &safe_cex_engine::Store) -> Vec<String> {
-    Vec::new()
 }
 
 /// Applies one engine read to the algo store; returns what changed.
@@ -114,7 +111,10 @@ pub fn apply(
         .map(|market| (market.symbol.clone(), market))
         .collect();
     store.coins = snapshot.coins;
-    store.option_symbols = snapshot.option_symbols.into_iter().collect();
+    #[cfg(feature = "product-semantics")]
+    {
+        store.option_symbols = snapshot.option_symbols.into_iter().collect();
+    }
     store.order_minimums = snapshot
         .order_minimums
         .into_iter()
@@ -190,6 +190,7 @@ mod tests {
             },
             coins: None,
             order_minimums: Vec::new(),
+            #[cfg(feature = "product-semantics")]
             option_symbols: if classified {
                 vec!["ETHUSDT".into()]
             } else {
@@ -227,6 +228,7 @@ mod tests {
             "unknown, never claimed healthy"
         );
         assert_eq!(store.markets.len(), 2);
+        #[cfg(feature = "product-semantics")]
         assert!(store.is_option("ETHUSDT") && !store.is_option("BTCUSDT"));
     }
 

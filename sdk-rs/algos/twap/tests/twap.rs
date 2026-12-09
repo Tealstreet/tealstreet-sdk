@@ -82,6 +82,7 @@ struct View {
     /// sub-step plan reaches the run-time refusals a restore or market change can (AGT-286).
     skip_admission: std::cell::Cell<bool>,
     /// The one symbol this view calls an option market.
+    #[cfg(feature = "options")]
     option: Option<&'static str>,
 }
 
@@ -117,6 +118,7 @@ impl TwapMarketView for View {
     fn client_order_id(&self, _request: &safe_cex_algo_twap::TwapOrderRequest) -> Option<String> {
         self.client_id.clone()
     }
+    #[cfg(feature = "options")]
     fn is_option(&self, symbol: &str) -> bool {
         self.option == Some(symbol)
     }
@@ -2238,9 +2240,11 @@ fn the_pause_names_the_chaser_runtime_refusal() {
     );
 }
 
+#[cfg(feature = "options")]
 const TWAP_OPTION_REFUSAL: &str =
     "TWAP isn’t available for options: BTCUSDT is an option market. Place a limit order instead.";
 
+#[cfg(feature = "options")]
 #[test]
 fn an_option_symbol_is_refused_at_start_with_nothing_placed() {
     let mut env = Env::new();
@@ -2262,6 +2266,7 @@ fn an_option_symbol_is_refused_at_start_with_nothing_placed() {
     assert_eq!(placements(&effects).len(), 1);
 }
 
+#[cfg(feature = "options")]
 #[test]
 fn a_saved_twap_on_an_option_symbol_is_not_restored() {
     let mut env = Env::new();
