@@ -67,6 +67,8 @@ export const riskToNativeSize = (
   stopPrice: number,
   options: { riskInQuote?: boolean } = {},
 ): number => {
+  // no loss distance has no size; dividing by it would size Infinity
+  if (![entryPrice, stopPrice].every((p) => Number.isFinite(p) && p > 0) || entryPrice === stopPrice) return 0;
   const btcPrice = btcPriceOf(ctx);
   // a quote-held balance still loses margin currency: value the quote risk at the stop
   const quoteToMargin = ctx.market.info?.isQuanto ? btcPrice : ctx.market.isInverse ? stopPrice : 1;

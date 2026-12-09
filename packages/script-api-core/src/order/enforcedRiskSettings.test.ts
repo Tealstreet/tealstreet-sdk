@@ -60,6 +60,17 @@ describe('enforced risk settings', () => {
     });
   });
 
+  it('keeps an override for any account name, and resolves only own entries', () => {
+    const settings = withEnforcedRiskDefaults(
+      JSON.parse('{"enabled":true,"accountOverrides":{"__proto__":{"exempt":true}}}') as unknown,
+    );
+    expect(Object.hasOwn(settings.accountOverrides, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(settings.accountOverrides)).toBe(Object.prototype);
+    expect(JSON.parse(JSON.stringify(settings)).accountOverrides).toEqual(JSON.parse('{"__proto__":{"exempt":true}}'));
+    expect(resolveEnforcedRiskAccount(settings, '__proto__')).toEqual({ kind: 'exempt' });
+    expect(resolveEnforcedRiskAccount(settings, 'toString')).toMatchObject({ kind: 'enforced' });
+  });
+
   it('reads a planned stop per account, symbol and side', () => {
     const planned = { main: { BTCUSDT: { long: 59_000, short: Number.NaN } } };
     expect(plannedStopFor(planned, 'main', 'BTCUSDT', 'long')).toBe(59_000);

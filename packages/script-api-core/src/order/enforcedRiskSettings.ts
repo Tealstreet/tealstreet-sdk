@@ -68,13 +68,13 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
     raw.bufferBps <= MAX_ENFORCED_RISK_BUFFER_BPS
       ? raw.bufferBps
       : DEFAULT_ENFORCED_RISK_BUFFER_BPS;
-  const accountOverrides: Record<string, EnforcedRiskAccountOverride> = {};
-  if (isRecord(raw.accountOverrides)) {
-    for (const [account, value] of Object.entries(raw.accountOverrides)) {
+  // fromEntries defines own properties, so an account named `__proto__` keeps its override
+  const accountOverrides: Record<string, EnforcedRiskAccountOverride> = Object.fromEntries(
+    Object.entries(isRecord(raw.accountOverrides) ? raw.accountOverrides : {}).flatMap(([account, value]) => {
       const override = parseOverride(value);
-      if (override) accountOverrides[account] = override;
-    }
-  }
+      return override ? [[account, override]] : [];
+    }),
+  );
   return {
     enabled: raw.enabled === true,
     maxLoss: parseEnforcedRiskMaxLoss(raw.maxLoss) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS,
@@ -94,7 +94,7 @@ export const resolveEnforcedRiskAccount = (
   account: string,
 ): EnforcedRiskAccountPolicy => {
   if (!settings.enabled) return { kind: 'off' };
-  const override = settings.accountOverrides[account];
+  const override = Object.hasOwn(settings.accountOverrides, account) ? settings.accountOverrides[account] : undefined;
   if (override && 'exempt' in override) return { kind: 'exempt' };
   return { kind: 'enforced', maxLoss: override?.maxLoss ?? settings.maxLoss, bufferBps: settings.bufferBps };
 };

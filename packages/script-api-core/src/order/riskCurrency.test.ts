@@ -63,4 +63,11 @@ describe('riskCurrency', () => {
       riskToNativeSize({ market: inverse, balanceInQuote: false }, 300, 60_000, 59_000, { riskInQuote: true }),
     ).toBe(riskToNativeSize({ market: inverse, balanceInQuote: true }, 300, 60_000, 59_000));
   });
+
+  it('sizes nothing when entry and stop leave no loss distance', () => {
+    expect(riskToNativeSize({ market: linear, balanceInQuote: true }, 100, 60_000, 60_000)).toBe(0);
+    expect(riskToNativeSize({ market: inverse, balanceInQuote: false }, 0.01, 60_000, 60_000)).toBe(0);
+    expect(riskToNativeSize({ market: linear, balanceInQuote: true }, 100, NaN, 59_000)).toBe(0);
+    expect(riskToNativeSize({ market: linear, balanceInQuote: true }, 100, 60_000, 59_000)).toBe(0.1);
+  });
 });
