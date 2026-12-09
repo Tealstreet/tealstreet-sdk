@@ -64,8 +64,13 @@ export const NO_RESERVATIONS: EnforcedRiskReservations = { sends: [], ledgers: [
 type SideKey = Pick<EnforcedRiskReservation, 'account' | 'symbol' | 'side'>;
 const sameSide = (a: SideKey, b: SideKey) => a.account === b.account && a.symbol === b.symbol && a.side === b.side;
 const isReserved = (r: EnforcedRiskReservation) => !r.releasedByGrowth && r.seenGrowth === undefined;
-/** `need` fits in `room`, allowing for float noise in sums of native sizes. */
-const fits = (need: number, room: number) => need <= room + 1e-9 * Math.max(1, Math.abs(need));
+/**
+ * `need` fits in `room`, allowing for float noise: in the sum `need` (relative to it) and in the
+ * position values `room` was measured from (a few ulps of `scale`, their magnitude). Neither slack
+ * can cover a real send's size, so zero growth releases nothing, however small the send.
+ */
+const fits = (need: number, room: number, scale: number) =>
+  need <= room + 1e-9 * Math.abs(need) + 8 * Number.EPSILON * scale;
 
 /** A side's ledger closes once nothing on that side is left to account for. */
 const closeIdleLedgers = (state: EnforcedRiskReservations): EnforcedRiskReservations => {
@@ -102,9 +107,10 @@ export const reserveUnknownSend = (
 
 /**
  * The trader checked the venue and dismissed the notice. The send is no longer reserved, but it is
- * kept as a seen order that filled its whole size: that size is spent, so a growth release that may
- * have been this send's fill is reserved again, and it stays until its order is final or absent from
- * the store, so a later send never reads its fills as its own. A seen order is already that.
+ * kept as a seen order that filled its whole size: that size is spent, and it stays until its order
+ * is final or absent from the store, so a later send never reads its fills as its own. A seen order
+ * is already that. Every growth release on its side is reserved again at once, since any of them may
+ * have been this send's fill; the next reconcile releases those the remaining growth still covers.
  */
 export const dismissReservation = (
   state: EnforcedRiskReservations,
@@ -116,7 +122,12 @@ export const dismissReservation = (
   const spent = Math.max(0, dismissed.nativeSize - charged);
   const { releasedByGrowth: _, chargedGrowth: _charged, ...kept } = dismissed;
   return {
-    sends: state.sends.map((r) => (r === dismissed ? { ...kept, seenGrowth: charged + spent } : r)),
+    sends: state.sends.map((r) => {
+      if (r === dismissed) return { ...kept, seenGrowth: charged + spent };
+      if (!r.releasedByGrowth || !sameSide(r, dismissed)) return r;
+      const { releasedByGrowth: _released, ...reserved } = r;
+      return reserved;
+    }),
     ledgers:
       spent > 0
         ? state.ledgers.map((ledger) =>
@@ -231,10 +242,11 @@ export const releaseSeenReservations = (
     // with no position to measure, nothing shows the releases still fit (a seen order or a dismissal may
     // have taken their room since): undo them all until a position is known again
     const room = now === null ? -Infinity : now - ledger.positionAtOpen - ledger.spentGrowth;
+    const scale = Math.abs(now ?? 0) + Math.abs(ledger.positionAtOpen) + Math.abs(ledger.spentGrowth);
     const onSide = (r: EnforcedRiskReservation) => sameSide(r, ledger);
     let released = sends.filter((r) => onSide(r) && r.releasedByGrowth).reduce((t, r) => t + r.nativeSize, 0);
     // a seen order took growth a release counted on: undo the latest releases until they fit
-    for (let i = sends.length - 1; i >= 0 && !fits(released, room); i--) {
+    for (let i = sends.length - 1; i >= 0 && !fits(released, room, scale); i--) {
       const r = sends[i];
       if (!onSide(r) || !r.releasedByGrowth) continue;
       const { releasedByGrowth: _, ...reserved } = r;
@@ -245,7 +257,9 @@ export const releaseSeenReservations = (
     for (const r of sends) {
       if (now === null) break;
       if (!onSide(r) || !isReserved(r) || r.positionNativeAtSend === null) continue;
-      if (!fits(r.nativeSize, now - r.positionNativeAtSend) || !fits(released + r.nativeSize, room)) continue;
+      const sinceSend = now - r.positionNativeAtSend;
+      if (!fits(r.nativeSize, sinceSend, Math.abs(now) + Math.abs(r.positionNativeAtSend))) continue;
+      if (!fits(released + r.nativeSize, room, scale)) continue;
       sends = sends.map((o) => (o === r ? { ...o, releasedByGrowth: true } : o));
       released += r.nativeSize;
       changed = true;
