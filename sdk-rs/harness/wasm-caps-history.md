@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-09 — Derive family (new)
+
+New family for the Derive public-data venue (TEAL-229). The first cap is a decision: a local
+`rust:build-wasm --venue derive` with pinned binaryen 132 measured 1740820 B (web and Node
+identical); rule 17 gives ceil((1740820 + 10 KiB) / 1 KiB) KiB = 1751040 B. CI's sealed
+measurement replaces it if it differs, and later Derive PRs raise it as they add code.
+
+The combined engine now includes the Derive feature. A local combined build with the same
+toolchain measured 19397053 B against a cap of 19172352 B; rule 17 gives
+ceil((19397053 + 10 KiB) / 1 KiB) KiB = 19407872 B.
+
 ## 2026-12-08 — Hyperliquid on-demand amend quotes (EWR/F3N)
 
 PR #4151 source `c6cf9fd01e050ee741f93e0782c8bec619bd8e36`, measured by
