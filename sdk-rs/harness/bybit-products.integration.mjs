@@ -108,7 +108,7 @@ function market(m) {
     contractSize: m.contractSize ?? null, isInverse: Boolean(m.isInverse), isExpiring: Boolean(m.isExpiring),
     precision: m.precision, amount: m.limits.amount, ...(m.option ? { option: m.option } : {}) };
 }
-function chain(rows) { return rows.map((row) => ({ market: market(row.market), quote: row.quote })); }
+function chain(rows) { return rows.map((row) => ({ market: market(row.market), ticker: row.ticker })); }
 class Native {
   constructor(options) {
     this.now = Date.now(); this.resources = 0; this.requests = []; this.sockets = []; this.sent = []; this.results = new Map(); this.queue = [];

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { Frame, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -1601,4 +1601,32 @@ test('native keys shadow inherited setters without invoking them', () => {
   } finally {
     delete Object.prototype.wireTestInheritedSetter;
   }
+});
+
+// Store::write_position_greeks: rho and convention codes trail the original four columns.
+test('position greeks read trailing rho and convention, and an older section reads unmeasured', () => {
+  const greeks = (extended) => ({
+    kind: SECTION.POSITION_GREEKS,
+    length: extended ? 16 + 40 + 8 : 16 + 32,
+    write(view, offset) {
+      view.setUint32(offset, 1, true);
+      view.setUint32(offset + 4, 0, true);
+      view.setUint32(offset + 8, 1, true);
+      [0.5, NaN, 2, -3].forEach((value, i) => view.setFloat64(offset + 16 + i * 8, value, true));
+      if (extended) {
+        view.setFloat64(offset + 48, NaN, true);
+        view.setUint32(offset + 56, 1, true);
+      }
+    },
+  });
+  const current = withStrings(numericFrame([greeks(true)]), ['pos', 'units']).positionGreeks();
+  assert.equal(current.delta[0], 0.5);
+  assert.ok(Number.isNaN(current.gamma[0]), 'unpublished stays NaN, never zero');
+  assert.ok(Number.isNaN(current.rho[0]));
+  assert.equal(current.convention(0), 'bsQuote');
+  assert.deepEqual(GREEK_CONVENTIONS, ['unmeasured', 'bsQuote', 'paPremium']);
+  const older = withStrings(numericFrame([greeks(false)]), ['pos', 'units']).positionGreeks();
+  assert.ok(Number.isNaN(older.rho[0]));
+  assert.equal(older.convention(0), 'unmeasured');
+  assert.equal(older.units(0), 'units');
 });

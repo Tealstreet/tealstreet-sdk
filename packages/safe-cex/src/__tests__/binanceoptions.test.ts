@@ -17,8 +17,8 @@ import {
   mapBinanceOptionHistoricalOrder,
   mapBinanceOptionMarket,
   mapBinanceOptionOrder,
+  mapBinanceOptionChainTicker,
   mapBinanceOptionPosition,
-  mapBinanceOptionQuote,
   mapBinanceOptionTicker,
   optionContractsByUnderlying,
 } from './reference/binance/binanceoptions.mappers';
@@ -237,25 +237,33 @@ describe('binanceoptions mappers', () => {
     expect(mapBinanceOptionMarket({ ...BTC_ROW, underlying: 'XYZUSDT' }, contracts)).toBeUndefined();
   });
 
-  it('joins mark and ticker into a quote, reading -1 IV as unavailable', () => {
-    expect(mapBinanceOptionQuote(BTC_MARK, BTC_TICKER)).toEqual({
-      symbol: BTC,
-      bid: 3885,
-      ask: 3930,
-      mark: 3845.503,
-      markIv: 0.36,
-      bidIv: 0.36287904,
-      askIv: 0.36615849,
-      underlyingPrice: 81565.34009019,
-      greeks: {
-        delta: 0.44767474,
-        gamma: 0.00003129,
-        vega: 137.16680603,
-        theta: -37.86983988,
-        units: BINANCE_OPTION_GREEK_UNITS,
+  it('joins mark and ticker into a ticker carrying option fields, reading -1 IV as unknown', () => {
+    expect(mapBinanceOptionChainTicker(BTC_MARK, BTC_TICKER)).toEqual({
+      ...mapBinanceOptionTicker(BTC_TICKER, BTC_MARK),
+      option: {
+        markIv: 0.36,
+        bidIv: 0.36287904,
+        askIv: 0.36615849,
+        bidSize: null,
+        askSize: null,
+        underlyingPrice: 81565.34009019,
+        forwardPrice: null,
+        greeks: {
+          delta: 0.44767474,
+          gamma: 0.00003129,
+          vega: 137.16680603,
+          theta: -37.86983988,
+          rho: null,
+          convention: 'bsQuote',
+          units: BINANCE_OPTION_GREEK_UNITS,
+        },
+        minPrice: 770,
+        maxPrice: 6920,
       },
     });
-    expect(mapBinanceOptionQuote(DOGE_MARK, undefined).askIv).toBe(0);
+    const doge = mapBinanceOptionChainTicker(DOGE_MARK, undefined);
+    expect(doge.option).toMatchObject({ askIv: null, underlyingPrice: null, minPrice: null, maxPrice: null });
+    expect(doge).toMatchObject({ bid: 0, ask: 0, mark: 1.4147 });
   });
 
   it('reads the ticker change as a fraction and reports a percentage', () => {
@@ -280,7 +288,15 @@ describe('binanceoptions mappers', () => {
       upnl: -5.00138,
     });
     expect(mapBinanceAccountGreeks(MARGIN_ACCOUNT, contracts)).toEqual([
-      expect.objectContaining({ underlying: 'BTC', delta: -0.05, gamma: -0.002, theta: -0.05, vega: -0.002 }),
+      expect.objectContaining({
+        underlying: 'BTC',
+        delta: -0.05,
+        gamma: -0.002,
+        theta: -0.05,
+        vega: -0.002,
+        rho: null,
+        convention: 'unmeasured',
+      }),
     ]);
   });
 
@@ -392,8 +408,8 @@ describe('binanceoptions mappers', () => {
 });
 
 describe('binanceoptions mapper edge cases', () => {
-  it('leaves greeks off a quote whose mark row has none', () => {
-    expect(mapBinanceOptionQuote({ ...BTC_MARK, delta: '' }, BTC_TICKER)).not.toHaveProperty('greeks');
+  it('reads greeks as null on a chain ticker whose mark row has none', () => {
+    expect(mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '' }, BTC_TICKER).option!.greeks).toBeNull();
   });
 
   it('reads a post-only order as PostOnly', () => {
@@ -530,7 +546,7 @@ describe('BinanceOptionsExchange requests', () => {
   it('builds the chain for one underlying from /ticker and /mark', async () => {
     const { exchange } = create();
     const rows = await exchange.fetchOptionChain({ underlying: 'BTC' });
-    expect(rows.map((r) => [r.market.symbol, r.quote.bid, r.quote.markIv])).toEqual([[BTC, 3885, 0.36]]);
+    expect(rows.map((r) => [r.market.symbol, r.ticker.bid, r.ticker.option?.markIv])).toEqual([[BTC, 3885, 0.36]]);
     expect(await exchange.fetchOptionChains()).toEqual([
       {
         chain: 'BTCUSDT',

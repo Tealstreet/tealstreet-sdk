@@ -39,6 +39,8 @@ import type { Market } from './generated/Market';
 import type { OptionRight } from './generated/OptionRight';
 import type { OptionTerms } from './generated/OptionTerms';
 import type { OptionGreeks } from './generated/OptionGreeks';
+import type { GreekConvention } from './generated/GreekConvention';
+import type { TickerOption } from './generated/TickerOption';
 import type { Position } from './generated/Position';
 import type { ExchangeOptions } from './generated/ExchangeOptions';
 import type { Ticker } from './generated/Ticker';
@@ -51,7 +53,7 @@ import { MarginType } from './generated/MarginType';
 import { PositionMode } from './generated/PositionMode';
 import { PositionSide } from './generated/PositionSide';
 
-export type { Position, OptionGreeks, Market, OptionRight, OptionTerms, Ticker };
+export type { Position, OptionGreeks, GreekConvention, Market, OptionRight, OptionTerms, Ticker, TickerOption };
 export type { OrderFillEvent } from './generated/OrderFillEvent';
 export type { Execution } from './generated/Execution';
 export type { PublicTrade } from './generated/PublicTrade';
@@ -148,20 +150,6 @@ import type { Balance } from './generated/Balance';
 export type { Balance } from './generated/Balance';
 export type { CoinBalance } from './generated/CoinBalance';
 
-/** One option's prices and implied volatilities. IVs are fractions; 0 means unavailable. */
-export type OptionQuote = {
-  readonly symbol: string;
-  readonly bid: number;
-  readonly ask: number;
-  readonly mark: number;
-  readonly markIv: number;
-  readonly bidIv: number;
-  readonly askIv: number;
-  readonly underlyingPrice: number;
-  readonly forwardPrice?: number;
-  readonly greeks?: OptionGreeks;
-};
-
 export type OptionChainQuery = {
   readonly underlying: string;
   /** Required when the underlying has more than one chain. */
@@ -174,7 +162,8 @@ export type OptionChainQuery = {
 
 export type OptionChainRow = {
   readonly market: Market;
-  readonly quote: OptionQuote;
+  /** Carries `option`. */
+  readonly ticker: Ticker;
 };
 
 /** One option chain on a venue and its listed expiries, from the catalogue. */
@@ -190,10 +179,12 @@ export type OptionChainSummary = {
 
 export type AccountGreeks = {
   readonly underlying: string;
-  readonly delta: number;
-  readonly gamma: number;
-  readonly vega: number;
-  readonly theta: number;
+  readonly delta: number | null;
+  readonly gamma: number | null;
+  readonly vega: number | null;
+  readonly theta: number | null;
+  readonly rho: number | null;
+  readonly convention: GreekConvention;
   readonly units: string;
 };
 

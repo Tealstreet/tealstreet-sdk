@@ -152,8 +152,11 @@ export interface PositionGreekTable {
   gamma: Float64Array;
   vega: Float64Array;
   theta: Float64Array;
+  /** NaN is unpublished, in every greek column. */
+  rho: Float64Array;
   positionId(i: number): string;
   units(i: number): string;
+  convention(i: number): 'bsQuote' | 'paPremium' | 'unmeasured';
 }
 export interface PredictionMarketTable {
   count: number;
@@ -316,6 +319,8 @@ export class Frame {
   fills(): FillRows | undefined;
 }
 
+/** POSITION_GREEKS convention codes; NaN greek columns are unpublished. */
+export const GREEK_CONVENTIONS: readonly ['unmeasured', 'bsQuote', 'paPremium'];
 /** The revision native-store sections take as keyed patches (TEAL-406). */
 export const NATIVE_DELTA_REVISION: 2;
 /**

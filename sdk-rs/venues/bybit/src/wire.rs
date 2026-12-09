@@ -222,6 +222,10 @@ pub struct TickerRow<'a> {
     pub bid1_price: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub ask1_price: Opt<'a>,
+    #[serde(borrow, default)]
+    pub bid1_size: Opt<'a>,
+    #[serde(borrow, default)]
+    pub ask1_size: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub mark_price: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]

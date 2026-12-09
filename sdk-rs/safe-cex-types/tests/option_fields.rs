@@ -1,6 +1,6 @@
 use safe_cex_types::{
-    ExchangeOptions, Market, OptionRight, OptionTermsSettlement, OptionTermsStyle, PlaceOrderOpts,
-    Position,
+    AccountGreeks, ExchangeOptions, GreekConvention, Market, OptionChainRow, OptionRight,
+    OptionTermsSettlement, OptionTermsStyle, PlaceOrderOpts, Position, Ticker,
 };
 use serde_json::{Value, json};
 
@@ -138,7 +138,8 @@ fn position_greeks_order_iv_and_market_toggles_decode_natively() {
     let position: Position = serde_json::from_value(json!({"id":"p", "symbol":"S", "side":"long",
         "entryPrice":1, "notional":2, "leverage":1, "unrealizedPnl":0, "contracts":1,
         "liquidationPrice":0,
-        "option":{"greeks":{"delta":0.5,"gamma":0.01,"vega":3,"theta":-4,"units":"per-1-vol"}}}))
+        "option":{"greeks":{"delta":0.5,"gamma":0.01,"vega":3,"theta":-4,"rho":null,
+            "convention":"bsQuote","units":"per-1-vol"}}}))
     .unwrap();
     let greeks = position
         .option
@@ -146,10 +147,12 @@ fn position_greeks_order_iv_and_market_toggles_decode_natively() {
         .and_then(|o| o.greeks.as_ref())
         .unwrap();
     assert_eq!(
-        [greeks.delta, greeks.gamma, greeks.vega, greeks.theta].map(f64::to_bits),
-        [0.5_f64, 0.01, 3.0, -4.0].map(f64::to_bits),
+        [greeks.delta, greeks.gamma, greeks.vega, greeks.theta].map(|v| v.map(f64::to_bits)),
+        [0.5_f64, 0.01, 3.0, -4.0].map(|v| Some(v.to_bits())),
         "GREEKS native numbers"
     );
+    assert_eq!(greeks.rho, None, "GREEKS unpublished rho stays null");
+    assert_eq!(greeks.convention, GreekConvention::BsQuote);
     assert_eq!(greeks.units, "per-1-vol", "GREEKS native units");
 
     let order: PlaceOrderOpts = serde_json::from_value(json!({"symbol":"S", "type":"limit",
@@ -172,4 +175,82 @@ fn position_greeks_order_iv_and_market_toggles_decode_natively() {
         (Some(true), Some(false)),
         "OPTIONS native market toggles"
     );
+}
+
+#[test]
+fn option_tickers_keep_unknown_apart_from_zero_and_greeks_name_a_closed_convention() {
+    let wire = json!({"id":"BTC-C", "symbol":"BTC-C", "bid":0.0, "ask":12.5, "last":0.0,
+        "mark":11.0, "index":null, "percentage":0.0, "openInterest":0.0, "fundingRate":0.0,
+        "fundingTime":0.0, "volume":0.0, "quoteVolume":0.0,
+        "option":{"markIv":0.62, "bidIv":null, "askIv":0.65, "bidSize":null, "askSize":3.0,
+            "underlyingPrice":48000.0, "forwardPrice":null, "minPrice":5.0, "maxPrice":750.0,
+            "greeks":{"delta":0.1, "gamma":null, "vega":2.0, "theta":-3.0, "rho":null,
+                "convention":"bsQuote", "units":"u"}}});
+    let ticker: Ticker = serde_json::from_value(wire.clone()).unwrap();
+    let option = ticker.option.as_ref().unwrap();
+    assert_eq!(
+        (option.bid_iv, option.ask_iv, option.bid_size),
+        (None, Some(0.65), None)
+    );
+    assert_eq!(option.greeks.as_ref().unwrap().gamma, None);
+    assert_eq!(
+        serde_json::to_value(&ticker).unwrap(),
+        wire,
+        "nulls survive output"
+    );
+
+    // A perp ticker never grows an option section.
+    let mut perp = wire.clone();
+    perp.as_object_mut().unwrap().remove("option");
+    let perp_ticker: Ticker = serde_json::from_value(perp.clone()).unwrap();
+    assert!(perp_ticker.option.is_none());
+    assert_eq!(serde_json::to_value(&perp_ticker).unwrap(), perp);
+
+    // Unknown is spelled null: an absent field, an explicit null option or another
+    // convention is refused rather than read as zero or as a convention.
+    for (path, value) in [
+        ("markIv", None),
+        ("greeks", None),
+        ("greeks.convention", Some(json!("blackScholes"))),
+        ("greeks.convention", Some(json!(null))),
+        ("greeks.rho", None),
+    ] {
+        let mut bad = wire.clone();
+        let mut target = &mut bad["option"];
+        let mut keys = path.split('.').peekable();
+        while let Some(key) = keys.next() {
+            if keys.peek().is_none() {
+                match &value {
+                    Some(value) => target[key] = value.clone(),
+                    None => {
+                        target.as_object_mut().unwrap().remove(key);
+                    }
+                }
+                break;
+            }
+            target = &mut target[key];
+        }
+        assert!(
+            serde_json::from_value::<Ticker>(bad).is_err(),
+            "{path} refused"
+        );
+    }
+    let mut null_option = wire;
+    null_option["option"] = json!(null);
+    assert!(serde_json::from_value::<Ticker>(null_option).is_err());
+}
+
+#[test]
+fn chain_rows_are_a_market_and_a_ticker() {
+    let row = json!({"market": {}, "quote": {}});
+    assert!(
+        serde_json::from_value::<OptionChainRow>(row).is_err(),
+        "the retired quote shape"
+    );
+    let account: AccountGreeks = serde_json::from_value(json!({"underlying":"BTC",
+        "delta":1, "gamma":null, "vega":null, "theta":null, "rho":null,
+        "convention":"unmeasured", "units":"u"}))
+    .unwrap();
+    assert_eq!(account.convention, GreekConvention::Unmeasured);
+    assert_eq!(account.gamma, None);
 }
