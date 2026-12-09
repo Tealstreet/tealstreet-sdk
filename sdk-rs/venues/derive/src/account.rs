@@ -252,6 +252,10 @@ impl Derive {
         ) {
             Ok(read) => read,
             Err(_) => {
+                // Nothing was queued, so no reply will clear the in-flight mark.
+                if matches!(kind, Kind::Snapshot) {
+                    self.account.snapshot_inflight = false;
+                }
                 self.account_read_failed(cx, "Derive private read unavailable", None);
                 return;
             }
