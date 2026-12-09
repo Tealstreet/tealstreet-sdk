@@ -44,9 +44,16 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   readonly id?: string;
   /**
    * The farthest stop sent attached to it (its bracket), when known. Flat, every entry on its side prices no nearer
-   * than the farthest such bracket. Null when an amend may have removed it: flat, the entry then has no stop.
+   * than the farthest such bracket; open, the whole position does. Null when it may carry none: it was sent riding
+   * an open position's stops, or an amend may have removed it. Flat, the entry then has no stop.
    */
   readonly stop?: number | null;
+  /**
+   * Every known bracket it may carry: its sent one and each amend's, which the venue may or may not have applied, even
+   * where `stop` is null or unknown. Open, the whole position prices no nearer than the farthest, and the nearest may
+   * flatten the trade before a later entry fills.
+   */
+  readonly knownStops?: readonly number[];
   /** A reserved reduce-only order or close in flight: it opens nothing, and only takes closing credit (§5.4). */
   readonly closeOnly?: true;
   /**
@@ -71,14 +78,15 @@ export interface EnforcedRiskCandidate {
   /** Hedge mode: the leg the order targets through the venue's position-side parameter. */
   readonly positionSide?: PositionSide;
   /**
-   * A stop-market trigger sent with the order (`PlaceOrderOpts.stopLoss`). Pass it ONLY when the venue places
-   * that stop atomically with the entry (accepted or refused together) AND scopes it to the order: it applies
-   * to that entry's own size and never replaces the position's stop. Where the venue sends the bracket as
-   * separate orders after the fill, where atomicity or scope is not known (Bybit's builder sends `stopLoss`
-   * with no `tpslMode`, documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat
-   * order with no planned stop then refuses `noStop`. Flat, the gate still prices every entry on the side at
-   * the farthest bracket among them, so a whole-position stop cannot widen what it admitted; once a position
-   * is open the walk prices this stop on the order's size alone, which only the premise makes safe.
+   * A stop-market trigger sent with the order (`PlaceOrderOpts.stopLoss`). The gate assumes the venue may apply it
+   * to the whole position, replacing the position's stop: flat, every entry on the side prices at the farthest
+   * bracket among them; open, the whole position (its lots, every working and reserved entry on the side and this
+   * order) prices at the farther of the position's farthest stop and every bracket, and no worse than per order.
+   * As defence in depth, the host still passes it ONLY when the venue places that stop atomically with the entry
+   * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
+   * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
+   * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
+   * then refuses `noStop`. No guarantee rests on that premise.
    */
   readonly attachedStop?: number;
 }
@@ -126,6 +134,8 @@ export interface EnforcedRiskBook {
    * row prices at the farther of this and its own `stopLoss`. Null when an amend may have removed its stop.
    */
   readonly bracketStopOf?: (order: Order) => number | null | undefined;
+  /** Every known bracket the row may carry, whichever of its amends applied (`withReservations` supplies them). */
+  readonly knownStopsOf?: (order: Order) => readonly number[] | undefined;
   /**
    * A working row whose lots may have filled unheard under worse terms than it shows: the walk still places
    * the row at its own terms and it pays no better than that fill (`withReservations` supplies its send's worst).
@@ -217,6 +227,7 @@ const isPositiveFinite = (value: number | null | undefined): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 const validPrice = isPositiveFinite;
 const validSize = isPositiveFinite;
+const validOrUndefined = (value: number | null | undefined) => (validPrice(value) ? value : undefined);
 /** Quanto PnL divides by the BTC price; without one every loss reads as zero. */
 const conversionReady = ({ market, btcPrice }: RiskCurrencyContext) => !market.info?.isQuanto || validPrice(btcPrice);
 const takerFeeOf = (ctx: RiskCurrencyContext) => ctx.market.takerFee ?? ENFORCED_RISK_FALLBACK_TAKER_FEE;
@@ -489,7 +500,7 @@ const modelTrade = (
     committed += fee(leg.nativeSize, fillPrice);
   };
 
-  const restingEntries: (WalkedLeg & Pick<EnforcedRiskWorkingEntry, 'stop'>)[] = [];
+  const restingEntries: (WalkedLeg & Pick<EnforcedRiskWorkingEntry, 'stop' | 'knownStops'>)[] = [];
   let hasVenueStop = false;
   let overrideStopPriced = false;
   for (const order of book.orders) {
@@ -499,16 +510,20 @@ const modelTrade = (
       // a trigger order's `price` is its trigger; a stop-limit executes at its own limit once activated
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
       const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
-      // an amend may have moved or removed its stop: the farther of what the row and its reservation show
+      // an amend may have moved or removed its stop: the farther of what the row and its reservation show, and
+      // of every known bracket the reservation holds (a row may show one amend's while another may still apply)
       const reserved = book.bracketStopOf?.(order);
+      const rowStop = validOrUndefined(order.stopLoss);
+      const knownStops = [...(rowStop === undefined ? [] : [rowStop]), ...(book.knownStopsOf?.(order) ?? [])].filter(
+        (known) => validPrice(known),
+      );
+      const shown = fartherOf(side, rowStop, validOrUndefined(reserved));
       const stop =
         reserved === null
           ? null
-          : fartherOf(
-              side,
-              validPrice(order.stopLoss) ? order.stopLoss : undefined,
-              validPrice(reserved) ? reserved : undefined,
-            );
+          : shown === undefined
+            ? undefined
+            : knownStops.reduce((far, known) => fartherOf(side, known, far) as number, shown);
       const worstFill = book.worstFillOf?.(order);
       restingEntries.push({
         price: validPrice(limit) ? limit : order.price,
@@ -516,6 +531,7 @@ const modelTrade = (
         ...(triggered ? { trigger: order.price } : {}),
         nativeSize: book.nativeRemaining(order),
         ...(stop === null || validPrice(stop) ? { stop } : {}),
+        ...(knownStops.length > 0 ? { knownStops } : {}),
         ...(worstFill ? { worstFill } : {}),
       });
       continue;
@@ -760,15 +776,122 @@ const modelTrade = (
       ? laterPhase.flatMap((step) => (step.order.role === 'entry' ? [step.order] : []))
       : [];
   const unbounded = remaining > EPSILON || (stopState === 'none' && (startSize > 0 || walkItems.length > 0));
-  const conversionPrice = lastStopExit ?? attachedExit ?? (validPrice(planned) ? exitFill(planned, true) : reference);
+  const perOrderLoss = unbounded ? Infinity : committed + attachedLoss;
+  const perOrderBeyond = beyond.filter((item) => !item.candidate).length;
+  const perOrderCandidateBeyond = beyond.some((item) => item.candidate);
+
+  /**
+   * Open, a venue may apply an attached stop to the whole position, replacing its stop (Bybit's default Full
+   * mode): once an entry with a bracket fills, that bracket can govern every lot, as when flat. While any known
+   * bracket is in play (this order's `attachedStop`, a working or reserved entry's, or one an amend may not yet
+   * have removed) the whole position, its lots and every entry that fills included, prices at the farthest of the
+   * position's stops and those brackets. Sized and laddered stops read fail-closed: a bracket may replace any of
+   * them, so only the farthest bounds the trade. An entry with no bracket of its own (riding, unknown, or one that
+   * may be gone) that fills after a bracket may have flattened the trade has nothing to close it: beyond.
+   */
+  const wholePosition = () => {
+    if (!hasVenueStop) return undefined;
+    const counts = (leg: WalkedLeg) => leg.nativeSize !== 0;
+    const items = [
+      ...restingEntries.filter(counts).map((leg) => ({
+        leg,
+        candidate: false,
+        own: validOrUndefined(leg.stop),
+        known: [...(validPrice(leg.stop) ? [leg.stop] : []), ...(leg.knownStops ?? [])].filter((stop) =>
+          validPrice(stop),
+        ),
+      })),
+      ...(options.candidateLegs ?? []).filter(counts).map((leg) => ({
+        leg,
+        candidate: true,
+        own: ownBracket,
+        known: ownBracket === undefined ? [] : [ownBracket],
+      })),
+    ];
+    if (!items.some((item) => item.known.length > 0)) return undefined;
+    const worse = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
+    /** `a` is reached after `b` as price walks toward the stops. */
+    const after = (a: number, b: number) => (isLong ? a < b : a > b);
+    const venueStops = walkItems.filter((item): item is WalkStop => item.role === 'stop');
+    const venueFar = venueStops.reduce<number | undefined>((far, stop) => fartherOf(side, stop.price, far), undefined);
+    const brackets = items.flatMap((item) => item.known);
+    const farthest = brackets.reduce<number | undefined>((far, stop) => fartherOf(side, stop, far), venueFar) as number;
+    const worstExit = [
+      ...venueStops.map((stop) => exitFill(stop.exitPrice, stop.marketExit)),
+      ...brackets.map((stop) => exitFill(stop, true)),
+    ].reduce(worse);
+    const placed = items.flatMap((item) => {
+      const at = placeEntry(item.leg);
+      if ('unknown' in at) {
+        unknown ??= at.unknown;
+        return [];
+      }
+      return [{ ...item, ...at }];
+    });
+    // where each entry's nearest possible bracket may flatten the trade: once price reaches it, or at its fill when
+    // the fill is already past it
+    const flattens = placed.flatMap((item) => {
+      if (item.known.length === 0) return [];
+      const fill = item.walkAt ?? reference;
+      const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
+      return [after(nearest, fill) ? { item, point: nearest, atFill: false } : { item, point: fill, atFill: true }];
+    });
+    let total = 0;
+    let beyondEntries = 0;
+    let candidateBeyond = false;
+    for (const lot of position.lots) {
+      const exit = worse(worstExit, exitFill(reference, true));
+      total += loss(lot.size, lot.price, exit) + fee(lot.size, exit);
+    }
+    for (const item of placed) {
+      const { walkAt, fillPrice, leg } = item;
+      let past = false;
+      if (walkAt !== undefined) {
+        if (after(walkAt, farthest)) past = true;
+        else if (item.own !== undefined) past = after(walkAt, fartherOf(side, item.own, venueFar) as number);
+        else {
+          // with no bracket of its own, another entry's bracket may have closed everything before it fills
+          past = flattens.some(
+            (flat) => flat.item !== item && (after(walkAt, flat.point) || (walkAt === flat.point && flat.atFill)),
+          );
+        }
+      }
+      if (past) {
+        if (item.candidate) candidateBeyond = true;
+        else beyondEntries++;
+        continue;
+      }
+      // a stop already through the fill fires at once and exits where the market stood then, less the buffer
+      const marketAt = walkAt ?? (validPrice(leg.price) ? leg.price : reference);
+      const exit = worse(
+        worstExit,
+        exitFill(isLong ? Math.min(marketAt, fillPrice) : Math.max(marketAt, fillPrice), true),
+      );
+      const size = leg.nativeSize;
+      total += loss(size, fillPrice, exit) + fee(size, fillPrice) + fee(size, exit);
+    }
+    return { loss: total, beyondEntries, candidateBeyond, exit: worstExit };
+  };
+  const wide = wholePosition();
+  const wideWorse = wide !== undefined && (wide.beyondEntries > 0 || wide.candidateBeyond || wide.loss > perOrderLoss);
+  const committedLoss =
+    wide === undefined
+      ? perOrderLoss
+      : wide.beyondEntries > 0 || wide.candidateBeyond
+        ? Infinity
+        : Math.max(perOrderLoss, wide.loss);
+  const conversionPrice =
+    wideWorse && Number.isFinite(committedLoss)
+      ? wide.exit
+      : (lastStopExit ?? attachedExit ?? (validPrice(planned) ? exitFill(planned, true) : reference));
   return {
     side,
     stopState: tradeStopState,
-    committedLoss: unbounded ? Infinity : committed + attachedLoss,
+    committedLoss,
     maxLoss: resolveMaxLoss(book, policy.maxLoss, conversionPrice),
     slices,
-    entriesBeyondLastStop: beyond.filter((item) => !item.candidate).length,
-    candidateBeyondLastStop: beyond.some((item) => item.candidate),
+    entriesBeyondLastStop: Math.max(perOrderBeyond, wide?.beyondEntries ?? 0),
+    candidateBeyondLastStop: perOrderCandidateBeyond || (wide?.candidateBeyond ?? false),
     overrideStopPriced,
     ...(unknown ? { unknown } : {}),
   };
@@ -801,11 +924,14 @@ const refusal = (
 export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision =>
   decideWithBracket(book, candidate).decision;
 
-/** The decision, and an admitted opening part's own bracket: its attached stop, or flat the planned stop. */
+/**
+ * The decision, and an admitted opening part's own bracket: its attached stop, flat the planned stop, or null when it
+ * rides an open position's stops and carries none of its own.
+ */
 const decideWithBracket = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
-): { readonly decision: EnforcedRiskDecision; readonly bracketStop?: number } => {
+): { readonly decision: EnforcedRiskDecision; readonly bracketStop?: number | null } => {
   const decision = decideOpening(book, candidate);
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
@@ -814,7 +940,9 @@ const decideWithBracket = (
   if (book.policy.kind !== 'enforced' || position === null) return { decision };
   const planned = side === PositionSide.Long ? book.plannedStops?.long : book.plannedStops?.short;
   const model = modelTrade(book, side, book.policy, position);
-  return model.stopState === 'planned' && validPrice(planned) ? { decision, bracketStop: planned } : { decision };
+  if (model.stopState === 'planned' && validPrice(planned)) return { decision, bracketStop: planned };
+  // riding the position's stops it widens no bracket while open, and has no stop of its own once flat
+  return model.stopState === 'none' ? { decision } : { decision, bracketStop: null };
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -868,7 +996,10 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   const after = withCandidate(openingLegs);
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
   if (after.unknown) return refusal(after.unknown, exposure, before);
-  if (after.candidateBeyondLastStop) return refusal('beyondLastStop', exposure, before);
+  // the candidate's own bracket may also leave a resting entry with nothing to close it
+  if (after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
+    return refusal('beyondLastStop', exposure, before);
+  }
   if (!Number.isFinite(after.committedLoss)) {
     return refusal(before.stopState === 'sizedLadder' ? 'needsAttachedStop' : 'notFullyStopped', exposure, before);
   }
@@ -964,10 +1095,13 @@ export interface EnforcedRiskSend {
   readonly reserve?: 'send' | 'close';
   /**
    * The opening part's own bracket: the candidate's `attachedStop`, or flat the planned stop. The host sends it
-   * attached, reserves it as `bracketStop` and folds it into `farthestBrackets`. Flat, the gate priced the part no
-   * nearer than this: at the farthest bracket among the side's entries.
+   * attached, reserves it as `bracketStop` and folds it into `farthestBrackets`. The gate priced the part no nearer
+   * than this: flat, at the farthest bracket among the side's entries; open, with the whole position at the
+   * farthest of its stops and every bracket. Null for a part admitted riding an open position's stops: the host
+   * sends NO stop with it and reserves it with `bracketStop: null`, so it widens no bracket while the position is
+   * open and, still resting once flat, has no stop (every opening on the side refuses until it leaves).
    */
-  readonly bracketStop?: number;
+  readonly bracketStop?: number | null;
 }
 
 export type EnforcedRiskOutcome =
@@ -1070,7 +1204,7 @@ const sendsOf = (
   candidate: EnforcedRiskCandidate,
   decision: EnforcedRiskDecision,
   opening: number,
-  bracketStop: number | undefined,
+  bracketStop: number | null | undefined,
 ): EnforcedRiskSend[] => {
   const total = sumSizes(candidate.legs);
   if (decision.kind === 'allow' && decision.why !== 'reducing') {
@@ -1092,7 +1226,7 @@ const sendsOf = (
             nativeSize: opening,
             reduceOnly: false,
             reserve: 'send' as const,
-            ...(validPrice(bracketStop) ? { bracketStop } : {}),
+            ...(validPrice(bracketStop) || bracketStop === null ? { bracketStop } : {}),
           },
         ]
       : []),

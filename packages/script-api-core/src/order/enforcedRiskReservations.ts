@@ -78,10 +78,17 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   /**
    * The stop sent attached to it (`PlaceOrderOpts.stopLoss`, its bracket), or a resting row's `stopLoss`.
    * Flat, every entry on its side prices no nearer than the farthest bracket among them and the planned stop;
-   * omitted, no nearer than the farthest stop the side is known to have held. An amend that moves it keeps the
-   * farther of the two, and one that removes it sets null (no stop), until the reservation leaves.
+   * omitted, no nearer than the farthest stop the side is known to have held. Open, the whole position prices no
+   * nearer than every bracket. An amend that moves it keeps the farther of the two, and one that removes it sets
+   * null (no stop), until the reservation leaves. Null when sent: it carries none (it rode an open position's stops).
    */
   readonly bracketStop?: number | null;
+  /**
+   * Every known bracket its answered amends left behind (the sent one included): the venue may still hold any of
+   * them (an amend that was not accepted may not have applied). Open, the whole position prices no nearer than the
+   * farthest, and the nearest may flatten the trade first; with `bracketStop` null or unknown these still count.
+   */
+  readonly knownBrackets?: readonly number[];
   /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
@@ -245,6 +252,10 @@ const widerBracket = (side: OrderSide, current: number | null | undefined, next:
   if (!validPrice(current) || !validPrice(next)) return current;
   return side === OrderSide.Buy ? Math.min(current, next) : Math.max(current, next);
 };
+/** The readable brackets among those given, each once. */
+const knownBracketsOf = (brackets: readonly (number | null | undefined)[]) => [
+  ...new Set(brackets.filter((stop): stop is number => stop !== null && validPrice(stop))),
+];
 const worseFill = (
   side: OrderSide,
   a: ReservationPriorFill | undefined,
@@ -496,7 +507,16 @@ export const acknowledgeSend = (
   const bracketStop = pending
     .slice(0, at + 1)
     .reduce<number | null | undefined>((wide, a) => widerBracket(holder.side, wide, a.bracketStop), holder.bracketStop);
-  const bracketed = bracketStop === undefined ? applied : { ...applied, bracketStop };
+  const knownBrackets = knownBracketsOf([
+    ...(holder.knownBrackets ?? []),
+    holder.bracketStop,
+    ...pending.slice(0, at + 1).map((a) => a.bracketStop),
+  ]);
+  const bracketed = {
+    ...applied,
+    ...(bracketStop === undefined ? {} : { bracketStop }),
+    ...(knownBrackets.length > 0 ? { knownBrackets } : {}),
+  };
   return replaceSend(state, holder, withTerms({ ...bracketed, priorFill }, settled, pending.slice(at + 1)));
 };
 
@@ -1064,6 +1084,7 @@ export const withReservations = (
   );
   if (held.length === 0 && unowned.length === 0) return book;
   const brackets = new Map<Order, number | null>();
+  const known = new Map<Order, readonly number[]>();
   const worstFills = new Map<Order, ReservationPriorFill>();
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
@@ -1076,11 +1097,19 @@ export const withReservations = (
       (wide, a) => widerBracket(r.side, wide, a.bracketStop),
       r.bracketStop,
     );
+    // every known bracket it may carry, whichever of its amends the venue applied
+    const knownStops = knownBracketsOf([
+      ...(r.knownBrackets ?? []),
+      r.bracketStop,
+      ...(r.pendingAmends ?? []).map((a) => a.bracketStop),
+    ]);
     const bracket = {
       ...(stop === null || validPrice(stop) ? { stop } : {}),
+      ...(knownStops.length > 0 ? { knownStops } : {}),
       ...(r.closeOnly ? { closeOnly: true as const } : {}),
     };
     if (row && bracket.stop !== undefined) brackets.set(row, bracket.stop);
+    if (row && knownStops.length > 0) known.set(row, knownStops);
     if (row) {
       // a stale row's remaining may hold lots filled unheard under worse terms: it pays that until a read
       const worst = worstFillOf(r);
@@ -1132,6 +1161,7 @@ export const withReservations = (
     entries.push({ side: fill.side, price: fill.price, nativeSize: Math.abs(fill.signedNative), marketFilled: true });
   }
   const hostBracket = book.bracketStopOf;
+  const hostKnown = book.knownStopsOf;
   const hostWorst = book.worstFillOf;
   return {
     ...book,
@@ -1139,6 +1169,7 @@ export const withReservations = (
     ...(brackets.size > 0
       ? { bracketStopOf: (order: Order) => (brackets.has(order) ? brackets.get(order) : hostBracket?.(order)) }
       : {}),
+    ...(known.size > 0 ? { knownStopsOf: (order: Order) => known.get(order) ?? hostKnown?.(order) } : {}),
     ...(worstFills.size > 0 ? { worstFillOf: (order: Order) => worstFills.get(order) ?? hostWorst?.(order) } : {}),
   };
 };
