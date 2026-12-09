@@ -277,6 +277,9 @@ impl Host for Adapter {
             if let Some(labels) = store.instrument_classifications.as_ref().and_then(|map|map.get(&market.symbol)) {
                 value["instrumentClassification"] = json!({"symbolType":labels.symbol_type,"underlyingTicker":labels.underlying_ticker});
             }
+            if store.is_option(&market.symbol) {
+                value["isOption"] = json!(true);
+            }
             value
         }).collect();
         // A venue's terminal rows stay in the store. Cancelling one answers "absent",

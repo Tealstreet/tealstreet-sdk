@@ -199,3 +199,20 @@ fn a_listed_market_named_ro_cannot_capture_the_reduce_filter() {
     assert_eq!(p.calls[0].2[0][0]["symbol"], "BTCUSDT");
     assert_eq!(p.calls[0].2[0][0]["id"], "high");
 }
+#[test]
+fn scale_on_an_option_market_refuses_before_any_send() {
+    // TEAL-426: the snapshot marks an option market `isOption` (AlgoStore::is_option).
+    let mut p = port();
+    p.store["markets"][0]["isOption"] = json!(true);
+    let mut e = Exec::default();
+    e.handle(&req("scale buy $300 into 3 from 49000 to 51000"), &mut p);
+    assert!(p.calls.is_empty());
+    assert_eq!(result(&p)["success"], false);
+    assert!(
+        result(&p)
+            .to_string()
+            .contains("Scale isn’t available for options: BTCUSDT is an option market."),
+        "{}",
+        result(&p)
+    );
+}

@@ -2,7 +2,7 @@
 //! close each option position with one reduce-only IOC limit at the edge of the
 //! venue's price band, never at market and never retried, and name what stays open.
 #![cfg(not(target_arch = "wasm32"))]
-use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Scope};
+use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
 use safe_cex_engine::engine::{Command, CommandId};
 use safe_cex_engine::error::VenueError;
 use safe_cex_engine::model::{
@@ -29,6 +29,7 @@ struct Port {
     responder: RefCell<Responder>,
     options: Cell<Option<OptionCapabilities>>,
     fresh_positions: Cell<bool>,
+    events: RefCell<Vec<(String, Value)>>,
 }
 
 impl AccountPort for Port {
@@ -47,7 +48,10 @@ impl AccountPort for Port {
         self.commands.borrow_mut().push(command);
         Box::pin(async move { answer })
     }
-    fn emit(&self, _: &str, _: String) {}
+    fn emit(&self, op: &str, data: String) {
+        let data = serde_json::from_str(&data).unwrap_or(Value::String(data));
+        self.events.borrow_mut().push((op.into(), data));
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             options: self.options.get(),
@@ -156,6 +160,7 @@ fn port(positions: Vec<Position>, band: Option<f64>) -> Rc<Port> {
         })),
         options: Cell::new(Some(IOC_OPTIONS)),
         fresh_positions: Cell::new(false),
+        events: RefCell::default(),
     })
 }
 
@@ -191,7 +196,9 @@ async fn a_long_option_closes_with_one_ioc_limit_at_the_lower_band_after_its_can
             let commands = port.commands.borrow();
             let cancel = commands
                 .iter()
-                .position(|c| matches!(c, Command::CancelSymbolOrders { symbol, .. } if symbol == CALL))
+                .position(
+                    |c| matches!(c, Command::CancelSymbolOrders { symbol, .. } if symbol == CALL),
+                )
                 .expect("the option's orders are cancelled");
             let close = commands
                 .iter()
@@ -236,8 +243,9 @@ async fn a_short_option_is_left_open_and_named_with_nothing_sent() {
             assert!(placements(&port).is_empty());
             let text = message(&error);
             assert!(
-                text.contains(&format!("{CALL} short option position of 0.3 was left open"))
-                    && text.contains("no upper price band")
+                text.contains(&format!(
+                    "{CALL} short option position of 0.3 was left open"
+                )) && text.contains("no upper price band")
                     && text.contains("never closes an option at market"),
                 "{text}"
             );
@@ -380,9 +388,54 @@ async fn an_option_whose_cancel_failed_is_not_closed() {
             assert!(placements(&port).is_empty());
             let text = message(&error);
             assert!(
-                text.contains("cancel: cancel down") && text.contains("weren’t confirmed cancelled"),
+                text.contains("cancel: cancel down")
+                    && text.contains("weren’t confirmed cancelled"),
                 "{text}"
             );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_scale_on_an_option_symbol_is_refused_and_a_perp_scale_is_not() {
+    LocalSet::new()
+        .run_until(async {
+            let port = port(Vec::new(), Some(5.));
+            for symbol in [CALL, PERP] {
+                port.store.borrow_mut().tickers.insert(
+                    symbol.into(),
+                    safe_cex_engine::model::Ticker {
+                        symbol: symbol.into(),
+                        last: 100.,
+                        ..Default::default()
+                    },
+                );
+            }
+            port.store.borrow_mut().balance = Some(Default::default());
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = ExecFactory::default();
+            let request = |symbol: &str| {
+                serde_json::json!({"symbol":symbol,"command":"scale buy $190 into 2 from 90 to 95 taker","reqId":symbol}).to_string()
+            };
+            factory.handle("exec", &request(CALL), &cx).unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(placements(&port).is_empty());
+            let refused = port
+                .events
+                .borrow()
+                .iter()
+                .find(|(op, e)| op == "exec-result" && e["reqId"] == CALL)
+                .map(|(_, e)| e.to_string())
+                .expect("the scale reported");
+            assert!(refused.contains("Scale isn’t available for options"), "{refused}");
+            factory.handle("exec", &request(PERP), &cx).unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(placements(&port).len(), 1, "one batch for the perp");
+            cx.scope.dispose();
         })
         .await;
 }
