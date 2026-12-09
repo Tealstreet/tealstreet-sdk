@@ -129,6 +129,7 @@ export interface BookOptions {
   /** Defaults to the planned stops: a host that never held a farther bracket records them alone. */
   farthestBrackets?: EnforcedRiskBook['farthestBrackets'];
   reduceOnlyMarket?: boolean;
+  attachedStopOnResting?: boolean;
   extraEntries?: EnforcedRiskBook['extraEntries'];
   positionsLoaded?: boolean;
 }
@@ -146,6 +147,7 @@ export const enforcedRiskBook = ({
   plannedStops,
   farthestBrackets = plannedStops ?? {},
   reduceOnlyMarket = true,
+  attachedStopOnResting = true,
   extraEntries,
   positionsLoaded = true,
 }: BookOptions = {}): EnforcedRiskBook => ({
@@ -161,6 +163,7 @@ export const enforcedRiskBook = ({
   plannedStops,
   farthestBrackets,
   reduceOnlyMarket,
+  attachedStopOnResting,
   extraEntries,
 });
 

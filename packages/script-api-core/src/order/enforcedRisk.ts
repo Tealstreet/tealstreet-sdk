@@ -61,6 +61,8 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   readonly bracketUnread?: true;
   /** A reserved reduce-only order or close in flight: it opens nothing, and only takes closing credit (§5.4). */
   readonly closeOnly?: true;
+  /** A heard fill the position does not hold yet (`withReservations` marks them): nothing rests to cancel. */
+  readonly filled?: true;
   /**
    * Some of it may have filled unheard under older, worse terms: it is still walked at its own terms (its
    * trigger included, since it may rest there) and pays no better than this fill.
@@ -74,16 +76,19 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
 }
 
 /**
- * A resting entry whose bracket the gate cannot read (`unknownBracket`): its row shows no `stopLoss`, no reservation
- * holds one and no amend named one. Named so the host can tell the trader which entry to add a stop to or cancel.
+ * An entry whose bracket the gate cannot read (`unknownBracket`, or the cause of a `beyondLastStop`): its row shows no
+ * `stopLoss`, no reservation holds one and no amend named one. Named so the host can tell the trader which entry to
+ * cancel: adding a stop leaves it unread until a row reports it, so only cancelling unblocks.
  */
 export interface EnforcedRiskUnknownBracketEntry {
   /** Its order id, or a chase or TWAP's algo id; absent for a reserved send no row shows yet. */
   readonly orderId?: string;
   readonly side: OrderSide;
-  /** Where it rests: its limit, or a trigger entry's trigger. */
+  /** Where it rests: its limit, or a trigger entry's trigger; for a fill, its price. */
   readonly price: number;
   readonly nativeSize: number;
+  /** A heard fill the position does not hold yet: nothing rests to cancel, and it clears once the position does. */
+  readonly filled?: true;
 }
 
 export interface EnforcedRiskCandidate {
@@ -104,7 +109,8 @@ export interface EnforcedRiskCandidate {
    * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
    * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
    * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
-   * then refuses `noStop`. No guarantee rests on that premise.
+   * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
+   * entry's own stop still matters.
    */
   readonly attachedStop?: number;
 }
@@ -148,6 +154,15 @@ export interface EnforcedRiskBook {
    */
   readonly reduceOnlyMarket: boolean;
   /**
+   * The host sends an outcome's `bracketStop` attached to a resting (limit or trigger) opening order on this market,
+   * atomically with it, as it would the order's own `attachedStop`. A resting entry needs a stop of its own: a take
+   * profit or close can flatten the position first, the venue then drops the position's stops, and the entry fills
+   * with none. True: a resting part admitted riding an open position is sent with the farthest stop it was priced at
+   * (`bracketStop`), and a flat one with its planned stop. False (or unreadable): only at-once (market) orders may go
+   * without their own `attachedStop`; a resting one refuses `restingNeedsStop`.
+   */
+  readonly attachedStopOnResting: boolean;
+  /**
    * A working row's bracket from its reservation (`withReservations` supplies its send's, and every amend's): the
    * row prices at the farther of this and its own `stopLoss`. Null when an amend may have removed its stop.
    */
@@ -177,7 +192,12 @@ export type EnforcedRiskRefusal =
   /** A non-finite or negative taker fee or safety buffer: every loss would read low. */
   | 'invalidFeeOrBuffer'
   /** A resting entry's bracket is unknown and `farthestBrackets` holds nothing readable for its side. */
-  | 'unknownBracket';
+  | 'unknownBracket'
+  /**
+   * A resting order with no `attachedStop` on a market where the host cannot attach a stop to a resting order
+   * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own.
+   */
+  | 'restingNeedsStop';
 
 /**
  * Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked.
@@ -208,7 +228,10 @@ export type EnforcedRiskDecision =
       readonly openingSize: number;
       readonly committedLoss?: number;
       readonly maxLoss?: number;
-      /** With `unknownBracket`: the entries whose stop loss cannot be read. */
+      /**
+       * With `unknownBracket`, the entries whose stop loss cannot be read. With `beyondLastStop`, when cancelling them
+       * clears it: the entries whose unread stop may close the trade before an entry fills, or that may fill after.
+       */
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     };
 
@@ -364,7 +387,8 @@ const pendingCloseSize = (book: EnforcedRiskBook, side: OrderSide): number => {
 type WalkedLeg = EnforcedRiskLeg & Pick<EnforcedRiskWorkingEntry, 'worstFill' | 'latestRest'>;
 
 /** `price` places the entry on the walk; `fillPrice` is what it pays once it fills. */
-type WalkEntry = LossWalkOrder & { role: 'entry'; candidate: boolean; fillPrice: number };
+/** `bracket`: its own known bracket, which closes what it opens once the trade has gone flat before it fills. */
+type WalkEntry = LossWalkOrder & { role: 'entry'; candidate: boolean; fillPrice: number; bracket?: number };
 type WalkStop = LossWalkOrder & { role: 'stop'; orderId?: string; exitPrice: number; marketExit: boolean };
 type WalkItem = WalkEntry | WalkStop;
 
@@ -385,8 +409,15 @@ interface TradeModel {
   readonly unknown?: ModelUnknown;
   /** With `unknownBracket`: the entries whose bracket cannot be read. */
   readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
+  /** Entries beyond the last stop only because of unread brackets: cancelling these clears it. */
+  readonly beyondUnknownEntries?: readonly EnforcedRiskUnknownBracketEntry[];
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
+  /**
+   * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
+   * record), the candidate's excepted. A resting part riding the position is sent with it attached.
+   */
+  readonly ridingBracket?: number;
 }
 
 type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket';
@@ -394,6 +425,8 @@ type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket';
 interface ModelOptions {
   readonly candidateLegs?: readonly EnforcedRiskLeg[];
   readonly attachedStop?: number;
+  /** With no `attachedStop`, the candidate carries `ridingBracket` as its own bracket (a resting rider). */
+  readonly carryBracket?: boolean;
   readonly withoutWorkingEntries?: boolean;
   readonly stopOverride?: {
     readonly orderId: string;
@@ -497,7 +530,7 @@ const modelTrade = (
   let committed = 0;
   let unknown: ModelUnknown | undefined;
   const walkItems: WalkItem[] = [];
-  const addEntry = (leg: WalkedLeg, candidate: boolean) => {
+  const addEntry = (leg: WalkedLeg, candidate: boolean, bracket: number | undefined) => {
     if (leg.nativeSize === 0) return;
     const placed = placeEntry(leg);
     if ('unknown' in placed) {
@@ -516,6 +549,7 @@ const modelTrade = (
         filled: 0,
         remaining: leg.nativeSize,
         reduceOnly: false,
+        ...(bracket === undefined ? {} : { bracket }),
       });
       return;
     }
@@ -615,7 +649,12 @@ const modelTrade = (
   if (!options.withoutWorkingEntries) {
     for (const entry of book.extraEntries ?? []) {
       if (entry.side !== entrySide || entry.closeOnly) continue;
-      const named = { side: entry.side, price: entry.trigger ?? entry.price, nativeSize: entry.nativeSize };
+      const named = {
+        side: entry.side,
+        price: entry.trigger ?? entry.price,
+        nativeSize: entry.nativeSize,
+        ...(entry.filled ? { filled: true as const } : {}),
+      };
       restingEntries.push({ ...entry, named: entry.id === undefined ? named : { orderId: entry.id, ...named } });
     }
   }
@@ -654,10 +693,14 @@ const modelTrade = (
     // bracket is unknown no nearer than the host's record. With no planned stop an order riding none has no stop.
     const counts = (leg: WalkedLeg) => leg.nativeSize !== 0;
     if (bracketUnknown.length > 0 && !validPrice(recorded)) refuseUnknownBracket();
+    // an amend's bracket counts even while the entry's own reads unknown or null: the venue may hold it (review B B1)
     const shared = [
       plannedStop,
       ownBracket,
       ...restingEntries.map((leg) => (counts(leg) && validPrice(leg.stop) ? leg.stop : undefined)),
+      ...restingEntries.flatMap((leg) =>
+        counts(leg) ? (leg.knownStops ?? []).filter((stop) => validPrice(stop)) : [],
+      ),
       bracketUnknown.length > 0 && validPrice(recorded) ? recorded : undefined,
     ].reduce<number | undefined>((far, stop) => fartherOf(side, stop, far), undefined);
     const priced: { size: number; loss: number }[] = [];
@@ -728,6 +771,23 @@ const modelTrade = (
     };
   }
 
+  // Open beside a venue stop, a resting part riding it is sent with the farthest stop it is priced at: the venue's
+  // farthest and every bracket in play, an unread one at the record. A take profit or close can flatten the
+  // position first, and the venue then drops the position's stops, so a resting entry needs a stop of its own.
+  const ridingBracket = hasVenueStop
+    ? [
+        ...walkItems.flatMap((item) => (item.role === 'stop' ? [item.price] : [])),
+        ...restingEntries
+          .filter((leg) => leg.nativeSize !== 0)
+          .flatMap((leg) => [
+            ...(validPrice(leg.stop) ? [leg.stop] : []),
+            ...(leg.knownStops ?? []).filter((stop) => validPrice(stop)),
+            ...(isBracketUnknown(leg) && validPrice(recorded) ? [recorded] : []),
+          ]),
+      ].reduce<number | undefined>((far, stop) => fartherOf(side, stop, far), undefined)
+    : undefined;
+  const carriedBracket = options.carryBracket && ownBracket === undefined ? ridingBracket : undefined;
+
   // Open, the candidate either brings its own stop, priced alone on its own size, or rides the book's stops.
   let attachedLoss = 0;
   const ridingLegs: EnforcedRiskLeg[] = [];
@@ -745,15 +805,37 @@ const modelTrade = (
 
   // One-way mode: a resting or reserved entry earns no closing credit against the other side. That
   // position can close first (its own stop, a reduce-only close) and leave the entry opening ungated.
-  for (const leg of restingEntries) addEntry(leg, false);
-  for (const leg of ridingLegs) addEntry(leg, true);
+  for (const leg of restingEntries) addEntry(leg, false, validOrUndefined(leg.stop));
+  for (const leg of ridingLegs) addEntry(leg, true, carriedBracket);
   const stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
 
   // Ties: an entry fills before a stop at the same price.
   const tieRank = (item: WalkItem) => (item.role === 'entry' ? 0 : 1);
-  walkItems.sort((a, b) =>
-    a.price === b.price ? tieRank(a) - tieRank(b) : isLong ? b.price - a.price : a.price - b.price,
-  );
+  const walkOrder = (a: WalkItem, b: WalkItem) =>
+    a.price === b.price ? tieRank(a) - tieRank(b) : isLong ? b.price - a.price : a.price - b.price;
+  walkItems.sort(walkOrder);
+  /** Each entry's own bracket as a stop of its size, never before its fill (one through the fill fires there). */
+  const withOwnBrackets = (items: WalkItem[]): WalkItem[] =>
+    [
+      ...items,
+      ...items.flatMap((item): WalkStop[] => {
+        if (item.role !== 'entry' || item.bracket === undefined) return [];
+        const at = fartherOf(side, item.bracket, item.price) as number;
+        return [
+          {
+            role: 'stop',
+            exitPrice: at,
+            marketExit: true,
+            type: OrderType.StopLoss,
+            price: at,
+            amount: item.remaining,
+            filled: 0,
+            remaining: item.remaining,
+            reduceOnly: true,
+          },
+        ];
+      }),
+    ].sort(walkOrder);
   const startSize = lots.reduce((total, lot) => total + lot.size, 0);
   const firstPhase = walkLossDirection<WalkItem>(
     { size: startSize, entryPrice: reference },
@@ -765,12 +847,18 @@ const modelTrade = (
   const steps = [...firstPhase];
   let laterPhase: typeof firstPhase = [];
   let pending = walkItems;
+  let bracketed = false;
   for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
     pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
     // flat, a stop closes nothing until the next entry fills
     const nextEntry = pending.findIndex((item) => item.role === 'entry');
     if (nextEntry < 0) break;
     pending = pending.slice(nextEntry);
+    // an entry filling once the trade is flat opens a new one, which its own bracket closes (review B F1)
+    if (!bracketed) {
+      pending = withOwnBrackets(pending);
+      bracketed = true;
+    }
     phase = walkLossDirection<WalkItem>({ size: 0, entryPrice: reference }, pending, (item) => item.remaining);
     steps.push(...phase);
     laterPhase = phase;
@@ -834,7 +922,9 @@ const modelTrade = (
    * them, so only the farthest bounds the trade. An entry with no bracket of its own (riding, unknown, or one that
    * may be gone) that fills after a bracket may have flattened the trade has nothing to close it: beyond. An entry
    * whose bracket cannot be read may carry the host's record, any nearer bracket (flattening the trade at its fill)
-   * or none; with no record for the side it refuses every opening (`unknownBracket`), as when flat.
+   * or none; with no record for the side it refuses every opening (`unknownBracket`), as when flat. Once a bracket
+   * has replaced the full stops, the sized ones may flatten the trade too, and an entry with no bracket of its own
+   * that fills after that is beyond as well.
    */
   const wholePosition = () => {
     if (!hasVenueStop) return undefined;
@@ -848,6 +938,7 @@ const modelTrade = (
         const unreadable = isBracketUnknown(leg);
         return {
           leg,
+          named: leg.named as EnforcedRiskUnknownBracketEntry | undefined,
           candidate: false,
           unreadable,
           own: validOrUndefined(leg.stop),
@@ -858,13 +949,18 @@ const modelTrade = (
           ].filter((stop) => validPrice(stop)),
         };
       }),
-      ...(options.candidateLegs ?? []).filter(counts).map((leg) => ({
-        leg,
-        candidate: true,
-        unreadable: false,
-        own: ownBracket,
-        known: ownBracket === undefined ? [] : [ownBracket],
-      })),
+      ...(options.candidateLegs ?? []).filter(counts).map((leg) => {
+        // a resting rider is sent with the riding bracket attached: priced exactly as its reservation reads next
+        const own = ownBracket ?? carriedBracket;
+        return {
+          leg,
+          named: undefined,
+          candidate: true,
+          unreadable: false,
+          own,
+          known: own === undefined ? [] : [own],
+        };
+      }),
     ];
     if (!items.some((item) => item.known.length > 0)) return undefined;
     const worse = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
@@ -888,17 +984,30 @@ const modelTrade = (
     });
     // where each entry's nearest possible bracket may flatten the trade: once price reaches it, or at its fill when
     // the fill is already past it
-    const flattens = placed.flatMap((item) => {
+    const flattens: { item?: (typeof placed)[number]; point: number; atFill: boolean }[] = placed.flatMap((item) => {
       if (item.known.length === 0) return [];
       const fill = item.walkAt ?? reference;
-      // an unread bracket may sit just past the fill
+      // an unread bracket may sit just past the fill; venues refuse a stop at or through a limit entry's price, so an
+      // entry filling at the same price fills first (review B F3: pricing that as beyond would lock same-price ladders)
       if (item.unreadable) return [{ item, point: fill, atFill: false }];
       const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
       return [after(nearest, fill) ? { item, point: nearest, atFill: false } : { item, point: fill, atFill: true }];
     });
+    // a bracket may have replaced every full stop: the sized ones alone may then flatten the trade
+    if (venueStops.some((stop) => stop.remaining === 0)) {
+      const sized = walkItems.filter((item) => item.role !== 'stop' || item.remaining > 0);
+      const phase = walkLossDirection<WalkItem>({ size: startSize, entryPrice: reference }, sized, (i) => i.remaining);
+      const end = phase[phase.length - 1];
+      if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop') {
+        flattens.push({ point: end.order.price, atFill: false });
+      }
+    }
     let total = 0;
     let beyondEntries = 0;
     let candidateBeyond = false;
+    // entries beyond only through unread brackets, which cancelling them clears; anything else leaves it standing
+    const unreadCauses = new Set<(typeof placed)[number]>();
+    let otherCause = false;
     for (const lot of position.lots) {
       const exit = worse(worstExit, exitFill(reference, true));
       total += loss(lot.size, lot.price, exit) + fee(lot.size, exit);
@@ -911,10 +1020,17 @@ const modelTrade = (
         else if (item.own !== undefined) past = after(walkAt, fartherOf(side, item.own, venueFar) as number);
         else {
           // with no bracket of its own, another entry's bracket may have closed everything before it fills
-          past = flattens.some(
+          const causes = flattens.filter(
             (flat) => flat.item !== item && (after(walkAt, flat.point) || (walkAt === flat.point && flat.atFill)),
           );
+          past = causes.length > 0;
+          if (past && !item.unreadable) {
+            if (causes.every((flat) => flat.item?.unreadable)) for (const flat of causes) unreadCauses.add(flat.item!);
+            else otherCause = true;
+          }
         }
+        if (past && item.unreadable) unreadCauses.add(item);
+        else if (past && (item.own !== undefined || after(walkAt, farthest))) otherCause = true;
       }
       if (past) {
         if (item.candidate) candidateBeyond = true;
@@ -930,7 +1046,8 @@ const modelTrade = (
       const size = leg.nativeSize;
       total += loss(size, fillPrice, exit) + fee(size, fillPrice) + fee(size, exit);
     }
-    return { loss: total, beyondEntries, candidateBeyond, exit: worstExit };
+    const beyondUnknown = otherCause ? [] : [...unreadCauses].flatMap((item) => (item.named ? [item.named] : []));
+    return { loss: total, beyondEntries, candidateBeyond, exit: worstExit, beyondUnknown };
   };
   const wide = wholePosition();
   const wideWorse = wide !== undefined && (wide.beyondEntries > 0 || wide.candidateBeyond || wide.loss > perOrderLoss);
@@ -954,6 +1071,11 @@ const modelTrade = (
     candidateBeyondLastStop: perOrderCandidateBeyond || (wide?.candidateBeyond ?? false),
     overrideStopPriced,
     ...unknownOutput(),
+    // cancelling the named entries clears it only when the per-order walk finds nothing beyond as well
+    ...(wide?.beyondUnknown.length && perOrderBeyond === 0 && !perOrderCandidateBeyond
+      ? { beyondUnknownEntries: wide.beyondUnknown }
+      : {}),
+    ...(ridingBracket === undefined ? {} : { ridingBracket }),
   };
 };
 
@@ -973,7 +1095,9 @@ const refusal = (
   ...(model && Number.isFinite(model.committedLoss)
     ? { committedLoss: model.committedLoss, maxLoss: model.maxLoss }
     : {}),
-  ...(reason === 'unknownBracket' && unknownBracketEntries?.length ? { unknownBracketEntries } : {}),
+  ...((reason === 'unknownBracket' || reason === 'beyondLastStop') && unknownBracketEntries?.length
+    ? { unknownBracketEntries }
+    : {}),
 });
 
 /**
@@ -986,9 +1110,13 @@ const refusal = (
 export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision =>
   decideWithBracket(book, candidate).decision;
 
+/** Every leg executes at once (market, no trigger): it is part of the position before anything can flatten it. */
+const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
+  candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
+
 /**
- * The decision, and an admitted opening part's own bracket: its attached stop, flat the planned stop, or null when it
- * rides an open position's stops and carries none of its own.
+ * The decision, and an admitted opening part's own bracket: its attached stop, flat the planned stop, open beside a
+ * venue stop the riding bracket for a resting part, or null for an at-once part riding an open position's stops.
  */
 const decideWithBracket = (
   book: EnforcedRiskBook,
@@ -1003,8 +1131,11 @@ const decideWithBracket = (
   const planned = side === PositionSide.Long ? book.plannedStops?.long : book.plannedStops?.short;
   const model = modelTrade(book, side, book.policy, position);
   if (model.stopState === 'planned' && validPrice(planned)) return { decision, bracketStop: planned };
-  // riding the position's stops it widens no bracket while open, and has no stop of its own once flat
-  return model.stopState === 'none' ? { decision } : { decision, bracketStop: null };
+  if (model.stopState === 'none') return { decision };
+  // an at-once rider is part of the position before anything can flatten it; a resting one carries the riding bracket
+  if (executesAtOnce(candidate)) return { decision, bracketStop: null };
+  if (validPrice(model.ridingBracket)) return { decision, bracketStop: model.ridingBracket };
+  throw new Error('enforced risk: a resting rider was admitted with no riding bracket');
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -1041,26 +1172,33 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   }
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
-  if (before.entriesBeyondLastStop > 0) return refusal('beyondLastStop', exposure);
+  if (before.entriesBeyondLastStop > 0) {
+    return refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries);
+  }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
   if (before.committedLoss > before.maxLoss + EPSILON) return refusal('overRisked', exposure, before);
+  // a resting order with no stop of its own is sent with a bracket the host attaches (flat the planned stop, open
+  // the riding bracket); where it cannot attach one, only an at-once order may go without its own
+  const carryBracket = !hasAttached && !executesAtOnce(candidate);
+  if (carryBracket && book.attachedStopOnResting !== true) return refusal('restingNeedsStop', exposure, before);
 
   const openingLegs = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
   const withCandidate = (legs: readonly EnforcedRiskLeg[]) =>
     modelTrade(book, exposure.openingSide, policy, position, {
       candidateLegs: legs,
       attachedStop: candidate.attachedStop,
+      carryBracket,
     });
   const after = withCandidate(openingLegs);
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
   if (after.unknown) return refusal(after.unknown, exposure, before, after.unknownBracketEntries);
   // the candidate's own bracket may also leave a resting entry with nothing to close it
   if (after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
-    return refusal('beyondLastStop', exposure, before);
+    return refusal('beyondLastStop', exposure, before, after.beyondUnknownEntries);
   }
   if (!Number.isFinite(after.committedLoss)) {
     return refusal(before.stopState === 'sizedLadder' ? 'needsAttachedStop' : 'notFullyStopped', exposure, before);
@@ -1156,12 +1294,14 @@ export interface EnforcedRiskSend {
    */
   readonly reserve?: 'send' | 'close';
   /**
-   * The opening part's own bracket: the candidate's `attachedStop`, or flat the planned stop. The host sends it
-   * attached, reserves it as `bracketStop` and folds it into `farthestBrackets`. The gate priced the part no nearer
-   * than this: flat, at the farthest bracket among the side's entries; open, with the whole position at the
-   * farthest of its stops and every bracket. Null for a part admitted riding an open position's stops: the host
-   * sends NO stop with it and reserves it with `bracketStop: null`, so it widens no bracket while the position is
-   * open and, still resting once flat, has no stop (every opening on the side refuses until it leaves).
+   * The opening part's own bracket: the candidate's `attachedStop`; flat, the planned stop; open, for a resting part
+   * riding the position's stops, the farthest stop it was priced at (the venue's farthest stop and every bracket in
+   * play, an unread one at the record). The host sends it attached, reserves it as `bracketStop` and folds it into
+   * `farthestBrackets`. The gate priced the part no nearer than this: flat, at the farthest bracket among the side's
+   * entries; open, with the whole position at the farthest of its stops and every bracket. A resting part's is never
+   * null: a take profit or close can flatten the position first, and the entry must then carry its own stop. Null
+   * only for an at-once (market) part riding an open position's stops, which is part of the position before anything
+   * can flatten it: the host sends no stop with it and reserves it with `bracketStop: null`.
    */
   readonly bracketStop?: number | null;
 }
@@ -1194,31 +1334,63 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   overRisked: 'The trade already risks more than the max loss.',
   exceedsMaxLoss: 'Not even one lot fits within the max loss.',
   beyondLastStop: 'This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+  restingNeedsStop:
+    'This market cannot attach a stop loss to a resting order, so it could fill after the position closes, with no stop loss of its own. Add a stop loss to the order, or send it as a market order.',
   unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
   invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
-  unknownBracket:
-    "A resting entry's stop loss cannot be read, so its risk cannot be measured. Add a stop loss to that entry, or cancel it.",
+  unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
 };
 
 const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEntry) =>
   `${side} ${nativeSize} at ${price}`;
+const listed = (named: readonly string[]) =>
+  named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
 
-/** The `unknownBracket` text, naming each entry the trader must add a stop loss to or cancel. */
-export const unknownBracketMessage = (entries?: readonly EnforcedRiskUnknownBracketEntry[]): string => {
-  if (!entries?.length) return REFUSAL_TEXT.unknownBracket;
-  if (entries.length === 1) {
-    return `The resting entry ${describeEntry(entries[0])} has no stop loss this app can read, so its risk cannot be measured. Add a stop loss to it, or cancel it.`;
-  }
-  const named = entries.map(describeEntry);
-  return `The resting entries ${named.slice(0, -1).join(', ')} and ${named[named.length - 1]} have no stop loss this app can read, so their risk cannot be measured. Add a stop loss to each, or cancel them.`;
+/**
+ * How the named entries unblock the side. Adding a stop never makes an unread one readable (the gate keeps it unread
+ * until a row reports it, and refuses the amend with no record), so a resting entry must be cancelled; a fill clears
+ * once the position holds it.
+ */
+const namedEntriesText = (entries: readonly EnforcedRiskUnknownBracketEntry[], why: (plural: boolean) => string) => {
+  const resting = entries.filter((entry) => !entry.filled).map(describeEntry);
+  const fills = entries.filter((entry) => entry.filled).map(describeEntry);
+  return [
+    ...(resting.length === 0
+      ? []
+      : [
+          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting)} ${resting.length === 1 ? 'has' : 'have'} no stop loss this app can read, ${why(resting.length > 1)} Cancel ${resting.length === 1 ? 'it' : 'them'}.`,
+        ]),
+    ...(fills.length === 0
+      ? []
+      : [
+          `The ${fills.length === 1 ? 'fill' : 'fills'} ${listed(fills)}, not in the position yet, ${fills.length === 1 ? 'has' : 'have'} no stop loss this app can read, ${why(fills.length > 1)} Retry when the position updates.`,
+        ]),
+  ].join(' ');
 };
+
+/** The `unknownBracket` text, naming each entry the trader must cancel (or, for a fill, wait out). */
+export const unknownBracketMessage = (entries?: readonly EnforcedRiskUnknownBracketEntry[]): string =>
+  entries?.length
+    ? namedEntriesText(entries, (plural) => `so ${plural ? 'their' : 'its'} risk cannot be measured.`)
+    : REFUSAL_TEXT.unknownBracket;
+
+/** The `beyondLastStop` text when unread stops cause it, naming each entry the trader must cancel to clear it. */
+export const beyondUnknownMessage = (entries?: readonly EnforcedRiskUnknownBracketEntry[]): string =>
+  entries?.length
+    ? namedEntriesText(entries, () => 'so an entry may fill after the trade has closed, with no stop to close it.')
+    : REFUSAL_TEXT.beyondLastStop;
 
 const refusalText = (
   reason: ModelUnknown | EnforcedRiskRefusal,
   entries?: readonly EnforcedRiskUnknownBracketEntry[],
-) => (reason === 'unknownBracket' ? unknownBracketMessage(entries) : REFUSAL_TEXT[reason]);
+) =>
+  reason === 'unknownBracket'
+    ? unknownBracketMessage(entries)
+    : reason === 'beyondLastStop'
+      ? beyondUnknownMessage(entries)
+      : REFUSAL_TEXT[reason];
 
 type ClosingDenied = 'taken' | 'resting' | 'noReduceOnly';
 
@@ -1493,7 +1665,9 @@ export type EnforcedRiskStopEditRefusal =
   /** A smaller stop moved to the far side of the market: it fires at once, so what it leaves unstopped is not priced. */
   | 'pastMarket'
   /** A resting entry's bracket is unknown with no `farthestBrackets` for its side. */
-  | 'unknownBracket';
+  | 'unknownBracket'
+  /** An entry stop amend that removes a resting entry's stop: it could then fill after the position closes. */
+  | 'removesEntryStop';
 
 /** A stop's size: native, or the whole position (a `close` or amount-0 stop). */
 export type EnforcedRiskStopSize = number | 'whole';
@@ -1761,21 +1935,27 @@ export interface EnforcedRiskEntryStopAmend {
   readonly toStop: number | null;
 }
 
-const refuseEntryStop = (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
-  kind: 'refuse',
-  reason,
-  maxLossPrice: null,
-  message: `Entry's stop loss not moved farther. ${why} ${STOP_CLOSER_STILL_WORKS}`,
-});
+/** Says what was refused (an add, a move farther), and that moving it closer works only where it has a stop to move. */
+const entryStopRefuser =
+  ({ fromStop }: EnforcedRiskEntryStopAmend) =>
+  (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
+    kind: 'refuse',
+    reason,
+    maxLossPrice: null,
+    message: validPrice(fromStop)
+      ? `Entry's stop loss not moved farther. ${why} ${STOP_CLOSER_STILL_WORKS}`
+      : `Entry's stop loss not added. ${why}`,
+  });
 
 /**
  * R5 for an amend that moves or removes a resting entry's attached stop (round 13). The host reserves the amend
  * first (`reserveAmend` with its `bracketStop`) and passes the book read without it (`before`) and with it
- * (`after`): the ledger prices the entry at the farther of its old and new brackets, and with none at no bound.
- * Closer always passes. Farther or removed passes only while committed loss stays within the max loss (an
- * over-risked book may count more than the venue holds, so it bounds nothing); otherwise, or while either book
- * cannot be modelled, it refuses (never snaps), and the host reverts the amend with `releaseNotSent` and does
- * not send it.
+ * (`after`): the ledger prices the entry at the farther of its old and new brackets. Closer always passes. A removal
+ * always refuses (`removesEntryStop`, round 16): a take profit or close can flatten the position first, and the entry
+ * would then fill with no stop. Farther, or added where none was read, passes only while committed loss stays within
+ * the max loss (an over-risked book may count more than the venue holds, so it bounds nothing); otherwise, or while
+ * either book cannot be modelled, it refuses (never snaps), and the host reverts the amend with `releaseNotSent` and
+ * does not send it.
  */
 export const decideEntryStopAmend = (
   before: EnforcedRiskBook,
@@ -1790,6 +1970,15 @@ export const decideEntryStopAmend = (
   if (validPrice(fromStop) && validPrice(toStop) && (isLong ? toStop >= fromStop : toStop <= fromStop)) {
     return { kind: 'allow' };
   }
+  if (toStop === null) {
+    return {
+      kind: 'refuse',
+      reason: 'removesEntryStop',
+      maxLossPrice: null,
+      message: `Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. ${validPrice(fromStop) ? 'Move it instead, or cancel the entry.' : 'Cancel the entry instead.'}`,
+    };
+  }
+  const refuseEntryStop = entryStopRefuser(edit);
   const models: TradeModel[] = [];
   for (const book of [before, after]) {
     if (!book.positionsLoaded) return refuseEntryStop('unknownSize', REFUSAL_TEXT.positionsNotLoaded);
@@ -1810,10 +1999,5 @@ export const decideEntryStopAmend = (
   // the book may count more than the venue holds (an unknown bracket at the record): only the max loss bounds it
   if (now.committedLoss <= now.maxLoss + EPSILON) return { kind: 'allow' };
   if (!(was.committedLoss <= was.maxLoss + EPSILON)) return refuseEntryStop('overRisked', REFUSAL_TEXT.overRisked);
-  return refuseEntryStop(
-    'exceedsMaxLoss',
-    toStop === null
-      ? 'Without a stop the entry risks more than the max loss.'
-      : 'That price risks more than the max loss.',
-  );
+  return refuseEntryStop('exceedsMaxLoss', 'That price risks more than the max loss.');
 };

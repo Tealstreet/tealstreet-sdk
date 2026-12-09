@@ -1141,6 +1141,7 @@ export const withReservations = (
         price: validPrice(fill.price) ? fill.price : r.price,
         nativeSize: Math.abs(fill.signedNative),
         marketFilled: true,
+        filled: true,
         ...bracket,
       });
     }
@@ -1171,7 +1172,13 @@ export const withReservations = (
     }
   }
   for (const fill of unowned) {
-    entries.push({ side: fill.side, price: fill.price, nativeSize: Math.abs(fill.signedNative), marketFilled: true });
+    entries.push({
+      side: fill.side,
+      price: fill.price,
+      nativeSize: Math.abs(fill.signedNative),
+      marketFilled: true,
+      filled: true,
+    });
   }
   const hostBracket = book.bracketStopOf;
   const hostKnown = book.knownStopsOf;
