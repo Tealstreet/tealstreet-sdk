@@ -25,6 +25,7 @@ const primaryBooks = Object.freeze({
   bybit: 'BTCUSDT,ETHUSDT',
   okx: 'BTCUSDT,ETHUSDT',
   cryptocom: 'BTCUSD-PERP,ETHUSD-PERP',
+  derive: 'ETHUSDC,BTCUSDC',
   weex: 'BTCUSDT,ETHUSDT',
   grvt: 'BTC_USDT_PERP,ETH_USDT_PERP',
   phemex: 'BTCUSDT,ETHUSDT',
@@ -54,7 +55,8 @@ const suiteCases = (suite) => {
   const cases = [suite === 'binanceoptions'
     ? { venue: suite, tape: 'sdk-rs/harness/tapes/binanceoptions.jsonl', books: '' }
     : publicCase(suite, primaryBooks[suite], suite === 'binancepm' ? 'binance' : suite)];
-  if (!['okx', 'orderly', 'coinbase'].includes(suite)) cases.push(privateCase(suite));
+  // Derive is public-only until its private account read lands (TEAL-229).
+  if (!['okx', 'orderly', 'coinbase', 'derive'].includes(suite)) cases.push(privateCase(suite));
   if (suite === 'binance') {
     // Lever 9 partitions the eleven-case Binance registry from c6b31e45c5ee.
     // The four product rows retain its variants on isolated runners.

@@ -750,6 +750,8 @@ pub enum ExchangeName {
     Coinbasespot,
     #[serde(rename = "cryptocom")]
     Cryptocom,
+    #[serde(rename = "derive")]
+    Derive,
     #[serde(rename = "grvt")]
     Grvt,
     #[serde(rename = "hyperliquid")]
@@ -2301,6 +2303,8 @@ mod strict_codecs {
         Coinbasespot,
         #[serde(rename = "cryptocom")]
         Cryptocom,
+        #[serde(rename = "derive")]
+        Derive,
         #[serde(rename = "grvt")]
         Grvt,
         #[serde(rename = "hyperliquid")]
@@ -3261,6 +3265,11 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Cryptocom)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Derive)
                         .unwrap()
                         .as_str()
                         .unwrap()

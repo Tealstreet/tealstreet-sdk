@@ -84,6 +84,7 @@ export type ExchangeName =
   | 'coinbase'
   | 'coinbasespot'
   | 'cryptocom'
+  | 'derive'
   | 'grvt'
   | 'hyperliquid'
   | 'hyperliquidspot'

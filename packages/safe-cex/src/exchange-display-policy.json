@@ -37,6 +37,7 @@
   "kodiakfi": false,
   "mode": false,
   "what": false,
+  "derive": false,
   "hyperliquid": true,
   "hyperliquidspot": false,
   "txflow": false,

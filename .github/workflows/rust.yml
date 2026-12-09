@@ -170,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
+        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, derive, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
     env:
       WASM_BINDGEN_VERSION: 0.2.129
       SAFE_CEX_WASM_OPT: required
@@ -965,7 +965,7 @@ jobs:
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/fixtures/bingxspot-public.jsonl.gz --books BTCUSDT
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/tapes/bingxspot-private.jsonl --books ''
       - name: Account and trading (correctness)
-        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase'
+        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase' && matrix.venue != 'derive'
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --books ''
@@ -1315,6 +1315,9 @@ jobs:
           - venue: weex
             books: BTCUSDT,ETHUSDT
             private_script: rust:private-tape:weex
+          - venue: derive
+            books: ETHUSDC,BTCUSDC
+            private_script: rust:private-tape-derive
           - venue: grvt
             books: BTC_USDT_PERP,ETH_USDT_PERP
             private_script: rust:private-tape-grvt
@@ -1466,7 +1469,7 @@ jobs:
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/fixtures/bingxspot-public.jsonl.gz --books BTCUSDT --runs 16
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/tapes/bingxspot-private.jsonl --books '' --runs "$PRIVATE_REPLAY_RUNS"
       - name: Account and trading (correctness)
-        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase'
+        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase' && matrix.venue != 'derive'
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
