@@ -1,4 +1,12 @@
-import type { AccountGreeks, Market, OptionChainQuery, OptionChainRow, OptionGreeks, OptionQuote } from '../../../types';
+import type {
+  AccountGreeks,
+  Market,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
+  OptionGreeks,
+  OptionQuote,
+} from '../../../types';
 
 /**
  * Measured on 2026-10-14 against Black-Scholes on mainnet BTC options, where Bybit's
@@ -46,9 +54,16 @@ export const mapBybitOptionInstrument = (raw: Record<string, any>): Market | und
       settlement: 'cash',
       premiumAsset: raw.quoteCoin,
       settleAsset: raw.settleCoin,
+      // Bybit names no chain or index: one chain per base and settle coin (its display name's
+      // `BTCUSDT-` family), settling against the base coin's index in the quote coin.
+      chain: `${raw.baseCoin}${raw.settleCoin ?? raw.quoteCoin}`,
+      index: `${raw.baseCoin}${raw.quoteCoin}`,
+      // Only trading options are listed, and none of those has settled.
+      settlementPrice: null,
     },
     contractSize: 1,
     isExpiring: true,
+    isInverse: false,
     info: raw,
   };
 };
@@ -93,6 +108,7 @@ export const mapBybitCoinGreeks = (raw: Record<string, any>): AccountGreeks => (
 export const matchesOptionQuery = (market: Market, query: OptionChainQuery): boolean => {
   const terms = market.option;
   if (!terms || terms.underlying !== query.underlying) return false;
+  if (query.chain !== undefined && terms.chain !== query.chain) return false;
   if (query.expiry !== undefined && terms.expiry !== query.expiry) return false;
   if (query.right !== undefined && terms.right !== query.right) return false;
   if (query.strikeMin !== undefined && terms.strike < query.strikeMin) return false;
@@ -121,11 +137,39 @@ export const buildOptionChain = (
     );
 };
 
-/** Distinct expiries of the underlying's tradable options, ascending. */
-export const optionExpiries = (markets: readonly Market[], underlying: string): number[] =>
-  [...new Set(markets.filter((m) => m.option?.underlying === underlying).map((m) => m.option!.expiry))].sort(
-    (a, b) => a - b,
-  );
+/** Every chain the markets list, by underlying then chain, with distinct expiries ascending. */
+export const optionChains = (markets: readonly Market[]): OptionChainSummary[] => {
+  const chains = new Map<string, OptionChainSummary & { expiries: number[] }>();
+  for (const { option } of markets) {
+    if (!option) continue;
+    const summary = chains.get(option.chain);
+    if (summary) summary.expiries.push(option.expiry);
+    else
+      chains.set(option.chain, {
+        chain: option.chain,
+        underlying: option.underlying,
+        index: option.index,
+        premiumAsset: option.premiumAsset,
+        settleAsset: option.settleAsset,
+        expiries: [option.expiry],
+      });
+  }
+  const byCode = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  return [...chains.values()]
+    .map((summary) => ({ ...summary, expiries: [...new Set(summary.expiries)].sort((a, b) => a - b) }))
+    .sort((a, b) => byCode(a.underlying, b.underlying) || byCode(a.chain, b.chain));
+};
+
+/** A query that names none of its underlying's several chains, refused before anything is sent. */
+export const ambiguousChainError = (markets: readonly Market[], query: OptionChainQuery): Error | undefined => {
+  if (query.chain !== undefined) return undefined;
+  const chains = [
+    ...new Set(markets.filter((m) => m.option?.underlying === query.underlying).map((m) => m.option!.chain)),
+  ].sort();
+  return chains.length > 1
+    ? new Error(`${query.underlying} has more than one option chain (${chains.join(', ')}); name one with \`chain\``)
+    : undefined;
+};
 
 export const isOptionMarket = (market: Market | undefined): boolean => market?.option !== undefined;
 

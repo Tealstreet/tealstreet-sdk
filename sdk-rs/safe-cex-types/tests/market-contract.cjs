@@ -35,7 +35,8 @@ const minimal: Market = { id: 'native-id', symbol: 'BTCUSDT', base: 'BTC', quote
  active: false, precision: { amount: 0.01, price: 0.1 },
  limits: { amount: { min: 0, max: 0 }, leverage: { min: 0, max: 0 } } };
 const option: NonNullable<Market['option']> = { underlying: 'BTC', expiry: 0, strike: 0,
- right: 'call', style: 'european', settlement: 'cash', premiumAsset: 'USDT', settleAsset: 'USDT' };
+ right: 'call', style: 'european', settlement: 'cash', premiumAsset: 'USDT', settleAsset: 'USDT',
+ chain: 'BTCUSDT', index: 'BTCUSDT', settlementPrice: null };
 `;
   const configFile = path.join(root, 'packages/safe-cex/tsconfig.json');
   const config = ts.readConfigFile(configFile, ts.sys.readFile);

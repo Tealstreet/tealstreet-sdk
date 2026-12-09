@@ -210,13 +210,17 @@ export const tools: Tool[] = [
     run: async (exchange, args) => withUtc(await exchange.fetchIncomeHistory(args), { timestamp: 'ms' }),
   }),
   tool({
-    name: 'get_option_expiries',
-    description: 'Expiries of the tradable options on one underlying, oldest first.',
-    method: 'fetchOptionExpiries',
+    name: 'get_option_chains',
+    description:
+      'The option chains on this venue: each chain with its underlying, the index it settles against, its premium and settlement assets, and its expiries oldest first. One underlying can have more than one chain.',
+    method: 'fetchOptionChains',
     requiresOptions: true,
-    input: { underlying: z.string().describe('Underlying asset, such as BTC') },
-    run: async (exchange, { underlying }) =>
-      (await exchange.fetchOptionExpiries(underlying)).map((expiry) => ({ expiry, date: isoDate(expiry) })),
+    input: {},
+    run: async (exchange) =>
+      (await exchange.fetchOptionChains()).map((chain) => ({
+        ...chain,
+        expiries: chain.expiries.map((expiry) => ({ expiry, date: isoDate(expiry) })),
+      })),
   }),
   tool({
     name: 'get_option_chain',
@@ -226,7 +230,11 @@ export const tools: Tool[] = [
     requiresOptions: true,
     input: {
       underlying: z.string().describe('Underlying asset, such as BTC'),
-      expiry: z.number().int().optional().describe('Exact expiry in ms, as get_option_expiries returns it'),
+      chain: z
+        .string()
+        .optional()
+        .describe('Chain, as get_option_chains returns it. Required when the underlying has more than one chain'),
+      expiry: z.number().int().optional().describe('Exact expiry in ms, as get_option_chains returns it'),
       right: optionRight.optional(),
       strikeMin: z.number().optional(),
       strikeMax: z.number().optional(),
@@ -237,6 +245,7 @@ export const tools: Tool[] = [
         units: rows.find((r) => r.quote.greeks)?.quote.greeks?.units,
         rows: rows.map(({ market, quote }) => ({
           symbol: market.symbol,
+          chain: market.option!.chain,
           strike: market.option!.strike,
           right: market.option!.right,
           expiry: market.option!.expiry,

@@ -69,7 +69,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   fetchAccountTier: 'worker',
   fetchOrderBook: 'worker',
   fetchOptionChain: 'worker',
-  fetchOptionExpiries: 'worker',
+  fetchOptionChains: 'worker',
   fetchAccountGreeks: 'worker',
   fetchPublicTrades: 'worker',
   fetchOHLCV: 'worker',

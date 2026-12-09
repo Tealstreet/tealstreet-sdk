@@ -1689,7 +1689,7 @@ mod tests {
         };
         for method in [
             "fetchOptionChain",
-            "fetchOptionExpiries",
+            "fetchOptionChains",
             "fetchAccountGreeks",
             "changeStpMode",
             "fetchSymbolMaxLeverage",

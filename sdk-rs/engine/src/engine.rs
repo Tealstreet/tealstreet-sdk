@@ -771,9 +771,9 @@ pub enum Command {
         command: CommandId,
         query: crate::model::OptionChainQuery,
     },
-    FetchOptionExpiries {
+    /// Every option chain the catalogue lists, each with its expiries.
+    FetchOptionChains {
         command: CommandId,
-        underlying: String,
     },
     FetchAccountGreeks {
         command: CommandId,
@@ -922,7 +922,7 @@ impl Command {
             | Self::SetStpMode { .. } => Intent::Setting,
             Self::Venue { .. } => Intent::Place,
             Self::FetchOptionChain { .. }
-            | Self::FetchOptionExpiries { .. }
+            | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
             | Self::SubscribeOrderBook { .. }
@@ -961,7 +961,7 @@ impl Command {
             | Self::Query { command, .. }
             | Self::FetchCandles { command, .. }
             | Self::FetchOptionChain { command, .. }
-            | Self::FetchOptionExpiries { command, .. }
+            | Self::FetchOptionChains { command }
             | Self::FetchAccountGreeks { command }
             | Self::Venue { command, .. } => Some(*command),
             _ => None,
@@ -7361,7 +7361,7 @@ impl<V: Venue> Engine<V> {
                 if !self.venue.capabilities().options {
                     let unsupported = match &command {
                         Command::FetchOptionChain { command, .. }
-                        | Command::FetchOptionExpiries { command, .. }
+                        | Command::FetchOptionChains { command }
                         | Command::FetchAccountGreeks { command } => Some(*command),
                         Command::PlaceOrders { command, orders }
                             if orders
@@ -11249,7 +11249,7 @@ mod streaming_tests {
         let query = serde_json::from_str(r#"{"underlying":"BTC","right":"call"}"#).unwrap();
         let commands = [
             Command::FetchOptionChain { command: 1, query },
-            Command::FetchOptionExpiries { command: 2, underlying: "BTC".into() },
+            Command::FetchOptionChains { command: 2 },
             Command::FetchAccountGreeks { command: 3 },
             Command::PlaceOrders { command: 4, orders: vec![
                 serde_json::from_str(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#).unwrap(),

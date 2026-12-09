@@ -374,8 +374,12 @@ async function runRust() {
       const settlement = derivativeProducts.settlement(i);
       const premiumAsset = derivativeProducts.premiumAsset(i);
       const settleAsset = derivativeProducts.settleAsset(i);
-      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset) {
-        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset };
+      const chain = derivativeProducts.chain(i);
+      const index = derivativeProducts.index(i);
+      const settlementPrice = derivativeProducts.settlementPrice?.[i];
+      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset && chain && index) {
+        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset,
+          chain, index, settlementPrice: Number.isFinite(settlementPrice) ? settlementPrice : null };
       }
     }
     const tickerRows = [];
@@ -519,8 +523,8 @@ async function tsCommand(exchange, store, record) {
       return exchange.fetchOHLCV(args);
     case 'fetchOptionChain':
       return exchange.fetchOptionChain(args.query);
-    case 'fetchOptionExpiries':
-      return exchange.fetchOptionExpiries(args.underlying);
+    case 'fetchOptionChains':
+      return exchange.fetchOptionChains();
     case 'fetchAccountGreeks':
       return exchange.fetchAccountGreeks();
     case 'subscribeCandles':

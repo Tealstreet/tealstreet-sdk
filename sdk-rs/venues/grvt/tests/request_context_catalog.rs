@@ -692,11 +692,8 @@ fn option_chain_is_refused_before_venue_entry() {
     });
 }
 #[test]
-fn option_expiries_are_refused_before_venue_entry() {
-    option_refused(Command::FetchOptionExpiries {
-        command: 700,
-        underlying: "BTC".into(),
-    });
+fn option_chains_are_refused_before_venue_entry() {
+    option_refused(Command::FetchOptionChains { command: 700 });
 }
 #[test]
 fn account_greeks_are_refused_before_venue_entry() {

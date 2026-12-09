@@ -45,7 +45,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "asterdex": {
@@ -94,7 +94,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "backpack": {
@@ -143,7 +143,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binance": {
@@ -192,7 +192,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binanceinverse": {
@@ -241,7 +241,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binanceoptions": {
@@ -290,7 +290,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": true,
-    "optionExpiries": true,
+    "optionChains": true,
     "accountGreeks": true
   },
   "binancepm": {
@@ -339,7 +339,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binancespot": {
@@ -388,7 +388,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bingx": {
@@ -437,7 +437,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitget": {
@@ -486,7 +486,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitgetinverse": {
@@ -535,7 +535,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitgetusdc": {
@@ -584,7 +584,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitrue": {
@@ -633,7 +633,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitunix": {
@@ -682,7 +682,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "blofin": {
@@ -731,7 +731,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybit": {
@@ -780,7 +780,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitdemo": {
@@ -829,7 +829,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitinverse": {
@@ -878,7 +878,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitspot": {
@@ -927,7 +927,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "coinbase": {
@@ -976,7 +976,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "coinbasespot": {
@@ -1025,7 +1025,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "cryptocom": {
@@ -1074,7 +1074,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "grvt": {
@@ -1123,7 +1123,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyperliquid": {
@@ -1172,7 +1172,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyperliquidspot": {
@@ -1221,7 +1221,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyrotrader": {
@@ -1270,7 +1270,7 @@
     "incomeRange": false,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kodiakfi": {
@@ -1319,7 +1319,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kraken": {
@@ -1368,7 +1368,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "krakenspot": {
@@ -1417,7 +1417,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kucoin": {
@@ -1466,7 +1466,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kucoinspot": {
@@ -1515,7 +1515,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "lighter": {
@@ -1564,7 +1564,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "lighter-robinhood": {
@@ -1613,7 +1613,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "mexc": {
@@ -1662,7 +1662,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "mode": {
@@ -1711,7 +1711,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okx": {
@@ -1760,7 +1760,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxdemo": {
@@ -1809,7 +1809,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxeu": {
@@ -1858,7 +1858,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxeudemo": {
@@ -1907,7 +1907,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "paradex": {
@@ -1956,7 +1956,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "phemex": {
@@ -2005,7 +2005,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "what": {
@@ -2054,7 +2054,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "woo": {
@@ -2103,7 +2103,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "woofi": {
@@ -2152,7 +2152,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   }
 }

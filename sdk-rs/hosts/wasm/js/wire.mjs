@@ -577,14 +577,21 @@ export class Frame {
     const market = new Uint32Array(this.buffer, section.offset + 4, count);
     const kind = new Uint32Array(this.buffer, section.offset + 4 + count * 4, count);
     const refs = new Uint32Array(this.buffer, section.offset + 4 + count * 8, count * 5);
+    // Option chain columns are appended; an older producer's section ends at strike.
+    const appended = data + count * 32 <= section.offset + section.length;
+    const settlementPrice = appended ? new Float64Array(this.buffer, data + count * 16, count) : undefined;
+    const optionRefs = appended ? new Uint32Array(this.buffer, data + count * 24, count * 2) : undefined;
     return { count, market, kind,
       expiry: new Float64Array(this.buffer, data, count),
       strike: new Float64Array(this.buffer, data + count * 8, count),
+      settlementPrice,
       underlying: (i) => requiredString(this, refs[i * 5]),
       settleAsset: (i) => this.string(refs[i * 5 + 1]),
       premiumAsset: (i) => this.string(refs[i * 5 + 2]),
       style: (i) => this.string(refs[i * 5 + 3]),
       settlement: (i) => this.string(refs[i * 5 + 4]),
+      chain: (i) => (optionRefs ? this.string(optionRefs[i * 2]) : undefined),
+      index: (i) => (optionRefs ? this.string(optionRefs[i * 2 + 1]) : undefined),
     };
   }
 

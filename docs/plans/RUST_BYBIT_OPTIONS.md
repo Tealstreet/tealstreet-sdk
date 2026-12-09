@@ -32,7 +32,7 @@ Bybit code.
 - `fetchOptionChain` becomes a command Read Context (as for candles).
 - `fetchAccountGreeks` becomes a signed command Read: the read key as
   `Secondary`, otherwise `Primary`.
-- `fetchOptionExpiries` is an admitted no-I/O answer.
+- `fetchOptionChains` is an admitted no-I/O answer.
 - Option ticker seeds use the Background discovery read.
 - It prunes the `options.rs` fingerprints and the `Then::Options` sign-error
   `cx.fail`.
@@ -92,7 +92,7 @@ out to use another code, it needs a cited row.
 ## 4b original REDs (`tests/products.rs`)
 
 - Q1 `option_queries_are_managed_command_reads`
-- Q2 `option_expiries_need_command_authority`
+- Q2 `option_chains_need_command_authority`
 - Q3 `option_seeds_are_managed_background_reads`
 - Q4 `an_option_chain_read_expires_as_a_timeout`
 

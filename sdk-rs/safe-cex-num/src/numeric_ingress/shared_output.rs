@@ -203,7 +203,7 @@ impl JsNumberOutput for safe_cex_types::OptionRight {
 
 impl JsNumberOutput for safe_cex_types::OptionTerms {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { underlying, expiry, strike, right, style, settlement, premium_asset, settle_asset });
+        crate::js_number_output!(self, struct { underlying, expiry, strike, right, style, settlement, premium_asset, settle_asset, chain, index, settlement_price });
     }
 }
 

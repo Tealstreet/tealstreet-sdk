@@ -752,6 +752,25 @@ test('optional NONE references remain absent independently of required identitie
   assert.throws(() => legacy.positions(), /unsupported POSITIONS revision/);
 });
 
+test('derivative products read the appended option chain columns, absent from an older producer', () => {
+  const legacy = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 48, write(view, offset) {
+    view.setUint32(offset, 1, true);
+  } }]), ['BTC']).derivativeProducts();
+  assert.equal(legacy.settlementPrice, undefined);
+  assert.equal(legacy.chain(0), undefined);
+  assert.equal(legacy.index(0), undefined);
+  const products = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 64, write(view, offset) {
+    view.setUint32(offset, 1, true);
+    view.setFloat64(offset + 48, 101250.5, true);
+    view.setUint32(offset + 56, 1, true);
+    view.setUint32(offset + 60, NONE, true);
+  } }]), ['BTC', 'BTCUSDT']).derivativeProducts();
+  assert.equal(products.underlying(0), 'BTC');
+  assert.deepEqual([...products.settlementPrice], [101250.5]);
+  assert.equal(products.chain(0), 'BTCUSDT');
+  assert.equal(products.index(0), undefined);
+});
+
 test('revision one preserves pretty symbols, independent order fields and orphan symbols', () => {
   const frame = withStrings(numericFrame([SECTION.MARKETS, SECTION.TICKERS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.SETTINGS, SECTION.FILLS].map((kind) => revisedTable(kind))));
   assert.equal(frame.markets().prettySymbol(0), 'BTC-USD');

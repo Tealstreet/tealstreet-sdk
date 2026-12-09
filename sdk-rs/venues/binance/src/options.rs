@@ -180,6 +180,11 @@ fn option_market(
         premium_asset: Some(row.quote_asset.clone()),
         style: Some("european".into()),
         settlement: Some("cash".into()),
+        // Binance names a chain, and the index it settles against, by its underlying (`BTCUSDT`).
+        chain: Some(contract.underlying.clone()),
+        index: Some(contract.underlying.clone()),
+        // The catalogue lists trading options only; none has settled.
+        settlement_price: None,
     };
     let market = Market {
         id: row.symbol.clone(),
@@ -207,7 +212,7 @@ fn option_market(
         },
         contract_size: Some(1.),
         is_expiring: Some(true),
-        is_inverse: None,
+        is_inverse: Some(false),
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,

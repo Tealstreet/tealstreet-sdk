@@ -40,7 +40,7 @@ describe('supportedTools', () => {
 });
 
 describe('option tools', () => {
-  const OPTION_TOOLS = ['get_option_chain', 'get_option_expiries', 'get_account_greeks'];
+  const OPTION_TOOLS = ['get_option_chain', 'get_option_chains', 'get_account_greeks'];
   const names = (exchange: Exchange, options: boolean) => supportedTools(exchange, { options }).map((t) => t.name);
 
   it('lists option tools only when the server runs with options on', async () => {

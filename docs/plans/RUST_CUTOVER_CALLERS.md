@@ -5945,7 +5945,7 @@ Request bodies are unchanged.
 | Refusals before any request | Typed `NotSent`: `invalidInput` for "Options are not enabled" and an invalid chain query; `authInvalid` for Greeks without an API key (was untyped text) | Branch on `kind`; text unchanged. |
 | A native refusal of the option read | The classified kind and `venueCode`, with the message prefixed `Bybit options:` | Branch on `kind`. |
 | Greeks after a signature/timestamp refusal | Re-read once, re-signed, only on a native `10002`/`10004`; a text-only match never re-reads | None. |
-| `fetchOptionExpiries` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
+| `fetchOptionChains` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
 | Option ticker seeds at startup | Managed discovery reads with the same retry, pause and degradation rules | None. |
 
 ## Exact background read delivery
@@ -8014,7 +8014,7 @@ change lands first and must be preserved on actual integration before freeze.
 
 ## BreakoutProp options refusal is engine-owned
 
-FetchOptionChain, FetchOptionExpiries and FetchAccountGreeks are refused by the
+FetchOptionChain, FetchOptionChains and FetchAccountGreeks are refused by the
 engine before command entry, because BreakoutProp declares
 `capabilities.options = false`. The venue's own options arm was unreachable and
 is deleted. Callers see the same result as before: "Options are not enabled on
@@ -8244,7 +8244,7 @@ public socket. The socket-supervision fixture services its REST refresh to keep
 that distinction observable; a separate unanswered-catalog-request control pins it.
 
 DELETION, not adoption: the options refusal arm was unreachable because
-capabilities.options=false rejects FetchOptionChain, FetchOptionExpiries and
+capabilities.options=false rejects FetchOptionChain, FetchOptionChains and
 FetchAccountGreeks before command entry. Removing it keeps that exact engine
 refusal and zero venue entry; the existing unsupported arm covers exhaustiveness.
 One catalog sender plus one dead-arm deletion remove two lib inventory sites.

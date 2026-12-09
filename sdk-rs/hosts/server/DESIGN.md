@@ -1700,7 +1700,7 @@ server by its `callMethod` name, using the same list as LOCAL
   - `fetchStpMode` (`stpControls`; private accounts);
   - `fetchLeverageForSymbol` as the engine's `fetchLeverage`. The mirror answers from its frame-fed rails first and asks only when they can't; a public account gets `null`.
 - **Unsupported on hosted.** These are visible `UnsupportedMethod` refusals, never a guessed command, and are pinned by `options_stp_writes_and_rails_max_leverage_stay_unsupported_hosted`:
-  - `fetchOptionChain`, `fetchOptionExpiries`, `fetchAccountGreeks`: options are out of scope;
+  - `fetchOptionChain`, `fetchOptionChains`, `fetchAccountGreeks`: options are out of scope;
   - `changeStpMode`: AsterDEX only, not a core venue;
   - `fetchSymbolMaxLeverage` with the `rails` source (Polymarket). The `market` source answers on the mirror.
 - HyroTrader challenge accounts use the canonical native REST origin and its

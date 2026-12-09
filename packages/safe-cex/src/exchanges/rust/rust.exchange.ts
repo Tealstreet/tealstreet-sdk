@@ -36,6 +36,7 @@ import type {
   OHLCVOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderHistoryOptions,
@@ -518,7 +519,7 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
   'fetchBalanceInfo',
   'fetchAccountGreeks',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'refreshMarkets',
 ]);
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
@@ -932,7 +933,7 @@ export class RustEngineExchange extends BaseExchange {
     const answers = super.capabilities;
     if (!this.capabilityRecord?.options) {
       answers.optionChain = false;
-      answers.optionExpiries = false;
+      answers.optionChains = false;
       answers.accountGreeks = false;
     }
     return { ...this.capabilityRecord, ...answers };
@@ -4101,9 +4102,9 @@ export class RustEngineExchange extends BaseExchange {
     return this.command({ op: 'fetchOptionChain', query });
   };
 
-  fetchOptionExpiries = (underlying: string): Promise<number[]> => {
+  fetchOptionChains = (): Promise<OptionChainSummary[]> => {
     this.assertOptionQueries();
-    return this.command({ op: 'fetchOptionExpiries', underlying });
+    return this.command({ op: 'fetchOptionChains' });
   };
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {

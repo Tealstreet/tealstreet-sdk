@@ -49,7 +49,7 @@ test('only runtime-advertised commands are selected; policy fields add no ops', 
     bybitExecutionControls: true, quantityUnits: 'contractCount', orderReadCovers: true,
   }));
   assert.deepEqual(probes.map((probe) => probe.command.op), [
-    'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionExpiries', 'fetchAccountGreeks',
+    'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionChains', 'fetchAccountGreeks',
     'scheduleCancel', 'scheduleCancel',
   ]);
   assert.equal(new Set(probes.map((probe) => probe.command.command)).size, probes.length);

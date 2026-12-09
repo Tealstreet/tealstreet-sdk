@@ -18,7 +18,7 @@ added inside one catalog read.
 Migrate exactly the fetch_markets legacy self.request occurrence:
 7f179c914a5bbc8e6e8e7df1c90d04c0c10713495d542a0b5c719caf776b76c1.
 
-Separately DELETE the unreachable FetchOptionChain/FetchOptionExpiries/
+Separately DELETE the unreachable FetchOptionChain/FetchOptionChains/
 FetchAccountGreeks arm that calls cx.fail with Options are not enabled on this
 account (cab66fc0399e6d1f53504198a9a5df6893df31bad853bf84c1dcd416c2326cdd).
 The engine checks capabilities.options before begin_command_entry and refuses

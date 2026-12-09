@@ -74,7 +74,7 @@ it.each(['binance', 'okx', 'grvt', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hy
     Object.assign(exchange, { host: { command, dispose: vi.fn() } });
     adoptEngineCapabilities(exchange);
     expect(() => exchange.fetchOptionChain({ underlying: 'BTC' })).toThrow(/Options are not enabled/);
-    expect(() => exchange.fetchOptionExpiries('BTC')).toThrow(/Options are not enabled/);
+    expect(() => exchange.fetchOptionChains()).toThrow(/Options are not enabled/);
     expect(() => exchange.fetchAccountGreeks()).toThrow(/Options are not enabled/);
     const plain: PlaceOrderOpts = {
       symbol: 'BTCUSDT',

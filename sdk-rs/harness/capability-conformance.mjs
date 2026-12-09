@@ -39,7 +39,7 @@ const conditional = {
   orderBookQuery: () => [{ op: 'fetchOrderBook', symbol, limit: 1 }],
   options: () => [
     { op: 'fetchOptionChain', query: { underlying: 'BTC' } },
-    { op: 'fetchOptionExpiries', underlying: 'BTC' },
+    { op: 'fetchOptionChains' },
     { op: 'fetchAccountGreeks' },
   ],
   accountTier: () => [{ op: 'fetchAccountTier' }, { op: 'setAccountTier', tier: 'standard' }],

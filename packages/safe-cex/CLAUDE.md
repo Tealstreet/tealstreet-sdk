@@ -2349,10 +2349,19 @@ return **before** issuing any request when off, so opting out costs nothing.
 existing connection only where the venue keeps them in the same account as its
 derivatives, so balance, margin and positions stay one view. A venue with a separate
 options account gets its own exchange name instead. Option markets carry
-`Market.option`; chains, expiries and account greeks come from `fetchOptionChain`,
-`fetchOptionExpiries` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChain`, `optionExpiries`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
+`Market.option`; the chain list, one chain's quotes and account greeks come from
+`fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
 perp ticker path is unchanged when options are on.
+
+**`Market.option.chain` is how one underlying carries several chains** (different
+settlement, index or Derive risk universe). A `fetchOptionChain` query that names no
+`chain` when its underlying lists more than one is refused `invalidInput`/`notSent`
+by the engine (`safe_cex_engine::option_chains::ambiguous_chain`) before any request.
+**Every option market reports `isInverse: false`**: a coin-settled option is a fixed
+size of the underlying, and `isInverse` would send its sizing down the inverse-contract
+branch; settlement currency lives in `option.settleAsset`. The frame decoder sets it
+from the product kind, so it holds even for an option whose terms are incomplete.
 
 ### Decision Flow
 

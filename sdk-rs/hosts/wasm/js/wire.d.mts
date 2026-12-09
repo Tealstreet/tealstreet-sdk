@@ -136,11 +136,15 @@ export interface DerivativeProductTable {
   kind: Uint32Array;
   expiry: Float64Array;
   strike: Float64Array;
+  /** NaN until published; absent when the producer predates the option chain columns. */
+  settlementPrice: Float64Array | undefined;
   underlying(i: number): string;
   settleAsset(i: number): string | undefined;
   premiumAsset(i: number): string | undefined;
   style(i: number): string | undefined;
   settlement(i: number): string | undefined;
+  chain(i: number): string | undefined;
+  index(i: number): string | undefined;
 }
 export interface PositionGreekTable {
   count: number;
