@@ -40,11 +40,9 @@ impl BybitLinear {
         if !self.category_enabled(Category::Option) {
             return;
         }
-        let topics = self.option_ticker_topics(cx);
-        if topics == self.option_streams {
+        if self.option_ticker_topics(cx) == self.option_streams {
             return;
         }
-        self.option_streams = topics;
         let category = self.category;
         self.select_category(Category::Option);
         self.sync_public_interests(cx);

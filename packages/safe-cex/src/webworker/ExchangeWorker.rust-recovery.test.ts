@@ -436,6 +436,14 @@ describe('Rust worker engine ownership', () => {
     const previousUpdateIds = { ...oldStore.updateIds };
     const oldFrameCallback = original.onFrame!;
     worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-a', symbols: ['BTC-25DEC26-100000-C-USDT'] } },
+    });
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-b', symbols: ['BTC-25DEC26-90000-P-USDT'] } },
+    });
     worker.handlePayload({ op: 'subscribeOrderBook', data: { symbol: 'BTCUSDT', subId: 'keep' } });
     worker.handlePayload({ op: 'subscribeOHLCV', data: { symbol: 'BTCUSDT', interval: '1m', subId: 'remove' } });
     await panic(sources[0]);
@@ -461,6 +469,13 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store).not.toBe(oldStore);
     expect(worker.store.balance.total).toBe(10);
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
+    expect(
+      (worker.exchange as RustEngineExchange).getOptionInterest(),
+      'every chain view survives, not only the latest',
+    ).toEqual([
+      ['chain-a', ['BTC-25DEC26-100000-C-USDT']],
+      ['chain-b', ['BTC-25DEC26-90000-P-USDT']],
+    ]);
     expect(messages.slice(boundary).some((m) => m.data === 'stale generation')).toBe(false);
     expect(messages.slice(boundary).some((m) => m.op === 'frame' && m.data.byteLength === 1)).toBe(false);
     expect(messages).toContainEqual(

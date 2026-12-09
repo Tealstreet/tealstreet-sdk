@@ -147,6 +147,8 @@ export class ExchangeWorker {
   private readonly _pendingRequests = new Map<string, { payload: StoreWorkerPayload; generation: number }>();
   private _pendingFailureTimer: ReturnType<typeof setTimeout> | null = null;
   private _activeTickerSymbols: string[] = [];
+  /** Open chain views' option windows, kept across engine recovery (TEAL-429). */
+  private _optionInterest: Array<[viewId: string, symbols: readonly string[]]> = [];
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -401,6 +403,8 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
+      if (this._recoveryAttempted && this._exchange instanceof RustEngineExchange)
+        for (const [viewId, symbols] of this._optionInterest) this._exchange.setOptionInterest(viewId, symbols);
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
 
@@ -881,6 +885,7 @@ export class ExchangeWorker {
     this._started = false;
     this._recovering = true;
     this._activeTickerSymbols = [...(this._exchange?.getActiveTickerSymbols() ?? [])];
+    this._optionInterest = this._exchange instanceof RustEngineExchange ? this._exchange.getOptionInterest() : [];
     this._deferInterruptedRequests({
       message: 'Trading was interrupted before this action was confirmed. Check your open orders before trying again.',
       name: 'EngineDeadError',

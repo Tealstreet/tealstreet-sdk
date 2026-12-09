@@ -404,7 +404,7 @@ pub struct BybitLinear {
     trade_subscribers: HashMap<String, u32>,
     /// The symbols the host last named with `SetTickerSymbols`; only their options stream.
     option_requests: Vec<String>,
-    /// The option ticker topics the option feed was last synced with.
+    /// The option ticker topics the option feed was last synced with (`sync_public_interests`).
     option_streams: Vec<String>,
     /// Opening order of public books and klines, so a feed capped at Hyro's
     /// per-connection limit keeps the newest rather than HashMap order.
@@ -1590,6 +1590,11 @@ impl BybitLinear {
 
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         self.drop_delivered_markets(cx);
+        if self.category == Category::Option {
+            // Every option-feed sync records its tickers, so a book or candle change
+            // cannot leave `sync_option_streams` comparing against a stale set.
+            self.option_streams = self.option_ticker_topics(cx);
+        }
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };

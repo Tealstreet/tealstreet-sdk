@@ -1379,6 +1379,9 @@ export class RustEngineExchange extends BaseExchange {
     this.updateTickerSymbols();
   };
 
+  /** Every open chain view's window, so a recovering worker can register them again. */
+  getOptionInterest = (): Array<[viewId: string, symbols: readonly string[]]> => [...this.optionViews];
+
   /** The active ticker symbols plus every view's option window; empty still means every ticker. */
   private tickerInterest(): string[] {
     const symbols = new Set(this.getActiveTickerSymbols());
