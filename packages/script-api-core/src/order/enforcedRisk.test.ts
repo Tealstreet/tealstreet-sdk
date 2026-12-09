@@ -1712,10 +1712,14 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             netAfter(landed),
           );
         };
+        // premise 1: a fill of an order no reservation holds is heard before any frame or read that holds it
+        const hearProtective = (to: number) => {
+          for (const e of executions.slice(0, to)) if (e.part < 0 && !e.heard) hear(e);
+        };
         const execute = (part: number, size: number, price: number) => {
           if (size <= EPS) return;
           if (part >= 0) parts[part].filled += size;
-          executions.push({ part, size, price, heard: false, lost: random() < 0.05 });
+          executions.push({ part, size, price, heard: false, lost: random() < 0.05 && part >= 0 });
         };
         const fire = (o: { live: boolean; at: number }, part: number, size: number) => {
           if (!o.live) return false;
@@ -1859,6 +1863,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           () => {
             if (landed >= executions.length) return false;
             landed += 1 + pick(executions.length - landed);
+            hearProtective(landed);
             state = absorbFills(state, ACCOUNT, SYMBOL, { net: netAfter(landed) });
             return true;
           },
@@ -1889,7 +1894,10 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           () => {
             if (reads.length === 0) return false;
             const [snapshot] = reads.splice(pick(reads.length), 1);
-            if (snapshot.positions) landed = Math.max(landed, snapshot.executed);
+            if (snapshot.positions) {
+              hearProtective(snapshot.executed);
+              landed = Math.max(landed, snapshot.executed);
+            }
             const before = state.sends.length;
             state = applyVenueRead(state, ACCOUNT, SYMBOL, {
               issuedAt: snapshot.issuedAt,
