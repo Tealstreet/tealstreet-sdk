@@ -2038,14 +2038,10 @@ fn an_open_option_book_streams_its_ticker_and_shares_rows_with_the_view() {
 #[test]
 fn a_closed_option_book_leaves_no_stale_set_to_hide_a_later_request() {
     let mut h = ready(false);
-    h.command(Command::SubscribeOrderBook {
-        symbol: PUT.into(),
-    });
+    h.command(Command::SubscribeOrderBook { symbol: PUT.into() });
     ticker_symbols(&mut h, &[]);
     assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
-    h.command(Command::UnsubscribeOrderBook {
-        symbol: PUT.into(),
-    });
+    h.command(Command::UnsubscribeOrderBook { symbol: PUT.into() });
     assert!(option_tickers(&mut h).is_empty());
     ticker_symbols(&mut h, &[PUT]);
     assert_eq!(
