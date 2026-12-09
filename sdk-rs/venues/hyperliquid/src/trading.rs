@@ -147,6 +147,9 @@ struct Job {
     /// What the failure must add: a Plan's text is projected from its recorded fact.
     stop_note: Option<String>,
     protection: Option<Box<protective::Amend>>,
+    /// The sizing read admitted a price-only native modify of an unfilled linked
+    /// entry, whose TP/SL children HL carries to the new oid.
+    linked_entry: bool,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
 }
@@ -612,12 +615,17 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
                     return;
                 };
-                if self.account.native_linked_orders.contains(&id) {
+                let linked = self.account.native_linked_orders.contains(&id);
+                let linked_refusal =
+                    |text: &str| safe_cex_engine::protective_amend::refused(Some(text.to_owned()));
+                if linked && !self.account.native_linked_parents.contains(&id) {
+                    cx.refuse_command(Operation::Mutation, linked_refusal(protective::LINKED_LEG));
+                    return;
+                }
+                if linked && (old.filled > 0. || amount.is_some_and(|total| total != old.amount)) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        safe_cex_engine::protective_amend::refused(Some(
-                            protective::LINKED_CHILDREN.into(),
-                        )),
+                        linked_refusal(protective::LINKED_ENTRY),
                     );
                     return;
                 }
@@ -700,6 +708,16 @@ impl Hyperliquid {
                     cx.refuse_command(
                         Operation::Mutation,
                         not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES)),
+                    );
+                    return;
+                }
+                // Cancel-then-replace would drop the entry's attached children.
+                if linked && !native {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        safe_cex_engine::protective_amend::refused(Some(
+                            protective::LINKED_ENTRY.into(),
+                        )),
                     );
                     return;
                 }
@@ -797,9 +815,18 @@ impl Hyperliquid {
                 replacing_order,
                 stop_note: None,
                 protection: None,
+                linked_entry: false,
                 batch: None,
             },
         );
+    }
+    /// Known linkage fences this job's writes unless the sizing read admitted it.
+    fn linkage_fenced(&self, job: &Job) -> bool {
+        !job.linked_entry
+            && job
+                .amend_source
+                .as_ref()
+                .is_some_and(|id| self.account.native_linked_orders.contains(id))
     }
     fn preflight(&self, cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Result<(), String> {
         let mut seen = HashSet::new();
@@ -1306,8 +1333,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .filter(|job| !job.effective && !job.cancel_missed)
-            .and_then(|job| job.amend_source.as_ref())
-            .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            .is_some_and(|job| self.linkage_fenced(job))
         {
             return Err("Hyperliquid attached TP/SL children were observed during amendment; replacement withheld. Check the order and protection.".into());
         }
@@ -2013,7 +2039,11 @@ impl Hyperliquid {
             } else {
                 result
             };
+            // An admitted entry modify that HL accepted kept its children; any other
+            // outcome after a write cannot say what happened to them.
+            let kept_children = job.linked_entry && result.is_ok();
             let result = if job.effective
+                && !kept_children
                 && job
                     .amend_source
                     .as_ref()
@@ -2253,7 +2283,8 @@ impl Hyperliquid {
             }
             Err(error)
                 if [
-                    protective::LINKED_CHILDREN,
+                    protective::LINKED_LEG,
+                    protective::LINKED_ENTRY,
                     protective::UNVERIFIED_ENTRY_LINK,
                 ]
                 .contains(&error.as_str()) =>

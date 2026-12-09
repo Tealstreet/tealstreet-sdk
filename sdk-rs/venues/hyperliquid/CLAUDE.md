@@ -30,9 +30,10 @@ At sizing, a quote with less than one second of freshness left counts as missing
 because HL pushes bbo only on change and a quiet book's quote can expire before
 release (F3N).
 
-Known native TP/SL linkage (DZG) and frame-fed unverified entry linkage (F1W) refuse
-as `PROTECTIVE_AMEND_REFUSED` NotSent warnings. Keep the guard: the native modify's
-effect on `normalTpsl` children has not been verified live.
+A price-only native modify of an unfilled `normalTpsl` entry keeps its children
+(live 2026-12-09), so the sizing read admits it (`Job::linked_entry`). Other linked
+amends (DZG) and frame-fed unverified entry linkage (F1W) refuse as
+`PROTECTIVE_AMEND_REFUSED` NotSent warnings. HL does not resize children on modify.
 
 Protective source capture distinguishes positions still loading (NotSent, try again)
 from a loaded account with no matching position (the existing closed-position refusal).

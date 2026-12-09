@@ -1294,6 +1294,11 @@ fn fresh_rest_protection_metadata_fences_sparse_stream_amends() {
             &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
         );
         let output = fire_timers(&mut e);
+        if field == "children" {
+            // HL's modify carries an unfilled entry's children to its new oid (live 2026-12-09).
+            assert_eq!(exchange_writes(&output), 1, "{output:?}");
+            continue;
+        }
         assert_eq!(
             exchange_writes(&output),
             0,
@@ -1325,30 +1330,6 @@ fn incomplete_rest_protection_evidence_refuses_before_write() {
         let output = fire_timers(&mut e);
         assert_eq!(exchange_writes(&output), 0, "{field}");
         assert!(failed(&output).is_some());
-    }
-}
-
-#[test]
-fn observed_parent_children_fence_both_entry_and_leg_amends() {
-    for target in [9, 10] {
-        let (mut e, socket) = ready("disabled");
-        let mut parent = limit("B", "90", "1", "1", "Gtc");
-        parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
-        resting(&mut e, socket, parent);
-        let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
-        resting(&mut e, socket, child);
-        e.handle(
-            2001.0,
-            Event::Command(Command::AmendOrder {
-                command: 7,
-                id: target.to_string(),
-                price: Some(85.0),
-                amount: None,
-            }),
-        );
-        let output = fire_timers(&mut e);
-        assert_eq!(exchange_writes(&output), 0);
-        assert!(failed(&output).unwrap().message.contains("attached"));
     }
 }
 
@@ -2107,51 +2088,134 @@ fn assert_linked_warning(error: &VenueError) {
     assert!(error.message.contains("on Hyperliquid"), "{error:?}");
 }
 
+/// An entry streamed with its TP/SL children, and the stop leg itself.
+fn linked_entry() -> (Engine<Hyperliquid>, safe_cex_engine::SocketId) {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, linked_entry_row("1"));
+    let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+    resting(&mut e, socket, child);
+    (e, socket)
+}
+fn linked_entry_row(left: &str) -> Value {
+    let mut parent = limit("B", "90", "1", left, "Gtc");
+    parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
+    parent
+}
+fn amend_linked(e: &mut Engine<Hyperliquid>, id: &str, price: f64, amount: Option<f64>) {
+    e.handle(
+        2001.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: id.into(),
+            price: Some(price),
+            amount,
+        }),
+    );
+}
+fn answer_linked_sizing(e: &mut Engine<Hyperliquid>, actions: &[Action], left: &str) {
+    let read = order_status_read(actions).expect("sizing read");
+    reply(
+        e,
+        &read,
+        200,
+        &json!({"status":"order","order":{"order":linked_entry_row(left),"status":"open"}})
+            .to_string(),
+    );
+}
+
 #[test]
-fn a_known_linked_entry_or_leg_amend_is_a_typed_warning_refusal() {
-    for target in [9, 10] {
-        let (mut e, socket) = ready("disabled");
-        let mut parent = limit("B", "90", "1", "1", "Gtc");
-        parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
-        resting(&mut e, socket, parent);
-        let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
-        resting(&mut e, socket, child);
-        e.handle(
-            2001.0,
-            Event::Command(Command::AmendOrder {
-                command: 7,
-                id: target.to_string(),
-                price: Some(85.0),
-                amount: None,
-            }),
+fn a_price_only_amend_of_an_unfilled_linked_entry_is_one_native_modify() {
+    let (mut e, _) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = fire_timers(&mut e);
+    assert!(failed(&issued).is_none(), "{issued:?}");
+    answer_linked_sizing(&mut e, &issued, "1");
+    let output = fire_timers(&mut e);
+    let request = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("kept-children modify: {output:?}"));
+    let action = &body(&request)["action"];
+    assert_eq!(action["type"], "batchModify", "{action}");
+    assert_eq!(action["modifies"][0]["oid"], 9);
+    assert_eq!(action["modifies"][0]["order"]["s"], "1");
+    // Live 2026-12-09: HL rests the new oid with the same children under it.
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    let actions = prepared_now(&mut e);
+    let result = done(&actions).unwrap_or_else(|| panic!("applied: {actions:?}"));
+    assert_eq!(result["orderIds"], json!(["12"]));
+    assert!(!unknown_event(&actions));
+    assert_eq!(e.store().order("12").unwrap().price, 85.0);
+    assert!(e.store().order("10").is_some(), "the leg stays");
+
+    // The new oid is a linked entry too: its next price edit is admitted the same way.
+    e.handle(
+        2600.0,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "12".into(),
+            price: Some(84.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, .. }))),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn linked_amends_hl_cannot_carry_are_typed_warning_refusals() {
+    // (target, price, amount, sizing left): leg, resize, crossing price, partly filled.
+    for (target, price, amount, left) in [
+        ("10", 75.0, None, None),
+        ("9", 85.0, Some(2.0), None),
+        ("9", 102.0, None, None),
+        ("9", 85.0, None, Some("0.5")),
+    ] {
+        let (mut e, _) = linked_entry();
+        amend_linked(&mut e, target, price, amount);
+        let mut output = fire_timers(&mut e);
+        if let Some(left) = left {
+            answer_linked_sizing(&mut e, &output, left);
+            output = fire_timers(&mut e);
+        }
+        assert_eq!(exchange_writes(&output), 0, "{target} {price}");
+        assert_linked_warning(
+            &failed(&output).unwrap_or_else(|| panic!("{target} {price}: {output:?}")),
         );
-        let output = fire_timers(&mut e);
-        assert_eq!(exchange_writes(&output), 0);
-        assert_linked_warning(&failed(&output).expect("refused"));
         assert!(!unknown_event(&output));
+        assert_eq!(e.store().order("9").unwrap().price, 90.0);
     }
 }
 
 #[test]
-fn children_first_seen_by_the_sizing_read_are_a_typed_warning_refusal() {
-    let (mut e, socket) = ready("disabled");
-    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
-    amend(&mut e, 85.0, None);
-    let issued = fire_timers(&mut e);
-    let read = order_status_read(&issued).expect("sizing read");
-    let mut source = limit("B", "90", "1", "1", "Gtc");
-    source["children"] = json!([{"oid":10}]);
-    reply(
-        &mut e,
-        &read,
-        200,
-        &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
-    );
-    let output = fire_timers(&mut e);
-    assert_eq!(exchange_writes(&output), 0);
-    assert_linked_warning(&failed(&output).expect("refused"));
-    assert!(!unknown_event(&output));
-    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+fn children_first_seen_by_the_sizing_read_admit_only_a_kept_children_modify() {
+    for (left, sends) in [("1", true), ("0.5", false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        answer_linked_sizing(&mut e, &issued, left);
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), usize::from(sends), "{output:?}");
+        if !sends {
+            assert_linked_warning(&failed(&output).expect("refused"));
+            assert!(!unknown_event(&output));
+            assert_eq!(e.store().order("9").unwrap().price, 90.0);
+        }
+    }
 }
 
 #[test]

@@ -135,11 +135,16 @@ reports unconfirmed protection and explicitly asks the user to check replacement
 orders and protection. A definite replacement refusal retains its native reason
 alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
-contracts must be edited on Hyperliquid until reconstruction can preserve them.
-That refusal, and the frame-fed unverified entry-linkage refusal, carry the typed
-`PROTECTIVE_AMEND_REFUSED` NotSent warning with the way forward in the text (DZG,
-F1W). The mid-write linkage vetoes and the unconfirmed-protection outcomes keep their
-existing severity.
+contracts must be edited on Hyperliquid until reconstruction can preserve them,
+with one exception. A price-only native modify of an unfilled entry keeps its
+children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
+same child oids and triggers under it. HL does not resize the children, so a size
+change, a partly filled entry (checked again by the sizing read), a leg, and a price
+that needs cancel-then-replace still refuse. Those refusals and the frame-fed
+unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
+warning with the way forward in the text (DZG, F1W). Linkage first seen after the
+sizing read still vetoes the write, and an admitted modify that does not end applied
+keeps the unconfirmed-protection outcome.
 
 ## Native limit amends
 

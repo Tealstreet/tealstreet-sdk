@@ -325,6 +325,10 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         if let Some(job) = self.trading.active.as_mut() {
+            if job.linked_entry {
+                self.account.native_linked_orders.insert(id.clone());
+                self.account.native_linked_parents.insert(id.clone());
+            }
             job.ids.push(id);
             job.effective = true;
         }
