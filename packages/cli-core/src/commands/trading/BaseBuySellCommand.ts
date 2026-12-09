@@ -11,6 +11,10 @@ export const REDUCE_ONLY_LEGS_REFUSAL =
 /**
  * Base class for buy/sell commands
  */
+
+/** A bare `--iv` above this is refused as a likely percent; 500% covers real option IVs. */
+const MAX_BARE_IV = 5;
+
 export abstract class BaseBuySellCommand extends TradingBaseCommand {
   abstract readonly name: string;
   abstract readonly description: string;
@@ -385,6 +389,10 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const value = Number(isPercent ? raw.trim().slice(0, -1) : raw);
     if (!Number.isFinite(value) || value <= 0) throw new Error(`--iv must be a positive volatility, not "${raw}"`);
     if (price === undefined) throw new Error('--iv prices a limit order: add "at <price>"');
+    // A bare 62 is almost always meant as 62%, and the venue would price it as 6200%.
+    if (!isPercent && value > MAX_BARE_IV) {
+      throw new Error(`--iv ${raw} reads as ${value * 100}% volatility; write --iv ${raw}% if you meant ${raw}%`);
+    }
     return isPercent ? value / 100 : value;
   }
 

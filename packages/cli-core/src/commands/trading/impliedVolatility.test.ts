@@ -82,6 +82,14 @@ describe('--iv on order commands', () => {
     expect(venue.placeOrder).not.toHaveBeenCalled();
   });
 
+  it('refuses a bare --iv that reads as a percent', async () => {
+    const venue = exchange();
+    await expect(run(new BuyCommand(), `buy ${OPTION} $120 at 1200 --iv 62`, venue)).rejects.toThrow(
+      /write --iv 62% if you meant 62%/,
+    );
+    expect(venue.placeOrder).not.toHaveBeenCalled();
+  });
+
   it('refuses --iv on a market that is not an option', async () => {
     const venue = exchange();
     await expect(run(new BuyCommand(), 'buy BTCUSDT $900 at 90000 --iv 0.62', venue)).rejects.toThrow(

@@ -75,6 +75,7 @@ which meant a coin quoted in cents silently market-filled instead.
 **Options use the same commands with the option's symbol** (list them with
 [`options chain`](#options)). `--iv 0.62` or `--iv 62%` prices the order by
 implied volatility, as a fraction, and needs a limit (`at PRICE` or `best`).
+A bare value above 5 (`--iv 62`) is refused as a likely percent: write `62%`.
 Bybit documents that the volatility wins over the price sent beside it. `--iv`
 on a symbol that is not an option, or on a market order, is refused before
 anything is sent.
