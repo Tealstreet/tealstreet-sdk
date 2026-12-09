@@ -20,6 +20,9 @@ export interface RiskCurrencyContext {
   readonly btcPrice?: number;
 }
 
+const isPositiveFinite = (value: number | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
 const btcPriceOf = ({ market, btcPrice }: RiskCurrencyContext) => (market.info?.isQuanto ? btcPrice : undefined);
 
 /** Losses are measured in the currency the balance is held in: quote, else the margin coin. */
@@ -67,12 +70,19 @@ export const riskToNativeSize = (
   stopPrice: number,
   options: { riskInQuote?: boolean } = {},
 ): number => {
-  // no loss distance has no size; dividing by it would size Infinity
-  if (![entryPrice, stopPrice].every((p) => Number.isFinite(p) && p > 0) || entryPrice === stopPrice) return 0;
+  if (![entryPrice, stopPrice].every(isPositiveFinite)) return 0;
   const btcPrice = btcPriceOf(ctx);
+  if (ctx.market.info?.isQuanto && !isPositiveFinite(btcPrice)) return 0;
+  // The divisor `convertMarginRiskToNativeSize` uses. Distinct inverse prices can have equal
+  // reciprocals; a zero or unreadable per-unit loss sizes nothing rather than Infinity.
+  const perUnitLoss = ctx.market.isInverse
+    ? Math.abs(1 / entryPrice - 1 / stopPrice)
+    : Math.abs(entryPrice - stopPrice);
+  if (!isPositiveFinite(perUnitLoss)) return 0;
   // a quote-held balance still loses margin currency: value the quote risk at the stop
-  const quoteToMargin = ctx.market.info?.isQuanto ? btcPrice : ctx.market.isInverse ? stopPrice : 1;
+  const quoteToMargin = ctx.market.info?.isQuanto ? (btcPrice as number) : ctx.market.isInverse ? stopPrice : 1;
   const inQuote = ctx.balanceInQuote || options.riskInQuote === true;
-  const riskInMargin = inQuote && quoteToMargin ? risk / quoteToMargin : risk;
-  return convertMarginRiskToNativeSize(riskInMargin, entryPrice, stopPrice, ctx.market, btcPrice);
+  const riskInMargin = inQuote ? risk / quoteToMargin : risk;
+  const size = convertMarginRiskToNativeSize(riskInMargin, entryPrice, stopPrice, ctx.market, btcPrice);
+  return Number.isFinite(size) && size > 0 ? size : 0;
 };

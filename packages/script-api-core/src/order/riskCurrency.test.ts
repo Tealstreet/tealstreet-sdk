@@ -70,4 +70,25 @@ describe('riskCurrency', () => {
     expect(riskToNativeSize({ market: linear, balanceInQuote: true }, 100, NaN, 59_000)).toBe(0);
     expect(riskToNativeSize({ market: linear, balanceInQuote: true }, 100, 60_000, 59_000)).toBe(0.1);
   });
+
+  it('sizes nothing when distinct inverse prices have equal reciprocals', () => {
+    const [entry, stop] = [60000.00000000001, 60000.000000000015];
+    expect(entry).not.toBe(stop);
+    expect(1 / entry).toBe(1 / stop);
+    for (const balanceInQuote of [false, true]) {
+      expect(riskToNativeSize({ market: inverse, balanceInQuote }, 0.01, entry, stop)).toBe(0);
+    }
+    expect(riskToNativeSize({ market: inverse, balanceInQuote: false }, 300, entry, stop, { riskInQuote: true })).toBe(
+      0,
+    );
+  });
+
+  it('sizes a quanto market only with a BTC price', () => {
+    for (const btcPrice of [undefined, 0, NaN]) {
+      expect(riskToNativeSize({ market: quanto, balanceInQuote: false, btcPrice }, 0.005, 3_000, 2_900)).toBe(0);
+    }
+    expect(
+      riskToNativeSize({ market: quanto, balanceInQuote: false, btcPrice: 50_000 }, 0.005, 3_000, 2_900),
+    ).toBeGreaterThan(0);
+  });
 });
