@@ -493,3 +493,44 @@ fn refresh_markets_refuses_an_empty_option_listing_instead_of_expiring_every_opt
     assert!(h.result(9).unwrap().is_err());
     assert!(active(&h, LATER));
 }
+
+#[test]
+fn a_chain_view_waits_a_minute_after_a_failed_listing_before_trying_again() {
+    let mut h = ready(false);
+    let query = || -> OptionChainQuery { serde_json::from_str(r#"{"underlying":"BTC"}"#).unwrap() };
+    h.advance(60_000.);
+    h.command(Command::FetchOptionChain {
+        command: 1,
+        query: query(),
+    });
+    assert_eq!(option_listings(&h), 1);
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        r#"{"retCode":10016,"retMsg":"server error"}"#,
+    );
+    for command in 2..12 {
+        h.advance(2_000.);
+        h.command(Command::FetchOptionChain {
+            command,
+            query: query(),
+        });
+    }
+    assert_eq!(
+        option_listings(&h),
+        0,
+        "a failing listing is not retried per chain view"
+    );
+    h.advance(40_000.);
+    h.command(Command::FetchOptionChain {
+        command: 20,
+        query: query(),
+    });
+    assert_eq!(
+        option_listings(&h),
+        1,
+        "a minute after the attempt, it tries again"
+    );
+}

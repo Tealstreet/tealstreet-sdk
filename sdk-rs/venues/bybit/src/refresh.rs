@@ -26,6 +26,8 @@ pub(crate) struct State {
     fees: HashMap<String, (Option<f64>, Option<f64>)>,
     /// When the option listing last committed; `None` before the first.
     options_listed_at: Option<f64>,
+    /// When an option listing was last requested, committed or not.
+    options_tried_at: Option<f64>,
     option_timer: Option<TimerId>,
 }
 /// What a walk lists: every enabled category (`refreshMarkets`), or only options,
@@ -192,12 +194,15 @@ impl BybitLinear {
         }
     }
 
-    /// A chain view opening on an option listing older than a minute refreshes it.
+    /// A chain view opening on an option listing older than a minute refreshes it,
+    /// at most once a minute while listings keep failing.
     pub(crate) fn refresh_stale_options(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self
-            .market_refresh
-            .options_listed_at
-            .is_some_and(|at| cx.now - at >= option_listing::CHAIN_VIEW_STALE_MS)
+        let stale = |at: Option<f64>| {
+            at.is_none_or(|at| cx.now - at >= option_listing::CHAIN_VIEW_STALE_MS)
+        };
+        if self.market_refresh.options_listed_at.is_some()
+            && stale(self.market_refresh.options_listed_at)
+            && stale(self.market_refresh.options_tried_at)
         {
             let selected = self.category;
             self.refresh_options(cx);
@@ -253,6 +258,9 @@ impl BybitLinear {
         background: Option<Context>,
     ) {
         self.market_refresh.generation = self.market_refresh.generation.wrapping_add(1);
+        if self.category_enabled(Category::Option) {
+            self.market_refresh.options_tried_at = Some(cx.now);
+        }
         let generation = self.market_refresh.generation;
         let categories: Vec<_> = self
             .categories()

@@ -145,7 +145,8 @@ restart of the account or the shared public feed:
 
 - at startup; two minutes after the next listed expiry; at most an hour after the
   last listing; and when `fetchOptionChain` opens a chain on a listing older than a
-  minute. The schedule uses the calibrated protocol clock for expiries.
+  minute (at most once a minute while listings keep failing). The schedule uses
+  the calibrated protocol clock for expiries.
 - It walks only `category=option`, as a background read. Perp, spot and inverse rows,
   their metadata and the explicit `refreshMarkets` contract are untouched, so a
   `Shared` public-feed account runs it too; `refreshMarkets` still refuses there.
