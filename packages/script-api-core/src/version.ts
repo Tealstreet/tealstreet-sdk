@@ -42,5 +42,9 @@
  * 2.0.0 — Position greeks are each `number | null` (null is unpublished),
  *         gain `rho` and a `convention`, so a newly stamped script cannot load
  *         on a host that returns them as numbers with no rho (TEAL-424).
+ * 2.1.0 — `Position.option` gains `markIv`, `maintenanceMargin` (each
+ *         `number | null`) and `settlement`; its greeks may be absent. An
+ *         option position's `notional` is its premium value, null when the
+ *         mark is unknown (TEAL-430).
  */
-export const CORE_API_VERSION = '2.0.0';
+export const CORE_API_VERSION = '2.1.0';

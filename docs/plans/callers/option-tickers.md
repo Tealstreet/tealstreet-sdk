@@ -40,7 +40,7 @@ without one it is `unmeasured`. Nothing may sum greeks across conventions, or co
 | Bybit positions, coin greeks   | `unmeasured` | Whole-position and per-coin totals; nothing has measured their scale                          |
 | Binance chain (`/eapi/v1/mark`) | `bsQuote`   | 658 rows at `markIV`, `exercisePrice`, `riskFreeInterest`: delta and vega 0.00%, gamma and theta 1.4%; also 2026-10-20 |
 | Binance account greeks         | `unmeasured` | `/eapi/v1/marginAccount`; needs a funded options account                                      |
-| Binance positions (TS reference only) | `bsQuote` | The chain's per-unit greeks times the signed size in the underlying; the Rust venue publishes no position greeks |
+| Binance positions               | `bsQuote` | The chain's per-unit greeks times the signed size in the underlying (TEAL-430, `option-positions.md`) |
 
 Neither venue publishes rho, a forward or (Bybit) a price band, so those are `null`.
 Binance's band is `/eapi/v1/mark` `lowPriceLimit`/`highPriceLimit` ("Current lowest sell

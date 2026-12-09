@@ -325,6 +325,16 @@
       "value": "put"
     }
   ],
+  "OptionSettlementStatus": [
+    {
+      "name": "Pending",
+      "value": "pending"
+    },
+    {
+      "name": "Settled",
+      "value": "settled"
+    }
+  ],
   "RequestOutcome": [
     {
       "name": "Ok",

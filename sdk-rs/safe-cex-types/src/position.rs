@@ -3,21 +3,38 @@
 //! use safe_cex_types::position::strict_codecs::WirePosition;
 //! ```
 use crate::{
-    MarginType, ModelField, OptionGreeks, PositionMode, PositionSide, deserialize_present,
+    MarginType, ModelField, OptionGreeks, OptionSettlement, PositionMode, PositionSide,
+    deserialize_present,
 };
 use serde::Serialize;
 use ts_rs::TS;
 
+/// An option position's economics. Notional is its premium value, leverage is 1.
+/// Null and absent are unknown, never zero.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct PositionOption {
+    /// Position totals with a convention; absent when the venue publishes none.
     #[serde(
         default,
         deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub greeks: Option<OptionGreeks>,
+    /// A fraction: 0.62 is 62%.
+    #[ts(type = "number | null")]
+    pub mark_iv: Option<f64>,
+    /// Quote currency.
+    #[ts(type = "number | null")]
+    pub maintenance_margin: Option<f64>,
+    /// Absent while the option is live.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settlement: Option<OptionSettlement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -93,6 +110,16 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         greeks: Option<OptionGreeks>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        mark_iv: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        maintenance_margin: Option<f64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        settlement: Option<OptionSettlement>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::PositionOption {

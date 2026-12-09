@@ -108,6 +108,8 @@ mod derived {
         pub liq_price: Opt<'a>,
         #[serde(rename = "positionIM", borrow, default)]
         pub position_im: Opt<'a>,
+        #[serde(rename = "positionMM", borrow, default)]
+        pub position_mm: Opt<'a>,
         #[serde(default, deserialize_with = "integer")]
         pub seq: Option<i64>,
         #[serde(borrow, default)]
@@ -218,6 +220,7 @@ fn position_parity(text: &str) {
             );
             assert_eq!(a.liq_price, b.liq_price, "liq_price on {text}");
             assert_eq!(a.position_im, b.position_im, "position_im on {text}");
+            assert_eq!(a.position_mm, b.position_mm, "position_mm on {text}");
             assert_eq!(a.seq, b.seq, "seq on {text}");
             assert_eq!(
                 a.position_status, b.position_status,

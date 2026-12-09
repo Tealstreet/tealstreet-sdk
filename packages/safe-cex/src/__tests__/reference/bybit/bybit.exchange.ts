@@ -101,6 +101,7 @@ import { normalizeBybitExecutionTimestampMs, normalizeBybitExecutionTimestampSec
 import { bybitFeeOverlay } from './bybit.fee-overlay';
 import { fetchBybitIncomeHistory, fetchBybitIncomeHistoryRange } from './bybit.income';
 import { isBybitInverseSymbol, positionUpnlInQuote } from './bybit.inverse';
+import { optionSettlement } from '../optionSettlement';
 import {
   ambiguousChainError,
   buildOptionChain,
@@ -3818,8 +3819,22 @@ export class BybitExchange extends BaseExchange {
     };
     if (isBybitOptionSymbol(p.symbol)) {
       const greeks = mapBybitPositionGreeks(p);
-      // Options carry no leverage; 1 (not 0) keeps notional / leverage finite for margin math.
-      return { ...position, leverage: 1, liquidationPrice: null, option: greeks ? { greeks } : {} };
+      const mark = parseFloat(v(p, 'markPrice'));
+      const maintenanceMargin = parseFloat(v(p, 'positionMM'));
+      const settlement = optionSettlement(market, virtualClock.getCurrentTimeMs());
+      // Options carry no leverage; 1 (not 0) keeps notional / leverage finite for margin math. Notional is
+      // the premium value at the option's own mark, unknown without one; a published "0" margin is real.
+      return {
+        ...position,
+        notional: Number.isFinite(mark) && mark > 0 ? Math.abs(contracts) * mark : null,
+        leverage: 1,
+        option: {
+          ...(greeks && { greeks }),
+          markIv: null,
+          maintenanceMargin: Number.isFinite(maintenanceMargin) ? maintenanceMargin : null,
+          ...(settlement && { settlement }),
+        },
+      };
     }
 
     return position;

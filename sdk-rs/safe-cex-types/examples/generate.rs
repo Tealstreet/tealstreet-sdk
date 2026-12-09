@@ -342,6 +342,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     OptionTerms::export_all(&config)?;
     OptionGreeks::export_all(&config)?;
     GreekConvention::export_all(&config)?;
+    OptionSettlementStatus::export_all(&config)?;
+    OptionSettlement::export_all(&config)?;
     OptionChainQuery::export_all(&config)?;
     OptionChainRow::export_all(&config)?;
     OptionChainSummary::export_all(&config)?;

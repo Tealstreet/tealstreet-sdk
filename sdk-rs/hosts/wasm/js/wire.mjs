@@ -56,6 +56,8 @@ const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, S
 export const NATIVE_DELTA_REVISION = 2;
 /** POSITION_GREEKS convention codes (`Store::write_position_greeks`); NaN columns are unpublished. */
 export const GREEK_CONVENTIONS = Object.freeze(['unmeasured', 'bsQuote', 'paPremium']);
+/** POSITION_GREEKS flags bits 1-2: an option live (undefined), pending or settled. */
+export const SETTLEMENT_STATUSES = Object.freeze([undefined, 'pending', 'settled', undefined]);
 
 export const MARKET_COLUMNS = [
   'precisionAmount', 'precisionPrice', 'minAmount', 'maxAmount', 'minLeverage',
@@ -814,13 +816,23 @@ export class Frame {
     const refs = new Uint32Array(this.buffer, section.offset + 4, count * 2);
     // Rho and convention codes trail the original columns; an older frame reads unpublished, unmeasured.
     const tail = data + count * 32;
-    const extended = tail + count * 12 <= section.offset + section.length;
+    const end = section.offset + section.length;
+    const extended = tail + count * 12 <= end;
     const rho = extended ? new Float64Array(this.buffer, tail, count) : new Float64Array(count).fill(NaN);
     const codes = extended ? new Uint32Array(this.buffer, tail + count * 8, count) : undefined;
+    // The economics block trails those; an older frame reads unknown, live, with greeks.
+    const economics = align8(tail + count * 12);
+    const priced = extended && economics + count * 28 <= end;
+    const unknown = () => new Float64Array(count).fill(NaN);
+    const flags = priced ? new Uint32Array(this.buffer, economics + count * 24, count) : undefined;
     return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']), rho,
+      ...(priced ? columns(this.buffer, economics, count, ['markIv', 'maintenanceMargin', 'settlementPrice'])
+        : { markIv: unknown(), maintenanceMargin: unknown(), settlementPrice: unknown() }),
       positionId: (i) => requiredString(this, refs[i * 2]),
       units: (i) => requiredString(this, refs[i * 2 + 1]),
       convention: (i) => GREEK_CONVENTIONS[codes?.[i] ?? 0] ?? 'unmeasured',
+      hasGreeks: (i) => (flags ? (flags[i] & 1) !== 0 : true),
+      settlement: (i) => SETTLEMENT_STATUSES[flags ? (flags[i] >>> 1) & 3 : 0],
     };
   }
 

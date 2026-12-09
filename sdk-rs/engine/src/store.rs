@@ -7,7 +7,7 @@ use crate::model::{
     Position, StopTriggerType, Ticker,
 };
 #[cfg(any(test, feature = "product-semantics"))]
-use crate::model::{DerivativeProduct, InstrumentClassification, PositionGreeks, ProductKind};
+use crate::model::{DerivativeProduct, InstrumentClassification, PositionOption, ProductKind};
 #[cfg(feature = "prediction")]
 use crate::model::{PredictionHolding, PredictionMarket};
 use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
@@ -60,7 +60,7 @@ pub struct Store {
     #[cfg(any(test, feature = "product-semantics"))]
     derivative_products: Option<Vec<DerivativeProduct>>,
     #[cfg(any(test, feature = "product-semantics"))]
-    position_greeks: Option<Vec<PositionGreeks>>,
+    position_options: Option<Vec<PositionOption>>,
     #[cfg(feature = "prediction")]
     prediction_markets: Option<Vec<PredictionMarket>>,
     #[cfg(feature = "prediction")]
@@ -375,18 +375,18 @@ impl Store {
     }
 
     #[cfg(any(test, feature = "product-semantics"))]
-    pub fn position_greeks(&self) -> Option<&[PositionGreeks]> {
-        self.position_greeks.as_deref()
+    pub fn position_options(&self) -> Option<&[PositionOption]> {
+        self.position_options.as_deref()
     }
 
     #[cfg(any(test, feature = "product-semantics"))]
-    pub fn set_position_greeks(&mut self, greeks: Vec<PositionGreeks>) {
-        if self.position_greeks.as_ref() != Some(&greeks) {
-            self.position_greeks = Some(greeks);
-            self.prune_position_greeks();
-            // Greeks reference exact venue IDs, including positions without a mode.
+    pub fn set_position_options(&mut self, rows: Vec<PositionOption>) {
+        if self.position_options.as_ref() != Some(&rows) {
+            self.position_options = Some(rows);
+            self.prune_position_options();
+            // Rows reference exact venue IDs, including positions without a mode.
             if self
-                .position_greeks
+                .position_options
                 .as_ref()
                 .is_some_and(|rows| !rows.is_empty())
             {
@@ -396,9 +396,28 @@ impl Store {
         }
     }
 
+    /// The settlement state of an option market's position at `now`; `None`
+    /// while live, and for a market without option terms or a known expiry.
     #[cfg(any(test, feature = "product-semantics"))]
-    fn prune_position_greeks(&mut self) {
-        if let Some(rows) = &mut self.position_greeks {
+    pub fn option_settlement(
+        &self,
+        symbol: &str,
+        now: f64,
+    ) -> Option<crate::model::OptionSettlement> {
+        let &market = self.market_by_symbol.get(symbol)?;
+        self.derivative_products
+            .as_ref()?
+            .iter()
+            .find(|product| {
+                product.market == market
+                    && matches!(product.kind, ProductKind::Call | ProductKind::Put)
+            })
+            .and_then(|product| crate::model::OptionSettlement::at(product, now))
+    }
+
+    #[cfg(any(test, feature = "product-semantics"))]
+    fn prune_position_options(&mut self) {
+        if let Some(rows) = &mut self.position_options {
             rows.retain(|row| {
                 self.positions
                     .iter()
@@ -1236,7 +1255,7 @@ impl Store {
         self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
         self.positions = positions;
         #[cfg(any(test, feature = "product-semantics"))]
-        self.prune_position_greeks();
+        self.prune_position_options();
         #[cfg(feature = "prediction")]
         self.prune_prediction_holdings();
         self.changes.positions = true;
@@ -1309,7 +1328,7 @@ impl Store {
             }
         }
         #[cfg(any(test, feature = "product-semantics"))]
-        self.prune_position_greeks();
+        self.prune_position_options();
         #[cfg(feature = "prediction")]
         self.prune_prediction_holdings();
         self.changes.positions = true;
@@ -1340,7 +1359,7 @@ impl Store {
             self.invalidate_positions();
         }
         #[cfg(any(test, feature = "product-semantics"))]
-        self.prune_position_greeks();
+        self.prune_position_options();
         #[cfg(feature = "prediction")]
         self.prune_prediction_holdings();
         self.changes.positions = true;
@@ -1864,7 +1883,7 @@ impl Store {
         if changes.positions {
             self.write_positions(w);
             #[cfg(any(test, feature = "product-semantics"))]
-            self.write_position_greeks(w);
+            self.write_position_options(w);
             #[cfg(feature = "prediction")]
             self.write_prediction_holdings(w);
         }
@@ -2031,35 +2050,63 @@ impl Store {
     }
 
     #[cfg(any(test, feature = "product-semantics"))]
-    fn write_position_greeks<'a>(&'a self, w: &mut FrameWriter<'a>) {
-        let Some(rows) = &self.position_greeks else {
+    fn write_position_options<'a>(&'a self, w: &mut FrameWriter<'a>) {
+        let Some(rows) = &self.position_options else {
             return;
         };
         w.begin(section::POSITION_GREEKS);
         w.u32(rows.len() as u32);
         for row in rows {
-            let refs = [w.string(&row.position_id), w.string(&row.greeks.units)];
+            let units = row
+                .greeks
+                .as_ref()
+                .map_or("", |greeks| greeks.units.as_str());
+            let refs = [w.string(&row.position_id), w.string(units)];
             w.u32s(refs);
         }
         w.pad();
-        // Unpublished is NaN. Rho and the convention codes trail the original four
-        // columns, so a reader that predates them still finds its layout.
-        for value in [0, 1, 2, 3, 4] {
-            w.f64s(rows.iter().map(|row| {
-                match value {
-                    0 => row.greeks.delta,
-                    1 => row.greeks.gamma,
-                    2 => row.greeks.vega,
-                    3 => row.greeks.theta,
-                    _ => row.greeks.rho,
-                }
-                .unwrap_or(f64::NAN)
-            }));
+        // Unknown is NaN. Each later block trails the ones before it, so a reader
+        // that predates a block still finds its layout: greeks, then rho and the
+        // convention code, then the economics block and its flags word.
+        let greek = |row: &PositionOption, pick: fn(&crate::model::OptionGreeks) -> Option<f64>| {
+            row.greeks.as_ref().and_then(pick).unwrap_or(f64::NAN)
+        };
+        let picks: [fn(&crate::model::OptionGreeks) -> Option<f64>; 5] =
+            [|g| g.delta, |g| g.gamma, |g| g.vega, |g| g.theta, |g| g.rho];
+        for pick in picks {
+            w.f64s(rows.iter().map(|row| greek(row, pick)));
         }
-        w.u32s(rows.iter().map(|row| match row.greeks.convention {
-            crate::model::GreekConvention::Unmeasured => 0,
-            crate::model::GreekConvention::BsQuote => 1,
-            crate::model::GreekConvention::PaPremium => 2,
+        w.u32s(rows.iter().map(
+            |row| match row.greeks.as_ref().map(|greeks| greeks.convention) {
+                None | Some(crate::model::GreekConvention::Unmeasured) => 0,
+                Some(crate::model::GreekConvention::BsQuote) => 1,
+                Some(crate::model::GreekConvention::PaPremium) => 2,
+            },
+        ));
+        w.pad();
+        let economics: [fn(&PositionOption) -> Option<f64>; 3] = [
+            |row| row.mark_iv,
+            |row| row.maintenance_margin,
+            |row| {
+                row.settlement
+                    .as_ref()
+                    .and_then(|settlement| settlement.price)
+            },
+        ];
+        for column in economics {
+            w.f64s(
+                rows.iter()
+                    .map(|row| column(row).filter(|v| v.is_finite()).unwrap_or(f64::NAN)),
+            );
+        }
+        // Bit 0: greeks published. Bits 1-2: settlement 0 live, 1 pending, 2 settled.
+        w.u32s(rows.iter().map(|row| {
+            let settlement = match row.settlement.as_ref().map(|settlement| settlement.status) {
+                None => 0,
+                Some(crate::model::OptionSettlementStatus::Pending) => 1,
+                Some(crate::model::OptionSettlementStatus::Settled) => 2,
+            };
+            u32::from(row.greeks.is_some()) | (settlement << 1)
         }));
         w.pad();
         w.end();
@@ -2264,11 +2311,17 @@ impl Store {
                 | (u32::from(extra[1].is_some()) << 25)
         }));
         w.pad();
-        let sizing: [fn(&Position) -> f64; 3] = [
-            |p| p.entry_price,
-            |p| p.notional,
-            |p| crate::position_output::display(p.leverage),
-        ];
+        let notional = |p: &Position| {
+            #[cfg(any(test, feature = "product-semantics"))]
+            if self.position_options.as_ref().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.position_id == p.id && row.mark.is_none())
+            }) {
+                // An option valued at no known mark has no known premium value.
+                return f64::NAN;
+            }
+            p.notional
+        };
         let rest: [fn(&Position) -> f64; 5] = [
             |p| p.realized_pnl.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.contracts,
@@ -2276,9 +2329,13 @@ impl Store {
             |p| p.margin_size.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.last_update.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
         ];
-        for column in sizing {
-            w.f64s(positions.iter().map(column));
-        }
+        w.f64s(positions.iter().map(|p| p.entry_price));
+        w.f64s(positions.iter().map(notional));
+        w.f64s(
+            positions
+                .iter()
+                .map(|p| crate::position_output::display(p.leverage)),
+        );
         w.f64s(pnl.iter().map(|v| crate::position_output::display(*v)));
         for column in rest {
             w.f64s(positions.iter().map(column));
@@ -4182,7 +4239,7 @@ mod tests {
     }
 
     #[test]
-    fn derivative_terms_are_optional_and_position_greeks_never_resurrect_on_reopen() {
+    fn derivative_terms_are_optional_and_position_options_never_resurrect_on_reopen() {
         let mut store = market_position_store();
         store.set_derivative_products(vec![DerivativeProduct {
             market: 0,
@@ -4198,9 +4255,9 @@ mod tests {
             index: None,
             settlement_price: None,
         }]);
-        let metadata = PositionGreeks {
+        let metadata = PositionOption {
             position_id: store.positions[0].id.clone(),
-            greeks: crate::model::OptionGreeks {
+            greeks: Some(crate::model::OptionGreeks {
                 delta: Some(0.5),
                 gamma: Some(0.01),
                 vega: Some(2.0),
@@ -4208,32 +4265,141 @@ mod tests {
                 rho: None,
                 convention: crate::model::GreekConvention::BsQuote,
                 units: "native".into(),
-            },
+            }),
+            mark_iv: None,
+            maintenance_margin: None,
+            settlement: None,
+            mark: Some(1.0),
         };
-        store.set_position_greeks(vec![metadata.clone()]);
+        store.set_position_options(vec![metadata.clone()]);
         let frame = balance_frame(&mut store);
         assert!(wire::sections(&frame).any(|(k, _)| k == section::DERIVATIVE_PRODUCTS));
         let (_, greeks) = wire::sections(&frame)
             .find(|(k, _)| *k == section::POSITION_GREEKS)
             .unwrap();
-        // count, two refs, pad; five f64 columns; one convention code, pad.
-        assert_eq!(greeks.len(), 64);
+        // count, two refs, pad; five f64 columns; one convention code, pad;
+        // three economics columns; one flags word, pad.
+        assert_eq!(greeks.len(), 96);
         let column = |at: usize| f64::from_le_bytes(greeks[at..at + 8].try_into().unwrap());
         assert_eq!(column(16), 0.5);
         assert!(column(48).is_nan(), "unpublished rho is NaN, never zero");
         assert_eq!(word(greeks, 56), 1, "bsQuote");
         let position = store.positions[0].clone();
         store.set_positions(vec![]);
-        assert_eq!(store.position_greeks(), Some([].as_slice()));
+        assert_eq!(store.position_options(), Some([].as_slice()));
         store.upsert_position(position);
-        assert_eq!(store.position_greeks(), Some([].as_slice()));
-        store.set_position_greeks(vec![metadata]);
+        assert_eq!(store.position_options(), Some([].as_slice()));
+        store.set_position_options(vec![metadata]);
         store.set_markets(store.markets.clone());
         assert!(store.derivative_products().is_none());
     }
 
     #[test]
-    fn position_greeks_prune_on_every_close_path_and_preserve_ids_without_resurrection() {
+    fn option_economics_trail_the_greeks_and_unknown_is_never_zero() {
+        let mut store = market_position_store();
+        let product = DerivativeProduct {
+            market: 0,
+            kind: ProductKind::Put,
+            underlying: "BTC".into(),
+            expiry: Some(1_000.0),
+            strike: Some(100_000.0),
+            settlement_asset: None,
+            premium_asset: None,
+            style: None,
+            settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
+        };
+        store.set_derivative_products(vec![product.clone()]);
+        let symbol = store.positions[0].symbol.clone();
+        assert_eq!(store.option_settlement(&symbol, 999.0), None, "live");
+        let pending = store.option_settlement(&symbol, 1_000.0).unwrap();
+        assert_eq!(
+            pending,
+            crate::model::OptionSettlement {
+                status: crate::model::OptionSettlementStatus::Pending,
+                price: None,
+            }
+        );
+        store.set_derivative_products(vec![DerivativeProduct {
+            settlement_price: Some(97_000.0),
+            ..product.clone()
+        }]);
+        let settled = store.option_settlement(&symbol, 2_000.0).unwrap();
+        assert_eq!(
+            settled.status,
+            crate::model::OptionSettlementStatus::Settled
+        );
+        assert_eq!(settled.price, Some(97_000.0));
+        store.set_derivative_products(vec![DerivativeProduct {
+            expiry: None,
+            ..product
+        }]);
+        assert_eq!(
+            store.option_settlement(&symbol, 2_000.0),
+            None,
+            "unknown expiry"
+        );
+
+        let id = store.positions[0].id.clone();
+        store.set_position_options(vec![PositionOption {
+            position_id: id.clone(),
+            greeks: None,
+            mark_iv: None,
+            maintenance_margin: Some(12.5),
+            settlement: Some(settled),
+            mark: None,
+        }]);
+        let frame = balance_frame(&mut store);
+        let (_, options) = wire::sections(&frame)
+            .find(|(k, _)| *k == section::POSITION_GREEKS)
+            .unwrap();
+        assert_eq!(options.len(), 96);
+        let column = |at: usize| f64::from_le_bytes(options[at..at + 8].try_into().unwrap());
+        for at in [16, 24, 32, 40, 48] {
+            assert!(
+                column(at).is_nan(),
+                "unpublished greeks are NaN, never zero"
+            );
+        }
+        assert_eq!(frame_string(&frame, word(options, 8)), "");
+        assert!(column(64).is_nan(), "unknown mark IV");
+        assert_eq!(column(72), 12.5);
+        assert_eq!(column(80), 97_000.0);
+        assert_eq!(word(options, 88), 2 << 1, "no greeks, settled");
+        let (_, positions) = wire::sections(&frame)
+            .find(|(k, _)| *k == section::POSITIONS)
+            .unwrap();
+        // Revision two: count, market, enums, pad, then entry price and notional.
+        let notional = f64::from_le_bytes(positions[24..32].try_into().unwrap());
+        assert!(
+            notional.is_nan(),
+            "no known mark publishes an unknown notional"
+        );
+        assert!(
+            store.positions[0].notional.is_finite(),
+            "the store keeps it finite"
+        );
+
+        store.set_position_options(vec![PositionOption {
+            position_id: id,
+            greeks: None,
+            mark_iv: Some(0.6),
+            maintenance_margin: None,
+            settlement: None,
+            mark: Some(10.0),
+        }]);
+        let frame = balance_frame(&mut store);
+        let (_, positions) = wire::sections(&frame)
+            .find(|(k, _)| *k == section::POSITIONS)
+            .unwrap();
+        let notional = f64::from_le_bytes(positions[24..32].try_into().unwrap());
+        assert_eq!(notional, store.positions[0].notional);
+    }
+
+    #[test]
+    fn position_options_prune_on_every_close_path_and_preserve_ids_without_resurrection() {
         fn assert_position_id_frame(store: &Store) {
             let mut writer = FrameWriter::new(vec![], 0.0);
             store.write_positions(&mut writer);
@@ -4258,9 +4424,9 @@ mod tests {
             let position = store.positions()[0].clone();
             assert!(position.position_mode.is_none());
             assert!(!store.position_ids);
-            store.set_position_greeks(vec![PositionGreeks {
+            store.set_position_options(vec![PositionOption {
                 position_id: position.id.clone(),
-                greeks: crate::model::OptionGreeks {
+                greeks: Some(crate::model::OptionGreeks {
                     delta: Some(0.5),
                     gamma: Some(0.01),
                     vega: Some(2.0),
@@ -4268,7 +4434,11 @@ mod tests {
                     rho: None,
                     convention: crate::model::GreekConvention::BsQuote,
                     units: "native".into(),
-                },
+                }),
+                mark_iv: None,
+                maintenance_margin: None,
+                settlement: None,
+                mark: Some(1.0),
             }]);
             assert_position_id_frame(&store);
             store.take_pending();
@@ -4288,7 +4458,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(store.positions().is_empty(), "{close}");
-            assert_eq!(store.position_greeks(), Some([].as_slice()), "{close}");
+            assert_eq!(store.position_options(), Some([].as_slice()), "{close}");
             let cleared = balance_frame(&mut store);
             let (_, greeks) = wire::sections(&cleared)
                 .find(|(kind, _)| *kind == section::POSITION_GREEKS)
@@ -4296,7 +4466,7 @@ mod tests {
             assert_eq!(u32::from_le_bytes(greeks[..4].try_into().unwrap()), 0);
 
             store.upsert_position(position);
-            assert_eq!(store.position_greeks(), Some([].as_slice()), "{close}");
+            assert_eq!(store.position_options(), Some([].as_slice()), "{close}");
             assert_position_id_frame(&store);
             let reopened = balance_frame(&mut store);
             let (_, greeks) = wire::sections(&reopened)
