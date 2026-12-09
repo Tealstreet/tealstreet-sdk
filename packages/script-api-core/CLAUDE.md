@@ -57,8 +57,9 @@ before editing:
 - **The solve is a convenience; the forward function admits.** The request's
   average cost only seeds a bisection over whole lots: sized stops ahead of the
   full stop make the cost convex, so the cap can sit above the seed. Unreadable
-  inputs (leg sizes, entries, working-row prices, a quanto BTC price, fee or
-  buffer) refuse rather than price as zero. `enforcedRisk.fixtures.ts` is not a test file on
+  inputs (leg sizes, entries, working-row prices, a stop's trigger or size, a
+  quanto BTC price, fee or buffer) refuse rather than price as zero or drop the
+  row. A native remaining of 0 means nothing is left, never "unknown". `enforcedRisk.fixtures.ts` is not a test file on
   purpose: mobile's sync ships it, and mobile runs `enforcedRisk.test.ts`
   against its synced copy.
 - **A sized trailing stop protects only its native size.** Only `close: true`
@@ -66,11 +67,19 @@ before editing:
   hands every stop to the walk as `StopLoss`, because the walk (and the chart,
   whose numbers stay pinned) ends at any trailing stop. Binance COIN-M reports
   sized reduce-only trailing stops with `close: false`.
-- **A data gap never blocks a stop moved closer.** With positions unloaded, a
-  size unreadable, or no price (a quanto BTC price included), `decideStopEdit`
-  allows a move closer than the stop's working price and refuses anything else
-  (`unknownSize`, `noPrice`) until the data returns. The book holds an edited
-  stop at the worse of old and new, so a farther edit reads as no move.
+- **A resting entry past the last stop refuses openings.** Once the stops
+  flatten the trade, price walks on: the gate keeps walking the entries and
+  stops beyond, and an entry that opens a position no stop beyond it covers
+  makes the loss unbounded (`beyondLastStop`). Sized and laddered stops beyond
+  it count. This is gate-only; the chart's walk still ends at the stop.
+- **A stop edit is judged from its own old and new price.** `decideStopEdit`
+  takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
+  record of the stop, never a book row that may already hold the edit, and the
+  book's copy of that stop's price is ignored. Closer always passes. Farther is
+  priced when it can be; with positions unloaded, a size unreadable, no price
+  (a quanto BTC price included), or a stop the walk cannot price (missing, not
+  reduce-only, nothing left), it refuses (`unknownSize`, `noPrice`,
+  `stopNotFound`).
 - **Refusals carry their message.** `enforceOpeningRisk`'s `send: false` and a
   refused stop edit both return `message`, so every client says the same thing.
   A refused one-way flip sends nothing; its message says a reduce-only close
@@ -406,7 +415,6 @@ or a maximum of native and derived quantities.
 `resolveOemsPlan` routes every `close_positions` command through this verb with
 its resolved native amount and optional id, including inverse and contract-sized
 markets and user overrides.
-
 
 ## Percentage closes
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
+  type EnforcedRiskBook,
   classifyExposure,
   decideEnforcedRisk,
   decideStopEdit,
@@ -42,6 +43,21 @@ const SHORT = PositionSide.Short;
 
 const decide = (...args: Parameters<typeof decideEnforcedRisk>) => decideEnforcedRisk(...args);
 
+/** A stop edit from the price `book` holds for the stop: the fixtures hold the pre-edit price. */
+const editStop = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  orderId: string,
+  toPrice: number,
+  mode: 'snap' | 'refuse',
+) =>
+  decideStopEdit(
+    book,
+    side,
+    { orderId, fromPrice: book.orders.find((o) => o.id === orderId)?.price ?? NaN, toPrice },
+    mode,
+  );
+
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {
     const decision = decide(workedExamples.linearFirstEntry(), marketBuy(60_000, 1));
@@ -72,16 +88,36 @@ describe('worked examples (§4.6)', () => {
   it('A4: dragging the stop farther snaps to 58,935.4, the farthest tick within the max loss', () => {
     const book = workedExamples.linearAddMore();
     expect(maxLossStopPrice(book, LONG, 'stop')).toBe(58_935.4);
-    expect(decideStopEdit(book, LONG, 'stop', 58_500, 'snap')).toEqual({ kind: 'snap', price: 58_935.4 });
-    expect(decideStopEdit(book, LONG, 'stop', 58_500, 'refuse')).toEqual({
+    expect(editStop(book, LONG, 'stop', 58_500, 'snap')).toEqual({ kind: 'snap', price: 58_935.4 });
+    expect(editStop(book, LONG, 'stop', 58_500, 'refuse')).toEqual({
       kind: 'refuse',
       reason: 'exceedsMaxLoss',
       maxLossPrice: 58_935.4,
       message: 'Stop not moved: that price risks more than the max loss. The farthest stop within it is 58935.4.',
     });
     // one tick farther is over
-    expect(decideStopEdit(book, LONG, 'stop', 58_935.3, 'refuse').kind).toBe('refuse');
-    expect(decideStopEdit(book, LONG, 'stop', 58_935.4, 'refuse')).toEqual({ kind: 'allow' });
+    expect(editStop(book, LONG, 'stop', 58_935.3, 'refuse').kind).toBe('refuse');
+    expect(editStop(book, LONG, 'stop', 58_935.4, 'refuse')).toEqual({ kind: 'allow' });
+  });
+
+  it('A4: a book that already holds the edit changes nothing: the old and new price decide', () => {
+    const edit = (toPrice: number) => ({ orderId: 'stop', fromPrice: 59_000, toPrice });
+    // the host wrote the farther edit into the book first, so the book's stop sits at the new price
+    for (const toPrice of [58_500, 50_000]) {
+      const held = workedExamples.linearAddMore(toPrice);
+      expect(decideStopEdit(held, LONG, edit(toPrice), 'refuse')).toMatchObject({
+        kind: 'refuse',
+        reason: 'exceedsMaxLoss',
+        maxLossPrice: 58_935.4,
+      });
+      expect(decideStopEdit(held, LONG, edit(toPrice), 'snap')).toEqual({ kind: 'snap', price: 58_935.4 });
+    }
+    // held at 50,000 the book reads about 794 over, which is why the book's copy can never decide
+    expect(readEnforcedRiskBudget(workedExamples.linearAddMore(50_000), LONG)?.overBy).toBeGreaterThan(790);
+    // a closer edit already in the book still passes
+    expect(decideStopEdit(workedExamples.linearAddMore(59_500), LONG, edit(59_500), 'refuse')).toEqual({
+      kind: 'allow',
+    });
   });
 
   it('B: coin-margined inverse sizes 15,817 contracts from the native size, not the mark-driven base size', () => {
@@ -315,8 +351,8 @@ describe('R1 and R5: over-risked', () => {
     expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
     expect(decide(book, marketBuy(60_000, 0.001, { attachedStop: 59_990 }))).toMatchObject({ reason: 'overRisked' });
     // moving the stop closer is allowed even while still over; farther is refused
-    expect(decideStopEdit(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
-    expect(decideStopEdit(book, LONG, 'stop', 58_800, 'snap')).toEqual({
+    expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
+    expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
       kind: 'refuse',
       reason: 'overRisked',
       maxLossPrice: null,
@@ -332,13 +368,13 @@ describe('R1 and R5: over-risked', () => {
   });
 
   it('a stop edit may move farther while it stays within the max loss', () => {
-    expect(decideStopEdit(workedExamples.linearAddMore(59_500), LONG, 'stop', 59_000, 'refuse')).toEqual({
+    expect(editStop(workedExamples.linearAddMore(59_500), LONG, 'stop', 59_000, 'refuse')).toEqual({
       kind: 'allow',
     });
   });
 
   it('a stop moved to the far side of the market closes the trade, so it always passes', () => {
-    expect(decideStopEdit(overRiskedBook(), LONG, 'stop', 60_500, 'refuse')).toEqual({ kind: 'allow' });
+    expect(editStop(overRiskedBook(), LONG, 'stop', 60_500, 'refuse')).toEqual({ kind: 'allow' });
   });
 
   it('partially stopped: a stop edit is held to R5 on the stopped part', () => {
@@ -347,9 +383,21 @@ describe('R1 and R5: over-risked', () => {
       orders: [stopOrder(LONG, 59_500, 0.1, { id: 'half' })],
     });
     // stopped part: 0.1 × (60,000 − 59,470.25) + fee ≈ 55.95, within the $100 max
-    expect(decideStopEdit(half, LONG, 'stop-unknown', 59_000, 'refuse')).toEqual({ kind: 'allow' });
-    expect(decideStopEdit(half, LONG, 'half', 59_200, 'refuse')).toEqual({ kind: 'allow' });
-    const snapped = decideStopEdit(half, LONG, 'half', 58_000, 'snap');
+    // a stop the book does not hold cannot be priced: closer passes, farther refuses
+    expect(
+      decideStopEdit(half, LONG, { orderId: 'stop-unknown', fromPrice: 59_500, toPrice: 59_000 }, 'refuse'),
+    ).toEqual({
+      kind: 'refuse',
+      reason: 'stopNotFound',
+      maxLossPrice: null,
+      message:
+        'Stop not moved farther. That stop is not a working stop loss on this trade, so its risk cannot be measured. Moving it closer still works.',
+    });
+    expect(
+      decideStopEdit(half, LONG, { orderId: 'stop-unknown', fromPrice: 59_000, toPrice: 59_500 }, 'refuse'),
+    ).toEqual({ kind: 'allow' });
+    expect(editStop(half, LONG, 'half', 59_200, 'refuse')).toEqual({ kind: 'allow' });
+    const snapped = editStop(half, LONG, 'half', 58_000, 'snap');
     expect(snapped.kind).toBe('snap');
     // 6,000 − 0.09995 S′ = 100 with S′ = 0.9995 S  →  S ≈ 59,059.0, rounded toward the market
     expect(snapped).toEqual({ kind: 'snap', price: 59_059.1 });
@@ -366,11 +414,73 @@ describe('R1 and R5: over-risked', () => {
   it('flags resting entries and their added risk', () => {
     const book = enforcedRiskBook({
       positions: [openPosition(LONG, 0.05, 60_000)],
-      orders: [stopOrder(LONG, 59_000), limitEntry(LONG, 59_500, 0.02), limitEntry(LONG, 58_000, 0.01)],
+      orders: [stopOrder(LONG, 59_000), limitEntry(LONG, 59_500, 0.02)],
     });
     const budget = readEnforcedRiskBudget(book, LONG);
     expect(budget?.restingEntriesRisk).toBeGreaterThan(0);
-    expect(budget?.entriesBeyondLastStop).toBe(1);
+    expect(budget?.entriesBeyondLastStop).toBe(0);
+  });
+});
+
+describe('resting entries past the last stop', () => {
+  const market = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
+  // long 1 @ 100 stopped at 95, with a resting buy for 1 at 90
+  const book = (orders: Parameters<typeof enforcedRiskBook>[0]['orders'] = []) =>
+    enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      positions: [openPosition(LONG, 1, 100, market)],
+      orders: [stopOrder(LONG, 95), limitEntry(LONG, 90, 1), ...orders],
+    });
+
+  it('a long stopped at 95 with a resting buy at 90 refuses an opening: the buy fills with no stop left', () => {
+    expect(decide(book(), marketBuy(100, 0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    expect(enforceOpeningRisk(book(), marketBuy(100, 0.1), 'cap')).toMatchObject({
+      send: false,
+      message: 'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+    });
+    const budget = readEnforcedRiskBudget(book(), LONG);
+    expect(budget).toMatchObject({ committedLoss: Infinity, entriesBeyondLastStop: 1, overBy: 0 });
+    // reducing still passes
+    expect(decide(book(), marketSell(100, 1, { reduceOnly: true }))).toEqual({ kind: 'allow', why: 'reducing' });
+  });
+
+  it('a stop beyond it sized to cover it bounds the trade; a partial or laddered cover counts, a short one does not', () => {
+    const covered = book([stopOrder(LONG, 85, 1)]);
+    expect(decide(covered, marketBuy(100, 0.1)).kind).toBe('fits');
+    // 1 × (100 − 94.9525) + 1 × (90 − 84.9575) plus fees, under $11
+    expect(readEnforcedRiskBudget(covered, LONG)?.committedLoss).toBeLessThan(11);
+    expect(readEnforcedRiskBudget(covered, LONG)?.entriesBeyondLastStop).toBe(0);
+    const laddered = book([stopOrder(LONG, 88, 0.5), stopOrder(LONG, 85, 0.5)]);
+    expect(decide(laddered, marketBuy(100, 0.1)).kind).toBe('fits');
+    const short = book([stopOrder(LONG, 85, 0.5)]);
+    expect(decide(short, marketBuy(100, 0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+  });
+
+  it('a sized ladder that closes the position leaves a later entry with no stop', () => {
+    const ladder = enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      positions: [openPosition(LONG, 1, 100, market)],
+      orders: [stopOrder(LONG, 95, 1), limitEntry(LONG, 90, 1)],
+    });
+    expect(decide(ladder, marketBuy(100, 0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+  });
+
+  it('flat, a resting entry past the planned stop refuses too', () => {
+    const flat = enforcedRiskBook({ plannedStops: { long: 59_000 }, orders: [limitEntry(LONG, 58_000, 0.01)] });
+    expect(decide(flat, marketBuy(60_000, 0.01))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+  });
+
+  it('an order past the last stop is priced when a stop beyond it covers it', () => {
+    const covered = enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      positions: [openPosition(LONG, 1, 100, market)],
+      orders: [stopOrder(LONG, 95), stopOrder(LONG, 85, 1)],
+    });
+    expect(decide(covered, limitBuy(90, 1)).kind).toBe('fits');
+    expect(decide(covered, limitBuy(90, 2))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
   });
 });
 
@@ -726,45 +836,132 @@ describe('fail-closed inputs', () => {
       for (const [side, book, closer, farther] of sides) {
         it(`${side}, ${name}: closer passes, farther refuses with ${reason}`, () => {
           const blind = { ...book, ...gap };
-          expect(decideStopEdit(blind, side, 'stop', closer, 'snap')).toEqual({ kind: 'allow' });
+          expect(editStop(blind, side, 'stop', closer, 'snap')).toEqual({ kind: 'allow' });
           for (const mode of ['snap', 'refuse'] as const) {
-            const refused = decideStopEdit(blind, side, 'stop', farther, mode);
+            const refused = editStop(blind, side, 'stop', farther, mode);
             expect(refused).toMatchObject({ kind: 'refuse', reason, maxLossPrice: null });
             expect(refused.kind === 'refuse' && refused.message).toMatch(/^Stop not moved farther\. .*Retry when/);
             expect(refused.kind === 'refuse' && refused.message).toMatch(/Moving it closer still works\.$/);
           }
-          // the book already holds a farther edit at its new price (§10): no move reads as farther
-          expect(decideStopEdit(blind, side, 'stop', book.orders[0].price, 'snap').kind).toBe('refuse');
-          // a stop missing from the book has no known direction
-          expect(decideStopEdit(blind, side, 'missing', closer, 'snap').kind).toBe('refuse');
+          const from = book.orders[0].price;
+          // a book that already holds the farther edit still reads as farther
+          const held = { ...blind, orders: [{ ...book.orders[0], price: farther }] };
+          expect(
+            decideStopEdit(held, side, { orderId: 'stop', fromPrice: from, toPrice: farther }, 'snap'),
+          ).toMatchObject({
+            kind: 'refuse',
+            reason,
+          });
+          // a no-move edit is not closer
+          expect(editStop(blind, side, 'stop', from, 'snap').kind).toBe('refuse');
+          // a stop missing from the book: the edit's own prices still give its direction
+          const missing = (toPrice: number) => ({ orderId: 'missing', fromPrice: from, toPrice });
+          expect(decideStopEdit(blind, side, missing(closer), 'snap')).toEqual({ kind: 'allow' });
+          expect(decideStopEdit(blind, side, missing(farther), 'snap')).toMatchObject({ kind: 'refuse', reason });
         });
       }
     }
 
     it('quanto without a BTC price: closer passes, farther refuses with noPrice instead of pricing zero loss', () => {
-      expect(decideStopEdit(quantoBook, LONG, 'stop', 2_980, 'refuse')).toEqual({ kind: 'allow' });
+      expect(editStop(quantoBook, LONG, 'stop', 2_980, 'refuse')).toEqual({ kind: 'allow' });
       for (const btcPrice of [undefined, 0]) {
         const blind = { ...quantoBook, ctx: { ...quantoBook.ctx, btcPrice } };
-        expect(decideStopEdit(blind, LONG, 'stop', 2_900, 'refuse')).toMatchObject({
+        expect(editStop(blind, LONG, 'stop', 2_900, 'refuse')).toMatchObject({
           kind: 'refuse',
           reason: 'noPrice',
         });
       }
       // with a BTC price the edit is priced: 1 contract to 2,000 loses about 0.0167 BTC, past 0.005
       const priced = { ...quantoBook, ctx: { ...quantoBook.ctx, btcPrice: 60_000 } };
-      expect(decideStopEdit(priced, LONG, 'stop', 2_000, 'refuse')).toMatchObject({ reason: 'exceedsMaxLoss' });
+      expect(editStop(priced, LONG, 'stop', 2_000, 'refuse')).toMatchObject({ reason: 'exceedsMaxLoss' });
     });
+  });
+
+  describe('a stop edit the walk cannot price, with data present', () => {
+    const position = { long: openPosition(LONG, 0.089, 60_000), short: openPosition(SHORT, 0.089, 60_000) };
+    // [side, a closer stop, a farther stop]
+    const sides = [
+      [LONG, 59_500, 10_000],
+      [SHORT, 60_500, 90_000],
+    ] as const;
+    for (const [side, closer, farther] of sides) {
+      const from = side === LONG ? 59_000 : 61_000;
+      const edit = (toPrice: number) => ({ orderId: 'stop', fromPrice: from, toPrice });
+      const withStop = (overrides: Parameters<typeof stopOrder>[3], size = 0.05) =>
+        enforcedRiskBook({
+          positions: [side === LONG ? position.long : position.short],
+          orders: [stopOrder(side, from, size, { id: 'stop', ...overrides })],
+        });
+
+      it(`${side}: a sized stop with an unreadable size refuses farther with unknownSize`, () => {
+        const book = withStop({ extra: { remainingNative: NaN } });
+        expect(decideStopEdit(book, side, edit(closer), 'snap')).toEqual({ kind: 'allow' });
+        expect(decideStopEdit(book, side, edit(farther), 'snap')).toMatchObject({
+          kind: 'refuse',
+          reason: 'unknownSize',
+        });
+      });
+
+      it(`${side}: a stop missing from the book, not reduce-only, or with nothing left refuses farther`, () => {
+        for (const book of [
+          enforcedRiskBook({ positions: [side === LONG ? position.long : position.short] }),
+          withStop({ reduceOnly: false }),
+          withStop({ extra: { remainingNative: 0 } }),
+          withStop({ status: OrderStatus.Canceling }),
+        ]) {
+          expect(decideStopEdit(book, side, edit(closer), 'refuse')).toEqual({ kind: 'allow' });
+          expect(decideStopEdit(book, side, edit(farther), 'refuse')).toMatchObject({
+            kind: 'refuse',
+            reason: 'stopNotFound',
+            maxLossPrice: null,
+          });
+          expect(maxLossStopPrice(book, side, 'stop')).toBeNull();
+        }
+      });
+    }
+  });
+
+  it('treats an unreadable stop as unknown, never as missing, so a planned stop cannot take over', () => {
+    for (const [stop, reason] of [
+      [stopOrder(LONG, NaN, 0, { id: 'stop' }), 'noPrice'],
+      [stopOrder(LONG, 59_900, 0.05, { id: 'stop', extra: { remainingNative: NaN } }), 'unknownSize'],
+      [stopOrder(LONG, 59_900, -1, { id: 'stop' }), 'unknownSize'],
+    ] as const) {
+      // flat with a planned stop at 59,000: dropping the venue stop would size against the plan
+      const book = enforcedRiskBook({ plannedStops: { long: 59_000 }, orders: [stop] });
+      expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason });
+      expect(readEnforcedRiskBudget(book, LONG)).toBeNull();
+      expect(enforceOpeningRisk(book, marketBuy(60_000, 1), 'cap').send).toBe(false);
+      // reducing still passes, and so does moving a stop closer
+      expect(decide(book, marketSell(60_000, 1, { reduceOnly: true }))).toEqual({ kind: 'allow', why: 'reducing' });
+      expect(decideStopEdit(book, LONG, { orderId: 'stop', fromPrice: 59_900, toPrice: 59_950 }, 'refuse')).toEqual({
+        kind: 'allow',
+      });
+    }
   });
 
   it('refuses a stop edit to an unreadable price', () => {
     for (const price of [NaN, Infinity, 0, -1]) {
-      expect(decideStopEdit(workedExamples.linearAddMore(), LONG, 'stop', price, 'snap')).toEqual({
+      expect(editStop(workedExamples.linearAddMore(), LONG, 'stop', price, 'snap')).toEqual({
         kind: 'refuse',
         reason: 'noPrice',
         maxLossPrice: null,
         message: 'Stop not moved: the new stop price cannot be read.',
       });
     }
+    expect(
+      decideStopEdit(
+        workedExamples.linearAddMore(),
+        LONG,
+        { orderId: 'stop', fromPrice: NaN, toPrice: 58_000 },
+        'snap',
+      ),
+    ).toEqual({
+      kind: 'refuse',
+      reason: 'noPrice',
+      maxLossPrice: null,
+      message: "Stop not moved: the stop's current price cannot be read.",
+    });
   });
 });
 
@@ -848,10 +1045,10 @@ describe('the solve and the stop-edit cap', () => {
       orders: [stopOrder(SHORT, 60_100, 0, { id: 'stop' })],
     });
     // 61,010 loses $1,010; the old exit's BTC cap would have let it through
-    expect(decideStopEdit(book, SHORT, 'stop', 61_010, 'refuse')).toMatchObject({
+    expect(editStop(book, SHORT, 'stop', 61_010, 'refuse')).toMatchObject({
       kind: 'refuse',
       reason: 'exceedsMaxLoss',
     });
-    expect(decideStopEdit(book, SHORT, 'stop', 60_900, 'refuse')).toEqual({ kind: 'allow' });
+    expect(editStop(book, SHORT, 'stop', 60_900, 'refuse')).toEqual({ kind: 'allow' });
   });
 });
