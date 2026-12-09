@@ -30,6 +30,8 @@ const sources: ControlledEngine[] = [];
 let trapStartup = false;
 let refuseStartup = false;
 let routeRefusedStartup = false;
+/** Runs once inside the next engine's native start, while its worker is still recovering. */
+let duringStart: (() => void) | undefined;
 /** Engines built next link the Rust algos; their `exec` is held, never answered. */
 let algosBuild = false;
 class ControlledEngine implements WasmEngineLike {
@@ -89,6 +91,9 @@ class ControlledEngine implements WasmEngineLike {
   };
   capabilities = () => engineCapabilities(this.venue);
   start = () => {
+    const hook = duringStart;
+    duringStart = undefined;
+    hook?.();
     if (trapStartup) throw new WebAssembly.RuntimeError('startup panic');
     this.started = true;
     if (routeRefusedStartup) {
@@ -262,6 +267,7 @@ beforeEach(() => {
   routeRefusedStartup = false;
   algosBuild = false;
   sources.length = 0;
+  duringStart = undefined;
   vi.spyOn(virtualClock, 'start').mockResolvedValue();
   setMainAcceptsFrames(true);
   setRustEngineTransport(() => transport);
@@ -453,6 +459,14 @@ describe('Rust worker engine ownership', () => {
       data: { optionInterest: { viewId: 'chain-c', symbols: ['BTC-25DEC26-110000-C-USDT'] } },
     });
     worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    // And one opened while the replacement engine starts, before recovery ends.
+    duringStart = () => {
+      worker.handlePayload({
+        op: 'ui:state',
+        data: { optionInterest: { viewId: 'chain-d', symbols: ['BTC-25DEC26-120000-C-USDT'] } },
+      });
+      worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    };
     const boundary = messages.length;
     oldStore.apply(
       nativeFixture(
@@ -482,6 +496,7 @@ describe('Rust worker engine ownership', () => {
       ['chain-a', ['BTC-25DEC26-100000-C-USDT']],
       ['chain-b', ['BTC-25DEC26-90000-P-USDT']],
       ['chain-c', ['BTC-25DEC26-110000-C-USDT']],
+      ['chain-d', ['BTC-25DEC26-120000-C-USDT']],
     ]);
     expect(messages.slice(boundary).some((m) => m.data === 'stale generation')).toBe(false);
     expect(messages.slice(boundary).some((m) => m.op === 'frame' && m.data.byteLength === 1)).toBe(false);

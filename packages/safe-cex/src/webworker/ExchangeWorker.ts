@@ -150,7 +150,8 @@ export class ExchangeWorker {
   /**
    * Every open chain view's option window from `ui:state` (TEAL-429). Each message names
    * one view, so replaying only the latest `ui:state` would drop the others: every new
-   * exchange (engine recovery, start-timeout retry) registers them all again.
+   * exchange (engine recovery, start-timeout retry) registers them all again, at
+   * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
   private _latestUiState: StoreWorkerPayload | null = null;
@@ -407,8 +408,7 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
-      if (this._exchange instanceof RustEngineExchange)
-        for (const [viewId, symbols] of this._optionInterest) this._exchange.setOptionInterest(viewId, symbols);
+      this._replayOptionInterest();
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
 
@@ -937,6 +937,11 @@ export class ExchangeWorker {
     }, 500);
   }
 
+  private _replayOptionInterest() {
+    if (!(this._exchange instanceof RustEngineExchange)) return;
+    for (const [viewId, symbols] of this._optionInterest) this._exchange.setOptionInterest(viewId, symbols);
+  }
+
   private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
     const interest = data?.optionInterest;
     if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
@@ -1022,6 +1027,8 @@ export class ExchangeWorker {
       return;
     }
     this._recovering = false;
+    // Views opened while the replacement started were recorded but never dispatched.
+    this._replayOptionInterest();
     if (this._latestUiState) this.handlePayload(this._latestUiState);
     for (const demand of this._publicDemand.values()) this.handlePayload(demand);
     if (this._stopped || this._exchange?.isDisposed) return;
