@@ -80,7 +80,11 @@ export type EnforcedRiskRefusal =
   | 'positionsNotLoaded'
   | 'noPrice';
 
-/** Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked. */
+/**
+ * Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked.
+ * `availableSize` is the whole opening part: a capped multi-leg order scales each leg by
+ * `availableSize / openingSize`, then re-rounds and re-checks.
+ */
 export type EnforcedRiskDecision =
   | { readonly kind: 'allow'; readonly why: 'reducing' | 'modeOff' | 'exempt' | 'notEnforcedMarket' }
   | {
@@ -132,7 +136,6 @@ const EPSILON = 1e-9;
 
 const sideOfOrder = (side: OrderSide) => (side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short);
 const entrySideOf = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell);
-const otherSide = (side: PositionSide) => (side === PositionSide.Long ? PositionSide.Short : PositionSide.Long);
 const sumSizes = (legs: readonly EnforcedRiskLeg[]) => legs.reduce((total, leg) => total + leg.nativeSize, 0);
 const isHedged = (positions: readonly Position[]) => positions.some((p) => p.positionMode === PositionMode.Hedged);
 const validPrice = (price: number | undefined): price is number =>
@@ -619,6 +622,10 @@ export const readEnforcedRiskBudget = (
   };
 };
 
+/** Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). */
+const stoppedLoss = (model: TradeModel) =>
+  Number.isFinite(model.committedLoss) ? model.committedLoss : model.slices.reduce((total, s) => total + s.loss, 0);
+
 /**
  * The farthest trigger for `stopOrderId` that keeps committed loss within the max loss
  * (§5.6, row 19): a bisection over the forward function, rounded toward the market to the
@@ -634,7 +641,7 @@ export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, sto
   const isLong = side === PositionSide.Long;
   const fitsAt = (price: number) => {
     const model = modelTrade(book, side, policy, position, { stopPriceOverride: { orderId: stopOrderId, price } });
-    return Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+    return stoppedLoss(model) <= model.maxLoss + EPSILON;
   };
   let near = isLong ? reference - tick : reference + tick;
   let far = isLong ? tick : reference * 100;
@@ -672,13 +679,16 @@ export const decideStopEdit = (
   if (!book.positionsLoaded || !validPrice(book.referencePrice)) return { kind: 'allow' };
   const position = sidePosition(book, side);
   if (position === null) return { kind: 'allow' };
+  // A long's stop at or above the market closes the trade: it can only cut risk.
+  const reference = book.referencePrice;
+  if (side === PositionSide.Long ? newPrice >= reference : newPrice <= reference) return { kind: 'allow' };
   const before = modelTrade(book, side, policy, position);
   const after = modelTrade(book, side, policy, position, {
     stopPriceOverride: { orderId: stopOrderId, price: newPrice },
   });
-  const ceiling = Math.max(before.maxLoss, before.committedLoss);
-  if (after.committedLoss <= ceiling + EPSILON) return { kind: 'allow' };
-  if (before.committedLoss > before.maxLoss + EPSILON) {
+  const beforeLoss = stoppedLoss(before);
+  if (stoppedLoss(after) <= Math.max(before.maxLoss, beforeLoss) + EPSILON) return { kind: 'allow' };
+  if (beforeLoss > before.maxLoss + EPSILON) {
     return { kind: 'refuse', reason: 'overRisked', maxLossPrice: null };
   }
   const maxLossPrice = maxLossStopPrice(book, side, stopOrderId);

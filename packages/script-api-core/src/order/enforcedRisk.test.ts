@@ -96,7 +96,10 @@ describe('worked examples (§4.6)', () => {
     expect(readEnforcedRiskBudget(filled(0.2635), LONG)?.committedLoss).toBeCloseTo(atStop, 7);
     expect(readEnforcedRiskBudget(filled(0.25), LONG)?.committedLoss).toBeCloseTo(atStop, 7);
     // native evidence that disagrees with the notional is unknown: refuse rather than guess
-    expect(decide(filled(0.2635, 15_000), marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
+    expect(decide(filled(0.2635, 15_000), marketBuy(60_000, 1))).toMatchObject({
+      kind: 'refuse',
+      reason: 'unknownSize',
+    });
   });
 
   it('C: a fixed $300 on a coin-margined market converts at the buffered stop', () => {
@@ -318,6 +321,24 @@ describe('R1 and R5: over-risked', () => {
     expect(decideStopEdit(workedExamples.linearAddMore(59_500), LONG, 'stop', 59_000, 'refuse')).toEqual({
       kind: 'allow',
     });
+  });
+
+  it('a stop moved to the far side of the market closes the trade, so it always passes', () => {
+    expect(decideStopEdit(overRiskedBook(), LONG, 'stop', 60_500, 'refuse')).toEqual({ kind: 'allow' });
+  });
+
+  it('partially stopped: a stop edit is held to R5 on the stopped part', () => {
+    const half = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.2, 60_000)],
+      orders: [stopOrder(LONG, 59_500, 0.1, { id: 'half' })],
+    });
+    // stopped part: 0.1 × (60,000 − 59,470.25) + fee ≈ 55.95, within the $100 max
+    expect(decideStopEdit(half, LONG, 'stop-unknown', 59_000, 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(half, LONG, 'half', 59_200, 'refuse')).toEqual({ kind: 'allow' });
+    const snapped = decideStopEdit(half, LONG, 'half', 58_000, 'snap');
+    expect(snapped.kind).toBe('snap');
+    // 6,000 − 0.09995 S′ = 100 with S′ = 0.9995 S  →  S ≈ 59,059.0, rounded toward the market
+    expect(snapped).toEqual({ kind: 'snap', price: 59_059.1 });
   });
 
   it('a stop being cancelled no longer protects the trade', () => {

@@ -374,10 +374,7 @@ const processOrdersRiskForPositions = (
 
     // Process orders in loss direction
     totalRealizedPnl = 0;
-    for (const step of walkLossDirection(
-      { size: Math.abs(position.contracts), entryPrice },
-      ordersInLossDirection,
-    )) {
+    for (const step of walkLossDirection({ size: Math.abs(position.contracts), entryPrice }, ordersInLossDirection)) {
       const { order, entryBefore, sizeBefore, realized, sizeAfter } = step;
       const distance = Math.abs(order.price - entryBefore);
       const mult =
