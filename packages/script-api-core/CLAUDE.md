@@ -49,16 +49,32 @@ before editing:
 - **Reducing parts return before any size check** (R3). `classifyExposure`
   runs first; a reduce-only order or close path never reaches the forward
   function.
-- **One-way closing credit is given once, and only to a market order** (round
-  10, NX doc review F1). A plain opposite-side market order closes up to the
-  position less what orders already working on its side may close first: its
-  plain rows, every reservation on it (in-flight reduce-only closes included,
-  `closeOnly`) and heard fills the position does not hold yet. The rest opens
-  and is gated. A plain limit or trigger order earns no credit at all, as a
-  resting entry earns none: the position's own stop, a reduce-only close or a
-  take profit may close it before the order fills, which would then open
-  ungated. An unreadable working size refuses (`unknownSize`). Hedge mode is
-  unchanged: an order on its leg's closing side cannot open the other leg.
+- **One-way closing credit goes only to a market order, once, and is sent
+  reduce-only** (round 10 F1, round 11). A plain opposite-side market order
+  closes up to the position less what orders already working on its side may
+  close first: its plain rows, every reservation on it (in-flight reduce-only
+  closes included, `closeOnly`) and heard fills the position does not hold
+  yet. That credited part goes out reduce-only, so nothing that closes the
+  position first (its stop or take profit firing, a reduce-only close, a
+  resting reduce-only order) can make it open. The rest opens and is gated as
+  if from flat; sent plain, it is the only part that can open, and if it
+  executes first while the position is still open it only reduces it. So
+  `enforceOpeningRisk` returns `sends`: a closer wholly within its credit is
+  one reduce-only order, a flip is a reduce-only close plus a plain order for
+  the admitted opening part, and either may execute first. The credit needs
+  `EnforcedRiskBook.reduceOnlyMarket` (required): where the venue takes no
+  reduce-only market order, a plain closer gets no credit and is gated as an
+  opening (refused with a message that closing the position goes through).
+  From safe-cex's builders (`sdk-rs/venues/*/src/trading.rs`) that is TxFlow,
+  Coinbase Advanced Trade/CFM futures (reduce-only is emulated locally, never
+  sent) and Polymarket; Bitrue's OPEN/CLOSE flag cannot be shown to be strict
+  reduce-only, so hosts should treat it as none until it is measured. Every
+  other perp venue sends reduce-only on one-way market orders. A plain limit or
+  trigger order earns no credit at all, as a resting entry earns none. An
+  unreadable working size refuses (`unknownSize`); an unsized close in flight
+  takes the whole position's credit. A split within float noise of the order
+  is snapped, so a 1e-17 part never reads as a flip. Hedge mode is unchanged:
+  an order on its leg's closing side cannot open the other leg.
 - **Slices are priced lot by lot, never against an averaged entry.** The walk
   is safe-cex `walkLossDirection`, shared with the chart; its arithmetic
   average is right for the chart's linear numbers and wrong on inverse, so the
@@ -140,23 +156,31 @@ before editing:
   (`noPrice`); the reducing part itself still always goes through in cap mode
   (R3). Accepted limitation: one-way: resting entries never earn closing
   credit, so an entry that would in fact close can cap or refuse an opening.
-- **Flat, each entry prices at its own bracket** (round 10, NX doc review F2).
-  While flat every opening order carries the planned stop of its moment as an
-  attached stop, and moving the planned stop moves none of them. So a working
-  entry or reservation prices at the farther of its bracket and today's
-  planned stop: tightening frees nothing an older entry's bracket still uses,
-  and loosening counts at once (over-risked, never snapped). The bracket is
-  the row's `stopLoss`, else its reservation's `bracketStop` (reserve with the
-  stop sent, `PlaceOrderOpts.stopLoss`; `withReservations` gives a row its
-  send's through `bracketStopOf`). An entry with neither (placed before a
-  reload or elsewhere, on a venue whose rows do not report the attached stop)
-  prices no nearer than the farthest stop the side is known to have held: the
-  planned stop, every bracket in the book, and `farthestPlannedStops`, which
-  the host keeps durable beside the planned stop (fold each new planned stop
-  in while the side has a working opening order; reset it to the planned stop
-  when the side has none). That fails closed: it can only overprice an entry
-  whose real bracket was nearer. Once a position is open its brackets are
-  venue stop rows and the walk prices them.
+- **Flat, each entry prices at its own bracket** (round 10 F2, round 11).
+  While flat an opening order is sent with its own attached stop
+  (`attachedStop`, a script's `PlaceOrderOpts.stopLoss`) or, without one, the
+  planned stop of its moment: the outcome names it as the opening part's
+  `bracketStop`, which the host sends attached. Moving the planned stop moves
+  none of them, so a working entry or reservation prices at the farther of
+  its bracket and today's planned stop: tightening frees nothing an older
+  entry's bracket still uses, and loosening counts at once (over-risked,
+  never snapped). The bracket is the row's `stopLoss`, else its reservation's
+  `bracketStop` (`withReservations` gives a row its send's through
+  `bracketStopOf`). An entry with neither (placed before a reload or
+  elsewhere, on a venue whose rows do not report the attached stop) prices no
+  nearer than the farthest bracket the side is known to have held: the
+  planned stop, every bracket in the book, and `farthestBrackets` (required).
+  The host keeps that record durable beside the planned stop: it folds in
+  each planned stop while the side has a working opening order and every
+  `bracketStop` an outcome names, and resets it to the planned stop only on a
+  loaded book whose side has no working opening order, counting `Creating`
+  placeholders and reservations (a reset between a reload and its orders
+  loading drops the record). That fails closed: it can only overprice an
+  entry whose real bracket was nearer. With the side's value missing or
+  unreadable, such an entry refuses every opening on the side
+  (`unknownBracket`) and the budget reads null; reducing orders still pass.
+  Once a position is open its brackets are venue stop rows and the walk
+  prices them.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a
@@ -171,21 +195,25 @@ before editing:
 - **Every admitted opening send reserves** (design §4.4): market, limit,
   conditional, each scaled leg, chase and TWAP. `reserveSend` must run in the
   same synchronous step as the `enforceOpeningRisk` that admitted it, with no
-  await between. The outcome's `reserve` says how: `'send'` for every
-  governed send that is not reduce-only, a close path or a hedge-mode order on
-  the leg it closes, a one-way closer's reducing part included (until the
-  position holds its fills it is a pending close); `'close'` (with
-  `closeOnly: true`) for a one-way reduce-only order or close path that
-  executes at once (no trigger, market or marketable), which the walk never
-  prices but which takes closing credit until its evidence releases it; absent,
-  nothing. A `closeOnly` send without a venue id is released only when no
-  reduce-only order is open on its side at all, so with a stop working it
-  waits for the trader's Clear. A reservation holds side, `leg` (`net` one-way, its own
+  await between, once per part in the outcome's `sends` (each part its own
+  order: `nativeSize`, `reduceOnly`, `reserve?`, `bracketStop?`; a multi-leg
+  candidate scales each part's legs by its share). A part's `reserve` says how:
+  `'send'` for every governed opening part, with its `bracketStop`;
+  `'close'` (with `closeOnly: true`) for a one-way reduce-only part or close
+  path that executes at once (no trigger, market or marketable), a credited
+  closing part included, which the walk never prices but which takes closing
+  credit until its evidence releases it; absent, nothing. A `closeOnly`
+  reservation never throws `hedgeCloser`, so a host that misreads the
+  position mode never blocks a close. An unsized one (`nativeSize` 0 or
+  unreadable, a close with no quantity) takes the whole position's credit and
+  is released only by rule 1, 4 or 5, never by absorbing a fill. A `closeOnly`
+  send without a venue id is released only when no reduce-only order is open
+  on its side at all, so with a stop working it waits for the trader's Clear. A reservation holds side, `leg` (`net` one-way, its own
   side's leg in hedge mode), native size, the assumed fill and a conditional's
   `trigger`, so the walk re-prices it at the current stops. The gate reads
   `withReservations(book, state, account, symbol)`. Only openings reserve: a
-  hedge-mode send that closes its leg (a sell on `long`, a buy on `short`,
-  reduce-only or not, Binance's hedge closers included) throws
+  hedge-mode opening send that closes its leg (a sell on `long`, a buy on
+  `short`, Binance's non-reduce-only hedge closers included) throws
   `EnforcedRiskReservationError` with code `hedgeCloser`; a duplicate id throws
   `alreadyReserved`.
 - **Ids are typed.** `venueOrderIds` holds only ids the venue returns as an
@@ -244,10 +272,16 @@ before editing:
   and always goes through. It holds the order's new worst case: what it filled since reserved
   (the most of the row's filled and the heard fills) plus the new remaining.
   Each amend is a layer (`pendingAmends`, with `settled` the terms before
-  them); while any is pending every layer counts on its own, less a row that
-  shows its price and trigger. Rows are never replaced: a row at other terms
-  (the old ones during the amend, or on a cancel-and-replace venue the
-  replacement not yet shown) counts at its own. Settle under the `amendId`:
+  them); while any is pending every layer counts on its own, less a row only
+  where the row shows that layer's price and trigger. That holds for the
+  settled layer too (round 11, review B B1): a row at the amend's terms, an
+  optimistic `Updating` one or a venue frame alike, covers only the amend, and
+  the old terms the venue may still hold count until the amend is answered.
+  `reserveAmend`'s size uses the same basis as the reservation: once a resting
+  reservation's earlier fills are confirmed, the row's whole filled counts
+  (review B B2). Rows are never replaced: a row at other terms (the old ones
+  during the amend, or on a cancel-and-replace venue the replacement not yet
+  shown) counts at its own. Settle under the `amendId`:
   `releaseNotSent` reverts that amend alone, back to the terms under it, so
   a refused amend ("already filled") keeps what the order may have filled
   unheard; `acknowledgeSend` settles it and older ones, at its own size when
@@ -258,8 +292,14 @@ before editing:
   order has rested at since reserved (`priorFill` keeps the worst once an
   amend settles). A filled lot there is walked as filled at once, buffered if
   any of those terms was a market fill. Heard fills count at their own price.
-  Once the row shows the new terms and the fills are heard, a drag toward the
-  stop frees its budget.
+  A stale row's remaining can hold such lots too (round 11, review B's
+  residual), so a row whose order has rested at worse terms than it shows
+  (`priorFill`, or a layer) is priced at the worst of them through
+  `worstFillOf` until evidence proves otherwise: a venue read issued no
+  earlier than the reservation's `readAfter`, with no amend pending and the
+  leg's position, drops `priorFill`, since those lots executed before the
+  answer and its positions hold them. Only then does a drag toward the stop
+  free its budget.
 - **Resting orders nobody reserved.** `reserveRestingEntries(state, book,
 account, symbol, { at, hedged })` reserves each working opening row no
   reservation holds (placed with the mode off, before a reload, or from
@@ -295,10 +335,14 @@ account, symbol, { at, hedged })` reserves each working opening row no
   gate's book covers what the venue may still put on the trade on each side:
   in size after every step, and in committed loss at a random quarter of them
   (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat).
-  Two smaller properties put the gate in the loop: concurrent one-way closers
-  (4,000 runs) never let the venue open more than the gate admitted, and
-  planned-stop moves between entries (3,000 runs) never take the entries'
-  loss at their own brackets past the max loss.
+  Two smaller properties put the gate in the loop. Concurrent one-way closers
+  (4,000 runs), each part of each outcome its own venue order, raced by the
+  position's stop and take profit firing and by reduce-only and unsized
+  closes, executed in any order, never let the venue open more than the gate
+  admitted or past the max loss at its bracket. Planned-stop moves between
+  entries sent with their own brackets, farther or nearer than the planned
+  stop and folded into the record (3,000 runs), never take the entries' loss
+  at their own brackets past the max loss.
 - **Premises the host must keep** (accepted v1 limits). These are not
   sufficient alone; they hold only together with the journal and blinding
   rules above. A fill of an order no reservation holds reaches `recordFill`
@@ -306,7 +350,7 @@ account, symbol, { at, hedged })` reserves each working opening row no
   execution of an order from before a gate reserved it (a resting
   reservation's confirmation sets what it keeps from the fills heard by then:
   one heard only later would be credited as a fill since reservation);
-  `farthestPlannedStops` is kept as above; `readAfter` is past the venue's
+  `farthestBrackets` is kept as above; `readAfter` is past the venue's
   signing window, so nothing still in flight (send or amend) lands after a
   read that released it; the venue applies an order's amends in the order
   sent; the store position never falls back to an older frame; every gate,
@@ -317,13 +361,14 @@ account, symbol, { at, hedged })` reserves each working opening row no
   move, and the send then double-counts until rule 4 or 5 releases it. A
   timed-out amend that never applied keeps its row counting beside the
   reservation until the order leaves or the trader clears it. During an
-  amend a row at the old terms counts beside every layer, a brief double
-  count bounded by the amend's size. The gate's walk reads sizes under an
-  absolute 1e-9 as flat; native lots on listed venues are far larger. The gate
-  knows only what it has heard: a market closer is credited at its gate, so a
-  close that reaches the venue first in the same round trip (the position's
-  own stop firing, a reduce-only close sent at that moment) makes it open, and
-  an execution not yet heard is not yet counted.
+  amend the row counts beside every layer it does not show, a brief double
+  count bounded by the amend's size, and a row whose order rested at worse
+  terms prices at them until a read: both cost availability, not safety. The
+  gate's walk reads sizes under an absolute 1e-9 as flat; native lots on
+  listed venues are far larger. Two client-side limits remain (lead-accepted,
+  round 11): an add that rides a stop which has already fired unheard (the
+  add opens a position whose stop is gone), and closers sent from other tabs
+  or devices (this gate never sees their credit).
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
