@@ -35,6 +35,31 @@ SL each covered the other half (AGT-44).
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 
+**Enforced risk mode's policy is here** (TEAL-452,
+`docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
+`enforcedRisk.ts` (classify, the forward function, the gate decision, the
+budget, the stop-edit rule and the max-loss bisection), `enforcedRiskSettings.ts`
+(the stored types and defaults, here because mobile's `settings.atoms.ts` is a
+permanent fork), `enforcedRiskReservations.ts` (Unknown sends stay reserved
+until seen or dismissed, never on a timer: TEAL-43) and `riskCurrency.ts` (the
+pure half of web's `riskSizing.ts`). Hosts resolve inputs through the order's
+captured account binding; nothing here reads a store. Three rules worth
+knowing before editing:
+
+- **Reducing parts return before any size check** (R3). `classifyExposure`
+  runs first; a reduce-only order or close path never reaches the forward
+  function.
+- **Slices are priced lot by lot, never against an averaged entry.** The walk
+  is safe-cex `walkLossDirection`, shared with the chart; its arithmetic
+  average is right for the chart's linear numbers and wrong on inverse, so the
+  gate closes FIFO lots through `pnlInRiskCurrency` (total PnL is independent
+  of the pairing).
+- **The solve is a convenience; the forward function admits.** Every cost is
+  linear in size, so one evaluation gives the exact per-unit cost; the floored
+  size is then re-verified. `enforcedRisk.fixtures.ts` is not a test file on
+  purpose: mobile's sync ships it, and mobile runs `enforcedRisk.test.ts`
+  against its synced copy.
+
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
 (`script-api-core` -> `oems-core` -> `script-api-core`), which turbo fails the
