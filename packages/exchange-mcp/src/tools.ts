@@ -225,7 +225,7 @@ export const tools: Tool[] = [
   tool({
     name: 'get_option_chain',
     description:
-      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. null means the venue did not publish a value; it is never zero. convention and units say how the greeks are scaled: bsQuote is Black-Scholes in the quote currency, paPremium is price-adjusted in the premium coin, unmeasured is unknown. Never add greeks of different conventions. Filter by expiry or a strike range: one underlying can have hundreds of options.',
+      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. In the IV, size, price-band, underlying, forward and greek fields, null means the venue did not publish a value; it is never zero. A bid or ask of 0 is no quote and reads null; mark is the ordinary ticker mark, which a venue may report as 0 when it publishes none. convention and units say how the greeks are scaled: bsQuote is Black-Scholes in the quote currency, paPremium is price-adjusted in the premium coin, unmeasured is unknown. Never add greeks of different conventions. Filter by expiry or a strike range: one underlying can have hundreds of options.',
     method: 'fetchOptionChain',
     requiresOptions: true,
     input: {
