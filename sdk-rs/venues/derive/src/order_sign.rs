@@ -30,6 +30,12 @@ pub struct OrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub referral_code: &'static str,
+    /// `private/replace` only: the open order this one replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_id_to_cancel: Option<String>,
+    /// `private/replace` only: refuse unless the old order has filled exactly this much.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_filled_amount: Option<String>,
 }
 
 /// What the signature commits to besides the body fields.
@@ -58,6 +64,7 @@ pub struct Order {
     signer: String,
     url: String,
     host: String,
+    path: String,
     params: OrderParams,
     data: TradeData,
     owner: [u8; 20],
@@ -79,11 +86,11 @@ impl Order {
         let address = identity.verified_signing_address()?;
         let signer = ethereum::get_address(&format!("0x{}", hex(&address)))
             .map_err(|_| SignError::InvalidRequest)?;
-        let host = url
+        let (host, path) = url
             .strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next())
-            .ok_or(SignError::InvalidRequest)?
-            .to_owned();
+            .and_then(|rest| rest.find('/').map(|slash| rest.split_at(slash)))
+            .map(|(host, path)| (host.to_owned(), path.to_owned()))
+            .ok_or(SignError::InvalidRequest)?;
         let parse = |value: &str| E18::parse(value).map_err(|_| SignError::InvalidRequest);
         let data = TradeData {
             asset: parse_address(&terms.asset).map_err(|_| SignError::InvalidRequest)?,
@@ -103,6 +110,7 @@ impl Order {
             signer,
             url,
             host,
+            path,
             params,
             data,
             owner,
@@ -180,7 +188,7 @@ impl SignStep for Order {
                 venue: "derive".into(),
                 method: "POST".into(),
                 host: self.host.clone(),
-                path: "/v3/private/order".into(),
+                path: self.path.clone(),
             },
             operations: vec![
                 Operation::PublicAddress {

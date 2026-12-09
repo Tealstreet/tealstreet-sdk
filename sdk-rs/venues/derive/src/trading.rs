@@ -50,6 +50,7 @@ struct Step {
 }
 
 enum Call {
+    /// `private/order`, or `private/replace` when the params name an order to cancel.
     Order {
         params: Box<OrderParams>,
         asset: String,
@@ -67,6 +68,8 @@ enum Call {
 
 enum Effect {
     Place,
+    /// The open order a replace cancels.
+    Amend(String),
     Cancel(String),
     CancelSymbol,
 }
@@ -155,6 +158,16 @@ impl Derive {
                     .ok_or_else(|| "Unknown Derive market".to_owned());
                 (command, step)
             }
+            Command::AmendOrder {
+                command,
+                id,
+                price,
+                amount,
+            } => (
+                command,
+                self.amend_step(cx, &id, price, amount)
+                    .map(|step| VecDeque::from([step])),
+            ),
             _ => return,
         };
         if self.options.public_data_only || self.account.subaccount.is_none() {
@@ -310,6 +323,8 @@ impl Derive {
                         reduce_only: reduce_only.then_some(true),
                         label: opts.client_order_id.clone(),
                         referral_code: crate::REFERRAL_CODE,
+                        order_id_to_cancel: None,
+                        expected_filled_amount: None,
                     }),
                     asset: identity.base_asset_address.clone(),
                     sub_id: identity.base_asset_sub_id.clone(),
@@ -326,6 +341,80 @@ impl Derive {
             return Err("Derive order batch is empty".into());
         }
         Ok(steps)
+    }
+
+    /// A resting limit order moved by `private/replace`: a new order for the size
+    /// still open, cancelling the old one only if it has not filled further.
+    fn amend_step(
+        &self,
+        cx: &Cx<'_, Pending>,
+        id: &str,
+        price: Option<f64>,
+        amount: Option<f64>,
+    ) -> Result<Step, String> {
+        let subaccount = self
+            .account
+            .subaccount
+            .ok_or("Derive trading requires a loaded private subaccount")?;
+        let order = cx
+            .store
+            .order(id)
+            .ok_or("Derive amend requires a known open order")?;
+        if order.status != OrderStatus::Open || order.kind != OrderType::Limit {
+            return Err("Derive amends only open limit orders".into());
+        }
+        let market = cx
+            .store
+            .market(&order.symbol)
+            .ok_or("Unknown Derive market")?;
+        let identity = self
+            .signing
+            .get(&market.id)
+            .ok_or("Derive market signing data is missing")?;
+        let price = price.unwrap_or(order.price);
+        checked(price, market.precision.price)?;
+        let total = amount.unwrap_or(order.amount);
+        let open = safe_cex_engine::num::adjust(total - order.filled, market.precision.amount);
+        if open.is_nan() || open <= 0. || open < market.limits.amount.min {
+            return Err("Derive amend leaves less than the market's minimum open".into());
+        }
+        checked(open, market.precision.amount)?;
+        let time_in_force = match order.time_in_force {
+            Some(TimeInForce::PostOnly) => "post_only",
+            _ => "gtc",
+        };
+        let index = cx.store.ticker(&order.symbol).map_or(0., |t| t.index);
+        Ok(Step {
+            call: Call::Order {
+                params: Box::new(OrderParams {
+                    instrument_name: market.id.clone(),
+                    subaccount_id: subaccount,
+                    direction: if order.side == OrderSide::Buy {
+                        "buy"
+                    } else {
+                        "sell"
+                    },
+                    order_type: "limit",
+                    time_in_force: Some(time_in_force),
+                    amount: decimal(open)?,
+                    limit_price: decimal(price)?,
+                    max_fee: max_fee(identity, price, index, open)?,
+                    reduce_only: None,
+                    label: order.client_order_id.clone(),
+                    referral_code: crate::REFERRAL_CODE,
+                    order_id_to_cancel: Some(id.to_owned()),
+                    expected_filled_amount: Some(if order.filled > 0. {
+                        decimal(order.filled)?
+                    } else {
+                        "0".into()
+                    }),
+                }),
+                asset: identity.base_asset_address.clone(),
+                sub_id: identity.base_asset_sub_id.clone(),
+                lifetime_sec: RESTING_LIFETIME_SEC,
+            },
+            effect: Effect::Amend(id.to_owned()),
+        })
     }
 
     fn cancel_steps(
@@ -444,7 +533,12 @@ impl Derive {
                 let (_, identity, claim) = slots
                     .select_with_nonce(CredentialRole::Mutation, &safe_cex_engine::nonce::DERIVE)
                     .map_err(|e| e.sign_error().venue_error())?;
-                let url = format!("{rest}/private/order");
+                let method = if params.order_id_to_cancel.is_some() {
+                    "replace"
+                } else {
+                    "order"
+                };
+                let url = format!("{rest}/private/{method}");
                 if let Some(job) = &self.trading.active {
                     cx.command_progress(
                         job.command,
@@ -650,6 +744,7 @@ impl Derive {
                 return;
             }
         };
+        let mut partial = None;
         let order_ids = match &request.effect {
             Effect::Place => match serde_json::from_str::<OrderResult>(result) {
                 Ok(placed) => {
@@ -664,6 +759,45 @@ impl Derive {
                 }
                 Err(_) => {
                     let error = unknown("Derive order reply has no order id");
+                    let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.request_snapshot(cx);
+                    self.finish_trade(cx, Err(error));
+                    return;
+                }
+            },
+            Effect::Amend(old) => match serde_json::from_str::<ReplaceResult>(result) {
+                Ok(replaced) => {
+                    cx.store.remove_orders(&[old.as_str()]);
+                    match (replaced.order, replaced.create_order_error) {
+                        (Some(placed), _) => {
+                            let id = placed.order_id.clone();
+                            if let Some(order) = self.order_row(cx, &placed) {
+                                match order.status {
+                                    OrderStatus::Open => cx.store.upsert_order(order),
+                                    _ => cx.store.remove_orders(&[order.id.as_str()]),
+                                }
+                            }
+                            vec![id]
+                        }
+                        (None, Some(refused)) => {
+                            // The old order is gone; the command must not read as untouched.
+                            partial = Some(VenueError::new(format!(
+                                "Derive cancelled order {old} but refused its replacement ({}): {}",
+                                refused.code, refused.message
+                            )));
+                            vec![]
+                        }
+                        (None, None) => {
+                            let error = unknown("Derive replace reply has no new order");
+                            let _ = cx.http_write_unproven(&request.context, &error.message);
+                            self.request_snapshot(cx);
+                            self.finish_trade(cx, Err(error));
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let error = unknown("Derive replace reply is not readable");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
                     self.request_snapshot(cx);
                     self.finish_trade(cx, Err(error));
@@ -694,6 +828,10 @@ impl Derive {
         };
         job.effective = true;
         job.ids.extend(order_ids);
+        if let Some(error) = partial {
+            self.finish_trade(cx, Err(error));
+            return;
+        }
         if job.steps.is_empty() {
             let (Some(plan), Some(slot)) = (&job.custody.plan, &job.custody.slot) else {
                 self.finish_trade(cx, Err(unknown("Derive trade plan is missing")));
@@ -829,7 +967,7 @@ impl Request {
         safe_cex_engine::request_context::Error,
     > {
         let identity: Vec<(Option<String>, Option<String>)> = match &self.effect {
-            Effect::Cancel(id) => vec![(Some(id.clone()), None)],
+            Effect::Cancel(id) | Effect::Amend(id) => vec![(Some(id.clone()), None)],
             _ => vec![],
         };
         safe_cex_engine::request_context::ReconciliationData::new(
@@ -842,6 +980,14 @@ impl Request {
 #[derive(Deserialize)]
 struct OrderResult {
     order: crate::account::WireOrder,
+}
+
+#[derive(Deserialize)]
+struct ReplaceResult {
+    #[serde(default)]
+    order: Option<crate::account::WireOrder>,
+    #[serde(default)]
+    create_order_error: Option<ReplyError>,
 }
 
 #[derive(Deserialize)]

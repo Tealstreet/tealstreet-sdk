@@ -206,8 +206,16 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - Every write is followed by a subaccount snapshot.
 - **Cancel.** `private/cancel {order_id, subaccount_id, instrument_name}` and
   `private/cancel_by_instrument {subaccount_id, instrument_name}`.
-- **Not yet:** amend (`private/replace`), trigger orders, leverage, margin type and
-  position mode. These are refused as unsupported.
+- **Amend** (PR 5) is `private/replace` for a resting limit order:
+  - the new order is for the size still open (`amount − filled`), at the new price;
+  - it keeps the old order's post-only flag and label;
+  - `expected_filled_amount` is the current fill, so Derive refuses the replace if
+    the old order filled further in the meantime;
+  - the new `order_id` completes the command.
+  - A reply that cancelled the old order but carries `create_order_error` fails
+    the command with no outcome, because the old order is gone.
+- **Not yet:** trigger orders, leverage, margin type and position mode. These are
+  refused as unsupported.
 
 ## Attribution
 

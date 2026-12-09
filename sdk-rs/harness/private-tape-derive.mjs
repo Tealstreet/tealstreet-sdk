@@ -130,6 +130,17 @@ write(3000, 'private/order', signed(3000, {
 orders = [{ ...placed, time_in_force: 'post_only' }];
 snapshot({ effectiveAt: 3000 });
 
+// An amend replaces the open size, guarded by the fill so far; the venue issues a new id.
+command(3200, 'amendOrder', { id: 'o-7', price: 2910 });
+const moved = { ...order('o-9', 'ETH-PERP', 'buy', 2910, 0.5, 0, 'open', 'caller-7', 3200), time_in_force: 'post_only' };
+write(3200, 'private/replace', signed(3200, {
+  instrument_name: 'ETH-PERP', direction: 'buy', order_type: 'limit', time_in_force: 'post_only',
+  amount: '0.5', limit_price: '2910', max_fee: '1.82', label: 'caller-7',
+  order_id_to_cancel: 'o-7', expected_filled_amount: '0',
+}, RESTING), { cancelled_order: { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' }, order: moved, trades: [], create_order_error: null });
+orders = [moved];
+snapshot({ effectiveAt: 3200 });
+
 // A reduce-only market sell is bounded by minp and fills at once.
 command(3400, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'market', side: 'sell', amount: 0.25, reduceOnly: true }] });
 write(3400, 'private/order', signed(3400, {
@@ -140,8 +151,8 @@ positions = [positions[0], position('ETH-PERP', 0.25, 2900, 3000)];
 snapshot({ effectiveAt: 3400 });
 
 // Cancel by id names the instrument; cancel by symbol clears the rest.
-command(3800, 'cancelOrders', { ids: ['o-7'] });
-write(3800, 'private/cancel', { order_id: 'o-7', subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' },
+command(3800, 'cancelOrders', { ids: ['o-9'] });
+write(3800, 'private/cancel', { order_id: 'o-9', subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' },
   { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' });
 orders = [];
 snapshot({ effectiveAt: 3800 });

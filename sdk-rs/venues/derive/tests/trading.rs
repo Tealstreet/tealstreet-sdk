@@ -339,3 +339,69 @@ fn cancel_names_the_order_and_its_instrument() {
     h.answer(&request, 200, r#"{"result":0}"#);
     assert_eq!(h.done(13), Some("[]"));
 }
+
+#[test]
+fn amend_replaces_the_open_size_guarded_by_its_fill() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 7,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+            "timeInForce":"PostOnly","clientOrderId":"caller-7"
+        }))],
+    });
+    let request = h.take("/private/order");
+    h.answer(&request, 200, PLACED);
+    h.command(Command::AmendOrder {
+        command: 14,
+        id: "o-7".into(),
+        price: Some(2910.),
+        amount: None,
+    });
+    let request = h.take("/private/replace");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["order_id_to_cancel"], "o-7");
+    assert_eq!(body["expected_filled_amount"], "0");
+    assert_eq!(
+        (&body["limit_price"], &body["amount"]),
+        (&"2910".into(), &"0.5".into())
+    );
+    assert_eq!(body["time_in_force"], "post_only");
+    assert_eq!(body["label"], "caller-7");
+    assert!(body["signature"].as_str().unwrap().starts_with("0x"));
+    let replaced = PLACED
+        .replace(r#""order_id":"o-7""#, r#""order_id":"o-9""#)
+        .replace(r#""limit_price":"2900.5""#, r#""limit_price":"2910""#);
+    let new_order = &replaced
+        [replaced.find(r#"{"order_id""#).unwrap()..replaced.rfind(r#","trades""#).unwrap()];
+    let reply = format!(
+        r#"{{"result":{{"cancelled_order":{},"order":{new_order},"trades":[],"create_order_error":null}}}}"#,
+        PLACED[PLACED.find(r#"{"order_id""#).unwrap()..PLACED.rfind(r#","trades""#).unwrap()]
+            .replace(r#""order_status":"open""#, r#""order_status":"cancelled""#)
+    );
+    h.answer(&request, 200, &reply);
+    assert_eq!(h.done(14), Some(r#"["o-9"]"#));
+    assert!(h.e.store().order("o-7").is_none());
+    assert_eq!(h.e.store().order("o-9").unwrap().price, 2910.);
+
+    // A replace that cancels the old order but refuses the new one is not "nothing happened".
+    h.command(Command::AmendOrder {
+        command: 15,
+        id: "o-9".into(),
+        price: Some(2920.),
+        amount: None,
+    });
+    let request = h.take("/private/replace");
+    h.answer(
+        &request,
+        200,
+        &format!(
+            r#"{{"result":{{"cancelled_order":{},"order":null,"trades":null,"create_order_error":{{"code":11000,"message":"Insufficient funds"}}}}}}"#,
+            new_order.replace(r#""order_status":"open""#, r#""order_status":"cancelled""#)
+        ),
+    );
+    let error = h.failed(15).unwrap();
+    assert_eq!(error.outcome, None);
+    assert!(error.message.contains("refused its replacement"));
+    assert!(h.e.store().order("o-9").is_none());
+}

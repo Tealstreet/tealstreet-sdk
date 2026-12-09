@@ -266,7 +266,8 @@ export class DeriveExchange extends BaseExchange {
   placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
   cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
   cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
-  updateOrder = () => this.rejectPreflight(UNSUPPORTED);
+  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) =>
+    this.trading.updateOrder(opts);
   setLeverage = () => this.rejectPreflight(UNSUPPORTED);
   changeMarginType = () => this.rejectPreflight(UNSUPPORTED);
   changePositionMode = () => this.rejectPreflight(UNSUPPORTED);

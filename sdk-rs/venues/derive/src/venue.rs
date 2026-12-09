@@ -1243,7 +1243,8 @@ impl Venue for Derive {
             other @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithSymbols { .. }
-            | Command::CancelSymbolOrders { .. }) => self.trade_command(cx, other),
+            | Command::CancelSymbolOrders { .. }
+            | Command::AmendOrder { .. }) => self.trade_command(cx, other),
             other => {
                 if other.completion_id().is_some() {
                     let operation = if matches!(
