@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
@@ -31,6 +31,10 @@ pub struct AlgoStore {
     /// The venue's minimum order per market symbol, for limit and market orders:
     /// `limits.amount.min` alone mixes units on contract venues (OKX, BloFin, MEXC).
     pub order_minimums: HashMap<String, OrderMinimums>,
+    /// Symbols whose derivative terms name a call or a put (engine
+    /// `Store::is_option_market`). Empty without `product-semantics`, so a build
+    /// without it treats every market as a non-option.
+    pub option_symbols: HashSet<String>,
 }
 
 /// The private socket's health as the TS `store.socketHealth` reports it.
@@ -47,5 +51,10 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The symbol is an option market: nuke, chase and TWAP treat it differently.
+    pub fn is_option(&self, symbol: &str) -> bool {
+        self.option_symbols.contains(symbol)
     }
 }

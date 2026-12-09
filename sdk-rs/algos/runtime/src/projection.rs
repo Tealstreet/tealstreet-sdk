@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub coins: Option<Vec<CoinBalance>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
     pub order_minimums: Vec<OrderMinimums>,
+    /// The option markets' symbols, read from the engine's derivative products.
+    pub option_symbols: Vec<String>,
 }
 
 /// `minimum` is the venue's `order_minimum`, which can read venue state the
@@ -46,7 +48,29 @@ pub fn project(
         #[cfg(not(feature = "product-semantics"))]
         classifications: None,
         coins: store.coin_balances().map(<[_]>::to_vec),
+        option_symbols: option_symbols(store),
     }
+}
+
+/// One pass over the products, not `is_option_market` per market: an option
+/// venue lists thousands of markets and this runs on every engine read.
+#[cfg(feature = "product-semantics")]
+fn option_symbols(store: &safe_cex_engine::Store) -> Vec<String> {
+    use safe_cex_engine::model::ProductKind;
+    let markets = store.markets();
+    store
+        .derivative_products()
+        .unwrap_or_default()
+        .iter()
+        .filter(|product| matches!(product.kind, ProductKind::Call | ProductKind::Put))
+        .filter_map(|product| markets.get(product.market as usize))
+        .map(|market| market.symbol.clone())
+        .collect()
+}
+
+#[cfg(not(feature = "product-semantics"))]
+fn option_symbols(_: &safe_cex_engine::Store) -> Vec<String> {
+    Vec::new()
 }
 
 /// Applies one engine read to the algo store; returns what changed.
@@ -90,6 +114,7 @@ pub fn apply(
         .map(|market| (market.symbol.clone(), market))
         .collect();
     store.coins = snapshot.coins;
+    store.option_symbols = snapshot.option_symbols.into_iter().collect();
     store.order_minimums = snapshot
         .order_minimums
         .into_iter()
@@ -165,6 +190,7 @@ mod tests {
             },
             coins: None,
             order_minimums: Vec::new(),
+            option_symbols: classified.then(|| vec!["ETHUSDT".into()]).unwrap_or_default(),
             classifications: classified.then(|| {
                 vec![InstrumentClassification {
                     market: 1,
@@ -197,6 +223,7 @@ mod tests {
             "unknown, never claimed healthy"
         );
         assert_eq!(store.markets.len(), 2);
+        assert!(store.is_option("ETHUSDT") && !store.is_option("BTCUSDT"));
     }
 
     #[test]
@@ -281,6 +308,43 @@ mod review_b {
             "an unchanged read woke every algo subscriber"
         );
         assert_eq!(store.update_ids.positions, 1);
+    }
+
+    #[cfg(feature = "product-semantics")]
+    #[test]
+    fn calls_and_puts_reach_the_algo_store_as_options_and_futures_do_not() {
+        use safe_cex_engine::model::{DerivativeProduct, ProductKind};
+        let mut engine = safe_cex_engine::Store::default();
+        engine.set_markets(
+            ["BTCUSDT", "BTC-27DEC26-100000-C", "BTC-27DEC26-90000-P", "BTC-27DEC26"]
+                .map(super::tests::market)
+                .to_vec(),
+        );
+        let product = |market, kind| DerivativeProduct {
+            market,
+            kind,
+            underlying: "BTC".into(),
+            expiry: None,
+            strike: None,
+            settlement_asset: None,
+            premium_asset: None,
+            style: None,
+            settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
+        };
+        engine.set_derivative_products(vec![
+            product(1, ProductKind::Call),
+            product(2, ProductKind::Put),
+            product(3, ProductKind::Future),
+        ]);
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert!(store.is_option("BTC-27DEC26-100000-C"));
+        assert!(store.is_option("BTC-27DEC26-90000-P"));
+        assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
     }
 
     #[test]
