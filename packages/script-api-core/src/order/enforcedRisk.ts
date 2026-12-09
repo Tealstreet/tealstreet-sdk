@@ -45,7 +45,8 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   /**
    * The farthest stop sent attached to it (its bracket), when known. Flat, every entry on its side prices no nearer
    * than the farthest such bracket; open, the whole position does. Null when it may carry none: it was sent riding
-   * an open position's stops, or an amend may have removed it. Flat, the entry then has no stop.
+   * an open position's stops at once (a market rider; before round 16 a resting one too), or an amend may have
+   * removed it. Flat, the entry then has no stop.
    */
   readonly stop?: number | null;
   /**
@@ -1135,7 +1136,8 @@ const decideWithBracket = (
   // an at-once rider is part of the position before anything can flatten it; a resting one carries the riding bracket
   if (executesAtOnce(candidate)) return { decision, bracketStop: null };
   if (validPrice(model.ridingBracket)) return { decision, bracketStop: model.ridingBracket };
-  throw new Error('enforced risk: a resting rider was admitted with no riding bracket');
+  // unreachable (a rider rides a venue stop, which sets the bracket); never send a resting entry with no stop
+  return { decision: refusal('noStop', pickSizes(exposureOf(book, candidate))) };
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -1950,7 +1952,9 @@ const entryStopRefuser =
 /**
  * R5 for an amend that moves or removes a resting entry's attached stop (round 13). The host reserves the amend
  * first (`reserveAmend` with its `bracketStop`) and passes the book read without it (`before`) and with it
- * (`after`): the ledger prices the entry at the farther of its old and new brackets. Closer always passes. A removal
+ * (`after`): the ledger prices the entry at the farther of its old and new brackets. `after` is priced with the new
+ * stop folded into the side's readable `farthestBrackets` too, so the gate does not depend on whether the host has
+ * folded it yet; the host still folds it into its durable record when it sends the amend, as for opening parts. Closer always passes. A removal
  * always refuses (`removesEntryStop`, round 16): a take profit or close can flatten the position first, and the entry
  * would then fill with no stop. Farther, or added where none was read, passes only while committed loss stays within
  * the max loss (an over-risked book may count more than the venue holds, so it bounds nothing); otherwise, or while
@@ -1979,8 +1983,15 @@ export const decideEntryStopAmend = (
     };
   }
   const refuseEntryStop = entryStopRefuser(edit);
+  // a missing record stays missing: an unread entry beside it still refuses rather than price at the new stop
+  const recorded = side === PositionSide.Long ? after.farthestBrackets?.long : after.farthestBrackets?.short;
+  const folded = validPrice(recorded) && validPrice(toStop) ? (fartherOf(side, recorded, toStop) as number) : recorded;
+  const afterFolded: EnforcedRiskBook =
+    folded === recorded
+      ? after
+      : { ...after, farthestBrackets: { ...after.farthestBrackets, [isLong ? 'long' : 'short']: folded } };
   const models: TradeModel[] = [];
-  for (const book of [before, after]) {
+  for (const book of [before, afterFolded]) {
     if (!book.positionsLoaded) return refuseEntryStop('unknownSize', REFUSAL_TEXT.positionsNotLoaded);
     if (!validPrice(book.referencePrice) || !conversionReady(book.ctx)) {
       return refuseEntryStop('noPrice', REFUSAL_TEXT.noPrice);

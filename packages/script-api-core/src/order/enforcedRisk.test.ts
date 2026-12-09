@@ -4624,6 +4624,35 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         }
       });
 
+      it('NX: decideEntryStopAmend prices the new stop in the record itself, so the host may fold it after deciding', () => {
+        // open long 0.1 stopped at 59,800 beside a row whose stop this venue never reports, record 59,800: a farther
+        // 59,000 added to it would take the whole position to about 155 against a max of 100
+        const row = limitEntry(LONG, 59_900, 0.05, { id: 'u1' });
+        const book = longBook({ orders: [row], farthestBrackets: { long: 59_800 } });
+        const state = reserveRestingEntries(NO_RESERVATIONS, book, ACCOUNT, SYMBOL, { at: 0, hedged: false });
+        const amended = reserveAmend(state, amendOf('a1', 59_900, 0.05, { venueOrderId: 'u1', bracketStop: 59_000 }));
+        const before = withReservations(book, state, ACCOUNT, SYMBOL);
+        const refused = {
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          message: "Entry's stop loss not added. That price risks more than the max loss.",
+        };
+        // the host has not folded 59,000 into its record: the reserved amend and the internal fold each price it
+        expect(
+          decideEntryStopAmend(before, withReservations(book, amended, ACCOUNT, SYMBOL), LONG, { toStop: 59_000 }),
+        ).toMatchObject(refused);
+        expect(decideEntryStopAmend(before, before, LONG, { toStop: 59_000 })).toMatchObject(refused);
+        // folded first it is the same, and one within the record or the max loss passes
+        const foldedBook = longBook({ orders: [row], farthestBrackets: { long: 59_000 } });
+        expect(
+          decideEntryStopAmend(before, withReservations(foldedBook, amended, ACCOUNT, SYMBOL), LONG, {
+            toStop: 59_000,
+          }),
+        ).toMatchObject(refused);
+        expect(decideEntryStopAmend(before, before, LONG, { toStop: 59_850 })).toEqual({ kind: 'allow' });
+        expect(decideEntryStopAmend(before, before, LONG, { toStop: 59_700 })).toEqual({ kind: 'allow' });
+      });
+
       it('review A N2: where adding a stop cannot unblock, the refusal says to cancel the entry', () => {
         // no record: the amend refuses, and an accepted one would leave the stop unread, so only cancelling helps
         const book = longBook({ ...wideMax, orders: [limitEntry(LONG, 59_900, 0.05, { id: 'u1' })] });
