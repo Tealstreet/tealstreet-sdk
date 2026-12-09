@@ -821,7 +821,7 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
 
 const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
-  closingTaken: boolean,
+  closingDenied: 'taken' | 'resting' | undefined,
 ) => {
   const why =
     decision.kind === 'cap'
@@ -831,9 +831,24 @@ const openingRefusalMessage = (
   if (decision.reducingSize > 0) {
     return `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`;
   }
-  return closingTaken
-    ? `Not sent: orders already working close the position first, so this order would open. ${why} A reduce-only close goes through.`
-    : `Not sent. ${why}`;
+  if (closingDenied === 'taken') {
+    return `Not sent: orders already working close the position first, so this order would open. ${why} A reduce-only close goes through.`;
+  }
+  if (closingDenied === 'resting') {
+    return `Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ${why} A reduce-only order goes through.`;
+  }
+  return `Not sent. ${why}`;
+};
+
+/** Why a one-way order gets less closing credit than the position offers, for its message. */
+const closingDeniedOf = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, reducingSize: number) => {
+  const asMarket = {
+    ...candidate,
+    legs: candidate.legs.map(({ trigger: _t, ...leg }) => ({ ...leg, marketFilled: true })),
+  };
+  if (classifyExposure(asMarket, book.positions, book.ctx.market).reducingSize <= reducingSize) return undefined;
+  const atOnce = candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
+  return atOnce ? ('taken' as const) : ('resting' as const);
 };
 
 /** How the host reserves a send the gate lets through: see `EnforcedRiskOutcome.reserve`. */
@@ -877,10 +892,11 @@ export const enforceOpeningRisk = (
   if (decision.kind === 'allow' || decision.kind === 'fits') {
     return { send: true, nativeSize: sumSizes(candidate.legs), capped: false, decision, ...reserve };
   }
-  const refused = () => {
-    const credit = classifyExposure(candidate, book.positions, book.ctx.market).reducingSize;
-    return { send: false as const, decision, message: openingRefusalMessage(decision, credit > decision.reducingSize) };
-  };
+  const refused = () => ({
+    send: false as const,
+    decision,
+    message: openingRefusalMessage(decision, closingDeniedOf(book, candidate, decision.reducingSize)),
+  });
   if (mode === 'refuse') return refused();
   const nativeSize = decision.reducingSize + (decision.kind === 'cap' ? decision.availableSize : 0);
   return nativeSize > 0 ? { send: true, nativeSize, capped: true, decision, ...reserve } : refused();

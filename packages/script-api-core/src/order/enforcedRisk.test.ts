@@ -2870,6 +2870,12 @@ describe('order shapes the walk must read correctly', () => {
       });
       expect(decide(book, resting)).toMatchObject({ kind: 'fits', reducingSize: 0, openingSize: 0.05 });
       expect(decide({ ...book, plannedStops: undefined }, resting)).toMatchObject({ kind: 'refuse', reason: 'noStop' });
+      expect(enforceOpeningRisk({ ...book, plannedStops: undefined }, resting, 'cap')).toMatchObject({
+        send: false,
+        message:
+          'Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ' +
+          'The trade has no stop loss. A reduce-only order goes through.',
+      });
       // as a reduce-only order it is a take profit, and always passes
       expect(decide({ ...book, plannedStops: undefined }, { ...resting, reduceOnly: true })).toEqual({
         kind: 'allow',
