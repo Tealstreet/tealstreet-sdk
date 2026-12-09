@@ -30,6 +30,13 @@ pub struct OrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub referral_code: &'static str,
+    /// Trigger orders only: `stoploss` or `takeprofit`, watching the mark price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_price_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_price: Option<String>,
     /// `private/replace` only: the open order this one replaces.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id_to_cancel: Option<String>,

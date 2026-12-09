@@ -166,6 +166,11 @@ fn single_subaccount_snapshot_and_signed_reads() {
     let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
     assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
     assert_login_headers(&request);
+    let trigger = h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
+    assert_eq!(trigger.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
     let store = h.e.store();
     assert!(store.loaded().balance && store.loaded().orders && store.loaded().positions);
     let balance = store.balance();
@@ -233,6 +238,10 @@ fn login_frame_then_stream_orders_and_fills() {
             .all(|r| !r.url.ends_with("/private/get_subaccounts"))
     );
     h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
     let sockets: Vec<_> = h.sockets().into_iter().map(|(s, _)| s).collect();
     assert_eq!(sockets.len(), 2, "public and private sockets");
     let private = sockets[1];

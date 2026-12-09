@@ -217,25 +217,32 @@ export class DeriveAccount {
         used: Math.max(total - free, 0),
         upnl: positions.reduce((sum, p) => sum + p.unrealizedPnl, 0),
       };
-      const current = revision === this.ordersRevision;
-      if (!current) this.due = true;
-      const orders = current
-        ? row.open_orders.flatMap((o) => {
-            const market = this.cx.marketById(o.instrument_name);
-            const order = market && mapDeriveOrder(o, market);
-            return order && order.status === OrderStatus.Open ? [order] : [];
-          })
-        : undefined;
       applyReferenceFixture(
         this.cx.store,
-        {
-          positions,
-          balance,
-          ...(orders && { orders }),
-          loaded: { positions: true, balance: true, ...(orders && { orders: true }) },
-        },
+        { positions, balance, loaded: { positions: true, balance: true } },
         this.cx.store.markets.map((m) => m.symbol),
       );
+      // Untriggered stops are not in open_orders; both lists commit together.
+      const triggers = await deriveCall<{ subaccount_id: number; orders: DeriveWireOrder[] }>(
+        this.cx.xhr,
+        'private/get_trigger_orders',
+        { subaccount_id: this.subaccountId },
+      );
+      if (this.cx.disposed() || triggers.subaccount_id !== this.subaccountId) return;
+      if (revision === this.ordersRevision) {
+        const orders = [...row.open_orders, ...triggers.orders].flatMap((o) => {
+          const market = this.cx.marketById(o.instrument_name);
+          const order = market && mapDeriveOrder(o, market);
+          return order && order.status === OrderStatus.Open ? [order] : [];
+        });
+        applyReferenceFixture(
+          this.cx.store,
+          { orders, loaded: { orders: true } },
+          this.cx.store.markets.map((m) => m.symbol),
+        );
+      } else {
+        this.due = true;
+      }
       this.loaded = true;
     } catch (error) {
       this.cx.reportError(error instanceof Error ? error : new Error('Derive account read failed'));

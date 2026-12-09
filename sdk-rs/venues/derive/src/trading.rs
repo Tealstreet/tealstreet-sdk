@@ -18,6 +18,9 @@ use std::collections::VecDeque;
 const RESTING_LIFETIME_SEC: u64 = 100 * 86_400;
 /// Market, IOC and FOK orders execute at once; their signature needs only minutes.
 const IMMEDIATE_LIFETIME_SEC: u64 = 300;
+/// Derive requires a trigger order's signature to last 30 to 90 days; the middle
+/// leaves room for clock differences either way.
+const TRIGGER_LIFETIME_SEC: u64 = 60 * 86_400;
 const MAX_LABEL_BYTES: usize = 64;
 
 #[derive(Default)]
@@ -63,6 +66,10 @@ enum Call {
     },
     CancelInstrument {
         instrument_name: String,
+    },
+    /// An untriggered stop or take-profit, which `private/cancel` does not reach.
+    CancelTrigger {
+        order_id: String,
     },
 }
 
@@ -148,12 +155,27 @@ impl Derive {
                     .store
                     .market(&symbol)
                     .map(|market| {
-                        VecDeque::from([Step {
+                        // cancel_by_instrument leaves untriggered stops; each is cancelled too,
+                        // since one left behind can still fire.
+                        let mut steps = VecDeque::from([Step {
                             call: Call::CancelInstrument {
                                 instrument_name: market.id.clone(),
                             },
                             effect: Effect::CancelSymbol,
-                        }])
+                        }]);
+                        steps.extend(
+                            cx.store
+                                .orders()
+                                .iter()
+                                .filter(|o| o.symbol == symbol && is_trigger(o.kind))
+                                .map(|o| Step {
+                                    call: Call::CancelTrigger {
+                                        order_id: o.id.clone(),
+                                    },
+                                    effect: Effect::Cancel(o.id.clone()),
+                                }),
+                        );
+                        steps
                     })
                     .ok_or_else(|| "Unknown Derive market".to_owned());
                 (command, step)
@@ -219,15 +241,34 @@ impl Derive {
             if !market.active {
                 return Err("Derive market is not active".into());
             }
-            if opts.trigger_price.is_some()
-                || opts.trigger_type.is_some()
-                || opts.stop_loss.is_some()
+            let trigger = matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit);
+            if opts.stop_loss.is_some()
                 || opts.take_profit.is_some()
-                || opts.tp_trigger_type.is_some()
-                || opts.sl_trigger_type.is_some()
-                || !matches!(opts.kind, OrderType::Limit | OrderType::Market)
+                || !matches!(
+                    opts.kind,
+                    OrderType::Limit
+                        | OrderType::Market
+                        | OrderType::StopLoss
+                        | OrderType::TakeProfit
+                )
+                || (!trigger
+                    && (opts.trigger_price.is_some()
+                        || opts.trigger_type.is_some()
+                        || opts.tp_trigger_type.is_some()
+                        || opts.sl_trigger_type.is_some()))
             {
-                return Err("Derive trigger and protective orders are not supported yet".into());
+                return Err(
+                    "Derive conditional limit and attached protective orders are not supported yet"
+                        .into(),
+                );
+            }
+            let watch = if opts.kind == OrderType::StopLoss {
+                opts.sl_trigger_type.or(opts.trigger_type)
+            } else {
+                opts.tp_trigger_type.or(opts.trigger_type)
+            };
+            if trigger && watch.is_some_and(|t| t != StopTriggerType::MarkPrice) {
+                return Err("Derive triggers watch the mark price".into());
             }
             if opts.stp_mode.is_some()
                 || opts.bybit_bbo.is_some()
@@ -241,7 +282,37 @@ impl Derive {
                 .signing
                 .get(&market.id)
                 .ok_or("Derive market signing data is missing")?;
+            let mut trigger_price = None;
             let (order_type, time_in_force, limit) = match opts.kind {
+                OrderType::StopLoss | OrderType::TakeProfit => {
+                    if !matches!(
+                        opts.time_in_force,
+                        None | Some(TimeInForce::ImmediateOrCancel)
+                    ) {
+                        return Err("Derive trigger orders execute as market orders".into());
+                    }
+                    let at = opts
+                        .trigger_price
+                        .or(opts.price)
+                        .ok_or("Derive trigger orders require a trigger price")?;
+                    checked(at, market.precision.price)?;
+                    let mark = cx.store.ticker(&opts.symbol).map_or(0., |t| t.mark);
+                    let (min, max) = self
+                        .bounds
+                        .get(&opts.symbol)
+                        .copied()
+                        .filter(|(min, max)| *min > 0. && *max > 0. && mark > 0.)
+                        .ok_or("Derive trigger orders need the market's live price band")?;
+                    // The band, scaled from the mark to the trigger, keeps the order
+                    // fillable once it fires (Derive refuses an unfillable one, 11055).
+                    let limit = if opts.side == OrderSide::Buy {
+                        floor_to(at * max / mark, market.precision.price)
+                    } else {
+                        ceil_to(at * min / mark, market.precision.price)
+                    };
+                    trigger_price = Some(decimal(at)?);
+                    ("market", None, limit)
+                }
                 OrderType::Market => {
                     if opts.price.is_some() {
                         return Err("Derive market orders take no limit price".into());
@@ -323,12 +394,21 @@ impl Derive {
                         reduce_only: reduce_only.then_some(true),
                         label: opts.client_order_id.clone(),
                         referral_code: crate::REFERRAL_CODE,
+                        trigger_type: trigger.then_some(if opts.kind == OrderType::StopLoss {
+                            "stoploss"
+                        } else {
+                            "takeprofit"
+                        }),
+                        trigger_price_type: trigger.then_some("mark"),
+                        trigger_price,
                         order_id_to_cancel: None,
                         expected_filled_amount: None,
                     }),
                     asset: identity.base_asset_address.clone(),
                     sub_id: identity.base_asset_sub_id.clone(),
-                    lifetime_sec: if immediate {
+                    lifetime_sec: if trigger {
+                        TRIGGER_LIFETIME_SEC
+                    } else if immediate {
                         IMMEDIATE_LIFETIME_SEC
                     } else {
                         RESTING_LIFETIME_SEC
@@ -402,6 +482,9 @@ impl Derive {
                     reduce_only: None,
                     label: order.client_order_id.clone(),
                     referral_code: crate::REFERRAL_CODE,
+                    trigger_type: None,
+                    trigger_price_type: None,
+                    trigger_price: None,
                     order_id_to_cancel: Some(id.to_owned()),
                     expected_filled_amount: Some(if order.filled > 0. {
                         decimal(order.filled)?
@@ -425,11 +508,18 @@ impl Derive {
         refs.iter()
             .map(|r| {
                 let market = cx.store.market(&r.symbol).ok_or("Unknown Derive market")?;
-                Ok(Step {
-                    call: Call::Cancel {
+                let call = if cx.store.order(&r.id).is_some_and(|o| is_trigger(o.kind)) {
+                    Call::CancelTrigger {
+                        order_id: r.id.clone(),
+                    }
+                } else {
+                    Call::Cancel {
                         order_id: r.id.clone(),
                         instrument_name: market.id.clone(),
-                    },
+                    }
+                };
+                Ok(Step {
+                    call,
                     effect: Effect::Cancel(r.id.clone()),
                 })
             })
@@ -606,6 +696,24 @@ impl Derive {
                     &slots,
                     owner,
                     format!("{rest}/private/cancel_by_instrument"),
+                    body,
+                )?
+            }
+            Call::CancelTrigger { order_id } => {
+                #[derive(Serialize)]
+                struct Cancel<'a> {
+                    order_id: &'a str,
+                    subaccount_id: u64,
+                }
+                let body = serde_json::to_string(&Cancel {
+                    order_id: &order_id,
+                    subaccount_id: self.account.subaccount.unwrap_or_default(),
+                })
+                .map_err(|_| not_sent("Invalid Derive cancel"))?;
+                self.headers_step(
+                    &slots,
+                    owner,
+                    format!("{rest}/private/cancel_trigger_order"),
                     body,
                 )?
             }
@@ -1071,6 +1179,10 @@ fn max_fee(
         return Err("Derive fee rates are missing".into());
     }
     decimal(ceil_to(fee, 1e-6).max(1e-6))
+}
+
+fn is_trigger(kind: OrderType) -> bool {
+    matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
 
 fn checked(value: f64, step: f64) -> Result<(), String> {
