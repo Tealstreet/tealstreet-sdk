@@ -4721,3 +4721,16 @@ combined consumers and WASM families, remains required.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | coinbase | 2577345 | 2574336 | 2587648 | **2587648** (+13312) | 10303 |
+
+## 2026-12-04 — #4093 raises caps at 3733194e
+
+BloFin accepted-amend re-read, after master efb58f48. At #4093 head `3733194e`, Rust SDK run 48156834685 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `efb58f48` (CI's merged master; master run 48074365862): blofin +606 B (master 2341306 B).
+Cause: #4093's BloFin amend read-back retry in `sdk-rs/venues/blofin`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2341912 (job 147799423668) | 2341888 | 2353152 |

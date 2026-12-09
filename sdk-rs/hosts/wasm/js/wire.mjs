@@ -92,6 +92,23 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
+// CAPABILITIES' optional third word: the option record, absent from older engines.
+const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
+const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
+const OPTION_GREEKS = ['none', 'venue', 'derived'];
+const OPTION_RFQ = ['none', 'taker'];
+const optionCapabilities = (word) => {
+  const record = {};
+  OPTION_FLAGS.forEach((name, bit) => {
+    record[name] = ((word >>> bit) & 1) === 1;
+  });
+  record.timeInForce = OPTION_TIME_IN_FORCE.filter((_, bit) => ((word >>> (8 + bit)) & 1) === 1);
+  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf];
+  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf];
+  if (record.accountGreeks === undefined) throw new Error('unknown capability optionCapabilities.accountGreeks');
+  if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
+  return record;
+};
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
 
@@ -1086,6 +1103,10 @@ export class Frame {
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });
+    if (section.length >= 12) {
+      const word = this.view.getUint32(section.offset + 8, true);
+      record.optionCapabilities = record.options ? optionCapabilities(word) : null;
+    }
     return record;
   }
 

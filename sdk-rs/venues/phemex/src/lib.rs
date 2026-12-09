@@ -921,6 +921,18 @@ impl Venue for PhemexPerpetuals {
             self.account.read_error = account::read_refusal(&r);
         }
         if r.status >= 400 {
+            if r.status == 429
+                && matches!(p, Pending::Candles { .. } | Pending::PublicCandles { .. })
+            {
+                self.on_http_failed(
+                    cx,
+                    p,
+                    safe_cex_engine::VenueError::new("HTTP 429")
+                        .kind(safe_cex_engine::ErrorKind::RateLimited)
+                        .retry_after_ms(self.paused_until - cx.now),
+                );
+                return;
+            }
             if matches!(p, Pending::Account(_))
                 && let Some(error) = account::key_refusal(&r)
             {

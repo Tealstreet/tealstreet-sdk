@@ -1,5 +1,10 @@
 # Phemex agent notes
 
+Candle HTTP 429 responses and reads refused during the existing retry-after
+pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
+sources. The SDK candle caller logs those refusals as warnings and owns retry
+backoff; it still receives a rejection rather than a successful empty history.
+
 Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
 the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
 private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id

@@ -1,5 +1,5 @@
-import type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
-export type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
+import type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
+export type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
 import type { StoreData } from '../../../../packages/safe-cex/src/generated/StoreData.js';
 import type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';
 export type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';

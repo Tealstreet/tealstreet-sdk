@@ -156,6 +156,66 @@ fn invalid_member_refuses_the_whole_batch_before_any_write() {
     }
 }
 #[test]
+fn the_option_record_declares_eapi_limit_only_orders_and_refuses_before_any_write() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_engine::{ErrorKind, OptionGreeksSource, OptionRfq};
+    let mut h = started(true);
+    let record = h.engine.venue().capabilities().options.expect("options");
+    assert!(record.chain);
+    assert_eq!(record.account_greeks, OptionGreeksSource::Venue);
+    assert!(!record.iv_orders && !record.market_orders && !record.trigger_orders);
+    assert!(record.resting_reduce_only);
+    assert!(!record.native_amend);
+    assert_eq!(
+        record.time_in_force,
+        [
+            TimeInForce::GoodTillCancel,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill,
+            TimeInForce::PostOnly
+        ]
+    );
+    assert_eq!(record.rfq, OptionRfq::None);
+    h.requests.clear();
+    for (command, order, reason) in [
+        (
+            81,
+            PlaceOrderOpts {
+                kind: OrderType::Market,
+                ..limit()
+            },
+            "accept limit orders only",
+        ),
+        (
+            82,
+            PlaceOrderOpts {
+                implied_volatility: Some(0.55),
+                ..limit()
+            },
+            "accept no implied-volatility price",
+        ),
+        (
+            83,
+            PlaceOrderOpts {
+                stop_loss: Some(800.),
+                ..limit()
+            },
+            "accept no trigger, stop-loss or take-profit order",
+        ),
+    ] {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![order],
+        }));
+        let (id, error) = h.failures.pop().expect("refused");
+        assert_eq!(id, command);
+        assert_eq!(error.message, format!("Binance options {reason}"));
+        assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+    assert!(h.requests.is_empty());
+}
+#[test]
 fn maximum_is_refused_without_splitting_or_reusing_client_identity() {
     let mut h = started(true);
     h.requests.clear();

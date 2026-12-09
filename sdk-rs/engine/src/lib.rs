@@ -85,7 +85,7 @@ pub mod write_plan;
 
 pub use capabilities::{
     AccountLookup, CancelAll, Capabilities, ClosedPositionFormat, FillHistoryTime, LeverageQuery,
-    MaxLeverage, PositionHistory, QuantityUnits,
+    MaxLeverage, OptionCapabilities, OptionGreeksSource, OptionRfq, PositionHistory, QuantityUnits,
 };
 pub use control_frame::ControlFrame;
 pub use credentials::{READ_CREDENTIALS_INVALID, ReadCredentials};

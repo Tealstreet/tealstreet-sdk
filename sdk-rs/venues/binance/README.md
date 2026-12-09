@@ -1,3 +1,10 @@
+# Candle query time bounds
+
+Kline `startTime` and `endTime` are serialized as integer milliseconds, including
+trailing windows computed from a fractional synchronized clock (ESW). Finite
+fractional bounds are truncated only after time validation; calendar-month
+subtraction and each profile's trailing-limit policy remain unchanged.
+
 # Binance portfolio-margin best quotes
 
 PM uses USD-M public market data. Its store ticker's bid and ask come from the
@@ -358,7 +365,11 @@ Unknown and is never resent. Previously, the private stream and fenced
 open-orders refresh repaired the order row without resolving the user's amend
 outcome. The venue now also makes one signed, read-only `GET /fapi/v1/order` or
 `GET /dapi/v1/order`, by the original symbol and native order ID. It has its own
-20-second bound and no retry; the existing account reconciliation is unchanged.
+20-second bound and no retry, including in a frame-fed page writer. It uses the
+page's read credentials and original command ID; source-host events cannot settle
+that command. The venue's existing request-weight/418/429 background-read pause
+skips the query and leaves Unknown, with no deferred retry. Existing account
+reconciliation is unchanged.
 
 A valid native row with the requested price and whole quantity, in NEW,
 PARTIALLY_FILLED or FILLED state, confirms the requested state and updates the
@@ -366,8 +377,10 @@ row. A later local mutation or any intervening Store order revision invalidates
 that read's evidence, so it cannot overwrite a newer stream update or settle an
 older intent. Unreadable, foreign, missing, terminally cancelled or mismatching
 rows, read failures and timeouts leave Unknown. A mismatching immediate query
-cannot prove that the original request will never apply. Frame-fed engines do
-not issue this independent read. PM and stop cancel-replace are outside this path.
+cannot prove that the original request will never apply. A newer source frame
+also invalidates an in-flight page query. PM and stop cancel-replace are outside
+this path. No other `FRAME_FED_VENUES` currently has this amend-reconciliation
+event or an equivalent frame-fed skip of its confirming one-order read.
 
 The result travels on the existing `engine-event` channel as
 `order.amend_reconciled` at info level, with numeric original `command`, `orderId`,

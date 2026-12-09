@@ -2354,6 +2354,16 @@ options account gets its own exchange name instead. Option markets carry
 `exchange.capabilities` (`optionChain`, `optionExpiries`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
 perp ticker path is unchanged when options are on.
 
+**What an option order may look like is `exchange.capabilities.optionCapabilities`**
+(`safe_cex_engine::OptionCapabilities`, TEAL-423): market orders, IV pricing, triggers,
+reduce-only on a resting order, native amend, the time-in-force set, the greek source
+and RFQ. Hide a control it lacks; the engine refuses that shape `unsupported`/`notSent`
+before I/O on any market whose derivative terms name a call or put. `optionChain` and
+`optionExpiries` follow its `chain`; `accountGreeks` is true only for `'venue'`
+(`'derived'` means hosts sum position greeks). The `options` boolean stays on the JSON
+record and the wire only because deployed DELEGATED clients validate it; read the record.
+Each venue declares its record beside its option code, citing the venue's docs.
+
 ### Decision Flow
 
 ```
@@ -2691,6 +2701,18 @@ interval set, which excludes seconds and 6h; neither may reach a candle subscrip
 
 ### Candle history across account-worker replacement
 
+CandleCache normalizes seconds/milliseconds before checking order, aligns both
+inclusive endpoints and caps future bars against the request's captured `nowMs`.
+Negative, inverted or exhausted windows return `[]` before persistent hydration
+or exchange I/O (DS4); a single missing candle with equal bounds remains valid.
+`fetch` also returns `[]` for a non-finite window; `fetchWithExchange` forwards
+one to the exchange, whose record decides. Rust `fetchOHLCV` also skips negative, inverted or out-of-range supplied
+bounds/limits before waiting for markets; a zero bound is unset, never inverted.
+NaN/Infinity is skipped only once the record is known, and stays a refusal where
+it sets `finiteCommandNumbers`. A candle command's exact local queue-capacity refusal (EYB) follows
+the existing rate-limited candle warning path while retaining its rejection for
+the chart's retry/backoff; unrelated internal failures and writes still report.
+
 `fetchOHLCVInWorker` is authoritative for Rust mirrors as well as CandleCache.
 Only Bitrue, Lighter and LighterRobinhood opt in. Other mirrors share one
 credential-free public source per JavaScript realm and venue configuration
@@ -2844,6 +2866,9 @@ lock released (closed tab or worker) reclaims the lease at once. Rows without a 
 waiting for peer coordination retain their timedOut and notSent settlement and
 report local catalogue coordination with closed
 `http_preparation_source=catalogue_coordination`, bound to the failed catalogue await.
+A wait whose deadline passed while the page was frozen (it ended `FROZEN_EXPIRY_MS` or more past
+the deadline: a sleeping laptop, TEALSTREET-NEXT-E5G) logs one warning and raises no notice, like
+`reportRelayFailure`; the request still fails `notSent`, and an on-time expiry still reports.
 HOW still waits for connection, clock and authentication within its original budget.
 Waiter cancellation never deletes a peer's
 lease/cooldown; each engine still parses and publishes its own catalogue.
