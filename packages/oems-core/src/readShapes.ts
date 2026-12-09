@@ -63,13 +63,18 @@ export const shapeFor = (tool: string, value: unknown): ReadResultShape =>
  * `getOrderbook` is called out separately because it LOOKS narrowable — it has
  * `depth` — and is not: the 20-level cap is applied after the venue answers,
  * so a larger `depth` returns the same twenty.
+ *
+ * `strikes` is an option chain's own narrowing: `getOptionChain` takes neither a
+ * window nor a symbol, but a chain of a thousand rows is cut to sixty, and an
+ * expiry or a strike range is how a caller reaches the rows that were dropped.
  */
-export type ReadNarrowing = 'window' | 'symbol' | 'none';
+export type ReadNarrowing = 'window' | 'symbol' | 'strikes' | 'none';
 
 const narrowingOf = (params: readonly string[], shape: ReadResultShape): ReadNarrowing => {
   if (shape === 'orderbook') return 'none';
   if (params.some((name) => name === 'from' || name === 'to' || name === 'limit')) return 'window';
   if (params.some((name) => name === 'symbol' || name === 'symbols')) return 'symbol';
+  if (params.some((name) => name === 'expiry' || name === 'strikeMin' || name === 'strikeMax')) return 'strikes';
   return 'none';
 };
 

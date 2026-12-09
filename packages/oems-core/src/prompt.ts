@@ -30,7 +30,7 @@ import { OEMS_PLAN_SCHEMA_VERSION } from './planSchema';
 
 /** Bump on ANY edit to `INSTRUCTIONS`. Together with the schema version it is
  *  the `prompt_cache_key`, so a stale value would serve the old contract. */
-export const OEMS_PROMPT_VERSION = 8;
+export const OEMS_PROMPT_VERSION = 9;
 
 /**
  * How many times ONE turn may come back for more data.
@@ -196,6 +196,7 @@ THIS IS YOUR LAST TURN FOR THIS REQUEST. No further reads will be run. Answer wi
 const NARROWING_ADVICE: Readonly<Record<ReadNarrowing, string>> = Object.freeze({
   window: 'this is the most recent window — ask again with from, to or limit for a different one',
   symbol: 'ask again naming a symbol to see one that is not here',
+  strikes: 'ask again with an expiry or a strike range to see rows that are not here',
   none: 'there is no way to page past this',
 });
 
