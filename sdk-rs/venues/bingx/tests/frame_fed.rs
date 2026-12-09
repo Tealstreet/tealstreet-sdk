@@ -533,3 +533,167 @@ fn a_real_sources_frames_drive_one_request_writes() {
     assert_eq!(h.requests.len(), 1, "{:?}", h.paths());
     assert!(h.requests[0].url.contains(ORDER_ID), "{:?}", h.paths());
 }
+
+const RULES: &str = r#"{"code":0,"data":{"buyMinPrice":"0.5","buyMaxPrice":"1.5","sellMinPrice":"0.5","sellMaxPrice":"1.5"}}"#;
+
+/// Answers the reference reads a page engine's price move asks for first.
+fn answer_rules(h: &mut Harness) {
+    while let Some(index) = h.requests.iter().position(|r| {
+        ["/tradingRules", "/quote/premiumIndex", "/quote/ticker"]
+            .iter()
+            .any(|path| r.url.contains(path))
+    }) {
+        let read = h.requests.remove(index);
+        let body = if read.url.contains("/tradingRules") {
+            RULES
+        } else if read.url.contains("/quote/ticker") {
+            r#"{"code":0,"data":{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"}}"#
+        } else {
+            r#"{"code":0,"data":{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}}"#
+        };
+        h.event(Event::HttpResponse {
+            request: read.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body,
+            },
+        });
+    }
+}
+
+/// Answers the source's reads from `SOURCE_REPLIES`, `open_orders` replacing its
+/// open-orders reply, and counts its open-orders reads.
+fn pump_source(source: &mut Engine<Bingx>, now: f64, open_orders: &str) -> usize {
+    let mut reads = 0;
+    loop {
+        let mut answered = false;
+        for action in safe_cex_engine::test_support::prepared_actions(source, now) {
+            let Action::Http(request) = action else {
+                continue;
+            };
+            let body = if request.url.contains("/trade/openOrders") {
+                reads += 1;
+                open_orders
+            } else {
+                SOURCE_REPLIES
+                    .iter()
+                    .find(|(path, _)| request.url.contains(path))
+                    .unwrap_or_else(|| panic!("unscripted source read {}", request.url))
+                    .1
+            };
+            source.handle(
+                now,
+                Event::HttpResponse {
+                    request: request.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body,
+                    },
+                },
+            );
+            answered = true;
+        }
+        if !answered {
+            return reads;
+        }
+    }
+}
+
+/// TEALSTREET-NEXT-F51: a streamed replacement has no REST proof that it carries
+/// no TP/SL, so its price is fenced. Its data source reads open orders as soon as
+/// the stream shows it rather than at the next poll, which the host may stretch
+/// far past a user's retry, and the page engine can then move it again.
+#[test]
+fn a_streamed_replacement_is_read_back_before_the_next_poll() {
+    let mut h = Harness::frame_fed();
+    h.load();
+    let (mut source, private) = loaded_source(h.now);
+    let snapshot = source.snapshot_frame(h.now).to_vec();
+    h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+    h.collect();
+    let _ = source.take_frame(h.now);
+
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 40,
+        id: ORDER_ID.into(),
+        price: Some(59500.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let write = h.take("cancelReplace");
+    h.event(Event::HttpResponse {
+        request: write.id,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":0,"data":{"cancelOrderId":"8389765519993909000","cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"900"}}"#,
+        },
+    });
+
+    // The source streams the cancel and the replacement, then reads it back at once.
+    h.now += 1.;
+    for text in [
+        r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"LONG","f":"GTC"}}"#,
+        r#"{"e":"ORDER_TRADE_UPDATE","E":1003,"o":{"i":900,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59500","ps":"LONG","f":"GTC"}}"#,
+    ] {
+        source.handle(
+            h.now,
+            Event::WsMessage {
+                socket: private,
+                text,
+            },
+        );
+    }
+    let reads = pump_source(
+        &mut source,
+        h.now,
+        r#"{"code":0,"data":{"orders":[{"orderId":900,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"59500","positionSide":"LONG","timeInForce":"GTC"}]}}"#,
+    );
+    assert_eq!(
+        reads, 1,
+        "one open-orders read for the streamed replacement"
+    );
+    let delta = source.take_frame(h.now).expect("delta").to_vec();
+    h.engine.apply_frame(h.now, &delta, false).unwrap();
+    h.collect();
+
+    let failed = h.failed.len();
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 41,
+        id: "900".into(),
+        price: Some(59600.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert_eq!(h.failed.len(), failed, "{:?}", h.failed);
+    h.take("cancelReplace");
+}
+
+/// A row REST also cannot prove free of TP/SL stays fenced without another read:
+/// the proof read runs once per newly fenced order, never in a loop.
+#[test]
+fn an_order_rest_cannot_prove_is_read_once() {
+    let (mut source, private) = loaded_source(1000.);
+    source.handle(
+        1001.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":901,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"0","sp":"55000","ps":"LONG","wt":"INDEX_PRICE"}}"#,
+        },
+    );
+    let unprovable = r#"{"code":0,"data":{"orders":[{"orderId":901,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"55000","positionSide":"LONG","workingType":"INDEX_PRICE","positionID":7,"stopGuaranteed":"false"}]}}"#;
+    assert_eq!(pump_source(&mut source, 1001., unprovable), 1);
+    source.handle(
+        1002.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":901,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"0","sp":"55000","ps":"LONG","wt":"INDEX_PRICE"}}"#,
+        },
+    );
+    assert_eq!(pump_source(&mut source, 1002., unprovable), 0);
+}

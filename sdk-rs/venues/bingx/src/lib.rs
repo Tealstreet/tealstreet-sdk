@@ -19,7 +19,7 @@ use safe_cex_engine::credential_selection::{SlotPolicy, Slots};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Candle, Interval, Limits, Market, MinMax, Precision, StopTriggerType, Ticker,
+    Candle, Interval, Limits, Market, MinMax, OrderStatus, Precision, StopTriggerType, Ticker,
 };
 use safe_cex_engine::selected_read::ReadRole;
 use safe_cex_engine::socket_lifecycle::FeedId;
@@ -240,14 +240,20 @@ impl Bingx {
         }
     }
 
-    fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+    fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        let mut unproven = false;
         for (id, attached) in self.account.drain_protection_evidence() {
-            self.trading.observe_protection_evidence(id, attached);
+            let open = cx
+                .store
+                .order(&id)
+                .is_some_and(|order| order.status == OrderStatus::Open);
+            unproven |= self.trading.observe_protection_evidence(id, attached) && open;
         }
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
-            self.trading
+            unproven |= self
+                .trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
@@ -255,6 +261,12 @@ impl Bingx {
             self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
+        if unproven
+            && !cx.frame_fed()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.read_attachment_proof(cx, credentials);
+        }
     }
 
     /// Market-indexed side tables follow their symbols across a catalogue refresh.
