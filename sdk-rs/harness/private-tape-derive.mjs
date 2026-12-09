@@ -173,6 +173,32 @@ write(4200, 'private/cancel_by_instrument', { subaccount_id: SUBACCOUNT, instrum
 write(4200, 'private/cancel_trigger_order', { order_id: 's-1', subaccount_id: SUBACCOUNT }, { ...stop, order_status: 'cancelled', cancel_reason: 'user_request' });
 triggers([], { effectiveAt: 4200 });
 
+// History reads walk numbered pages under the command time as the window end.
+const page = (method, body, field, rows, numPages, t) => records.push({
+  type: 'http', t: 0, method: 'POST', url: `${REST}/${method}`,
+  requestBody: JSON.stringify({ subaccount_id: SUBACCOUNT, ...body, page_size: 1000 }), status: 200,
+  body: JSON.stringify({ result: { subaccount_id: SUBACCOUNT, [field]: rows, pagination: { count: rows.length, num_pages: numPages } } }),
+  effectiveAt: t,
+});
+const filled = { ...trade, trade_id: 't-2', order_id: 'o-8', direction: 'sell', trade_price: '2940', trade_amount: '0.25',
+  trade_fee: '0.22', realized_pnl_excl_fees: '10', liquidity_role: 'taker', timestamp: EPOCH + 3400, label: '' };
+const range = { from: EPOCH, limit: 50 };
+command(4600, 'fetchFills', { symbol: 'ETHUSDC', ...range });
+page('private/get_trade_history', { instrument_name: 'ETH-PERP', from_timestamp: EPOCH, to_timestamp: EPOCH + 4600, page: 1 }, 'trades', [filled], 2, 4600);
+// The second page repeats the first page's execution, which stays one fill.
+page('private/get_trade_history', { instrument_name: 'ETH-PERP', from_timestamp: EPOCH, to_timestamp: EPOCH + 4600, page: 2 }, 'trades', [filled, trade], 2, 4600);
+command(4800, 'fetchOrderHistory', { symbol: 'ETHUSDC', ...range });
+page('private/get_order_history', { from_timestamp: EPOCH, to_timestamp: EPOCH + 4800, page: 1 }, 'orders', [
+  { ...order('o-8', 'ETH-PERP', 'sell', 2940, 0.25, 0.25, 'filled', '', 3400), order_type: 'market', average_price: '2940', order_fee: '0.22' },
+  { ...order('b-1', 'BTC-PERP', 'buy', 89000, 0.01, 0, 'cancelled', '', 2500), cancel_reason: 'user_request' },
+  cancelled,
+], 1, 4800);
+command(5000, 'fetchIncome', { ...range });
+page('private/get_trade_history', { from_timestamp: EPOCH, to_timestamp: EPOCH + 5000, page: 1 }, 'trades', [filled, trade], 1, 5000);
+page('private/get_funding_history', { start_timestamp: EPOCH, end_timestamp: EPOCH + 5000, page: 1 }, 'events', [
+  { batch_uuid: 'b-7', instrument_name: 'BTC-PERP', funding: '0.04', pnl: '-2', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3600, batch_status: 'Settled', tx_hash: null },
+], 1, 5000);
+
 mkdirSync(dirname(values.out), { recursive: true });
 writeFileSync(values.out, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
 console.log(JSON.stringify({ out: values.out, events: records.filter((r) => r.type === 'ws').length, commands, expectedExecutions: 1 }));
