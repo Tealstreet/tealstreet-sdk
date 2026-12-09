@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-09 — Derive hosted statement signing
+
+Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
+device-side statement signer (TEAL-229). A local `rust:build-wasm --venue derive` with
+pinned binaryen 132 measured 2149345 B (web and Node identical); rule 17 gives
+ceil((2149345 + 10 KiB) / 1 KiB) KiB = 2159616 B. The combined engine measured 19624262 B
+locally with the same toolchain; rule 17 gives ceil((19624262 + 10 KiB) / 1 KiB) KiB =
+19635200 B. CI's sealed measurement replaces either if it differs.
+
 ## 2026-12-09 — Derive history
 
 Derive gains fills, order history and income reads (TEAL-229). A local

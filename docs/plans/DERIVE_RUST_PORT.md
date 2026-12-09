@@ -264,6 +264,35 @@ payload signing stay disabled until hosted signing (PR 8), so beta admission
 refuses an account configured with a signing callback. Production availability
 remains a separate gate, in NX's exchange metadata.
 
+## Hosted signing (PR 8)
+
+COSIGNED and DELEGATED follow the wallet-venue pattern of GRVT, Hyperliquid and TxFlow.
+Every Derive sign request opens with `Sha256{statement}`: `derive-login/1` (the login
+stamp and owner wallet) for headers and the socket login, and `derive-order/1` for an order
+or replace. An order statement carries the owner, network, subaccount, nonce, expiry, login
+stamp and the trade data. The venue derives its own digests from the statement through
+`statement::order_digests`, the same function the device runs, so the two cannot disagree.
+
+- **Device (`hosted_wallet`).** `derive-address` returns the session key's address only for
+  the device's own wallet. `derive-login` and `derive-order` rebuild the digests for the
+  device's own wallet, its own signer address and its account's network. They refuse any
+  of these:
+  - a stamp more than 60 s from the device clock;
+  - an expiry past 120 days or already passed;
+  - a nonce off the stamp;
+  - an unknown field.
+
+  The module is fixed to the trade module, so no statement can sign a transfer or a
+  withdrawal.
+- **Remote signer.** `Family::Derive` binds the address at setup. It forwards a login
+  (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
+  The venue checks that each signature recovers to the bound address over its own digest.
+- **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. Its
+  account identity is the opaque owner wallet: two session keys for one wallet are one
+  account, and the newest init takes signing ownership.
+- **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
+  funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
+
 ## Attribution
 
 The `referral_code` on every order-writing call is the single crate constant

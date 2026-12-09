@@ -680,8 +680,8 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('asterdex');
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
-    // derive: remote signing is not enabled until its hosted signing lands (TEAL-229).
-    ['derive', 'kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // derive left when its hosted statement signing enabled remote signing (TEAL-229).
+    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
   );
 });
 
