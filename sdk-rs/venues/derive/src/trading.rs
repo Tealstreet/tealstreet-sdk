@@ -274,8 +274,7 @@ impl Derive {
                         Some(TimeInForce::FillOrKill) => "fok",
                     };
                     let price = opts.price.ok_or("Derive limit orders require a price")?;
-                    checked(price, market.precision.price)?;
-                    ("limit", Some(tif), price)
+                    ("limit", Some(tif), checked(price, market.precision.price)?)
                 }
             };
             let immediate = order_type == "market" || matches!(time_in_force, Some("ioc" | "fok"));
@@ -283,9 +282,9 @@ impl Derive {
             if reduce_only && !immediate {
                 return Err("Derive accepts reduce-only only on market, IOC and FOK orders".into());
             }
-            checked(opts.amount, market.precision.amount)?;
-            if opts.amount < market.limits.amount.min
-                || (market.limits.amount.max > 0. && opts.amount > market.limits.amount.max)
+            let amount = checked(opts.amount, market.precision.amount)?;
+            if amount < market.limits.amount.min
+                || (market.limits.amount.max > 0. && amount > market.limits.amount.max)
             {
                 return Err("Derive order size is outside the market's limits".into());
             }
@@ -304,7 +303,7 @@ impl Derive {
                 }
             }
             let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
-            let max_fee = max_fee(identity, limit, index, opts.amount)?;
+            let max_fee = max_fee(identity, limit, index, amount)?;
             steps.push_back(Step {
                 call: Call::Order {
                     params: Box::new(OrderParams {
@@ -317,7 +316,7 @@ impl Derive {
                         },
                         order_type,
                         time_in_force,
-                        amount: decimal(opts.amount)?,
+                        amount: decimal(amount)?,
                         limit_price: decimal(limit)?,
                         max_fee,
                         reduce_only: reduce_only.then_some(true),
@@ -1076,14 +1075,16 @@ fn max_fee(
     decimal(ceil_to(fee, 1e-6).max(1e-6))
 }
 
-fn checked(value: f64, step: f64) -> Result<(), String> {
+/// The value snapped to its step, refusing one more than a rounding error off it.
+fn checked(value: f64, step: f64) -> Result<f64, String> {
     if !value.is_finite() || value <= 0. || !step.is_finite() || step <= 0. {
         return Err("Invalid Derive order number".into());
     }
-    if (safe_cex_engine::num::adjust(value, step) - value).abs() > step * 1e-7 {
+    let snapped = safe_cex_engine::num::adjust(value, step);
+    if (snapped - value).abs() > step * 1e-7 {
         return Err("Derive order number does not match market precision".into());
     }
-    Ok(())
+    Ok(snapped)
 }
 
 fn floor_to(value: f64, step: f64) -> f64 {
@@ -1160,6 +1161,15 @@ mod tests {
         assert_eq!(decimal(0.000_000_000_001).unwrap(), "0.000000000001");
         assert!(decimal(0.).is_err());
         assert!(decimal(1e-13).is_err());
+    }
+
+    #[test]
+    fn order_numbers_snap_to_their_step() {
+        let sent = |value, step| decimal(checked(value, step).unwrap()).unwrap();
+        assert_eq!(sent(2900.500000001, 0.01), "2900.5");
+        assert_eq!(sent(90_000.100000001, 0.1), "90000.1");
+        assert_eq!(sent(0.30000000000000004, 0.001), "0.3");
+        assert!(checked(2900.505, 0.01).is_err());
     }
 
     #[test]

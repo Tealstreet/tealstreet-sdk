@@ -61,12 +61,6 @@ type OrderParams = {
   expected_filled_amount?: string;
 };
 
-const decimalsOf = (step: number) => {
-  const text = String(step);
-  const exponent = text.match(/e-(\d+)$/);
-  if (exponent) return Number(exponent[1]);
-  return text.includes('.') ? text.split('.')[1].length : 0;
-};
 /** A plain decimal with at most twelve fractional digits, as Derive signs it. Rounded
  * to twelve digits, then printed shortest, as the Rust venue does: toFixed(12) alone
  * prints binary noise past about 8192 (90000.1 as 90000.100000000006). */
@@ -78,11 +72,13 @@ const decimal = (value: number) => {
 };
 const floorTo = (value: number, step: number) => Number(adjust(Math.floor(value / step + 1e-9) * step, step));
 const ceilTo = (value: number, step: number) => Number(adjust(Math.ceil(value / step - 1e-9) * step, step));
+/** The value snapped to its step, refusing one more than a rounding error off it. */
 const checked = (value: number, step: number) => {
   if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(step) || step <= 0)
     throw new Error('Invalid Derive order number');
-  if (Math.abs(Number(adjust(value, step)) - value) > step * 1e-7)
-    throw new Error('Derive order number does not match market precision');
+  const snapped = Number(adjust(value, step));
+  if (Math.abs(snapped - value) > step * 1e-7) throw new Error('Derive order number does not match market precision');
+  return snapped;
 };
 /** `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to a micro-dollar. */
 const maxFee = (instrument: DeriveInstrument, limit: number, index: number, amount: number) => {
@@ -149,18 +145,14 @@ export class DeriveTrading {
               ? 'fok'
               : 'gtc';
       if (opts.price === undefined) throw new Error('Derive limit orders require a price');
-      checked(opts.price, market.precision.price);
-      limit = opts.price;
+      limit = checked(opts.price, market.precision.price);
       orderType = 'limit';
     }
     const immediate = orderType === 'market' || tif === 'ioc' || tif === 'fok';
     const reduceOnly = opts.reduceOnly === true || opts.close === true;
     if (reduceOnly && !immediate) throw new Error('Derive accepts reduce-only only on market, IOC and FOK orders');
-    checked(opts.amount, market.precision.amount);
-    if (
-      opts.amount < market.limits.amount.min ||
-      (market.limits.amount.max > 0 && opts.amount > market.limits.amount.max)
-    )
+    const amount = checked(opts.amount, market.precision.amount);
+    if (amount < market.limits.amount.min || (market.limits.amount.max > 0 && amount > market.limits.amount.max))
       throw new Error("Derive order size is outside the market's limits");
     const label = opts.clientOrderId;
     if (label !== undefined) {
@@ -177,9 +169,9 @@ export class DeriveTrading {
       direction: opts.side === OrderSide.Buy ? 'buy' : 'sell',
       order_type: orderType,
       ...(tif ? { time_in_force: tif } : {}),
-      amount: decimal(opts.amount),
-      limit_price: decimal(Number(limit.toFixed(decimalsOf(market.precision.price)))),
-      max_fee: maxFee(instrument, limit, index, opts.amount),
+      amount: decimal(amount),
+      limit_price: decimal(limit),
+      max_fee: maxFee(instrument, limit, index, amount),
       ...(reduceOnly ? { reduce_only: true as const } : {}),
       ...(label !== undefined ? { label } : {}),
       referral_code: DERIVE_REFERRAL_CODE,
