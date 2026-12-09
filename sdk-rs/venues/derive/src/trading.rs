@@ -384,7 +384,8 @@ impl Derive {
             })
             .ok()?;
         let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
-        if !ready && cx.park_preflight_for(&preflight, None).is_err() {
+        if !ready && let Err(reason) = cx.park_preflight_for(&preflight, None) {
+            let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
             return None;
         }
         Some(Custody {
