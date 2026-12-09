@@ -356,6 +356,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     postOnly = false,
   ): PlaceOrderOpts {
     const takeProfit = this.resolveBracketPrice(ctx, symbol, this.getRawArgs(ctx), 'tp');
+    const impliedVolatility = this.parseImpliedVolatility(ctx, price);
     return {
       symbol,
       side: this.side,
@@ -366,7 +367,25 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel,
       ...(stopLoss !== undefined ? { stopLoss } : {}),
       ...(takeProfit !== undefined ? { takeProfit } : {}),
+      ...(impliedVolatility !== undefined ? { impliedVolatility } : {}),
     };
+  }
+
+  /**
+   * `--iv 0.62` or `--iv 62%`: price an option order by implied volatility, as
+   * a fraction. Only on a limit order, because a market order has no price for
+   * the venue to replace; Bybit documents that `orderIv` wins over a price
+   * passed beside it. A non-option symbol is refused by `prepareOrder`.
+   */
+  private parseImpliedVolatility(ctx: CommandContext, price: number | undefined): number | undefined {
+    const raw = ctx.args.iv;
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'string') throw new Error('--iv needs a value, e.g. --iv 0.62 or --iv 62%');
+    const isPercent = raw.trim().endsWith('%');
+    const value = Number(isPercent ? raw.trim().slice(0, -1) : raw);
+    if (!Number.isFinite(value) || value <= 0) throw new Error(`--iv must be a positive volatility, not "${raw}"`);
+    if (price === undefined) throw new Error('--iv prices a limit order: add "at <price>"');
+    return isPercent ? value / 100 : value;
   }
 
   private async submitOrders(ctx: CommandContext, orders: PlaceOrderOpts[]): Promise<string[]> {

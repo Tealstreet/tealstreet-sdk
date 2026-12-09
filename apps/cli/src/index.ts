@@ -865,9 +865,17 @@ program
   });
 
 // ============ Shorthand Trading Commands ============
-const tradingCommands = [
-  { name: 'buy', desc: 'Buy market/limit order' },
-  { name: 'sell', desc: 'Sell market/limit order' },
+// `forwarded` long options are declared to commander and passed through to the
+// REPL command, which reads them from its parsed flags. Declared rather than
+// `allowUnknownOption`, so a mistyped flag still fails before an order is built.
+const IV_OPTION = {
+  flag: 'iv',
+  value: 'volatility',
+  desc: 'Price an option limit order by implied volatility (0.62 or 62%)',
+};
+const tradingCommands: { name: string; desc: string; forwarded?: { flag: string; value: string; desc: string }[] }[] = [
+  { name: 'buy', desc: 'Buy market/limit order', forwarded: [IV_OPTION] },
+  { name: 'sell', desc: 'Sell market/limit order', forwarded: [IV_OPTION] },
   { name: 'close', desc: 'Close position' },
   { name: 'cancel', desc: 'Cancel orders' },
   { name: 'scale', desc: 'Scale into position' },
@@ -875,20 +883,37 @@ const tradingCommands = [
   { name: 'nuke', desc: 'Cancel all & close all' },
   { name: 'balance', desc: 'Show balance' },
   { name: 'stop', desc: 'Place stop order' },
+  {
+    name: 'options',
+    desc: 'Option chains, one chain, and account greeks',
+    forwarded: [
+      { flag: 'chain', value: 'id', desc: 'Chain id, when an underlying has more than one' },
+      { flag: 'expiry', value: 'date', desc: 'Expiry as YYYY-MM-DD (UTC) or epoch ms; default the nearest' },
+      { flag: 'right', value: 'call|put', desc: 'Calls or puts only' },
+      { flag: 'min', value: 'strike', desc: 'Lowest strike' },
+      { flag: 'max', value: 'strike', desc: 'Highest strike' },
+    ],
+  },
 ];
 
-tradingCommands.forEach(({ name, desc }) => {
-  program
+tradingCommands.forEach(({ name, desc, forwarded = [] }) => {
+  const command = program
     .command(`${name} [args...]`)
     .description(desc)
     .option('-a, --account <account>', 'Account to use')
     .option('-s, --symbol <symbol>', 'Trading symbol')
-    .option('--json', 'Print one JSON result { ok, code, output } for scripts and agents')
-    .action(async (args, options) => {
-      const { runSingleCommand } = await getRepl();
-      const commandString = `${name} ${args.join(' ')}`;
-      await runSingleCommand(commandString, options.account, options.symbol, { json: options.json });
+    .option('--json', 'Print one JSON result { ok, code, output } for scripts and agents');
+  for (const option of forwarded) command.option(`--${option.flag} <${option.value}>`, option.desc);
+  command.action(async (args: string[], options: Record<string, string | boolean | undefined>) => {
+    const { runSingleCommand } = await getRepl();
+    const flags = forwarded.flatMap(({ flag }) =>
+      typeof options[flag] === 'string' ? [`--${flag}=${options[flag]}`] : [],
+    );
+    const commandString = [name, ...args, ...flags].join(' ');
+    await runSingleCommand(commandString, options.account as string | undefined, options.symbol as string | undefined, {
+      json: options.json as boolean | undefined,
     });
+  });
 });
 
 // ============ Command Catalog ============

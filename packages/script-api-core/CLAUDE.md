@@ -299,6 +299,21 @@ Three rules that are load-bearing:
   consumed as SOURCE by V2 and V3 under the tealchart/tealscript carveout.
   JSON Schema is what every consumer wants anyway.
 
+### The option reads share one implementation with the CLI command
+
+`getOptionChains`, `getOptionChain` and `getAccountGreeks` (TEAL-431) are
+answered by `src/options/optionReads.ts`, which `createCoreAdapter` calls with
+the account's exchange and cli-core's `options` command calls with the session
+exchange. It copies an `OptionChainQuery` once, keeping only its own fields, so
+a script getter cannot change what the venue sees and a tool's `account` never
+reaches it. A host exchange without the method REFUSES ("does not support
+option chains") rather than answering `[]`: an empty chain and a host that
+cannot ask are different answers, the same rule `getCandles` follows. They sit
+in every runtime slice, the CLI's included; whether an account has options is
+the venue's question, and its base fallback rejects naming the venue. There is
+no option WRITE here: an option order is `placeOrder` with the existing
+`impliedVolatility` field, and the Agent refuses option orders (TEAL-426).
+
 ## `readPath` / `writePath` are generic, and that is the point
 
 They used to be annotated `(method: ReadMethodName): ApiPath`, which widened
