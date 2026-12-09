@@ -2698,7 +2698,7 @@ mod tests {
                     ],
                     venue,
                 ),
-                options: false,
+                options: None,
                 market_refresh: any(
                     &[
                         "bybit",
@@ -2865,7 +2865,11 @@ mod tests {
             ) else {
                 panic!("{venue} engine constructs");
             };
-            assert_eq!(engine.inner.capabilities().options, options, "{venue}");
+            assert_eq!(
+                engine.inner.capabilities().options.is_some(),
+                options,
+                "{venue}"
+            );
         }
     }
 

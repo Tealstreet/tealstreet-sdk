@@ -680,9 +680,10 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
 #[test]
 fn whole_batch_preflight_rejects_duplicate_ids_and_unsupported_shapes() {
     assert!(
-        !KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
+        KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
             .capabilities()
             .options
+            .is_none()
     );
     for invalid in ["duplicate", "bracket", "type", "id", "iv"] {
         let mut h = H::new(true);

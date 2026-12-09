@@ -2354,6 +2354,16 @@ options account gets its own exchange name instead. Option markets carry
 `exchange.capabilities` (`optionChain`, `optionExpiries`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
 perp ticker path is unchanged when options are on.
 
+**What an option order may look like is `exchange.capabilities.optionCapabilities`**
+(`safe_cex_engine::OptionCapabilities`, TEAL-423): market orders, IV pricing, triggers,
+reduce-only on a resting order, native amend, the time-in-force set, the greek source
+and RFQ. Hide a control it lacks; the engine refuses that shape `unsupported`/`notSent`
+before I/O on any market whose derivative terms name a call or put. `optionChain` and
+`optionExpiries` follow its `chain`; `accountGreeks` is true only for `'venue'`
+(`'derived'` means hosts sum position greeks). The `options` boolean stays on the JSON
+record and the wire only because deployed DELEGATED clients validate it; read the record.
+Each venue declares its record beside its option code, citing the venue's docs.
+
 ### Decision Flow
 
 ```

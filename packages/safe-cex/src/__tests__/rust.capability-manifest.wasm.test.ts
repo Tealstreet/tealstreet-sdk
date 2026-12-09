@@ -4,6 +4,7 @@ import type { ExchangeName, ExchangeOptions } from '../types';
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -95,7 +96,9 @@ it(
       const account = await loadCapabilities(name, { ...ACCOUNT_OPTIONS, ...CREDENTIAL_SHAPES[name] });
       const publicOnly = await loadCapabilities(name, { key: '', secret: '', publicDataOnly: true });
       const axes = new Set([...Object.keys(account), ...Object.keys(publicOnly)]) as Set<keyof ExchangeCapabilities>;
-      for (const axis of axes) if (account[axis] !== publicOnly[axis]) credentialDependent.push(`${name}.${axis}`);
+      for (const axis of axes) {
+        if (!isDeepStrictEqual(account[axis], publicOnly[axis])) credentialDependent.push(`${name}.${axis}`);
+      }
       generated[name] = account;
     }
     // An account-dependent axis would make the manifest describe one account, not the venue.

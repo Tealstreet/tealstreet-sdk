@@ -3274,7 +3274,9 @@ impl Venue for BybitLinear {
             bybit_execution_controls: true,
             reject_client_slippage: self.variant.is_hyro(),
             inverse_closed_positions: self.variant == Variant::Inverse,
-            options: self.category_enabled(Category::Option),
+            options: self
+                .category_enabled(Category::Option)
+                .then_some(options::OPTION_CAPABILITIES),
             // HyroTrader exposes no identity endpoint; `fetch_identity` refuses it.
             account: if self.variant.is_hyro() {
                 safe_cex_engine::AccountLookup::Unsupported
