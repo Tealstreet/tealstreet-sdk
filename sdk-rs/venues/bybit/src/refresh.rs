@@ -542,19 +542,19 @@ impl BybitLinear {
     }
     fn commit_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
         let mut walk = self.market_refresh.active.take().expect("completed walk");
+        let (current, kept): (Vec<Market>, Vec<Market>) = cx
+            .store
+            .markets()
+            .iter()
+            .cloned()
+            .partition(|market| self.is_option(&market.symbol));
         // An option walk keeps every other category's rows, metadata and catalogue.
-        let (mut catalogs, mut classifications, mut derivatives, mut order_caps) =
-            if walk.reach == Reach::Options {
-                (
-                    self.catalogs.clone(),
-                    self.classification.clone(),
-                    self.derivatives.clone(),
-                    self.order_caps.clone(),
-                )
-            } else {
-                Default::default()
-            };
-        let mut markets = Vec::new();
+        let options = walk.reach == Reach::Options;
+        let mut catalogs = take_if(options, &mut self.catalogs);
+        let mut classifications = take_if(options, &mut self.classification);
+        let mut derivatives = take_if(options, &mut self.derivatives);
+        let mut order_caps = take_if(options, &mut self.order_caps);
+        let mut markets = if options { kept } else { Vec::new() };
         let mut listed_options = None;
         for category in self.categories() {
             if !walk.lists.contains_key(&(category, false)) {
@@ -586,33 +586,23 @@ impl BybitLinear {
                 markets.extend(rows);
             }
         }
-        if walk.reach == Reach::Options {
-            markets = cx
-                .store
-                .markets()
-                .iter()
-                .filter(|market| !self.is_option(&market.symbol))
-                .cloned()
-                .collect();
-        }
         let listed = listed_options.is_some();
         let listed_options = listed_options.unwrap_or_default();
         // An outage can answer an empty listing; it never expires every option.
-        if markets.is_empty() || (walk.reach == Reach::Options && listed_options.is_empty()) {
+        if markets.is_empty() || (options && listed_options.is_empty()) {
             let error = VenueError::new("Bybit market refresh returned an empty catalogue")
                 .kind(ErrorKind::VenueUnavailable);
+            if options {
+                self.catalogs = catalogs;
+                self.classification = classifications;
+                self.derivatives = derivatives;
+                self.order_caps = order_caps;
+            }
             self.market_refresh.active = Some(walk);
             self.fail_refresh(cx, error);
             return;
         }
         // Options append and expire in place, so no held option loses its market.
-        let current: Vec<Market> = cx
-            .store
-            .markets()
-            .iter()
-            .filter(|market| self.is_option(&market.symbol))
-            .cloned()
-            .collect();
         let merged = option_listing::merge(&current, listed_options, |_| true);
         // An expired row keeps the terms and metadata it was listed with.
         for market in &merged.markets {
@@ -709,6 +699,14 @@ impl BybitLinear {
         self.derivatives
             .get(symbol)
             .is_some_and(|product| product.kind != ProductKind::Future)
+    }
+}
+
+fn take_if<K, V>(take: bool, map: &mut HashMap<K, V>) -> HashMap<K, V> {
+    if take {
+        std::mem::take(map)
+    } else {
+        HashMap::new()
     }
 }
 

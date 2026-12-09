@@ -3,7 +3,7 @@
 //! new ones append, and a row the listing dropped stays, inactive, so positions,
 //! orders and history keep resolving it. Market slots are never reused in a session.
 use crate::model::Market;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A refresh at the first expiry plus this, so the venue has settled and relisted.
 pub const AFTER_EXPIRY_MS: f64 = 120_000.;
@@ -28,20 +28,19 @@ pub fn merge(
     listed: Vec<Market>,
     is_option: impl Fn(&Market) -> bool,
 ) -> Merge {
-    let mut listed: HashMap<String, Market> = listed
-        .into_iter()
-        .map(|market| (market.symbol.clone(), market))
-        .collect();
-    let mut merge = Merge::default();
-    let known: HashSet<&str> = current
+    let index: HashMap<String, usize> = listed
         .iter()
-        .map(|market| market.symbol.as_str())
+        .enumerate()
+        .map(|(at, market)| (market.symbol.clone(), at))
         .collect();
+    let mut listed: Vec<Option<Market>> = listed.into_iter().map(Some).collect();
+    let mut merge = Merge::default();
     merge.markets.reserve(current.len() + listed.len());
     for market in current {
+        let fresh = index.get(&market.symbol).and_then(|&at| listed[at].take());
         if !is_option(market) {
             merge.markets.push(market.clone());
-        } else if let Some(fresh) = listed.remove(&market.symbol) {
+        } else if let Some(fresh) = fresh {
             merge.markets.push(fresh);
         } else {
             if market.active {
@@ -53,15 +52,10 @@ pub fn merge(
             });
         }
     }
-    let mut order: Vec<String> = listed
-        .keys()
-        .filter(|symbol| !known.contains(symbol.as_str()))
-        .cloned()
-        .collect();
-    order.sort_unstable();
-    for symbol in order {
-        let market = listed.remove(&symbol).expect("listed symbol");
-        merge.added.push(symbol);
+    let mut appended: Vec<Market> = listed.into_iter().flatten().collect();
+    appended.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+    for market in appended {
+        merge.added.push(market.symbol.clone());
         merge.markets.push(market);
     }
     merge
