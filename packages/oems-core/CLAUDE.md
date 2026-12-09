@@ -315,6 +315,15 @@ linear notional needs a price; one with no limit price and no `lastPrice` used
 to compute as 0 and pass the limit. The command bar made it reachable, since it
 can name a symbol whose ticker never loaded.
 
+**Options are refused, all of them (TEAL-426, Sam 2026-12-09).** `isOption`
+rides positions, orders and markets, optional so older producers stay valid;
+`boundContext` keeps only a literal `true` and adds no key otherwise. A symbol
+is an option when ANY ref on that account and symbol says so. A bulk reduce or
+close (no `symbols` named) skips options in ONE row naming them; naming one, or
+any place, stop, amend, leverage or cancel touching one, is refused with the
+exported `OEMS_OPTION_REFUSAL`. A cancel still cancels its non-option orders.
+Lift this only once the confirm card shows premium, maximum loss and breakeven.
+
 A stale context refuses the WHOLE plan rather than resolving against it. "Reduce
 by 30%" against minute-old sizes is a wrong number wearing a confirm button.
 
