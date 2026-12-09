@@ -36,8 +36,8 @@ tested venue a resting limit entry had no live stop before it filled. Partial fi
 | MEXC futures | yes | yes | DOGE_USDC 20@0.04358 + 10@0.04553: two stops, `profitLossVolType` SEPARATE |
 | Hyperliquid (`normalTpsl`) | yes | yes | DOGE 260@0.043846 + 240@0.045721: two Stop Market, `isPositionTpsl` false |
 | Backpack (market entries) | yes | yes | DOGE_USDC_PERP 250@0.04365 + 230@0.04560: two triggers, each `relatedOrderId` its entry |
-| ApexOmni | see below | see below | |
-| Lighter (limit entries) | see below | see below | |
+| ApexOmni | yes | yes | DOGE-USDT 150@0.0437 + 100@0.0457: two STOP_MARKET legs (`isPositionTpsl` true, own sizes) |
+| Lighter (limit entries, OTO) | yes | yes | DOGE 250@0.043501 + 250@0.045479: two stop children; an amount-0 child takes its parent's fill |
 
 Not live-tested:
 
