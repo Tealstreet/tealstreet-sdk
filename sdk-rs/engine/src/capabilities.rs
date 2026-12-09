@@ -527,7 +527,7 @@ mod tests {
     fn option_json_keeps_the_boolean_beside_the_record() {
         let without = serde_json::to_value(Capabilities::BASE).unwrap();
         assert_eq!(without["options"], false);
-        assert_eq!(without["optionCapabilities"], serde_json::Value::Null);
+        assert!(without["optionCapabilities"].is_null());
         let with = serde_json::to_value(Capabilities {
             options: Some(OptionCapabilities {
                 account_greeks: OptionGreeksSource::Derived,
