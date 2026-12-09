@@ -525,7 +525,7 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
     }));
     h.respond("/eapi/v1/ticker", 200, DAILY);
     assert!(!h.done.iter().any(|(id, _)| *id == 101));
-    h.respond("/eapi/v1/mark",200,r#"[{"symbol":"BTC-261225-85000-C","markPrice":"3845.503","markIV":"0.36","bidIV":"0.35","askIV":"-1","delta":"0.44767474","gamma":"0.00003129","vega":"137.16680603","theta":"-37.86983988"}]"#);
+    h.respond("/eapi/v1/mark",200,r#"[{"symbol":"BTC-261225-85000-C","markPrice":"3845.503","markIV":"0.36","bidIV":"0.35","askIV":"-1","delta":"0.44767474","gamma":"0.00003129","vega":"137.16680603","theta":"-37.86983988","highPriceLimit":"6100","lowPriceLimit":"1600","riskFreeInterest":"0.0295"}]"#);
     let result = h
         .done
         .iter()
@@ -539,9 +539,27 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         result.contains("\"chain\":\"BTCUSDT\",\"index\":\"BTCUSDT\",\"settlementPrice\":null")
     );
     assert!(result.contains("\"isInverse\":false"));
-    assert!(result.contains("\"askIv\":0.0"));
-    assert!(result.contains("\"vega\":137.16680603"));
-    assert!(result.contains("\"underlyingPrice\":81565.34009019"));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(result).unwrap();
+    // A chain row is a market and an ordinary ticker carrying `option`.
+    assert!(rows[0].get("quote").is_none());
+    assert_eq!(
+        rows[0]["ticker"],
+        serde_json::json!({
+            "id":"BTC-261225-85000-C", "symbol":"BTC-261225-85000-C", "bid":3885.0, "ask":3930.0,
+            "last":4520.0, "mark":3845.503, "index":81565.34009019, "percentage":18.5,
+            "openInterest":0.0, "fundingRate":0.0, "fundingTime":0.0, "volume":2.22,
+            "quoteVolume":9831.45,
+            "option":{
+                // Binance's -1 ask IV is no quote; its ticker carries no touch sizes.
+                "markIv":0.36, "bidIv":0.35, "askIv":null, "bidSize":null, "askSize":null,
+                "underlyingPrice":81565.34009019, "forwardPrice":null,
+                "minPrice":1600.0, "maxPrice":6100.0,
+                "greeks":{"delta":0.44767474, "gamma":0.00003129, "vega":137.16680603,
+                    "theta":-37.86983988, "rho":null, "convention":"bsQuote",
+                    "units":"Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day"}
+            }
+        })
+    );
     assert!(h.requests.is_empty());
     assert!(h.sockets.is_empty());
 }
@@ -644,6 +662,8 @@ fn account_greeks_use_the_selected_read_identity_and_exact_native_units() {
         .unwrap();
     assert!(result.contains("\"underlying\":\"BTC\""));
     assert!(result.contains("\"delta\":-0.05"));
+    assert!(result.contains("\"rho\":null"));
+    assert!(result.contains("\"convention\":\"unmeasured\""));
     assert!(result.contains("scale not measured"));
 }
 #[test]

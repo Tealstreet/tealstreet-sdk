@@ -50,7 +50,7 @@ import {
   mapBinanceOptionMarket,
   mapBinanceOptionOrder,
   mapBinanceOptionPosition,
-  mapBinanceOptionQuote,
+  mapBinanceOptionChainTicker,
   mapBinanceOptionTicker,
   optionContractsByUnderlying,
 } from './binanceoptions.mappers';
@@ -192,8 +192,8 @@ export class BinanceOptionsExchange extends BaseExchange {
     if (ambiguous) throw ambiguous;
     const { tickers, marks } = await this.fetchTickerAndMarkRows();
     const tickerBySymbol = new Map(tickers.map((t) => [t.symbol, t]));
-    const quotes = marks.map((m) => mapBinanceOptionQuote(m, tickerBySymbol.get(m.symbol)));
-    return buildOptionChain(this.store.markets, quotes, query);
+    const rows = marks.map((m) => mapBinanceOptionChainTicker(m, tickerBySymbol.get(m.symbol)));
+    return buildOptionChain(this.store.markets, rows, query);
   };
 
   fetchOptionChains = async (): Promise<OptionChainSummary[]> => optionChains(this.store.markets);

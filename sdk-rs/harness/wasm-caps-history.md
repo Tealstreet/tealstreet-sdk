@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-09 — Derive family (new)
+
+New family for the Derive public-data venue (TEAL-229). The first cap is a decision: a local
+`rust:build-wasm --venue derive` with pinned binaryen 132 measured 1740820 B (web and Node
+identical); rule 17 gives ceil((1740820 + 10 KiB) / 1 KiB) KiB = 1751040 B. CI's sealed
+measurement replaces it if it differs, and later Derive PRs raise it as they add code.
+
+The combined engine now includes the Derive feature. A local combined build with the same
+toolchain measured 19397053 B against a cap of 19172352 B; rule 17 gives
+ceil((19397053 + 10 KiB) / 1 KiB) KiB = 19407872 B. Merging master after #4161 raised the
+base combined cap by 13312 B (19172352 to 19185664), so the Derive delta of 235520 B now sits
+on that base: 19421184 B. CI's combined measurement replaces it if it differs.
+
 ## 2026-12-08 — Hyperliquid on-demand amend quotes (EWR/F3N)
 
 PR #4151 source `c6cf9fd01e050ee741f93e0782c8bec619bd8e36`, measured by
@@ -4748,3 +4761,16 @@ Cause: TEAL-422 option chain/index/settlementPrice terms plus the merged TEAL-42
 | --- | ---: | ---: | ---: |
 | combined | 19174551 (job 148075856969) | 19172352 | 19185664 |
 | bybit | 2893888 (job 148075858145) | 2891776 | 2905088 |
+
+## 2026-12-09 — #4172 raises caps at d11b0baa
+
+At #4172 head `d11b0baa`, Rust SDK run 48282016601 measures the module below over
+its cap; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth against base `8a35c16a` (local `build.sh --venue binance`, binaryen 132): binance +4751 B (2697153 B to 2701904 B).
+Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention, rho) in `sdk-rs/venues/binance` and the engine's shared option-chain module.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2700433 (job 148227738883) | 2697216 | 2711552 |

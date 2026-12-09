@@ -6,8 +6,10 @@ use crate::wire::*;
 use crate::{BybitLinear, Category, MARKETS_PATH, Pending, Rest, Then, venue_error};
 use safe_cex_engine::classify::{self, Native, NativeCode, ReadRetry, Released};
 use safe_cex_engine::json::ArrayAt;
-use safe_cex_engine::model::{OptionChainQuery, OptionGreeks};
-use safe_cex_engine::option_chains::{self, OptionTerms};
+use safe_cex_engine::model::{GreekConvention, OptionChainQuery, OptionGreeks, Ticker};
+use safe_cex_engine::option_chains::{
+    self, ChainRow, OptionMarket, OptionTicker, TickerOption, implied_volatility,
+};
 use safe_cex_engine::request_context::{
     Context, Credential, Operation, Policy, RetryEvidence, RetryPolicy,
 };
@@ -16,7 +18,15 @@ use serde::{Deserialize, Serialize};
 
 type Opt<'a> = Option<Str<'a>>;
 
+/// `bsQuote`, measured 2026-12-09 on 652 live BTC rows of `/v5/market/tickers?category=option`
+/// against Black-Scholes at `markIv`, `underlyingPrice`, zero rates and the listed
+/// `deliveryTime`: median relative error 0.00% delta, 0.03% gamma, 0.01% vega per vol
+/// point, 0.02% theta per calendar day, all in the USDT premium.
 pub(crate) const GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day";
+/// Position and coin totals are not the per-unit ticker figures; nothing has measured them.
+pub(crate) const POSITION_UNITS: &str =
+    "As /v5/position/list reports them for the whole position; scale not measured";
+const ACCOUNT_UNITS: &str = "As /v5/asset/coin-greeks reports them; scale not measured";
 
 /// Bybit option orders, from `POST /v5/order/create` and `/v5/order/amend`
 /// (bybit-exchange.github.io/docs/v5/order/create-order): `orderType` Market or
@@ -45,7 +55,7 @@ pub enum Request {
     Chain {
         context: Context,
         query: OptionChainQuery,
-        quotes: Vec<Quote>,
+        quotes: Vec<OptionTicker>,
         invalid: bool,
     },
     Greeks {
@@ -75,21 +85,6 @@ fn malformed() -> VenueError {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Quote {
-    symbol: String,
-    bid: f64,
-    ask: f64,
-    mark: f64,
-    mark_iv: f64,
-    bid_iv: f64,
-    ask_iv: f64,
-    underlying_price: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    greeks: Option<OptionGreeks>,
-}
-
-#[derive(Serialize)]
 pub struct AccountGreeks {
     underlying: String,
     #[serde(flatten)]
@@ -111,19 +106,67 @@ struct CoinGreeks<'a> {
     total_theta: Opt<'a>,
 }
 
+/// A published finite decimal; absent or empty is unknown, never zero.
+fn known(value: &Opt<'_>) -> Option<f64> {
+    present(value).map(float).filter(|value| value.is_finite())
+}
+
+/// Bybit publishes no rho; `None` when it published no greek at all.
 pub(crate) fn greeks(
-    delta: &Opt<'_>,
-    gamma: &Opt<'_>,
-    vega: &Opt<'_>,
-    theta: &Opt<'_>,
+    [delta, gamma, vega, theta]: [&Opt<'_>; 4],
+    convention: GreekConvention,
+    units: &str,
 ) -> Option<OptionGreeks> {
-    present(delta).map(|_| OptionGreeks {
-        delta: or_zero(delta),
-        gamma: or_zero(gamma),
-        vega: or_zero(vega),
-        theta: or_zero(theta),
-        units: GREEK_UNITS.into(),
-    })
+    let greeks = OptionGreeks {
+        delta: known(delta),
+        gamma: known(gamma),
+        vega: known(vega),
+        theta: known(theta),
+        rho: None,
+        convention,
+        units: units.into(),
+    };
+    [greeks.delta, greeks.gamma, greeks.vega, greeks.theta]
+        .iter()
+        .any(Option::is_some)
+        .then_some(greeks)
+}
+
+/// A chain row's ticker. Bybit publishes no forward price and no matchable price
+/// band on its tickers, so those stay unknown.
+fn option_ticker(row: &TickerRow<'_>) -> OptionTicker {
+    OptionTicker {
+        ticker: Ticker {
+            id: row.symbol.to_string(),
+            symbol: row.symbol.to_string(),
+            bid: or_zero(&row.bid1_price),
+            ask: or_zero(&row.ask1_price),
+            last: or_zero(&row.last_price),
+            mark: or_zero(&row.mark_price),
+            index: or_zero(&row.index_price),
+            percentage: or_zero(&row.change24h) * 100.0,
+            open_interest: or_zero(&row.open_interest),
+            volume: or_zero(&row.volume24h),
+            quote_volume: or_zero(&row.turnover24h),
+            ..Ticker::default()
+        },
+        option: TickerOption {
+            mark_iv: known(&row.mark_iv).and_then(implied_volatility),
+            bid_iv: known(&row.bid1_iv).and_then(implied_volatility),
+            ask_iv: known(&row.ask1_iv).and_then(implied_volatility),
+            bid_size: known(&row.bid1_size),
+            ask_size: known(&row.ask1_size),
+            underlying_price: known(&row.underlying_price).filter(|price| *price > 0.0),
+            forward_price: None,
+            greeks: greeks(
+                [&row.delta, &row.gamma, &row.vega, &row.theta],
+                GreekConvention::BsQuote,
+                GREEK_UNITS,
+            ),
+            min_price: None,
+            max_price: None,
+        },
+    }
 }
 
 pub(crate) fn on_item(request: &mut Request, item: &str) {
@@ -136,6 +179,14 @@ pub(crate) fn on_item(request: &mut Request, item: &str) {
                     || [
                         &row.bid1_price,
                         &row.ask1_price,
+                        &row.bid1_size,
+                        &row.ask1_size,
+                        &row.last_price,
+                        &row.index_price,
+                        &row.change24h,
+                        &row.open_interest,
+                        &row.volume24h,
+                        &row.turnover24h,
                         &row.mark_price,
                         &row.mark_iv,
                         &row.bid1_iv,
@@ -152,17 +203,7 @@ pub(crate) fn on_item(request: &mut Request, item: &str) {
                     *invalid = true;
                     return;
                 }
-                quotes.push(Quote {
-                    symbol: row.symbol.into_owned(),
-                    bid: or_zero(&row.bid1_price),
-                    ask: or_zero(&row.ask1_price),
-                    mark: or_zero(&row.mark_price),
-                    mark_iv: or_zero(&row.mark_iv),
-                    bid_iv: or_zero(&row.bid1_iv),
-                    ask_iv: or_zero(&row.ask1_iv),
-                    underlying_price: or_zero(&row.underlying_price),
-                    greeks: greeks(&row.delta, &row.gamma, &row.vega, &row.theta),
-                });
+                quotes.push(option_ticker(&row));
             } else {
                 *invalid = true;
             }
@@ -185,11 +226,13 @@ pub(crate) fn on_item(request: &mut Request, item: &str) {
                 rows.push(AccountGreeks {
                     underlying: row.base_coin.into_owned(),
                     greeks: OptionGreeks {
-                        delta: or_zero(&row.total_delta),
-                        gamma: or_zero(&row.total_gamma),
-                        vega: or_zero(&row.total_vega),
-                        theta: or_zero(&row.total_theta),
-                        units: GREEK_UNITS.into(),
+                        delta: known(&row.total_delta),
+                        gamma: known(&row.total_gamma),
+                        vega: known(&row.total_vega),
+                        theta: known(&row.total_theta),
+                        rho: None,
+                        convention: GreekConvention::Unmeasured,
+                        units: ACCOUNT_UNITS.into(),
                     },
                 });
             } else {
@@ -197,19 +240,6 @@ pub(crate) fn on_item(request: &mut Request, item: &str) {
             }
         }
     }
-}
-
-#[derive(Serialize)]
-struct OptionMarket<'a> {
-    #[serde(flatten)]
-    market: &'a safe_cex_engine::model::Market,
-    option: OptionTerms<'a>,
-}
-
-#[derive(Serialize)]
-struct ChainRow<'a> {
-    market: OptionMarket<'a>,
-    quote: &'a Quote,
 }
 
 impl BybitLinear {
@@ -455,29 +485,19 @@ impl BybitLinear {
                     .filter(|row| option_chains::matches(row, &query))
                     .filter_map(|product| {
                         let market = cx.store.markets().get(product.market as usize)?;
-                        let quote = quotes.iter().find(|quote| quote.symbol == market.symbol)?;
+                        let ticker = quotes
+                            .iter()
+                            .find(|quote| quote.ticker.symbol == market.symbol)?;
                         Some(ChainRow {
                             market: OptionMarket {
                                 market,
                                 option: option_chains::terms(product, market)?,
                             },
-                            quote,
+                            ticker,
                         })
                     })
                     .collect();
-                rows.sort_by(|left, right| {
-                    left.market
-                        .option
-                        .expiry
-                        .total_cmp(&right.market.option.expiry)
-                        .then_with(|| {
-                            left.market
-                                .option
-                                .strike
-                                .total_cmp(&right.market.option.strike)
-                        })
-                        .then_with(|| left.market.option.right.cmp(right.market.option.right))
-                });
+                option_chains::sort_rows(&mut rows);
                 serde_json::to_string(&rows)
             }
         };

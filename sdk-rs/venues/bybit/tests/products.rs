@@ -11,7 +11,7 @@ use support::Options;
 const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#;
 const OPTION: &str = "BTC-25DEC26-100000-C-USDT";
 const OPTIONS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","status":"Trading","baseCoin":"BTC","quoteCoin":"USDT","settleCoin":"USDT","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}},{"symbol":"ETH-25DEC26-3000-P-USDT","status":"Trading","baseCoin":"ETH","quoteCoin":"USDT","settleCoin":"USDT","optionsType":"Put","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.1","minOrderQty":"0.1","maxOrderQty":"100"},"priceFilter":{"tickSize":"0.5","minPrice":"0.5"}}],"nextPageCursor":""}}"#;
-const QUOTE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","bid1Price":"1000","ask1Price":"1010","markPrice":"1005","lastPrice":"1000","markIv":"0.5","bid1Iv":"0.49","ask1Iv":"0.51","underlyingPrice":"99000","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}}"#;
+const QUOTE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","bid1Price":"1000","bid1Size":"1.5","ask1Price":"1010","ask1Size":"2","markPrice":"1005","indexPrice":"98950","lastPrice":"1000","markIv":"0.5","bid1Iv":"0.49","ask1Iv":"0","underlyingPrice":"99000","openInterest":"12","volume24h":"3","turnover24h":"297000","change24h":"-0.05","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}}"#;
 
 #[test]
 fn after_failure_option_rejection_keeps_the_later_option() {
@@ -303,7 +303,25 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
     assert_eq!(chain[0]["market"]["option"]["index"], "BTCUSDT");
     assert!(chain[0]["market"]["option"]["settlementPrice"].is_null());
     assert_eq!(chain[0]["market"]["isInverse"], false);
-    assert_eq!(chain[0]["quote"]["greeks"]["delta"], 0.4);
+    // A chain row is a market and an ordinary ticker carrying `option`.
+    assert!(chain[0].get("quote").is_none());
+    assert_eq!(
+        chain[0]["ticker"],
+        serde_json::json!({
+            "id":"BTC-25DEC26-100000-C-USDT", "symbol":"BTC-25DEC26-100000-C-USDT",
+            "bid":1000.0, "ask":1010.0, "last":1000.0, "mark":1005.0, "index":98950.0,
+            "percentage":-5.0, "openInterest":12.0, "fundingRate":0.0, "fundingTime":0.0,
+            "volume":3.0, "quoteVolume":297000.0,
+            "option":{
+                // Bybit's "0" ask IV is no quote, never a zero volatility.
+                "markIv":0.5, "bidIv":0.49, "askIv":null, "bidSize":1.5, "askSize":2.0,
+                "underlyingPrice":99000.0, "forwardPrice":null, "minPrice":null, "maxPrice":null,
+                "greeks":{"delta":0.4, "gamma":0.01, "vega":12.0, "theta":-8.0, "rho":null,
+                    "convention":"bsQuote",
+                    "units":"Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day"}
+            }
+        })
+    );
     h.command(Command::FetchOptionChains { command: 52 });
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(h.result(52).unwrap().as_ref().unwrap()).unwrap(),
@@ -316,12 +334,11 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
     let request = h.take("/v5/asset/coin-greeks");
     assert!(Harness::header(&request, "X-BAPI-SIGN").is_some());
     h.reply(request.id, 200, r#"{"retCode":0,"result":{"list":[{"baseCoin":"BTC","totalDelta":"1","totalGamma":"2","totalVega":"3","totalTheta":"-4"}]}}"#);
-    assert!(
-        h.result(53)
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("\"theta\":-4.0")
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(h.result(53).unwrap().as_ref().unwrap()).unwrap(),
+        serde_json::json!([{"underlying":"BTC", "delta":1.0, "gamma":2.0, "vega":3.0, "theta":-4.0,
+            "rho":null, "convention":"unmeasured",
+            "units":"As /v5/asset/coin-greeks reports them; scale not measured"}])
     );
     let mut opts = order(OPTION, 0.12);
     opts.price = None;
@@ -395,14 +412,14 @@ fn malformed_option_stream_greeks_preserve_proven_position_and_frame_values() {
             assert_eq!(values, [0.4, 0.01, 12.0, -8.0]);
         }
     }
-    // Empty optional values follow REST policy: absent gamma is represented as 0.
+    // An empty greek is unpublished: unknown, never zero.
     h.message(
         "/private",
         &message(&row.replace(r#""gamma":"0.01""#, r#""gamma":"""#)),
     );
     assert_eq!(
         h.engine.store().position_greeks().unwrap()[0].greeks.gamma,
-        0.0
+        None
     );
     h.message("/private", &message(row));
     assert_eq!(h.engine.store().position_greeks().unwrap(), greeks);
@@ -439,7 +456,12 @@ fn category_snapshots_and_private_rows_preserve_siblings_and_native_inverse_sizi
     assert_eq!(inverse.notional, 1000.0);
     assert!((inverse.contracts - 0.01500002).abs() < 0.000001);
     let greek = &h.engine.store().position_greeks().unwrap()[0];
-    assert_eq!(greek.greeks.delta, 0.4);
+    assert_eq!(greek.greeks.delta, Some(0.4));
+    assert_eq!(
+        greek.greeks.convention,
+        safe_cex_engine::model::GreekConvention::Unmeasured,
+        "position totals are not the measured per-unit figures"
+    );
     let opts = order("BTCUSD", 42.6);
     h.command(Command::PlaceOrders {
         command: 71,
@@ -1147,7 +1169,7 @@ fn unidentified_rest_neighbor_preserves_exactly_one_fresh_option_greek_and_remov
         let greeks = h.engine.store().position_greeks().unwrap();
         assert_eq!(greeks.len(), usize::from(!close));
         if !close {
-            assert_eq!(greeks[0].greeks.delta, 0.7);
+            assert_eq!(greeks[0].greeks.delta, Some(0.7));
         }
     }
 }

@@ -71,7 +71,7 @@ impl JsNumberOutput for safe_cex_types::DataProvenance {
 impl JsNumberOutput for safe_cex_types::ExchangeName {
     fn check_number_output(&self) {
         // #3034 restores Binance Options to the strict metadata roster; output eligibility must match.
-        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Coinbase, Coinbasespot, Cryptocom, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
+        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Coinbase, Coinbasespot, Cryptocom, Derive, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
     }
 }
 
@@ -191,7 +191,19 @@ impl JsNumberOutput for safe_cex_types::MarketLimitsPrice {
 
 impl JsNumberOutput for safe_cex_types::OptionGreeks {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { delta, gamma, vega, theta, units });
+        crate::js_number_output!(self, struct { delta, gamma, vega, theta, rho, convention, units });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::GreekConvention {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { BsQuote, PaPremium, Unmeasured });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::TickerOption {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, struct { mark_iv, bid_iv, ask_iv, bid_size, ask_size, underlying_price, forward_price, greeks, min_price, max_price });
     }
 }
 
@@ -386,7 +398,7 @@ impl JsNumberOutput for safe_cex_types::Position {
 
 impl JsNumberOutput for safe_cex_types::Ticker {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { observed_at, id, symbol, bid, ask, last, mark, index, mid_price, percentage, open_interest, funding_rate, funding_time, volume, quote_volume, timestamp } passthrough { info });
+        crate::js_number_output!(self, struct { observed_at, id, symbol, bid, ask, last, mark, index, mid_price, percentage, open_interest, funding_rate, funding_time, volume, quote_volume, timestamp, option } passthrough { info });
     }
 }
 
