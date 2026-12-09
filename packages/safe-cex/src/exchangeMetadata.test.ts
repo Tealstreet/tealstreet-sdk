@@ -429,7 +429,14 @@ describe('exchangeMetadata', () => {
     });
 
     it('exchanges not verified for public-only should have supportsPublicOnly: false', () => {
-      const expectedFalse: ExchangeName[] = ['backpack', 'bitgetinverse', 'bitgetusdc', 'coinbasespot', 'txflow'];
+      const expectedFalse: ExchangeName[] = [
+        'backpack',
+        'bitgetinverse',
+        'bitgetusdc',
+        'coinbasespot',
+        'derive',
+        'txflow',
+      ];
       expectedFalse.forEach((name) => {
         expect(exchangeMetadata[name].supportsPublicOnly, `${name}: expected supportsPublicOnly to be false`).toBe(
           false,

@@ -1,0 +1,16 @@
+# Derive agent notes
+
+The wire mapping, endpoints, signing and PR sequence live in
+`docs/plans/DERIVE_RUST_PORT.md`. The test-only TS reference in
+`packages/safe-cex/src/__tests__/reference/derive/` implements the same mapping;
+change the spec, the reference and this crate together.
+
+Only perpetuals are ported. Options will follow a separate design (TEAL-420), so keep
+instrument handling keyed by Derive's `instrument_type` rather than assuming every
+instrument is a perp.
+
+Book listeners are held by symbol. One registered before markets load subscribes when the
+socket opens, after the ticker frame; the instrument id is resolved from the store then.
+
+`REFERRAL_CODE` in `src/lib.rs` is the only copy of Tealstreet's referral wallet. Derive has
+not confirmed it yet.

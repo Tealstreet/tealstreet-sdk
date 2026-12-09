@@ -28,6 +28,7 @@ fn name(exchange: &ExchangeName) -> &'static str {
         ExchangeName::Coinbase => "coinbase",
         ExchangeName::Coinbasespot => "coinbasespot",
         ExchangeName::Cryptocom => "cryptocom",
+        ExchangeName::Derive => "derive",
         ExchangeName::Grvt => "grvt",
         ExchangeName::Hyperliquid => "hyperliquid",
         ExchangeName::Hyperliquidspot => "hyperliquidspot",
@@ -122,6 +123,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             let clean = symbol.find('|').map(|i| &symbol[i + 1..]).unwrap_or(symbol);
             format!("{}USDC", clean.strip_suffix("-PERP").unwrap_or(clean))
         }
+        "derive" => format!("{}USDC", symbol.strip_suffix("-PERP").unwrap_or(symbol)),
         "hyperliquidspot" | "krakenspot" => symbol.replacen('/', "", 1),
         "kraken" | "kucoin" => {
             let exchange = name(exchange);
@@ -170,7 +172,7 @@ pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
         "coinbase" => format!("{base}-PERP-INTX"),
         "coinbasespot" | "kucoinspot" | "txflow" => format!("{base}-{quote}"),
         "paradex" => format!("{base}-{quote}-PERP"),
-        "hyperliquid" => format!("{base}-PERP"),
+        "hyperliquid" | "derive" => format!("{base}-PERP"),
         "hyperliquidspot" | "krakenspot" => format!("{base}/{quote}"),
         "kraken" => format!("PF_{}{quote}", if base == "BTC" { "XBT" } else { base }),
         "kucoin" => format!("{}{quote}M", if base == "BTC" { "XBT" } else { base }),
