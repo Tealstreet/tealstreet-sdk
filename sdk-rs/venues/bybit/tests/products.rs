@@ -470,7 +470,8 @@ fn the_option_record_follows_the_toggle_and_refuses_triggers_before_any_write() 
         [
             TimeInForce::GoodTillCancel,
             TimeInForce::ImmediateOrCancel,
-            TimeInForce::FillOrKill
+            TimeInForce::FillOrKill,
+            TimeInForce::PostOnly
         ]
     );
     assert_eq!(record.rfq, OptionRfq::None);
@@ -1274,6 +1275,23 @@ fn option_orders_run_on_the_ordinary_plan_with_a_native_window() {
     let create = h.take("/v5/order/create");
     assert_eq!(create.timeout_ms, Some(20_000), "a managed Plan call");
     assert!(create.body.unwrap().contains("\"category\":\"option\""));
+}
+
+/// An option PostOnly create carries `timeInForce` PostOnly, the request Bybit
+/// accepted live on mainnet (TEAL-446).
+#[test]
+fn an_option_post_only_create_sends_post_only() {
+    let mut h = ready(true);
+    let mut opts = order(OPTION, 0.01);
+    opts.time_in_force = Some(safe_cex_engine::model::TimeInForce::PostOnly);
+    opts.client_order_id = Some("option-post-only".into());
+    h.command(Command::PlaceOrders {
+        command: 83,
+        orders: vec![opts],
+    });
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains("\"category\":\"option\""));
+    assert!(body.contains("\"timeInForce\":\"PostOnly\""));
 }
 
 /// O2 (D4): independent option creates keep the accepted one's ID when a
