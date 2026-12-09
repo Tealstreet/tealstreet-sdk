@@ -823,6 +823,10 @@ interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
 
+A `chaser:start` or `twap:start` refused for an option symbol (TEAL-426,
+`safe_cex_algos::is_option_refusal`) also settles notSent: nothing started.
+Every other start refusal keeps the existing unknown receipt.
+
 ## Hosted private identity
 
 Private hosted registry keys use the verified user and canonical public credential
