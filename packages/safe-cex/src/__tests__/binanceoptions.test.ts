@@ -13,11 +13,11 @@ import {
   mapBinanceAccountGreeks,
   mapBinanceOptionBalance,
   mapBinanceOptionCandle,
+  mapBinanceOptionChainTicker,
   mapBinanceOptionFill,
   mapBinanceOptionHistoricalOrder,
   mapBinanceOptionMarket,
   mapBinanceOptionOrder,
-  mapBinanceOptionChainTicker,
   mapBinanceOptionPosition,
   mapBinanceOptionTicker,
   optionContractsByUnderlying,
@@ -408,8 +408,19 @@ describe('binanceoptions mappers', () => {
 });
 
 describe('binanceoptions mapper edge cases', () => {
-  it('reads greeks as null on a chain ticker whose mark row has none', () => {
-    expect(mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '' }, BTC_TICKER).option!.greeks).toBeNull();
+  it('reads greeks as null on a mark row with none, and refuses a partial or malformed set as Rust does', () => {
+    const { delta, gamma, vega, theta, ...bare } = BTC_MARK;
+    expect([delta, gamma, vega, theta]).toHaveLength(4);
+    expect(mapBinanceOptionChainTicker(bare, BTC_TICKER).option!.greeks).toBeNull();
+    expect(() => mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
+    expect(() => mapBinanceOptionChainTicker({ ...bare, delta: '0.4' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
+    expect(() => mapBinanceAccountGreeks({ greek: [{ underlying: 'BTCUSDT', delta: '1' }] }, contracts)).toThrow(
+      'Malformed account Greeks',
+    );
   });
 
   it('reads a post-only order as PostOnly', () => {

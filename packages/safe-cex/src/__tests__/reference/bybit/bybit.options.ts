@@ -17,7 +17,8 @@ import type {
 export const BYBIT_GREEK_UNITS =
   'Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day';
 /** Position and coin totals are not the measured per-unit ticker figures. */
-export const BYBIT_POSITION_GREEK_UNITS = 'As /v5/position/list reports them for the whole position; scale not measured';
+export const BYBIT_POSITION_GREEK_UNITS =
+  'As /v5/position/list reports them for the whole position; scale not measured';
 export const BYBIT_ACCOUNT_GREEK_UNITS = 'As /v5/asset/coin-greeks reports them; scale not measured';
 
 const num = (value: unknown): number => {

@@ -241,10 +241,12 @@ export const tools: Tool[] = [
     },
     run: async (exchange, query) => {
       const rows = await exchange.fetchOptionChain(query);
-      const greeks = rows.find((r) => r.ticker.option?.greeks)?.ticker.option?.greeks;
+      const conventions = new Set(rows.map((r) => r.ticker.option?.greeks?.convention).filter(Boolean));
+      const units = new Set(rows.map((r) => r.ticker.option?.greeks?.units).filter(Boolean));
       return {
-        units: greeks?.units,
-        convention: greeks?.convention,
+        // Stated once only when every row with greeks shares it; each row always names its own.
+        units: units.size === 1 ? [...units][0] : undefined,
+        convention: conventions.size === 1 ? [...conventions][0] : undefined,
         rows: rows.map(({ market, ticker }) => {
           const option = ticker.option;
           return {
@@ -267,15 +269,12 @@ export const tools: Tool[] = [
             forwardPrice: option?.forwardPrice ?? null,
             minPrice: option?.minPrice ?? null,
             maxPrice: option?.maxPrice ?? null,
-            ...(option?.greeks
-              ? {
-                  delta: option.greeks.delta,
-                  gamma: option.greeks.gamma,
-                  vega: option.greeks.vega,
-                  theta: option.greeks.theta,
-                  rho: option.greeks.rho,
-                }
-              : {}),
+            delta: option?.greeks?.delta ?? null,
+            gamma: option?.greeks?.gamma ?? null,
+            vega: option?.greeks?.vega ?? null,
+            theta: option?.greeks?.theta ?? null,
+            rho: option?.greeks?.rho ?? null,
+            convention: option?.greeks?.convention ?? null,
           };
         }),
       };

@@ -38,7 +38,6 @@ const num = (value: unknown): number => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-/** Binance sends -1 for an implied volatility it cannot quote. */
 /** A published finite number; absent or empty is unknown, never zero. */
 const known = (value: unknown): number | null => {
   if (value === undefined || value === null || value === '') return null;
@@ -113,26 +112,30 @@ export const mapBinanceOptionMarket = (
   };
 };
 
-/** Binance publishes no rho. */
-export const mapBinanceOptionGreeks = (mark: Record<string, any>): OptionGreeks | undefined =>
-  mark.delta === undefined || mark.delta === ''
-    ? undefined
-    : {
-        delta: num(mark.delta),
-        gamma: num(mark.gamma),
-        vega: num(mark.vega),
-        theta: num(mark.theta),
-        rho: null,
-        convention: 'bsQuote',
-        units: BINANCE_OPTION_GREEK_UNITS,
-      };
+/** A finite number the venue must publish; anything else refuses the row, as Rust does. */
+const required = (value: unknown, message: string): number => {
+  const parsed = known(value);
+  if (parsed === null) throw new Error(message);
+  return parsed;
+};
+
+/** All four greeks or none, as the Rust venue requires; Binance publishes no rho. */
+export const mapBinanceOptionGreeks = (mark: Record<string, any>): OptionGreeks | undefined => {
+  const fields = [mark.delta, mark.gamma, mark.vega, mark.theta];
+  if (fields.every((value) => value === undefined || value === null)) return undefined;
+  const [delta, gamma, vega, theta] = fields.map((value) => required(value, 'Incomplete option Greeks'));
+  return { delta, gamma, vega, theta, rho: null, convention: 'bsQuote', units: BINANCE_OPTION_GREEK_UNITS };
+};
 
 /**
  * One `/eapi/v1/mark` row and its `/eapi/v1/ticker` row as a chain ticker carrying `option`.
  * The ticker carries no touch sizes and Binance publishes no forward. `highPriceLimit` and
  * `lowPriceLimit` are the docs' "Current highest buy price" and "Current lowest sell price".
  */
-export const mapBinanceOptionChainTicker = (mark: Record<string, any>, ticker: Record<string, any> | undefined): Ticker => {
+export const mapBinanceOptionChainTicker = (
+  mark: Record<string, any>,
+  ticker: Record<string, any> | undefined,
+): Ticker => {
   // Binance: the index price, or the estimated settlement price in the hour before expiry.
   const underlying = num(ticker?.exercisePrice);
   return {
@@ -202,10 +205,10 @@ export const mapBinanceAccountGreeks = (
 ): AccountGreeks[] =>
   ((account.greek ?? []) as Array<Record<string, any>>).map((g) => ({
     underlying: contracts.get(g.underlying)?.baseAsset ?? g.underlying,
-    delta: num(g.delta),
-    gamma: num(g.gamma),
-    vega: num(g.vega),
-    theta: num(g.theta),
+    delta: required(g.delta, 'Malformed account Greeks'),
+    gamma: required(g.gamma, 'Malformed account Greeks'),
+    vega: required(g.vega, 'Malformed account Greeks'),
+    theta: required(g.theta, 'Malformed account Greeks'),
     rho: null,
     convention: 'unmeasured',
     units: BINANCE_ACCOUNT_GREEK_UNITS,

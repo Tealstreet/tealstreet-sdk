@@ -36,10 +36,11 @@ without one it is `unmeasured`. Nothing may sum greeks across conventions, or co
 
 | Source                         | `convention` | Evidence                                                                                      |
 | ------------------------------ | ------------ | --------------------------------------------------------------------------------------------- |
-| Bybit chain (`/v5/market/tickers`) | `bsQuote` | 652 rows at `markIv`, `underlyingPrice`, zero rates: median error ≤ 0.03% on every greek; also 2026-10-14 |
+| Bybit chain (`/v5/market/tickers`) | `bsQuote` | 652 rows at `markIv`, `underlyingPrice`, zero rates: median error ≤ 0.03% on every greek; also 2026-10-14. Every measured row was USDT-settled: Bybit's BTC chain listed no USDC row that day |
 | Bybit positions, coin greeks   | `unmeasured` | Whole-position and per-coin totals; nothing has measured their scale                          |
 | Binance chain (`/eapi/v1/mark`) | `bsQuote`   | 658 rows at `markIV`, `exercisePrice`, `riskFreeInterest`: delta and vega 0.00%, gamma and theta 1.4%; also 2026-10-20 |
 | Binance account greeks         | `unmeasured` | `/eapi/v1/marginAccount`; needs a funded options account                                      |
+| Binance positions (TS reference only) | `bsQuote` | The chain's per-unit greeks times the signed size in the underlying; the Rust venue publishes no position greeks |
 
 Neither venue publishes rho, a forward or (Bybit) a price band, so those are `null`.
 Binance's band is `/eapi/v1/mark` `lowPriceLimit`/`highPriceLimit` ("Current lowest sell

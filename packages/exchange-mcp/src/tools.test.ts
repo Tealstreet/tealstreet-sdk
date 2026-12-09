@@ -135,9 +135,37 @@ describe('option tools', () => {
           vega: 84.2,
           rho: null,
           theta: -63.7,
+          convention: 'bsQuote',
         },
       ],
     });
+  });
+
+  it('names each row its own convention and leaves the chain-wide label off when they differ', async () => {
+    const row = (symbol: string, greeks: Record<string, unknown> | null) => ({
+      market: { symbol, option: { strike: 1, right: 'call', expiry: 1793952000000 } },
+      ticker: { symbol, bid: 1, ask: 2, mark: 1.5, option: { markIv: 0.5, greeks } },
+    });
+    const greeks = (convention: string) => ({
+      delta: 0.5,
+      gamma: null,
+      vega: 1,
+      theta: -1,
+      rho: null,
+      convention,
+      units: convention,
+    });
+    const exchange = {
+      fetchOptionChain: async () => [row('A', greeks('bsQuote')), row('B', greeks('unmeasured')), row('C', null)],
+    };
+    const result = (await run('get_option_chain', exchange, { underlying: 'BTC' })) as any;
+    expect(result.convention).toBeUndefined();
+    expect(result.units).toBeUndefined();
+    expect(result.rows.map((r: any) => [r.symbol, r.convention, r.delta, r.gamma])).toEqual([
+      ['A', 'bsQuote', 0.5, null],
+      ['B', 'unmeasured', 0.5, null],
+      ['C', null, null, null],
+    ]);
   });
 });
 
