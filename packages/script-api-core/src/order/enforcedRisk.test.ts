@@ -562,7 +562,10 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
         positionNative: { long: 9, short: 0 },
       }),
     ).toBe(state);
-    expect(dismissReservation(state, 'c1')).toEqual(NO_RESERVATIONS);
+    // dismissed, it counts as filled and leaves once its order is final or absent from the store
+    const dismissed = dismissReservation(state, 'c1');
+    expect(reservedEntries(dismissed, 'main', 'BTCUSDT')).toEqual([]);
+    expect(releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(0.089))).toEqual(NO_RESERVATIONS);
     expect(dismissReservation(state, 'nope')).toBe(state);
   });
 
@@ -670,7 +673,10 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
       const dismissed = dismissReservation(afterGrowth, 'c0');
       expect(reservedIds(dismissed)).toEqual(['c1']);
       expect(spentGrowth(dismissed)).toEqual([3]);
-      expect(releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(8))).toBe(dismissed);
+      const next = releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(8));
+      expect(reservedIds(next)).toEqual(['c1']);
+      expect(spentGrowth(next)).toEqual([3]);
+      expect(releaseSeenReservations(next, 'main', 'BTCUSDT', grown(8))).toBe(next);
     });
 
     it('a position that falls back reserves the guess again while another send is still reserved', () => {
@@ -682,15 +688,142 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
       );
       expect(reservedIds(releaseSeenReservations(afterGrowth, 'main', 'BTCUSDT', grown(5)))).toEqual(['c0', 'c1']);
     });
+
+    it('review A: dismissing the send that really filled reserves the growth release again', () => {
+      // c1 fills; growth releases c0 as a guess; the trader checks c1, sees it filled and dismisses it
+      const afterGrowth = releaseSeenReservations(
+        reserveAll(buy('c0', 1, 0), buy('c1', 1, 0)),
+        'main',
+        'BTCUSDT',
+        grown(1),
+      );
+      expect(reservedIds(afterGrowth)).toEqual(['c1']);
+      const dismissed = dismissReservation(afterGrowth, 'c1');
+      expect(spentGrowth(dismissed)).toEqual([1]);
+      // c0 is live and unseen: the dismissal never proves the release, so c0 is reserved again
+      const next = releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(1));
+      expect(reservedIds(next)).toEqual(['c0']);
+      expect(releaseSeenReservations(next, 'main', 'BTCUSDT', grown(1))).toBe(next);
+      // c0's own fill releases it
+      expect(releaseSeenReservations(next, 'main', 'BTCUSDT', grown(2))).toEqual(NO_RESERVATIONS);
+    });
+
+    it("review B's and review A's earlier sequences, ending in a dismissal of the send that filled", () => {
+      const afterB = releaseSeenReservations(reserveAll(buy('c0', 3, 5), buy('c1', 3, 5)), 'main', 'BTCUSDT', grown(8));
+      const b = releaseSeenReservations(dismissReservation(afterB, 'c1'), 'main', 'BTCUSDT', grown(8));
+      expect(reservedIds(b)).toEqual(['c0']);
+      const afterA = releaseSeenReservations(reserveAll(buy('r2', 1, 0), buy('r1', 1, 0)), 'main', 'BTCUSDT', grown(1));
+      const a = releaseSeenReservations(dismissReservation(afterA, 'r1'), 'main', 'BTCUSDT', grown(1));
+      expect(reservedIds(a)).toEqual(['r2']);
+    });
+
+    it('a dismissal with growth enough for every release leaves them released', () => {
+      const state = reserveAll(buy('c0', 1, 0), buy('c1', 1, 0), buy('c2', 1, 0));
+      const afterGrowth = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(2));
+      expect(reservedIds(afterGrowth)).toEqual(['c2']);
+      // two filled, one dismissed: the side settles only once its growth covers every release
+      const dismissed = releaseSeenReservations(dismissReservation(afterGrowth, 'c2'), 'main', 'BTCUSDT', grown(2));
+      expect(reservedIds(dismissed)).toEqual(['c1']);
+      expect(releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(3))).toEqual(NO_RESERVATIONS);
+    });
+  });
+
+  describe('a seen order keeps its charge linked and current', () => {
+    const buy = (clientOrderId: string) => ({ ...reservation, clientOrderId, nativeSize: 1, positionNativeAtSend: 0 });
+
+    it('re-recording a seen send keeps its charge: its cancel refunds it, with or without the replay', () => {
+      const state = reserveAll(buy('a'), buy('b'));
+      const seen = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0, [order('a', OrderStatus.Open, 0)]));
+      expect(spentGrowth(seen)).toEqual([1]);
+      const replayed = reserveUnknownSend(seen, buy('a'));
+      expect(replayed.sends.find((r) => r.clientOrderId === 'a')).toMatchObject({ chargedGrowth: 1 });
+      expect(reservedIds(replayed)).toEqual(['b', 'a']);
+      // a is cancelled unfilled; the long reaches 1, which is b's own fill
+      const cancelled = grown(1, [order('a', OrderStatus.Canceled, 0)]);
+      expect(releaseSeenReservations(seen, 'main', 'BTCUSDT', cancelled)).toEqual(NO_RESERVATIONS);
+      expect(releaseSeenReservations(replayed, 'main', 'BTCUSDT', cancelled)).toEqual(NO_RESERVATIONS);
+    });
+
+    it('a re-recorded send seen again resting charges only the growth past what it was already charged', () => {
+      const seen = releaseSeenReservations(
+        reserveAll(buy('a'), buy('b')),
+        'main',
+        'BTCUSDT',
+        grown(0, [order('a', OrderStatus.Open, 0)]),
+      );
+      const again = releaseSeenReservations(
+        reserveUnknownSend(seen, buy('a')),
+        'main',
+        'BTCUSDT',
+        grown(0, [order('a', OrderStatus.Open, 0)]),
+      );
+      expect(spentGrowth(again)).toEqual([1]);
+      expect(again.sends.find((r) => r.clientOrderId === 'a')).toMatchObject({ seenGrowth: 1 });
+      expect(again.sends.find((r) => r.clientOrderId === 'a')).not.toHaveProperty('chargedGrowth');
+    });
+
+    it('dismissing a re-recorded send spends only its size past what it was already charged', () => {
+      const seen = releaseSeenReservations(
+        reserveAll(buy('a'), buy('b')),
+        'main',
+        'BTCUSDT',
+        grown(0, [order('a', OrderStatus.Open, 0)]),
+      );
+      expect(spentGrowth(dismissReservation(reserveUnknownSend(seen, buy('a')), 'a'))).toEqual([1]);
+    });
+
+    it('a dismissed send whose order is still working keeps its later fills from releasing a new send', () => {
+      // a shows resting before any reconcile sees it; the trader dismisses it, then b goes Unknown
+      const dismissed = dismissReservation(reserveAll(buy('a')), 'a');
+      const later = reserveUnknownSend(
+        releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(0, [order('a', OrderStatus.Open, 0)])),
+        buy('b'),
+      );
+      // a fills: the long's growth is a's, not b's
+      const filled = releaseSeenReservations(later, 'main', 'BTCUSDT', grown(1, [order('a', OrderStatus.Open, 1)]));
+      expect(reservedIds(filled)).toEqual(['b']);
+      // a dismissed send seen cancelled unfilled gives its growth back
+      const cancelled = releaseSeenReservations(
+        later,
+        'main',
+        'BTCUSDT',
+        grown(1, [order('a', OrderStatus.Canceled, 0)]),
+      );
+      expect(cancelled).toEqual(NO_RESERVATIONS);
+    });
+
+    it('a resting order that fills past its first charge spends the extra growth', () => {
+      // a shows resting and charges its size; it is amended to 3 and fills 2 while still Open
+      const seen = releaseSeenReservations(
+        reserveAll(buy('a'), buy('b')),
+        'main',
+        'BTCUSDT',
+        grown(0, [order('a', OrderStatus.Open, 0)]),
+      );
+      const filledPast = releaseSeenReservations(seen, 'main', 'BTCUSDT', grown(2, [order('a', OrderStatus.Open, 2)]));
+      expect(spentGrowth(filledPast)).toEqual([2]);
+      expect(reservedIds(filledPast)).toEqual(['b']);
+      // a later reconcile of the same fill changes nothing; b's own fill releases it
+      expect(releaseSeenReservations(filledPast, 'main', 'BTCUSDT', grown(2, [order('a', OrderStatus.Open, 2)]))).toBe(
+        filledPast,
+      );
+      expect(
+        reservedIds(
+          releaseSeenReservations(filledPast, 'main', 'BTCUSDT', grown(3, [order('a', OrderStatus.Open, 2)])),
+        ),
+      ).toEqual([]);
+    });
   });
 
   it('never reserves less than the placed sends nobody can see yet, over random interleavings', () => {
     // A small venue simulator. Each send is placed or not; a placed one fills in random chunks, may be
-    // cancelled, and shows in the store at a random point. Every reconciliation checks that what is
-    // reserved covers what is live and unseen, so the gate never under-counts.
+    // cancelled, and shows in the store at a random point; the trader truthfully dismisses up to three
+    // sends. Every reconciliation checks that what is reserved covers what is live and unseen, so the
+    // gate never under-counts.
     const RUNS = 20_000;
     let reconciliations = 0;
     let maxSends = 0;
+    let dismissals = 0;
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + 1);
       const pick = (n: number) => Math.floor(random() * n);
@@ -716,6 +849,23 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
       }));
       let position = pick(5);
       let state = NO_RESERVATIONS;
+      let dismissalsLeft = 3;
+      const dismissed = new Set<string>();
+      // A truthful dismissal: the trader checked the venue, so a send live there and unseen is never dismissed.
+      const dismissOne = () => {
+        const truthful = sends.filter(
+          (send) =>
+            send.sent &&
+            !dismissed.has(send.id) &&
+            !(send.placed && !send.shown && !send.cancelled && send.filled < send.size),
+        );
+        if (truthful.length === 0) return;
+        const send = truthful[pick(truthful.length)];
+        dismissed.add(send.id);
+        dismissalsLeft--;
+        dismissals++;
+        state = dismissReservation(state, send.id);
+      };
       // each send's own steps, in order: send, then fill chunks with its showing (and maybe a cancel) mixed in
       const queues = sends.map((send) => {
         const own: (() => void)[] = [
@@ -781,6 +931,7 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
       };
       for (let pending = queues; pending.length > 0; pending = queues.filter((queue) => queue.length > 0)) {
         (pending[pick(pending.length)].shift() as () => void)();
+        if (dismissalsLeft > 0 && random() < 0.15) dismissOne();
         if (random() < 0.6) reconcile();
       }
       for (const send of sends) send.shown = true;
@@ -791,6 +942,7 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     }
     expect({ runs: RUNS, maxSends }).toEqual({ runs: 20_000, maxSends: 5 });
     expect(reconciliations).toBeGreaterThan(RUNS * 5);
+    expect(dismissals).toBeGreaterThan(RUNS / 2);
   });
 
   it('a seen order spends the growth its fill made: the same fill never releases a second send', () => {

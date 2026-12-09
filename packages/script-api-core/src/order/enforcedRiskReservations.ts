@@ -7,9 +7,10 @@ import { OrderSide, OrderStatus } from '@tealstreet/safe-cex/src/types';
  * Opening sends whose outcome is Unknown (TEAL-43), reserved against the enforced-risk
  * budget. An Unknown send is never treated as sent or as not sent: its full size stays
  * reserved until the order shows up, the position grows by it, or the trader dismisses the
- * unknown-order notice after checking. Nothing releases it on a timer or a lookup, because
- * no lookup proves "not placed". Pure state: the host keeps it (in memory, so a reload drops
- * it, and a placed order then shows in the store anyway).
+ * unknown-order notice after checking (it then counts as filled until its order says
+ * otherwise). Nothing releases it on a timer or a lookup, because no lookup proves "not
+ * placed". Pure state: the host keeps it (in memory, so a reload drops it, and a placed
+ * order then shows in the store anyway).
  */
 export interface EnforcedRiskReservation {
   readonly clientOrderId: string;
@@ -27,10 +28,15 @@ export interface EnforcedRiskReservation {
    */
   readonly releasedByGrowth?: true;
   /**
-   * Its order has shown and may still fill: no longer reserved, kept until it is final or gone from
-   * the store, with the growth its side's ledger counted for it.
+   * Its order has shown and may still fill, or the trader dismissed it: no longer reserved, kept until
+   * its order is final or gone from the store, with the growth its side's ledger counted for it.
    */
   readonly seenGrowth?: number;
+  /**
+   * Re-recorded after its order was seen: the growth its side's ledger already charged for it, which
+   * its next sighting settles against rather than charging again.
+   */
+  readonly chargedGrowth?: number;
 }
 
 /**
@@ -71,7 +77,13 @@ export const reserveUnknownSend = (
   state: EnforcedRiskReservations,
   reservation: EnforcedRiskReservation,
 ): EnforcedRiskReservations => {
-  const sends = [...state.sends.filter((r) => r.clientOrderId !== reservation.clientOrderId), reservation];
+  const previous = state.sends.find((r) => r.clientOrderId === reservation.clientOrderId);
+  // the send is reserved again, but what its side's ledger charged for its order stays linked to it
+  const charged =
+    previous && sameSide(previous, reservation) ? (previous.seenGrowth ?? previous.chargedGrowth) : undefined;
+  const { seenGrowth: _seen, releasedByGrowth: _released, chargedGrowth: _charged, ...inputs } = reservation;
+  const recorded: EnforcedRiskReservation = charged === undefined ? inputs : { ...inputs, chargedGrowth: charged };
+  const sends = [...state.sends.filter((r) => r !== previous), recorded];
   const opened = state.ledgers.some((ledger) => sameSide(ledger, reservation));
   const ledgers = opened
     ? state.ledgers
@@ -88,21 +100,30 @@ export const reserveUnknownSend = (
   return closeIdleLedgers({ sends, ledgers });
 };
 
-/** The trader checked the venue and dismissed the notice. Growth a release took stays spent. */
+/**
+ * The trader checked the venue and dismissed the notice. The send is no longer reserved, but it is
+ * kept as a seen order that filled its whole size: that size is spent, so a growth release that may
+ * have been this send's fill is reserved again, and it stays until its order is final or absent from
+ * the store, so a later send never reads its fills as its own. A seen order is already that.
+ */
 export const dismissReservation = (
   state: EnforcedRiskReservations,
   clientOrderId: string,
 ): EnforcedRiskReservations => {
   const dismissed = state.sends.find((r) => r.clientOrderId === clientOrderId);
-  if (!dismissed) return state;
-  return closeIdleLedgers({
-    sends: state.sends.filter((r) => r !== dismissed),
-    ledgers: dismissed.releasedByGrowth
-      ? state.ledgers.map((ledger) =>
-          sameSide(ledger, dismissed) ? { ...ledger, spentGrowth: ledger.spentGrowth + dismissed.nativeSize } : ledger,
-        )
-      : state.ledgers,
-  });
+  if (!dismissed || dismissed.seenGrowth !== undefined) return state;
+  const charged = dismissed.chargedGrowth ?? 0;
+  const spent = Math.max(0, dismissed.nativeSize - charged);
+  const { releasedByGrowth: _, chargedGrowth: _charged, ...kept } = dismissed;
+  return {
+    sends: state.sends.map((r) => (r === dismissed ? { ...kept, seenGrowth: charged + spent } : r)),
+    ledgers:
+      spent > 0
+        ? state.ledgers.map((ledger) =>
+            sameSide(ledger, dismissed) ? { ...ledger, spentGrowth: ledger.spentGrowth + spent } : ledger,
+          )
+        : state.ledgers,
+  };
 };
 
 export interface ReservationOrderEvidence extends Pick<Order, 'id' | 'clientOrderId' | 'status'> {
@@ -176,7 +197,14 @@ export const releaseSeenReservations = (
         changed = true;
         return [];
       }
-      if (!FINAL_FILL.has(order.status)) return [r];
+      if (!FINAL_FILL.has(order.status)) {
+        // a fill past the charge (an amend can grow the order) spends the extra growth now
+        const growth = Math.max(r.seenGrowth, growthOfSeenOrder(r, order));
+        if (growth === r.seenGrowth) return [r];
+        changed = true;
+        spend(r.side, growth - r.seenGrowth);
+        return [{ ...r, seenGrowth: growth }];
+      }
       changed = true;
       // final: what it really filled replaces what may still have come
       const filled = readableFill(order.filledNative);
@@ -186,9 +214,9 @@ export const releaseSeenReservations = (
     if (!order) return [r];
     changed = true;
     const growth = growthOfSeenOrder(r, order);
-    spend(r.side, growth);
+    spend(r.side, growth - (r.chargedGrowth ?? 0));
     if (FINAL_FILL.has(order.status)) return [];
-    const { releasedByGrowth: _, ...placed } = r;
+    const { releasedByGrowth: _, chargedGrowth: _charged, ...placed } = r;
     return [{ ...placed, seenGrowth: growth }];
   });
 
@@ -200,13 +228,9 @@ export const releaseSeenReservations = (
   for (const ledger of ledgers) {
     if (!ours(ledger) || ledger.positionAtOpen === null) continue;
     const now = ledger.side === OrderSide.Buy ? evidence.positionNative.long : evidence.positionNative.short;
-    // with no position to measure, room a seen order just took may have been a release's: undo them all
-    const room =
-      now === null
-        ? spentBySide.has(ledger.side)
-          ? -Infinity
-          : Infinity
-        : now - ledger.positionAtOpen - ledger.spentGrowth;
+    // with no position to measure, nothing shows the releases still fit (a seen order or a dismissal may
+    // have taken their room since): undo them all until a position is known again
+    const room = now === null ? -Infinity : now - ledger.positionAtOpen - ledger.spentGrowth;
     const onSide = (r: EnforcedRiskReservation) => sameSide(r, ledger);
     let released = sends.filter((r) => onSide(r) && r.releasedByGrowth).reduce((t, r) => t + r.nativeSize, 0);
     // a seen order took growth a release counted on: undo the latest releases until they fit
@@ -226,9 +250,9 @@ export const releaseSeenReservations = (
       released += r.nativeSize;
       changed = true;
     }
-    // With nothing on the side still reserved, the releases fit only if every one of them filled:
-    // they can no longer be wrong, so their growth stays spent.
-    if (released > 0 && !sends.some((r) => onSide(r) && isReserved(r))) {
+    // With nothing on the side still reserved, releases that fit a measured room fit only if every one
+    // of them filled: they can no longer be wrong, so their growth stays spent.
+    if (now !== null && released > 0 && !sends.some((r) => onSide(r) && isReserved(r))) {
       sends = sends.filter((r) => !(onSide(r) && r.releasedByGrowth));
       changed = true;
       ledgers = ledgers.map((o) => (o === ledger ? { ...o, spentGrowth: o.spentGrowth + released } : o));
