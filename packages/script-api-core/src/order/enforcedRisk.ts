@@ -31,9 +31,11 @@ export interface EnforcedRiskLeg {
   readonly trigger?: number;
 }
 
-/** Opening size the order list cannot show: running chases and TWAPs, Unknown-outcome sends. */
+/** Opening size the order list cannot show: running chases and TWAPs, reserved sends. */
 export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   readonly side: OrderSide;
+  /** A chase or TWAP row's algo id, which its send's reservation deduplicates against. */
+  readonly id?: string;
 }
 
 export interface EnforcedRiskCandidate {
@@ -137,6 +139,9 @@ const WORKING_ENTRY = new Set<string>([
   // a cancel in flight can still fill
   OrderStatus.Canceling,
 ]);
+/** A row the walk counts as a working opening order on `side`. */
+export const isWorkingOpeningOrder = (order: Order, side: OrderSide) =>
+  order.side === side && !order.reduceOnly && !order.close && WORKING_ENTRY.has(order.status);
 // a stop being cancelled protects nothing
 const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
 
