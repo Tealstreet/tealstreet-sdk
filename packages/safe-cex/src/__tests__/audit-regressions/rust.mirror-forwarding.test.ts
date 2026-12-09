@@ -125,6 +125,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   fetchLastLogsFromWebsockets: 'mirror',
   getActiveTickerSymbols: 'mirror',
   setActiveTickerSymbols: 'mirror',
+  setOptionInterest: 'mirror',
   getAllSockets: 'mirror',
   getPublicSockets: 'mirror',
   getPrivateSockets: 'mirror',

@@ -2351,8 +2351,22 @@ derivatives, so balance, margin and positions stay one view. A venue with a sepa
 options account gets its own exchange name instead. Option markets carry
 `Market.option`; the chain list, one chain's quotes and account greeks come from
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
-perp ticker path is unchanged when options are on.
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
+
+**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+A chain is about 1,000 options per underlying, so an option ticker enters the store's
+ticker table only for an option the account holds or has a live order on (the engine
+adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
+or one a chain view registered with `RustEngineExchange.setOptionInterest(viewId, symbols)`
+(worker: `ui:state` with `optionInterest: { viewId, symbols }`). Each view's window is
+capped at `OPTION_VIEW_WINDOW` (1,024); views count apart, so closing one (`symbols: []`)
+never stops another's rows. Views merge into the `setTickerSymbols` set without changing
+`getActiveTickerSymbols()`. The rest of a chain is `fetchOptionChain` when a view opens or
+the expiry changes, never polled. A venue's non-option tickers ignore option symbols in
+that set, and the shared public feed never lets an "every ticker" demand (empty) drop
+another account's options; an account on the shared feed names its own held options there.
+Hosted connections' upstream option interest is a separate server change (TEAL-439).
+Venue contract: `docs/plans/callers/option-tickers.md`.
 
 **A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
 IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.

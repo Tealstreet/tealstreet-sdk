@@ -53,3 +53,37 @@ Older readers ignore the tail; a frame from an older producer reads rho `null` a
 
 **Callers:** `packages/exchange-mcp` (`get_option_chain`, `get_account_greeks`) moves in
 this change. NX moves its regenerated Monaco types in the companion PR.
+
+## Streaming by interest (TEAL-429)
+
+Design: NX `docs/plans/OPTIONS_ABSTRACTION_v1.md` §5.4, §5.5 and invariant 6. A chain is
+about 1,000 options per underlying; streaming all of it is not viable, so option tickers
+stream only for interest, at the venue's own rate. No feed is slowed.
+
+| Tier                | Instruments                                              | Delivery                                                       |
+| ------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
+| Held and working    | A position with non-zero size, or a live order           | Always on; the engine adds them (`option_interest`)            |
+| Ticket              | An option with an open book, candles or trades          | Always on while that stream is open                            |
+| On screen           | A chain view's rows plus a margin of strikes             | `setOptionInterest(viewId, symbols)`, at most 1,024 per view   |
+| Everything else     | The rest of the chain                                    | `fetchOptionChain` when a view opens or the expiry changes     |
+
+- **Interest reuses `SetTickerSymbols`.** `RustEngineExchange` merges every view's window
+  into the symbols it sends, without changing `getActiveTickerSymbols()`. An option
+  symbol in that set streams; an option outside it does not. A requested symbol that is
+  not a listed, active option is ignored.
+- **The engine owns held and working options**, so a position always has a mark whether
+  or not a view is open. A filled or cancelled order row that lingers in the store does
+  not count.
+- **Non-option tickers never read the set.** On Bybit, linear, inverse and spot ticker
+  topics are unchanged whatever the set holds.
+- **Shared public feed.** An empty demand still means every ticker, but it never drops
+  another account's named options, and a demand naming only options still wants every
+  other ticker. Its engine holds no positions, so each attached account adds its own held
+  and working options to the demand it sends.
+- **Hosted connections** (COSIGNED, DELEGATED, mobile) turning their connection-local
+  ticker selection into upstream option interest is a separate server change (TEAL-439).
+
+**Bybit** is the first venue: the option category's public socket subscribes
+`tickers.<symbol>` for exactly that set, resyncing when a view changes or an option
+position or order opens or closes, and replays only that set after a reconnect. An
+option socket with no interest carries no ticker topics and is not silence-watched.

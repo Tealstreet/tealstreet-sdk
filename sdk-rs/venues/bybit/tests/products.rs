@@ -1917,3 +1917,142 @@ fn a_clock_read_settled_after_other_product_traffic_verifies_the_private_auth() 
     assert_eq!(rejected[0].level, Level::Error);
     assert_eq!(events(&h, code::STREAM_UNAVAILABLE).len(), 1);
 }
+
+const PUT: &str = "ETH-25DEC26-3000-P-USDT";
+
+/// The topics live on the socket whose URL contains `path`, replaying what it sent.
+fn live_topics(h: &Harness, path: &str) -> std::collections::BTreeSet<String> {
+    let mut live = std::collections::BTreeSet::new();
+    for text in h.sent_on(path) {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let topics = message["args"].as_array().into_iter().flatten();
+        for topic in topics.filter_map(serde_json::Value::as_str) {
+            match message["op"].as_str() {
+                Some("subscribe") => live.insert(topic.to_owned()),
+                Some("unsubscribe") => live.remove(topic),
+                _ => false,
+            };
+        }
+    }
+    live
+}
+
+fn option_tickers(h: &mut Harness) -> Vec<String> {
+    h.advance(1_000.0);
+    live_topics(h, "public/option")
+        .into_iter()
+        .filter(|topic| topic.starts_with("tickers."))
+        .collect()
+}
+
+fn ticker_symbols(h: &mut Harness, symbols: &[&str]) {
+    h.command(Command::SetTickerSymbols {
+        symbols: symbols.iter().map(|symbol| (*symbol).into()).collect(),
+    });
+}
+
+#[test]
+fn option_tickers_stream_only_for_requested_options_and_perp_tickers_never_move() {
+    let mut h = ready(false);
+    assert!(
+        option_tickers(&mut h).is_empty(),
+        "nothing held, worked or on screen: no option streams"
+    );
+    let linear = live_topics(&h, "public/linear");
+    assert!(linear.contains("tickers.BTCUSDT") && linear.contains("tickers.ETHUSDT"));
+    let perp_traffic = (h.sent_on("public/linear"), h.sent_on("public/inverse"));
+
+    ticker_symbols(&mut h, &[OPTION, "BTCUSDT"]);
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{OPTION}")]);
+    ticker_symbols(&mut h, &[PUT, "UNLISTED-25DEC26-1-C-USDT"]);
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{PUT}")],
+        "a view that moves on releases its old rows; an unlisted symbol never subscribes"
+    );
+    ticker_symbols(&mut h, &[]);
+    assert!(option_tickers(&mut h).is_empty());
+    assert_eq!(
+        (h.sent_on("public/linear"), h.sent_on("public/inverse")),
+        perp_traffic,
+        "the requested set never subscribes or drops a perp ticker"
+    );
+}
+
+#[test]
+fn held_and_working_options_stream_without_a_view_until_they_close() {
+    let mut h = ready(true);
+    for category in ["option", "inverse", "linear"] {
+        for path in ["order/realtime", "position/list"] {
+            while h.requests.iter().any(|request| {
+                request.url.contains(path) && request.url.contains(&format!("category={category}"))
+            }) {
+                respond(&mut h, path, category, None, EMPTY);
+            }
+        }
+    }
+    assert!(option_tickers(&mut h).is_empty());
+    h.message(
+        "/private",
+        &format!(
+            r#"{{"topic":"position","data":[{{"category":"option","symbol":"{PUT}","side":"Buy","size":"0.2","avgPrice":"50","positionValue":"10","unrealisedPnl":"0"}}]}}"#
+        ),
+    );
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+    h.message("/private", EXISTING_OPTION);
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{OPTION}"), format!("tickers.{PUT}")]
+    );
+    h.message(
+        "/private",
+        &EXISTING_OPTION.replace(r#""orderStatus":"New""#, r#""orderStatus":"Cancelled""#),
+    );
+    h.message(
+        "/private",
+        &format!(
+            r#"{{"topic":"position","data":[{{"category":"option","symbol":"{PUT}","side":"","size":"0","avgPrice":"0","positionValue":"0","unrealisedPnl":"0"}}]}}"#
+        ),
+    );
+    assert!(
+        option_tickers(&mut h).is_empty(),
+        "a cancelled order and a closed position stop streaming"
+    );
+}
+
+#[test]
+fn an_open_option_book_streams_its_ticker_and_shares_rows_with_the_view() {
+    let mut h = ready(false);
+    ticker_symbols(&mut h, &[OPTION]);
+    h.command(Command::SubscribeOrderBook { symbol: PUT.into() });
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{OPTION}"), format!("tickers.{PUT}")]
+    );
+    h.command(Command::UnsubscribeOrderBook { symbol: PUT.into() });
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{OPTION}")]);
+}
+
+#[test]
+fn a_reconnected_option_feed_resubscribes_only_its_interest() {
+    let mut h = ready(false);
+    ticker_symbols(&mut h, &[PUT]);
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+    let old = h.socket("public/option").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    for _ in 0..60 {
+        if h.socket("public/option") != Some(old) {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    let fresh = h.socket("public/option").unwrap();
+    assert_ne!(fresh, old);
+    h.event(Event::WsOpened { socket: fresh });
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+}
