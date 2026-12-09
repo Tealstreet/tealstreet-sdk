@@ -53,7 +53,7 @@ fn effects(leg: &Leg, wire: &MutationWire) -> Result<Vec<EffectTarget>, VenueErr
             .collect(),
         Call::CancelPartialStop { id, .. } => vec![target(AppliedEffect::Cancel, id.clone())],
         Call::CancelAll { .. } => vec![scoped(AppliedEffect::Cancel)?],
-        Call::Amend | Call::ClearAttachedLeg { .. } => return amend(),
+        Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg => return amend(),
         Call::TradingStop | Call::PartialStop { .. } | Call::RestorePartialStop { .. } => {
             vec![scoped(AppliedEffect::TradingStop)?]
         }

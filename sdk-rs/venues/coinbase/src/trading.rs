@@ -21,19 +21,6 @@ pub struct Request {
     placement_reserved: bool,
 }
 impl Request {
-    pub(crate) fn signing_role(&self) -> safe_cex_engine::credential_selection::CredentialRole {
-        use safe_cex_engine::credential_selection::{CredentialRole, PrimaryReason};
-        if matches!(self.step, Step::Confirm { .. }) {
-            CredentialRole::PrimaryRead {
-                reason: PrimaryReason::ClientOrderLookup,
-                scope: None,
-            }
-        } else {
-            CredentialRole::Mutation
-        }
-    }
-}
-impl Request {
     pub(crate) fn command(&self) -> CommandId {
         self.command
     }
@@ -42,7 +29,6 @@ enum Step {
     Place {
         payload: Create,
         order: Box<Order>,
-        canceled: Option<String>,
         reducer: Reducer,
     },
     Cancel {
@@ -51,19 +37,10 @@ enum Step {
     CancelSymbol {
         symbol: String,
     },
-    Confirm {
-        id: String,
-        product: String,
-    },
     Edit {
         payload: Edit,
         proof: Editable,
     },
-}
-impl Step {
-    fn is_write(&self) -> bool {
-        !matches!(self, Self::Confirm { .. })
-    }
 }
 struct Job {
     command: CommandId,
@@ -74,8 +51,6 @@ struct Job {
     telemetry_source: Option<(safe_cex_engine::RequestId, Option<u16>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
-    /// An INTX amend's symbol: its replacement's refusal leaves the order gone.
-    replaces: Option<String>,
 }
 struct PlacementReport {
     plan: WritePlan,
@@ -196,17 +171,6 @@ struct EditError {
     edit_failure_reason: Option<String>,
     preview_failure_reason: Option<String>,
 }
-#[derive(Deserialize)]
-struct Detail {
-    order: DetailOrder,
-}
-#[derive(Deserialize)]
-struct DetailOrder {
-    order_id: String,
-    product_id: String,
-    status: String,
-    filled_size: String,
-}
 
 fn command_id(command: &Command) -> Option<CommandId> {
     match command {
@@ -271,12 +235,7 @@ fn encode<T: Serialize>(value: &T) -> String {
 }
 
 impl Coinbase {
-    fn prepare_create(
-        &self,
-        cx: &Cx<'_, Pending>,
-        opts: &PlaceOrderOpts,
-        canceled: Option<String>,
-    ) -> Result<Step, String> {
+    fn prepare_create(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Result<Step, String> {
         let market = cx
             .store
             .market(&opts.symbol)
@@ -340,13 +299,8 @@ impl Coinbase {
             }
         };
         let amount = num::adjust(opts.amount, market.precision.amount);
-        // Legacy TS sends above-max new creates as one payload. Keep replacement bounds.
-        if !opts.amount.is_finite()
-            || opts.amount <= 0.0
-            || amount < market.limits.amount.min
-            || (canceled.is_some()
-                && (opts.amount > market.limits.amount.max || amount > market.limits.amount.max))
-        {
+        // Legacy TS sends above-max new creates as one payload.
+        if !opts.amount.is_finite() || opts.amount <= 0.0 || amount < market.limits.amount.min {
             return Err("Coinbase size is outside market limits".into());
         }
         let size = positive(amount)?;
@@ -458,7 +412,6 @@ impl Coinbase {
                     ..Default::default()
                 }),
             }),
-            canceled,
             reducer: reducer(opts.kind, opts.close == Some(true)),
         })
     }
@@ -562,7 +515,6 @@ impl Coinbase {
             placement_report: None,
             telemetry_source: None,
             effective: false,
-            replaces: None,
         };
         match command {
             Command::PlaceOrders { orders, .. } => {
@@ -577,7 +529,7 @@ impl Coinbase {
                     {
                         return Err("Coinbase batch contains a duplicate caller ID".into());
                     }
-                    let step = self.prepare_create(cx, opts, None)?;
+                    let step = self.prepare_create(cx, opts)?;
                     let Step::Place { payload, .. } = &step else {
                         unreachable!("create preparation returns a placement");
                     };
@@ -607,81 +559,14 @@ impl Coinbase {
                 if !valid_id(&id) {
                     return Err("Invalid Coinbase order ID".into());
                 }
-                if self.account.is_intx() {
-                    let order = cx
-                        .store
-                        .order(&id)
-                        .ok_or("Coinbase amend requires a reconciled order")?;
-                    if order.status != OrderStatus::Open
-                        || order.filled != 0.0
-                        || order.close == Some(true)
-                        || order.stop_loss.is_some()
-                        || order.take_profit.is_some()
-                        || price.is_none() && amount.is_none()
-                    {
-                        return Err(
-                            "Coinbase INTX replacement requires an ordinary zero-fill open order"
-                                .into(),
-                        );
-                    }
-                    let opts = PlaceOrderOpts {
-                        symbol: order.symbol.clone(),
-                        kind: order.kind,
-                        side: order.side,
-                        amount: amount.unwrap_or(order.amount),
-                        price: price.or(Some(order.price)),
-                        trigger_price: None,
-                        max_slippage_pct: None,
-                        stop_loss: None,
-                        take_profit: None,
-                        reduce_only: Some(order.reduce_only),
-                        time_in_force: order.time_in_force,
-                        trigger_type: order.trigger_type,
-                        tp_trigger_type: None,
-                        sl_trigger_type: None,
-                        client_order_id: None,
-                        close: (self.stored_reducer(order) == Reducer::Close
-                            && order.kind != OrderType::Market)
-                            .then_some(true),
-                        bybit_bbo: None,
-                        bybit_slippage_tolerance_ticks: None,
-                        implied_volatility: None,
-                        stp_mode: None,
-                    };
-                    let replacement = self.prepare_create(cx, &opts, Some(id.clone()))?;
-                    job.steps.push_back(Step::Cancel {
-                        ids: vec![id.clone()],
-                    });
-                    job.steps.push_back(Step::Confirm {
-                        id,
-                        product: cx
-                            .store
-                            .market(&order.symbol)
-                            .ok_or("Unknown Coinbase amend market")?
-                            .id
-                            .clone(),
-                    });
-                    job.steps.push_back(replacement);
-                    job.collect = true;
-                    job.replaces = Some(order.symbol.clone());
-                } else {
-                    job.steps
-                        .push_back(self.prepare_edit(cx, &id, price, amount)?);
-                    job.collect = true;
-                }
+                job.steps
+                    .push_back(self.prepare_edit(cx, &id, price, amount)?);
+                job.collect = true;
             }
             _ => unreachable!(),
         }
         let mut planned = HashMap::<(String, OrderSide, Reducer), f64>::new();
         let mut constrained = HashSet::new();
-        let excluded: HashSet<_> = job
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Place { canceled, .. } => canceled.clone(),
-                _ => None,
-            })
-            .collect();
         for step in self
             .trading
             .active
@@ -710,7 +595,7 @@ impl Coinbase {
         }
         for ((symbol, side, class), amount) in planned {
             if constrained.contains(&(symbol.clone(), side, class))
-                && amount > self.reduction_capacity(cx, &symbol, side, class, &excluded)?
+                && amount > self.reduction_capacity(cx, &symbol, side, class)?
             {
                 return Err(
                     "Coinbase reduce-only orders exceed observed unreserved position size".into(),
@@ -726,7 +611,6 @@ impl Coinbase {
         symbol: &str,
         side: OrderSide,
         class: Reducer,
-        excluded: &HashSet<String>,
     ) -> Result<f64, String> {
         if self
             .trading
@@ -771,7 +655,6 @@ impl Coinbase {
                 && o.side == side
                 && reserves(self.stored_reducer(o), class)
                 && live(o)
-                && !excluded.contains(&o.id)
         }) {
             let amount = order
                 .extra
@@ -789,13 +672,6 @@ impl Coinbase {
             .values()
             .filter(|r| r.symbol == symbol && r.side == side)
         {
-            if fence
-                .native_id
-                .as_ref()
-                .is_some_and(|id| excluded.contains(id))
-            {
-                continue;
-            }
             if let Some(id) = fence.native_id.as_deref() {
                 if let Some((filled, _, _)) = self.reduction_fill(cx, id) {
                     reserved += (filled - fence.accounted_fill).max(0.0);
@@ -1249,19 +1125,8 @@ impl Coinbase {
             Step::Place {
                 order,
                 payload,
-                canceled,
                 reducer,
             } => {
-                if let Some(id) = canceled
-                    && !cx
-                        .store
-                        .order(id)
-                        .is_some_and(|o| o.status == OrderStatus::Canceled && o.filled == 0.0)
-                {
-                    return Err(
-                        "Coinbase replacement cancellation is no longer authoritative".into(),
-                    );
-                }
                 let market = cx
                     .store
                     .market(&order.symbol)
@@ -1283,14 +1148,7 @@ impl Coinbase {
                     .and_then(|e| e.remaining_native)
                     .unwrap();
                 if order.reduce_only
-                    && amount
-                        > self.reduction_capacity(
-                            cx,
-                            &order.symbol,
-                            order.side,
-                            *reducer,
-                            &HashSet::new(),
-                        )?
+                    && amount > self.reduction_capacity(cx, &order.symbol, order.side, *reducer)?
                 {
                     return Err("Coinbase reduce-only position changed before dispatch".into());
                 }
@@ -1424,11 +1282,6 @@ impl Coinbase {
                 )
             }
             Step::CancelSymbol { .. } => unreachable!(),
-            Step::Confirm { id, .. } => (
-                Method::Get,
-                format!("{ROOT}/historical/{}", safe_cex_engine::url::encode(id)),
-                None,
-            ),
         };
         let id = request.command;
         self.trading.waiting = true;
@@ -1487,19 +1340,6 @@ impl Coinbase {
                 error = report
                     .plan
                     .attach(error.partial(&job.ids, rows.len(), report.next_index));
-            }
-            // The replacement was the last step, so an empty queue means it was sent.
-            if job.effective
-                && job.ids.is_empty()
-                && job.steps.is_empty()
-                && let Some(symbol) = &job.replaces
-            {
-                let unknown = error.outcome == Some(Outcome::Unknown);
-                error.message = format!(
-                    "{}: {}",
-                    safe_cex_engine::error::order_gone_text(symbol, unknown),
-                    error.message
-                );
             }
             if (job.effective || !job.ids.is_empty())
                 && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
@@ -1561,7 +1401,7 @@ impl Coinbase {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
         self.private_after_write(cx);
         if request.placement_reserved
@@ -1577,8 +1417,9 @@ impl Coinbase {
             }
             self.private_placement_finished(&payload.client_order_id);
         }
-        let error = format!("Coinbase write was not sent: {error}");
-        self.trading_finish_error(cx, request.command, not_sent(error));
+        let mut error = error.into();
+        error.message = format!("Coinbase write was not sent: {}", error.message);
+        self.trading_finish_error(cx, request.command, error.outcome(Outcome::NotSent));
     }
 
     pub(crate) fn trading_response(
@@ -1604,13 +1445,13 @@ impl Coinbase {
             *status = Some(response.status);
         }
         let rate_code = native_rate_code(response.body);
-        let write = request.step.is_write();
         if !(200..300).contains(&response.status) {
             let error = http_error(response.status, response.body);
             // Status uncertainty outranks refusal words; native throttling is not write proof.
             if response.status == 408
                 || response.status >= 500
-                || write && (response.status == 429 || rate_code.is_some())
+                || response.status == 429
+                || rate_code.is_some()
             {
                 self.private_after_write(cx);
                 self.placement_unresolved(cx, &request.step);
@@ -1643,15 +1484,6 @@ impl Coinbase {
                 400..=499 => rejected(error, ErrorKind::Rejected),
                 _ => unknown(error.message),
             };
-            // The cancellation proof is a read before the replacement write.
-            let error = if matches!(request.step, Step::Confirm { .. }) {
-                VenueError {
-                    outcome: Some(Outcome::NotSent),
-                    ..error
-                }
-            } else {
-                error
-            };
             self.trading_finish_error(cx, request.command, error);
             return;
         }
@@ -1661,9 +1493,7 @@ impl Coinbase {
         match result {
             Ok(id) => {
                 let job = self.trading.active.as_mut().unwrap();
-                if !matches!(request.step, Step::Confirm { .. }) {
-                    job.effective = true;
-                }
+                job.effective = true;
                 if let Some(id) = id {
                     if let Some(report) = &mut job.placement_report {
                         report
@@ -1684,7 +1514,7 @@ impl Coinbase {
             Err(error) => {
                 self.private_after_write(cx);
                 self.placement_unresolved(cx, &request.step);
-                let error = if write && let Some(code) = rate_code {
+                let error = if let Some(code) = rate_code {
                     rate_limited(&code)
                 } else {
                     error
@@ -1836,25 +1666,6 @@ impl Coinbase {
                     // Per-order results; other orders in the batch may have been cancelled.
                     return Err(VenueError::new(errors.join_with(", ")));
                 }
-                Ok(None)
-            }
-            Step::Confirm { id, product } => {
-                let detail: Detail = serde_json::from_str(body)
-                    .map_err(|_| not_sent("Coinbase didn’t confirm the requested cancellation"))?;
-                if detail.order.order_id != *id
-                    || detail.order.product_id != *product
-                    || detail.order.status != "CANCELLED"
-                    || decimal(&detail.order.filled_size).as_deref() != Some("0")
-                    || !cx
-                        .store
-                        .order(id)
-                        .is_some_and(|o| o.filled == 0.0 && o.status != OrderStatus::Closed)
-                {
-                    return Err(not_sent(
-                        "Coinbase replacement requires authoritative zero-fill cancellation",
-                    ));
-                }
-                self.private_order_canceled(cx, id);
                 Ok(None)
             }
             Step::CancelSymbol { .. } => unreachable!(),

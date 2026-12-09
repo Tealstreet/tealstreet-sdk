@@ -1193,7 +1193,8 @@ export class BybitExchange extends BaseExchange {
         {
           balance,
           // All three source reads completed; partial consumer flags are clamped.
-          loaded: { balance: true, orders: true, positions: true },
+          // The positions read covers every category, so absence is proven.
+          loaded: { balance: true, orders: true, positions: true, positionsComplete: true },
         },
         this.store.markets.map((row) => row.symbol),
       );
@@ -1277,7 +1278,12 @@ export class BybitExchange extends BaseExchange {
           // FrameStore clamps account flags until every dataset has decoded.
           // Publish source completion together; copying partial clamped flags
           // would erase the orders/positions reads that already completed.
-          loaded: { balance: true, positions: true, orders: fetchOrders || this.store.loaded.orders },
+          loaded: {
+            balance: true,
+            positions: true,
+            positionsComplete: true,
+            orders: fetchOrders || this.store.loaded.orders,
+          },
         },
         this.store.markets.map((row) => row.symbol),
       );

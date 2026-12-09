@@ -92,7 +92,7 @@ describe('accessToken', () => {
     it('should set the token', async () => {
       const { setToken } = await import('./proxyTokenClient');
       setProxyToken('new-token');
-      expect(setToken).toHaveBeenCalledWith('new-token');
+      expect(setToken).toHaveBeenCalledWith('new-token', true);
     });
   });
 

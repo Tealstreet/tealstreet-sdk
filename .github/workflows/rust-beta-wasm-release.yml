@@ -150,7 +150,8 @@ jobs:
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-      # Only an authenticated 404 is absence; an existing tag or release, or any API error, fails.
+      # Only an authenticated 404 is absence; an existing release, a tag other than a lightweight
+      # one at exactly sdk_sha (left by a failed run, resumed without moving), or any API error, fails.
       - name: Require a fresh tag and release
         if: steps.inputs.outputs.publish == 'true'
         env:

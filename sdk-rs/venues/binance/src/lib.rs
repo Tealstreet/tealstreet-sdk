@@ -12,6 +12,7 @@ mod session;
 mod sign;
 pub use sign::hosted_signing;
 mod trading;
+mod unknown_outcome;
 pub mod wire;
 
 use safe_cex_engine::Level;
@@ -140,6 +141,7 @@ pub enum Pending {
     },
     Account(account::Request),
     Trade(trading::Request),
+    ModifyRead(Box<trading::ModifyRead>),
     History(Box<history::Request>),
 }
 
@@ -599,6 +601,7 @@ impl BinanceFutures {
         if channel == Channel::Private {
             self.reset_spot_subscription(cx);
             self.account.resync_orders_on_open = true;
+            self.doubt_cascades(crate::trading::Doubt::Lapse);
         }
         let message = match (reason, close_code) {
             (RetireReason::Closed, Some(code)) => {
@@ -1474,6 +1477,24 @@ impl Venue for BinanceFutures {
     fn write_failure_text() -> Option<fn(&VenueError) -> String> {
         Some(trading::terminal_failure_text)
     }
+    fn on_signing_receipt(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        _: safe_cex_engine::signing::SignReceipt,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http {
+            request,
+            pending: Pending::Trade(native),
+        } = target
+        {
+            native.telemetry_request = Some(request);
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn observe_unproven_http_response(
         &mut self,
         now: f64,
@@ -1538,8 +1559,29 @@ impl Venue for BinanceFutures {
         }
     }
 
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        self.take_trade_failure(cx, id, error, None)
+    }
+
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
         self.discard_unproven_trade(owner);
+    }
+
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Engine-sealed replies bypass venue reducers and frame-fed account refresh.
+        self.reconcile_modifies(cx);
     }
 
     fn capture_http_reconciliation(
@@ -1900,6 +1942,7 @@ impl Venue for BinanceFutures {
             Pending::Klines { context, candles } => self.on_klines(cx, context, candles, response),
             Pending::Account(request) => self.on_account_response(cx, request, response),
             Pending::Trade(request) => self.on_trade_response(cx, request, Ok(response)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Ok(response)),
             Pending::History(request) => self.on_history_response(cx, *request, response),
         }
     }
@@ -2107,6 +2150,7 @@ impl Venue for BinanceFutures {
             Pending::BookTickers => self.source_finished(cx, source::BOOK, Err(error)),
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Err(error)),
             Pending::Trade(request) => self.on_trade_response(cx, request, Err(error)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Err(error)),
             Pending::History(request) => self.history_failed(
                 cx,
                 *request,

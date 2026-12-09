@@ -1,8 +1,9 @@
 # Hyperliquid write outcomes
 
 Hyperliquid writes follow the legacy TS serial/grouping behavior, except that
-plain placements within one command are batched (see Batched placements) and a
-passive plain limit amends with one native modify (see Native limit amends). The
+plain placements are batched, within one command (see Batched placements) and
+across queued commands (see Separate commands in one action), and a passive plain
+limit amends with one native modify (see Native limit amends). The
 shared WritePlan records outcomes and has no validation or dispatch authority.
 
 Stop-after-UNKNOWN is a recorded parity exception (Sean/daxx, 2026-11-08;
@@ -73,10 +74,88 @@ any row, so every row is Unknown. A `waitingForFill` row in a batch has no paren
 and is Unknown as well. A failed write still halts the command's later writes, and
 nothing is resent. One action takes one nonce, so signing is unchanged.
 
-Separate commands are not batched together: each owns its own engine Plan, and one
-physical request cannot settle several owners (`docs/plans/RUST_EXECUTION_GROUPS.md`).
+## Separate commands in one action (AGT-145)
+
+Plain placement commands that are already queued when the next placement's write
+is built join that write. The founding job admits its Plan as a row-attributed
+execution (`Cx::begin_serial_row_execution`) and adopts each queued command
+directly behind it with `Cx::adopt_planned_observer`. Each command declares its own
+rows, so its outcome comes from those rows alone; nothing infers attribution
+(`docs/plans/RUST_EXECUTION_GROUPS.md`, "Row-attributed planned executions").
+
+- Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
+  exactly as before. Only commands already parked behind the write join it.
+- A command joins only if its whole job is plain orders on the founder's DEX, each
+  building one `na` row, and the action stays within 40 rows. Amends, protective
+  edits, brackets and triggers never join. A job with a client ID that is held by
+  then never joins either, since that ID refuses the whole action (TEAL-48); it
+  goes alone and only it is refused. The first job that does not qualify ends the
+  batch, so queue order holds.
+- A follower's caller deadline must not be earlier than the founder's, because the
+  founder's deadline gates the shared release. Once adopted, the engine completes
+  it, and the venue clears its own intent timer.
+- Each command receives only its own rows. A refused row fails only its command,
+  an unproven row makes only its command Unknown, and siblings stay placed. A lost,
+  short or unparseable reply has no per-row facts, so every command is Unknown.
+  Nothing is resent.
+- `CommandProgress` identities and `order.outcome_unknown` telemetry are published
+  per command, for that command's rows only.
+
+`tests/cross_command_batch.rs` pins these rules. With a simulated 400 ms round trip,
+25 single-order commands took 25 writes and +10.0 s to the last result before this
+change, and take 2 writes and +0.8 s after it. The first command still lands at
++0.4 s.
+
+## Order stream protection evidence
+
+[WS orderUpdates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+uses `WsBasicOrder`, which omits reduce-only, order type, trigger metadata and
+attached children. REST `frontendOpenOrders` and `orderStatus` include the richer
+[order metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
+Missing stream `reduceOnly` retains an observed value instead of becoming false.
+
+Before any amend write, the fresh status read must confirm the native order type
+and reduce-only value. The outgoing amendment uses that confirmed reduce-only
+value, and final transport release refuses a later change before the first write.
+A plain limit also requires an explicit empty `children` array; a trigger also requires explicit `isPositionTpsl` grouping evidence.
+Missing evidence, a trigger classified as a plain order, or an observed
+attached child refuses visibly before cancellation or modification. Observing a
+parent's `children` fences edits to both parent and listed legs for the session;
+later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
+Frame-fed writers cannot infer an absent entry parent from a child's own empty
+`children` list or `isPositionTpsl: false`. They refuse such protective edits
+before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping remains amendable.
+After a confirmed cancel or supported terminal miss, late linkage cannot veto
+its captured replacement. If a sent cancel's reply is lost, the SDK stops without
+sending a replacement, reports Unknown, and asks the user to check open orders.
+If linkage arrives after a confirmed cancellation or native modify, the accepted
+writes and replacement IDs remain in the result journal, while the command
+reports unconfirmed protection and explicitly asks the user to check replacement
+orders and protection. A definite replacement refusal retains its native reason
+alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
+it cannot claim native attachments were preserved. Known linked
+contracts must be edited on Hyperliquid until reconstruction can preserve them.
 
 ## Native limit amends
+
+Queue custody retains the caller's original deadline (TEALSTREET-NEXT-ENG).
+The five-second amend prerequisite budget begins once the job becomes active
+and starts its first sizing read, bounded by the remaining caller time. Waiting
+behind a prior write cannot consume that read budget. Sizing retries, mark reads
+and the final first-write claim share the captured bound; none restarts it.
+A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
+caller deadline runs out. Once a write is released, its outcome is retained and
+an uncertain send is never retried.
+
+Native amends obtain their own quote evidence when no UI book is subscribed,
+or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision
+`l2Book` read shares the original amend deadline; it adds no subscription and
+does not restart the budget. Its coin, levels, timestamp and rounded wire price
+are checked before preparation and final release. Newer stream evidence wins,
+including at equal timestamps. Failed, unreadable or expired reads leave the
+order unchanged as NotSent, with no Unknown rows or telemetry. Late replies
+cannot authorize a successor. A possible write still retains its actual outcome.
 
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
 cancel-then-replace; this is a deliberate departure. The action never carries
@@ -159,16 +238,43 @@ it. The caller's GTC intent is held only in memory, so after a reload a modified
 GTC rests as ALO with no known intent and is treated as post-only: never sent as a
 crossing modify, never switched to GTC.
 
-The check runs again when the modify is prepared, after the queue wait and sizing
-read. A GTC price that has become executable is refused `notSent` ("the market
+Mid/mark is only the existing path-selection hint. Every native modify (including
+GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
+The quote must be finite, positive, no more than five seconds old and at most one
+second ahead of calibrated venue time;
+missing or stale quotes trigger the bounded on-demand read above; if it cannot
+provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
+DEX markets. The price is rounded exactly as on the wire before comparing it with
+the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+can authorize a modify. Callers need timestamped venue book evidence; an untimed
+shared book alone remains `notSent`. Standalone spot uses its finest retained depth
+tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale
+fine quote. Raw-time command deadlines remain unchanged.
+
+The checks run again when the modify is prepared, after the queue wait and sizing
+read, and the quote check runs at the final HTTP release claim. A GTC price that has become executable is refused `notSent` ("the market
 reached its new price before it was sent"), and a retry plans cancel-then-replace;
 a post-only one gets the post-only refusal.
 
 Compared with cancel-then-replace, this removes the second request and with it
 the gap between cancel and place. A tick-size refusal now leaves the order intact,
 and the client ID stays with the order. It does not protect against every
-placement refusal: margin or minimum-value failures still lose the order, and they
-are reported as such.
+placement refusal (TEAL-246):
+
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+  `notSent` when its remaining size at the new price is worth under $10. A limit is
+  valued at its wire price, after the five-significant-figure and decimal rounding,
+  because that is the price HL checks: on a market with five size decimals, 0.11 at
+  90.94 is $10.0034 but is sent as 90.9, $9.999. Live captures (`min_value_uses_limit_price`,
+  `refused_min_value_cancels_original`) show HL values an order at its limit price on
+  both sides of the mark, never at the mark.
+- **Margin** is not checked. HL publishes only the margin to open a position
+  (`size * mark / leverage`), not how a resting order is admitted (reservation price,
+  netting against other orders and the position, unified collateral), so any check
+  would be a guess. A modify refused for margin (live capture
+  `refused_margin_cancels_original`: "Error placing new order during modify:
+  Insufficient margin to place order.") is reported as the lost order it is: the
+  original was cancelled and its replacement declined, and nothing is resent.
 
 ## Confirmed fill reconciliation
 
@@ -208,6 +314,19 @@ the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
 on a wrong asset is already-gone, so it would read as cancelled while the order
 rests on its real asset. A listed row's own asset routes its cancel.
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+asset, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394, TEAL-289).
+A cancel's success or already-gone answer ends the copy; an Unknown or refused
+answer keeps it, a size-0 whole-position stop included, and is never resent. A
+`Creating` or `Updating` copy cannot prove whether the order rested, filled, or
+was cancelled; an unconfirmed cancel stays Unknown and keeps that copy until
+venue evidence resolves it (TEAL-300). An id with no row or kept copy is refused
+NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
+never guessed onto an asset:
+"Open orders are still loading" while the store's orders are unloaded, otherwise
+"isn’t among your open orders".
 
 ## Protective-edit mark freshness
 
@@ -295,3 +414,8 @@ Spot (the standalone venue and spot pairs in the perp account) has no trigger or
 refuses a spot bracket, limit or market entry, as one row for the whole group: "Placing trigger
 orders is not enabled on spot trading yet." (live 2026-11-21, HYPE/USDC, nothing filled or
 resting). `BATCH` classifies it as a refusal, so the command is refused rather than unknown.
+
+Protective source capture refuses unloaded positions with "positions still loading;
+try again" before any write. Loaded positions with no matching closing-side exposure
+keep the existing "position not loaded or already closed; order unchanged" refusal.
+The frame-fed entry-linkage proof remains the earlier guard in both cases.

@@ -145,6 +145,13 @@ fn candle(raw: Kline) -> Option<Candle> {
     })
 }
 impl Woo {
+    fn candle_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     fn signed(
         &self,
         cx: &mut Cx<'_, Pending>,
@@ -171,6 +178,11 @@ impl Woo {
         }
         if self.options.public_data_only {
             return Err("WOO private requests require credentials".into());
+        }
+        let native_root = self.native_cleanup_root(&pending).cloned();
+        if let Some(root) = &native_root {
+            cx.validate_native_independent_writes(root)
+                .map_err(|_| "WOO cancellation cleanup deadline or request budget exhausted")?;
         }
         let mut dispatch = None;
         let request = if self.options.credentials.is_some() {
@@ -217,7 +229,12 @@ impl Woo {
         } else {
             format!("{}{}", self.rest, path)
         };
-        let id = cx.request(method, url, request.headers, request.body, pending);
+        let id = if let Some(root) = &native_root {
+            cx.request_native_independent(root, method, url, request.headers, request.body, pending)
+                .map_err(|_| "WOO cancellation cleanup deadline or request budget exhausted")?
+        } else {
+            cx.request(method, url, request.headers, request.body, pending)
+        };
         if let Some((selection, recipe)) = dispatch {
             selection.sign(cx, id, Box::new(recipe));
         }
@@ -613,6 +630,10 @@ impl Woo {
 }
 
 impl Venue for Woo {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(pending, Pending::Trade(request) if request.budget_write_owned()))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("WOO")
     }
@@ -653,6 +674,20 @@ impl Venue for Woo {
             account: safe_cex_engine::AccountLookup::Query,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn native_independent_write_plans() -> bool {
+        true
+    }
+    fn on_native_independent_expired(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) {
+        self.expire_native_cleanup(cx, owner, error);
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(read) = &self.options.read_credentials
@@ -998,6 +1033,20 @@ impl Venue for Woo {
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trade_sign_failed(cx, request, error),
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                Self::history_budget_refused(cx, request, error)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::Candles { command, .. }
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                Self::candle_failed(cx, command, error)
+            }
             Pending::Identity(command) => self.identity_sign_failed(cx, command, error),
             Pending::Account(request) => {
                 self.account_failed(cx, request, error);
@@ -1040,7 +1089,7 @@ impl Venue for Woo {
                     self.book_retry(cx, &symbol);
                 }
             }
-            Pending::Candles { command, .. } => cx.fail(command, error),
+            Pending::Candles { command, .. } => Self::candle_failed(cx, command, error),
         }
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {

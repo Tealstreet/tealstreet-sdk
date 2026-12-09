@@ -57,7 +57,10 @@ fn bitget_journal_line(
 /// `safe-cex warn hosted.start_failed [user account venue]: kind=… venue_code=… signing_mode=… message="…"`:
 /// fields an alert can match on. The message is the venue's refusal, cut to 200 characters.
 fn start_failure_line(label: &str, signing_mode: Option<&str>, error: &VenueError) -> String {
-    let message: String = error.message.chars().take(200).collect();
+    let message: String = safe_cex_engine::diagnostic::scrub(&error.message)
+        .chars()
+        .take(200)
+        .collect();
     format!(
         "safe-cex warn {START_FAILED_CODE} [{label}]: kind={} venue_code={} signing_mode={} message={message:?}",
         error.kind.map_or("unknown", |kind| kind.as_str()),
@@ -413,6 +416,16 @@ impl Drop for FrameServer {
     }
 }
 
+/// The venue's `order_minimum`, borrowed from the account's engine for one read.
+pub type OrderMinimumOf<'a> = dyn Fn(
+        &safe_cex_engine::model::Market,
+        safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum
+    + 'a;
+
+/// A one-off read of the engine Store, lent the venue's `order_minimum`.
+type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
+
 /// One account actor reached in-process, for hosts that own their client wire.
 /// Spawn it inside a tokio `LocalSet`; the handle is `Send` and may cross threads.
 #[derive(Clone)]
@@ -433,6 +446,10 @@ pub struct AccountHandle {
 pub enum DisposalCause {
     Stopped,
     Moving,
+    ResumeExpired,
+    Removed,
+    Replaced,
+    Crashed,
 }
 
 /// One book's levels, best first, as `(symbol, bids, asks)`.
@@ -696,10 +713,20 @@ impl AccountHandle {
         &self,
         read: impl FnOnce(&safe_cex_engine::Store) -> R + Send + 'static,
     ) -> Option<R> {
+        self.read_with_minimum(move |store, _| read(store)).await
+    }
+
+    /// [`Self::read`], also given the venue's `order_minimum` for the Store's markets.
+    pub async fn read_with_minimum<R: Send + 'static>(
+        &self,
+        read: impl for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) -> R + Send + 'static,
+    ) -> Option<R> {
         let (reply, result) = oneshot::channel();
-        let read = Box::new(move |store: &safe_cex_engine::Store| {
-            let _ = reply.send(read(store));
-        });
+        let read = Box::new(
+            move |store: &safe_cex_engine::Store, minimum: &OrderMinimumOf<'_>| {
+                let _ = reply.send(read(store, minimum));
+            },
+        );
         self.commands.send(Control::Read(read)).await.ok()?;
         result.await.ok()
     }
@@ -746,7 +773,9 @@ impl AccountHandle {
     /// Actor termination or an earlier disposal cannot be relabeled by a later request.
     pub fn begin_disposal(&self, cause: DisposalCause) {
         self.disposal.get_or_init(|| {
-            if self.commands.is_closed() || *self.stop.borrow() {
+            if self.commands.is_closed() {
+                DisposalCause::Crashed
+            } else if *self.stop.borrow() {
                 DisposalCause::Stopped
             } else {
                 cause
@@ -800,7 +829,7 @@ enum Control {
         ceiling_ms: Option<f64>,
     },
     Leave(u64),
-    Read(Box<dyn FnOnce(&safe_cex_engine::Store) + Send>),
+    Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
@@ -835,6 +864,7 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
     /// A placement, or an amend of an order this account placed: the symbols
@@ -853,8 +883,8 @@ struct Pending {
     /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
     /// join, whose new leg is then its own.
     joinable: Vec<String>,
-    /// A placement's `own_placements::leg_kinds`: the legs each id it records
-    /// may carry. `None` for an amend.
+    /// Placement leg groups or an own fixed full-leg amend's price evidence.
+    /// Other commands carry none.
     leg_kinds: Option<crate::own_placements::LegKinds>,
 }
 
@@ -976,7 +1006,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let result = std::panic::AssertUnwindSafe(self.drive(&mut inbox, &mut shutdown))
                 .catch_unwind()
                 .await;
-            self.disposal.get_or_init(|| DisposalCause::Stopped);
+            self.disposal.get_or_init(|| DisposalCause::Crashed);
             self.host.stop();
             let cleanup = self
                 .host
@@ -1052,7 +1082,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                     }
                     Some(Control::Leave(client)) => self.leave(client),
-                    Some(Control::Read(read)) => read(self.host.engine.store()),
+                    Some(Control::Read(read)) => {
+                        let engine = &self.host.engine;
+                        read(engine.store(), &|market, kind| engine.order_minimum(market, kind))
+                    }
                     Some(Control::FlushStore(reply)) => { self.flush(); let _ = reply.send(()); }
                     Some(Control::Snapshot(reply)) => {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
@@ -1086,7 +1119,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             self.execute();
         }
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         for (_, peer) in self.peers.drain() {
             peer.cancel.send_replace(true);
         }
@@ -1162,7 +1195,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &pending.held,
                             pending.leg_kinds.as_ref(),
                         );
-                        placements.settle(symbols, Some(&result), &pending.joinable);
+                        placements.settle(
+                            symbols,
+                            Some(&result),
+                            &pending.joinable,
+                            pending.leg_kinds.as_ref(),
+                            &self.pending_joinable(),
+                            &pending.join_command,
+                        );
                         completed = true;
                     }
                     if let Some(pending) = pending
@@ -1195,7 +1235,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         if let Some(symbols) = &pending.own {
-                            placements.settle(symbols, None, &[]);
+                            placements.settle(
+                                symbols,
+                                None,
+                                &[],
+                                None,
+                                &self.pending_joinable(),
+                                &pending.join_command,
+                            );
                         }
                         completed = true;
                     }
@@ -1457,16 +1504,37 @@ impl<V: Venue, T: Transport> Account<V, T> {
             return;
         }
         self.legs_revision = Some(revision);
-        let in_flight: Vec<&String> = self
-            .pending
-            .values()
-            .filter_map(|pending| pending.own.as_ref())
-            .flatten()
-            .collect();
-        crate::own_placements::lock(&self.placements)
-            .observe_legs(self.host.engine.store().orders(), |symbol| {
-                in_flight.iter().any(|own| *own == symbol)
-            });
+        let dispatched = self.next_command;
+        crate::own_placements::lock(&self.placements).observe_legs(
+            self.host.engine.store().orders(),
+            |symbol| {
+                self.pending
+                    .values()
+                    .any(|pending| pending.own.iter().flatten().any(|own| own == symbol))
+                    .then_some(dispatched)
+            },
+        );
+    }
+
+    /// Algo evidence another pending own command can still prove.
+    fn pending_joinable(&self) -> Vec<(crate::own_placements::Key, u32)> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .leg_kinds
+                    .as_ref()
+                    .is_some_and(|kinds| !kinds.is_empty())
+            })
+            .flat_map(|(id, pending)| {
+                pending.own.iter().flatten().flat_map(move |symbol| {
+                    pending
+                        .joinable
+                        .iter()
+                        .map(move |native| ((symbol.clone(), native.clone()), *id))
+                })
+            })
+            .collect()
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
@@ -1520,6 +1588,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
         message: &str,
         code: Option<&str>,
     ) {
+        let sanitized = safe_cex_engine::diagnostic::scrub(message);
+        let message = sanitized.as_str();
         let label = self.config.log_label.as_deref().unwrap_or("-");
         let structured =
             if let Some(line) = bitget_journal_line(label, level, code, message, &encode) {
@@ -1949,10 +2019,36 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .collect(),
             _ => Vec::new(),
         };
-        let leg_kinds = match &command {
+        let mut leg_kinds = match &command {
             Command::PlaceOrders { orders, .. } => Some(crate::own_placements::leg_kinds(orders)),
+            Command::AmendOrder { id, price, .. }
+            | Command::AmendOrderWithSymbol { id, price, .. }
+                if own.is_some() =>
+            {
+                self.host
+                    .engine
+                    .store()
+                    .orders()
+                    .iter()
+                    .find(|order| {
+                        order.id == *id
+                            && own
+                                .as_ref()
+                                .is_some_and(|symbols| symbols.contains(&order.symbol))
+                    })
+                    .map(|order| crate::own_placements::amend_leg_kinds(order, *price))
+            }
             _ => None,
         };
+        if let Some(kinds) = &mut leg_kinds {
+            crate::own_placements::adjust_leg_prices(kinds, |symbol| {
+                self.host
+                    .engine
+                    .store()
+                    .market(symbol)
+                    .map(|market| market.precision.price)
+            });
+        }
         let (held, joinable) = match (&command, &own) {
             (Command::PlaceOrders { .. }, Some(symbols)) => {
                 let placements = crate::own_placements::lock(&self.placements);
@@ -1961,11 +2057,32 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     placements.joinable(symbols),
                 )
             }
+            (
+                Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. },
+                Some(symbols),
+            ) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                let joinable = placements
+                    .joinable(symbols)
+                    .into_iter()
+                    .filter(|native| {
+                        id == native
+                            || id
+                                .strip_prefix(native)
+                                .is_some_and(|leg| leg.starts_with('_'))
+                    })
+                    .collect();
+                (Vec::new(), joinable)
+            }
             _ => (Vec::new(), Vec::new()),
         };
         self.pending.insert(
             internal,
             Pending {
+                join_command: crate::own_placements::JoinCommand::new(
+                    internal,
+                    &self.pending.keys().copied().collect::<Vec<_>>(),
+                ),
                 client: Some(client),
                 original,
                 own,
@@ -2010,6 +2127,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         let placements = crate::own_placements::lock(&self.placements);
         let ours = placements.placed(&order.symbol, &order.id)
+            || placements.placed_full_leg(order)
             || order
                 .client_order_id
                 .as_deref()
@@ -2094,7 +2212,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
 
 impl<V: Venue, T: Transport> Drop for Account<V, T> {
     fn drop(&mut self) {
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         self.host.stop();
     }
 }
@@ -2120,6 +2238,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
+        | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
         | Command::AmendOrderWithSymbol { command, .. }
         | Command::CancelSymbolOrders { command, .. }
@@ -2154,6 +2273,7 @@ enum ServerNotice<'a> {
     },
     CommandError {
         command: u32,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
     },
     CommandProgress {
@@ -2165,6 +2285,7 @@ enum ServerNotice<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_text")]
         error: Option<std::borrow::Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a VenueError>,
@@ -2172,11 +2293,13 @@ enum ServerNotice<'a> {
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<u32>,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         error: &'a str,
     },
     Event {
         level: &'a str,
         code: &'a str,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
         #[serde(skip_serializing_if = "NoticeFields::is_empty")]
         fields: NoticeFields<'a>,
@@ -2219,8 +2342,14 @@ impl Serialize for NoticeFields<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
+            if safe_cex_engine::diagnostic::sensitive_key(key) {
+                map.serialize_entry(key, safe_cex_engine::log::REDACTED)?;
+                continue;
+            }
             match value {
-                Value::Str(text) => map.serialize_entry(key, text.as_str())?,
+                Value::Str(text) => {
+                    map.serialize_entry(key, &safe_cex_engine::diagnostic::scrub(text))?
+                }
                 Value::StaticStr(text) => map.serialize_entry(key, *text)?,
                 Value::Num(number) if number.is_finite() => map.serialize_entry(key, number)?,
                 Value::Num(_) => map.serialize_entry(key, &())?,
@@ -2251,7 +2380,9 @@ fn section_parent(kind: u16) -> Option<u16> {
 /// in sequence equals applying the frame, given that each carries the header and
 /// full string table, dependent sections stay with their parent, and STATUS
 /// (loaded and hedge flags) arrives last with the SETTINGS that read its hedge
-/// flag. `None` when the frame is malformed or a unit cannot fit with the table.
+/// flag and the POSITIONS whose completeness it carries, so no segment shows a
+/// replacement table under the previous table's proof. `None` when the frame is
+/// malformed or a unit cannot fit with the table.
 fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
     use safe_cex_engine::wire::section;
     const HEADER: usize = 16;
@@ -2282,6 +2413,10 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         return None;
     }
     if !tail.is_empty() {
+        if let Some(index) = units.iter().position(|unit| unit.0 == section::POSITIONS) {
+            let (_, _, positions) = units.remove(index);
+            tail.splice(0..0, positions);
+        }
         units.push((section::STATUS, tail.iter().map(|s| s.len()).sum(), tail));
     }
     let fixed = HEADER + strings.len();
@@ -2503,6 +2638,32 @@ mod tests {
     use crate::{Events, HostEvent};
 
     #[test]
+    fn credential_fields_never_reach_native_notice_or_start_failure() {
+        let key = concat!("fixture-", "sink-key");
+        let message = format!("api_key={key} passphrase={key}");
+        let error = VenueError::new(message.clone());
+        assert!(
+            !start_failure_line("-", Some("delegated"), &error).contains(key),
+            "credential reached startup journal line"
+        );
+        let fields = [("passphrase", Value::from(key))];
+        let notice = encode_notice(ServerNotice::Event {
+            level: "warn",
+            code: "fixture",
+            message: &message,
+            fields: NoticeFields(&fields),
+        });
+        assert!(
+            !notice.contains(key),
+            "credential reached hosted diagnostic frame"
+        );
+        assert!(
+            error.message.contains(key),
+            "live error data must stay intact"
+        );
+    }
+
+    #[test]
     fn a_start_failure_names_the_first_section_not_yet_loaded() {
         use safe_cex_engine::model::Loaded;
         let loaded = |markets, tickers, balance, orders, positions| Loaded {
@@ -2511,6 +2672,7 @@ mod tests {
             balance,
             orders,
             positions,
+            positions_complete: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),
@@ -3676,6 +3838,63 @@ mod tests {
         assert!(segment_frame(&orphan, 900).is_none());
     }
 
+    /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
+    /// before its STATUS showed that table under the previous population's proof.
+    #[test]
+    fn segments_commit_a_positions_table_with_its_completeness() {
+        use safe_cex_engine::{Store, ingest, wire::FrameWriter, wire::section};
+        let write = |source: &mut Store, display: usize| {
+            let pending = source.take_pending();
+            let mut w = FrameWriter::new(Vec::new(), 5.0);
+            source.write(&pending, &mut w);
+            // Display data written after the account sections, as candles are.
+            w.begin(section::CANDLES);
+            w.f64s(std::iter::repeat_n(1.0, display / 8));
+            w.end();
+            w.finish()
+        };
+        let mut checked = 0;
+        // false: an unreadable leg withholds proof; true: a healthy update keeps it.
+        for complete in [false, true] {
+            let mut source = Store::default();
+            source.set_positions(vec![]);
+            source.reconcile_positions(true);
+            let snapshot = write(&mut source, 0);
+            source.set_positions(vec![]);
+            source.reconcile_positions(complete);
+            let frame = write(&mut source, 800);
+            for max in (200..frame.len()).step_by(8) {
+                let Some(segments) = segment_frame(&frame, max) else {
+                    continue;
+                };
+                if segments.len() < 2 {
+                    continue;
+                }
+                let mut receiver = Store::default();
+                let mut state = ingest::IngestState::default();
+                let parsed = ingest::parse(&snapshot).unwrap();
+                ingest::apply(&mut receiver, &mut state, &parsed, true).unwrap();
+                assert!(receiver.positions_complete());
+                let mut replaced = false;
+                for (index, segment) in segments.iter().enumerate() {
+                    let parsed = ingest::parse(segment).unwrap();
+                    ingest::apply(&mut receiver, &mut state, &parsed, false).unwrap();
+                    replaced |= safe_cex_engine::wire::sections(segment)
+                        .any(|(kind, _)| kind == section::POSITIONS);
+                    assert_eq!(
+                        receiver.positions_complete(),
+                        !replaced || complete,
+                        "complete={complete}: segment {index} of {} at {max} bytes",
+                        segments.len()
+                    );
+                }
+                assert!(replaced);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "some limit splits the frame");
+    }
+
     /// H6 (codex-hcmq3f): a segment carrying ORDERS without ORDERS_READ would
     /// reach a page before the cover that says how fresh its rows are.
     #[test]
@@ -3789,7 +4008,7 @@ mod tests {
         let mut actor = stub_account(256);
         let (mut a, a_canceled) = peer(&mut actor, 1);
         let (mut b, b_canceled) = peer(&mut actor, 2);
-        let huge = "x".repeat(1_000);
+        let huge = "ordinary diagnostic text ".repeat(50);
         actor.broadcast(Outgoing::Text(encode_notice(ServerNotice::Event {
             level: "error",
             code: "test.diagnostic",
@@ -3921,6 +4140,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn recorded_stop_reasons_survive_cleanup_and_actor_termination() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for cause in [
+                    DisposalCause::ResumeExpired,
+                    DisposalCause::Removed,
+                    DisposalCause::Replaced,
+                    DisposalCause::Crashed,
+                ] {
+                    let (handle, task) = spawn_account(
+                        Host::new(
+                            safe_cex_engine::test_support::seeded_engine(Stub(Rc::default())),
+                            NoTransport,
+                        ),
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    handle.begin_disposal(cause);
+                    assert!(handle.snapshot_frame().await.is_some());
+                    let later = handle.clone();
+                    handle.dispose();
+                    task.await.unwrap().unwrap();
+                    later.begin_disposal(DisposalCause::Moving);
+                    assert_eq!(later.disposal_cause(), Some(cause));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn first_disposal_cause_survives_cloned_handles_cleanup_and_actor_abort() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -3952,7 +4201,7 @@ mod tests {
                         task.abort();
                         assert!(task.await.unwrap_err().is_cancelled());
                         later.begin_disposal(DisposalCause::Moving);
-                        DisposalCause::Stopped
+                        DisposalCause::Crashed
                     };
                     later.begin_disposal(DisposalCause::Moving);
                     later.begin_disposal(DisposalCause::Stopped);

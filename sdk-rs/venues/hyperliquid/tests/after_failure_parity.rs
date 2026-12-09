@@ -56,11 +56,11 @@ fn amend_trace_failure(
 ) {
     let source = if protective {
         json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
-            "origSz":"0","sz":"0","reduceOnly":true,"orderType":"Stop Market",
+            "origSz":"0","sz":"0","reduceOnly":true,"children":[],"orderType":"Stop Market",
             "isTrigger":true,"isPositionTpsl":true,"cloid":"0x11111111111111111111111111111111"})
     } else {
         json!({"coin":"BTC","oid":9,"side":"B","limitPx":"100","origSz":"3","sz":"3",
-            "reduceOnly":false,"orderType":"Limit"})
+            "reduceOnly":false,"children":[],"orderType":"Limit"})
     };
     let price = if protective { 75. } else { 110. };
     amend_source_trace_failure(
@@ -341,7 +341,7 @@ fn terminal_cancel_miss_then_failed_replacement_never_says_cancelled() {
 fn terminal_cancel_miss_then_declined_sized_stop_replacement_never_says_removed() {
     // TEAL-58: on a stop this miss most likely means it triggered; never claim "removed".
     let source = json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
-        "origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market",
+        "origSz":"1","sz":"1","reduceOnly":true,"children":[],"orderType":"Stop Market",
         "isTrigger":true,"isPositionTpsl":false,"cloid":"0x11111111111111111111111111111111"});
     let (failure, _, _) = amend_source_trace_failure(
         source,

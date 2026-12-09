@@ -2074,3 +2074,55 @@ fn unknown_liquidation_survives_the_native_frame_column() {
         );
     }
 }
+
+#[test]
+fn unlisted_positions_never_certify_a_flat_population() {
+    let (mut e, socket) = ready();
+    message(
+        &mut e,
+        socket,
+        NOW,
+        r#"{"feed":"open_positions_snapshot","positions":[{"instrument":"PF_UNKNOWNUSD","size":2}]}"#,
+    );
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+    let reads = poll(&mut e, socket);
+    let read = reads
+        .iter()
+        .find(|r| r.url.contains("openpositions"))
+        .unwrap();
+    reply(
+        &mut e,
+        read,
+        200,
+        r#"{"result":"success","openPositions":[{"symbol":"PF_UNKNOWNUSD","size":2}]}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn malformed_position_notification_fences_an_older_empty_census() {
+    let (mut e, socket) = ready();
+    message(&mut e, socket, NOW, POSITION);
+    assert!(e.store().positions_complete());
+    let reads = poll(&mut e, socket);
+    let read = reads
+        .iter()
+        .find(|r| r.url.contains("openpositions"))
+        .unwrap();
+    message(
+        &mut e,
+        socket,
+        NOW,
+        r#"{"feed":"open_positions_snapshot","positions":"bad"}"#,
+    );
+    assert!(!e.store().positions_complete());
+    reply(
+        &mut e,
+        read,
+        200,
+        r#"{"result":"success","openPositions":[]}"#,
+    );
+    assert!(!e.store().positions_complete());
+}

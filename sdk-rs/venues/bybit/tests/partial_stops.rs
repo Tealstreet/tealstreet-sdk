@@ -18,6 +18,15 @@ mod post_cancel_change;
 #[path = "partial_stops/stale_reference.rs"]
 mod stale_reference;
 
+#[path = "partial_stops/price_through_both.rs"]
+mod price_through_both;
+
+#[path = "partial_stops/own_cancel_frame.rs"]
+mod own_cancel_frame;
+
+#[path = "partial_stops/native_amend.rs"]
+mod native_amend;
+
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
 use safe_cex_venue_bybit::{Endpoints, Variant};
@@ -240,6 +249,18 @@ fn amend(h: &mut Harness, price: Option<f64>, amount: Option<f64>) {
         price,
         amount,
     });
+    h.refuse_native_amend();
+}
+
+/// Existing cancellation/put-back cases now exercise the explicit native-refusal fallback.
+impl Harness {
+    fn refuse_native_amend(&mut self) {
+        let h = self;
+        if h.has_request("/v5/order/amend") {
+            h.respond("/v5/order/amend", 200, r#"{"retCode":110060,"retMsg":"Under full TP/SL mode, it is not allowed to modify TP/SL","result":{}}"#);
+            h.advance(250.);
+        }
+    }
 }
 
 fn accept_cancel(h: &mut Harness, profile: Profile) {
@@ -1572,6 +1593,7 @@ fn review_dk2_concurrent_same_stop_amend_does_not_restore_over_the_newer_edit() 
         price: Some(78000.),
         amount: None,
     });
+    h.refuse_native_amend();
     if !h.has_request(profile.cancel_path()) {
         assert!(matches!(h.result(92), Some(Err(_))));
         return;
@@ -1708,7 +1730,7 @@ fn defer_partial_cancel(h: &mut Harness) -> safe_cex_engine::request_context::Pr
                 command: 91,
                 id: "partial".into(),
                 price: Some(95.0),
-                amount: None,
+                amount: Some(7.0),
             },
             None,
         )
@@ -1863,6 +1885,7 @@ fn partial_stop_rechecks_moved_reference_at_physical_release_and_unwinds_for_nex
         price: Some(90.0),
         amount: None,
     });
+    h.refuse_native_amend();
     let request = h.take(profile.cancel_path());
     let original = h.engine.store().order("partial").unwrap().clone();
     h.reply(request.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
@@ -1934,7 +1957,7 @@ fn partial_stop_fresh_reference_boundary_is_inclusive_for_every_profile() {
                 true,
             );
             h.now += age;
-            amend(&mut h, Some(95.0), None);
+            amend(&mut h, Some(95.0), Some(7.0));
             if age == 5000.0 {
                 assert!(h.has_request(profile.cancel_path()), "{profile:?}");
                 assert!(h.result(91).is_none());
@@ -2708,7 +2731,7 @@ fn partial_unproved_creation_time_allows_replacement_without_history() {
             "-1",
             "NaN",
             "18446744073709551616",
-            "1001",
+            "future",
         ]
         .into_iter()
         .flat_map(|created| [(created, true), (created, false)])
@@ -2727,6 +2750,8 @@ fn partial_unproved_creation_time_allows_replacement_without_history() {
             let mut target = native_partial_target(&h, profile, &original);
             if created == "missing" {
                 target.as_object_mut().unwrap().remove("createdTime");
+            } else if created == "future" {
+                target["createdTime"] = (h.now as u64 + 10000).to_string().into();
             } else {
                 target["createdTime"] = created.into();
             }
@@ -3324,6 +3349,14 @@ fn assert_applied_restored_partial_failure(h: &Harness) {
         .as_ref()
         .expect("partial edit indexed outcomes");
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let elements = if elements.len() == 4 {
+        assert!(
+            matches!(&elements[0].result, ElementResult::NotSent { error: Some(error) } if error.message.contains("not allowed to modify"))
+        );
+        &elements[1..]
+    } else {
+        &elements[..]
+    };
     assert_eq!(elements.len(), 3);
     assert!(
         matches!(&elements[0].result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == "partial")

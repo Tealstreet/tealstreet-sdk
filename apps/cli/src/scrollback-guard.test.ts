@@ -64,5 +64,7 @@ describe('non-interactive output', () => {
     status.disableStatusLine();
     expect(written).not.toContain('\x1b[?1049h');
     expect(written).not.toMatch(/\x1b\[\d*;?\d*r/);
+    expect(written).not.toMatch(/\x1b\[[023]?J/);
+    expect(written).toBe('line\n'.repeat(200));
   });
 });

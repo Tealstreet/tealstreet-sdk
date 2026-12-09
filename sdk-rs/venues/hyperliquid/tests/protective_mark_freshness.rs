@@ -14,7 +14,7 @@ const STALE: &str =
 fn take_profit() -> Value {
     json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"120",
         "origSz":"1","sz":"1","reduceOnly":true,"orderType":"Take Profit Market",
-        "isTrigger":true,"isPositionTpsl":false,"cloid":"0x11111111111111111111111111111111"})
+        "children":[],"isTrigger":true,"isPositionTpsl":false,"cloid":"0x11111111111111111111111111111111"})
 }
 fn setup() -> (Engine<Hyperliquid>, SocketId, Value) {
     let (mut e, s) = ready("disabled");

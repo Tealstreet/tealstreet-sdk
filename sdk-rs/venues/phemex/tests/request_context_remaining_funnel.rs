@@ -355,6 +355,40 @@ fn credentialed_candles_wait_for_route_preparation() {
     let a = at(&mut e, NOW, Event::Command(candles(10)));
     prepared(&a, "kline/list");
 }
+
+#[test]
+fn candle_http_rate_limits_keep_their_typed_backpressure() {
+    for credentialed in [false, true] {
+        let mut engine = seeded(credentialed, false);
+        let actions = at(&mut engine, NOW, Event::Command(candles(10)));
+        let actions = release(&mut engine, NOW, actions);
+        let request = requests(&actions)
+            .into_iter()
+            .find(|request| request.url.contains("kline"))
+            .unwrap();
+        let actions = reply(&mut engine, NOW + 1., &request, 429, "Too many requests");
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 10, error }) => Some(error),
+                _ => None,
+            })
+            .expect("one candle refusal");
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert!(error.retry_after_ms.is_some_and(|delay| delay > 0.));
+        let actions = at(&mut engine, NOW + 2., Event::Command(candles(11)));
+        assert!(requests(&actions).is_empty());
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+                _ => None,
+            })
+            .expect("one paused candle refusal");
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert!(error.retry_after_ms.is_some_and(|delay| delay > 0.));
+    }
+}
 #[test]
 fn signed_history_waits_for_route_preparation() {
     let mut e = seeded(true, true);

@@ -359,6 +359,7 @@ jobs:
               cargo clippy --locked --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types --all-targets -- -D warnings
               cargo clippy --locked -p safe-cex-crypto --all-targets --features ed25519,es256,secp256k1,stark,schnorr,hmac-sha512 -- -D warnings
           - check: test
+            timeout: 45
             # Workspace builds unify crypto features; prove disabled and enabled provider arms.
             command: |
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types
@@ -1019,6 +1020,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness)
         if: matrix.venue == 'bybit'
@@ -1133,7 +1139,8 @@ jobs:
       - name: Rust book delta wire through the JS decoder and SDK
         run: corepack yarn rust:test-frame-wire
       - name: Build the offline native session fixture
-        run: cargo build --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-native --example session-adapter-fixture
+        working-directory: sdk-rs
+        run: cargo build --locked -p safe-cex-native --example session-adapter-fixture
       - name: Native frame session adapter through real WebSockets
         run: corepack yarn rust:test-server-adapter
 
@@ -1516,6 +1523,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --runs "$PRIVATE_REPLAY_RUNS" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness, CPU and memory)
         if: matrix.venue == 'bybit'

@@ -88,6 +88,7 @@ pub mod loaded_flag {
     pub const MARKETS: u32 = 1 << 2;
     pub const TICKERS: u32 = 1 << 3;
     pub const POSITIONS: u32 = 1 << 4;
+    pub const POSITIONS_COMPLETE: u32 = 1 << 5;
 }
 
 /// Order enums packed into one u32, one field per byte:

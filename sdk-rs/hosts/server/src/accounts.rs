@@ -19,11 +19,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 mod admission;
+mod label_state;
+use label_state::LabelState;
 mod settings;
 mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod proof_queue;
+mod resident_budget;
 mod retention;
 pub(crate) use admission::ProbePermit;
 pub(crate) mod identity;
@@ -51,6 +54,42 @@ pub(crate) enum SigningModeRefusalReason {
 enum DelegatedSetup {
     Pair(DelegatedPair),
     Resident(Arc<ResidentCopy>),
+}
+
+#[derive(Debug)]
+enum InitError {
+    Message(String),
+    RequestBudget,
+}
+impl From<String> for InitError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+impl From<&str> for InitError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+impl From<crate::admission::RegistrationError> for InitError {
+    fn from(error: crate::admission::RegistrationError) -> Self {
+        match error {
+            crate::admission::RegistrationError::RateLimited => Self::RequestBudget,
+            crate::admission::RegistrationError::Unavailable => {
+                Self::Message("Signer registration unavailable".into())
+            }
+        }
+    }
+}
+impl InitError {
+    fn message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::RequestBudget => safe_cex_native::HttpPrepareError::BudgetRefused
+                .message()
+                .into(),
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -105,7 +144,7 @@ pub struct Account {
     proxy_authority_required: bool,
     pub fingerprint: String,
     /// Live sockets carry their outbox and token; park holders carry none.
-    holders: Mutex<Holders>,
+    holders: LabelState<Holders>,
     /// Private accounts' algo host (chaser, TWAP, exec); it also owns disposal.
     pub algos: Option<mpsc::UnboundedSender<crate::algos::AlgoInput>>,
     /// Lets algo replies reach the account's signing socket without a cycle.
@@ -416,6 +455,15 @@ struct Holders {
 }
 
 impl Holders {
+    fn has_label(&self, name: &str) -> bool {
+        self.departed_labels.contains(name)
+            || self.labels.values().any(|labels| labels.contains_key(name))
+            || self
+                .retention
+                .as_ref()
+                .is_some_and(|retention| retention.labels.contains(name))
+    }
+
     fn insert(&mut self, id: u64, live: Option<Live>) {
         self.init_order.retain(|holder| *holder != id);
         if live.is_some() {
@@ -702,6 +750,19 @@ impl Account {
         self.handle.disposal_cause() == Some(DisposalCause::Moving)
     }
 
+    pub(crate) fn stop_reason(&self) -> crate::envelope::AccountStopReason {
+        use crate::envelope::AccountStopReason;
+        match self.handle.disposal_cause() {
+            Some(DisposalCause::ResumeExpired) => AccountStopReason::ResumeExpired,
+            Some(DisposalCause::Removed) => AccountStopReason::Removed,
+            Some(DisposalCause::Replaced) => AccountStopReason::Replaced,
+            Some(DisposalCause::Crashed) => AccountStopReason::Crashed,
+            Some(DisposalCause::Stopped | DisposalCause::Moving) | None => {
+                AccountStopReason::Unknown
+            }
+        }
+    }
+
     fn proxy_authority_required(&self) -> bool {
         self.proxy_authority_required
     }
@@ -852,15 +913,7 @@ impl Account {
             return true;
         }
         let holders = self.holders.lock().unwrap();
-        holders.departed_labels.contains(name)
-            || holders
-                .labels
-                .values()
-                .any(|labels| labels.contains_key(name))
-            || holders
-                .retention
-                .as_ref()
-                .is_some_and(|retention| retention.labels.contains(name))
+        holders.has_label(name)
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1096,6 +1149,9 @@ struct InitAttempt<'a> {
     published: bool,
     /// Keep the reset registration alive through construction and publication.
     _probe: Option<ProbePermit>,
+    budget: &'a resident_budget::Budget,
+    resident_reservation: Option<resident_budget::Reservation<'a>>,
+    retired_resident: Option<Arc<Account>>,
 }
 
 impl InitAttempt<'_> {
@@ -1112,7 +1168,7 @@ impl InitAttempt<'_> {
 
     fn publish(
         &mut self,
-        accounts: &Mutex<HashMap<(String, String), Arc<Account>>>,
+        accounts: &LabelState<AccountEntries>,
         account: &Arc<Account>,
     ) -> Result<Option<Arc<Account>>, String> {
         // Serialize the final check and insertion with a newer init's admission.
@@ -1131,6 +1187,11 @@ impl InitAttempt<'_> {
         }
         if account.delegated().is_some() {
             self.check_delegated_bar()?;
+            if let Some(reservation) = &self.resident_reservation {
+                self.retired_resident = reservation.commit_replacement(&mut accounts)?;
+            } else {
+                self.budget.check(&accounts, &self.key, None)?;
+            }
             self.lift_delegated_bar();
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
@@ -1182,9 +1243,10 @@ pub struct Registry {
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
     pub interruptions: Arc<crate::interruption::Notices>,
-    accounts: Arc<Mutex<AccountEntries>>,
+    accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
+    resident_budget: resident_budget::Budget,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1207,6 +1269,8 @@ pub struct Registry {
     algos_ended: Arc<tokio::sync::watch::Sender<u64>>,
     /// 5-10 account starts per second per egress IP, with jitter (DESIGN sizing).
     pacer: crate::pacing::Pacer,
+    fairness: crate::admission_fairness::Fairness,
+    venue_budget: Arc<crate::venue_budget::Budget>,
     /// Why algos stopped while no browser was there to see it, one per
     /// (user, account), for that account's next init.
     notices: Notices,
@@ -1227,6 +1291,22 @@ pub struct Registry {
     #[cfg(test)]
     local_proof_bindings:
         HashMap<(String, String), Arc<safe_cex_crypto::admission::identity::Projection>>,
+}
+
+pub(crate) struct LiveAlgoAccounts {
+    pub accounts: Vec<Arc<Account>>,
+    membership: u64,
+    candidates: Vec<(Arc<Account>, u64)>,
+}
+
+impl LiveAlgoAccounts {
+    pub fn unchanged(&self, registry: &Registry) -> bool {
+        !registry.stopping.load(Ordering::Acquire)
+            && self.membership == registry.accounts.version()
+            && self.candidates.iter().all(|(account, signing)| {
+                *signing == account.signing.label_version() && account.running.io_allowed()
+            })
+    }
 }
 
 /// A chart's forced reset repairs its upstream stream at most this often per account and topic.
@@ -1646,6 +1726,7 @@ impl Registry {
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
+            resident_budget: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -1662,6 +1743,8 @@ impl Registry {
             drain: tokio::sync::watch::channel(Drain::Off).0,
             algos_ended: Arc::new(tokio::sync::watch::channel(0).0),
             pacer: crate::pacing::Pacer::new(7, Duration::from_millis(60)),
+            fairness: Default::default(),
+            venue_budget: Arc::default(),
             notices: Arc::default(),
             presence: Arc::default(),
             repairs: Mutex::default(),
@@ -2001,6 +2084,9 @@ impl Registry {
             expires_at_ms,
             published: false,
             _probe: None,
+            budget: &self.resident_budget,
+            resident_reservation: None,
+            retired_resident: None,
         })
     }
 
@@ -2017,6 +2103,7 @@ impl Registry {
     ) -> Result<Arc<Account>, String> {
         self.obtain_with_pair(user, init, public_only, holder, token, outbox, None, None)
             .await
+            .map_err(InitError::message)
     }
 
     /// Host-only entry point after handover verification. Never opens socket data.
@@ -2033,6 +2120,7 @@ impl Registry {
         pair.validate(init)?;
         self.obtain_with_pair(user, init, false, holder, token, outbox, Some(pair), None)
             .await
+            .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2082,6 +2170,7 @@ impl Registry {
             Some(account),
         )
         .await
+        .map_err(InitError::message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2095,7 +2184,7 @@ impl Registry {
         outbox: Outbox,
         pair: Option<DelegatedPair>,
         proof: Option<ProbePermit>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         self.obtain_with_setup(
             user,
             init,
@@ -2122,7 +2211,7 @@ impl Registry {
         setup: Option<DelegatedSetup>,
         proof: Option<ProbePermit>,
         apply: Option<Arc<Account>>,
-    ) -> Result<Arc<Account>, String> {
+    ) -> Result<Arc<Account>, InitError> {
         let expires_at_ms = token.as_ref().map(|(_, expires)| *expires);
         crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
         if self.stopping.load(Ordering::Relaxed) {
@@ -2139,13 +2228,13 @@ impl Registry {
             self.signing_mode_refusal_detail(user, init, public_only, delegated)
             && (!probed || !matches!(reason, SigningModeRefusalReason::ResidentModeConflict))
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         if public_only
             && let Some(refusal) =
                 self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         let fingerprint = if delegated {
             crate::delegated::fingerprint(init)
@@ -2282,6 +2371,7 @@ impl Registry {
                                 return Err("Account is retiring; account not attached".into());
                             }
                             attempt.check_delegated_bar()?;
+                            self.resident_budget.check(&accounts, &attempt.key, None)?;
                             let upgraded =
                                 match (public, attempt.authority.proved_registration.as_deref()) {
                                     (Some(proof), _) => account
@@ -2334,7 +2424,7 @@ impl Registry {
                     && let Some(refusal) =
                         self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
                 {
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
                 if apply.is_none() {
                     self.dispose(
@@ -2343,6 +2433,14 @@ impl Registry {
                     );
                 }
             }
+        }
+        if delegated {
+            let accounts = self.accounts.lock().unwrap();
+            attempt.resident_reservation = Some(self.resident_budget.reserve(
+                &accounts,
+                key.clone(),
+                init.replace_retained_account.as_deref(),
+            )?);
         }
         let live = Live {
             outbox: outbox.clone(),
@@ -2369,7 +2467,7 @@ impl Registry {
             if let Some(link) = &account.link {
                 link.mark_unavailable();
             }
-            return Err(error);
+            return Err(error.into());
         }
         self.user_drains.track(
             user,
@@ -2408,9 +2506,17 @@ impl Registry {
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
+        if let Some(retired) = attempt.retired_resident.take() {
+            self.dispose_for(
+                &retired,
+                Disposal::Replaced,
+                "retained account replaced by its owner",
+                None,
+            );
+        }
         if let Some(replaced) = replaced {
             // Only current settings can publish; identical inits may still race.
             // Its holders go too, so the losing socket stops calling a stopped account.
@@ -2435,7 +2541,7 @@ impl Registry {
         plan: &RoutingPlan,
         token: Option<(String, u64)>,
         authority: &InitAuthority,
-    ) -> Result<safe_cex_crypto::admission::PublicKey, String> {
+    ) -> Result<safe_cex_crypto::admission::PublicKey, InitError> {
         let account_index = init
             .application_id
             .as_deref()
@@ -2456,6 +2562,7 @@ impl Registry {
         let transport = NetworkTransport::with_routing(plan.clone(), proxy_token.provider())
             .with_venue(&init.exchange_name)
             .with_report_user(safe_cex_native::report::ReportUser::new(user))
+            .with_request_budget(self.venue_budget.admission(user, &init.exchange_name, true))
             .with_io_guard(allowed.clone());
         #[cfg(test)]
         let transport = crate::delegated_e2e_io::Io::new(transport, self.e2e_venue.clone());
@@ -2470,8 +2577,7 @@ impl Registry {
             index,
             allowed,
         )
-        .await
-        .map_err(|_| "Signer registration unavailable")?;
+        .await?;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(expiry, now_ms())?;
         if let Some(expected) = &authority.proved_registration
@@ -2494,8 +2600,9 @@ impl Registry {
         outbox: Outbox,
         authority: &InitAuthority,
         setup: Option<DelegatedSetup>,
-    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), String> {
-        self.pacer.admit().await;
+    ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), InitError> {
+        let admission = self.fairness.reserve(user)?;
+        admission.admit(&self.pacer).await;
         authority.check_admission()?;
         crate::auth::Verifier::check_expiry(token.as_ref().map(|(_, expires)| *expires), now_ms())?;
         let venue = init.exchange_name.clone();
@@ -2692,12 +2799,17 @@ impl Registry {
         let authority = authority.clone();
         #[cfg(test)]
         let e2e_venue = self.e2e_venue.clone();
+        let request_budget =
+            (!user.is_empty()).then(|| self.venue_budget.admission(user, &venue, false));
         let placed = self.threads.place(move |placement| {
             if let Err(error) = authority.check_admission() {
                 let _ = spawned.send(Err(error));
                 return;
             }
             let mut transport = NetworkTransport::with_routing(plan, tokens).with_venue(&venue);
+            if let Some(budget) = request_budget {
+                transport = transport.with_request_budget(budget);
+            }
             if let Some(user) = &config.report_user {
                 transport = transport.with_report_user(user.clone());
             }
@@ -2751,7 +2863,7 @@ impl Registry {
             token: proxy_token,
             proxy_authority_required,
             fingerprint,
-            holders: Mutex::default(),
+            holders: LabelState::default(),
             algos,
             algo_owner,
             placed: placed_symbols,
@@ -3400,7 +3512,10 @@ impl Registry {
             return false;
         }
         accounts.remove(&key);
-        *holders = Holders::default();
+        *holders = Holders {
+            disposed: true,
+            ..Default::default()
+        };
         if let Some(incarnation) = pending.remove(&key) {
             for current in incarnation.attempts.iter().chain(&incarnation.probes) {
                 current.store(false, Ordering::Release);
@@ -3476,17 +3591,31 @@ impl Registry {
         }
         drop(accounts);
         if account.delegated().is_none() {
-            *account.holders.lock().unwrap() = Holders::default();
+            *account.holders.lock().unwrap() = Holders {
+                disposed: true,
+                ..Default::default()
+            };
         }
         let stopped = if stopped.is_none() && !account.running.io_allowed() {
             Some(self.keep_notice(account, "router-lease"))
         } else {
             stopped
         };
-        let cause = if disposal == Disposal::Moving && self.planned_move(&account.user) {
-            DisposalCause::Moving
-        } else {
-            DisposalCause::Stopped
+        let cause = match disposal {
+            Disposal::NoBrowser => DisposalCause::ResumeExpired,
+            Disposal::PageDisposed | Disposal::Orphaned | Disposal::ModeReleased => {
+                DisposalCause::Removed
+            }
+            Disposal::PublicData | Disposal::SettingsChanged | Disposal::Replaced => {
+                DisposalCause::Replaced
+            }
+            Disposal::SignerFailures => DisposalCause::Crashed,
+            Disposal::Moving if self.planned_move(&account.user) => DisposalCause::Moving,
+            Disposal::Moving
+            | Disposal::NoClient48h
+            | Disposal::ProxyTokenExpired
+            | Disposal::JoinFailed
+            | Disposal::SocketClosed => DisposalCause::Stopped,
         };
         self.stop(account, reason, stopped, cause, None);
     }
@@ -3692,6 +3821,137 @@ impl Registry {
             })
     }
 
+    /// The one account `user` has on `venue` under `label` (its registry name,
+    /// or a label a live, parked, departed or retained client used), for the
+    /// Live Activity position read (TEAL-268), when it is DELEGATED. `None` when
+    /// there is none here, the label names more than one account of any mode
+    /// (never guess between two), or the one it names is not DELEGATED.
+    pub fn delegated_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
+        self.scan_delegated_label(user, venue, label, |_, _| {})
+    }
+
+    fn scan_delegated_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+        after_candidate: impl FnMut(usize, &Arc<Account>),
+    ) -> Option<Arc<Account>> {
+        self.scan_live_label(user, venue, label, false, after_candidate)
+    }
+
+    pub(crate) fn hosted_by_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+    ) -> Option<Arc<Account>> {
+        self.scan_live_label(user, venue, label, true, |_, _| {})
+    }
+
+    pub(crate) fn live_algo_accounts(&self, user: &str) -> Option<LiveAlgoAccounts> {
+        let membership = self.accounts.version();
+        if !membership.is_multiple_of(2) || self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        let candidates: Vec<_> = self
+            .accounts
+            .lock()
+            .ok()?
+            .values()
+            .filter(|account| account.user == user && !account.public_only)
+            .cloned()
+            .collect();
+        if candidates.len() > 64 {
+            return None;
+        }
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|account| {
+                let signing = account.signing.label_version();
+                (account, signing)
+            })
+            .collect();
+        let mut accounts = Vec::new();
+        for (account, signing) in &candidates {
+            if !signing.is_multiple_of(2) {
+                return None;
+            }
+            if account.signing.live_activity_delegated()? {
+                accounts.push(account.clone());
+            }
+        }
+        accounts.sort_by(|a, b| (&a.venue, a.registry_name()).cmp(&(&b.venue, b.registry_name())));
+        let snapshot = LiveAlgoAccounts {
+            accounts,
+            membership,
+            candidates,
+        };
+        snapshot.unchanged(self).then_some(snapshot)
+    }
+
+    fn scan_live_label(
+        &self,
+        user: &str,
+        venue: &str,
+        label: &str,
+        hosted: bool,
+        mut after_candidate: impl FnMut(usize, &Arc<Account>),
+    ) -> Option<Arc<Account>> {
+        for _ in 0..3 {
+            let membership = self.accounts.version();
+            let candidates: Vec<_> = self
+                .accounts
+                .lock()
+                .ok()?
+                .values()
+                .filter(|account| account.user == user && account.venue == venue)
+                .cloned()
+                .collect();
+            // Capture every version before reading any label: the unchanged
+            // intervals must overlap across the entire owner-scoped scan.
+            let versions: Vec<_> = candidates
+                .iter()
+                .map(|account| (account.holders.version(), account.signing.label_version()))
+                .collect();
+            if !membership.is_multiple_of(2)
+                || versions
+                    .iter()
+                    .any(|(h, s)| !h.is_multiple_of(2) || !s.is_multiple_of(2))
+            {
+                continue;
+            }
+            let mut found = None;
+            let mut ambiguous = false;
+            for (index, account) in candidates.iter().enumerate() {
+                let holders = account.holders.lock().ok()?;
+                let matches = account.name == label || holders.has_label(label);
+                drop(holders);
+                if matches {
+                    ambiguous |= found.is_some();
+                    found = Some(account.clone());
+                }
+                after_candidate(index, account);
+            }
+            let delegated = match &found {
+                Some(account) => account.signing.live_activity_delegated()? || hosted,
+                None => false,
+            };
+            if membership == self.accounts.version()
+                && candidates
+                    .iter()
+                    .zip(&versions)
+                    .all(|(account, (holders, signing))| {
+                        *holders == account.holders.version()
+                            && *signing == account.signing.label_version()
+                    })
+            {
+                return found.filter(|_| !ambiguous && delegated);
+            }
+        }
+        None
+    }
+
     /// Whether `user` holds any private account here, live or parked.
     pub fn live_here(&self, user: &str) -> bool {
         self.accounts
@@ -3703,6 +3963,7 @@ impl Registry {
 
     /// Moves a closing socket's private accounts under `resume_id` for the grace
     /// window. Their signers suspend: signs already sent wait for a resume.
+    /// COSIGNED retirement stays marked when holders clear, so a late close cannot park it.
     pub fn park(
         self: &Arc<Self>,
         resume_id: String,
@@ -3738,6 +3999,12 @@ impl Registry {
                         self.release(&account, holder, Disposal::SocketClosed);
                         continue;
                     }
+                } else if holders.disposed {
+                    continue;
+                } else if account.handle.disposal_cause().is_some() {
+                    drop(holders);
+                    self.release(&account, holder, Disposal::SocketClosed);
+                    continue;
                 }
                 holders.remove(holder);
                 if let Some(mut labels) = holders.labels.remove(&holder) {
@@ -4315,7 +4582,7 @@ pub mod testing {
             token: ProxyToken::new(),
             proxy_authority_required: false,
             fingerprint,
-            holders: Mutex::default(),
+            holders: LabelState::default(),
             algos: Some(algos),
             algo_owner: Arc::default(),
             placed: PlacedSymbols::default(),
@@ -4960,9 +5227,8 @@ pub(crate) mod tests {
             std::future::poll_fn(|cx| std::task::Poll::Ready(stale.as_mut().poll(cx).is_pending()))
                 .await
         );
-        let fresh = registry
-            .obtain("u", &new, false, 8, None, Arc::new(|_| true))
-            .await;
+        let fresh = registry.obtain("u", &new, false, 8, None, Arc::new(|_| true));
+        let (fresh, stale) = tokio::join!(fresh, stale);
         let expected = prepare(&new, false, Some(SignerLink::new(8, Arc::new(|_| true))))
             .err()
             .unwrap();
@@ -4971,7 +5237,7 @@ pub(crate) mod tests {
             expected,
             "new settings reach ordinary preparation"
         );
-        let error = stale.await.err().expect("superseded init must be refused");
+        let error = stale.err().expect("superseded init must be refused");
         assert!(
             error.contains("superseded"),
             "older settings resumed after a newer init: {error}"
@@ -5384,6 +5650,118 @@ pub(crate) mod tests {
         (run_algos(account, link, inbox), placed)
     }
 
+    /// `HeldLoad` whose venue states a finer minimum than its market's
+    /// `limits.amount.min`, from its own state, as Binance's LOT_SIZE map does.
+    struct FinerMinimum {
+        inner: HeldLoad,
+        step: f64,
+    }
+
+    impl safe_cex_engine::Venue for FinerMinimum {
+        type Pending = ();
+        fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+            self.inner.start(cx)
+        }
+        fn on_open(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, s: safe_cex_engine::SocketId) {
+            self.inner.on_open(cx, s)
+        }
+        fn on_message(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            s: safe_cex_engine::SocketId,
+            text: &str,
+        ) {
+            self.inner.on_message(cx, s, text)
+        }
+        fn on_close(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            s: safe_cex_engine::SocketId,
+            code: u16,
+        ) {
+            self.inner.on_close(cx, s, code)
+        }
+        fn on_response(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            p: (),
+            r: safe_cex_engine::Response<'_>,
+        ) {
+            self.inner.on_response(cx, p, r)
+        }
+        fn on_request_failed(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, p: (), e: &str) {
+            self.inner.on_request_failed(cx, p, e)
+        }
+        fn on_command(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            c: safe_cex_engine::Command,
+        ) {
+            self.inner.on_command(cx, c)
+        }
+        fn on_timer(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, t: safe_cex_engine::TimerId) {
+            self.inner.on_timer(cx, t)
+        }
+        fn book(&self, symbol: &str) -> Option<&safe_cex_engine::book::Book> {
+            self.inner.book(symbol)
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            self.inner.books()
+        }
+        fn order_minimum(
+            &self,
+            market: &safe_cex_engine::model::Market,
+            _: safe_cex_engine::model::OrderType,
+        ) -> safe_cex_engine::order_minimum::OrderMinimum {
+            safe_cex_engine::order_minimum::OrderMinimum {
+                step: self.step,
+                amount: self.step,
+                ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hosted_twap_gate_reads_the_venues_own_minimum() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let placed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let venue = FinerMinimum {
+                    inner: HeldLoad {
+                        placed: placed.clone(),
+                        load_after_ms: Some(0.),
+                        ticker: false,
+                    },
+                    step: 0.0001,
+                };
+                let (account, inbox) =
+                    held_account_on(venue, Some(link.clone()), String::new(), Arc::default());
+                let account = run_algos(account, link, inbox);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                // 0.0005 slices: below the market's 0.001 step, above the venue's 0.0001.
+                crate::accounts::testing::algo_op(
+                    &account,
+                    "twap:start",
+                    &json!({
+                        "accountName": account.name, "activeMarket": { "symbol": "BTCUSDT" },
+                        "size": 0.001, "duration": 1, "ordersCount": 2, "side": "buy",
+                        "chaserDelay": 1000, "reduceOnly": false, "randomnessPercentage": 0,
+                        "useLimitOrders": false, "useChaserOrders": false,
+                    })
+                    .to_string(),
+                );
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while placed.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the TWAP started and placed its first slice");
+            })
+            .await;
+    }
+
     /// An unloaded account's actor on its own thread, so a test can keep the engine
     /// busy without blocking the test's own tasks.
     pub(crate) fn idle_handle_on_own_thread() -> safe_cex_native::AccountHandle {
@@ -5471,6 +5849,60 @@ pub(crate) mod tests {
         .await
         .expect("the account's kept outcomes are freed once its algo host ends");
         (kept_before, rx.await.ok())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_algo_host_never_serves_its_live_activity_as_running() {
+        let dispose = || crate::algos::AlgoInput::Dispose {
+            reason: "no browser".into(),
+            stopped: None,
+            server_stopped: None,
+        };
+        let fence = || crate::algos::AlgoInput::RouterFence {
+            stopped: Box::new(|_| {}),
+        };
+        for (exit, stop) in [
+            ("dispose", &dispose as &dyn Fn() -> crate::algos::AlgoInput),
+            ("router fence", &fence),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let link = SignerLink::new(7, Arc::new(|_| true));
+                    let (account, inbox) = held_account_on(
+                        Idle,
+                        Some(link.clone()),
+                        String::new(),
+                        Arc::new(crate::algos::Running::default()),
+                    );
+                    let account = run_algos(account, link, inbox);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let row = serde_json::json!({"jobId":"exec", "algoType":"exec", "symbol":"EXEC",
+                        "status":"running", "target":1, "filled":0, "updatedAt":now_ms()});
+                    let activities = || account.running.algo_snapshots.lock().unwrap();
+                    activities().observe("algo:activity", &row.to_string());
+                    assert_eq!(
+                        activities().read("exec", "EXEC", "exec")["algo"]["status"],
+                        "running"
+                    );
+                    account.algos.as_ref().unwrap().send(stop()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while activities().read("exec", "EXEC", "exec")["algo"]["status"]
+                            == "running"
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("the {exit} invalidates its live rows"));
+                    // Late progress from a step still settling cannot make it live again.
+                    activities().observe("algo:activity", &row.to_string());
+                    let read = activities().read("exec", "EXEC", "exec");
+                    assert_eq!(read["algo"]["status"], "unknown", "{exit}");
+                    assert_eq!(read["algo"]["endsAt"], serde_json::Value::Null);
+                    assert!(activities().active_execs().is_empty());
+                })
+                .await;
+        }
     }
 
     #[tokio::test]
@@ -5955,13 +6387,18 @@ pub(crate) mod tests {
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
-                registry.park("r1".into(), "u", vec![(account, 7)]);
+                registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
                 tokio::time::sleep(Duration::from_secs(59)).await;
                 assert!(
                     algos.try_recv().is_err(),
                     "chases and TWAPs run on through the window"
                 );
+                assert_eq!(account.handle.disposal_cause(), None);
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(
+                    account.handle.disposal_cause(),
+                    Some(DisposalCause::ResumeExpired)
+                );
                 match algos.try_recv() {
                     Ok(crate::algos::AlgoInput::Dispose {
                         reason, stopped, ..
@@ -5971,6 +6408,36 @@ pub(crate) mod tests {
                     }
                     _ => panic!("the window expired without disposing the algos"),
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn native_stopped_cosigned_close_releases_its_holder_without_parking() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let (account, _algos) = held_account_with(Some(link), String::new());
+                testing::register(&registry, &account);
+                account.handle.begin_disposal(DisposalCause::Stopped);
+                assert!(registry.holds(&account, 7));
+
+                registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+
+                assert!(
+                    !registry.holds(&account, 7),
+                    "closed socket releases its hold"
+                );
+                assert_eq!(registry.account_count(), 0, "stopped account is evicted");
+                assert!(
+                    registry
+                        .resume("r1", "u", 8, ("t".into(), u64::MAX), &|_| Arc::new(|_| {
+                            true
+                        }))
+                        .is_empty(),
+                    "stopped account is never resumable"
+                );
             })
             .await;
     }

@@ -90,7 +90,14 @@ describe('Bybit inverse contracts on the bybit connection', () => {
       vi.spyOn(exchange, 'fetchRawBalance').mockResolvedValue([]);
       if (initial) await exchange.fetchOrdersPositionsAndBalance();
       else await exchange.fetchAndSetPrivateSnapshot();
-      expect(store.loaded).toEqual({ markets: true, tickers: true, balance: true, orders: true, positions: true });
+      expect(store.loaded).toEqual({
+        markets: true,
+        tickers: true,
+        balance: true,
+        orders: true,
+        positions: true,
+        positionsComplete: true,
+      });
     },
   );
 

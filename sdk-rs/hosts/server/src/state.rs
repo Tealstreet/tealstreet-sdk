@@ -29,7 +29,7 @@ pub struct Log;
 impl Log {
     fn line(level: &str, message: &str) {
         let line =
-            json!({"level": level, "service": "exchange-server", "msg": message}).to_string();
+            json!({"level": level, "service": "exchange-server", "msg": safe_cex_engine::diagnostic::scrub(message)}).to_string();
         if level == "info" {
             println!("{line}");
         } else {
@@ -47,7 +47,7 @@ impl Log {
     /// An alertable condition: the journal line, and a Sentry event built only
     /// from `report` (never from `message`, which may name an account).
     pub fn error(message: &str, report: &crate::telemetry::Report<'_>) {
-        let line = json!({"level": "error", "service": "exchange-server", "kind": report.kind, "msg": message})
+        let line = json!({"level": "error", "service": "exchange-server", "kind": report.kind, "msg": safe_cex_engine::diagnostic::scrub(message)})
             .to_string();
         eprintln!("{line}");
         #[cfg(test)]
@@ -139,5 +139,21 @@ mod tests {
             }
         }
         assert_ne!(id, new_boot_id());
+    }
+}
+
+#[cfg(test)]
+mod credential_diagnostic_tests {
+    #[test]
+    fn credential_fields_never_reach_the_log_sink() {
+        let key = concat!("fixture-", "log-key");
+        let capture = super::log_capture::capture();
+        super::Log::warn(&format!("api_key={key} passphrase={key}"));
+        let lines = capture.finish();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !lines[0].contains(key),
+            "credential reached the journal sink"
+        );
     }
 }

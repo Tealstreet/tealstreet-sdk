@@ -1695,7 +1695,7 @@ fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
     );
     assert!(h.actions.iter().any(|a| matches!(a,
         Action::Notice(safe_cex_engine::Notice::Event(event))
-            if event.message == expected)));
+            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
 }
 
 #[test]
@@ -1795,5 +1795,26 @@ fn a_refusal_ends_the_start_however_it_arrives() {
             )),
             "{status}"
         );
+    }
+}
+
+#[test]
+fn missing_json_or_truncated_binary_position_data_revokes_completeness() {
+    for binary_frame in [false, true] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        assert!(h.e.store().positions_complete());
+        if binary_frame {
+            let mut truncated = packet(22, 154);
+            truncated.truncate(8);
+            binary(&mut h, socket, &truncated);
+        } else {
+            message(
+                &mut h,
+                socket,
+                r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"positions"}}"#,
+            );
+        }
+        assert!(!h.e.store().positions_complete());
     }
 }

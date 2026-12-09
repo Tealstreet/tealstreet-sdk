@@ -2643,6 +2643,10 @@ fn a_reduce_only_refusal_reads_as_the_engine_reason() {
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
     assert_eq!(error.venue_code.as_deref(), Some("REDUCE_ONLY_NO_POSITION"));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+    );
     assert!(
         error
             .venue_message

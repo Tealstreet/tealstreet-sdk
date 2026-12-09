@@ -476,10 +476,19 @@ impl BybitLinear {
         self.classification = classifications;
         self.derivatives = derivatives;
         self.order_caps = order_caps;
+        self.drop_delivered_markets(cx);
         self.published_catalogs = self.catalogs.len();
         let selected = self.category;
         for category in self.categories() {
             self.select_category(category);
+            // A dropped market takes its retired topics with it, so a relisting
+            // subscribes afresh; a still-listed one stays retired.
+            let listed = &self.catalogs[&category];
+            self.public.refused_topics.retain(|topic| {
+                topic
+                    .rsplit_once('.')
+                    .is_some_and(|(_, symbol)| listed.iter().any(|m| m.symbol == symbol))
+            });
             let topics = added
                 .iter()
                 .filter(|symbol| self.owns_symbol(symbol))

@@ -74,6 +74,8 @@ struct Job {
     builder: Option<Option<sign::Builder>>,
     retried_nonce: bool,
     amend: Option<Order>,
+    /// What a proven plain limit modify leaves on the stored row (TEAL-219).
+    modify_target: Option<placement::ModifyTarget>,
     protection: Option<protection::Edit>,
     amend_filled: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -393,8 +395,31 @@ impl Lighter {
         }
     }
 
+    /// The order index a cancel id names, and whether a lost copy may stand in for its
+    /// row: a current row, then a UI cancel's pin, then a client mapping, which resolves
+    /// only to its current native row, never to a lost copy kept under either id.
+    fn cancel_index(
+        &self,
+        store: &safe_cex_engine::Store,
+        command: CommandId,
+        id: String,
+    ) -> (String, bool) {
+        if store.order(&id).is_some()
+            || store
+                .visible_cancel_order(command)
+                .is_some_and(|pinned| pinned.id == id)
+        {
+            return (id, true);
+        }
+        match self.account.client_orders.get(&id) {
+            Some(native) => (native.clone(), false),
+            None => (id, true),
+        }
+    }
+
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
+        let mut modify_target = None;
         let mut protection = None;
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
@@ -420,11 +445,7 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = if cx.store.order(&id).is_some() {
-                        id
-                    } else {
-                        self.account.client_orders.get(&id).cloned().unwrap_or(id)
-                    };
+                    let (id, lost_stands_in) = self.cancel_index(cx.store, command, id);
                     if self.group_pending(&id) {
                         refuse(
                             cx,
@@ -439,7 +460,11 @@ impl Lighter {
                         );
                         return;
                     }
-                    let row = cx.store.order(&id).cloned();
+                    let row = cx
+                        .store
+                        .order(&id)
+                        .or_else(|| lost_stands_in.then(|| cx.store.lost_order(&id)).flatten())
+                        .cloned();
                     let Some(order) =
                         row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
                     else {
@@ -635,9 +660,9 @@ impl Lighter {
                     else {
                         refuse(
                             cx,
-                            not_sent(
-                                "Lighter stop not changed: exact standalone original unavailable",
-                            ),
+                            safe_cex_engine::protective_amend::refused(Some(
+                                "Lighter stop not changed: exact standalone original unavailable. Refresh and check your open orders before editing it.".into(),
+                            )),
                         );
                         return;
                     };
@@ -736,6 +761,19 @@ impl Lighter {
                         );
                         return;
                     };
+                    modify_target = self.metadata.get(&old.symbol).map(|meta| {
+                        let unit = |native: f64, decimals: u32| {
+                            let step = 10_f64.powi(-(decimals as i32));
+                            (num::adjust(native * step, step), step)
+                        };
+                        let (left, step) = unit(modify.base_amount as f64, meta.size_decimals);
+                        placement::ModifyTarget {
+                            observed: (old.price, old.amount),
+                            price: unit(f64::from(modify.price), meta.price_decimals),
+                            size: (old.filled, left, step),
+                            planned: self.unordered_writes(),
+                        }
+                    });
                     steps = VecDeque::from([Step::Modify(modify)]);
                 }
                 amend = Some(old);
@@ -838,6 +876,7 @@ impl Lighter {
             builder: None,
             retried_nonce: false,
             amend,
+            modify_target,
             protection,
             amend_filled: false,
             effective: false,
@@ -1927,8 +1966,9 @@ impl Lighter {
                         self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
                         return;
                     };
+                    let target = self.trading.active.as_mut().unwrap().modify_target.take();
                     self.trade_await_proof(cx, |deadline, token| {
-                        placement::Proof::modify(receipt, id, hash, deadline, token)
+                        placement::Proof::modify(receipt, id, hash, target, deadline, token)
                     });
                     return;
                 }
@@ -1982,7 +2022,14 @@ impl Lighter {
                 return;
             }
         }
-        self.refresh_orders(cx);
+        let job = self.trading.active.as_ref().unwrap();
+        if !job
+            .proof
+            .as_ref()
+            .is_some_and(placement::Proof::defers_census)
+        {
+            self.refresh_orders(cx);
+        }
         self.proof_poll(cx);
     }
 

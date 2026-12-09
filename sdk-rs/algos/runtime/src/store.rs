@@ -4,6 +4,7 @@ use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
     UpdateIds,
 };
+use safe_cex_engine::order_minimum::OrderMinimums;
 
 /// The account state an algo reads, decoded from engine frames by the port.
 /// It is a copy: an algo never mutates the engine's store.
@@ -27,6 +28,9 @@ pub struct AlgoStore {
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.
     pub instrument_classifications: Option<HashMap<String, InstrumentClassification>>,
+    /// The venue's minimum order per market symbol, for limit and market orders:
+    /// `limits.amount.min` alone mixes units on contract venues (OKX, BloFin, MEXC).
+    pub order_minimums: HashMap<String, OrderMinimums>,
 }
 
 /// The private socket's health as the TS `store.socketHealth` reports it.

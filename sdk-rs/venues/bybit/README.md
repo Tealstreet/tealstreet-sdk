@@ -83,6 +83,21 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   so the symbol is proven. Any other caller's rowless id is refused NotSent before
   sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
   the order rests on its real one. A listed row's own symbol routes its cancel.
+- A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+  a page engine's later source snapshot) is cancelled from that kept copy, by its
+  own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy, and
+  the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
+  that name it as parent; an Unknown answer keeps them all and is never resent.
+  `110001` still leaves listed rows for the order read, since it may be a fill.
+  Unknown includes a parseable HTTP 5xx body with a `110001`/`170213` row: the
+  [error codes](https://bybit-exchange.github.io/docs/v5/error) and
+  [batch cancel contract](https://bybit-exchange.github.io/docs/v5/order/batch-cancel)
+  give no guarantee that an absence code overrides a server error (TEAL-300).
+  An id with no row or kept copy is refused NotSent unless
+  `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
+  onto a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
@@ -91,6 +106,103 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - Private reconnects require the existing correlated auth/subscription handshake
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
+
+## Unknown public topics
+
+A public `success:false` frame whose `ret_msg` reads `handler not found, topic:<topic>`
+(an expired dated contract's ticker still in the catalogue, TEALSTREET-NEXT-EW1)
+retires each named topic the feed currently wants: it is unsubscribed, not
+replayed on that category's reconnects, and reported once as a warning. The warning
+uses a stable message across symbols, with native text in `venueMessage` and the
+operation in `op`, so unavailable topics group together. A repeat
+refusal of a retired topic is not reported. A refusal naming no wanted topic stays
+an error.
+
+A retired topic lasts as long as the catalogue keeps its market. When a completed
+market refresh drops the market, its retired topics go with it, so a later
+refresh that lists it again (a relisted perpetual) subscribes afresh. While it
+stays listed, its retired topics stay retired rather than being refused again on
+each refresh. The retired set is therefore bounded by the current catalogue's
+topics. An open book, chart or trades view on a market the catalogue no longer
+lists is never subscribed: it waits, unsubscribed, until a refresh lists the
+market again, so a dropped contract is never refused once per refresh.
+
+Before publishing a catalogue or synchronizing public interests (including after
+sleep/reconnect), native derivative `deliveryTime` expiry removes delivered dated
+futures and options from the market and ticker tables and cached ticker seeds.
+Open book, candle and trade views therefore cannot restore those subscriptions.
+A stale refresh still listing the delivered row cannot reintroduce it. Expiry uses
+the existing calibrated protocol clock; no polling or additional requests are added.
+Contracts without usable native expiry keep the unknown-topic retirement behavior
+above. Perpetuals and contracts whose delivery time is still ahead keep streaming.
+
+## Balance between wallet events
+
+Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
+mark moves. While a position is open (and for 30 s after), positions and the wallet
+are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
+
+- PnL: a linear position's unrealized PnL moves from the mark its row was valued
+  at to a ticker mark observed strictly after that row (a REST row dates from when
+  its read was sent). Rows without a valid positive `markPrice` keep the venue's
+  PnL and contribute no mark adjustment to `free`, including USDC rows. Inverse,
+  option and HyroTrader rows also keep the venue's figure.
+- Base: when a wallet arrives (and once positions have loaded), each open row's
+  PnL and mark are captured as that wallet saw them. A positions read sent within
+  1 s of a REST wallet read and landing after it recaptures its own rows at the
+  read's own marks and PnL (never a later tick); a push is newer than any read in
+  flight and keeps its own. A USDC row valued at the store's ticker dates from its
+  arrival, so it is never recaptured. A wallet pushed before positions loaded takes
+  its base from the first positions read; rows a snapshot removed leave the base. A position opened after its wallet joins the
+  base at its first mark and PnL.
+- `total` is equity less the captured PnL of the same rows `upnl` covers, so
+  `total + upnl` is the wallet's equity when it arrives and no later read moves
+  `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
+- Unified `free` carries the mark adjustment of the remaining open linear
+  contracts since capture. On a size increase, the existing contracts retain their
+  adjustment and the added contracts start at the new row's valuation mark; later
+  marks apply to the combined size. A reduction retains the remaining size's
+  proportional share, and a close or side reversal drops the old adjustment.
+  These rules apply to position pushes and REST rows alike. Missing anchors drop
+  the adjustment; a later anchored row starts at its own mark. Fills' realized
+  PnL, fees and margin changes wait for their wallet push or the next successful
+  wallet read (scheduled every 5 s while open); network delay or failure can extend
+  that wait. They are not inferred from a size change. If that push
+  beats the fill's position frame, `total` keeps the closed row's PnL until the
+  next successful wallet read. Classic and coin-only `free` and
+  `used` wait for the next wallet.
+- A wallet push drops any wallet read still in flight, so an older read never
+  overwrites it.
+
+## Amend acknowledgements (TEAL-226)
+
+Before a Partial TP/SL edit, the guard still requires the captured order (apart
+from its update time), zero execution, and a positive position on the protected
+side. Frame-fed readiness checks these again after each HTTP read; its native
+order proof also checks quantity, trigger, source, position index and Partial
+kind. Changed or triggered originals end the command without a mutation or an
+automatic retry and ask for a refresh. They carry `PROTECTIVE_AMEND_REFUSED`
+with `invalidInput` / `notSent` for warning presentation (TEALSTREET-NEXT-EQT,
+TEALSTREET-NEXT-EYP). Missing proof stays a network failure; these guards do not
+infer that a missing position actually closed during a reconnect.
+
+A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
+every variant it answers the command and moves no row. Amending an order's
+price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
+amend to `0`), both ask for an order census (a reconciliation snapshot on
+HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
+a write can leave, and one confirming census follows 2 s after it, for a replica
+that lagged past the first: frames never remove a cleared leg. A burst of acks
+shares both, so it costs two reads. That census and the private
+order frames are the only things that move order rows or their legs, under the
+existing census ordering: the fresh-row merge and the engine's per-symbol refusal
+keep anything written after the census went out. Frames keep master's rule: they add or
+update rows and never remove a leg, since a delayed frame could otherwise remove a
+newer one. A cleared leg goes when the census lands.
+
+On Linear the amended price usually shows from its private frame. Demo,
+HyroTrader and Brazil have no reliable private order stream, so they show it one
+REST round trip after the ack, when the census lands, instead of at the ack.
 
 ## Bybit REST write pacing
 
@@ -123,12 +235,18 @@ may already have cancelled a stop retain Unknown and Open Orders guidance.
 This per-engine budget cannot account for another app or engine using the same UID.
 
 Create-batch may acknowledge a reduce-only peer resize alongside the new order.
+Any order whose fill shrinks the position does this, reduce-only or not (live,
+2026-12-03: a marketable plain sell listed the new order, then the resized peer).
 Immediately before dispatch, the native plan snapshots bounded open, nonvirtual,
-same-symbol/same-side reduce-only peer IDs, only for an entirely reduce-only batch.
+same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
+request rows that could resize it. In hedge mode only a row closing that leg
+counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
-misaligned arrays or a rejected peer remain Unknown without resending. The peer
+misaligned arrays, a rejected peer, or a peer without an accepted caller row on
+its own symbol and side (nothing else could have resized it) remain Unknown
+without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.
@@ -210,6 +328,22 @@ from an auxiliary order-history failure without treating a retained prefix as
 complete coverage. An earlier missing-coverage reason remains authoritative;
 first-page failures and serialization failures still reject. These diagnostics
 do not change requests, deadlines, retry policy, pacing or writes.
+
+## Private auth refusal without a code
+
+Bybit refuses a private-WS `auth` whose `expires` has lapsed with
+`success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
+frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
+freeze held it ~20 s against a 10 s expiry). A code-less refusal is therefore
+`stream.unavailable` at warn while the existing clock read and reconnect re-auth.
+It becomes `auth.rejected` only when the read after the previous refusal answered
+with Bybit's time (each refusal consumes that read, whichever product's traffic
+was selected when it settled), or on the third code-less refusal in a row whatever
+the reads did: a failed read re-auths on the same clock, which is no evidence
+against the key, but a private stream must never go silent. An accepted auth
+resets both.
+A refusal carrying a code stays `auth.rejected` at once, with its `venueCode`.
+HyroTrader keeps its own handshake rules below.
 
 ## HyroTrader auth refusal during admission
 

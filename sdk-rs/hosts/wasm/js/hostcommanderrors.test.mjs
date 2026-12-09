@@ -350,3 +350,16 @@ test('a write rejected with the same transport text keeps no transient kind', as
     }
   }
 });
+
+for (const causeCode of ['REDUCE_ONLY_NO_POSITION', 'POST_ONLY_WOULD_TAKE']) {
+  test(`expected refusal ${causeCode} survives native host completion and indexed errors`, async () => {
+    const detail = { message: 'native text', kind: 'rejected', outcome: 'rejected', causeCode,
+      elements: [{ index: 0, status: 'notSent', error: { message: 'native text', kind: 'rejected', outcome: 'rejected', causeCode } }] };
+    const r = rig(({ command }) => [done(command, { error: detail.message, detail })]);
+    await assert.rejects(r.host.command({ op: 'placeOrders' }), (error) => {
+      assert.equal(error.causeCode, causeCode);
+      assert.equal(error.elements[0].error.causeCode, causeCode);
+      return true;
+    });
+  });
+}

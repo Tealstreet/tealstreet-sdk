@@ -1441,3 +1441,61 @@ fn a_refused_key_ends_the_start_with_the_reason() {
     }
     assert_eq!(failed, 1);
 }
+
+#[test]
+fn malformed_unlisted_position_cannot_certify_empty_population() {
+    let positions = POSITIONS
+        .replace("SOL_USDC_PERP", "MISSING_USDC_PERP")
+        .replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn missing_position_payload_revokes_completeness() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        2000.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"stream":"account.positionUpdate.SOL_USDC_PERP"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
+    for (reason, cause) in [
+        ("StopWithoutPosition", Some("REDUCE_ONLY_NO_POSITION")),
+        ("PostOnlyTaker", Some("POST_ONLY_WOULD_TAKE")),
+        ("ReduceOnlyNotReduced", None),
+        ("unknown-code", None),
+    ] {
+        let (mut e, socket) = ready();
+        e.handle(1000., Event::WsOpened { socket });
+        e.drain_actions().for_each(drop);
+        let row = serde_json::json!({"e":"orderExpired","R":reason,"i":"123","E":2000000,"X":"Expired","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC","r":true,"y":true});
+        ws(&mut e, socket, "account.orderUpdate", &row.to_string());
+        let causes: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => {
+                    Some(event.fields)
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(cause) = cause {
+            assert_eq!(causes.len(), 1);
+            assert!(causes[0].contains(&("causeCode", cause.into())));
+        } else {
+            assert!(causes.is_empty());
+        }
+    }
+}

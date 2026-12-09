@@ -158,6 +158,9 @@ struct Job {
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
+    amend_source: Option<String>,
+    amend_source_terminal: bool,
+    attachment_unconfirmed: bool,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
@@ -179,10 +182,146 @@ struct Run {
     native_ids: Vec<String>,
     error: Option<VenueError>,
 }
+
+const UNKNOWN_LIST_CAP: usize = 16;
+
+fn bounded_unknown_list<T: AsRef<str>>(entries: impl Iterator<Item = T>) -> String {
+    let mut list = String::new();
+    for entry in entries.take(UNKNOWN_LIST_CAP) {
+        let entry = entry.as_ref();
+        let separator = usize::from(!list.is_empty());
+        if list.len() + separator + entry.len() > safe_cex_engine::log::MAX_LOG_BYTES {
+            break;
+        }
+        if separator != 0 {
+            list.push(',');
+        }
+        list.push_str(entry);
+    }
+    list
+}
+
+fn unknown_indices(error: &VenueError) -> impl Iterator<Item = usize> + '_ {
+    error
+        .elements
+        .iter()
+        .flat_map(|elements| elements.iter())
+        .filter_map(|element| {
+            matches!(
+                element.result,
+                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+            )
+            .then_some(element.element.index)
+        })
+}
+
+fn unknown_event<'a>(
+    command: CommandId,
+    request: Option<safe_cex_engine::RequestId>,
+    status: Option<u16>,
+    order_ids: impl Iterator<Item = &'a str>,
+    indices: impl Iterator<Item = usize>,
+) -> safe_cex_engine::LogEvent {
+    let order_ids =
+        bounded_unknown_list(order_ids.filter(|id| {
+            (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
+        }));
+    let indices = bounded_unknown_list(
+        indices
+            .filter(|index| u16::try_from(*index).is_ok())
+            .map(|index| index.to_string()),
+    );
+    let mut fields = vec![
+        ("command", format!("bingx-perp-{command}").into()),
+        ("outcome", "unknown".into()),
+        ("placedOrderIds", order_ids.into()),
+        ("unknownIndices", indices.into()),
+    ];
+    if let Some(request) = request {
+        fields.push(("request", request.0.to_string().into()));
+    }
+    if let Some(status) = status.filter(|status| (100..=599).contains(status)) {
+        fields.push(("status", u32::from(status).into()));
+    }
+    safe_cex_engine::LogEvent {
+        level: safe_cex_engine::Level::Warn,
+        code: "order.outcome_unknown",
+        message: safe_cex_engine::UNKNOWN_OUTCOME_TEXT.into(),
+        fields,
+    }
+}
+
+pub fn engine_unknown_telemetry(
+    facts: &safe_cex_engine::EngineUnknownOutcome<'_>,
+) -> safe_cex_engine::LogEvent {
+    unknown_event(
+        facts.command,
+        Some(facts.request),
+        facts.status,
+        facts
+            .error
+            .partial
+            .iter()
+            .flat_map(|partial| partial.order_ids.iter())
+            .map(String::as_str),
+        unknown_indices(facts.error),
+    )
+}
+
 impl Run {
+    /// A venue-decoded Unknown seals its command at once, so it reports here; an
+    /// engine-sealed Unknown reports through the engine hook instead.
+    fn emit_native_unknown(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        status: u16,
+        sealed: &VenueError,
+    ) {
+        let event = unknown_event(
+            command,
+            None,
+            Some(status),
+            self.native_ids.iter().map(String::as_str),
+            unknown_indices(sealed),
+        );
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
+
+    /// An engine-refused proven reply seals here too, so its Unknown reports once
+    /// with the same scrubbed fields; an unreportable field never drops the event.
+    fn fail_reporting(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        if cx.fail_plan(&request.plan, error.clone()).is_ok() && unknown {
+            self.emit_native_unknown(cx, request.command, status, &error);
+        }
+    }
+
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
+        if self.job.attachment_unconfirmed
+            && (self.job.cancelled
+                || !self.native_ids.is_empty()
+                || error.outcome == Some(Outcome::Unknown))
+        {
+            error.message = if !self.native_ids.is_empty() {
+                "Order replaced. Attached protection could not be confirmed; check TP/SL."
+            } else if error.outcome == Some(Outcome::Unknown) {
+                "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
+            } else {
+                "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL."
+            }.into();
+            error.outcome = Some(Outcome::Unknown);
+            error.protection = None;
+            error.presents = true;
+        }
         if let Some(detail) = self.cascade_detail() {
             let stop = if error.message.ends_with('.') {
                 ""
@@ -190,6 +329,7 @@ impl Run {
                 "."
             };
             error.message = format!("{}{stop} {detail}", error.message);
+            error.presents = true;
         }
         error
     }
@@ -237,10 +377,18 @@ struct Observation {
     order: Order,
     native_kind: String,
     position_side: String,
-    attached: bool,
+    attached: Option<bool>,
     native_status: String,
     original: Option<protection::Original>,
 }
+type NativeMetadata = (
+    String,
+    String,
+    Option<bool>,
+    String,
+    Option<protection::Original>,
+);
+
 #[derive(Default)]
 pub struct Trading {
     replacement_ids: VecDeque<String>,
@@ -249,8 +397,10 @@ pub struct Trading {
     /// Retired settings writes whose metadata custody finishes at the next callback.
     retired_settings: Vec<CommandId>,
     observed: HashMap<String, Observation>,
+    native_protection: HashSet<String>,
+    unconfirmed_protection: HashSet<String>,
     /// Frame-fed: source observations whose order has not been ingested yet.
-    pending_observed: HashMap<String, (String, String, bool, String, Option<protection::Original>)>,
+    pending_observed: HashMap<String, NativeMetadata>,
     /// Frame-fed: the data source knows the position mode (VENUE_STATE).
     mode_known: bool,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
@@ -259,6 +409,9 @@ pub struct Trading {
     price_bands: HashMap<String, (PriceBand, f64)>,
     /// Bracket entries this client placed, by native id (TEAL-179).
     links: cascade::Links,
+    /// Stop moves admitted, by market: a cascade's open-orders read checks
+    /// none overlapped it.
+    moves: HashMap<String, u64>,
 }
 
 #[derive(Deserialize)]
@@ -541,13 +694,41 @@ impl Trading {
         order: &Order,
         native_kind: &str,
         position_side: &str,
-        attached: bool,
+        attached: Option<bool>,
         native_status: &str,
     ) {
+        let attached = attached.or_else(|| {
+            self.observed.get(&order.id).and_then(|known| {
+                (matches!(native_kind, "LIMIT" | "MARKET")
+                    && known.native_kind == native_kind
+                    && known.position_side == position_side
+                    && known.original.is_none()
+                    && !self.unconfirmed_protection.contains(&order.id))
+                .then_some(known.attached)
+                .flatten()
+            })
+        });
+        if let Some(parent) = order.parent_id.as_ref() {
+            self.observe_protection_evidence(parent.clone(), true);
+        }
+        if attached == Some(true) {
+            self.observe_protection_evidence(order.id.clone(), true);
+        }
         if order.status != OrderStatus::Open {
-            self.observed.remove(&order.id);
+            self.observe_terminal_order(&order.id);
             return;
         }
+        if attached.is_none() {
+            self.observe_protection_evidence(order.id.clone(), false);
+        } else {
+            self.unconfirmed_protection.remove(&order.id);
+        }
+        let attached = if attached == Some(true) || self.native_protection.contains(&order.id) {
+            self.observe_protection_evidence(order.id.clone(), true);
+            Some(true)
+        } else {
+            attached
+        };
         self.observed.insert(
             order.id.clone(),
             Observation {
@@ -559,6 +740,36 @@ impl Trading {
                 original: None,
             },
         );
+    }
+
+    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) {
+        for run in self.jobs.values_mut() {
+            if run.job.amend_source.as_deref() == Some(id.as_str()) {
+                run.job.attachment_unconfirmed = true;
+            }
+        }
+        if !attached {
+            self.unconfirmed_protection.insert(id);
+            return;
+        }
+        if let Some(seen) = self.observed.get_mut(&id) {
+            seen.attached = Some(true);
+        }
+        self.native_protection.insert(id);
+    }
+
+    pub(crate) fn observe_terminal_order(&mut self, id: &str) {
+        self.observed.remove(id);
+        let mut pending = false;
+        for run in self.jobs.values_mut() {
+            if run.job.amend_source.as_deref() == Some(id) {
+                run.job.amend_source_terminal = true;
+                pending = true;
+            }
+        }
+        if !pending {
+            self.unconfirmed_protection.remove(id);
+        }
     }
 
     pub(crate) fn observe_original(&mut self, id: &str, original: Option<protection::Original>) {
@@ -595,8 +806,10 @@ impl Trading {
         ) {
             return false;
         }
+        // A cascade, or an unidentified entry's open-orders check, signs reads.
         let cascades = matches!(&command, Command::CancelOrders { ids, .. }
-            if cascade::any_linked(cx.store, &self.links, ids));
+            if cascade::any_linked(cx.store, &self.links, ids)
+                || !cascade::unidentified(cx, &self.links, ids).is_empty());
         let Some(entry) = Entry::begin(cx, credentials, cascades) else {
             return true;
         };
@@ -705,6 +918,21 @@ impl Trading {
         };
         if let Some((plan, next)) = admitted {
             on_entry(cx);
+            for step in &job.steps {
+                if let Call::Replace { old_id } = &step.call
+                    && let Some(order) = cx.store.order(old_id)
+                {
+                    self.links.retain_entry(order);
+                }
+            }
+            if job.replaces_cancelled.is_some()
+                && let Some(guard) = &job.guard
+            {
+                *self
+                    .moves
+                    .entry(cascade::move_key(&guard.order.symbol))
+                    .or_default() += 1;
+            }
             self.retain_open_orders(cx.store);
             self.jobs.insert(
                 id,
@@ -730,6 +958,11 @@ impl Trading {
         let Some(run) = self.jobs.get_mut(&command) else {
             return;
         };
+        let attachment_unconfirmed = run.job.amend_source.as_ref().is_some_and(|id| {
+            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+        });
+        run.job.attachment_unconfirmed |=
+            attachment_unconfirmed && (run.job.cancelled || !run.native_ids.is_empty());
         if run.error.is_some() && !run.job.continue_on_error && !run.job.continue_after_refusal {
             let plan = run.plan.clone();
             let error = run
@@ -738,6 +971,14 @@ impl Trading {
                 .unwrap_or_else(|| unknown("BingX write failed"));
             let error = run.failure(error);
             let _ = cx.fail_plan(&plan, error);
+            return;
+        }
+        if attachment_unconfirmed && !run.job.cancelled && !run.job.steps.is_empty() {
+            let error = not_sent(
+                "BingX order protection became linked or unconfirmed during amendment; pending replacement withheld. Check the order and protection.",
+            );
+            let error = run.failure(error);
+            let _ = cx.fail_plan(&run.plan, error);
             return;
         }
         if let Some(step) = run.job.steps.pop_front() {
@@ -815,6 +1056,9 @@ impl Trading {
             if let Some(detail) = run.sealed_detail() {
                 words = format!("{words} {detail}");
             }
+            if cx.independent_write_plan_active(&context) {
+                words = UNKNOWN_WORDS.into();
+            }
             let _ = cx.present_plan_failure(&plan, words);
             let protective = run.job.guard.is_some() && matches!(step.call, Call::Cancel { .. });
             let replacement =
@@ -851,7 +1095,11 @@ impl Trading {
         } else {
             let plan = run.plan.clone();
             let refusal = run.cascade_refusal();
-            if let Some(error) = run.error.clone().or(refusal) {
+            if let Some(error) = run.error.clone().or(refusal).or_else(|| {
+                run.job
+                    .attachment_unconfirmed
+                    .then(|| unknown("Attached protection is unconfirmed"))
+            }) {
                 let error = run.failure(error);
                 let _ = cx.fail_plan(&plan, error);
                 return;
@@ -942,9 +1190,13 @@ impl Trading {
         {
             cascade.not_sent(*link, "its cancel wasn’t sent");
         }
+        let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
+        run.job.attachment_unconfirmed |= (run.job.cancelled || unclear)
+            && run.job.amend_source.as_ref().is_some_and(|id| {
+                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+            });
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
-        let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
         let error = if unclear && run.job.guard.is_none() {
             present_unknown(error, None)
         } else if run.job.cancelled {
@@ -965,6 +1217,18 @@ impl Trading {
             && cx
                 .finish_plan_failed_call(&request.plan, &request.slot, &request.context)
                 .is_ok()
+        {
+            self.advance(cx, credentials, request.command);
+            return;
+        }
+        if matches!(
+            request.call,
+            Call::Cancel {
+                link: Some(cascade::Link::Leg(..)),
+                ..
+            }
+        ) && cx.independent_write_plan_active(&request.context)
+            && Self::settle_call(cx, run, &request).is_ok()
         {
             self.advance(cx, credentials, request.command);
             return;
@@ -991,6 +1255,27 @@ impl Trading {
             .record_failure(request.write, &request.call, error.clone());
         run.failure(error)
     }
+
+    /// A proven reply the engine refused to record fails like any other terminal.
+    fn fail_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let error = self.journal_failure(request, error);
+        match self
+            .jobs
+            .get(&request.command)
+            .filter(|run| run.plan.owner() == request.plan.owner())
+        {
+            Some(run) => run.fail_reporting(cx, request, status, error),
+            None => {
+                let _ = cx.fail_plan(&request.plan, error);
+            }
+        }
+    }
     pub fn on_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1012,7 +1297,18 @@ impl Trading {
             .filter_map(|(command, run)| retired.matches_plan(&run.plan).then_some(*command))
             .collect::<Vec<_>>();
         for command in commands {
-            self.jobs.remove(&command);
+            if let Some(run) = self.jobs.remove(&command) {
+                self.links.retired(&run);
+                if run.job.amend_source_terminal
+                    && let Some(source) = run.job.amend_source
+                    && !self
+                        .jobs
+                        .values()
+                        .any(|other| other.job.amend_source.as_deref() == Some(source.as_str()))
+                {
+                    self.unconfirmed_protection.remove(&source);
+                }
+            }
             self.retired_settings.push(command);
         }
     }
@@ -1030,7 +1326,15 @@ impl Trading {
             .filter(|run| run.plan.owner() == request.plan.owner())
         {
             // The engine seals this terminal itself: it still names the cascade's legs.
-            run.sealed_evidence(proof);
+            if !matches!(
+                request.call,
+                Call::Cancel {
+                    link: Some(cascade::Link::Leg(..)),
+                    ..
+                }
+            ) {
+                run.sealed_evidence(proof);
+            }
         }
     }
 
@@ -1078,6 +1382,8 @@ impl Trading {
                     let mut current = o.clone();
                     current.status = g.order.status;
                     current.last_update = g.order.last_update;
+                    // Late linkage changes protection knowledge, not zero-fill cancel proof.
+                    current.parent_id = g.order.parent_id.clone();
                     matches!(o.status, OrderStatus::Open | OrderStatus::Canceled)
                         && o.filled == 0.0
                         && current == g.order
@@ -1182,9 +1488,8 @@ impl Trading {
             ) {
                 Ok(_) => Ok(ids),
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             }
@@ -1204,7 +1509,7 @@ impl Trading {
                             },
                             Intent::Place,
                         ),
-                        Verdict::Refused(_) | Verdict::RefusedResend(_)
+                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                     )
             });
             let partial_note = self
@@ -1272,9 +1577,8 @@ impl Trading {
             let fact = match cx.classify_write(&request.context, table, native.as_ref(), message) {
                 Ok(fact) => fact,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1303,7 +1607,7 @@ impl Trading {
             let replace_refused = matches!(call, Call::Replace { .. })
                 && matches!(
                     fact.verdict(),
-                    Verdict::Refused(_) | Verdict::RefusedResend(_)
+                    Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                 );
             let fact = if envelope.as_ref().is_ok_and(|e| e.code == 0) {
                 // A code-0 reply that still failed did not prove its change (EM6, DZG).
@@ -1336,9 +1640,8 @@ impl Trading {
             ) {
                 Ok(grant) => grant,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1353,8 +1656,7 @@ impl Trading {
                         self.queue(cx, credentials, request);
                     }
                     Err(error) => {
-                        let error = self.journal_failure(&request, error.venue_error());
-                        let _ = cx.fail_plan(&request.plan, error);
+                        self.fail_response(cx, &request, response.status, error.venue_error());
                     }
                 }
                 return;
@@ -1395,6 +1697,8 @@ impl Trading {
             }
             on_effects(cx, &request);
         }
+        let facts =
+            cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1409,6 +1713,14 @@ impl Trading {
         {
             run.job.cancelled = true;
         }
+        run.job.attachment_unconfirmed |= run.job.amend_source.as_ref().is_some_and(|id| {
+            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+        }) && (run.job.cancelled
+            || canceled
+            || result.as_ref().is_ok_and(|ids| !ids.is_empty())
+            || result
+                .as_ref()
+                .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
         run.writes.settle(&request, &result, canceled);
         let uncertain = result
             .as_ref()
@@ -1432,7 +1744,14 @@ impl Trading {
                 &run.job.unidentified,
             )
         {
-            run.job.missed.push(note);
+            match note {
+                cascade::Missed::Revealed(note) => run.job.missed.push(note),
+                // Its symbol's one open-orders read follows every cancel.
+                cascade::Missed::Unidentified => match run.job.cascade.as_mut() {
+                    Some(cascade) => run.job.steps.extend(cascade.probe(&ids[0], &facts)),
+                    None => run.job.missed.push(cascade::unreported(&ids[0])),
+                },
+            }
         }
         let mut leg_refused = false;
         if let (
@@ -1444,21 +1763,40 @@ impl Trading {
         {
             match *link {
                 cascade::Link::Entry(index) => {
-                    let follow = cascade.after_entry_cancel(index, response.body, &result);
+                    let follow = cascade.after_entry_cancel(index, response.body, &result, &facts);
                     for (offset, step) in follow.into_iter().enumerate() {
                         run.job.steps.insert(offset, step);
                     }
+                    run.job.steps.extend(cascade.deferred());
                 }
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
                     // A refused leg cancel is named in the cascade's terminal detail.
                     leg_refused = result.is_err() && !uncertain;
                 }
+                // A probe is a read, never a cancel.
+                cascade::Link::Probe(_) => {}
             }
         }
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
-            self.links
-                .remember(id, request.params.text_value("clientOrderId"));
+            self.links.remember_on(
+                id,
+                request.params.text_value("clientOrderId"),
+                request.params.text_value("symbol"),
+            );
+            if run.job.replaces_cancelled.is_some()
+                && let Some(guard) = &run.job.guard
+            {
+                self.links.rekey(&guard.order.id, id);
+            }
+        }
+        if let (Call::Replace { old_id }, Ok([id])) = (&request.call, result.as_deref()) {
+            let restriction = request.params.text_value("cancelRestrictions");
+            let restricted = restriction == Some("ONLY_NEW") || restriction == Some("ONLY_PENDING");
+            if self.links.replace(old_id, id, restricted) {
+                self.unconfirmed_protection.insert(id.clone());
+                run.job.attachment_unconfirmed = true;
+            }
         }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
@@ -1483,12 +1821,14 @@ impl Trading {
         // An ordered write continues only from this call's accepted DATA.
         if uncertain {
             let error = run.failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
-            let _ = cx.fail_plan(&request.plan, error);
+            if cx.fail_plan(&request.plan, error.clone()).is_ok() {
+                run.emit_native_unknown(cx, request.command, response.status, &error);
+            }
             return;
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let error = run.failure(unknown("BingX write settlement refused"));
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);
@@ -1497,7 +1837,9 @@ impl Trading {
     /// Continue a serial Plan with its next call, or finish this one.
     fn settle_call(cx: &mut Cx<'_, Pending>, run: &mut Run, request: &Request) -> Result<(), ()> {
         let settled = if !run.job.continue_on_error
-            && (run.error.is_none() || run.job.continue_after_refusal)
+            && (run.error.is_none()
+                || run.job.continue_after_refusal
+                || cx.independent_write_plan_active(&request.context))
             && !run.job.steps.is_empty()
         {
             cx.continue_serial_plan(
@@ -1522,6 +1864,8 @@ impl Trading {
         link: cascade::Link,
         response: Response<'_>,
     ) {
+        let facts =
+            cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1531,16 +1875,24 @@ impl Trading {
             return;
         };
         if let Some(cascade) = run.job.cascade.as_mut() {
-            let follow = cascade.after_read(link, response.status, response.body);
+            let follow = cascade.after_read(link, response.status, response.body, &facts);
+            if !follow.is_empty()
+                && let Err(error) = cx.plan_independent_writes(&request.context, 120, 120_000)
+            {
+                let error = run.failure(error.venue_error());
+                let _ = cx.fail_plan(&request.plan, error);
+                return;
+            }
             for (offset, step) in follow.into_iter().enumerate() {
                 run.job.steps.insert(offset, step);
             }
+            run.job.steps.extend(cascade.deferred());
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let cause = VenueError::new("BingX follow-up settlement refused");
             run.abandon(&cause);
             let error = run.failure(cause);
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);
@@ -1889,8 +2241,9 @@ impl Trading {
     /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
         let mut job = self.cancel(cx, ids)?;
-        cascade::attach(cx, &self.links, &mut job, ids);
-        job.unidentified = cascade::unidentified(cx, &self.links, ids);
+        let unidentified = cascade::unidentified(cx, &self.links, ids);
+        cascade::attach(cx, &self.links, &mut job, ids, &unidentified);
+        job.unidentified = unidentified;
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {
@@ -1940,6 +2293,13 @@ impl Trading {
             return Err("Amend requires an exactly reconciled unfilled order".into());
         }
         let market = cx.store.market(&o.symbol).ok_or("Market not found")?;
+        if price.is_some() && (self.native_protection.contains(id) || o.parent_id.is_some()) {
+            return Err("BingX cannot safely replace an order with native linked protection; order unchanged".into());
+        }
+        if price.is_some() && (meta.attached.is_none() || self.unconfirmed_protection.contains(id))
+        {
+            return Err("BingX order protection is unconfirmed; refresh open orders, then retry changing its price".into());
+        }
         if matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if amount.is_some() {
                 return Err(
@@ -2051,6 +2411,7 @@ impl Trading {
                 replacement[0].params = params.num("stopPrice", next);
             }
             let mut job = self.cancel(cx, &[id.into()])?;
+            job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.continue_on_error = false;
             job.replaces_cancelled = Some((opts.symbol.clone(), opts.side, opts.kind));
@@ -2076,7 +2437,8 @@ impl Trading {
         }
         // As legacy: a size change keeps the order and its TP/SL; a price move replaces the
         // order, and BingX's cancel-replace cannot carry attached TP/SL across.
-        let protected = meta.attached || o.stop_loss.is_some() || o.take_profit.is_some();
+        let protected =
+            meta.attached == Some(true) || o.stop_loss.is_some() || o.take_profit.is_some();
         if amount.is_some() && price.is_some() {
             return Err("BingX changes a limit order's size or its price, not both at once".into());
         }
@@ -2161,6 +2523,7 @@ impl Trading {
                 .map_err(|e| e.message)?;
             let band = band.gate(self, cx.store, cx.now)?;
             let mut job = self.cancel(cx, &[id.into()])?;
+            job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.band = Some(band);
             job.continue_on_error = false;
@@ -2217,6 +2580,7 @@ impl Trading {
             },
         );
         job.steps.front_mut().unwrap().receipts = receipts;
+        job.amend_source = Some(id.into());
         job.replaces_order = Some(o.symbol.clone());
         job.band = Some(band);
         Ok(job)
@@ -2558,6 +2922,22 @@ pub(crate) fn evidence(
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Trading {
+    pub(crate) fn independent_cleanup_expired(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(run) = self.jobs.get(&id).filter(|run| run.plan.owner() == owner) else {
+            return error;
+        };
+        run.failure(error)
+    }
+}
+
 #[cfg(test)]
 mod reply_tests {
     #[test]

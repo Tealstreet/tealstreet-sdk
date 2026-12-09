@@ -707,7 +707,9 @@ fn a_rowless_id_another_caller_names_is_refused_unsent() {
         })
         .expect("a refusal");
     assert!(
-        error.message.contains("Order 101 not found"),
+        error
+            .message
+            .contains("Order 101 isn’t among your open orders"),
         "{}",
         error.message
     );
@@ -2306,4 +2308,133 @@ fn a_spot_client_id_frees_after_its_record_expires_without_any_order_frame() {
         "{actions:?}"
     );
     assert!(write(&actions).is_some(), "{actions:?}");
+}
+
+#[test]
+fn spot_native_amend_uses_fresh_finest_depth_tier_and_rejects_crossing() {
+    for (price, allowed, coarse, command_at) in [
+        (0.0008, true, None, 4100.),
+        (0.000911, false, None, 4100.),
+        (0.0008, false, Some((10_000., 0.0011)), 10_100.),
+        (0.0008, false, Some((4050., 0.0008)), 4100.),
+    ] {
+        let (mut e, socket) = placed();
+        e.store_mut()
+            .update_order("101", |o| o.time_in_force = Some(TimeInForce::PostOnly));
+        e.handle(
+            4000.,
+            Event::Command(Command::SubscribeOrderBook {
+                symbol: "HFUN/USDC".into(),
+            }),
+        );
+        prepared_now(&mut e);
+        support::message(
+            &mut e,
+            socket,
+            4001.,
+            r#"{"channel":"l2Book","data":{"coin":"@1","time":4000,"levels":[[{"px":"0.000901","sz":"10000"}],[{"px":"0.000911","sz":"10000"}]]}}"#,
+        );
+        prepared_now(&mut e);
+        if let Some((time, ask)) = coarse {
+            support::message(
+                &mut e,
+                socket,
+                time,
+                &serde_json::json!({
+                    "channel":"l2Book","data":{"coin":"@1","time":time,
+                    "levels":[[{"px":"0.0007","sz":"10000"}],[{"px":ask.to_string(),"sz":"10000"}]]}
+                })
+                .to_string(),
+            );
+            prepared_now(&mut e);
+        }
+        e.handle(
+            command_at,
+            Event::Command(Command::AmendOrder {
+                command: 2,
+                id: "101".into(),
+                price: Some(price),
+                amount: Some(15000.),
+            }),
+        );
+        let mut actions = prepared_now(&mut e);
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "orderStatus" => Some(r.clone()),
+            _ => None,
+        }) {
+            support::answer_order_status(&mut e, &read);
+            actions.extend(prepared_now(&mut e));
+        }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            support::reply(&mut e, &read, 503, "unavailable");
+            actions.extend(prepared_now(&mut e));
+        }
+        let sent = actions.iter().find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        });
+        assert_eq!(sent.is_some(), allowed, "{price}: {actions:?}");
+        if let Some(request) = sent {
+            let wire: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(wire["action"]["type"], "batchModify");
+        } else {
+            assert!(actions.iter().any(|a| matches!(a,Action::Notice(Notice::CommandFailed {command:2,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent))));
+        }
+        assert!(e.store().order("101").is_some());
+    }
+}
+
+#[test]
+fn a_spot_amend_obtains_full_precision_depth_without_a_ui_book() {
+    let (mut e, _) = placed();
+    e.store_mut()
+        .update_order("101", |o| o.time_in_force = Some(TimeInForce::PostOnly));
+    e.handle(
+        4100.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "101".into(),
+            price: Some(0.0008),
+            amount: Some(15000.),
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let source = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing first");
+    support::answer_order_status(&mut e, source);
+    let actions = prepared_now(&mut e);
+    let quote = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r),
+            _ => None,
+        })
+        .expect("on-demand full precision quote");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(quote.body.as_deref().unwrap()).unwrap()["coin"],
+        "@1"
+    );
+    support::reply(
+        &mut e,
+        quote,
+        200,
+        r#"{"coin":"@1","time":4100,"levels":[[{"px":"0.000901","sz":"10000"}],[{"px":"0.000911","sz":"10000"}]]}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+            .count(),
+        1
+    );
 }

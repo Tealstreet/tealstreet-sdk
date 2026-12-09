@@ -1,0 +1,42 @@
+# Hyperliquid agent notes
+
+Hyperliquid candle reads retain their original deadline while a requested public
+catalogue row is pending and its discovery is reading or retrying; stalled
+discovery refuses at once as unavailable. Known markets stay immediate; settled
+missing or explicitly excluded rows refuse. See `sdk-rs/venues/hyperliquid/README.md`.
+
+Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
+first, so "Error placing new order during modify" is the lost-order outcome; only its
+captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
+refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
+Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
+closed `info_admission` cause. The relay/post-handoff boundary is documented in
+`sdk-rs/README.md` under Browser request-failure diagnostics.
+
+Hyperliquid plain placement commands already queued behind a placement's write join
+that `na` action as row-attributed execution observers; each is sealed with only its
+own declared rows, and nothing waits for later arrivals. See
+`sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
+
+Native modify also requires a fresh opposing BBO or depth quote (at most five seconds
+old, with at most one second of future skew in calibrated venue time) for the rounded
+wire price. Mid/mark eligibility alone does not establish passivity. Missing/stale
+quotes get one bounded on-demand depth read after sizing; unavailable or crossing
+evidence refuses NotSent before release, including HIP-3. A later venue refusal can
+still report a cancelled original. Socket retirement clears retained BBO evidence.
+
+Protective source capture distinguishes positions still loading (NotSent, try again)
+from a loaded account with no matching position (the existing closed-position refusal).
+The frame-fed unknown-entry-link guard runs before either position check.
+
+Standalone spot uses the finest retained depth tier's own timestamp for amend quotes;
+a fresh coarse tier cannot refresh stale finer evidence. Quote-age checks use calibrated
+venue time at planning, preparation and final claim, preserving raw-time deadlines.
+
+The request-context amend retry control supplies its own fresh quote and a sizing
+reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites out
+of the shared order seed so missing-evidence controls retain their meaning.
+Amend-read deadline controls likewise seed a fresh quote before submitting their
+short-lived intent, so quote admission does not mask the deadline assertions.

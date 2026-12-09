@@ -1429,3 +1429,67 @@ fn a_null_number_or_escape_in_a_row_keeps_it() {
     );
     assert!(e.store().positions().iter().any(|p| p.contracts != 0.0));
 }
+
+// TEAL-271: an order frame that moves an order's remaining size moves its reserve at once,
+// not at the next census, account read or 2 s tick.
+#[test]
+fn an_order_frame_recomputes_the_margin_its_order_reserves() {
+    let (mut e, private, _, pending) = startup();
+    complete(&mut e, pending, ORDER, 5.0);
+    let usdt_used = |e: &Engine<Okx>| {
+        e.store()
+            .currency_balances()
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.currency == "USDT")
+            .map(|c| c.balance.used)
+            .unwrap()
+    };
+    // 3 of 4 contracts open: 0.03 BTC at 38000 on 10x, plus the 10% buffer.
+    assert_eq!(e.store().balance().free, 4674.6);
+    let reserved = usdt_used(&e);
+    let partial = ORDER.replace("\"live\"", "\"partially_filled\"").replace(
+        "\"accFillSz\":\"1\"",
+        "\"accFillSz\":\"3\",\"fillSz\":\"2\",\"fillPx\":\"38000\",\"tradeId\":\"988\"",
+    );
+    ws(
+        &mut e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{partial}]}}"#),
+    );
+    assert_eq!(e.store().orders()[0].remaining, 0.01);
+    assert!((e.store().balance().free - 4758.2).abs() < 1e-9);
+    assert!((reserved - usdt_used(&e) - 83.6).abs() < 1e-9);
+    let canceled = partial.replace("\"partially_filled\"", "\"canceled\"");
+    ws(
+        &mut e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{canceled}]}}"#),
+    );
+    assert_eq!(e.store().balance().free, 4800.0);
+    assert!((reserved - usdt_used(&e) - 125.4).abs() < 1e-9);
+}
+
+#[test]
+fn malformed_position_notification_fences_an_older_census() {
+    let (mut e, private, _, pending) = startup();
+    e.handle(6.0, Event::WsMessage { socket: private, text: r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USDT-SWAP","pos":"bad"}]}"# });
+    assert!(!e.store().positions_complete());
+    complete_inflight(&mut e, pending, ORDER, 7.0);
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn missing_position_data_revokes_completeness() {
+    let (mut e, socket, _, pending) = startup();
+    complete(&mut e, pending, ORDER, 5.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        6.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"arg":{"channel":"positions"}}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}

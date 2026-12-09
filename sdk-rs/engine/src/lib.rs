@@ -2,6 +2,7 @@
 pub mod backoff;
 pub mod book;
 pub mod book_output;
+pub mod bracket_link;
 pub mod candle_output;
 pub mod capabilities;
 pub mod classify;
@@ -16,6 +17,8 @@ pub mod entropy;
 pub mod error;
 pub mod execution;
 pub mod execution_group;
+#[cfg(feature = "serial-plans")]
+mod execution_rows;
 pub mod fence;
 pub mod fresh_positions;
 pub mod history;
@@ -120,3 +123,7 @@ pub mod store_frame_wire;
 
 #[cfg(all(test, feature = "managed-sockets"))]
 mod test_alloc;
+
+/// Diagnostic-only copies; never apply to a live transport packet.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diagnostic;

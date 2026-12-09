@@ -15,7 +15,7 @@ pub(crate) struct AccountSigner {
     original: Option<safe_cex_engine::signing::Provider>,
     identities: Identities,
     link: Option<Arc<SignerLink>>,
-    resident: Mutex<Option<Arc<ResidentCopy>>>,
+    resident: LabelState<Option<Arc<ResidentCopy>>>,
     binding: Option<safe_cex_remote_signer::PublicBindingSource>,
 }
 // Engine handles retain dispatch access, never the account's erasure authority.
@@ -72,9 +72,24 @@ impl AccountSigner {
             original: provider,
             identities,
             link,
-            resident: Mutex::new(resident),
+            resident: LabelState::new(resident),
             binding,
         })
+    }
+    pub(super) fn label_version(&self) -> u64 {
+        self.resident.version()
+    }
+    pub(super) fn live_activity_delegated(&self) -> Option<bool> {
+        Some(self.resident.lock().ok()?.is_some())
+    }
+    #[cfg(test)]
+    pub(super) fn poison_label_state(&self) {
+        let _guard = self.resident.lock().unwrap();
+        panic!("poison signing mode for Live Activity test");
+    }
+    #[cfg(test)]
+    pub(super) fn clear_label_poison(&self) {
+        self.resident.clear_poison();
     }
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()

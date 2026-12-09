@@ -1,0 +1,919 @@
+// Frozen copy of wire.mjs at e4e1865349e, the decoder TEAL-391 replaced. Test and
+// benchmark baseline only: wire.equivalence.test.mjs proves the live reader decodes
+// every corpus frame identically, and wire.bench.mjs measures both. Never import it
+// from runtime code.
+// Reader for the engine's flush frame (docs/plans/RUST_REWRITE.md,
+// "Data shapes: the flush frame"; encoder: engine/src/wire.rs).
+// Readers return views over the transferred buffer unless ownership is requested.
+// Numbers are typed-array columns; strings are decoded only when asked for.
+
+export const SECTION = {
+  STRINGS: 1,
+  MARKETS: 2,
+  TICKERS: 3,
+  TICKER_DELTAS: 4,
+  BOOK: 5,
+  CANDLES: 6,
+  ORDERS: 7,
+  POSITIONS: 8,
+  BALANCE: 9,
+  STATUS: 10,
+  FILLS: 11,
+  SETTINGS: 12,
+  PREDICTION_MARKETS: 13,
+  PREDICTION_HOLDINGS: 14,
+  BOOK_DELTA: 15,
+  INSTRUMENT_CLASSIFICATIONS: 16,
+  DERIVATIVE_PRODUCTS: 17,
+  POSITION_GREEKS: 18,
+  CAPABILITIES: 19,
+  UNDERLYING_TOKENS: 20,
+  ACCOUNT_READ: 21,
+  ORDERS_READ: 23,
+  TICKER_OBSERVATIONS: 24,
+  MESSAGE_HANDLER_STATS: 25,
+  SOCKET_HEALTH: 26,
+  ACTIVE_CHASERS: 27,
+  ACTIVE_TWAPS: 28,
+  ORDERS_RISK: 29,
+  DISPLAYED_POSITIONS: 30,
+  DISPLAYED_MARGIN: 31,
+  BALANCE_INFO: 32,
+  MANAGED_ORDERS: 33,
+  PUBLIC_MESSAGE_HANDLER_STATS: 34,
+  REQUEST_STATS: 35,
+};
+
+export const NONE = 0xffffffff;
+
+export const TICKER_FIELDS = [
+  'bid', 'ask', 'last', 'mark', 'index', 'percentage',
+  'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
+];
+
+const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
+const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
+// ORDERS_READ is read leniently, as in the Rust ingest: another revision is absent, not a frame error.
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ));
+
+export const MARKET_COLUMNS = [
+  'precisionAmount', 'precisionPrice', 'minAmount', 'maxAmount', 'minLeverage',
+  'maxLeverage', 'minPrice', 'contractSize', 'takerFee', 'makerFee',
+];
+// ORDERS' per-row trigger word (crate::model::order_trigger_word): bits 0-7 take-profit
+// trigger, 8-15 stop-loss trigger, 16 the Rust-only native_algo routing flag. Each field
+// is masked, so a bit this decoder does not know is ignored.
+export const ORDER_TRIGGER_WORD = { TP_SHIFT: 0, SL_SHIFT: 8, TRIGGER_MASK: 0xff, NATIVE_ALGO: 1 << 16 };
+export const MARKET_FLAG = { ACTIVE: 1, INVERSE: 2, SPOT: 4, PERPETUAL: 8, EXPIRING: 16, READ_ONLY: 32 };
+// Bits 8..12 of a market's flags: how its order and position quantities are expressed.
+export const QUANTITY_UNITS = ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'];
+export const marketQuantityUnits = (flags) => {
+  const units = QUANTITY_UNITS[(flags >>> 8) & 0xf];
+  if (!units) throw new Error(`unknown market quantity units ${(flags >>> 8) & 0xf}`);
+  return units;
+};
+// CAPABILITIES: a flag word (bit order below), then four-bit enum fields.
+// Null reserves the retired host-clock bit 14; later flags retain their positions.
+const CAPABILITY_FLAGS = [
+  'clientOrderLookup', 'fillHistory', 'orderHistory', 'incomeHistory', 'fillsByOrderId', 'accountLeverage',
+  'accountMarginType', 'cancelWithSymbols', 'amendWithSymbol', 'orderBookQuery', 'options', 'accountTier',
+  'closedPositions', 'balanceInfo', null, 'marketRefresh',
+  'stpControls', 'bybitExecutionControls', 'rejectClientSlippage', 'finiteCommandNumbers',
+  'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
+  'isolatedBookSubscriptions', 'inverseClosedPositions', 'scheduleCancel', 'orderHistoryNeedsSymbol',
+  'freshPositions', 'nukeAccountCancel', 'symbolCancelMissesUnseen', 'orderReadCovers',
+];
+const CAPABILITY_ENUMS = [
+  ['account', ['unsupported', 'query', 'afterLoad']],
+  ['cancelAll', ['eachOpenSymbol', 'eachPlacedSymbol', 'native']],
+  ['leverageQuery', ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata']],
+  ['maxLeverage', ['market', 'query', 'rails', 'unsupported']],
+  ['quantityUnits', QUANTITY_UNITS],
+  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix']],
+  ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
+  ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
+];
+export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32 };
+export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
+
+export const ORDER_COLUMNS = ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];
+export const ORDER_STATUS = ['open', 'closed', 'canceled', 'creating', 'updating', 'canceling'];
+export const ORDER_TYPE = ['market', 'limit', 'conditional', 'stop_market', 'take_profit_market', 'trailing_stop_market'];
+export const ORDER_SIDE = ['buy', 'sell'];
+export const TIME_IN_FORCE = [undefined, 'GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
+export const TRIGGER_TYPE = [undefined, 'mark_price', 'last_price', 'index_price'];
+export const REJECT_REASON = [undefined, 'PostOnly', 'InsufficientBalance', 'ReduceOnly'];
+
+export const POSITION_COLUMNS = [
+  'entryPrice', 'notional', 'leverage', 'unrealizedPnl', 'realizedPnl',
+  'contracts', 'liquidationPrice', 'marginSize', 'lastUpdate', 'contractsNative', 'unrealizedPnlNative',
+];
+export const POSITION_SIDE = ['long', 'short'];
+export const MARGIN_TYPE = [undefined, 'isolated', 'cross'];
+export const POSITION_MODE = [undefined, 'hedged', 'oneway'];
+
+/** Decode one order's packed enum word. */
+export const orderEnums = (word) => {
+  const flags = (word >>> 16) & 0xff;
+  const last = word >>> 24;
+  return {
+    status: ORDER_STATUS[word & 0xff],
+    type: ORDER_TYPE[(word >>> 8) & 0xff],
+    side: ORDER_SIDE[flags & 1],
+    reduceOnly: (flags & 2) !== 0,
+    close: flags & 8 ? (flags & 4) !== 0 : undefined,
+    rejectReason: REJECT_REASON[flags >>> 4],
+    timeInForce: TIME_IN_FORCE[last & 0xf],
+    triggerType: TRIGGER_TYPE[last >>> 4],
+  };
+};
+
+/** Decode one position's packed enum word. */
+export const positionEnums = (word) => ({
+  side: POSITION_SIDE[word & 0xff],
+  marginType: MARGIN_TYPE[(word >>> 8) & 0xff],
+  positionMode: POSITION_MODE[(word >>> 16) & 0xff],
+});
+
+// Native registries may import before their host supplies text codecs.
+let utf8 = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
+let nativeText;
+// Hermes uses a JS TextDecoder polyfill; short ASCII identities need no byte stream.
+const SHORT_TEXT_LIMIT = 128;
+const shortAsciiText = (bytes, start, end) => {
+  if (end - start > SHORT_TEXT_LIMIT) return undefined;
+  let text = '';
+  for (let i = start; i < end; i++) {
+    const code = bytes[i];
+    if (code > 127) return undefined;
+    text += String.fromCharCode(code);
+  }
+  return text;
+};
+const align8 = (n) => Math.ceil(n / 8) * 8;
+const requireEnd = (section, end) => {
+  if (!Number.isSafeInteger(end) || end > section.offset + section.length) throw new Error(`truncated section ${section.kind}`);
+};
+const rowCount = (frame, section) => {
+  requireEnd(section, section.offset + 4);
+  return frame.view.getUint32(section.offset, true);
+};
+const requiredString = (frame, index) => {
+  const value = frame.string(index);
+  if (value === undefined) throw new Error('missing required string reference');
+  return value;
+};
+
+class Strings {
+  constructor(buffer, offset, length) {
+    if (length < 8) throw new Error('invalid STRINGS section');
+    const count = new Uint32Array(buffer, offset, 1)[0];
+    const headerLength = 4 + 4 * (count + 1);
+    if (headerLength > length) throw new Error('invalid STRINGS count');
+    this.offsets = new Uint32Array(buffer, offset + 4, count + 1);
+    this.bytes = new Uint8Array(buffer, offset + headerLength, length - headerLength);
+    let previous = 0;
+    for (const end of this.offsets) {
+      if (end < previous || end > this.bytes.length) throw new Error('invalid STRINGS offset');
+      previous = end;
+    }
+    if (this.offsets[0] !== 0) throw new Error('invalid STRINGS first offset');
+    // Numeric-only readers never need slots for the frame's string table.
+    this.cache = [];
+  }
+
+  get(index) {
+    if (index === NONE) return undefined;
+    this.validate(index);
+    let value = this.cache[index];
+    if (value === undefined) {
+      value = shortAsciiText(this.bytes, this.offsets[index], this.offsets[index + 1]) ??
+        (utf8 ??= new TextDecoder()).decode(this.bytes.subarray(this.offsets[index], this.offsets[index + 1]));
+      this.cache[index] = value;
+    }
+    return value;
+  }
+
+  validate(index) {
+    if (!Number.isInteger(index) || index < 0 || index + 1 >= this.offsets.length) throw new Error('invalid string reference');
+  }
+
+  copy() {
+    const buffer = this.bytes.buffer.slice(this.offsets.byteOffset - 4, this.bytes.byteOffset + this.bytes.byteLength);
+    return new Strings(buffer, 0, buffer.byteLength);
+  }
+}
+
+const tickerIdentity = (strings, refs, count) => (i) => ({
+  symbol: strings.get(refs[i]), id: strings.get(refs[count + i]),
+});
+
+const ownedTickerIdentity = (strings, sourceRefs, count) => {
+  const refs = sourceRefs.slice();
+  for (const index of refs) {
+    if (index === NONE) throw new Error('missing required string reference');
+    if (!strings) throw new Error('missing STRINGS section for string reference');
+    strings.validate(index);
+  }
+  return tickerIdentity(strings?.copy(), refs, count);
+};
+
+/** Float64 columns that follow `u32` data starting at `offset`. */
+const columns = (buffer, offset, rows, names) => {
+  const out = {};
+  for (let i = 0; i < names.length; i++) {
+    out[names[i]] = new Float64Array(buffer, offset + i * rows * 8, rows);
+  }
+  return out;
+};
+
+export class Frame {
+  constructor(buffer) {
+    if (buffer.byteLength < 16) throw new Error('truncated safe-cex frame');
+    const header = new DataView(buffer);
+    if (header.getUint32(0, true) !== 0x46584353) throw new Error('not a safe-cex frame');
+    if (header.getUint16(4, true) !== 1) throw new Error(`unsupported frame format ${header.getUint16(4, true)}`);
+    this.buffer = buffer;
+    this.view = header;
+    this.time = header.getFloat64(8, true);
+    this.sections = [];
+    let offset = 16;
+    for (let i = header.getUint16(6, true); i > 0; i--) {
+      if (offset + 8 > buffer.byteLength) throw new Error('truncated frame section header');
+      const kind = header.getUint16(offset, true);
+      const revision = header.getUint16(offset + 2, true);
+      if (KNOWN_SECTIONS.has(kind) && revision > ((kind === SECTION.FILLS || kind === SECTION.POSITIONS) ? 2 : REVISED_SECTIONS.has(kind) ? 1 : 0)) {
+        throw new Error(`unsupported section ${kind} revision ${revision}`);
+      }
+      const length = header.getUint32(offset + 4, true);
+      const payload = offset + 8;
+      if (payload + length > buffer.byteLength) throw new Error('truncated frame section payload');
+      if (kind === SECTION.STRINGS) {
+        if (this.strings) throw new Error('duplicate STRINGS section');
+        this.strings = new Strings(buffer, payload, length);
+      }
+      else this.sections.push({ kind, revision, offset: payload, length });
+      offset = payload + length;
+    }
+    if (offset !== buffer.byteLength) throw new Error('unexpected trailing frame bytes');
+  }
+
+  *of(kind) {
+    for (const section of this.sections) if (section.kind === kind) yield section;
+  }
+
+  first(kind) {
+    for (const section of this.sections) if (section.kind === kind) return section;
+  }
+
+  string(index) {
+    if (index === NONE) return undefined;
+    if (!this.strings) throw new Error('missing STRINGS section for string reference');
+    return this.strings.get(index);
+  }
+
+  /** Decode one native replacement section without a JSON/wasm round trip. */
+  nativeStoreSection(kind) {
+    const section = this.first(kind);
+    if (!section) return undefined;
+    if ([...this.of(kind)].length !== 1) throw new Error('duplicate native store section');
+    const { view } = this;
+    let at = section.offset;
+    requireEnd(section, at + 4);
+    const end = at + 4 + view.getUint32(at, true);
+    at += 4;
+    requireEnd(section, end);
+    if (align8(end) !== section.offset + section.length) throw new Error('invalid native store section length');
+    const take = (n) => {
+      if (n < 0 || at + n > end) throw new Error('truncated native store value');
+      const offset = at;
+      at += n;
+      return offset;
+    };
+    const count = () => view.getUint32(take(4), true);
+    const text = () => {
+      const n = count();
+      if (section.revision === 1) {
+        const start = take(n);
+        return (nativeText ??= new TextDecoder('utf-8', { fatal: true })).decode(new Uint8Array(this.buffer, start, n));
+      }
+      const start = take(n * 2);
+      let out = '';
+      if (n <= SHORT_TEXT_LIMIT) {
+        for (let i = 0; i < n; i++) out += String.fromCharCode(view.getUint16(start + i * 2, true));
+        return out;
+      }
+      // Bounded calls also support large retained venue info on Hermes.
+      for (let i = 0; i < n; i += 4096) {
+        const units = [];
+        for (let j = i; j < Math.min(i + 4096, n); j++) units.push(view.getUint16(start + j * 2, true));
+        out += String.fromCharCode(...units);
+      }
+      return out;
+    };
+    const read = (depth) => {
+      if (depth > 128) throw new Error('native store nesting limit');
+      const tag = view.getUint8(take(1));
+      switch (tag) {
+        case 0: return undefined;
+        case 1: return null;
+        case 2: return false;
+        case 3: return true;
+        case 4: return view.getFloat64(take(8), true);
+        case 5: return text();
+        case 6: {
+          const n = count();
+          if (n > end - at) throw new Error('invalid native store array length');
+          const out = [];
+          for (let i = 0; i < n; i++) out.push(read(depth + 1));
+          return out;
+        }
+        case 7: {
+          const n = count();
+          if (n > (end - at) / 5) throw new Error('invalid native store object length');
+          const out = {};
+          for (let i = 0; i < n; i++) {
+            const key = text();
+            if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate native store key');
+            const value = read(depth + 1);
+            // An inherited setter must never intercept a decoded own property.
+            if (key in out) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+            else out[key] = value;
+          }
+          return out;
+        }
+        default: throw new Error('invalid native store tag');
+      }
+    };
+    const value = read(0);
+    if (at !== end) throw new Error('trailing native store value bytes');
+    for (; at < section.offset + section.length; at++) {
+      if (view.getUint8(at) !== 0) throw new Error('invalid native store padding');
+    }
+    return value;
+  }
+
+  socketHealth() { return this.nativeStoreSection(SECTION.SOCKET_HEALTH); }
+  activeChasers() { return this.nativeStoreSection(SECTION.ACTIVE_CHASERS); }
+  activeTWAPs() { return this.nativeStoreSection(SECTION.ACTIVE_TWAPS); }
+  ordersRisk() { return this.nativeStoreSection(SECTION.ORDERS_RISK); }
+  displayedPositions() { return this.nativeStoreSection(SECTION.DISPLAYED_POSITIONS); }
+  displayedMargin() { return this.nativeStoreSection(SECTION.DISPLAYED_MARGIN); }
+  balanceInfo() { return this.nativeStoreSection(SECTION.BALANCE_INFO); }
+  requestStats() {
+    const section = this.first(SECTION.REQUEST_STATS);
+    if (!section) return undefined;
+    if (section.length !== 24) throw new Error('invalid native request stats');
+    const values = new Uint32Array(this.buffer, section.offset, 5);
+    return { ok: values[0], rateLimit: values[1], auth: values[2], network: values[3], other: values[4] };
+  }
+  managedOrders() {
+    const rows = this.nativeStoreSection(SECTION.MANAGED_ORDERS);
+    if (rows === undefined) return undefined;
+    if (!rows || typeof rows !== 'object' || Array.isArray(rows)) throw new Error('invalid managed orders');
+    for (const owner of Object.values(rows)) {
+      if (!owner || typeof owner !== 'object' || Array.isArray(owner)) throw new Error('invalid managed order owner');
+      if (owner.isFromChaser !== true && owner.isFromTwap !== true) throw new Error('empty managed order owner');
+      if (owner.isFromChaser === true && (typeof owner.chaserId !== 'string' || !Number.isFinite(owner.chaserAttempts) || !Number.isFinite(owner.chaserMaxAttempts)))
+        throw new Error('incomplete chaser ownership');
+      if (owner.isFromTwap === true && typeof owner.twapId !== 'string') throw new Error('incomplete TWAP ownership');
+      for (const [key, value] of Object.entries(owner)) {
+        if (key === 'isFromChaser' || key === 'isFromTwap') {
+          if (value !== true) throw new Error('invalid managed order flag');
+        } else if (key === 'chaserId' || key === 'twapId') {
+          if (typeof value !== 'string') throw new Error('invalid managed order id');
+        } else if (key === 'chaserAttempts' || key === 'chaserMaxAttempts') {
+          if (!Number.isFinite(value)) throw new Error('invalid managed order attempts');
+        } else throw new Error('unknown managed order field');
+      }
+    }
+    return rows;
+  }
+
+
+  /** A synchronous read does not represent a fresh streaming observation. */
+  accountRead() {
+    const section = this.first(SECTION.ACCOUNT_READ);
+    if (section && section.length !== 0) throw new Error('Invalid account read marker');
+    return section !== undefined;
+  }
+
+  /**
+   * ORDERS_READ revision 1 (`Store::write_orders_read`): orders read send times, source clock.
+   * Malformed or another revision reads as absent, never a frame error: withheld, never invented.
+   */
+  ordersRead() {
+    const section = this.first(SECTION.ORDERS_READ);
+    if (!section || section.revision !== 1 || section.length < 16) return undefined;
+    const { view } = this;
+    const count = view.getUint32(section.offset, true);
+    if (count > Math.floor(section.length / 12)) return undefined;
+    const refs = section.offset + 16;
+    const covers = refs + align8(count * 4);
+    if (covers + count * 8 !== section.offset + section.length) return undefined;
+    const account = view.getFloat64(section.offset + 8, true);
+    if (!Number.isNaN(account) && !Number.isFinite(account)) return undefined;
+    const symbols = new Map();
+    for (let i = 0; i < count; i++) {
+      let symbol;
+      try {
+        symbol = this.string(view.getUint32(refs + 4 * i, true));
+      } catch {
+        return undefined;
+      }
+      const sent = view.getFloat64(covers + 8 * i, true);
+      if (!symbol || !Number.isFinite(sent)) return undefined;
+      if (!symbols.has(symbol)) symbols.set(symbol, sent);
+    }
+    return { account: Number.isNaN(account) ? undefined : account, symbols };
+  }
+
+  /** Markets, replacing any earlier table: row i is market index i. */
+  markets() {
+    const section = this.first(SECTION.MARKETS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    requireEnd(section, align8(section.offset + 4 + count * 20) + count * MARKET_COLUMNS.length * 8);
+    const refs = new Uint32Array(buffer, section.offset + 4, count * 4);
+    const flags = new Uint32Array(buffer, section.offset + 4 + count * 16, count);
+    const data = align8(section.offset + 4 + count * 20);
+    const tail = data + count * MARKET_COLUMNS.length * 8;
+    requireEnd(section, tail + (section.revision === 1 ? count * 4 : 0));
+    const pretty = section.revision === 1 ? new Uint32Array(buffer, tail, count) : undefined;
+    const frame = this;
+    return {
+      count,
+      flags,
+      ...(pretty && { prettySymbol: (i) => frame.string(pretty[i]) }),
+      ...columns(buffer, data, count, MARKET_COLUMNS),
+      id: (i) => requiredString(frame, refs[i * 4]),
+      symbol: (i) => requiredString(frame, refs[i * 4 + 1]),
+      base: (i) => requiredString(frame, refs[i * 4 + 2]),
+      quote: (i) => requiredString(frame, refs[i * 4 + 3]),
+    };
+  }
+
+  /** Native labels preserve absent and explicitly empty values independently. */
+  instrumentClassifications() {
+    const section = this.first(SECTION.INSTRUMENT_CLASSIFICATIONS);
+    if (!section) return undefined;
+    const count = rowCount(this, section);
+    if (4 + count * 16 > section.length) throw new Error('Truncated instrument classifications');
+    const market = new Uint32Array(this.buffer, section.offset + 4, count);
+    const refs = new Uint32Array(this.buffer, section.offset + 4 + count * 4, count * 3);
+    return { count, market,
+      symbolType: (i) => this.string(refs[i * 3]),
+      marketRegion: (i) => this.string(refs[i * 3 + 1]),
+      underlyingTicker: (i) => this.string(refs[i * 3 + 2]),
+    };
+  }
+
+  /** The venue token behind a market (Hyperliquid UBTC behind BTC/USDC). */
+  underlyingTokens() {
+    const section = this.first(SECTION.UNDERLYING_TOKENS);
+    if (!section) return undefined;
+    const count = rowCount(this, section);
+    if (4 + count * 12 > section.length) throw new Error('Truncated underlying tokens');
+    const market = new Uint32Array(this.buffer, section.offset + 4, count);
+    const refs = new Uint32Array(this.buffer, section.offset + 4 + count * 4, count * 2);
+    return { count, market,
+      name: (i) => requiredString(this, refs[i * 2]),
+      fullName: (i) => this.string(refs[i * 2 + 1]),
+    };
+  }
+
+  derivativeProducts() {
+    const section = this.first(SECTION.DERIVATIVE_PRODUCTS);
+    if (!section) return undefined;
+    const count = rowCount(this, section);
+    const data = align8(section.offset + 4 + count * 28);
+    if (data + count * 16 > section.offset + section.length) throw new Error('Truncated derivative products');
+    const market = new Uint32Array(this.buffer, section.offset + 4, count);
+    const kind = new Uint32Array(this.buffer, section.offset + 4 + count * 4, count);
+    const refs = new Uint32Array(this.buffer, section.offset + 4 + count * 8, count * 5);
+    return { count, market, kind,
+      expiry: new Float64Array(this.buffer, data, count),
+      strike: new Float64Array(this.buffer, data + count * 8, count),
+      underlying: (i) => requiredString(this, refs[i * 5]),
+      settleAsset: (i) => this.string(refs[i * 5 + 1]),
+      premiumAsset: (i) => this.string(refs[i * 5 + 2]),
+      style: (i) => this.string(refs[i * 5 + 3]),
+      settlement: (i) => this.string(refs[i * 5 + 4]),
+    };
+  }
+
+  positionGreeks() {
+    const section = this.first(SECTION.POSITION_GREEKS);
+    if (!section) return undefined;
+    const count = rowCount(this, section);
+    const data = align8(section.offset + 4 + count * 8);
+    if (data + count * 32 > section.offset + section.length) throw new Error('Truncated position Greeks');
+    const refs = new Uint32Array(this.buffer, section.offset + 4, count * 2);
+    return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']),
+      positionId: (i) => requiredString(this, refs[i * 2]),
+      units: (i) => requiredString(this, refs[i * 2 + 1]),
+    };
+  }
+
+  /** Optional outcome identity/signing metadata, keyed by current market index. */
+  predictionMarkets() {
+    const section = this.first(SECTION.PREDICTION_MARKETS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    requireEnd(section, align8(section.offset + 4 + count * 32) + count * 8);
+    const market = new Uint32Array(buffer, section.offset + 4, count);
+    const refs = new Uint32Array(buffer, section.offset + 4 + count * 4, count * 6);
+    const flags = new Uint32Array(buffer, section.offset + 4 + count * 28, count);
+    const tickSize = new Float64Array(buffer, align8(section.offset + 4 + count * 32), count);
+    return { count, market, flags, tickSize,
+      conditionId: (i) => requiredString(this, refs[i * 6]),
+      outcome: (i) => requiredString(this, refs[i * 6 + 1]),
+      question: (i) => requiredString(this, refs[i * 6 + 2]),
+      description: (i) => requiredString(this, refs[i * 6 + 3]),
+      endDate: (i) => requiredString(this, refs[i * 6 + 4]),
+      slug: (i) => requiredString(this, refs[i * 6 + 5]),
+    };
+  }
+
+  /** Optional holding settlement flags; an empty table clears previous flags. */
+  predictionHoldings() {
+    const section = this.first(SECTION.PREDICTION_HOLDINGS);
+    if (!section) return undefined;
+    const count = rowCount(this, section);
+    requireEnd(section, section.offset + 4 + count * 8);
+    return { count,
+      market: new Uint32Array(this.buffer, section.offset + 4, count),
+      flags: new Uint32Array(this.buffer, section.offset + 4 + count * 4, count),
+    };
+  }
+
+  /** Tickers replace the earlier table; owned copies survive source transfer. */
+  tickers(owned = false) {
+    const section = this.first(SECTION.TICKERS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    const at = align8(section.offset + 4 + count * 4);
+    const fields = section.revision === 1 ? TICKER_FIELDS : LEGACY_TICKER_FIELDS;
+    const tail = at + count * fields.length * 8;
+    requireEnd(section, tail + (section.revision === 1 ? count * 8 : 0));
+    const market = new Uint32Array(buffer, section.offset + 4, count);
+    const table = { count, market: owned ? market.slice() : market,
+      ...columns(owned ? buffer.slice(at, tail) : buffer, owned ? 0 : at, count, fields) };
+    if (section.revision === 1 || (count > 0 && tail + count * 8 <= section.offset + section.length)) {
+      const refs = new Uint32Array(buffer, tail, count * 2);
+      table.identity = owned ? ownedTickerIdentity(this.strings, refs, count)
+        : (i) => ({ symbol: requiredString(this, refs[i]), id: requiredString(this, refs[count + i]) });
+    }
+    return table;
+  }
+
+  /** Packed `[ticker, mask, ...values]` deltas against the current ticker table. */
+  tickerDeltas() {
+    const section = this.first(SECTION.TICKER_DELTAS);
+    if (!section) return undefined;
+    if (section.length % 8) throw new Error('invalid ticker delta length');
+    const values = new Float64Array(this.buffer, section.offset, section.length / 8);
+    const allowed = (1 << (section.revision === 1 ? TICKER_FIELDS.length : LEGACY_TICKER_FIELDS.length)) - 1;
+    for (let i = 0; i < values.length;) {
+      const row = values[i++], mask = values[i++];
+      if (!Number.isInteger(row) || row < 0 || !Number.isInteger(mask) || mask < 0 || mask > allowed) throw new Error('invalid ticker delta header');
+      let width = 0;
+      for (let bits = mask; bits; bits &= bits - 1) width++;
+      i += width;
+      if (i > values.length) throw new Error('truncated ticker delta');
+    }
+    return values;
+  }
+
+  /** Subscription snapshot or changed rows; ages use the engine clock. */
+  publicMessageHandlerStats() {
+    return this.messageHandlerStats(SECTION.PUBLIC_MESSAGE_HANDLER_STATS);
+  }
+
+  messageHandlerStats(kind = SECTION.MESSAGE_HANDLER_STATS) {
+    const section = this.first(kind);
+    if (!section) return undefined;
+    if (section.length < 8) throw new Error('truncated message handler stats');
+    const count = this.view.getUint32(section.offset, true);
+    const mode = this.view.getUint32(section.offset + 4, true);
+    if (mode > 1) throw new Error('invalid message handler stats mode');
+    if (count > 8192 * 512 || section.length !== 8 + count * 24) throw new Error('invalid message handler stats length');
+    const at = (i) => section.offset + 8 + i * 24;
+    const group = (i) => this.view.getUint32(at(i), true);
+    const flags = (i) => this.view.getUint32(at(i) + 8, true);
+    const ageMs = (i) => this.view.getFloat64(at(i) + 16, true);
+    for (let i = 0; i < count; i++) {
+      requiredString(this, this.view.getUint32(at(i) + 4, true));
+      const age = ageMs(i);
+      if (group(i) > (kind === SECTION.PUBLIC_MESSAGE_HANDLER_STATS ? 2 : 3) || flags(i) > 3 || (!Number.isNaN(age) && (!Number.isFinite(age) || age < 0)) ||
+          ((flags(i) & 2) && (!(flags(i) & 1) || Number.isNaN(age)))) throw new Error('invalid message handler stats row');
+    }
+    return { count, replace: Boolean(mode), group, topic: (i) => requiredString(this, this.view.getUint32(at(i) + 4, true)),
+      subscribed: (i) => Boolean(flags(i) & 1), active: (i) => Boolean(flags(i) & 2), ageMs };
+  }
+
+  /** Source receipt times, independent of price changes: [row, last, mark, index]. */
+  tickerObservations() {
+    const section = this.first(SECTION.TICKER_OBSERVATIONS);
+    if (!section) return undefined;
+    if (section.length % 32) throw new Error('invalid ticker observation length');
+    const values = new Float64Array(this.buffer, section.offset, section.length / 8);
+    for (let i = 0; i < values.length; i += 4) {
+      if (!Number.isInteger(values[i]) || values[i] < 0) throw new Error('invalid ticker observation row');
+      for (let j = 1; j < 4; j++) {
+        if (values[i + j] !== -Infinity && (!Number.isFinite(values[i + j]) || values[i + j] < 0)) throw new Error('invalid ticker observation time');
+      }
+    }
+    return values;
+  }
+
+  /** Full books: `bids`/`asks` are rows of `[price, amount, total]`. */
+  books() {
+    return this.bookSections(SECTION.BOOK, 3);
+  }
+
+  /** Changed `[price, amount]` levels; zero amount deletes a price. */
+  bookDeltas() {
+    return this.bookSections(SECTION.BOOK_DELTA, 2);
+  }
+
+  *bookSections(kind, width) {
+    for (const section of this.sections) {
+      if (section.kind !== kind) continue;
+      if (section.offset % 8 || section.length < 16) throw new Error('invalid book section header');
+      const market = this.view.getUint32(section.offset, true);
+      const bids = this.view.getUint32(section.offset + 4, true);
+      const asks = this.view.getUint32(section.offset + 8, true);
+      if (this.view.getUint32(section.offset + 12, true) !== 0
+        || section.length !== 16 + (bids + asks) * width * 8) throw new Error('invalid book section length');
+      const rows = section.offset + 16;
+      yield {
+        market,
+        bids: new Float64Array(this.buffer, rows, bids * width),
+        asks: new Float64Array(this.buffer, rows + bids * width * 8, asks * width),
+      };
+    }
+  }
+
+  candles() {
+    const section = this.first(SECTION.CANDLES);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    requireEnd(section, align8(section.offset + 4 + count * 8) + count * 48);
+    const market = new Uint32Array(buffer, section.offset + 4, count);
+    const interval = new Uint32Array(buffer, section.offset + 4 + count * 4, count);
+    const rows = new Float64Array(buffer, align8(section.offset + 4 + count * 8), count * 6);
+    return { count, market, interval: (i) => requiredString(this, interval[i]), rows };
+  }
+
+  orders() {
+    const section = this.first(SECTION.ORDERS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    requireEnd(section, align8(section.offset + 4 + count * 20) + count * ORDER_COLUMNS.length * 8);
+    const refs = new Uint32Array(buffer, section.offset + 4, count * 3);
+    const market = new Uint32Array(buffer, section.offset + 4 + count * 12, count);
+    const enums = new Uint32Array(buffer, section.offset + 4 + count * 16, count);
+    const data = align8(section.offset + 4 + count * 20);
+    const native = data + count * ORDER_COLUMNS.length * 8;
+    const revised = section.revision === 1;
+    requireEnd(section, native + (revised ? count * 40 : 0));
+    const brackets = revised ? new Uint32Array(buffer, native + count * 32, count) : undefined;
+    const symbols = revised ? new Uint32Array(buffer, native + count * 36, count) : undefined;
+    const frame = this;
+    return {
+      count,
+      market,
+      enums,
+      ...columns(buffer, data, count, ORDER_COLUMNS),
+      ...(revised && {
+        remainingNotional: new Float64Array(buffer, native + count * 16, count),
+        conditionalOrderPrice: new Float64Array(buffer, native + count * 24, count),
+        tpTriggerType: (i) =>
+          TRIGGER_TYPE[(brackets[i] >>> ORDER_TRIGGER_WORD.TP_SHIFT) & ORDER_TRIGGER_WORD.TRIGGER_MASK],
+        slTriggerType: (i) =>
+          TRIGGER_TYPE[(brackets[i] >>> ORDER_TRIGGER_WORD.SL_SHIFT) & ORDER_TRIGGER_WORD.TRIGGER_MASK],
+        symbol: (i) => requiredString(frame, symbols[i]),
+      }),
+      ...(count && native + count * 8 <= section.offset + section.length
+        ? { remainingNative: new Float64Array(buffer, native, count) }
+        : {}),
+      ...(count && native + count * 16 <= section.offset + section.length
+        ? { filledInPlacementUnits: new Float64Array(buffer, native + count * 8, count) }
+        : {}),
+      id: (i) => requiredString(frame, refs[i * 3]),
+      clientOrderId: (i) => frame.string(refs[i * 3 + 1]),
+      parentId: (i) => frame.string(refs[i * 3 + 2]),
+    };
+  }
+
+  positions() {
+    const section = this.first(SECTION.POSITIONS);
+    if (!section) return undefined;
+    if (section.revision !== 2) throw new Error('unsupported POSITIONS revision; expected 2');
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    const data = align8(section.offset + 4 + count * 8);
+    const idsAt = data + count * 8 * POSITION_COLUMNS.length;
+    requireEnd(section, idsAt + count * 8);
+    const market = new Uint32Array(buffer, section.offset + 4, count);
+    const enums = new Uint32Array(buffer, section.offset + 4 + count * 4, count);
+    const ids = new Uint32Array(buffer, idsAt, count);
+    const symbols = new Uint32Array(buffer, idsAt + count * 4, count);
+    const values = columns(buffer, data, count, POSITION_COLUMNS);
+    // NaN is the packed encoding for a nullable/optional number. Display policy
+    // (finite/positive/zero) belongs to the native producer, not this decoder.
+    const optional = key => Array.from(values[key], value => {
+      if (Number.isNaN(value)) return undefined;
+      if (!Number.isFinite(value)) throw new Error(`invalid Position ${key}`);
+      return value;
+    });
+    const native = (key, bit) => Array.from(values[key], (value, i) => {
+      if (!(enums[i] & (1 << bit))) return undefined;
+      if (!Number.isFinite(value)) throw new Error(`invalid Position ${key}`);
+      return value;
+    });
+    for (const key of ['leverage', 'unrealizedPnl']) {
+      if (values[key].some(value => !Number.isFinite(value))) throw new Error(`invalid Position ${key}`);
+    }
+    const liquidationPrice = Array.from(values.liquidationPrice, value => {
+      if (Number.isNaN(value)) return null;
+      if (!Number.isFinite(value) || value <= 0) throw new Error('invalid Position liquidationPrice');
+      return value;
+    });
+    return { count, market, enums, ...values,
+      liquidationPrice,
+      realizedPnl: optional('realizedPnl'), marginSize: optional('marginSize'),
+      lastUpdate: optional('lastUpdate'), contractsNative: native('contractsNative', 24),
+      unrealizedPnlNative: native('unrealizedPnlNative', 25),
+      symbol: i => requiredString(this, symbols[i]),
+      id: i => requiredString(this, ids[i]) };
+  }
+
+  balance() {
+    const section = this.first(SECTION.BALANCE);
+    if (!section) return undefined;
+    requireEnd(section, section.offset + 32);
+    const [used, free, total, upnl] = new Float64Array(this.buffer, section.offset, 4);
+    if (section.length <= 32) return { used, free, total, upnl };
+    requireEnd(section, section.offset + 36);
+    const count = new Uint32Array(this.buffer, section.offset + 32, 1)[0];
+    requireEnd(section, align8(section.offset + 36 + count * 4) + count * 16);
+    const refs = new Uint32Array(this.buffer, section.offset + 36, count);
+    const at = align8(section.offset + 36 + count * 4);
+    const amounts = new Float64Array(this.buffer, at, count);
+    const notionals = new Float64Array(this.buffer, at + count * 8, count);
+    const coins = {};
+    for (let i = 0; i < count; i++) {
+      const base = requiredString(this, refs[i]);
+      Object.defineProperty(coins, base, { value: { base, amount: amounts[i], notional: notionals[i] }, enumerable: true, configurable: true });
+    }
+    const tail = at + count * 16;
+    if (tail >= section.offset + section.length) return { used, free, total, upnl, coins };
+    requireEnd(section, tail + 8);
+    const n = new Uint32Array(this.buffer, tail, 1)[0];
+    requireEnd(section, align8(tail + 8 + n * 4) + n * 32);
+    const flags = new Uint32Array(this.buffer, tail + 4, 1)[0];
+    const names = new Uint32Array(this.buffer, tail + 8, n);
+    const data = align8(tail + 8 + n * 4);
+    const totals = new Float64Array(this.buffer, data, n);
+    const available = new Float64Array(this.buffer, data + n * 8, n);
+    const held = new Float64Array(this.buffer, data + n * 16, n);
+    const unrealized = new Float64Array(this.buffer, data + n * 24, n);
+    const currencies = {};
+    for (let i = 0; i < n; i++) {
+      Object.defineProperty(currencies, requiredString(this, names[i]), {
+        value: { total: totals[i], free: available[i], used: held[i], upnl: unrealized[i] },
+        enumerable: true, configurable: true,
+      });
+    }
+    return { used, free, total, upnl, ...(flags & 1 ? {} : { coins }), currencies };
+  }
+
+  /** The venue's capability record; snapshot frames only. */
+  capabilities() {
+    const section = this.first(SECTION.CAPABILITIES);
+    if (!section) return undefined;
+    requireEnd(section, section.offset + 8);
+    const [flags, enums] = new Uint32Array(this.buffer, section.offset, 2);
+    const record = {};
+    CAPABILITY_FLAGS.forEach((name, bit) => {
+      if (name !== null) record[name] = ((flags >>> bit) & 1) === 1;
+    });
+    CAPABILITY_ENUMS.forEach(([name, values], field) => {
+      const value = values[(enums >>> (field * 4)) & 0xf];
+      if (value === undefined) throw new Error(`unknown capability ${name}`);
+      record[name] = value;
+    });
+    return record;
+  }
+
+  status() {
+    const section = this.first(SECTION.STATUS);
+    if (!section) return undefined;
+    requireEnd(section, section.offset + 16);
+    const [loaded, flags] = new Uint32Array(this.buffer, section.offset, 2);
+    const latency = new Float64Array(this.buffer, section.offset + 8, 1)[0];
+    return {
+      loaded, hedged: (flags & STATUS_FLAG.HEDGED) !== 0,
+      latency: (flags & STATUS_FLAG.LATENCY_MEASURED) !== 0 || latency > 0 ? latency : null,
+    };
+  }
+
+  /** Per-market account settings, replacing any earlier table. */
+  settings() {
+    const section = this.first(SECTION.SETTINGS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    requireEnd(section, align8(section.offset + 4 + count * 8) + count * (section.revision === 1 ? 28 : 8));
+    const market = new Uint32Array(buffer, section.offset + 4, count);
+    const margin = new Uint32Array(buffer, section.offset + 4 + count * 4, count);
+    const data = align8(section.offset + 4 + count * 8);
+    const leverage = new Float64Array(buffer, data, count);
+    const end = section.offset + section.length;
+    const buyLeverage = data + count * 16 <= end ? new Float64Array(buffer, data + count * 8, count) : leverage;
+    const sellLeverage = data + count * 24 <= end ? new Float64Array(buffer, data + count * 16, count) : leverage;
+    const symbols = section.revision === 1 ? new Uint32Array(buffer, data + count * 24, count) : undefined;
+    return { count, market, leverage, buyLeverage, sellLeverage,
+      ...(symbols && { symbol: (i) => requiredString(this, symbols[i]) }),
+      marginType: (i) => MARGIN_TYPE[margin[i]] };
+  }
+
+  fills() {
+    const section = this.first(SECTION.FILLS);
+    if (!section) return undefined;
+    const { buffer } = this;
+    const count = rowCount(this, section);
+    const data = align8(section.offset + 4 + count * 12);
+    const numericEnd = data + count * 16;
+    // Revision 1 has optional financial tails; revision 2 explicitly adds
+    // execution refs and always carries the aligned financial columns.
+    const baselineEnd = numericEnd + (section.revision >= 1 ? count * 4 : 0);
+    requireEnd(section, baselineEnd);
+    const end = section.offset + section.length;
+    const idsEnd = baselineEnd + (section.revision === 2 ? count * 4 : 0);
+    const financialAt = align8(idsEnd);
+    const financials = section.revision === 2 || (end !== baselineEnd && end !== financialAt);
+    if (financials && end !== financialAt + count * 16) throw new Error('invalid fill section length');
+    const orderId = new Uint32Array(buffer, section.offset + 4, count);
+    const market = new Uint32Array(buffer, section.offset + 4 + count * 4, count);
+    const side = new Uint32Array(buffer, section.offset + 4 + count * 8, count);
+    const rows = new Float64Array(buffer, data, count * 2);
+    const symbols = section.revision >= 1 ? new Uint32Array(buffer, numericEnd, count) : undefined;
+    const ids = section.revision === 2 ? new Uint32Array(buffer, baselineEnd, count) : undefined;
+    return { count, market, side, rows,
+      ...(symbols && { symbol: (i) => requiredString(this, symbols[i]) }),
+      orderId: (i) => requiredString(this, orderId[i]),
+      ...(ids && { fillId: (i) => this.string(ids[i]) }),
+      ...(financials ? {
+        realizedPnl: new Float64Array(buffer, financialAt, count),
+        fee: new Float64Array(buffer, financialAt + count * 8, count),
+      } : {}),
+    };
+  }
+}
+
+/**
+ * Owned ticker columns and identities survive transferring source frames.
+ * Read `state.columns.last[i]` for ticker row i.
+ */
+export class TickerState {
+  constructor() {
+    this.count = 0;
+    this.market = new Uint32Array(0);
+    this.columns = {};
+    this.identity = undefined;
+  }
+
+  apply(frame) {
+    const table = frame.tickers(true);
+    if (table) {
+      this.count = table.count;
+      this.market = table.market;
+      this.identity = table.identity;
+      for (const field of TICKER_FIELDS) {
+        if (table[field]) this.columns[field] = table[field];
+        else delete this.columns[field];
+      }
+    }
+    const deltas = frame.tickerDeltas();
+    if (!deltas) return;
+    for (let i = 0; i < deltas.length; ) {
+      const row = deltas[i];
+      const mask = deltas[i + 1];
+      if (row >= this.count) throw new Error('ticker delta has no baseline row');
+      i += 2;
+      for (let bits = mask; bits; bits &= bits - 1) {
+        const name = TICKER_FIELDS[31 - Math.clz32(bits & -bits)];
+        this.columns[name] ??= new Float64Array(this.count).fill(NaN);
+        this.columns[name][row] = deltas[i++];
+      }
+    }
+  }
+}

@@ -4100,6 +4100,7 @@ name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
  "safe-cex-position-math",
+ "safe-cex-scxf-native",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4226,6 +4227,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-scxf-native"
+version = "0.1.0"
+
+[[package]]
 name = "safe-cex-store-frames"
 version = "0.1.0"
 dependencies = [
@@ -4274,6 +4279,7 @@ dependencies = [
 name = "safe-cex-venue-asterdex"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venue-binance",

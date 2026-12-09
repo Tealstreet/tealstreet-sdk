@@ -166,6 +166,13 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
+    #[cfg(feature = "algos")]
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum;
     fn apply_public_feed(
         &mut self,
         now: f64,
@@ -338,6 +345,14 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
+    }
+    #[cfg(feature = "algos")]
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        Engine::order_minimum(self, market, kind)
     }
     fn apply_public_feed(
         &mut self,
@@ -599,6 +614,14 @@ fn encode(actions: &[Action]) -> String {
             Action::Http(request) => ActionOut::Http {
                 packet: HttpPacket::from(request),
             },
+            Action::BoundedHttp {
+                request,
+                deadline_ms,
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },
@@ -1647,6 +1670,12 @@ impl WasmEngine {
         Ok(self.flush())
     }
 
+    #[wasm_bindgen(js_name = reconnectRoutes)]
+    pub fn reconnect_routes(&mut self, now: f64) -> String {
+        self.inner.handle(now, Event::ReconnectRoutes);
+        self.flush()
+    }
+
     #[wasm_bindgen(js_name = httpFailed)]
     pub fn http_failed(
         &mut self,
@@ -1808,7 +1837,7 @@ impl WasmEngine {
             .frame(now, market_only)
             .unwrap_or_else(|| safe_cex_store_frames::empty(now));
         let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
-        self.algos.frame(self.inner.store(), fills);
+        self.algos.frame(&*self.inner, fills);
         let frame = if market_only {
             frame
         } else {
@@ -2962,6 +2991,14 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            #[cfg(feature = "algos")]
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
             fn apply_public_feed(
                 &mut self,
                 now: f64,
@@ -3108,6 +3145,25 @@ mod tests {
     }
 
     #[test]
+    fn typed_refusal_causes_cross_the_wasm_command_boundary() {
+        for cause in [
+            safe_cex_engine::ErrorCause::ReduceOnlyNoPosition,
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ] {
+            let encoded = encode(&[Action::Notice(Notice::CommandFailed {
+                command: 1,
+                error: safe_cex_engine::VenueError::new("native words").cause_code(cause),
+            })]);
+            let rows: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(rows[0]["error"], "native words");
+            assert_eq!(
+                rows[0]["detail"]["causeCode"],
+                cause.order_refusal_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn structured_failures_keep_the_legacy_error_text_beside_their_detail() {
         let ids = ["a".to_owned()];
         let actions = [
@@ -3184,6 +3240,14 @@ mod tests {
         fn prepare_dispatch(&mut self, _: f64) {}
         fn capabilities(&self) -> safe_cex_engine::Capabilities {
             safe_cex_engine::Capabilities::BASE
+        }
+        #[cfg(feature = "algos")]
+        fn order_minimum(
+            &self,
+            market: &safe_cex_engine::model::Market,
+            _: safe_cex_engine::model::OrderType,
+        ) -> safe_cex_engine::order_minimum::OrderMinimum {
+            safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
 
         fn apply_public_feed(
@@ -3268,6 +3332,14 @@ mod tests {
             fn prepare_dispatch(&mut self, _: f64) {}
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
+            }
+            #[cfg(feature = "algos")]
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
             }
             fn apply_public_feed(
                 &mut self,

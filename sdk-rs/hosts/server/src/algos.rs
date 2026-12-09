@@ -18,6 +18,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// What a session asks of an account's algos.
 pub enum AlgoInput {
+    /// Observe current job membership without joining, restoring or retaining the account.
+    ActivitySnapshot {
+        reply: oneshot::Sender<Option<crate::live_algos::Rows>>,
+    },
     Op {
         op: String,
         data: String,
@@ -154,6 +158,7 @@ type NukeReadPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// The chases and TWAPs running on one account, readable off its engine thread.
 pub struct Running {
+    pub(crate) algo_snapshots: Mutex<crate::live_algo::Activities>,
     chases: AtomicUsize,
     twaps: AtomicUsize,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
@@ -174,6 +179,7 @@ pub struct Running {
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
         Self {
+            algo_snapshots: Mutex::default(),
             chases: AtomicUsize::new(0),
             twaps: AtomicUsize::new(0),
             ended,
@@ -967,6 +973,11 @@ impl AccountPort for Port {
         })
     }
     fn emit(&self, op: &str, data: String) {
+        self.running
+            .algo_snapshots
+            .lock()
+            .unwrap()
+            .observe(op, &data);
         if let Some(tap) = &self.tap {
             tap.observe(op, &data);
         }
@@ -1264,6 +1275,12 @@ impl Port {
     }
 
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
+        // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
+        self.running
+            .algo_snapshots
+            .lock()
+            .unwrap()
+            .note_fills(&fills);
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
@@ -1667,7 +1684,32 @@ pub(crate) async fn run_with_identity(
         });
     }
     // The account actor emits native algo sections on the same ordered frame stream.
+    let published_activities = RefCell::new(std::collections::HashMap::<String, Value>::new());
     let publish = || {
+        // Listing TWAPs can emit (an owner change stops them), and every emit takes this lock.
+        let chasers = serde_json::json!(book.live_activity_rows());
+        let twaps = serde_json::json!(twap.active_twaps(&name));
+        let rows = running.algo_snapshots.lock().unwrap().update(
+            chasers,
+            twaps,
+            &port.store.borrow().orders,
+        );
+        let mut published = published_activities.borrow_mut();
+        published.retain(|id, _| {
+            rows.iter()
+                .any(|row| row["jobId"].as_str() == Some(id.as_str()))
+        });
+        for row in rows {
+            let id = row["jobId"].as_str().unwrap_or_default().to_owned();
+            let mut fields = row.clone();
+            if let Some(object) = fields.as_object_mut() {
+                object.remove("updatedAt");
+            }
+            if published.get(&id) != Some(&fields) {
+                published.insert(id, fields);
+                (port.broadcast)(Some(algo_msg(&name, "algo:activity", row.to_string())));
+            }
+        }
         handle.store_algos(&book.active_chasers(), &twap.active_twaps(&name));
     };
     let capabilities = handle.capabilities();
@@ -1701,7 +1743,7 @@ pub(crate) async fn run_with_identity(
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
-                    && let Some(snapshot) = handle.read(projection::project).await
+                    && let Some(snapshot) = handle.read_with_minimum(projection::project).await
                 {
                     let live_fills = live_fills(&tap, &batch);
                     let change = port.apply(snapshot, batch.fills, batch.rejoined);
@@ -1713,8 +1755,23 @@ pub(crate) async fn run_with_identity(
                 }
             }
             input = inbox.recv() => match input {
+                Some(AlgoInput::ActivitySnapshot { reply }) => {
+                    if reply.is_closed() { continue; }
+                    let answer = if running.io_allowed() {
+                        let chasers = serde_json::json!(book.live_activity_rows());
+                        let twaps = serde_json::json!(twap.active_twaps(&name));
+                        let store = port.store.borrow();
+                        running.algo_snapshots.lock().ok().and_then(|mut activities| {
+                            activities.update(chasers, twaps, &store.orders);
+                            crate::live_algos::rows(&activities, &store)
+                        })
+                    } else { None };
+                    let _ = reply.send(answer);
+                }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
+                    // The fence settles nothing: every live row's outcome is unknown from here.
+                    running.algo_snapshots.lock().unwrap().invalidate();
                     // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
                     let had_algos = !book.active_chasers().is_empty() || !twap.active_twaps(&name).is_empty();
                     for row in twap.active_twaps(&name) {
@@ -1768,7 +1825,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The page acted on frames this store may not have read yet (a chase
                     // started right after load found no market): read the engine first.
-                    if let Some(snapshot) = handle.read(projection::project).await {
+                    if let Some(snapshot) = handle.read_with_minimum(projection::project).await {
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
@@ -1908,7 +1965,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = handle.read(projection::project).await.map(|snapshot| {
+                    let seen = handle.read_with_minimum(projection::project).await.map(|snapshot| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
@@ -2024,6 +2081,10 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
+                    let execs = running.algo_snapshots.lock().unwrap().active_execs();
+                    for row in execs {
+                        outbox(algo_msg(&name, "algo:activity", row.to_string()));
+                    }
                     // What it stopped for while the browser was gone, to the socket that joined.
                     for frame in port.replay_for_join(socket, device, replaces, &outbox, delivery) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
@@ -2039,6 +2100,8 @@ pub(crate) async fn run_with_identity(
     if let Some(tap) = &tap {
         tap.end();
     }
+    // Completions emitted while settling below still refine these rows; progress cannot revive them.
+    running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
     let (disposing, reason, stopped, server_stopped) = match ended {
         Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
@@ -2107,7 +2170,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read(projection::project).await
+                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
                     {
                         let live_fills = live_fills(&tap, &batch);
                         let change = port.apply(snapshot, batch.fills, batch.rejoined);

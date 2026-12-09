@@ -25,9 +25,6 @@ fn only_reconcile_pending(h: &Harness) {
         ["https://openapi.blofin.com/api/v1/trade/orders-pending?limit=100"]
     );
 }
-/// An entry carrying an attached take profit: its edits still cancel and re-place,
-/// where a plain limit is amended in place.
-const ATTACHED_TP: &str = r#","tpTriggerPrice":"65000","tpOrderPrice":"-1""#;
 
 fn seed_order(h: &mut Harness, id: &str, extra: &str) {
     h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"{extra}}}]}}"#));
@@ -488,15 +485,20 @@ fn assert_dispatched_ambiguity_for<'a>(
         for &operation in operations {
             let mut h = Harness::new();
             h.open_private();
+            // A plain limit's edits are native, so "amend" and "amend-replacement" cancel
+            // and re-place a partly filled entry for its take-profit edit.
             if matches!(
                 operation,
-                "protective-replacement" | "protective-put-back" | "attached-amend"
+                "amend"
+                    | "amend-replacement"
+                    | "protective-replacement"
+                    | "protective-put-back"
+                    | "attached-amend"
             ) {
                 seed_attached_entry(&mut h, if operation != "attached-amend" { 4 } else { 0 });
             } else {
                 h.seed();
-                let amend = matches!(operation, "amend" | "amend-replacement");
-                seed_order(&mut h, "12", if amend { ATTACHED_TP } else { "" });
+                seed_order(&mut h, "12", "");
             }
             let sibling = if operation.starts_with("combined-") {
                 r#","slTriggerPrice":"55000","slOrderPrice":"-1""#
@@ -541,7 +543,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                     Command::AmendOrder {
                         command: 7,
                         id: match operation {
-                            "amend" | "amend-replacement" => "12".into(),
+                            "amend" | "amend-replacement" => "12__take_profit".into(),
                             "protective-replacement" | "protective-put-back" | "attached-amend" => {
                                 "12__stop_loss".into()
                             }
@@ -648,12 +650,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                     .unwrap();
                 h.handle(at, Event::TimerFired { timer });
                 h.collect();
-                let filled = if operation != "amend-replacement" {
-                    4
-                } else {
-                    0
-                };
-                h.reply("order-detail", &format!(r#"{{"code":"0","data":{{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"{filled}"}}}}"#));
+                h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"4"}}"#);
                 request = h.take("batch-orders");
                 if operation == "protective-put-back" {
                     h.respond(
@@ -758,6 +755,15 @@ fn assert_dispatched_ambiguity_for<'a>(
                 "{operation} {failure:?}: {error:?}"
             );
             assert!(!error.message.contains("has no stop"), "{error:?}");
+            let unknown_events = h
+                .actions
+                .iter()
+                .filter(|action| {
+                    matches!(action, Action::Notice(Notice::Event(event))
+                        if event.code == "order.outcome_unknown")
+                })
+                .count();
+            assert_eq!(unknown_events, 1, "exactly once: {operation} {failure:?}");
             for action in &h.actions {
                 if let Action::Notice(Notice::CommandError {
                     command: 7,
@@ -934,18 +940,8 @@ fn already_gone_cancel_only_removes_correlated_identity() {
 fn rejected_cancel_prevents_amend_replacement() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
-    h.handle(
-        1.0,
-        Event::Command(Command::AmendOrder {
-            command: 7,
-            id: "12".into(),
-            price: Some(61000.0),
-            amount: None,
-        }),
-    );
-    h.collect();
+    seed_replaceable(&mut h);
+    amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"12","code":"500","msg":"denied"}]}"#,
@@ -1061,42 +1057,27 @@ fn conditional_amend_preserves_nested_protection_and_native_execution_provenance
     h.respond(r, r#"{"code":"0","data":{"algoId":"88","code":"0"}}"#);
     assert!(!done(&h));
 }
+/// A limit resize is a native edit (Sentry ECJ): a refusal leaves the order as it
+/// was, never cancelled and gone.
 #[test]
-fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
+fn a_limit_resize_the_venue_refuses_leaves_the_order() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
+    seed_order(&mut h, "12", "");
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
             command: 7,
             id: "12".into(),
             price: Some(61000.0),
-            amount: None,
+            amount: Some(12.0),
         }),
     );
     h.collect();
+    assert!(!h.pending.iter().any(|r| r.url.contains("cancel")));
     h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
-    );
-    let timer = h
-        .actions
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
-            _ => None,
-        })
-        .unwrap();
-    let at = h.now + 350.0;
-    h.handle(at, Event::TimerFired { timer });
-    h.collect();
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
-    let r = h.take("batch-orders");
-    h.respond(
-        r,
+        "amend-order",
         r#"{"code":"102014","msg":"replacement refused","data":null}"#,
     );
     let error = h
@@ -1108,12 +1089,14 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         })
         .expect("a failure");
     assert!(
-        error.message.contains("BTC")
-            && error
-                .message
-                .contains("order was cancelled and its replacement was declined"),
+        !error.message.contains("its replacement was declined"),
         "{}",
         error.message
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("batch-orders")));
+    assert_eq!(
+        h.e.store().order("12").map(|o| o.status),
+        Some(safe_cex_engine::model::OrderStatus::Open)
     );
 }
 
@@ -1355,38 +1338,18 @@ fn normal_amend_preserves_brackets_before_fallback_children_exist() {
             command: 7,
             id: "12".into(),
             price: Some(61000.0),
-            amount: None,
+            amount: Some(12.0),
         }),
     );
     h.collect();
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
-    );
-    let timer = h
-        .actions
-        .iter()
-        .rev()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, at_ms } = a
-                && *at_ms == h.now + 350.0
-            {
-                Some(*timer)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    let at = h.now + 350.0;
-    h.handle(at, Event::TimerFired { timer });
-    h.collect();
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
-    let r = h.take("batch-orders");
+    // A move and resize is one native edit: omitted TP/SL fields stay as they are.
+    let r = h.take("amend-order");
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    assert_eq!(p[0]["tpTriggerPrice"], "65000");
-    assert_eq!(p[0]["tpOrderPrice"], "64900");
-    assert_eq!(p[0]["attachAlgoOrders"][0]["tpTriggerPriceType"], "index");
-    assert_eq!(p[0]["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+    assert_eq!(
+        p,
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000","newSize":"12"})
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("cancel")));
 }
 #[test]
 fn margin_default_change_preserves_live_position_margin() {
@@ -1592,29 +1555,38 @@ fn terminal_rows_cannot_be_amended_or_resurrect_protection() {
     assert!(h.pending.is_empty());
 }
 
+/// Entry 12, 4/10 filled with TP 65000 and SL 55000: a plain limit's edits are
+/// native, but its take-profit edit cancels, reads back and re-places the entry.
+fn seed_replaceable(h: &mut Harness) {
+    seed_attached_entry(h, 4);
+    fresh_prices(h);
+}
 fn amend_normal(h: &mut Harness) {
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
             command: 7,
-            id: "12".into(),
-            price: Some(61000.0),
+            id: "12__take_profit".into(),
+            price: Some(66000.0),
             amount: None,
         }),
     );
     h.collect();
 }
 fn resume_cancel(h: &mut Harness) {
+    resume_after(h, 350.0);
+}
+fn resume_after(h: &mut Harness, pause: f64) {
     let timer = h
         .actions
         .iter()
         .rev()
         .find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + pause => Some(*timer),
             _ => None,
         })
         .unwrap();
-    let at = h.now + 350.0;
+    let at = h.now + pause;
     h.handle(at, Event::TimerFired { timer });
     h.collect();
 }
@@ -1622,17 +1594,46 @@ fn resume_cancel(h: &mut Harness) {
 fn already_gone_amend_aborts_without_a_replacement() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
+    seed_replaceable(&mut h);
     amend_normal(&mut h);
     h.reply("cancel-batch-orders", r#"{"code":"0","data":[{"orderId":"12","code":"1000","msg":"filled, triggered, canceled or does not exist"}]}"#);
     assert!(done(&h));
     only_reconcile_pending(&h);
 }
 #[test]
+fn already_gone_amend_reports_one_unknown_event() {
+    for (code, gone) in [("1000", true), ("102068", true), ("102014", false)] {
+        let mut h = Harness::new();
+        h.open_private();
+        seed_replaceable(&mut h);
+        amend_normal(&mut h);
+        h.reply(
+            "cancel-batch-orders",
+            &format!(
+                r#"{{"code":"0","data":[{{"orderId":"12","code":"{code}","msg":"filled, triggered, canceled or does not exist"}}]}}"#
+            ),
+        );
+        let failed = h.actions.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error),
+            _ => None,
+        });
+        let unknown =
+            failed.is_some_and(|error| error.outcome == Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(unknown, gone, "{code}: {failed:?}");
+        let events = h
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(a, Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown")
+            })
+            .count();
+        assert_eq!(events, usize::from(unknown), "{code}");
+    }
+}
+#[test]
 fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
     for detail in [
-        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"1"}}"#,
+        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"5"}}"#,
         r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"filled","filledSize":"10"}}"#,
         r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"other","state":"canceled","filledSize":"0"}}"#,
         r#"{"code":"0","data":{"instId":"ETH-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#,
@@ -1644,8 +1645,7 @@ fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
     ] {
         let mut h = Harness::new();
         h.open_private();
-        h.seed();
-        seed_order(&mut h, "12", ATTACHED_TP);
+        seed_replaceable(&mut h);
         amend_normal(&mut h);
         h.reply(
             "cancel-batch-orders",
@@ -1667,6 +1667,14 @@ fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
                 .any(|(name, _)| *name == "ACCESS-SIGN")
         );
         h.respond(request, detail);
+        // A detail that may predate the cancel is read twice more before the edit fails.
+        for _ in 0..2 {
+            if done(&h) {
+                break;
+            }
+            resume_after(&mut h, 500.0);
+            h.reply("order-detail", detail);
+        }
         assert!(done(&h), "accepted {detail}");
         assert!(h.pending.is_empty());
     }
@@ -1675,12 +1683,7 @@ fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
 fn stable_final_cancel_detail_allows_only_the_remaining_replacement() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(
-        &mut h,
-        "12",
-        r#", "filledSize":"4","tpTriggerPrice":"65000","tpOrderPrice":"-1""#,
-    );
+    seed_replaceable(&mut h);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1690,6 +1693,7 @@ fn stable_final_cancel_detail_allows_only_the_remaining_replacement() {
     h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"4"}}"#);
     let r = h.take("batch-orders");
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+    // The 4 filled stay filled: the 6 left are placed again.
     assert_eq!(p[0]["size"], "6");
     h.respond(r, r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#);
     assert!(!done(&h));
@@ -1698,8 +1702,7 @@ fn stable_final_cancel_detail_allows_only_the_remaining_replacement() {
 fn filled_stream_during_cancel_pause_aborts_before_the_detail_or_replacement() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
+    seed_replaceable(&mut h);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1714,8 +1717,7 @@ fn filled_stream_during_cancel_pause_aborts_before_the_detail_or_replacement() {
 fn failed_final_detail_read_is_not_retried_and_never_places() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
+    seed_replaceable(&mut h);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1836,16 +1838,15 @@ fn normal_batches_partition_instrument_and_margin_without_reordering_ids() {
 fn fill_arriving_during_final_detail_read_blocks_a_stale_detail_replacement() {
     let mut h = Harness::new();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", ATTACHED_TP);
+    seed_replaceable(&mut h);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
     );
     resume_cancel(&mut h);
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","filledSize":"2","averagePrice":"60000","state":"partially_filled"}]}"#);
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","filledSize":"6","averagePrice":"60000","state":"partially_filled"}]}"#);
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"4"}}"#);
     assert!(done(&h));
     assert!(h.pending.is_empty());
 }
@@ -2098,7 +2099,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
+                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
                         && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
             )),
             "missing cancellation error: {actions:?}"
@@ -2181,7 +2182,7 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
         assert!(h.actions.iter().any(|action| matches!(
             action,
             Action::Notice(Notice::CommandFailed { command: 991, error })
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
         )));
         h.handle(
             3.,
@@ -2556,15 +2557,11 @@ fn a_size_amend_of_a_partly_filled_order_treats_the_size_as_the_new_total() {
         }),
     );
     h.collect();
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
-    );
-    resume_cancel(&mut h);
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"4"}}"#);
-    let r = h.take("batch-orders");
+    // amend-order's newSize is the new total, fills included.
+    let r = h.take("amend-order");
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    assert_eq!(p[0]["size"], "5");
+    assert_eq!(p["newSize"], "9");
+    assert!(!h.pending.iter().any(|r| r.url.contains("cancel")));
 }
 
 // deaws2's live body.

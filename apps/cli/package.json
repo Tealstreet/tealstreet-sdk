@@ -1,6 +1,6 @@
 {
   "name": "@tealstreet/cli",
-  "version": "0.10.27",
+  "version": "0.10.28",
   "description": "Tealstreet CLI - Trade crypto from your terminal",
   "main": "bin/tealstreet.cjs",
   "type": "module",
@@ -67,6 +67,7 @@
     "typescript": "^6.0.3",
     "vite-tsconfig-paths": "^5.1.4",
     "vitest": "^5.0.2",
+    "wrap-ansi": "^10.0.2",
     "ws": "^8.21.3"
   },
   "license": "MIT"

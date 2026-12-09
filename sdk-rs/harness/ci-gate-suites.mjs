@@ -68,6 +68,7 @@ const suiteCases = (suite) => {
     cases.push(publicCase('okx', 'BTCUSD,ETHUSD', 'okx-inverse'),
       publicCase('okxeu', xperpBooks, 'okxeu-xperp'), publicCase('okxeu', xperpBooks));
     cases.push(...['okx', 'okxeu', 'okxdemo', 'okxeudemo'].map((venue) => privateCase(venue)));
+    cases.push(privateCase('okx', 'okx-legs'));
   } else if (suite === 'orderly') {
     for (const venue of ['orderly', 'kodiakfi', 'woofi', 'mode', 'what']) {
       cases.push(privateCase(venue), privateCase(venue, `${venue}-testnet`));

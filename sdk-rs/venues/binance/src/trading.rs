@@ -7,6 +7,7 @@ use crate::sign::Query;
 use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
+use safe_cex_engine::bracket_link::{self, Layout, Note};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -24,12 +25,13 @@ use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, Store, TimerId,
+    VenueError, num,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 const BROKER_PREFIX: &str = "x-s3vFFRQp";
@@ -42,10 +44,20 @@ const INVALID_ORDER_STATUS: i64 = -4000;
 const PENDING_MODIFICATION: i64 = -5043;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// USD-M and COIN-M client IDs run to 36 characters, PM's to 32; a bracket link
+/// uses all of them (TEAL-19). Plain generated IDs are at most 31, so never carry it.
+const LINK: Layout = Layout { len: 36 };
+const PM_LINK: Layout = Layout { len: 32 };
+/// Each write leg takes at most two 20 s attempts (one re-signed resend).
+const WRITE_BOUND_MS: f64 = 40_000.0;
+/// Binance refuses a request stamped more than 1 s ahead of its clock, so an
+/// accepted read's reader is at most that far ahead; the rest is margin.
+const CLOCK_TOLERANCE_MS: f64 = 5_000.0;
 /// PM applies an acknowledged algo cancel about 1.1 s later (seen live, TEAL-187),
 /// so a still-NEW read-back is read again this often, at most this many times.
 const PM_SETTLE_MS: f64 = 500.0;
 const PM_SETTLE_READS: u8 = 8;
+const TOO_MANY_BRACKETS: &str = "Too many orders with a stop-loss or take-profit in one placement on Binance. Place them in smaller groups.";
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if error.outcome == Some(Outcome::Unknown)
@@ -58,6 +70,15 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
         format!("{}. {UNKNOWN_TEXT}", error.message)
     } else {
         error.message.clone()
+    }
+}
+
+/// A user's own algo order, named in a cascade's failure.
+fn order_name(kind: OrderType) -> &'static str {
+    match kind {
+        OrderType::StopLoss => "stop-loss",
+        OrderType::TakeProfit => "take-profit",
+        _ => "order",
     }
 }
 
@@ -87,6 +108,13 @@ pub struct Request {
     context: Context,
     call: Call,
     resend: Resend,
+    pub(super) telemetry_request: Option<RequestId>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeUnknown {
+    request_id: RequestId,
+    status: u16,
 }
 
 /// What a signature-rejected write needs to be re-signed and sent once more.
@@ -123,6 +151,12 @@ enum Call {
     },
     /// Spot's PERCENT_PRICE reference, read unsigned before an amend's cancel.
     BandReference(BandCheck),
+    /// The live best bid and ask, read unsigned before a post-only modify.
+    BookQuote(QuoteCheck),
+    /// A cancelled linked entry's own row: its fill and creation time (TEAL-19).
+    CascadeEntry(usize),
+    /// One possible leg of that entry, read by its linked client algo ID.
+    CascadeLeg(usize, OrderType),
     /// USD-M/COIN-M `PUT order`: a refusal leaves the original order resting.
     Modify {
         target: CancelTarget,
@@ -189,6 +223,21 @@ struct Planned {
     roles: Vec<Option<LegRole>>,
 }
 
+#[derive(Clone)]
+struct ModifyIntent {
+    target: CancelTarget,
+    post_only: bool,
+    price: f64,
+    quantity: f64,
+    epoch: u64,
+}
+
+pub struct ModifyRead {
+    command: CommandId,
+    intent: ModifyIntent,
+    orders_revision: u64,
+}
+
 #[derive(Default)]
 struct Job {
     context: Option<Context>,
@@ -202,7 +251,7 @@ struct Job {
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
-    modifying: Option<String>,
+    modifying: Option<ModifyIntent>,
     /// An amend's cancel landed and this stop's replacement is next: any refusal
     /// now leaves the position without it.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -213,8 +262,518 @@ struct Job {
     /// Putting it back is under way; the replacement's refusal.
     restoring: Option<String>,
     report: Option<PlacementReport>,
-    /// A PM algo cancel is still settling: the next step waits for this timer.
+    /// Linked unfilled entries whose legs follow their cancellation (TEAL-19).
+    cascade: Vec<Cascade>,
+    /// A cascaded leg cancel's name, by algo id; also the user's own algo cancels
+    /// in a command that covers a linked entry, so a failure names what it left.
+    leg_names: HashMap<String, String>,
+    /// Each leg cancel the cascade itself planned, by algo id: its entry and kind.
+    leg_cancels: HashMap<String, (usize, OrderType)>,
+    /// Legs a cascade could not resolve, named for the terminal.
+    cascade_notes: Vec<Note>,
+    pending_cascade: Option<String>,
+    native_unknown: Option<NativeUnknown>,
+    /// A PM algo cancel's acknowledgement while its readback is pending.
+    pm_cancel_ack: Option<NativeUnknown>,
+    engine_unknown: bool,
+    independent: bool,
+    /// A PM leg's cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
+}
+
+/// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
+/// What a cancelled linked entry's own row says about its legs (TEAL-19).
+enum EntryReadBack {
+    /// Its client ID carries no link: nothing to cascade.
+    Unlinked,
+    /// Cancelled with zero fill: Binance's ID, its stem, legs, side and position
+    /// side, and whether it is past the window in which a leg could still be in flight.
+    Unfilled {
+        native: u64,
+        client: String,
+        stem: String,
+        legs: &'static [OrderType],
+        sides: (String, String),
+        settled: bool,
+    },
+    /// Ended partly filled: its fill for the store; its legs stay.
+    Filled(CancelAck, &'static [OrderType]),
+    /// Still open with a fill, as after a `-2011` cancel: its fill is kept, its legs stay.
+    Open(CancelAck, &'static [OrderType]),
+}
+
+struct Cascade {
+    entry: String,
+    /// Its client ID, where known: PM names the entry by it, the others by Binance's ID.
+    client: Option<String>,
+    symbol: String,
+    /// Binance's order ID, keying its fill evidence; PM learns it from the read-back.
+    native: Option<u64>,
+    /// Its client ID shows the link; a rowless stand-in's only Binance's row does.
+    linked: bool,
+    /// The legs its link names, once known.
+    legs: &'static [OrderType],
+    /// Algo ids this command cancels anyway.
+    cancelling: Vec<String>,
+    /// From the entry's read-back: its link stem, side and position side, and
+    /// whether it is past the window in which a leg could still be in flight.
+    stem: String,
+    side: String,
+    position_side: String,
+    settled: bool,
+    /// Legs the cascade cancelled.
+    cut: Vec<OrderType>,
+    /// The largest cumulative fill a source proven to be about the entry reported
+    /// while this command ran; earlier reports are in the retained record.
+    seen_fill: f64,
+    /// Why the entry may have filled without a proven report of it.
+    doubt: Option<Doubt>,
+    /// Evidence the entry may have filled: it cancels no more legs, and says so once.
+    fenced: Option<FillEvidence>,
+}
+
+/// Why a cascade treats its entry as possibly filled (TEAL-178).
+#[derive(Clone, Copy, PartialEq)]
+enum FillEvidence {
+    /// A source proven to be about this entry reported a fill.
+    Fill,
+    Doubt(Doubt),
+}
+
+/// A fill this entry may have had that no proven report shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Doubt {
+    /// The private stream was down as the command planned.
+    Down,
+    /// The private stream dropped, so a fill may have gone unreported.
+    Lapse,
+    /// A private order update, or a row naming the entry, could not be read.
+    Unreadable,
+    /// A report's fill figures contradict each other or its status.
+    Contradictory,
+    /// A fill was reported under the entry's client ID but not its Binance ID.
+    Unmatched,
+    /// The retained record let a report about this order go to stay bounded.
+    Forgotten,
+}
+
+/// How a fill report's identity relates to a cascade's entry.
+#[derive(PartialEq)]
+enum EntryMatch {
+    /// Its Binance ID and symbol are the entry's.
+    Proven,
+    /// Only its client ID is the entry's: the entry's Binance ID is not known yet.
+    Ambiguous,
+}
+
+/// What one report says about an order's execution: its cumulative fill, as
+/// `Ok`, or why it proves nothing (TEAL-178). `status` is the order status the
+/// report names, `last` its last fill and `size` the order's size, where it has them.
+pub(crate) fn execution(
+    status: Option<&str>,
+    cumulative: &str,
+    last: Option<&str>,
+    size: Option<&str>,
+) -> Result<f64, Doubt> {
+    let quantity = |text: &str| {
+        text.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let filled = quantity(cumulative).ok_or(Doubt::Unreadable)?;
+    if let Some(last) = last
+        && quantity(last).ok_or(Doubt::Unreadable)? > filled
+    {
+        return Err(Doubt::Contradictory);
+    }
+    let over = size.and_then(quantity).is_some_and(|size| filled > size);
+    let filled_without_fill =
+        filled == 0.0 && matches!(status, Some("PARTIALLY_FILLED" | "FILLED"));
+    if over || filled_without_fill {
+        return Err(Doubt::Contradictory);
+    }
+    Ok(filled)
+}
+
+/// An order report read only for its identity and what it says about the
+/// order's execution, so a report that fails its full decode still counts
+/// (TEAL-178). REST names, with the private stream's short names as aliases;
+/// any value type reads.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ExecutionReport<'a> {
+    #[serde(rename = "orderId", alias = "i", borrow)]
+    order_id: Option<&'a RawValue>,
+    #[serde(alias = "s", borrow)]
+    symbol: Option<&'a RawValue>,
+    #[serde(rename = "clientOrderId", alias = "c", borrow)]
+    client_order_id: Option<&'a RawValue>,
+    #[serde(alias = "X", borrow)]
+    status: Option<&'a RawValue>,
+    #[serde(rename = "executedQty", alias = "z", borrow)]
+    executed_qty: Option<&'a RawValue>,
+    /// A trade's own fill: the stream's `l`, a fill-history row's `qty`.
+    #[serde(rename = "l", alias = "qty", borrow)]
+    last_qty: Option<&'a RawValue>,
+}
+
+impl ExecutionReport<'_> {
+    fn text(raw: Option<&RawValue>) -> Option<String> {
+        serde_json::from_str::<String>(raw?.get()).ok()
+    }
+
+    fn native(&self) -> Option<u64> {
+        let raw = self.order_id?.get();
+        raw.parse()
+            .ok()
+            .or_else(|| serde_json::from_str::<String>(raw).ok()?.parse().ok())
+            .filter(|native| *native > 0)
+    }
+
+    /// The symbol a report that names no order still shows, where readable.
+    pub(crate) fn symbol(text: &str) -> Option<String> {
+        let report = serde_json::from_str::<ExecutionReport>(text).ok()?;
+        Self::text(report.symbol).filter(|symbol| !symbol.is_empty())
+    }
+
+    /// Its symbol, Binance ID and client ID, when it names an order at all.
+    fn identity(&self) -> Option<(String, Option<u64>, Option<String>)> {
+        let symbol = Self::text(self.symbol).filter(|symbol| !symbol.is_empty())?;
+        let native = self.native();
+        let client = Self::text(self.client_order_id).filter(|client| !client.is_empty());
+        (native.is_some() || client.is_some()).then_some((symbol, native, client))
+    }
+
+    /// Its cumulative fill; a figure that is missing or not text is unreadable.
+    fn execution(&self) -> Result<f64, Doubt> {
+        let cumulative = Self::text(self.executed_qty).ok_or(Doubt::Unreadable)?;
+        let last = match self.last_qty {
+            Some(raw) => Some(Self::text(Some(raw)).ok_or(Doubt::Unreadable)?),
+            None => None,
+        };
+        let status = Self::text(self.status);
+        execution(status.as_deref(), &cumulative, last.as_deref(), None)
+    }
+
+    /// A trade report's own fill: a trade that fills nothing contradicts itself.
+    fn trade(&self) -> Result<f64, Doubt> {
+        let last = Self::text(self.last_qty).ok_or(Doubt::Unreadable)?;
+        match execution(None, &last, None, None)? {
+            0.0 => Err(Doubt::Contradictory),
+            filled => Ok(filled),
+        }
+    }
+}
+
+/// Distinct orders whose reports are retained past their command.
+const REPORTED_FILLS: usize = 4_096;
+
+/// What reports said about one order, whichever source sent them.
+#[derive(Default)]
+struct Reported {
+    filled: f64,
+    doubt: Option<Doubt>,
+    client: Option<String>,
+}
+
+/// Binance IDs sort before client IDs, so a full record lets the lowest Binance ID go first.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReportKey {
+    Native(u64),
+    /// A report naming only a client ID.
+    Client(String),
+}
+
+/// Whether a held row or running cascade still names an order: its symbol,
+/// retained key and client ID.
+pub(crate) type Held = Box<dyn Fn(&str, &ReportKey, Option<&str>) -> bool>;
+
+/// Every fill or doubt a source reported for an order that may be a linked
+/// entry, before that source's own checks, kept across commands (TEAL-178). It
+/// is bounded; a report it lets go for an order still held turns into doubt for
+/// that order alone, never into proof of no fill.
+#[derive(Default)]
+pub(crate) struct ReportedFills {
+    symbols: HashMap<String, BTreeMap<ReportKey, Reported>>,
+    len: usize,
+    /// Per symbol, orders a held row or running cascade named when their
+    /// report was let go, with their client ID. Each stays until a report names
+    /// it again or nothing holds it; pruned once past `REPORTED_FILLS` and twice
+    /// its size after the last prune.
+    forgotten: HashMap<String, BTreeMap<ReportKey, Option<String>>>,
+    forgotten_len: usize,
+    forgotten_bound: usize,
+}
+
+impl ReportedFills {
+    /// Retains one report. Past the bound it first lets go of reports for orders
+    /// nothing `held` names any more, since no cascade can act on those.
+    fn record(
+        &mut self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        report: Result<f64, Doubt>,
+        held: impl FnOnce() -> Held,
+    ) {
+        let key = match (native, client) {
+            (Some(native), _) => ReportKey::Native(native),
+            (None, Some(client)) => ReportKey::Client(client.to_owned()),
+            (None, None) => return,
+        };
+        // A retained report speaks for its order again.
+        if let Some(orders) = self.forgotten.get_mut(symbol)
+            && orders.remove(&key).is_some()
+        {
+            self.forgotten_len -= 1;
+            if orders.is_empty() {
+                self.forgotten.remove(symbol);
+            }
+        }
+        let orders = self.symbols.entry(symbol.to_owned()).or_default();
+        let reported = match orders.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                self.len += 1;
+                entry.insert(Reported::default())
+            }
+        };
+        match report {
+            Ok(filled) => reported.filled = reported.filled.max(filled),
+            Err(doubt) => {
+                reported.doubt.get_or_insert(doubt);
+            }
+        }
+        if reported.client.is_none() {
+            reported.client = client.map(str::to_owned);
+        }
+        if self.len > REPORTED_FILLS {
+            self.shed(&held());
+        }
+    }
+
+    /// Drops reports for orders nothing holds, then, while still full, lets the
+    /// lowest Binance ID of the fullest symbol go as doubt for that order.
+    fn shed(&mut self, held: &impl Fn(&str, &ReportKey, Option<&str>) -> bool) {
+        for (symbol, orders) in &mut self.symbols {
+            orders.retain(|key, reported| held(symbol, key, reported.client.as_deref()));
+        }
+        self.symbols.retain(|_, orders| !orders.is_empty());
+        self.len = self.symbols.values().map(BTreeMap::len).sum();
+        while self.len > REPORTED_FILLS {
+            let Some(symbol) = self
+                .symbols
+                .iter()
+                .max_by_key(|(_, orders)| orders.len())
+                .map(|(symbol, _)| symbol.clone())
+            else {
+                break;
+            };
+            let Some(orders) = self.symbols.get_mut(&symbol) else {
+                break;
+            };
+            let Some((key, reported)) = orders.pop_first() else {
+                break;
+            };
+            if orders.is_empty() {
+                self.symbols.remove(&symbol);
+            }
+            self.len -= 1;
+            if self
+                .forgotten
+                .entry(symbol)
+                .or_default()
+                .insert(key, reported.client)
+                .is_none()
+            {
+                self.forgotten_len += 1;
+            }
+        }
+        if self.forgotten_len > self.forgotten_bound.max(REPORTED_FILLS) {
+            for (symbol, orders) in &mut self.forgotten {
+                orders.retain(|key, client| held(symbol, key, client.as_deref()));
+            }
+            self.forgotten.retain(|_, orders| !orders.is_empty());
+            self.forgotten_len = self.forgotten.values().map(BTreeMap::len).sum();
+            self.forgotten_bound = 2 * self.forgotten_len;
+        }
+    }
+
+    /// What retained reports say about an entry, by its Binance ID where known.
+    fn evidence(
+        &self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Option<FillEvidence> {
+        let orders = self.symbols.get(symbol);
+        let forgotten = self.forgotten.get(symbol);
+        let get = |key: &ReportKey| orders.and_then(|orders| orders.get(key));
+        let client_key = client.map(|client| ReportKey::Client(client.to_owned()));
+        let mut doubt = client_key
+            .as_ref()
+            .and_then(get)
+            .and_then(|reported| reported.doubt);
+        if client_key
+            .as_ref()
+            .is_some_and(|key| forgotten.is_some_and(|orders| orders.contains_key(key)))
+        {
+            doubt = doubt.or(Some(Doubt::Forgotten));
+        }
+        match native {
+            Some(native) => {
+                let key = ReportKey::Native(native);
+                match get(&key) {
+                    Some(reported) if reported.filled > 0.0 => return Some(FillEvidence::Fill),
+                    Some(reported) => doubt = doubt.or(reported.doubt),
+                    None if forgotten.is_some_and(|orders| orders.contains_key(&key)) => {
+                        doubt = doubt.or(Some(Doubt::Forgotten));
+                    }
+                    None => {}
+                }
+            }
+            None => {
+                // Without its Binance ID, a report under its client ID can't be tied to it.
+                let unmatched = client.is_some()
+                    && orders.is_some_and(|orders| {
+                        orders.iter().any(|(key, reported)| {
+                            matches!(key, ReportKey::Native(_))
+                                && reported.client.as_deref() == client
+                        })
+                    });
+                if unmatched {
+                    doubt = doubt.or(Some(Doubt::Unmatched));
+                }
+                // Nor can a Binance ID let go whose client ID is the entry's or unknown.
+                let forgot = forgotten.is_some_and(|orders| {
+                    orders.iter().any(|(key, forgotten)| {
+                        matches!(key, ReportKey::Native(_))
+                            && (forgotten.is_none() || forgotten.as_deref() == client)
+                    })
+                });
+                if forgot {
+                    doubt = doubt.or(Some(Doubt::Forgotten));
+                }
+            }
+        }
+        doubt.map(FillEvidence::Doubt)
+    }
+}
+
+impl Cascade {
+    fn unconfirmed(&self, reason: &str) -> String {
+        // Known only by Binance's ID, it may be a plain order rather than an entry.
+        let (order, bracket) = if self.linked {
+            ("entry", "")
+        } else {
+            ("order", "if it was a bracket entry, ")
+        };
+        format!(
+            "Binance couldn’t confirm {order} {} was cancelled unfilled ({reason}), so {bracket}any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
+            self.entry
+        )
+    }
+
+    fn leg_unknown(&self, kind: OrderType, reason: &str) -> String {
+        format!(
+            "Binance couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}), so it may still be open. Check your open orders and cancel it if it’s still there",
+            bracket_link::leg_name(kind),
+            self.entry
+        )
+    }
+
+    /// What a possible fill means for the entry's legs: those not yet cancelled
+    /// stay; any the cascade already cancelled leave the filled part unprotected.
+    fn fence_note(&self, evidence: FillEvidence) -> Note {
+        let names = |kinds: Vec<OrderType>| -> String {
+            kinds
+                .into_iter()
+                .map(bracket_link::leg_name)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        };
+        let kept: Vec<OrderType> = self
+            .legs
+            .iter()
+            .copied()
+            .filter(|kind| !self.cut.contains(kind))
+            .collect();
+        let may_have = |doubt: Doubt| -> String {
+            let entry = &self.entry;
+            match doubt {
+                Doubt::Down => format!(
+                    "Binance’s order stream was down during the cancel, so entry {entry} may have filled"
+                ),
+                Doubt::Lapse => format!(
+                    "Binance’s order stream dropped during the cancel, so entry {entry} may have filled"
+                ),
+                Doubt::Unreadable => format!(
+                    "Binance sent a report about entry {entry} that couldn’t be read, so it may have filled"
+                ),
+                Doubt::Contradictory => format!(
+                    "Binance sent a report about entry {entry} whose fill figures contradict each other, so it may have filled"
+                ),
+                Doubt::Unmatched => format!(
+                    "Binance reported a fill under entry {entry}’s client ID that couldn’t be tied to the entry, so it may have filled"
+                ),
+                Doubt::Forgotten => format!(
+                    "This session no longer holds every report Binance sent about entry {entry}, so it may have filled"
+                ),
+            }
+        };
+        if self.cut.is_empty() {
+            let stay = if kept.len() > 1 { "stay" } else { "stays" };
+            return Note::Open(match evidence {
+                FillEvidence::Fill => format!(
+                    "Binance reports a fill for entry {}, so its {} {stay} open for the filled part",
+                    self.entry,
+                    names(kept)
+                ),
+                // Unconfirmed, so it keeps NX's persistent wording.
+                FillEvidence::Doubt(doubt) => format!(
+                    "{} {}. Its {} {stay} open",
+                    bracket_link::UNCONFIRMED_ORDER,
+                    may_have(doubt),
+                    names(kept)
+                ),
+            });
+        }
+        let (were, them) = if self.cut.len() > 1 {
+            ("were", "them")
+        } else {
+            ("was", "it")
+        };
+        let kept = if kept.is_empty() {
+            String::new()
+        } else {
+            format!(", so its {} was kept", names(kept))
+        };
+        let filled = match evidence {
+            FillEvidence::Fill => format!("Entry {} filled during the cancel", self.entry),
+            FillEvidence::Doubt(doubt) => may_have(doubt),
+        };
+        Note::Unprotected {
+            entry: self.entry.clone(),
+            text: format!(
+                "{} {filled}{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
+                bracket_link::UNCONFIRMED_ORDER,
+                names(self.cut.clone())
+            ),
+        }
+    }
+}
+
+/// A leg whose cancel Binance never confirmed, named as possibly still open.
+fn unconfirmed_leg(name: &str, reason: Option<&str>) -> String {
+    let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
+    format!(
+        "Binance couldn’t confirm the {name} was cancelled{reason}, so it may still be open. Check your open orders and cancel it if it’s still there"
+    )
+}
+
+/// A failure's message with the cascade's detail after it, one period between.
+fn with_cascade_detail(message: &str, detail: &str) -> String {
+    format!("{}. {detail}", message.trim_end_matches('.'))
 }
 
 struct PlacementReport {
@@ -287,12 +846,94 @@ impl PlacementReport {
 fn reporting_count(call: &Call) -> usize {
     match call {
         Call::PlaceBatch { expected } => *expected,
-        Call::VerifyPmAlgo { .. } | Call::BandReference(_) => 0,
+        Call::VerifyPmAlgo { .. }
+        | Call::BandReference(_)
+        | Call::BookQuote(_)
+        | Call::CascadeEntry(_)
+        | Call::CascadeLeg(..) => 0,
         _ => 1,
     }
 }
 
 impl Job {
+    /// Every leg the cascade left unresolved, and every cascade call this job
+    /// still owes, by name; bounded to the terminal's text budget.
+    fn cascade_detail(&self, first: Vec<Note>) -> Option<String> {
+        let mut notes = first;
+        notes.extend(self.cascade_notes.iter().cloned());
+        notes.extend(self.pending_cascade.iter().cloned().map(Note::Open));
+        notes.extend(
+            self.steps
+                .iter()
+                .flatten()
+                .filter_map(|planned| self.unsent_note(&planned.call))
+                .map(Note::Open),
+        );
+        if notes.is_empty() {
+            return None;
+        }
+        // The gravest warning leads, ahead of any run of notes about open orders.
+        notes.sort_by_key(|note| !matches!(note, Note::Unprotected { .. }));
+        let entries: Vec<&str> = self.cascade.iter().map(|c| c.entry.as_str()).collect();
+        Some(bracket_link::bounded_notes("Binance", &entries, notes))
+    }
+
+    /// What a cascade call this job owes but never completes leaves open, by name.
+    fn unsent_note(&self, call: &Call) -> Option<String> {
+        match call {
+            Call::CascadeEntry(index) => Some(self.cascade[*index].unconfirmed("not checked")),
+            // A fenced entry's legs stay by design: its note already says so.
+            Call::CascadeLeg(index, _) if self.cascade[*index].fenced.is_some() => None,
+            Call::CascadeLeg(index, kind) => {
+                Some(self.cascade[*index].leg_unknown(*kind, "not checked"))
+            }
+            Call::VerifyPmAlgo { target, .. } => self
+                .leg_names
+                .get(&target.id)
+                .map(|name| unconfirmed_leg(name, None)),
+            Call::Cancel { ids, .. } => ids.first().and_then(|id| self.leg_names.get(id)).map(|name| {
+                format!(
+                    "Binance didn’t cancel the {name}, so it may still be open. Check your open orders and cancel it if it’s still there"
+                )
+            }),
+            _ => None,
+        }
+    }
+
+    /// A cascade leg cancel's display name, when `call` is one.
+    fn leg_name(&self, call: &Call) -> Option<String> {
+        match call {
+            Call::Cancel { ids, .. } if ids.len() == 1 => self.leg_names.get(&ids[0]).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The cascade entry and leg kind of a leg cancel the cascade planned.
+    fn cascade_leg(&self, call: &Call) -> Option<(usize, OrderType)> {
+        match call {
+            Call::Cancel { ids, .. } if ids.len() == 1 => self.leg_cancels.get(&ids[0]).copied(),
+            _ => None,
+        }
+    }
+
+    /// Entry `index` may have filled: it cancels no more legs, and says so once.
+    fn fence(&mut self, index: usize, evidence: FillEvidence) {
+        let cascade = &mut self.cascade[index];
+        if cascade.fenced.is_none() {
+            cascade.fenced = Some(evidence);
+            let note = cascade.fence_note(evidence);
+            self.cascade_notes.push(note);
+        }
+    }
+
+    /// The cascade entry a queued leg read or leg cancel acts for.
+    fn cascade_of(&self, call: &Call) -> Option<usize> {
+        match call {
+            Call::CascadeLeg(index, _) => Some(*index),
+            _ => self.cascade_leg(call).map(|(index, _)| index),
+        }
+    }
+
     /// What a failed replacement cost, once its cancel has landed.
     fn gone_text(&self, unknown: bool) -> Option<String> {
         if let Some((symbol, side, kind)) = &self.replacing_stop {
@@ -304,6 +945,28 @@ impl Job {
             .as_deref()
             .filter(|_| self.ids.is_empty())
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+    }
+
+    /// Raise the root to Unknown. Neither the PM cancel ack nor its readback
+    /// failed natively, so the ack becomes the native telemetry source.
+    fn inherit_pm_cancel_uncertainty(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(root) = &self.context
+            && cx.inherit_http_uncertainty(root).is_ok()
+            && let Some(ack) = self.pm_cancel_ack.take()
+        {
+            self.native_unknown.get_or_insert(ack);
+        }
+    }
+
+    /// The native companion for an Unknown seal the engine holds no source for.
+    fn native_unknown_event(&self, command: CommandId) -> Option<safe_cex_engine::LogEvent> {
+        let source = self.native_unknown.filter(|_| !self.engine_unknown)?;
+        Some(crate::unknown_outcome::native(
+            command,
+            source.request_id,
+            Some(source.status),
+            &self.ids,
+        ))
     }
 }
 
@@ -362,6 +1025,10 @@ pub struct TradingState {
     /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
     pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
+    mutation_epoch: u64,
+    uncertain_modifies: VecDeque<(CommandId, ModifyIntent)>,
+    /// Fills reported for linked orders, kept past their command (TEAL-178).
+    reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
     /// A trailing put-back's native parameters, restored rather than recomputed.
@@ -458,6 +1125,14 @@ pub(crate) struct BandCheck {
     source: BandSource,
 }
 
+/// A post-only modify's new price, held against the live book before it is sent.
+#[derive(Clone)]
+pub(crate) struct QuoteCheck {
+    symbol: String,
+    side: OrderSide,
+    price: f64,
+}
+
 /// Which Spot price the band follows: its reference price, or, when that is absent,
 /// the `avgPriceMins` average (the last price when that is 0).
 #[derive(Clone, Copy, PartialEq)]
@@ -551,6 +1226,13 @@ struct Params(Vec<(&'static str, String)>, Option<LegRole>);
 impl Params {
     fn set(&mut self, name: &'static str, value: impl Into<String>) {
         self.0.push((name, value.into()));
+    }
+
+    fn replace(&mut self, name: &'static str, value: String) {
+        match self.0.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, v)) => *v = value,
+            None => self.set(name, value),
+        }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -653,6 +1335,17 @@ impl BinanceFutures {
         })
     }
 
+    /// This profile's bracket link layout; Spot and Options place no linked legs.
+    fn link(&self) -> Option<Layout> {
+        if self.is_spot() || self.is_options() {
+            None
+        } else if self.options.portfolio_margin {
+            Some(PM_LINK)
+        } else {
+            Some(LINK)
+        }
+    }
+
     fn client_id(&self, cx: &Cx<'_, Pending>, input: &Option<String>) -> Result<String, String> {
         match input {
             Some(id) => Ok(id.clone()),
@@ -673,6 +1366,9 @@ impl BinanceFutures {
         } else {
             Operation::Mutation
         };
+        if operation == Operation::Mutation {
+            self.trading.mutation_epoch = self.trading.mutation_epoch.saturating_add(1);
+        }
         if matches!(
             command,
             Command::FetchStpMode { .. }
@@ -714,6 +1410,11 @@ impl BinanceFutures {
             );
             return;
         }
+        // Frame-fed and REST-only engines own no stream: frames reach a frame-fed
+        // store directly, and a REST-only cascade rests on Binance's read-back.
+        let lapsed = cx.private_feed_policy().streaming()
+            && !cx.frame_fed()
+            && !self.connection_ref(crate::Channel::Private).open;
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -730,13 +1431,18 @@ impl BinanceFutures {
                             })
                     })
                     .collect::<Result<Vec<Order>, String>>();
-                (command, orders.map(|orders| self.plan_cancel(&orders)))
+                let plan = orders.map(|orders| {
+                    self.with_cascade(self.plan_cancel(&orders), &orders, &[], lapsed)
+                });
+                (command, plan)
             }
             Command::CancelOrdersWithSymbols {
                 command,
                 orders,
                 own_orders,
             } => {
+                // A rowless own order's stand-in has no client ID: its read-back decides.
+                let mut stand_ins = Vec::new();
                 let orders = orders
                     .iter()
                     .map(|named| {
@@ -746,7 +1452,10 @@ impl BinanceFutures {
                             .or_else(|| cx.store.lost_order(&named.id))
                         {
                             Some(order) => Ok(order.clone()),
-                            None if own_orders => self.cancel_stand_in(cx, named),
+                            None if own_orders => {
+                                stand_ins.push(named.id.clone());
+                                self.cancel_stand_in(cx, named)
+                            }
                             // An unproven symbol's -2011 would read as cancelled (TEAL-23).
                             None => Err(format!(
                                 "Order {} not found; cancellation requires its row",
@@ -755,7 +1464,10 @@ impl BinanceFutures {
                         }
                     })
                     .collect::<Result<Vec<Order>, String>>();
-                (command, orders.map(|orders| self.plan_cancel(&orders)))
+                let plan = orders.map(|orders| {
+                    self.with_cascade(self.plan_cancel(&orders), &orders, &stand_ins, lapsed)
+                });
+                (command, plan)
             }
             Command::AmendOrder {
                 command,
@@ -1062,45 +1774,106 @@ impl BinanceFutures {
             return;
         }
         let Some(step) = step.filter(|step| !step.is_empty()) else {
-            let job = self.trading.jobs.remove(&command).expect("present");
-            let context = job.context.expect("managed job has an authority");
-            let error = job.planning_error.or_else(|| {
+            self.finish_cascade(cx.store, command);
+            let mut job = self.trading.jobs.remove(&command).expect("present");
+            if job.engine_unknown || job.native_unknown.is_some() {
+                self.queue_modify_reconciliation(command, job.modifying.take());
+            }
+            let unknown_event = job.native_unknown_event(command);
+            let context = job.context.clone().expect("managed job has an authority");
+            let error = job.planning_error.clone().or_else(|| {
                 job.report
                     .as_ref()
                     .and_then(|report| report.failure.clone())
             });
-            match error {
+            // A cascade's unresolved legs end the command by name (TEAL-19).
+            let error = match (error, job.cascade_detail(Vec::new())) {
+                (error, None) => error,
+                (Some(mut error), Some(detail)) => {
+                    error.message = with_cascade_detail(&error.message, &detail);
+                    error.presents = true;
+                    Some(error)
+                }
+                (None, Some(detail)) => Some(VenueError {
+                    presents: true,
+                    ..VenueError::new(detail)
+                }),
+            };
+            let completed = match error {
                 Some(error) => {
                     let error = job.report.as_ref().map_or_else(
                         || error.clone(),
                         |report| report.journal.attach(error.clone()),
                     );
-                    let _ = cx.fail_context(&context, error);
+                    cx.fail_context(&context, error)
                 }
-                None => {
-                    let _ = cx.done_context(
-                        &context,
-                        serde_json::to_string(&job.ids).unwrap_or_default(),
-                    );
-                }
+                None => cx.done_context(
+                    &context,
+                    serde_json::to_string(&job.ids).unwrap_or_default(),
+                ),
+            };
+            // Wait for all siblings: engine-owned uncertainty seals through the
+            // hook, while native-only uncertainty publishes its companion here.
+            if completed.is_ok()
+                && let Some(event) = unknown_event
+            {
+                cx.event(event.level, event.code, event.message, event.fields);
             }
             return;
         };
+        // A fill seen for an entry keeps its legs: its queued leg reads and cancels
+        // are dropped, a PM cancel's proof with them (TEAL-19).
+        if let [planned] = step.as_slice()
+            && let Some(index) = job.cascade_of(&planned.call)
+            && self.cascade_fenced(cx.store, command, index)
+        {
+            if let Call::Cancel { ids, .. } = &planned.call
+                && let Some(job) = self.trading.jobs.get_mut(&command)
+            {
+                job.steps.retain(|step| {
+                    !step.iter().any(|planned| {
+                        matches!(&planned.call, Call::VerifyPmAlgo { target, .. } if ids.contains(&target.id))
+                    })
+                });
+            }
+            self.advance(cx, command);
+            return;
+        }
+        let job = self.trading.jobs.get_mut(&command).expect("present");
         job.outstanding = step.len();
         let root = job.context.clone().expect("managed job has an authority");
         // A placement's conflicting-order cancel is a cancel leg; an
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();
+        // A step this loop has popped is no longer queued: a failure before it is
+        // sent still names what it leaves open (TEAL-19).
+        let unsent: Vec<Note> = step
+            .iter()
+            .filter_map(|planned| job.unsent_note(&planned.call))
+            .map(Note::Open)
+            .collect();
+        let note_unsent = |trading: &mut TradingState| {
+            if let Some(job) = trading.jobs.get_mut(&command) {
+                job.cascade_notes.extend(unsent.iter().cloned());
+            }
+        };
         for planned in step {
             if let Call::BandReference(check) = planned.call {
                 self.send_band_reference(cx, command, &root, check);
                 continue;
             }
+            if let Call::BookQuote(check) = planned.call {
+                self.send_book_quote(cx, command, &root, check);
+                continue;
+            }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
+            // A cascade read writes nothing; only its answer decides the legs.
+            let reading = verifying_pm_cancel
+                || matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..));
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
-                let _ = cx.inherit_http_uncertainty(&root);
-                let error = self.take_trade_failure(command, VenueError::new("Binance PM algo cancellation could not be confirmed within the command bound; check Open Orders before re-placing"), None);
-                let _ = cx.fail_context(&root, error);
+                self.inherit_pm_cancel_uncertainty(cx, command);
+                note_unsent(&mut self.trading);
+                self.fail_job(cx, command, &root, VenueError::new("Binance PM algo cancellation could not be confirmed within the command bound; check Open Orders before re-placing"), None);
                 return;
             }
             let (selection, credentials) = self
@@ -1111,7 +1884,7 @@ impl BinanceFutures {
             let context = cx.http_leg_context(
                 &root,
                 Policy {
-                    operation: if verifying_pm_cancel {
+                    operation: if reading {
                         Operation::Read
                     } else {
                         Operation::Mutation
@@ -1120,7 +1893,7 @@ impl BinanceFutures {
                     timeout_ms: 20_000,
                     pacing: None,
                     // A -1022 signature rejection is re-signed and sent once more.
-                    retry: if verifying_pm_cancel {
+                    retry: if reading {
                         RetryPolicy::Never
                     } else {
                         RetryPolicy::DefinitiveRefusal
@@ -1135,16 +1908,25 @@ impl BinanceFutures {
             });
             let Ok(context) = context else {
                 if verifying_pm_cancel {
-                    let _ = cx.inherit_http_uncertainty(&root);
+                    self.inherit_pm_cancel_uncertainty(cx, command);
                 }
-                let error = self.take_trade_failure(
+                note_unsent(&mut self.trading);
+                self.fail_job(
+                    cx,
                     command,
+                    &root,
                     VenueError::new("Binance HTTP lifecycle refused the next leg"),
                     None,
                 );
-                let _ = cx.fail_context(&root, error);
                 return;
             };
+            if matches!(
+                planned.call,
+                Call::CascadeEntry(_) | Call::CascadeLeg(..) | Call::VerifyPmAlgo { .. }
+            ) {
+                let job = self.trading.jobs.get_mut(&command).expect("present");
+                job.pending_cascade = job.unsent_note(&planned.call);
+            }
             cx.command_progress(command, planned.receipts);
             let elements = self
                 .trading
@@ -1161,31 +1943,63 @@ impl BinanceFutures {
             let elements = resend.elements.clone();
             if !self.send_trade(cx, command, context, planned.call, resend, credentials) {
                 if verifying_pm_cancel {
-                    let _ = cx.inherit_http_uncertainty(&root);
+                    self.inherit_pm_cancel_uncertainty(cx, command);
                 }
-                let error = self.take_trade_failure(
+                note_unsent(&mut self.trading);
+                self.fail_job(
+                    cx,
                     command,
+                    &root,
                     not_sent("Binance HTTP lifecycle refused the next leg"),
                     Some(elements),
                 );
-                let _ = cx.fail_context(&root, error);
                 return;
             }
         }
     }
 
-    fn take_trade_failure(
+    fn inherit_pm_cancel_uncertainty(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.inherit_pm_cancel_uncertainty(cx);
+        }
+    }
+
+    /// End a job early: seal its root and publish any native Unknown companion.
+    fn fail_job(
         &mut self,
+        cx: &mut Cx<'_, Pending>,
         command: CommandId,
+        root: &Context,
         error: VenueError,
         unsent: Option<Range<usize>>,
-    ) -> VenueError {
-        let Some(mut report) = self
+    ) {
+        let event = self
             .trading
             .jobs
-            .remove(&command)
-            .and_then(|job| job.report)
-        else {
+            .get(&command)
+            .and_then(|job| job.native_unknown_event(command));
+        let error = self.take_trade_failure(cx, command, error, unsent);
+        if cx.fail_context(root, error).is_ok()
+            && let Some(event) = event
+        {
+            cx.event(event.level, event.code, event.message, event.fields);
+        }
+    }
+
+    pub(crate) fn take_trade_failure(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        command: CommandId,
+        mut error: VenueError,
+        unsent: Option<Range<usize>>,
+    ) -> VenueError {
+        self.finish_cascade(cx.store, command);
+        let job = self.trading.jobs.remove(&command);
+        if let Some(detail) = job.as_ref().and_then(|job| job.cascade_detail(Vec::new())) {
+            error.message = with_cascade_detail(&error.message, &detail);
+            error.presents = true;
+        }
+        let Some(mut report) = job.and_then(|job| job.report) else {
             return error;
         };
         if let Some(elements) = unsent {
@@ -1222,6 +2036,7 @@ impl BinanceFutures {
                 context,
                 call,
                 resend,
+                telemetry_request: None,
             }),
         )
         .is_ok()
@@ -1233,6 +2048,34 @@ impl BinanceFutures {
         response: Response<'_>,
         evidence: &mut UnprovenEvidence,
     ) {
+        // The engine seals this terminal itself: it still names every leg the
+        // cascade left unresolved or unchecked, the one in flight first (TEAL-19).
+        if let Some(job) = self.trading.jobs.get(&request.command) {
+            let mut first: Vec<Note> = job
+                .leg_name(&request.call)
+                .map(|name| Note::Open(unconfirmed_leg(&name, None)))
+                .into_iter()
+                .collect();
+            // No store here: the command's record and native fill evidence decide.
+            first.extend(
+                job.cascade
+                    .iter()
+                    .filter(|c| c.fenced.is_none() && !c.cut.is_empty())
+                    .filter_map(|c| {
+                        self.entry_fill_evidence(None, c)
+                            .map(|evidence| c.fence_note(evidence))
+                    }),
+            );
+            if job.independent {
+                first.sort_by_key(|note| !matches!(note, Note::Unprotected { .. }));
+                if !first.is_empty() {
+                    let entries: Vec<&str> = job.cascade.iter().map(|c| c.entry.as_str()).collect();
+                    evidence.note(&bracket_link::bounded_notes("Binance", &entries, first));
+                }
+            } else if let Some(detail) = job.cascade_detail(first) {
+                evidence.note(&detail);
+            }
+        }
         if let Some(report) = self
             .trading
             .jobs
@@ -1333,8 +2176,9 @@ impl BinanceFutures {
             job.context
                 .as_ref()
                 .is_some_and(|context| context.owner() == owner)
-        }) {
-            self.trading.jobs.remove(&id);
+        }) && let Some(job) = self.trading.jobs.remove(&id)
+        {
+            self.queue_modify_reconciliation(id, job.modifying);
         }
     }
 
@@ -1361,22 +2205,46 @@ impl BinanceFutures {
         response: Result<Response<'_>, &str>,
         local_error: Option<VenueError>,
     ) {
+        if local_error.as_ref().is_some_and(|error| {
+            matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+        }) && let Some(job) = self.trading.jobs.get_mut(&request.command)
+        {
+            job.modifying = None;
+        }
         if let Call::VerifyPmAlgo { target, attempt } = &request.call {
             return self.pm_cancel_readback(cx, &request, target.clone(), *attempt, response);
         }
         if let Call::BandReference(check) = &request.call {
             return self.band_readback(cx, request.command, check.clone(), response);
         }
+        if let Call::BookQuote(check) = &request.call {
+            return self.quote_readback(cx, request.command, check.clone(), response);
+        }
+        if matches!(request.call, Call::CascadeEntry(_) | Call::CascadeLeg(..)) {
+            return self.cascade_response(cx, &request, response);
+        }
+        let leg = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(|job| job.leg_name(&request.call));
+        let cascade_leg = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(|job| job.cascade_leg(&request.call));
         let Request {
             command,
             context,
             call,
             resend,
+            telemetry_request,
         } = request;
         let native_response = response.is_ok();
         let batch_http_success = response
             .as_ref()
             .is_ok_and(|response| (200..300).contains(&response.status));
+        let telemetry_status = response.as_ref().ok().map(|response| response.status);
         let resend_call = call.clone();
         let reporting_call = call.clone();
         let stopped = self.trading.jobs.get(&command).is_some_and(|job| job.stop);
@@ -1591,13 +2459,17 @@ impl BinanceFutures {
                     None
                 }
             },
+            // Absence on the owning endpoint settles a cancel, including a linked
+            // algo leg that ended between its read and cancel.
             (
                 Call::Cancel {
                     ids: canceled,
                     proof,
                 },
-                Err((UNKNOWN_ORDER, _)),
-            ) if !unproven => {
+                Err((code @ (UNKNOWN_ORDER | NO_SUCH_ORDER), _)),
+            ) if !unproven
+                && (code == UNKNOWN_ORDER || matches!(proof, Some(CancelProof::Algo(_)))) =>
+            {
                 if matches!(proof, Some(CancelProof::Strategy(_))) {
                     unproven = true;
                     Some((
@@ -1670,8 +2542,8 @@ impl BinanceFutures {
                 cx.hold_setting(SettingKey::Hedged);
                 None
             }
-            (Call::Modify { target, .. }, Ok(body)) => {
-                match self.apply_modify_answer(cx, &target, body) {
+            (Call::Modify { target, post_only }, Ok(body)) => {
+                match self.apply_modify_answer(cx, &target, post_only, body, None) {
                     Some(Ok(())) => {
                         modified = Some(target.id);
                         None
@@ -1700,20 +2572,25 @@ impl BinanceFutures {
             ) if !unproven => {
                 ended = Some(VenueError {
                     presents: true,
-                    ..VenueError::new(format!(
-                        "Your {} post-only order was cancelled: its new price would have filled immediately",
-                        target.symbol
-                    ))
+                    ..VenueError::new(post_only_cancelled_text(&target.symbol))
                 });
                 self.schedule_orders_refresh(cx);
                 None
             }
-            (Call::VerifyPmAlgo { .. } | Call::BandReference(_), _) => {
-                unreachable!("read handled before write facts")
+            (
+                Call::VerifyPmAlgo { .. }
+                | Call::BandReference(_)
+                | Call::BookQuote(_)
+                | Call::CascadeEntry(_)
+                | Call::CascadeLeg(..),
+                _,
+            ) => {
+                unreachable!("reads handled before write facts")
             }
             (_, Err(error)) => Some(error),
         };
         let mut native_fact = None;
+        let mut leg_note = None;
         if let Some((code, message)) = error {
             if !batch_reports && !SILENT_CODES.contains(&code) {
                 reports.push(message.clone());
@@ -1734,8 +2611,11 @@ impl BinanceFutures {
                 };
                 unproven |= verdict.kind() == Some(ErrorKind::RateLimited);
                 // A signature refusal is as proven as any; once the cancel landed it is not resent.
-                let refused =
-                    !unproven && matches!(verdict, Verdict::Refused(_) | Verdict::RefusedResend(_));
+                let refused = !unproven
+                    && matches!(
+                        verdict,
+                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
+                    );
                 continue_after_item_refusal &= refused;
                 // The cancel landed, so the leg's words lead with what the user lost.
                 let gone = self
@@ -1803,6 +2683,22 @@ impl BinanceFutures {
                         ..VenueError::new(told.clone())
                     });
                 }
+                // A cascaded leg's refusal names the leg it left open (TEAL-19).
+                let told = match &leg {
+                    Some(name) => {
+                        let told = told.trim_end_matches('.');
+                        let note = if refused {
+                            format!(
+                                "Binance didn’t cancel the {name}, so it may still be open: {told}"
+                            )
+                        } else {
+                            unconfirmed_leg(name, Some(told))
+                        };
+                        leg_note = Some(Note::Open(note.clone()));
+                        note
+                    }
+                    None => told,
+                };
                 let Ok(mut fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told)
                 else {
                     return;
@@ -1811,10 +2707,16 @@ impl BinanceFutures {
                     fact = fact.order_gone();
                 }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
+            } else if let Some(name) = &leg {
+                leg_note = Some(Note::Open(unconfirmed_leg(
+                    name,
+                    Some(message.trim_end_matches('.')),
+                )));
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)
                 && !continue_after_item_refusal
                 && !restore_planned
+                && cascade_leg.is_none()
             {
                 job.stop = true;
                 if !native_response
@@ -1844,6 +2746,16 @@ impl BinanceFutures {
                 },
             };
             let metadata = RejectionReports::new(reports).unwrap_or_default();
+            let unknown = matches!(&fact, WriteFact::Failed { fact, .. }
+                if fact.error().outcome == Some(Outcome::Unknown));
+            let pm_cancel_acked = matches!(fact, WriteFact::Accepted { .. })
+                && matches!(
+                    reporting_call,
+                    Call::Cancel {
+                        proof: Some(CancelProof::Strategy(_)),
+                        ..
+                    }
+                );
             let recorded = cx.http_write_fact(&context, fact.clone(), Some(metadata));
             let recorded = if matches!(
                 recorded,
@@ -1871,10 +2783,48 @@ impl BinanceFutures {
                 }
                 Ok(_) => {}
             }
+            if unknown
+                && let (Some(request), Some(status)) = (telemetry_request, telemetry_status)
+                && let Some(job) = self.trading.jobs.get_mut(&command).filter(|job| {
+                    job.context
+                        .as_ref()
+                        .is_some_and(|root| root.owner() == context.owner())
+                })
+            {
+                job.native_unknown.get_or_insert(NativeUnknown {
+                    request_id: request,
+                    status,
+                });
+            }
+            if pm_cancel_acked
+                && let (Some(request), Some(status)) = (telemetry_request, telemetry_status)
+                && let Some(job) = self.trading.jobs.get_mut(&command).filter(|job| {
+                    job.context
+                        .as_ref()
+                        .is_some_and(|root| root.owner() == context.owner())
+                })
+            {
+                job.pm_cancel_ack = Some(NativeUnknown {
+                    request_id: request,
+                    status,
+                });
+            }
         }
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        // A definitive signature refusal can be re-signed above; only its final
+        // outcome leaves a warning about a leg that may still be open.
+        job.cascade_notes.extend(leg_note);
+        if !native_response
+            && telemetry_request.is_some()
+            && job
+                .context
+                .as_ref()
+                .is_some_and(|root| root.owner() == context.owner())
+        {
+            job.engine_unknown = true;
+        }
         if !ids.is_empty()
             && let Some(refusal) = job.restoring.take()
         {
@@ -1937,6 +2887,13 @@ impl BinanceFutures {
         if let Some(error) = ended {
             job.planning_error = Some(error);
         }
+        // A fill seen after this leg was cancelled leaves the filled part unprotected.
+        if let Some((index, kind)) = cascade_leg
+            && native_response
+            && native_fact.is_none()
+        {
+            job.cascade[index].cut.push(kind);
+        }
         job.ids.extend(modified);
         job.ids.extend(ids);
         job.outstanding = job.outstanding.saturating_sub(1);
@@ -1959,6 +2916,38 @@ impl BinanceFutures {
             BandSource::Last => "/api/v3/ticker/price",
         };
         let url = format!("{}{path}?symbol={}", self.urls.rest, check.symbol);
+        if !self.send_public_read(cx, command, root, url, Call::BandReference(check.clone())) {
+            self.band_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// A post-only modify's live quote: `!bookTicker` is sampled every 5s, too old to
+    /// say whether the new price would execute.
+    fn send_book_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        check: QuoteCheck,
+    ) {
+        let url = format!(
+            "{}{}?symbol={}",
+            self.urls.rest, self.paths.book_tickers, check.symbol
+        );
+        if !self.send_public_read(cx, command, root, url, Call::BookQuote(check.clone())) {
+            self.quote_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// An unsigned public read under a command's root; false when it was not sent.
+    fn send_public_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        url: String,
+        call: Call,
+    ) -> bool {
         let context = cx.http_leg_context(
             root,
             Policy {
@@ -1973,13 +2962,14 @@ impl BinanceFutures {
             Pending::Trade(Request {
                 command,
                 context,
-                call: Call::BandReference(check.clone()),
+                call: call.clone(),
                 resend: Resend {
                     method: Method::Get,
                     url: url.clone(),
                     query: Query::new(),
                     elements: 0..0,
                 },
+                telemetry_request: None,
             })
         };
         let sent = context.and_then(|context| {
@@ -1993,8 +2983,72 @@ impl BinanceFutures {
             )
             .map_err(|(_, error)| error)
         });
-        if sent.is_err() {
-            self.band_readback(cx, command, check, Err("not sent"));
+        sent.is_ok()
+    }
+
+    /// Refuse a post-only modify whose new price would execute, or whose quote is
+    /// unreadable: Binance cancels such an order instead of moving it.
+    fn quote_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        check: QuoteCheck,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Quote<'a> {
+            #[serde(borrow)]
+            symbol: Cow<'a, str>,
+            #[serde(borrow)]
+            bid_price: Cow<'a, str>,
+            #[serde(borrow)]
+            ask_price: Cow<'a, str>,
+        }
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
+        // USD-M answers one object for a symbol; COIN-M a one-row array.
+        let quote = match response {
+            Ok(r) if (200..300).contains(&r.status) && venue_error(&r).is_none() => {
+                let row = if self.is_inverse() {
+                    serde_json::from_str::<Vec<Quote>>(r.body)
+                        .ok()
+                        .filter(|rows| rows.len() == 1)
+                        .and_then(|rows| rows.into_iter().next())
+                } else {
+                    serde_json::from_str::<Quote>(r.body).ok()
+                };
+                row.filter(|q| q.symbol == check.symbol)
+                    .and_then(|q| Some((positive(&q.bid_price)?, positive(&q.ask_price)?)))
+            }
+            _ => None,
+        };
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        let unchanged = format!("Your {} order was not changed", check.symbol);
+        let refusal = match quote {
+            None => Some(format!(
+                "{unchanged}: Binance's best bid and ask could not be read, so its post-only price could not be checked before the change. Try again shortly"
+            )),
+            Some((_, ask)) if check.side == OrderSide::Buy && check.price >= ask => Some(format!(
+                "{unchanged}: as post-only, a buy at {} would fill against the best ask {} right now, and Binance would cancel it",
+                number(check.price),
+                number(ask)
+            )),
+            Some((bid, _)) if check.side == OrderSide::Sell && check.price <= bid => Some(format!(
+                "{unchanged}: as post-only, a sell at {} would fill against the best bid {} right now, and Binance would cancel it",
+                number(check.price),
+                number(bid)
+            )),
+            Some(_) => None,
+        };
+        if let Some(message) = refusal {
+            job.stop = true;
+            job.planning_error = Some(not_sent(message));
+        }
+        job.outstanding = job.outstanding.saturating_sub(1);
+        if job.outstanding == 0 {
+            self.advance(cx, command);
         }
     }
 
@@ -2135,6 +3189,9 @@ impl BinanceFutures {
         attempt: u8,
         response: Result<Response<'_>, &str>,
     ) {
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            job.pending_cascade = None;
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Proof {
@@ -2163,6 +3220,7 @@ impl BinanceFutures {
                 .store
                 .order(&target.id)
                 .is_none_or(|order| order.filled == 0.0 && order.status != OrderStatus::Closed);
+        let target_id = target.id.clone();
         // Execution requires a triggered child: all three never-triggered fields prove zero fills.
         // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
         let untriggered = |p: &Proof| {
@@ -2216,10 +3274,14 @@ impl BinanceFutures {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
-        if !valid {
-            if let Some(root) = &job.context {
-                let _ = cx.inherit_http_uncertainty(root);
-            }
+        if !valid && let Some(name) = job.leg_names.get(&target_id) {
+            let note = Note::Open(unconfirmed_leg(name, None));
+            job.cascade_notes.push(note);
+        }
+        if valid {
+            job.pm_cancel_ack = None;
+        } else {
+            job.inherit_pm_cancel_uncertainty(cx);
             job.stop = true;
             job.planning_error = Some(VenueError {
                 outcome: Some(Outcome::Unknown),
@@ -2234,13 +3296,1025 @@ impl BinanceFutures {
         }
     }
 
+    /// The cancelled entry's own row decides its legs: only a cancel with zero
+    /// fill takes them, and any read that cannot prove that leaves them open by
+    /// name. Legs come from Binance, so a lagging store never hides one. Any fill
+    /// seen for the entry outranks a read reporting none (TEAL-19).
+    fn cascade_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct EntryRow {
+            #[serde(deserialize_with = "crate::options::native_id")]
+            order_id: u64,
+            symbol: String,
+            status: String,
+            /// Read only to store a fill.
+            #[serde(default)]
+            orig_qty: Option<String>,
+            executed_qty: String,
+            client_order_id: String,
+            side: String,
+            position_side: String,
+            time: f64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegRow {
+            algo_id: u64,
+            client_algo_id: String,
+            symbol: String,
+            side: String,
+            position_side: String,
+            reduce_only: bool,
+            algo_status: String,
+        }
+        enum LegRead {
+            Live(String, u64),
+            /// Binance's own row reports the leg ended; its store row ends with it.
+            Ended(CancelTarget, OrderStatus),
+            Resolved,
+        }
+        let protocol_now = cx.protocol_now();
+        let pm = self.options.portfolio_margin;
+        let link_layout = self.link().expect("only linked profiles cascade");
+        let (leg_read, conditional_order) = if pm {
+            (crate::paths::PM_ALGO_QUERY, self.paths.conditional_order)
+        } else {
+            (self.paths.conditional_order, self.paths.conditional_order)
+        };
+        let mut bind = None;
+        let mut ended = None;
+        let mut fill = None;
+        let mut open_fill = None;
+        // Held apart while its answer is decided, so the retained fill evidence can be read.
+        let Some(mut job) = self.trading.jobs.remove(&request.command) else {
+            return;
+        };
+        job.pending_cascade = None;
+        let body = match response {
+            Err(error) => Err((0, error.to_owned())),
+            Ok(response) => match venue_error(&response) {
+                Some(error) => Err(error),
+                None => Ok(response.body),
+            },
+        };
+        let mut follow = Vec::new();
+        if let (Call::CascadeEntry(_), Ok(body)) = (&request.call, &body) {
+            // Its execution, before any check below may refuse the row.
+            let _ = self.report_undecoded(cx.store, body, false);
+        }
+        match request.call {
+            Call::CascadeEntry(index) => {
+                let cascade = &job.cascade[index];
+                let decided = body.map_err(|(_, message)| message).and_then(|body| {
+                    let row = serde_json::from_str::<EntryRow>(body)
+                        .map_err(|_| "unreadable order row".to_owned())?;
+                    // PM keys its orders by our client ID, the others by Binance's.
+                    let own = if pm {
+                        row.client_order_id == cascade.entry && row.order_id > 0
+                    } else {
+                        cascade.entry.parse() == Ok(row.order_id)
+                    };
+                    if !own || row.symbol != cascade.symbol {
+                        return Err("foreign order row".into());
+                    }
+                    let Some(link) = link_layout.entry(Some(&row.client_order_id)) else {
+                        return Ok(EntryReadBack::Unlinked);
+                    };
+                    // Only an exact zero proves the entry unfilled.
+                    let filled = row
+                        .executed_qty
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .ok_or("unreadable fill size")?;
+                    if filled > 0.0 {
+                        // A partly filled entry keeps its legs for the filled part. Its
+                        // fill reaches the store, which may never have seen it, whether
+                        // or not the row shows the entry ended.
+                        let ack = CancelAck {
+                            order_id: row.order_id,
+                            symbol: row.symbol,
+                            status: row.status,
+                            orig_qty: row.orig_qty.ok_or("unreadable order size")?,
+                            executed_qty: row.executed_qty,
+                            client_order_id: None,
+                            orig_client_order_id: None,
+                        };
+                        cancel_quantities(&ack).ok_or("unreadable fill size")?;
+                        return Ok(if canceled_status(&ack.status) {
+                            EntryReadBack::Filled(ack, link.legs)
+                        } else {
+                            EntryReadBack::Open(ack, link.legs)
+                        });
+                    }
+                    match row.status.as_str() {
+                        "CANCELED" => {
+                            let window = bracket_link::in_flight_ms(
+                                link.writes,
+                                WRITE_BOUND_MS,
+                                CLOCK_TOLERANCE_MS,
+                            );
+                            Ok(EntryReadBack::Unfilled {
+                                native: row.order_id,
+                                client: row.client_order_id.clone(),
+                                stem: link.stem.to_owned(),
+                                legs: link.legs,
+                                sides: (row.side, row.position_side),
+                                settled: protocol_now - row.time > window,
+                            })
+                        }
+                        status => Err(format!("its status is {status}")),
+                    }
+                });
+                let target = CancelTarget {
+                    id: cascade.entry.clone(),
+                    symbol: cascade.symbol.clone(),
+                    native: None,
+                };
+                match decided {
+                    Ok(EntryReadBack::Unfilled {
+                        native,
+                        client,
+                        stem,
+                        legs,
+                        sides: (side, position_side),
+                        settled,
+                    }) => {
+                        let cascade = &mut job.cascade[index];
+                        cascade.native = Some(native);
+                        cascade.client.get_or_insert(client);
+                        cascade.linked = true;
+                        cascade.legs = legs;
+                        cascade.stem = stem;
+                        cascade.side = side;
+                        cascade.position_side = position_side;
+                        cascade.settled = settled;
+                        if let Some(evidence) =
+                            self.entry_fill_evidence(Some(cx.store), &job.cascade[index])
+                        {
+                            // A fill already seen outranks a read-back reporting none.
+                            job.fence(index, evidence);
+                        } else if cx
+                            .plan_independent_writes(&request.context, 120, 120_000)
+                            .is_ok()
+                        {
+                            job.independent = true;
+                            let cascade = &job.cascade[index];
+                            for &kind in legs {
+                                follow.push(Planned {
+                                    receipts: Vec::new(),
+                                    method: Method::Get,
+                                    path: leg_read,
+                                    query: Query::new().str(
+                                        "clientAlgoId",
+                                        &format!(
+                                            "{}{}",
+                                            cascade.stem,
+                                            bracket_link::leg_mark(kind)
+                                        ),
+                                    ),
+                                    call: Call::CascadeLeg(index, kind),
+                                    roles: Vec::new(),
+                                });
+                            }
+                        } else {
+                            for &kind in legs {
+                                let name = format!(
+                                    "{} of cancelled entry {}",
+                                    order_name(kind),
+                                    job.cascade[index].entry
+                                );
+                                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+                                    &name,
+                                    Some("cleanup could not be admitted"),
+                                )));
+                            }
+                            job.planning_error =
+                                Some(VenueError::new("Binance cleanup could not be admitted"));
+                        }
+                    }
+                    Ok(EntryReadBack::Unlinked) => {}
+                    Ok(EntryReadBack::Filled(ack, legs)) => {
+                        let names: Vec<&str> = legs
+                            .iter()
+                            .map(|kind| bracket_link::leg_name(*kind))
+                            .collect();
+                        let whole = cancel_quantities(&ack)
+                            .is_some_and(|(amount, filled)| amount > 0.0 && filled >= amount);
+                        job.cascade_notes.push(Note::Open(format!(
+                            "Binance reports entry {} was {} ({}) before it was cancelled, so its {} {} open for the filled part",
+                            cascade.entry,
+                            if whole { "filled" } else { "partly filled" },
+                            ack.executed_qty,
+                            names.join(" and "),
+                            if names.len() > 1 { "stay" } else { "stays" },
+                        )));
+                        let cascade = &mut job.cascade[index];
+                        cascade.legs = legs;
+                        cascade.fenced = Some(FillEvidence::Fill);
+                        fill = Some((
+                            CancelTarget {
+                                native: Some(ack.order_id),
+                                ..target
+                            },
+                            ack,
+                        ));
+                    }
+                    Ok(EntryReadBack::Open(ack, legs)) => {
+                        let names: Vec<&str> = legs
+                            .iter()
+                            .map(|kind| bracket_link::leg_name(*kind))
+                            .collect();
+                        job.cascade_notes.push(Note::Open(format!(
+                            "Binance reports entry {} is {} with {} filled after its cancel, so it may still be open, and its {} {} open for the filled part. Check your open orders",
+                            cascade.entry,
+                            ack.status,
+                            ack.executed_qty,
+                            names.join(" and "),
+                            if names.len() > 1 { "stay" } else { "stays" },
+                        )));
+                        let cascade = &mut job.cascade[index];
+                        cascade.legs = legs;
+                        cascade.fenced = Some(FillEvidence::Fill);
+                        open_fill = Some((
+                            CancelTarget {
+                                native: Some(ack.order_id),
+                                ..target
+                            },
+                            ack,
+                        ));
+                    }
+                    Err(reason) => {
+                        let note = Note::Open(cascade.unconfirmed(&reason));
+                        job.cascade_notes.push(note);
+                    }
+                }
+            }
+            // A fenced entry's legs stay by design: its note already says so.
+            Call::CascadeLeg(index, _) if job.cascade[index].fenced.is_some() => {}
+            Call::CascadeLeg(index, _)
+                if let Some(evidence) =
+                    self.entry_fill_evidence(Some(cx.store), &job.cascade[index]) =>
+            {
+                job.fence(index, evidence);
+            }
+            Call::CascadeLeg(index, kind) => {
+                let cascade = &job.cascade[index];
+                let expected = format!("{}{}", cascade.stem, bracket_link::leg_mark(kind));
+                let live = match body {
+                    // The entry names this leg, so absence on a recent entry may be a
+                    // placement still in flight; on an older one it was never placed.
+                    // Without Binance's ID no held row is ended; the orders snapshot decides it.
+                    Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)) if cascade.settled => {
+                        Ok(LegRead::Resolved)
+                    }
+                    Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)) => {
+                        Err("Binance has no record of it yet".to_owned())
+                    }
+                    Err((_, message)) => Err(message),
+                    Ok(body) => match serde_json::from_str::<LegRow>(body) {
+                        Ok(row)
+                            if row.algo_id > 0
+                                && row.client_algo_id.len() == link_layout.len
+                                && row.client_algo_id == expected
+                                && row.symbol == cascade.symbol
+                                // Hedge mode closes through the entry's own position side.
+                                && (row.reduce_only
+                                    || (matches!(row.position_side.as_str(), "LONG" | "SHORT")
+                                        && row.position_side == cascade.position_side))
+                                && matches!(row.side.as_str(), "BUY" | "SELL")
+                                && row.side != cascade.side =>
+                        {
+                            // PM keys algos by our client algo ID, the others by Binance's.
+                            let id = if pm {
+                                row.client_algo_id
+                            } else {
+                                row.algo_id.to_string()
+                            };
+                            let target = |id| CancelTarget {
+                                id,
+                                symbol: row.symbol.clone(),
+                                native: Some(row.algo_id),
+                            };
+                            match row.algo_status.as_str() {
+                                "NEW" if cascade.cancelling.contains(&id) => Ok(LegRead::Resolved),
+                                "NEW" => Ok(LegRead::Live(id, row.algo_id)),
+                                // Ended with no live child, mapped as the private stream maps
+                                // it: a FINISHED leg's order has completed.
+                                "CANCELED" | "EXPIRED" | "REJECTED" => {
+                                    Ok(LegRead::Ended(target(id), OrderStatus::Canceled))
+                                }
+                                "FINISHED" => Ok(LegRead::Ended(target(id), OrderStatus::Closed)),
+                                // A triggering or triggered leg may have a live child.
+                                status => Err(format!("its status is {status}")),
+                            }
+                        }
+                        Ok(_) => Err("its row doesn’t match the entry".to_owned()),
+                        Err(_) => Err("unreadable algo row".to_owned()),
+                    },
+                };
+                match live {
+                    Ok(LegRead::Live(id, native)) => {
+                        job.leg_names.insert(
+                            id.clone(),
+                            format!(
+                                "{} leg {id} of cancelled entry {}",
+                                bracket_link::leg_name(kind),
+                                cascade.entry
+                            ),
+                        );
+                        job.leg_cancels.insert(id.clone(), (index, kind));
+                        let target = CancelTarget {
+                            id,
+                            symbol: cascade.symbol.clone(),
+                            native: Some(native),
+                        };
+                        // PM's algo cancel only acknowledges; its own read proves it.
+                        follow.push(Planned {
+                            receipts: Vec::new(),
+                            method: Method::Delete,
+                            path: conditional_order,
+                            query: Query::new().str("algoId", &native.to_string()),
+                            call: Call::Cancel {
+                                ids: vec![target.id.clone()],
+                                proof: Some(if pm {
+                                    CancelProof::Strategy(target.clone())
+                                } else {
+                                    CancelProof::Algo(target.clone())
+                                }),
+                            },
+                            roles: Vec::new(),
+                        });
+                        if pm {
+                            // Binance's own row binds the leg a lagging store may not hold yet.
+                            bind = Some((target.symbol.clone(), target.id.clone(), native));
+                            follow.push(Planned {
+                                receipts: Vec::new(),
+                                method: Method::Get,
+                                path: crate::paths::PM_ALGO_QUERY,
+                                query: Query::new().str("algoId", &native.to_string()),
+                                call: Call::VerifyPmAlgo { target, attempt: 0 },
+                                roles: Vec::new(),
+                            });
+                        }
+                    }
+                    Ok(LegRead::Ended(target, status)) => ended = Some((target, status)),
+                    Ok(LegRead::Resolved) => {}
+                    Err(reason) => {
+                        let note = Note::Open(cascade.leg_unknown(kind, &reason));
+                        job.cascade_notes.push(note);
+                    }
+                }
+            }
+            _ => unreachable!("only cascade reads"),
+        }
+        for next in follow.into_iter().rev() {
+            job.steps.push_front(vec![next]);
+        }
+        job.outstanding = job.outstanding.saturating_sub(1);
+        let done = job.outstanding == 0;
+        self.trading.jobs.insert(request.command, job);
+        if let Some((symbol, client, native)) = bind {
+            self.bind_strategy_native(&symbol, &client, native);
+        }
+        // Reconciled as a confirmed cancel would be: only a held row bound to this native ends.
+        if let Some((target, status)) = ended {
+            self.mark_captured_ended(cx, &[target], true, status);
+        }
+        if let Some((target, ack)) = fill {
+            self.apply_cancel_ack(cx, &target, &ack);
+        }
+        if let Some((target, ack)) = open_fill {
+            self.apply_read_fill(cx, &target, &ack);
+        }
+        if done {
+            self.advance(cx, request.command);
+        }
+    }
+
+    /// A read-back's fill for an entry Binance still reports open: kept in the
+    /// store and with Binance's fill evidence, and its open orders read again.
+    fn apply_read_fill(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        target: &CancelTarget,
+        ack: &CancelAck,
+    ) {
+        let (amount, filled) = cancel_quantities(ack).expect("validated read-back quantities");
+        self.report_answer(cx.store, ack);
+        let now = cx.now;
+        let inverse = self.is_inverse();
+        if self.cancel_target_is_current(cx, target, false) {
+            cx.store.update_order(&target.id, |order| {
+                order.filled = order.filled.max(filled);
+                order.remaining = (amount - order.filled).max(0.0);
+                if inverse {
+                    order
+                        .extra
+                        .get_or_insert_with(Default::default)
+                        .remaining_native = Some(order.remaining);
+                }
+                order.last_update = now;
+            });
+        }
+        self.observe_native_fill(&ack.symbol, ack.order_id, filled);
+        self.schedule_orders_refresh(cx);
+    }
+
+    /// Binance's order ID for a cascade's entry, where this session knows it.
+    fn entry_native(&self, cascade: &Cascade) -> Option<u64> {
+        cascade.native.or_else(|| {
+            if self.options.portfolio_margin {
+                match self.pm_order_source(&cascade.symbol, &cascade.entry) {
+                    Some(PmOrderSource::Regular(native)) => Some(native),
+                    _ => self.spot_native_order_id(&cascade.symbol, &cascade.entry),
+                }
+            } else {
+                cascade.entry.parse().ok()
+            }
+        })
+    }
+
+    /// The one place a cascade decides whether its entry may have filled: its
+    /// row or lost copy, the fills every source reported for it, in this command or
+    /// before, the session's native fill evidence, or doubt (TEAL-178).
+    fn entry_fill_evidence(
+        &self,
+        store: Option<&Store>,
+        cascade: &Cascade,
+    ) -> Option<FillEvidence> {
+        let stored = store.is_some_and(|store| {
+            store
+                .order(&cascade.entry)
+                .into_iter()
+                .chain(store.lost_order(&cascade.entry))
+                .any(|order| order.filled != 0.0)
+        });
+        let native = self.entry_native(cascade);
+        let retained = self.trading.reported_fills.evidence(
+            &cascade.symbol,
+            native,
+            cascade.client.as_deref(),
+        );
+        let filled = stored
+            || cascade.seen_fill > 0.0
+            || retained == Some(FillEvidence::Fill)
+            || native.is_some_and(|native| self.known_native_filled(&cascade.symbol, native) > 0.0);
+        if filled {
+            return Some(FillEvidence::Fill);
+        }
+        let retained = match retained {
+            Some(FillEvidence::Doubt(doubt)) => Some(doubt),
+            _ => None,
+        };
+        cascade.doubt.or(retained).map(FillEvidence::Doubt)
+    }
+
+    /// The client ID an order answer reports, where it names one.
+    fn answer_client(ack: &CancelAck) -> Option<&str> {
+        ack.client_order_id
+            .as_deref()
+            .or(ack.orig_client_order_id.as_deref())
+    }
+
+    /// An order answer's execution, reported before any check may refuse the answer.
+    fn report_answer(&mut self, store: &Store, ack: &CancelAck) {
+        if ack.order_id == 0 {
+            return;
+        }
+        let report = execution(
+            Some(&ack.status),
+            &ack.executed_qty,
+            None,
+            Some(&ack.orig_qty),
+        );
+        self.report_execution(
+            store,
+            &ack.symbol,
+            Some(ack.order_id),
+            Self::answer_client(ack),
+            report,
+        );
+    }
+
+    /// Whether a report for `symbol`, Binance ID `native` and client ID `client`
+    /// is about the cascade's entry. A known Binance ID decides alone, so another
+    /// incarnation of its client ID is not the entry's.
+    fn entry_match(
+        &self,
+        cascade: &Cascade,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Option<EntryMatch> {
+        if cascade.symbol != symbol {
+            return None;
+        }
+        match (self.entry_native(cascade), native) {
+            (Some(own), Some(native)) => (own == native).then_some(EntryMatch::Proven),
+            _ => (client.is_some() && client == cascade.client.as_deref())
+                .then_some(EntryMatch::Ambiguous),
+        }
+    }
+
+    /// The one way a report about an order's execution reaches the cascades
+    /// (TEAL-178). Every source that can show one (order and trade frames,
+    /// open-orders rows, cancel, modify and read-back answers, history reads)
+    /// calls this before its own acceptance checks, which may discard the report.
+    /// A possibly linked order's report is retained past its command; a running
+    /// cascade counts a fill only when its Binance ID proves it the entry's.
+    pub(crate) fn report_execution(
+        &mut self,
+        store: &Store,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        report: Result<f64, Doubt>,
+    ) {
+        let report = match (report, native) {
+            (Ok(0.0), _) => return,
+            // A fill no Binance ID proves cannot be tied to any order.
+            (Ok(_), None) => Err(Doubt::Unmatched),
+            (report, _) => report,
+        };
+        let Some(link) = self.link() else {
+            return;
+        };
+        if let Some(client) = self.retained_client(store, link, symbol, native, client, report) {
+            let mut fills = std::mem::take(&mut self.trading.reported_fills);
+            fills.record(symbol, native, client.as_deref(), report, || {
+                self.holders(store)
+            });
+            self.trading.reported_fills = fills;
+        }
+        for (command, index, matched) in self.watching(symbol, native, client) {
+            if let Some(job) = self.trading.jobs.get_mut(&command) {
+                let cascade = &mut job.cascade[index];
+                match (report, matched) {
+                    (Ok(filled), EntryMatch::Proven) => {
+                        cascade.seen_fill = cascade.seen_fill.max(filled);
+                    }
+                    (Ok(_), EntryMatch::Ambiguous) => {
+                        cascade.doubt.get_or_insert(Doubt::Unmatched);
+                    }
+                    (Err(doubt), _) => {
+                        cascade.doubt.get_or_insert(doubt);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a report is retained, and under which client ID: only an order
+    /// that may be a linked entry's. A report's own client ID decides. Without
+    /// one (every fill-history row), the order's held row or a running cascade
+    /// must show it may be an entry, so other orders' fills never fill the
+    /// record; doubt is kept unless a held row shows the order plain.
+    fn retained_client(
+        &self,
+        store: &Store,
+        link: Layout,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        report: Result<f64, Doubt>,
+    ) -> Option<Option<String>> {
+        let linked = |client: &str| link.entry(Some(client)).is_some();
+        if let Some(client) = client {
+            return linked(client).then(|| Some(client.to_owned()));
+        }
+        let native = native?;
+        let cascade = self.running_cascades().find_map(|(entry, own, client)| {
+            (entry == symbol && own == Some(native)).then(|| client.map(str::to_owned))
+        });
+        if let Some(client) = cascade {
+            return Some(client);
+        }
+        match self
+            .held_rows(store, symbol)
+            .find(|(own, _)| *own == Some(native))
+        {
+            Some((_, Some(client))) => linked(client).then(|| Some(client.to_owned())),
+            Some((_, None)) => Some(None),
+            None => report.is_err().then_some(None),
+        }
+    }
+
+    /// Each running cascade's symbol, Binance ID where known, and client ID.
+    fn running_cascades(&self) -> impl Iterator<Item = (&str, Option<u64>, Option<&str>)> {
+        self.trading.jobs.values().flat_map(move |job| {
+            job.cascade.iter().map(move |cascade| {
+                (
+                    cascade.symbol.as_str(),
+                    self.entry_native(cascade),
+                    cascade.client.as_deref(),
+                )
+            })
+        })
+    }
+
+    /// The Binance ID and client ID of each order row or lost copy the store
+    /// holds on `symbol`, algo rows aside.
+    fn held_rows<'s>(
+        &'s self,
+        store: &'s Store,
+        symbol: &'s str,
+    ) -> impl Iterator<Item = (Option<u64>, Option<&'s str>)> + 's {
+        store
+            .orders()
+            .iter()
+            .chain(store.lost_orders())
+            .filter(move |order| order.symbol == symbol && !native_algo(order))
+            .map(|order| self.row_identity(order))
+    }
+
+    /// A held order row's Binance ID, where known, and client ID.
+    fn row_identity<'o>(&self, order: &'o Order) -> (Option<u64>, Option<&'o str>) {
+        let pm = self.options.portfolio_margin;
+        let native = if pm {
+            match self.pm_order_source(&order.symbol, &order.id) {
+                Some(PmOrderSource::Regular(native)) => Some(native),
+                _ => self.spot_native_order_id(&order.symbol, &order.id),
+            }
+        } else {
+            order.id.parse().ok()
+        };
+        let client = order
+            .client_order_id
+            .as_deref()
+            .or(pm.then_some(order.id.as_str()));
+        (native, client)
+    }
+
+    /// Every order a held row or running cascade names, indexed once per shed.
+    fn holders(&self, store: &Store) -> Held {
+        let mut natives = HashSet::new();
+        let mut clients = HashSet::new();
+        let mut hold = |symbol: &str, native: Option<u64>, client: Option<&str>| {
+            if let Some(native) = native {
+                natives.insert((symbol.to_owned(), native));
+            }
+            if let Some(client) = client {
+                clients.insert((symbol.to_owned(), client.to_owned()));
+            }
+        };
+        for (symbol, native, client) in self.running_cascades() {
+            hold(symbol, native, client);
+        }
+        for order in store.orders().iter().chain(store.lost_orders()) {
+            if !native_algo(order) {
+                let (native, client) = self.row_identity(order);
+                hold(&order.symbol, native, client);
+            }
+        }
+        Box::new(move |symbol, key, client| {
+            let named = |id: &str| clients.contains(&(symbol.to_owned(), id.to_owned()));
+            match key {
+                ReportKey::Native(native) => {
+                    natives.contains(&(symbol.to_owned(), *native)) || client.is_some_and(named)
+                }
+                ReportKey::Client(own) => named(own),
+            }
+        })
+    }
+
+    /// A report naming only its symbol could not be read: every running cascade
+    /// may have missed its fill, and so may every order held on that symbol that
+    /// may be a linked entry, past this command too.
+    pub(crate) fn doubt_symbol(&mut self, store: &Store, symbol: &str, doubt: Doubt) {
+        for job in self.trading.jobs.values_mut() {
+            for cascade in job
+                .cascade
+                .iter_mut()
+                .filter(|cascade| cascade.symbol == symbol)
+            {
+                cascade.doubt.get_or_insert(doubt);
+            }
+        }
+        let Some(link) = self.link() else {
+            return;
+        };
+        let held: Vec<(Option<u64>, Option<String>)> = self
+            .held_rows(store, symbol)
+            .filter(|(_, client)| client.is_none_or(|client| link.entry(Some(client)).is_some()))
+            .map(|(native, client)| (native, client.map(str::to_owned)))
+            .collect();
+        for (native, client) in held {
+            self.report_execution(store, symbol, native, client.as_deref(), Err(doubt));
+        }
+    }
+
+    /// A report read for its execution alone, as when it fails its full decode:
+    /// what it says about its order, unreadable with no Binance ID. False when it
+    /// names no order. `trade`: it reports one trade's fill, not the order's total.
+    pub(crate) fn report_undecoded(&mut self, store: &Store, text: &str, trade: bool) -> bool {
+        let report = serde_json::from_str::<ExecutionReport>(text).unwrap_or_default();
+        let Some((symbol, native, client)) = report.identity() else {
+            return false;
+        };
+        let execution = match native {
+            None => Err(Doubt::Unreadable),
+            Some(_) if trade => report.trade(),
+            Some(_) => report.execution(),
+        };
+        self.report_execution(store, &symbol, native, client.as_deref(), execution);
+        true
+    }
+
+    /// The private stream dropped, its listen key expired, or a report naming no
+    /// readable order arrived: every running cascade may have missed a fill, so
+    /// its entry may have filled. Nothing ties it to any one order to retain.
+    pub(crate) fn doubt_cascades(&mut self, doubt: Doubt) {
+        for job in self.trading.jobs.values_mut() {
+            for cascade in &mut job.cascade {
+                cascade.doubt.get_or_insert(doubt);
+            }
+        }
+    }
+
+    /// Each running cascade a report's identity may be about, and how surely.
+    fn watching(
+        &self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Vec<(CommandId, usize, EntryMatch)> {
+        self.trading
+            .jobs
+            .iter()
+            .flat_map(|(command, job)| {
+                job.cascade
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, cascade)| {
+                        self.entry_match(cascade, symbol, native, client)
+                            .map(|matched| (*command, index, matched))
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the cascade of `command`'s entry `index` is fenced, fencing it now
+    /// when its entry may have filled since its last check.
+    fn cascade_fenced(&mut self, store: &Store, command: CommandId, index: usize) -> bool {
+        let Some(job) = self.trading.jobs.get(&command) else {
+            return false;
+        };
+        if job.cascade[index].fenced.is_some() {
+            return true;
+        }
+        let Some(evidence) = self.entry_fill_evidence(Some(store), &job.cascade[index]) else {
+            return false;
+        };
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.fence(index, evidence);
+        }
+        true
+    }
+
+    /// The command is ending: an entry that may have filled after the cascade
+    /// cancelled its legs is named, even when no later cascade call noticed it.
+    fn finish_cascade(&mut self, store: &Store, command: CommandId) {
+        let Some(job) = self.trading.jobs.get(&command) else {
+            return;
+        };
+        let late: Vec<(usize, FillEvidence)> = job
+            .cascade
+            .iter()
+            .enumerate()
+            .filter(|(_, cascade)| cascade.fenced.is_none() && !cascade.cut.is_empty())
+            .filter_map(|(index, cascade)| {
+                self.entry_fill_evidence(Some(store), cascade)
+                    .map(|evidence| (index, evidence))
+            })
+            .collect();
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            for (index, evidence) in late {
+                job.fence(index, evidence);
+            }
+        }
+    }
+
+    /// Plans the read-back of each linked entry a cancel covers with no fill
+    /// known, after every cancel, and of each rowless stand-in, whose link only
+    /// Binance knows (TEAL-19). Spot and Options place no linked legs.
+    /// `lapsed`: the private stream is down as it plans, so a fill frame may be missed.
+    fn with_cascade(
+        &self,
+        mut job: Job,
+        orders: &[Order],
+        stand_ins: &[String],
+        lapsed: bool,
+    ) -> Job {
+        let Some(link) = self.link() else {
+            return job;
+        };
+        let pm = self.options.portfolio_margin;
+        let cancelling: Vec<String> = orders
+            .iter()
+            .filter(|order| self.order_uses_strategy(order))
+            .map(|order| order.id.clone())
+            .collect();
+        for order in orders {
+            let entry = link
+                .entry(order.client_order_id.as_deref())
+                .or_else(|| link.entry(Some(&order.id)).filter(|_| pm));
+            if self.order_uses_strategy(order)
+                || order.filled != 0.0
+                || (entry.is_none() && !self.stand_in_may_be_linked(link, order, stand_ins))
+                || job.cascade.iter().any(|c| c.entry == order.id)
+            {
+                continue;
+            }
+            let field = if pm { "origClientOrderId" } else { "orderId" };
+            job.steps.push_back(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: self.paths.order,
+                query: Query::new()
+                    .str("symbol", &order.symbol)
+                    .str(field, &order.id),
+                call: Call::CascadeEntry(job.cascade.len()),
+                roles: Vec::new(),
+            }]);
+            let client = if pm {
+                Some(order.id.clone())
+            } else {
+                order.client_order_id.clone()
+            };
+            job.cascade.push(Cascade {
+                entry: order.id.clone(),
+                client,
+                symbol: order.symbol.clone(),
+                native: self.cancel_target(order).native,
+                linked: entry.is_some(),
+                legs: entry
+                    .as_ref()
+                    .map_or(&[] as &[OrderType], |entry| entry.legs),
+                cancelling: cancelling.clone(),
+                stem: entry.map_or_else(String::new, |entry| entry.stem.to_owned()),
+                side: String::new(),
+                position_side: String::new(),
+                settled: false,
+                cut: Vec::new(),
+                seen_fill: 0.0,
+                doubt: lapsed.then_some(Doubt::Down),
+                fenced: None,
+            });
+        }
+        // The user's own algo cancels in such a command are named if they fail, as
+        // a linked entry's leg where its client ID shows which.
+        if !job.cascade.is_empty() {
+            for order in orders.iter().filter(|o| self.order_uses_strategy(o)) {
+                let client = order.client_order_id.as_deref().unwrap_or(&order.id);
+                let of = job.cascade.iter().find_map(|cascade| {
+                    cascade
+                        .legs
+                        .iter()
+                        .find(|&&kind| {
+                            client == format!("{}{}", cascade.stem, bracket_link::leg_mark(kind))
+                        })
+                        .map(|&kind| (cascade, kind))
+                });
+                let name = match of {
+                    Some((cascade, kind)) => format!(
+                        "{} leg {} of entry {}",
+                        bracket_link::leg_name(kind),
+                        order.id,
+                        cascade.entry
+                    ),
+                    None => format!("{} {}", order_name(order.kind), order.id),
+                };
+                job.leg_names.insert(order.id.clone(), name);
+            }
+        }
+        job
+    }
+
+    /// A rowless stand-in's link: PM names it by our client ID, which shows the
+    /// link itself; the others name it by Binance's ID, so only a read can tell.
+    fn stand_in_may_be_linked(&self, link: Layout, order: &Order, stand_ins: &[String]) -> bool {
+        stand_ins.contains(&order.id)
+            && (!self.options.portfolio_margin || link.entry(Some(&order.id)).is_some())
+    }
+
+    fn queue_modify_reconciliation(&mut self, command: CommandId, intent: Option<ModifyIntent>) {
+        if let Some(intent) = intent {
+            if self.trading.uncertain_modifies.len() == 64 {
+                self.trading.uncertain_modifies.pop_front();
+            }
+            self.trading.uncertain_modifies.push_back((command, intent));
+        }
+    }
+
+    pub(crate) fn reconcile_modifies(&mut self, cx: &mut Cx<'_, Pending>) {
+        while let Some((command, intent)) = self.trading.uncertain_modifies.pop_front() {
+            let read = ModifyRead {
+                command,
+                intent,
+                orders_revision: cx.store.orders_revision(),
+            };
+            if self.background_paused(cx.now) || !self.modify_read_current(cx, &read) {
+                self.modify_read_outcome(cx, &read, false);
+                continue;
+            }
+            let target = &read.intent.target;
+            let query = Query::new().str("symbol", &target.symbol).str(
+                "orderId",
+                &target.native.expect("native modify").to_string(),
+            );
+            // Page writers need their own evidence for the original host command.
+            // One independently owned GET, RetryPolicy::Never, at most 20 seconds.
+            self.background_signed_read(
+                cx,
+                self.paths.order,
+                query,
+                None,
+                Pending::ModifyRead(Box::new(read)),
+            );
+        }
+    }
+
+    fn modify_read_current(&self, cx: &Cx<'_, Pending>, read: &ModifyRead) -> bool {
+        self.trading.mutation_epoch != u64::MAX
+            && self.trading.mutation_epoch == read.intent.epoch
+            && read.orders_revision != u64::MAX
+            && cx.store.orders_revision() == read.orders_revision
+            && self.cancel_target_is_current(cx, &read.intent.target, false)
+    }
+
+    pub(crate) fn modify_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: ModifyRead,
+        response: Result<Response<'_>, &str>,
+    ) {
+        let confirmed = response
+            .ok()
+            .filter(|response| {
+                (200..300).contains(&response.status)
+                    && venue_error(response).is_none()
+                    && self.modify_read_current(cx, &read)
+            })
+            .is_some_and(|response| {
+                self.apply_modify_answer(
+                    cx,
+                    &read.intent.target,
+                    read.intent.post_only,
+                    response.body,
+                    Some((read.intent.price, read.intent.quantity)),
+                )
+                .is_some_and(|result| result.is_ok())
+            });
+        if confirmed {
+            cx.order_command_reconciled(read.command, &read.intent.target.symbol);
+        }
+        self.modify_read_outcome(cx, &read, confirmed);
+    }
+
+    fn modify_read_outcome(&self, cx: &mut Cx<'_, Pending>, read: &ModifyRead, confirmed: bool) {
+        let message = if confirmed {
+            format!(
+                "Binance confirmed your {} order has price {} and size {}",
+                read.intent.target.symbol,
+                number(read.intent.price),
+                number(read.intent.quantity)
+            )
+        } else {
+            UNKNOWN_TEXT.into()
+        };
+        cx.event(
+            Level::Info,
+            "order.amend_reconciled",
+            message,
+            vec![
+                ("command", read.command.into()),
+                ("orderId", read.intent.target.id.clone().into()),
+                ("symbol", read.intent.target.symbol.clone().into()),
+                (
+                    "outcome",
+                    if confirmed { "applied" } else { "unknown" }.into(),
+                ),
+                ("phase", "reconciliation".into()),
+            ],
+        );
+    }
+
     /// Ok when a modify answer proves the order moved, Err with what ended it instead,
     /// None when the answer proves neither for this order.
     fn apply_modify_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         target: &CancelTarget,
+        post_only: bool,
         body: &str,
+        expected: Option<(f64, f64)>,
     ) -> Option<Result<(), VenueError>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -2257,17 +4331,23 @@ impl BinanceFutures {
             return None;
         }
         let answer = serde_json::from_str::<Answer>(body).ok()?;
-        if answer.order_id == 0
-            || target.native != Some(answer.order_id)
-            || answer.symbol != target.symbol
-        {
-            return None;
-        }
         let price = answer
             .price
             .parse::<f64>()
             .ok()
             .filter(|price| price.is_finite() && *price > 0.0);
+        if let Some((expected_price, quantity)) = expected
+            && (Some(answer.order_id) != target.native
+                || answer.symbol != target.symbol
+                || !matches!(
+                    answer.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "FILLED"
+                )
+                || price != Some(expected_price)
+                || answer.orig_qty.parse::<f64>().ok() != Some(quantity))
+        {
+            return None;
+        }
         let ack = CancelAck {
             order_id: answer.order_id,
             symbol: answer.symbol,
@@ -2277,6 +4357,11 @@ impl BinanceFutures {
             client_order_id: None,
             orig_client_order_id: None,
         };
+        // Its execution is its own order's, whether or not it is the target's answer.
+        self.report_answer(cx.store, &ack);
+        if ack.order_id == 0 || target.native != Some(ack.order_id) || ack.symbol != target.symbol {
+            return None;
+        }
         let (amount, filled) = cancel_quantities(&ack)?;
         let ended = match ack.status.as_str() {
             "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
@@ -2288,12 +4373,15 @@ impl BinanceFutures {
         if let Some(ended) = ended {
             self.apply_cancel_ack(cx, target, &ack);
             self.fence_order_snapshots(cx);
+            // The book moved after the quote read: Binance cancels a GTX order that would execute.
+            let message = if post_only && ack.status == "CANCELED" {
+                post_only_cancelled_text(&target.symbol)
+            } else {
+                format!("Your {} order {ended} instead of moving", target.symbol)
+            };
             return Some(Err(VenueError {
                 presents: true,
-                ..VenueError::new(format!(
-                    "Your {} order {ended} instead of moving",
-                    target.symbol
-                ))
+                ..VenueError::new(message)
             }));
         }
         let price = price?;
@@ -2412,6 +4500,11 @@ impl BinanceFutures {
         resend: Resend,
     ) {
         let elements = resend.elements.clone();
+        let unsent_note = self
+            .trading
+            .jobs
+            .get(&command)
+            .and_then(|job| job.unsent_note(&call));
         let sent = self
             .credentials
             .select(CredentialRole::Mutation)
@@ -2423,18 +4516,19 @@ impl BinanceFutures {
                     .then_some(())
             });
         if sent.is_none()
-            && let Some(root) = self
-                .trading
-                .jobs
-                .get(&command)
-                .and_then(|job| job.context.clone())
+            && let Some(root) = self.trading.jobs.get_mut(&command).and_then(|job| {
+                // The in-flight leg has left steps, so failure must name it here.
+                job.cascade_notes.extend(unsent_note.map(Note::Open));
+                job.context.clone()
+            })
         {
-            let error = self.take_trade_failure(
+            self.fail_job(
+                cx,
                 command,
+                &root,
                 not_sent("Binance HTTP lifecycle refused the signature resend"),
                 Some(elements),
             );
-            let _ = cx.fail_context(&root, error);
         }
     }
 
@@ -2449,6 +4543,12 @@ impl BinanceFutures {
         check_client_order_ids(orders)?;
         for opts in orders {
             if let Some(id) = &opts.client_order_id {
+                // A caller ID shaped as a bracket link would cascade to foreign legs (TEAL-19).
+                if self.link().is_some_and(|link| link.reserved(id)) {
+                    return Err(format!(
+                        "Client order ID {id} is reserved for orders with a stop-loss or take-profit"
+                    ));
+                }
                 if self.is_inverse() {
                     return Err("Binance COIN-M does not support caller client order IDs".into());
                 }
@@ -2480,6 +4580,9 @@ impl BinanceFutures {
         let mut replaced: Vec<Order> = Vec::new();
         let pm = self.options.portfolio_margin;
         let replaces_close_orders = !pm && !self.is_spot() && !self.is_options();
+        // A single-lot USD-M/COIN-M entry shares its client ID stem with its
+        // legs, so its cancel can find them from any client (TEAL-19).
+        let link = self.link();
         for opts in orders {
             if replaces_close_orders {
                 for existing in self.conflicting_close_orders(cx, opts) {
@@ -2502,6 +4605,9 @@ impl BinanceFutures {
                 for params in r.iter_mut().chain(a.iter_mut()) {
                     params.1.get_or_insert(LegRole::Entry);
                 }
+                if let (Some(link), [entry]) = (link, r.as_mut_slice()) {
+                    self.link_bracket(cx, link, entry, &mut a)?;
+                }
             }
             regular.extend(r);
             algo.extend(a);
@@ -2522,6 +4628,9 @@ impl BinanceFutures {
         } else {
             1
         };
+        if let Some(link) = link {
+            seal_bracket_links(link, &mut regular, &mut algo, lot_size)?;
+        }
         for lot in regular.chunks(lot_size) {
             let step = match (lot, self.paths.batch_orders) {
                 ([only], _) => Planned {
@@ -2568,6 +4677,51 @@ impl BinanceFutures {
         }
         job.report = Some(PlacementReport::new(&job.steps));
         Ok(job)
+    }
+
+    /// Gives a single-lot entry and its legs one unsealed link stem; the write
+    /// count is sealed once the whole placement's order is known.
+    fn link_bracket(
+        &self,
+        cx: &Cx<'_, Pending>,
+        link: Layout,
+        entry: &mut Params,
+        legs: &mut [Params],
+    ) -> Result<(), String> {
+        let kinds: Vec<OrderType> = legs
+            .iter()
+            .filter_map(|leg| match leg.1 {
+                Some(LegRole::StopLoss) => Some(OrderType::StopLoss),
+                Some(LegRole::TakeProfit) => Some(OrderType::TakeProfit),
+                _ => None,
+            })
+            .collect();
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        let mut random = String::new();
+        let stem = loop {
+            if let Some(stem) = link.unsealed_stem(BROKER_PREFIX, &random) {
+                break stem;
+            }
+            random.push_str(&self.generated_id(cx)?[BROKER_PREFIX.len()..]);
+        };
+        entry.replace(
+            "newClientOrderId",
+            format!("{stem}{}", bracket_link::entry_mark(&kinds)),
+        );
+        for leg in legs {
+            let kind = match leg.1 {
+                Some(LegRole::StopLoss) => OrderType::StopLoss,
+                Some(LegRole::TakeProfit) => OrderType::TakeProfit,
+                _ => continue,
+            };
+            leg.replace(
+                "clientAlgoId",
+                format!("{stem}{}", bracket_link::leg_mark(kind)),
+            );
+        }
+        Ok(())
     }
 
     fn conflicting_close_orders(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Vec<Order> {
@@ -3125,7 +5279,9 @@ impl BinanceFutures {
         amount: Option<f64>,
     ) -> Result<Job, String> {
         if self.trading.jobs.values().any(|job| {
-            job.modifying.as_deref() == Some(id)
+            job.modifying
+                .as_ref()
+                .is_some_and(|modify| modify.target.id == id)
                 || job
                     .amendment
                     .as_ref()
@@ -3337,12 +5493,39 @@ impl BinanceFutures {
         if order.reduce_only && !self.is_inverse() && !cx.store.hedged() {
             query = query.str("reduceOnly", "true");
         }
-        let call = Call::Modify {
+        let post_only = order.time_in_force == Some(TimeInForce::PostOnly);
+        let mut job = single(
+            Method::Put,
+            self.paths.order,
+            query,
+            Call::Modify {
+                target: target.clone(),
+                post_only,
+            },
+        );
+        // Binance cancels a GTX order whose modified price would execute, so the
+        // modify waits for a live quote that shows it would rest.
+        if post_only {
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "",
+                query: Query::new(),
+                call: Call::BookQuote(QuoteCheck {
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    price,
+                }),
+                roles: Vec::new(),
+            }]);
+        }
+        job.modifying = Some(ModifyIntent {
             target,
-            post_only: order.time_in_force == Some(TimeInForce::PostOnly),
-        };
-        let mut job = single(Method::Put, self.paths.order, query, call);
-        job.modifying = Some(order.id.clone());
+            post_only,
+            price,
+            quantity,
+            epoch: self.trading.mutation_epoch,
+        });
         Ok(job)
     }
 
@@ -3853,6 +6036,13 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // -5022 GTX_ORDER_REJECT: post-only placement would take liquidity.
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code
+        Row {
+            key: Key::Int(POST_ONLY_REJECTED),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
+            only: Some(Intent::Place),
+        },
         // FOK_ORDER_REJECT and GTX_ORDER_REJECT (post-only): the book was against
         // the order this time, so a re-priced order may rest; a chaser retries them.
         Row {
@@ -3909,6 +6099,13 @@ fn item_unknown(code: i64) -> bool {
 #[test]
 fn binance_code_table_satisfies_the_engine_invariants() {
     safe_cex_engine::classify::assert_table(&BINANCE);
+}
+
+/// Binance cancelled a post-only order whose modified price would have executed.
+fn post_only_cancelled_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} post-only order was cancelled: its new price would have filled immediately"
+    )
 }
 
 /// Refused before any request was sent.
@@ -3992,6 +6189,46 @@ fn positive_price(value: Option<f64>, precision: f64) -> Result<f64, String> {
 }
 
 /// A COIN-M stop as the algo endpoint names its fields.
+/// Writes into each linked entry and its legs how many writes can follow the
+/// entry's batch up to its last leg, so any client can bound how long a leg
+/// Binance hasn't seen may still be in flight. A placement too long to count is
+/// refused before any write, so no bracket loses its link silently.
+fn seal_bracket_links(
+    link: Layout,
+    regular: &mut [Params],
+    algo: &mut [Params],
+    lot_size: usize,
+) -> Result<(), String> {
+    let batches = regular.len().div_ceil(lot_size);
+    for (row, entry) in regular.iter_mut().enumerate() {
+        let Some(mut id) = entry
+            .get("newClientOrderId")
+            .filter(|id| id.len() == link.len && link.unsealed(id))
+        else {
+            continue;
+        };
+        let stem = id[..link.len - 1].to_owned();
+        let leg_of = |params: &Params| {
+            params
+                .get("clientAlgoId")
+                .is_some_and(|leg| leg.len() == link.len && leg.starts_with(&stem))
+        };
+        let writes = algo
+            .iter()
+            .rposition(leg_of)
+            .map(|last| batches - row / lot_size + last)
+            .ok_or(TOO_MANY_BRACKETS)?;
+        link.seal(&mut id, writes).ok_or(TOO_MANY_BRACKETS)?;
+        for leg in algo.iter_mut().filter(|leg| leg_of(leg)) {
+            let mut leg_id = leg.get("clientAlgoId").expect("matched leg");
+            link.seal(&mut leg_id, writes).ok_or(TOO_MANY_BRACKETS)?;
+            leg.replace("clientAlgoId", leg_id);
+        }
+        entry.replace("newClientOrderId", id);
+    }
+    Ok(())
+}
+
 fn coin_algo_params(params: Params) -> Params {
     let mut out = Params::default();
     out.set("algoType", "CONDITIONAL");
@@ -4168,10 +6405,14 @@ fn canceled_status(status: &str) -> bool {
 }
 
 fn mark_canceled_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String]) {
+    mark_ended_preserving_closed(cx, ids, OrderStatus::Canceled);
+}
+
+fn mark_ended_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String], status: OrderStatus) {
     for id in ids {
         match cx.store.order(id) {
             Some(order) if order.status != OrderStatus::Closed => {
-                cx.store.set_order_status(id, OrderStatus::Canceled);
+                cx.store.set_order_status(id, status);
             }
             Some(_) => {}
             // A lost row has no row to end: the venue's answer ends its kept copy.
@@ -4316,6 +6557,16 @@ impl BinanceFutures {
         targets: &[CancelTarget],
         strategy: bool,
     ) {
+        self.mark_captured_ended(cx, targets, strategy, OrderStatus::Canceled);
+    }
+
+    fn mark_captured_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        targets: &[CancelTarget],
+        strategy: bool,
+        status: OrderStatus,
+    ) {
         let mut unchanged = Vec::new();
         for target in targets {
             let current = self.cancel_target_is_current(cx, target, strategy);
@@ -4324,7 +6575,7 @@ impl BinanceFutures {
                 unchanged.push(target.id.clone());
             }
         }
-        mark_canceled_preserving_closed(cx, &unchanged);
+        mark_ended_preserving_closed(cx, &unchanged, status);
         self.fence_order_snapshots(cx);
     }
 
@@ -4360,6 +6611,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) -> bool {
         let (amount, filled) = cancel_quantities(ack).expect("validated cancellation quantities");
+        self.report_answer(cx.store, ack);
         let now = cx.now;
         let inverse = self.is_inverse();
         let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
@@ -4412,8 +6664,10 @@ impl BinanceFutures {
         match proof {
             CancelProof::One(target) => {
                 let Ok(ack) = serde_json::from_str::<CancelAck>(body) else {
+                    let _ = self.report_undecoded(cx.store, body, false);
                     return invalid();
                 };
+                self.report_answer(cx.store, &ack);
                 if !self.valid_cancel_ack(&target, &ack) {
                     return invalid();
                 }
@@ -4457,6 +6711,9 @@ impl BinanceFutures {
             }
             CancelProof::Batch(targets) => {
                 let Ok(rows) = serde_json::from_str::<Vec<CancelRow>>(body) else {
+                    for row in serde_json::from_str::<Vec<&RawValue>>(body).unwrap_or_default() {
+                        let _ = self.report_undecoded(cx.store, row.get(), false);
+                    }
                     return invalid();
                 };
                 let mismatched = rows.len() != targets.len();
@@ -4473,6 +6730,7 @@ impl BinanceFutures {
                 for row in rows {
                     match row {
                         CancelRow::Order(ack) => {
+                            self.report_answer(cx.store, &ack);
                             let Some(target) = targets
                                 .iter()
                                 .find(|target| target.native == Some(ack.order_id))
@@ -5190,6 +7448,198 @@ fn may_resend(stopped_before: bool, job_live: bool) -> bool {
 
 #[cfg(test)]
 mod resend_guard_tests {
+    use super::*;
+    use safe_cex_engine::{Action, Event, Notice, SocketId, Venue, book::Book};
+
+    struct ResendRefusal(BinanceFutures);
+
+    impl Venue for ResendRefusal {
+        type Pending = Pending;
+        fn capture_http_reconciliation(
+            &self,
+            pending: &Pending,
+        ) -> Result<
+            safe_cex_engine::request_context::ReconciliationData,
+            safe_cex_engine::request_context::Error,
+        > {
+            self.0.capture_http_reconciliation(pending)
+        }
+        fn start(&mut self, _: &mut Cx<'_, Pending>) {}
+        fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: &str) {
+            panic!("{error}");
+        }
+        fn on_sign_error(&mut self, _: &mut Cx<'_, Pending>, _: Pending, error: VenueError) {
+            panic!("{error:?}");
+        }
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+            let Command::CancelOrders { command, .. } = command else {
+                unreachable!()
+            };
+            let (selection, credentials) =
+                self.0.credentials.select(CredentialRole::Mutation).unwrap();
+            let policy = Policy {
+                operation: Operation::Mutation,
+                credential: Some(selection.credential(credentials.credential.clone())),
+                timeout_ms: 20_000,
+                pacing: None,
+                retry: RetryPolicy::DefinitiveRefusal,
+            };
+            let root = cx.admit_http_command(policy).unwrap();
+            let mut job = Job {
+                context: Some(root),
+                ..Job::default()
+            };
+            job.leg_names.insert(
+                "201".into(),
+                "stop-loss leg 201 of cancelled entry 77".into(),
+            );
+            job.leg_names.insert(
+                "202".into(),
+                "take-profit leg 202 of cancelled entry 77".into(),
+            );
+            for (id, algo) in [("77", false), ("201", true), ("202", true)] {
+                let target = CancelTarget {
+                    id: id.into(),
+                    symbol: "BTCUSDT".into(),
+                    native: id.parse().ok(),
+                };
+                job.steps.push_back(vec![Planned {
+                    receipts: Vec::new(),
+                    method: Method::Delete,
+                    path: if algo {
+                        "/fapi/v1/algoOrder"
+                    } else {
+                        "/fapi/v1/order"
+                    },
+                    query: Query::new().str(if algo { "algoId" } else { "orderId" }, id),
+                    call: Call::Cancel {
+                        ids: vec![id.into()],
+                        proof: Some(if algo {
+                            CancelProof::Algo(target)
+                        } else {
+                            CancelProof::One(target)
+                        }),
+                    },
+                    roles: Vec::new(),
+                }]);
+            }
+            self.0.trading.jobs.insert(command, job);
+            self.0.advance(cx, command);
+        }
+
+        fn on_response(
+            &mut self,
+            cx: &mut Cx<'_, Pending>,
+            pending: Pending,
+            response: Response<'_>,
+        ) {
+            // The first signature refusal is proven, but credentials are no longer
+            // available when its retry tries to select them.
+            if response.status == 400 {
+                self.0.credentials = Default::default();
+            }
+            let Pending::Trade(request) = pending else {
+                unreachable!()
+            };
+            self.0.on_trade_response(cx, request, Ok(response));
+        }
+    }
+
+    #[test]
+    fn a_synchronously_refused_leg_resend_keeps_its_open_order_warning() {
+        let (venue, signer) =
+            crate::test_config::keyed(crate::Variant::UsdM, "api-key", "fixture-seed").build();
+        let mut engine = safe_cex_engine::test_support::seeded_engine(ResendRefusal(venue));
+        engine.set_signer(Some(signer)).unwrap();
+        engine.start(1000.);
+        engine.handle(
+            1000.,
+            Event::Command(Command::CancelOrders {
+                command: 9,
+                ids: vec!["201".into()],
+            }),
+        );
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1000.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(1001., Event::HttpResponse { request: requests[0].id, response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"symbol":"BTCUSDT","orderId":77,"origQty":"1","executedQty":"0","status":"CANCELED"}"#,
+        }});
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, 1001.);
+        let requests: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        engine.handle(
+            1002.,
+            Event::HttpResponse {
+                request: requests[0].id,
+                response: Response {
+                    status: 400,
+                    headers: "",
+                    body: r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+                },
+            },
+        );
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 9, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{actions:?}");
+        let text = errors[0].legacy_text();
+        assert_eq!(errors[0].venue_code.as_deref(), Some("-1022"));
+        assert!(
+            text.contains("take-profit leg 202 of cancelled entry 77"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Check your open orders and cancel it if it’s still there"),
+            "{text}"
+        );
+        assert!(
+            text.contains("stop-loss leg 201 of cancelled entry 77")
+                && text.contains("may still be open"),
+            "{text}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Http(safe_cex_engine::HttpRequest {
+                    method: Method::Delete,
+                    ..
+                })
+            )),
+            "{actions:?}"
+        );
+    }
+
     #[test]
     fn a_stopping_or_ended_job_never_resends() {
         assert!(super::may_resend(false, true));
@@ -5262,5 +7712,242 @@ mod notification_display_tests {
             assert_eq!(rendered.kind, refusal.kind);
             assert_eq!(rendered.venue_code, refusal.venue_code);
         }
+    }
+}
+
+#[cfg(test)]
+mod reported_fills_tests {
+    use super::{Doubt, FillEvidence, Held, REPORTED_FILLS, ReportKey, ReportedFills, execution};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Every order is still held by a row or a running cascade.
+    fn held() -> Held {
+        Box::new(|_, _, _| true)
+    }
+
+    fn forgotten() -> Option<FillEvidence> {
+        Some(FillEvidence::Doubt(Doubt::Forgotten))
+    }
+
+    #[test]
+    fn the_retained_fills_stay_bounded_and_keep_the_largest_report() {
+        let mut fills = ReportedFills::default();
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), held);
+        fills.record("BTCUSDT", Some(77), None, Ok(0.002), held);
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        // Its Binance ID unknown, a report under its client ID is not proof.
+        assert!(
+            fills.evidence("BTCUSDT", None, Some("linked"))
+                == Some(FillEvidence::Doubt(Doubt::Unmatched))
+        );
+        assert!(fills.evidence("ETHUSDT", None, Some("linked")).is_none());
+        for native in 1_000..1_000 + REPORTED_FILLS as u64 {
+            fills.record("ETHUSDT", Some(native), None, Ok(1.0), held);
+        }
+        assert_eq!(fills.len, REPORTED_FILLS);
+        let kept: usize = fills.symbols.values().map(|orders| orders.len()).sum();
+        assert_eq!(kept, REPORTED_FILLS);
+        // The fullest symbol's lowest Binance ID went, as doubt for that order alone.
+        assert_eq!(fills.forgotten_len, 1);
+        assert!(fills.evidence("ETHUSDT", Some(1_000), None) == forgotten());
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+    }
+
+    #[test]
+    fn a_report_let_go_leaves_doubt_for_its_own_order_only() {
+        let mut fills = ReportedFills::default();
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), held);
+        for native in 1_000..1_000 + REPORTED_FILLS as u64 {
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), held);
+        }
+        // 77's fill went first: it is doubt, never proof of none, under either ID.
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == forgotten());
+        assert!(fills.evidence("BTCUSDT", None, Some("linked")) == forgotten());
+        // No floor: an older or newer order nothing reported about stays clear.
+        for native in [1, 76, 78, 900_000] {
+            assert!(
+                fills.evidence("BTCUSDT", Some(native), None).is_none(),
+                "{native}"
+            );
+        }
+        assert!(fills.evidence("BTCUSDT", Some(1_000), None) == Some(FillEvidence::Fill));
+        assert!(fills.evidence("ETHUSDT", Some(77), None).is_none());
+        // A report naming it again speaks for it; the others are no longer held.
+        let only_77 = || -> Held { Box::new(|_, key, _| *key == ReportKey::Native(77)) };
+        fills.record("BTCUSDT", Some(77), None, Ok(0.004), only_77);
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        assert_eq!(fills.len, 1);
+        // A report naming only a client ID, let go, leaves that client ID in doubt.
+        let mut fills = ReportedFills::default();
+        for client in 0..=REPORTED_FILLS {
+            let client = format!("linked-{client}");
+            fills.record("BTCUSDT", None, Some(&client), Err(Doubt::Unreadable), held);
+        }
+        assert_eq!(fills.len, REPORTED_FILLS);
+        assert!(fills.evidence("BTCUSDT", Some(5), Some("linked-0")) == forgotten());
+        assert!(fills.evidence("BTCUSDT", None, Some("linked-0")) == forgotten());
+        assert!(fills.evidence("BTCUSDT", Some(900_000), None).is_none());
+        assert!(
+            fills
+                .evidence("BTCUSDT", Some(900_000), Some("plain-9"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reports_for_orders_nothing_holds_go_without_doubt() {
+        let mut fills = ReportedFills::default();
+        let only_77 = || -> Held { Box::new(|_, key, _| *key == ReportKey::Native(77)) };
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), only_77);
+        for native in 1_000..1_000 + 3 * REPORTED_FILLS as u64 {
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), only_77);
+            assert!(fills.len <= REPORTED_FILLS);
+        }
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        assert_eq!(fills.forgotten_len, 0);
+        assert!(fills.evidence("BTCUSDT", Some(1_000), None).is_none());
+    }
+
+    #[test]
+    fn doubt_for_orders_let_go_is_pruned_to_those_still_held() {
+        let mut fills = ReportedFills::default();
+        // A store that holds 6,000 orders at most, as Binance's open-order limits bound it.
+        let window = Rc::new(Cell::new(0_u64));
+        let held = || -> Held {
+            let window = Rc::clone(&window);
+            Box::new(move |_, key, _| match key {
+                ReportKey::Native(native) => *native + 6_000 > window.get(),
+                ReportKey::Client(_) => false,
+            })
+        };
+        for native in 0..20 * REPORTED_FILLS as u64 {
+            window.set(native);
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), held);
+            assert!(fills.len <= REPORTED_FILLS);
+            assert!(
+                fills.forgotten_len <= 2 * 6_000 + REPORTED_FILLS,
+                "{native}"
+            );
+        }
+        assert!(fills.evidence("BTCUSDT", Some(0), None).is_none());
+    }
+
+    #[test]
+    fn a_report_proves_a_fill_only_when_its_figures_agree() {
+        assert_eq!(
+            execution(Some("NEW"), "0", Some("0"), Some("0.010")),
+            Ok(0.0)
+        );
+        assert_eq!(
+            execution(
+                Some("PARTIALLY_FILLED"),
+                "0.004",
+                Some("0.004"),
+                Some("0.010")
+            ),
+            Ok(0.004)
+        );
+        assert_eq!(execution(Some("CANCELED"), "0", None, None), Ok(0.0));
+        for (status, cumulative, last, size, doubt) in [
+            (Some("FILLED"), "x", None, None, Doubt::Unreadable),
+            (Some("NEW"), "-0.004", None, None, Doubt::Unreadable),
+            (Some("NEW"), "NaN", None, None, Doubt::Unreadable),
+            (Some("NEW"), "0", Some("x"), None, Doubt::Unreadable),
+            (
+                Some("PARTIALLY_FILLED"),
+                "0",
+                Some("0.004"),
+                None,
+                Doubt::Contradictory,
+            ),
+            (
+                Some("FILLED"),
+                "0",
+                None,
+                Some("0.010"),
+                Doubt::Contradictory,
+            ),
+            (
+                Some("PARTIALLY_FILLED"),
+                "0",
+                None,
+                None,
+                Doubt::Contradictory,
+            ),
+            (
+                Some("CANCELED"),
+                "0.020",
+                None,
+                Some("0.010"),
+                Doubt::Contradictory,
+            ),
+        ] {
+            assert_eq!(
+                execution(status, cumulative, last, size),
+                Err(doubt),
+                "{status:?} {cumulative} {last:?} {size:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(-5022, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &BINANCE,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &BINANCE,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

@@ -29,39 +29,60 @@ pub(super) fn book_topic(inst_id: &str) -> Topic<'_> {
 fn candle_channel(interval: Interval) -> Option<String> {
     bar(interval).map(|bar| format!("candle{bar}"))
 }
+pub(super) enum MissingTopic {
+    /// First refusal: the topic is retired now.
+    Retired,
+    /// The topic was already retired.
+    Repeat,
+}
+/// The topic a 60018 message names when the frame carries no `arg`: OKX's
+/// `...channel:<channel>,instId:<instId> doesn't exist. ...`, or the exact
+/// `<channel> subscribe for <instId> doesn't exist`.
+fn refused_topic(msg: &str) -> Option<(&str, &str)> {
+    let token = |value: &str| {
+        !value.is_empty() && !value.contains(|c: char| c.is_whitespace() || c == ',' || c == ':')
+    };
+    let (channel, id) = match msg.split_once("channel:") {
+        Some((_, rest)) => {
+            let (channel, rest) = rest.split_once(",instId:")?;
+            (channel, rest.split_once(" doesn't exist")?.0)
+        }
+        None => msg
+            .strip_suffix(" doesn't exist")?
+            .split_once(" subscribe for ")?,
+    };
+    (token(channel) && token(id)).then_some((channel, id))
+}
 impl Okx {
+    /// A native 60018 refusal of a desired public topic retires it while the
+    /// catalogue keeps its instrument. `None`: not such a refusal, reported as before.
     pub(super) fn retire_missing_public_topic(
         &mut self,
         cx: &Cx<'_, Pending>,
         message: &wire::Message<'_>,
-    ) -> bool {
+    ) -> Option<MissingTopic> {
         if message.code != "60018" || !message.arg.inst_type.is_empty() {
-            return false;
+            return None;
         }
         let (channel, id) = if !message.arg.channel.is_empty() && !message.arg.inst_id.is_empty() {
             (message.arg.channel, message.arg.inst_id)
         } else if message.arg.channel.is_empty() && message.arg.inst_id.is_empty() {
-            let Some((channel, id)) = message
-                .msg
-                .strip_suffix(" doesn't exist")
-                .and_then(|msg| msg.split_once(" subscribe for "))
-            else {
-                return false;
-            };
-            (channel, id)
+            refused_topic(message.msg)?
         } else {
-            return false;
+            return None;
         };
         let key = interest_key(&Topic::instrument(channel, id));
+        if self.refused_public_topics.contains_key(&key) {
+            return Some(MissingTopic::Repeat);
+        }
         // Bind the refusal to a real desired interest, never arbitrary wire input.
-        if !self
-            .desired_socket_interests(cx.store, PUBLIC)
+        self.desired_socket_interests(cx.store, PUBLIC)
             .iter()
             .any(|interest| interest.key.as_ref() == key)
-        {
-            return false;
-        }
-        self.refused_public_topics.insert(key)
+            .then(|| {
+                self.refused_public_topics.insert(key, id.to_owned());
+                MissingTopic::Retired
+            })
     }
 
     /// The feed and key `desired_socket_interests` streams `topic` under.
@@ -95,7 +116,7 @@ impl Okx {
         let mut values = Vec::new();
         let mut add = |topic: Topic<'_>| {
             let key = interest_key(&topic);
-            if channel != PUBLIC || !self.refused_public_topics.contains(&key) {
+            if channel != PUBLIC || !self.refused_public_topics.contains_key(&key) {
                 values.push(Interest::from_wire_args(key));
             }
         };

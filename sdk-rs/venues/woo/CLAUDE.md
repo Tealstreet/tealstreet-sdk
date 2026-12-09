@@ -55,6 +55,11 @@ fingerprints; it adds no production credential holder or crypto primitive.
 
 # Dispatched write rate limits
 
+Native host request allowances refuse legacy reads before HTTP handoff. Keep
+their typed rate limit and not-sent facts through candle/history completion;
+do not turn a refused readback into a transport retry. A prior setting write
+still leaves an unconfirmed readback unknown. Queued jobs name their own intent.
+
 HTTP 429 or WOO code `-1003` after a dispatched write is `RateLimited` with an
 `Unknown` outcome, never proof of refusal or permission to resend. HTTP 429 takes
 precedence over body codes; read retries and pre-send `NotSent` remain separate.
@@ -94,3 +99,15 @@ The auth frame's `timestamp` is a JSON integer. WOO refuses the f64 form
 (`1700000000000.0`) with `"timestamp invalid"`; until TEAL-192 every Rust-build
 private stream sent it, so no WOO account received live order updates. Tests
 compare the raw frame, because parsed `Value`s can't tell the two forms apart.
+
+# Trailing-stop amends
+
+A WOO trailing-stop amend is one native `PUT /v3/algo/order/{id}` (TEAL-249): a refused edit
+leaves the stop working. The edit keeps WOO's high-water mark, so the callback is measured from
+it, not from last. See `sdk-rs/venues/woo/README.md` "Trailing-stop amends".
+
+# Entry-cancel TP/SL cascade
+
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".

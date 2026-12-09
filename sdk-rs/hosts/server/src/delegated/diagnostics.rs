@@ -80,6 +80,7 @@ mod tests {
             error_kind: Some(safe_cex_engine::ErrorKind::AuthPermission),
             venue_code: Some(10010),
             released: false,
+            resident_limit: None,
         });
         assert_eq!(
             fields,

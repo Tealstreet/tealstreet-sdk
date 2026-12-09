@@ -374,7 +374,7 @@ const start = (ctx: Worker, shared = false) => {
     failedWorker = undefined;
     const started = await exchangeWorker.start();
     if (!started) {
-      if (exchangeWorker.retryTimedOutStart()) {
+      if (exchangeWorker.isRouteHeld || exchangeWorker.retryTimedOutStart()) {
         exchangeWorker.onStartRetrySucceeded = () => startTelegramWorker(exchangeWorker, payload);
         return;
       }

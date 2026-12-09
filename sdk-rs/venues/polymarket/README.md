@@ -1,5 +1,15 @@
 # Polymarket signing
 
+## Rowless named cancellation
+
+`CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
+an algo naming its own lost order (TEAL-25). A missing row without that flag
+refuses the whole batch NotSent before starting a trading job. The native
+request still cancels by id alone and sends no market; `not_canceled` remains
+a failed command rather than a successful cancellation.
+
+## Signing
+
 The connector uses CLOB V2 on Polygon (chain 137): EIP-712 wallet signatures
 for L1 credential derivation and orders, and URL-safe base64 HMAC-SHA256 over
 `seconds + method + path + exact body` for L2 REST authentication. Query strings
@@ -53,3 +63,33 @@ logging signed bodies or credentials. Definite native refusals remain refusals.
 The immutable one-times leverage read also writes native SETTINGS rails for the
 requested symbol. Server and LOCAL SCXF consumers observe that confirmed result
 through FrameStore; no TypeScript cache mutation or private request is required.
+
+## Limit amends
+
+The CLOB has no order modify or replace endpoint, so an amend cancels the
+order, proves the cancel and its final fills, then places the unfilled rest
+(TEAL-243). A replacement refused after the cancel loses the order, so before
+the cancel the amend refuses `NotSent`, with "Your … order was not changed",
+any replacement the venue would refuse by a rule it publishes:
+
+- price outside tick to 1 − tick, an unsupported tick size, or an inactive
+  market (`prepare`, as for any placement);
+- unfilled shares (the amended total less every known fill) below the
+  market's `orderMinSize`;
+- a balance short of what the replacement needs. Open orders reserve
+  `balance − Σ(openOrderSize − filledAmount)` ([order lifecycle](https://docs.polymarket.com/concepts/order-lifecycle)):
+  collateral for buys, the token's shares for sells. Only a replacement
+  holding more than the cancel frees reads `GET /balance-allowance` (COLLATERAL
+  for a buy, CONDITIONAL with the `token_id` for a sell). It is compared against
+  that balance less the other open orders on the same asset. A failed or
+  unreadable read also refuses `NotSent`: "Polymarket's balance couldn't be read. Try again."
+
+Not checked: allowances (the original order already cleared the same spender)
+and fees, which Polymarket does not publish as a reservation. Fills after the
+check can still leave too little to re-place, and a balance that moves
+between the read and the replacement can still refuse it. Both end "was
+cancelled and its replacement was declined", never Unknown, and nothing is
+resent.
+
+Legacy TS (`updateOrder`) cancels first with none of these checks. Rust
+deviates only to avoid the loss.

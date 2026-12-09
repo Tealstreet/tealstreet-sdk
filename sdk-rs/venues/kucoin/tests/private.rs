@@ -183,6 +183,22 @@ impl Harness {
     fn pace(&mut self) {
         self.advance(20.0);
     }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        let band = self.http("/api/v1/contracts/XBTUSDTM");
+        self.respond(
+            &band,
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.pace();
+        }
+    }
     fn advance(&mut self, delay: f64) {
         let i = self
             .actions
@@ -410,6 +426,71 @@ fn an_account_read_the_ip_whitelist_refuses_is_a_named_auth_failure() {
     );
 }
 
+/// The last read failure the engine reported, as its code and closed `kind` field.
+fn read_failure_notice(actions: &[Action]) -> Option<(&'static str, Option<String>)> {
+    actions.iter().rev().find_map(|a| match a {
+        Action::Notice(safe_cex_engine::Notice::Event(event))
+            if event.code == "auth.rejected" || event.code == "request.failed" =>
+        {
+            let kind = event
+                .fields
+                .iter()
+                .find(|(name, _)| *name == "kind")
+                .and_then(|(_, value)| value.as_str().map(str::to_owned));
+            Some((event.code, kind))
+        }
+        _ => None,
+    })
+}
+#[test]
+fn an_account_read_refusing_the_key_is_a_classified_auth_failure() {
+    // KuCoin common errors (https://www.kucoin.com/docs-new/errors): 400003 the key does not
+    // exist, 400004 its passphrase is wrong, 400007 it lacks the permission.
+    for (code, kind) in [
+        ("400003", "authInvalid"),
+        ("400004", "authInvalid"),
+        ("400007", "authPermission"),
+    ] {
+        for status in [400, 401] {
+            let mut h = Harness::new();
+            h.ready();
+            h.poll();
+            let body = format!(r#"{{"code":"{code}","msg":"Invalid KC-API-PASSPHRASE."}}"#);
+            for _ in 0..3 {
+                let r = h.http("/positions");
+                h.respond(&r, status, &body);
+            }
+            assert_eq!(
+                read_failure_notice(&h.actions),
+                Some(("auth.rejected", Some(kind.to_owned()))),
+                "{code} at HTTP {status}: {:?}",
+                h.actions
+            );
+        }
+    }
+}
+#[test]
+fn an_account_read_our_request_or_clock_failed_stays_a_failed_read() {
+    // A missing header or a signature refusal can be our own request; each is sent as often as
+    // `account_result` retries it. 400002 (timestamp) first resyncs the clock and replays (clock.rs).
+    for (code, attempts) in [("400001", 3), ("400005", 2)] {
+        let mut h = Harness::new();
+        h.ready();
+        h.poll();
+        let body = format!(r#"{{"code":"{code}","msg":"refused"}}"#);
+        for _ in 0..attempts {
+            let r = h.http("/positions");
+            h.respond(&r, 400, &body);
+        }
+        assert_eq!(
+            read_failure_notice(&h.actions),
+            Some(("request.failed", None)),
+            "{code}: {:?}",
+            h.actions
+        );
+    }
+}
+
 #[test]
 fn failed_positions_snapshot_never_becomes_empty() {
     let mut h = Harness::new();
@@ -566,6 +647,7 @@ fn documented_partial_order_events_preserve_safety_fields_through_amend() {
             price: Some(91.0),
             amount: None,
         }));
+        h.in_band();
         h.reply(
             &format!("/orders/{id}"),
             r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -607,6 +689,7 @@ fn unknown_partial_order_requires_rest_metadata_before_amending() {
         price: Some(101.0),
         amount: None,
     }));
+    h.in_band();
     assert_eq!(
         h.http("/orders/unknown").method,
         safe_cex_engine::Method::Delete
@@ -787,6 +870,7 @@ fn successful_own_placement_hydrates_partial_events_on_either_side_of_the_respon
             price: Some(101.0),
             amount: None,
         }));
+        h.in_band();
         assert_eq!(
             h.http("/orders/own").method,
             safe_cex_engine::Method::Delete
@@ -854,6 +938,7 @@ fn amend_own_bracket(reconcile: bool) {
         price: Some(101.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         "/orders/own-bracket",
         r#"{"code":"200000","data":{"cancelledOrderIds":["own-bracket"]}}"#,
@@ -894,6 +979,7 @@ fn cancellation_proof_cannot_lag_newer_open_or_terminal_stream_fills() {
             price: Some(91.0),
             amount: None,
         }));
+        h.in_band();
         h.reply(
             &format!("/orders/{id}"),
             r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -926,6 +1012,7 @@ fn newer_terminal_fills_after_confirmation_abort_the_queued_replacement() {
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{id}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -1740,6 +1827,7 @@ fn newer_fills_voiding_a_400005_resend_after_a_released_replacement_is_unknown()
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{id}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -1803,6 +1891,7 @@ fn review_amend_until_confirm(h: &mut Harness) -> HttpRequest {
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{REVIEW_ID}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -1932,6 +2021,18 @@ fn review_lost_resend_is_unknown_without_a_kucoin_event() {
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
-    // A released resend lost in transport is the transport's Unknown, not an unsent resend.
-    assert!(review_events(&h).is_empty(), "{:?}", review_events(&h));
+    // A released resend lost in transport is the transport's Unknown, not an unsent resend:
+    // the engine-sealed hook reports it once, for the resend and with no status.
+    let events = review_events(&h);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", second.id.0.to_string().into())),
+        "{events:?}"
+    );
+    assert!(
+        !events[0].fields.iter().any(|(key, _)| *key == "status"),
+        "{events:?}"
+    );
 }

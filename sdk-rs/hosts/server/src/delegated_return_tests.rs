@@ -415,7 +415,10 @@ async fn without_the_joining_browser_the_cosigned_resume_window_applies() {
                 ),
                 "no browser after the window: the algos stop with a recorded reason"
             );
-            assert_eq!(joined.handle.disposal_cause(), Some(DisposalCause::Stopped));
+            assert_eq!(
+                joined.handle.disposal_cause(),
+                Some(DisposalCause::ResumeExpired)
+            );
         })
         .await;
 }
@@ -1146,9 +1149,8 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                 refusals.push(frame["d"]["data"].clone());
             }
             assert!(
-                refusals.iter().any(|data| data.as_str() == Some("account stopped")
-                    || data[0] == "account stopped"),
-                "the refusal is told: {refusals:?}"
+                refusals.iter().any(|data| data == &json!(["account stopped", {"reason":"unknown"}])),
+                "the refusal includes its recorded stop reason: {refusals:?}"
             );
         })
         .await;

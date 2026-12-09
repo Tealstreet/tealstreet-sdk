@@ -203,6 +203,9 @@ fn positions(symbol: &str, all: bool, side: Option<&str>, store: &Value) -> Stri
         })
         .collect::<Vec<_>>();
     if selected.is_empty() {
+        if store["loaded"]["positionsComplete"] != true {
+            return "Positions are incomplete".into();
+        }
         let side = side.map(|s| format!("{s} ")).unwrap_or_default();
         return if all {
             format!("No open {side}positions")
@@ -259,6 +262,9 @@ fn position(symbol: &str, store: &Value) -> String {
         .iter()
         .find(|p| p["symbol"] == symbol && n(p, "contracts") != 0.)
     else {
+        if store["loaded"]["positionsComplete"] != true {
+            return "Positions are incomplete".into();
+        }
         return format!("No open position for {symbol}");
     };
     let ticker = rows(store, "tickers")
@@ -324,6 +330,12 @@ fn margin(store: &Value) -> String {
     let (notional, pnl) = positions.fold((0., 0.), |(a, b), p| {
         (a + position_notional(p).abs(), b + n(p, "unrealizedPnl"))
     });
+    // A partial census's sum is not the account's exposure: show it unknown.
+    let notional = if store["loaded"]["positionsComplete"] == true {
+        notional
+    } else {
+        f64::NAN
+    };
     let total = n(balance, "total");
     let lev = calculate_position_account_leverage(notional, total);
     table(

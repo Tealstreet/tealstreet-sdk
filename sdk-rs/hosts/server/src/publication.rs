@@ -214,6 +214,18 @@ fn public(kind: u16) -> bool {
     )
 }
 
+/// STATUS and the positions table whose completeness it carries, with that table's
+/// dependents: a split publication sends them as one frame, after its public data.
+fn status_unit(kind: u16) -> bool {
+    matches!(
+        kind,
+        section::STATUS
+            | section::POSITIONS
+            | section::POSITION_GREEKS
+            | section::PREDICTION_HOLDINGS
+    )
+}
+
 /// Keep each source frame's own string references and all unknown/private sections.
 fn filter(bytes: &[u8], keep_public: bool) -> Result<Option<Vec<u8>>, IngestError> {
     select(bytes, |kind| public(kind) == keep_public)
@@ -493,13 +505,11 @@ impl PublicState {
                 .collect());
         }
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
-        if let Some(head) = select(bytes, |kind| {
-            !ticker_section(kind) && kind != section::STATUS
-        })? {
+        if let Some(head) = select(bytes, |kind| !ticker_section(kind) && !status_unit(kind))? {
             frames.push(head.into());
         }
         frames.extend(tickers);
-        if let Some(status) = select(bytes, |kind| kind == section::STATUS)? {
+        if let Some(status) = select(bytes, status_unit)? {
             frames.push(status.into());
         }
         Ok(frames)
@@ -720,13 +730,11 @@ impl Publisher {
         // Ordinary deadlines run separately, after immediate output has been sent.
         let mut result = Vec::new();
         if barrier && self.state.as_ref().is_some_and(|state| state.pending) {
-            if let Some(immediate) =
-                select(&bytes, |kind| !public(kind) && kind != section::STATUS)?
-            {
+            if let Some(immediate) = select(&bytes, |kind| !public(kind) && !status_unit(kind))? {
                 result.push(immediate.into());
             }
             result.extend(self.flush()?);
-            if let Some(status) = select(&bytes, |kind| kind == section::STATUS)? {
+            if let Some(status) = select(&bytes, status_unit)? {
                 result.push(status.into());
             }
         } else if wire::sections(&bytes).any(|(kind, _)| public(kind)) {

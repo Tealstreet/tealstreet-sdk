@@ -63,6 +63,7 @@ pub enum Pending {
     Markets {
         context: Context,
         rows: Vec<Market>,
+        price_limits: HashMap<String, PriceFilter>,
         skipped: Vec<String>,
     },
     Daily {
@@ -220,6 +221,7 @@ impl Backpack {
                 Pending::Markets {
                     context: context.clone(),
                     rows: vec![],
+                    price_limits: HashMap::new(),
                     skipped: vec![],
                 },
             ),
@@ -308,6 +310,7 @@ impl Backpack {
             Pending::Markets {
                 context,
                 rows,
+                price_limits,
                 skipped,
             } => {
                 if rows.is_empty() {
@@ -322,6 +325,7 @@ impl Backpack {
                     rows
                 };
                 cx.store.set_markets(rows);
+                self.trading.price_limits.extend(price_limits);
                 let previous = std::mem::take(&mut self.skipped_markets);
                 self.skipped_markets = skipped
                     .into_iter()
@@ -923,7 +927,12 @@ impl Venue for Backpack {
                 self.account_item(cx, request, item);
                 return;
             }
-            Pending::Markets { rows, skipped, .. } => {
+            Pending::Markets {
+                rows,
+                price_limits,
+                skipped,
+                ..
+            } => {
                 let r = serde_json::from_str::<MarketRow<'_>>(item).map(|r| {
                     if r.visible == Some(false)
                         || r.market_type != "PERP"
@@ -982,6 +991,7 @@ impl Venue for Backpack {
                     };
                     let tradable = market.precision.is_tradable();
                     if tradable {
+                        price_limits.insert(market.symbol.clone(), r.filters.price);
                         rows.push(market);
                     }
                     tradable
@@ -1146,6 +1156,18 @@ impl Venue for Backpack {
             ),
         }
     }
+    fn http_release_veto(
+        &self,
+        _store: &safe_cex_engine::Store,
+        pending: &Pending,
+        _release: &safe_cex_engine::request_context::HttpRelease,
+    ) -> Result<(), safe_cex_engine::VenueError> {
+        match pending {
+            Pending::Trade(request) => self.trade_attachment_veto(request),
+            Pending::Repair(request) => self.repair_attachment_veto(request),
+            _ => Ok(()),
+        }
+    }
     fn unproven_http_evidence(
         &self,
         pending: &Pending,
@@ -1156,6 +1178,19 @@ impl Venue for Backpack {
             self.trade_unproven_evidence(request, response, evidence);
         }
     }
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,

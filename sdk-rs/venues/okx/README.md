@@ -3,12 +3,31 @@
 ## Missing public subscriptions
 
 Native public WS `60018` refusals retire only an exact currently desired topic,
-bound by returned `arg` or the native `<channel> subscribe for <instId> doesn't
-exist` message. The adapter refreshes instruments once for each newly retired
-topic and excludes that topic from reconnect replay for this engine's lifetime.
-Cached market identities remain available to financial state; a refreshed
-catalogue can omit the refused instrument without deleting those cached rows.
-Private/business errors, unbound refusals and other public topics are unchanged.
+bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
+exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
+`<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
+from reconnect replay and reported once, as a warning; a repeat refusal of it
+(a reconnect race, the unsubscribe's own refusal) is not reported again.
+Retirement refreshes instruments at most once a minute; a retirement inside that
+window refreshes them when it ends rather than not at all. The newest complete
+catalogue read drops instruments OKX no longer lists, with their last ticker,
+unless the account holds a position or order in them; a partial read, or one a
+newer read superseded, only adds and updates. Partiality belongs to one catalogue
+read, so a newer read never turns an older partial one into a pruning one. A
+superseded read never cancels the newest read's re-read, and a read's product
+metadata (its `index-tickers` underlying) settles with its rows.
+
+Only a topic OKX refuses retires. A held instrument a complete catalogue omits
+keeps its store row and keeps streaming every topic OKX has not refused. A
+retired topic stays retired while its instrument stays in the store and OKX does
+not list it again, so it is never retried on each refresh. Its retired topics
+(and, for `index-tickers`, those of its underlying) are released when the
+instrument leaves the store, or when the newest catalogue lists it again after a
+complete one omitted it; either way a relisting subscribes every channel afresh.
+A topic refused while OKX lists its instrument stays retired. The retired and
+omitted sets only hold store instruments, so both are bounded by the catalogue.
+Private/business errors, unbound refusals and other public topics are unchanged,
+and stay errors.
 
 ## Historical fill fees
 
@@ -105,10 +124,17 @@ comments cite the legacy TS continuation each exception overrides. Placement
 pins check placed, Unknown and unsent journal elements; cancellations retain
 the deliberate optional-placement-journal omission and the engine's call facts.
 
-KNOWN-ISSUE (deferred to #3359): engine-sealed Unknown telemetry. HTTP
-408/429/5xx pins still assert the stop, Unknown outcome and the engine's canonical
-text; only their telemetry assertion is deferred. No shared engine code is
-changed to add this venue companion event.
+Engine-sealed Unknowns use the static #3359 hook, including HTTP 408/429/5xx,
+streamed replies, frame-fed delivery and released transport failures. The hook
+emits one event; replyless failures retain their diagnostic and terminal without
+also emitting the venue-decoded companion. Native decoded Unknowns retain their
+existing single event and definite refusals emit none.
+
+The hook uses NX #9262's closed field set: decimal `request`, bounded
+`command` label, literal `outcome=unknown`, decimal `placedOrderIds`, bounded
+`unknownIndices`, and optional HTTP `status` in 100–599. Lists contain at most
+16 entries and stay within the engine's string cap. Messages, URLs, endpoints,
+queries, bodies, signatures and client IDs never enter this projection.
 
 ## Stop-entry brackets (AGT-115)
 
@@ -206,7 +232,40 @@ With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
 
+## Cancelling a dropped row (TEAL-289)
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+a page engine's later source snapshot) is cancelled from that kept copy by
+`CancelOrders`, on its own instrument and by its own kind's route: an ordinary
+order through `cancel-batch-orders`, an algo (including a size-0 entire-position
+TP/SL) through `cancel-algos` by its algoId (AGT-394). A kept leg whose sibling
+leg is held as a row takes the leg deletion above; one whose sibling is known only
+from its own kept copy is refused NotSent, since `cancel-algos` could take both
+legs. An accepted cancel or a `51400` answer ends the copy; an Unknown answer
+keeps it and is never resent. A copy is never marked `Canceling`, so nothing
+restores it. An id with no row, kept copy or placement ack is still refused
+NotSent and never guessed onto an instrument (TEAL-23): "Open orders are still
+loading" while the store's orders are unloaded, otherwise "isn’t among your open
+orders". OKX's account-readiness gate still refuses every write first, so a page
+engine whose source arrived without orders cancels nothing until they arrive.
+`CancelOrdersWithSymbols` stays unplanned and refused (#3850). Pins:
+`tests/trading/lost_row_cancel.rs`.
+
+After capacity eviction of any lost or pending row, the engine remembers for one
+day that a missing copy may have been evicted (TEAL-307). During that window a
+lost TP/SL leg with no live sibling for safe leg deletion is refused NotSent,
+unless both sibling IDs are explicitly being cancelled and remain routable.
+This also conservatively refuses a standalone lost TP/SL after cache pressure:
+absence no longer proves that `cancel-algos` cannot take a hidden sibling.
+Ordinary cancels and leg deletion with a live sibling are unchanged.
+
 ## Entry-cancel TP/SL cascade (TEAL-19)
+
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 503 Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Unresolved and unchecked legs retain manual-check warnings
+at the deadline; confirmed sibling cleanup removes its own warning.
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
@@ -271,7 +330,16 @@ silently. Each of these ends the command naming what may stay open:
   flight. Each write takes at most two 20 s attempts and the extra write covers
   the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
   the cancelling client's clock error. On an older entry the leg was never
-  placed;
+  placed. Inside the bound, a leg this client recorded as never created is also
+  absent: its own single reply row refused it with a `51xxx` and named no
+  order, it was never sent (Not Sent), or its placement command stopped before
+  sending it (TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg was
+  refused, then cancelled at once). OKX alone can't tell such a leg from one
+  still in flight, so a leg placed from another client or session, accepted,
+  lost in transit, refused only by the whole reply (no row of its own), or
+  answered Unknown is still named. A placement row naming an `ordId` or
+  `algoId` makes a failing reply Unknown at any HTTP status, envelope or row
+  code, since the order may exist. The client keeps the last 256 such legs;
 - a leg row that fails the checks above, or in a state that is neither active
   nor proven terminal (`effective`, `canceled`, `order_failed`,
   `partially_failed`);
@@ -281,7 +349,8 @@ silently. Each of these ends the command naming what may stay open:
 Every terminal path also carries the earlier unresolved legs and every cascade
 call left unsent. When that detail would overflow the roughly 4 KB terminal
 text budget, the terminal lists every linked entry the cancel covered instead,
-ending in "and N more" if even the list won't fit.
+and every unlinked split lot (below), ending in "and N more" if even the list
+won't fit.
 
 Entries placed before this change have no link and keep the old behaviour:
 their legs stay open after the entry is cancelled.
@@ -306,6 +375,12 @@ whole amount, so the legs protect every lot together.
 - OKX keeps a cancelled, unfilled order for about two hours. Cancel the last lot
   later than that and its siblings read as "no record", so the cancel warns
   instead of cascading.
+- A lot OKX rejected at placement also reads as "no record", so cancelling the
+  rest of that bracket always warns instead of cancelling its legs. This is
+  deliberate: "no record" can't be told apart from a placement still in flight,
+  so cascading on it could cancel legs a live lot still needs (TEAL-199).
+- A lost sibling read is a failed follow-up read, not an unknown write outcome:
+  the lot cancels already settled, and the unread sibling is named.
 - **Boundary: `MAX_LINKED_LOTS` (20).** A bracket that splits into more lots
   still places, unlinked, with its legs as before (lead ruling). Each of its
   lots carries a marker in the link namespace (count `00`, which no link has,
@@ -325,6 +400,39 @@ never gives algos caller IDs.
 - a cancel sent before either leg row reached the store also cancelled both;
 - each result was confirmed in a fresh process;
 - a control run on the unchanged build left both `_sl` and `_tp` open.
+
+## Amend acknowledgements (TEAL-226)
+
+OKX documents an `amend-order` or `amend-algos` ack's `sCode` `0` as accepted;
+the final result arrives later in the order frame's `amendResult`. So the ack
+answers the command and moves no row. A price, size or trigger edit asks for an
+order census 250 ms after the last ack, and one confirming census 2 s after it,
+for a replica that lagged past the first. A burst of acks shares both, so it costs
+two reads. A census already running when one is due may predate the ack, so the
+next one is owed after it. The census and the private order frames move the rows,
+under the existing census ordering. A frame-fed engine reads nothing: its data
+source reports the edit in its frames.
+
+Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
+and ask for no census.
+
+A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
+placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).
+It answers the command and moves no row: the deleted leg stays and the joined leg
+is absent until a frame or census shows them. An accepted ack asks for the same
+250 ms census and 2 s confirming census, sharing a burst's timers with edits. A
+`51xxx` refusal asks for none, and an unclear answer is Unknown and never resent.
+A lagging census can still briefly put back a leg a newer frame removed, within
+the same 2 s residual as edits. The `okx-legs` private tape replays both paths
+with a silent private socket, Rust only, since the TS reference had neither
+(`private-tape-okx.mjs --legs-only`).
+
+## Reserved order margin (TEAL-271)
+
+The balance reserves `remaining × price / leverage × 1.1` for each open,
+non-reduce-only limit. It is recomputed whenever an order frame applies a row,
+as well as on a census, an account or position read and the 2 s tick. So a
+partial fill, cancel or amend frees or moves the reserve at once.
 
 ## EEA private startup
 

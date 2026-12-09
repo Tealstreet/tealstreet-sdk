@@ -587,6 +587,14 @@ async fn a_failed_wait_is_a_barrier_and_never_releases_the_following_buy() {
 }
 
 fn wait_market(port: &Port) {
+    port.store.borrow_mut().loaded = Some(safe_cex_engine::model::Loaded {
+        markets: true,
+        tickers: true,
+        balance: true,
+        orders: true,
+        positions: true,
+        positions_complete: true,
+    });
     use safe_cex_engine::model::{Limits, Market, MinMax, Precision, Ticker};
     port.store.borrow_mut().markets.insert(
         "BTCUSDT".into(),
@@ -629,6 +637,38 @@ fn wait_market(port: &Port) {
             ..Default::default()
         },
     );
+}
+
+#[tokio::test]
+async fn nuke_empty_positions_need_completeness() {
+    LocalSet::new()
+        .run_until(async {
+            for complete in [false, true] {
+                let port = Rc::new(Port::default());
+                wait_market(&port);
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_complete = complete;
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                ExecFactory::default()
+                    .handle(
+                        "exec",
+                        r#"{"symbol":"BTCUSDT","command":"nuke pos","reqId":"proof"}"#,
+                        &cx,
+                    )
+                    .unwrap();
+                settle_exec().await;
+                assert!(port.commands.borrow().is_empty());
+                let events = port.events.borrow();
+                let result = &events.iter().find(|(op, _)| op == "exec-result").unwrap().1;
+                assert_eq!(result["success"], complete, "{result}");
+                cx.scope.dispose();
+            }
+        })
+        .await;
 }
 #[tokio::test(start_paused = true)]
 async fn a_successful_wait_releases_one_buy_and_an_unsatisfied_wait_releases_none() {
@@ -1730,6 +1770,54 @@ async fn a_symbol_scoped_sweep_skips_symbols_the_nuke_already_cancelled() {
                 port.commands.borrow()
             );
             cx.scope.dispose();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn expired_action_fence_ends_activity_without_continuing_commands() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let allowed = Rc::new(Cell::new(true));
+            let fence = {
+                let allowed = allowed.clone();
+                Rc::new(move || {
+                    if allowed.get() {
+                        Ok(())
+                    } else {
+                        Err("retired".into())
+                    }
+                })
+            };
+            ExecFactory::default()
+                .handle_guarded(
+                    r#"{"symbol":"BTCUSDT","command":"cancel; lev 3","reqId":"r"}"#,
+                    &cx,
+                    port.clone(),
+                    fence,
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(port.commands.borrow().len(), 1);
+            allowed.set(false);
+            port.replies
+                .borrow_mut()
+                .remove(0)
+                .send(Ok("[]".into()))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(port.commands.borrow().len(), 1);
+            let events = port.events.borrow();
+            let states: Vec<_> = events
+                .iter()
+                .filter(|(op, _)| op == "algo:activity")
+                .map(|(_, state)| state)
+                .collect();
+            assert_eq!(states.first().unwrap()["status"], "running");
+            assert_eq!(states.last().unwrap()["status"], "failed");
+            assert!(!events.iter().any(|(op, _)| op == "exec-result"));
         })
         .await;
 }

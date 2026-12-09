@@ -863,7 +863,7 @@ pub enum AnyTimeframe {
     Variant2(ExtendedTimeframe),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct PublicExchangeOptions {
     #[serde(rename = "passphrase")]
@@ -1204,6 +1204,12 @@ pub struct PublicExchangeOptions {
     )]
     #[ts(inline)]
     pub polymarket: Option<ExchangeOptionsPolymarket>,
+}
+
+impl std::fmt::Debug for PublicExchangeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicExchangeOptions { .. }")
+    }
 }
 
 // These distinct uninhabited markers cannot encode or invent an in-process capability.

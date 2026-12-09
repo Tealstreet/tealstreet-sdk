@@ -1,0 +1,24 @@
+# Binance agent notes
+
+Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
+order resting; PM, Spot, Options and every stop keep cancel-replace. A PM or Spot limit
+whose replacement would break PERCENT_PRICE is refused before its cancel. A post-only (GTX)
+modify reads the live book first and is refused NotSent if the new price would execute,
+because Binance would cancel the order rather than move it. Answer mapping,
+the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+
+Cancelling an unfilled single-lot Binance USD-M, COIN-M or PM bracket entry also cancels
+its linked algo TP/SL (TEAL-178); a partly filled entry keeps them. Every fill source
+feeds one bounded intake before its own checks, kept across commands by Binance ID;
+history pages decode row by row. A client-ID-less fill is kept only for an order a held
+row or running cascade shows may be a linked entry, and a report let go leaves doubt
+for that held order alone, never a floor. Only a report with the
+entry's Binance ID is its fill; a client-ID-only match, an unreadable or contradictory
+figure or a dropped stream is doubt. Either outranks a zero-fill read.
+REST-only engines have no stream to drop.
+Link and failure rules: `sdk-rs/venues/binance/README.md` "Entry-cancel TP/SL cascade".
+USD-M cascade cancels use the algo endpoint; its `-2011`/`-2013` settles the leg
+(TEALSTREET-NEXT-ENQ). Native leg refusals and ambiguous 2xx replies retain their
+journal outcomes and warnings while independent remaining legs continue. Unknown
+is never resent; the engine-owned independent plan also continues bounded sibling
+cleanup after transport/503 Unknown, retaining per-leg deadline warnings (TEAL-362).

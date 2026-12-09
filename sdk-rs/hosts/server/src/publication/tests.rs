@@ -585,3 +585,147 @@ fn an_unreadable_frame_resnapshots_a_selected_unpaced_client_instead_of_forwardi
 }
 
 mod financial_tickers;
+
+#[test]
+fn every_balance_change_publishes_immediately_under_the_slowest_public_cadence() {
+    let (mut publisher, mut source) = seeded();
+    publisher.set_interval(MAX_INTERVAL_MS).unwrap();
+    for total in [1000., 1001., 1002.] {
+        source.set_balance(safe_cex_engine::model::Balance {
+            total,
+            ..Default::default()
+        });
+        source.update_ticker_at(0, |ticker| ticker.mark += 1.);
+        let out = publisher.receive(encode(&mut source), false).unwrap();
+        // The private balance leads the output and never waits for the public deadline;
+        // only the first frame also releases the seeded readiness barrier after it.
+        assert_eq!(kinds(&out[0])[0], section::BALANCE);
+        if total > 1000. {
+            assert_eq!(out.len(), 1);
+        }
+        let payload = wire::sections(&out[0])
+            .find(|(kind, _)| *kind == section::BALANCE)
+            .unwrap()
+            .1;
+        assert_eq!(
+            f64::from_le_bytes(payload[16..24].try_into().unwrap()),
+            total
+        );
+    }
+}
+
+fn position(symbol: &str) -> safe_cex_engine::model::Position {
+    safe_cex_engine::model::Position {
+        id: symbol.into(),
+        symbol: symbol.into(),
+        side: safe_cex_engine::model::PositionSide::Long,
+        entry_price: 200.,
+        notional: 200.,
+        leverage: 1.,
+        margin_type: None,
+        position_mode: None,
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        contracts: 1.,
+        liquidation_price: 0.,
+        margin_size: None,
+        last_update: None,
+    }
+}
+
+/// A client that has applied a snapshot proving an empty account complete.
+fn proven(interval: u16, tickers: TickerSelection) -> (Publisher, Store, Store, IngestState) {
+    let mut source = Store::default();
+    source.set_markets(vec![market("BTCUSDT"), market("ETHUSDT")]);
+    source.set_tickers(vec![ticker("BTCUSDT", 100.), ticker("ETHUSDT", 200.)]);
+    source.set_positions(vec![]);
+    source.reconcile_positions(true);
+    let mut publisher = Publisher::new(interval, 16 * 1024 * 1024);
+    let mut view = Store::default();
+    let mut state = IngestState::default();
+    for bytes in publisher.receive(encode(&mut source), true).unwrap() {
+        ingest::apply(&mut view, &mut state, &ingest::parse(&bytes).unwrap(), true).unwrap();
+    }
+    if tickers.is_some() {
+        let frames = publisher.set_tickers(tickers).unwrap();
+        apply_all(&mut view, &mut state, &frames);
+    }
+    assert!(view.positions_complete());
+    (publisher, source, view, state)
+}
+
+/// Codex on #4068 at 435edbcd: every split publication route sent a replacement
+/// POSITIONS table ahead of its STATUS, so a client briefly showed that table
+/// under the previous population's completeness proof.
+#[test]
+fn split_publications_commit_a_positions_table_with_its_completeness() {
+    type Route = fn(&mut Publisher, &mut Store, bool) -> Vec<Arc<[u8]>>;
+    let routes: [(&str, u16, TickerSelection, Route); 3] = [
+        (
+            "readiness barrier",
+            500,
+            None,
+            |publisher, source, complete| {
+                source.update_ticker("BTCUSDT", |t| t.last = 101.);
+                source.set_positions(vec![]);
+                source.reconcile_positions(complete);
+                // A healthy table beside a first balance changes a loaded bit: the same route.
+                if complete {
+                    source.set_balance(Default::default());
+                }
+                publisher.receive(encode(source), false).unwrap()
+            },
+        ),
+        (
+            "selected tickers",
+            0,
+            selection(&["BTCUSDT"]),
+            |publisher, source, complete| {
+                source.update_ticker("BTCUSDT", |t| t.last = 101.);
+                source.set_positions(vec![]);
+                source.reconcile_positions(complete);
+                publisher.receive(encode(source), false).unwrap()
+            },
+        ),
+        (
+            "financial references",
+            0,
+            selection(&["BTCUSDT"]),
+            |publisher, source, complete| {
+                source.set_positions(vec![position("ETHUSDT")]);
+                source.reconcile_positions(complete);
+                publisher.receive(encode(source), false).unwrap()
+            },
+        ),
+    ];
+    for (name, interval, tickers, route) in routes {
+        // false: an unreadable leg withholds proof; true: a healthy table keeps it.
+        for complete in [false, true] {
+            let (mut publisher, mut source, mut view, mut state) =
+                proven(interval, tickers.clone());
+            let frames = route(&mut publisher, &mut source, complete);
+            assert!(frames.len() > 1, "{name}: the route splits");
+            let mut replaced = false;
+            for (index, bytes) in frames.iter().enumerate() {
+                ingest::apply(&mut view, &mut state, &ingest::parse(bytes).unwrap(), false)
+                    .unwrap();
+                replaced |= kinds(bytes).contains(&section::POSITIONS);
+                assert_eq!(
+                    view.positions_complete(),
+                    !replaced || complete,
+                    "{name}, complete={complete}: frame {index} {:?}",
+                    kinds(bytes)
+                );
+            }
+            assert!(replaced, "{name}");
+            let rows = |store: &Store| -> Vec<(String, f64)> {
+                store
+                    .positions()
+                    .iter()
+                    .map(|p| (p.symbol.clone(), p.contracts))
+                    .collect()
+            };
+            assert_eq!(rows(&view), rows(&source), "{name}");
+        }
+    }
+}

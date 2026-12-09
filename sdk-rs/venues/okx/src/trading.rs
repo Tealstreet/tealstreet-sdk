@@ -54,6 +54,13 @@ const SERIAL: SerialCall = SerialCall {
 pub(crate) const CODES: CodeTable = CodeTable {
     // Rows match first to last, so the exact codes below win over the 51xxx range.
     rows: &[
+        // 51169: No position in this direction to reduce/close.
+        // https://www.okx.com/docs-v5/en/#error-code-trade-class
+        Row {
+            key: Key::Int(51169),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         // docs-v5: filled, canceled or absent. This proves Cancel only, not
         // which terminal state a later order frame or census will publish.
         Row {
@@ -206,8 +213,34 @@ struct Step {
     roles: Vec<Option<LegRole>>,
     /// This step's part in an entry-cancel TP/SL cascade (TEAL-19).
     cascade: Option<CascadeStep>,
+    /// Its own single row refused it with a 51xxx and named no order: the only
+    /// reply that proves a placement created nothing.
+    refused_by_row: bool,
+}
+/// The bracket-linked `algoClOrdId` a leg placement step would create.
+fn placed_leg_link(step: &Step) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leg {
+        algo_cl_ord_id: String,
+    }
+    if step.path != "/api/v5/trade/order-algo" || step.query.is_some() {
+        return None;
+    }
+    let id = serde_json::from_str::<Leg>(&step.body).ok()?.algo_cl_ord_id;
+    reserved_link_id(&id).then_some(id)
 }
 impl Step {
+    /// A placement: a row naming an order says this write created it, while an
+    /// amend or cancel row only echoes its target.
+    fn creates(&self) -> bool {
+        self.collect_ids
+            && self.query.is_none()
+            && matches!(
+                self.path,
+                "/api/v5/trade/batch-orders" | "/api/v5/trade/order-algo"
+            )
+    }
     fn cancels(&self) -> bool {
         self.leg_delete
             || matches!(
@@ -225,8 +258,26 @@ pub struct TradingState {
     /// acknowledgement, and may omit or change the client ID. Kept until the
     /// order is terminal, so no later placement evicts a live entry's (TEAL-19).
     links: HashMap<String, String>,
+    /// Linked leg `algoClOrdId`s this client proved OKX never created: refused
+    /// with a 51xxx, or never sent after the command stopped. Oldest first.
+    absent_legs: VecDeque<String>,
 }
+/// Past this an evicted leg reads as possibly in flight again, which fails closed.
+const ABSENT_LEGS_KEPT: usize = 256;
+const CONTRADICTED_PLACEMENT: &str =
+    "OKX refused this order but named its ID. Check your open orders before trying again.";
 impl TradingState {
+    /// Every linked leg placement this ended job never created: the steps it left
+    /// unsent, and its current one when that was refused or never sent.
+    fn remember_absent_legs(&mut self, steps: &VecDeque<Step>, current_absent: bool) {
+        let skip = usize::from(!current_absent);
+        for id in steps.iter().skip(skip).filter_map(placed_leg_link) {
+            if self.absent_legs.len() == ABSENT_LEGS_KEPT {
+                self.absent_legs.pop_front();
+            }
+            self.absent_legs.push_back(id);
+        }
+    }
     /// Takes only the links, so it can run while a job is borrowed.
     fn remember_link(links: &mut HashMap<String, String>, id: &str, link: Option<&str>) {
         if let Some(link) = link {
@@ -277,6 +328,8 @@ struct Job {
     brackets: Vec<Bracket>,
     /// Native ids of every regular order this command cancels, cascade read or not.
     cancelling_regular: Vec<String>,
+    /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
+    lost: Vec<String>,
 }
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
 struct Cascade {
@@ -458,10 +511,15 @@ impl Cascade {
 /// Terminal text is budgeted (about 4 KB): past that, every linked entry this
 /// cancel covered is named compactly instead, so none drops off the end.
 const NOTE_BUDGET: usize = 3_500;
-/// Without a cascade the detail is the plain cancel report, kept as before.
-fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
+/// Without a cascade or an unlinked lot the detail is the plain cancel report.
+fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
     let detailed = notes.join_with(". ");
-    let cascade: Vec<&Cascade> = cascade.iter().filter(|c| c.bracket()).collect();
+    let cascade: Vec<&str> = cascade
+        .iter()
+        .filter(|c| c.bracket())
+        .map(|c| c.entry.as_str())
+        .chain(unlinked.iter().map(String::as_str))
+        .collect();
     if detailed.len() <= NOTE_BUDGET || cascade.is_empty() {
         return detailed;
     }
@@ -470,12 +528,12 @@ fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
         including the stop-loss and take-profit of entries"
         .to_owned();
     let mut listed = 0;
-    for cascade in &cascade {
-        if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
+    for entry in &cascade {
+        if text.len() + entry.len() + 24 > NOTE_BUDGET {
             break;
         }
         text.push_str(if listed == 0 { " " } else { ", " });
-        text.push_str(&cascade.entry);
+        text.push_str(entry);
         listed += 1;
     }
     if listed < cascade.len() {
@@ -519,6 +577,8 @@ struct CancelReport {
     names: HashMap<String, String>,
     /// Legs left open because their entry's zero fill wasn't proven (TEAL-19).
     unconfirmed: Vec<String>,
+    /// Entries too large to link, whose legs stay: each counts against the budget.
+    unlinked: Vec<String>,
     outcomes: Vec<ElementOutcome>,
     left: Vec<String>,
     first_code: Option<String>,
@@ -577,7 +637,7 @@ impl CancelReport {
             .into_iter()
             .chain(self.unconfirmed.iter().cloned())
             .collect::<Vec<_>>();
-        let message = bounded_notes(cascade, notes);
+        let message = bounded_notes(cascade, &self.unlinked, notes);
         self.left.clear();
         self.unconfirmed.clear();
         self.note = Some(message.clone());
@@ -1618,14 +1678,28 @@ impl Okx {
         let mut legs = Vec::new();
         let mut seen = HashSet::new();
         let mut optimistic = Vec::new();
+        let mut lost = Vec::new();
+        // A row a snapshot dropped may still rest: its kept copy names its instrument
+        // and algo family (AGT-394, TEAL-289).
+        let row = |id: &str| cx.store.order(id).or_else(|| cx.store.lost_order(id));
         for id in &ids {
-            let (inst_id, native, algo) = if let Some(o) = cx.store.order(id) {
+            let (inst_id, native, algo) = if let Some(o) = row(id) {
                 let m = cx
                     .store
                     .market(&o.symbol)
                     .ok_or_else(|| "unknown market".to_owned())?;
-                optimistic.push((id.clone(), o.status));
-                if let Some(stop) = lone_leg(cx, &ids, o, &self.trading.algo_orders) {
+                let delete_leg = lone_leg(cx, &ids, o, &self.trading.algo_orders);
+                if cx.store.order(id).is_some() {
+                    optimistic.push((id.clone(), o.status));
+                } else {
+                    lost.push(id.clone());
+                    if unproven_sibling(cx, &ids, o, delete_leg.is_some()) {
+                        return Err(format!(
+                            "Order {id} may have a stop-loss or take-profit sibling that isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+                        ));
+                    }
+                }
+                if let Some(stop) = delete_leg {
                     // Cancel-algos would take the sibling leg with it.
                     if seen.insert((m.id.as_str(), native_id(id))) {
                         legs.push(LegAmend::delete(&m.id, native_id(id), stop));
@@ -1636,9 +1710,7 @@ impl Okx {
             } else if let Some(order) = self.trading.acknowledged.get(id) {
                 (order.inst_id.as_str(), id.as_str(), order.algo)
             } else {
-                return Err(format!(
-                    "Order {id} not found; cancellation requires a reconciled order"
-                ));
+                return Err(unreconciled_cancel(cx.store, id));
             };
             if !seen.insert((inst_id, native)) {
                 continue;
@@ -1688,7 +1760,7 @@ impl Okx {
         let cancelling: Vec<String> = ids
             .iter()
             .filter(|id| {
-                cx.store.order(id).map_or_else(
+                row(id).map_or_else(
                     || self.trading.acknowledged.get(*id).is_some_and(|a| a.algo),
                     |o| is_algo(o.kind),
                 )
@@ -1697,10 +1769,11 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         let mut unlinked = Vec::new();
+        let mut unlinked_entries = Vec::new();
         for id in &ids {
             // A lot of a bracket too large to link: its legs stay, so say so.
             let client = self.trading.link(id).map(str::to_owned).or_else(|| {
-                cx.store.order(id).map_or_else(
+                row(id).map_or_else(
                     || {
                         self.trading
                             .acknowledged
@@ -1711,14 +1784,11 @@ impl Okx {
                 )
             });
             if client.as_deref().is_some_and(unlinked_lot) {
-                if cx
-                    .store
-                    .order(id)
-                    .is_none_or(|o| o.filled == 0.0 && !is_algo(o.kind))
-                {
+                if row(id).is_none_or(|o| o.filled == 0.0 && !is_algo(o.kind)) {
                     unlinked.push(format!(
                         "Entry {id} is one part of an order split into more than {MAX_LINKED_LOTS} parts, which OKX can’t link to its stop-loss and take-profit, so they may still be open. Cancel them if you no longer want them"
                     ));
+                    unlinked_entries.push(id.clone());
                 }
                 continue;
             }
@@ -1735,7 +1805,7 @@ impl Okx {
                     })
                     .map(str::to_owned)
             };
-            let (inst_id, known) = match cx.store.order(id) {
+            let (inst_id, known) = match row(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
@@ -1801,7 +1871,9 @@ impl Okx {
         result.continue_cancel_errors = true;
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
+        result.lost = lost;
         result.cancel_report.unconfirmed = unlinked;
+        result.cancel_report.unlinked = unlinked_entries;
         Ok(result)
     }
 
@@ -2007,7 +2079,7 @@ impl Okx {
             let mut replacement = native.clone();
             if let Some(amount) = amount {
                 let size = adjusted(amount, m.precision.amount, false)?;
-                if size < m.limits.amount.min || size > m.limits.amount.max {
+                if size < trailing_minimum(self, m) || size > m.limits.amount.max {
                     return Err(
                         "OKX trailing size is outside market limits; the stop is unchanged".into(),
                     );
@@ -2104,11 +2176,12 @@ impl Okx {
             .sz
             .parse::<f64>()
             .map_err(|_| unchanged())?;
+        let minimum = trailing_minimum(self, market);
         if !amend.replacement.valid()
-            || !market.limits.amount.min.is_finite()
+            || !minimum.is_finite()
             || !market.limits.amount.max.is_finite()
-            || market.limits.amount.min < 0.
-            || size < market.limits.amount.min
+            || minimum < 0.
+            || size < minimum
             || size > market.limits.amount.max
             || adjusted(size, market.precision.amount, false).ok() != Some(size)
         {
@@ -2275,7 +2348,11 @@ impl Okx {
                 self.account_after_settings(cx);
                 Ok("[]".into())
             }
-            Finish::Amend(id) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
+            Finish::Amend(id) => {
+                // The ack answers the command and moves no row (TEAL-226).
+                self.schedule_amend_census(cx);
+                serde_json::to_string(&[id]).map_err(|e| e.to_string())
+            }
             Finish::Ids => serde_json::to_string(&job.ids).map_err(|e| e.to_string()),
             Finish::Empty => Ok("[]".into()),
         }
@@ -2306,6 +2383,7 @@ impl Okx {
         at: CascadeStep,
     ) {
         let protocol_now = cx.protocol_now();
+        let absent_legs = &self.trading.absent_legs;
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -2411,6 +2489,20 @@ impl Okx {
                 let bracket = split.map(|(link, id)| bracket_for(job, link, id));
                 match decided {
                     Ok(Some((link, (side, pos_side), settled))) => {
+                        if let Err(error) =
+                            cx.plan_independent_writes(&request.context, 120, 120_000)
+                        {
+                            let plan = job.plan.clone().expect("admitted cascade");
+                            let mut error = error.venue_error();
+                            error.message = format!(
+                                "{}. {}",
+                                error.message,
+                                job.cascade[index].unconfirmed("cleanup could not be admitted")
+                            );
+                            error.presents = true;
+                            let _ = cx.fail_plan(&plan, error);
+                            return;
+                        }
                         let cascade = &mut job.cascade[index];
                         cascade.link = link.stem;
                         cascade.side = side;
@@ -2505,8 +2597,9 @@ impl Okx {
                 let expected = format!("{}{}", cascade.link, leg_mark(kind));
                 let live = rows.and_then(|rows| match rows.as_slice() {
                     // The entry names this leg, so absence on a recent entry may be a
-                    // placement still in flight; on an older one it was never placed.
-                    [] if cascade.settled => Ok(None),
+                    // placement still in flight; on an older one it was never placed,
+                    // as it wasn't when this client saw it refused or never sent.
+                    [] if cascade.settled || absent_legs.contains(&expected) => Ok(None),
                     [] => Err("OKX has no record of it yet".to_owned()),
                     [row]
                         if row.inst_id == cascade.inst_id
@@ -2826,10 +2919,25 @@ impl Okx {
             let message = format!("OKX HTTP {}: {}", response.status, response.body);
             return self.unproven(cx, request, &message);
         }
+        // A placement row naming an order contradicts any failure around it.
+        let placing = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(|job| job.steps.front())
+            .is_some_and(Step::creates);
+        let names_order = |data: Option<&serde_json::value::RawValue>| {
+            data.and_then(|data| serde_json::from_str::<Vec<Ack<'_>>>(data.get()).ok())
+                .is_some_and(|acks| {
+                    acks.iter()
+                        .any(|a| !a.ord_id.is_empty() || !a.algo_id.is_empty())
+                })
+        };
         if !(200..300).contains(&response.status) {
             let code = parsed.as_ref().ok().map(|reply| reply.code);
+            let named = placing && parsed.as_ref().is_ok_and(|reply| names_order(reply.data));
             let message = format!("OKX HTTP {}: {}", response.status, response.body);
-            return self.failure(cx, request, code, message, response.status);
+            return self.failure_with(cx, request, code, message, response.status, !named);
         }
         let envelope = match parsed {
             Ok(envelope) => envelope,
@@ -2869,16 +2977,30 @@ impl Okx {
             ack.s_code = "51400";
             ack.algo_id = &named.algo_id;
         }
+        // A placement row naming an order may have created it, whatever the codes
+        // around it say: such a failure is never a refusal.
+        let enveloped = matches!(envelope.code, "0" | "2");
+        let named = |a: &Ack<'_>| !a.ord_id.is_empty() || !a.algo_id.is_empty();
+        let contradicted = placing
+            && acks.iter().any(|a| {
+                named(a)
+                    && (matches!(a.s_code, "" | "0") || a.s_code.starts_with("51"))
+                    && (!enveloped || !matches!(a.s_code, "" | "0"))
+            });
         // A refused envelope with no failing rows is one whole native failure.
-        if !matches!(envelope.code, "0" | "2") && acks.iter().all(|a| matches!(a.s_code, "" | "0"))
-        {
+        if !enveloped && (contradicted || acks.iter().all(|a| matches!(a.s_code, "" | "0"))) {
             let message = write_failure_message(&envelope);
-            return self.failure(cx, request, Some(envelope.code), message, response.status);
+            let code = Some(envelope.code);
+            return self.failure_with(cx, request, code, message, response.status, !contradicted);
         }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
         let step = job.steps.front_mut().expect("inflight step");
+        step.refused_by_row = step.creates()
+            && matches!(acks.as_slice(), [a] if a.s_code.starts_with("51")
+                && a.ord_id.is_empty()
+                && a.algo_id.is_empty());
         step.unknown_row = acks.iter().position(|ack| {
             (!matches!(ack.s_code, "" | "0")
                 && matches!(
@@ -2892,13 +3014,15 @@ impl Okx {
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write)
             && acks.len() == step.expected
         {
-            let recorded = placement_results(cx, &request.context, &acks).and_then(|results| {
-                results
-                    .into_iter()
-                    .enumerate()
-                    .try_for_each(|(offset, result)| writes.record(index + offset, result))
-                    .map_err(|error| VenueError::new(error.to_string()))
-            });
+            let recorded = placement_results(cx, &request.context, &acks, step.creates()).and_then(
+                |results| {
+                    results
+                        .into_iter()
+                        .enumerate()
+                        .try_for_each(|(offset, result)| writes.record(index + offset, result))
+                        .map_err(|error| VenueError::new(error.to_string()))
+                },
+            );
             if recorded.is_ok() {
                 job.pending_write = None;
             } else {
@@ -2974,9 +3098,11 @@ impl Okx {
             && acks.iter().any(|ack| {
                 matches!(ack.s_code, "" | "0") && ack.ord_id.is_empty() && ack.algo_id.is_empty()
             });
-        if missing_id || acks.iter().any(|ack| ack.s_code == "50004") {
+        if missing_id || contradicted || acks.iter().any(|ack| ack.s_code == "50004") {
             let message = if missing_id {
                 "OKX placement response missing order ID"
+            } else if contradicted {
+                CONTRADICTED_PLACEMENT
             } else {
                 "OKX didn’t confirm this change (50004). Check your open orders before trying again."
             };
@@ -3246,6 +3372,14 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        // A leg join or deletion is still an amend-algos ack: it moves no row
+        // and asks for the census an edit's ack does (TEAL-231).
+        let leg_amended = !matches!(job.finish, Finish::Amend(_))
+            && job
+                .steps
+                .front()
+                .is_some_and(|step| step.path == "/api/v5/trade/amend-algos")
+            && acks.iter().any(|a| matches!(a.s_code, "" | "0"));
         job.steps.pop_front();
         if let Some(trailing) = job.trailing.as_mut()
             && trailing.phase == TrailingPhase::Cancel
@@ -3259,6 +3393,18 @@ impl Okx {
                 &requested,
             );
             job.effective |= acks.iter().any(|a| matches!(a.s_code, "" | "0"));
+            // Cancelled or absent at OKX (51400): a kept copy ends; a read relists it if live.
+            let ended: Vec<&str> = job
+                .lost
+                .iter()
+                .filter(|id| {
+                    acks.iter().zip(&requested).any(|(ack, target)| {
+                        matches!(ack.s_code, "" | "0" | "51400") && target.id() == native_id(id)
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            cx.store.forget_lost_orders(&ended);
             // An ID-less entry is read back only once OKX accepted its cancel (a
             // refused or already-gone row left nothing this client orphaned) and
             // only if the cancel row itself didn't already show a non-bracket id.
@@ -3316,6 +3462,9 @@ impl Okx {
                 }
             }
         }
+        if leg_amended {
+            self.schedule_amend_census(cx);
+        }
         if read_after {
             self.account_refresh(cx);
         }
@@ -3339,16 +3488,44 @@ impl Okx {
         message: String,
         status: u16,
     ) {
+        self.failure_with(cx, request, code, message, status, true);
+    }
+
+    /// `refusable` is false when a row contradicts the failure, so it ends Unknown.
+    fn failure_with(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        code: Option<&str>,
+        message: String,
+        status: u16,
+        refusable: bool,
+    ) {
         let evidence = code
             .filter(|code| !code.is_empty())
             .map(|code| native(code, &message));
-        let failure = cx.http_write_failure(
-            &request.context,
-            &CODES,
-            evidence.as_ref(),
-            message.clone(),
-            None,
-        );
+        let failure = if refusable {
+            cx.http_write_failure(
+                &request.context,
+                &CODES,
+                evidence.as_ref(),
+                message.clone(),
+                None,
+            )
+        } else {
+            // A contradicting row weakens the classified fact; it never proves a refusal.
+            cx.classify_write(&request.context, &CODES, evidence.as_ref(), message.clone())
+                .and_then(|fact| {
+                    let fact = fact.unproven();
+                    let verdict = fact.verdict();
+                    let failed = WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    };
+                    let grant = cx.http_write_fact(&request.context, failed, None)?;
+                    Ok((verdict, grant))
+                })
+        };
         let (verdict, grant) = match failure {
             Ok((verdict, grant)) => (Ok(verdict), grant),
             Err(error) => (Err(error), None),
@@ -3369,7 +3546,10 @@ impl Okx {
             }
         }
         let mut error = rejection(message, code, status);
-        if matches!(verdict, Ok(Verdict::Refused(_) | Verdict::RefusedResend(_))) {
+        if matches!(
+            verdict,
+            Ok(Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_))
+        ) {
             // 51503 ("already filled or canceled") refusing an amend that changed nothing.
             if code == Some("51503")
                 && request.path == "/api/v5/trade/amend-order"
@@ -3410,6 +3590,24 @@ impl Okx {
         mut error: VenueError,
         mut uncertain: bool,
     ) {
+        if cx.independent_write_plan_active(&request.context)
+            && let Some(job) = self.trading.jobs.get_mut(&request.command)
+            && let Some(CascadeStep::Cancel(index, kind)) =
+                job.steps.front().and_then(|step| step.cascade)
+        {
+            job.cancel_report
+                .unconfirmed
+                .push(job.cascade[index].leg_unknown(kind, &error.message));
+            job.steps.pop_front();
+            let plan = job.plan.clone().expect("admitted cascade");
+            if !job.steps.is_empty()
+                && let Ok(slot) =
+                    cx.continue_serial_plan(&plan, &request.slot, &request.context, next_call(job))
+            {
+                self.issue(cx, request.command, slot);
+                return;
+            }
+        }
         if let Some(plan) = self
             .trading
             .jobs
@@ -3423,7 +3621,7 @@ impl Okx {
             && job.steps.front().is_some_and(|step| {
                 matches!(
                     step.cascade,
-                    Some(CascadeStep::Entry(_) | CascadeStep::Leg(..))
+                    Some(CascadeStep::Entry(_) | CascadeStep::Lot(..) | CascadeStep::Leg(..))
                 )
             })
         {
@@ -3490,12 +3688,24 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
+        // The current leg is absent only when it was never sent, or its own row refused
+        // it; read before an earlier effect clears the outcome.
+        let current_absent = !uncertain
+            && (error.outcome == Some(Outcome::NotSent)
+                || (error.outcome == Some(Outcome::Rejected)
+                    && job.steps.front().is_some_and(|step| step.refused_by_row)));
+        self.trading
+            .remember_absent_legs(&job.steps, current_absent);
         // Every unresolved leg, and every cascade call left unsent or unproven,
         // names what may stay open (TEAL-19).
         let mut notes = job.cancel_report.notes();
         notes.extend(cascade_notes(&job));
         if !notes.is_empty() {
-            error.message = format!("{}. {}", error.message, bounded_notes(&job.cascade, notes));
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
             error.presents = true;
         }
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
@@ -3588,43 +3798,42 @@ impl Okx {
                 Some(note) => format!("{note}; {unknown}"),
                 None => unknown,
             });
-            let indexed_unknown = error.elements.as_ref().and_then(|elements| {
-                elements
-                    .0
-                    .iter()
-                    .find(|element| matches!(element.result, ElementResult::Unknown { .. }))
-            });
-            let identity =
-                reporting_identity(step, indexed_unknown.map(|element| element.element.index));
-            let mut fields = vec![
-                ("command", command.into()),
-                (
-                    "placedCount",
-                    job.ids.iter().map(|_| 1.0).sum::<f64>().into(),
-                ),
-                // Put the unconfirmed identity before the body so the
-                // engine's 512-byte log cap cannot hide a later batch row.
-                (
-                    "unknownRequest",
-                    match &identity {
-                        Some(identity) => format!("{identity}; {}", step.body),
-                        None => step.body.clone(),
+            // Replyless failures are reported once by the engine's #3359 hook.
+            // Native decoded replies keep their existing companion event.
+            if current.is_some() {
+                let indexed_unknown = error.elements.as_ref().and_then(|elements| {
+                    elements
+                        .0
+                        .iter()
+                        .find(|element| matches!(element.result, ElementResult::Unknown { .. }))
+                });
+                let identity =
+                    reporting_identity(step, indexed_unknown.map(|element| element.element.index));
+                let mut fields = vec![
+                    ("command", command.into()),
+                    (
+                        "placedCount",
+                        job.ids.iter().map(|_| 1.0).sum::<f64>().into(),
+                    ),
+                    // Only the unconfirmed identity: telemetry never carries the request body.
+                    (
+                        "unknownRequest",
+                        identity.clone().unwrap_or_default().into(),
+                    ),
+                ];
+                if let Some(element) = indexed_unknown
+                    && let ElementResult::Unknown { error } = &element.result
+                {
+                    fields.push(("index", (element.element.index as f64).into()));
+                    if let Some(identity) = identity {
+                        fields.push(("targetOrderId", identity.into()));
                     }
-                    .into(),
-                ),
-            ];
-            if let Some(element) = indexed_unknown
-                && let ElementResult::Unknown { error } = &element.result
-            {
-                fields.push(("index", (element.element.index as f64).into()));
-                if let Some(identity) = identity {
-                    fields.push(("targetOrderId", identity.into()));
+                    if let Some(code) = &error.venue_code {
+                        fields.push(("venueCode", code.to_string().into()));
+                    }
                 }
-                if let Some(code) = &error.venue_code {
-                    fields.push(("venueCode", code.to_string().into()));
-                }
+                cx.event(Level::Warn, "order.outcome_unknown", unknown_text, fields);
             }
-            cx.event(Level::Warn, "order.outcome_unknown", unknown_text, fields);
         }
         // A sibling rests: the caller must be told even though this call failed.
         if !job.ids.is_empty() {
@@ -3681,6 +3890,13 @@ impl Okx {
         let Some(job) = self.trading.jobs.get(&request.command) else {
             return;
         };
+        if job
+            .steps
+            .front()
+            .is_some_and(|step| matches!(step.cascade, Some(CascadeStep::Cancel(..))))
+        {
+            return;
+        }
         if let Some(writes) = job.writes.as_ref() {
             evidence.write_plan(writes);
         }
@@ -3693,7 +3909,11 @@ impl Okx {
             .chain(cascade_notes(job))
             .collect();
         if !notes.is_empty() {
-            evidence.note(&bounded_notes(&job.cascade, notes));
+            evidence.note(&bounded_notes(
+                &job.cascade,
+                &job.cancel_report.unlinked,
+                notes,
+            ));
         }
     }
 
@@ -3849,7 +4069,7 @@ fn native_refusal(
     Ok(
         if matches!(
             fact.verdict(),
-            Verdict::Refused(_) | Verdict::RefusedResend(_)
+            Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
         ) {
             ElementResult::NotSent {
                 error: Some(Box::new(error)),
@@ -3866,6 +4086,7 @@ fn placement_results(
     cx: &Cx<'_, Pending>,
     context: &Context,
     acks: &[Ack<'_>],
+    creates: bool,
 ) -> Result<Vec<ElementResult>, VenueError> {
     acks.iter()
         .map(|ack| {
@@ -3889,6 +4110,20 @@ fn placement_results(
                     ElementResult::Placed {
                         order_ids: vec![id.into()],
                     }
+                });
+            }
+            // A refused placement row that names an order may have created it; an
+            // amend row only echoes its target.
+            if creates
+                && ack.s_code.starts_with("51")
+                && (!ack.ord_id.is_empty() || !ack.algo_id.is_empty())
+            {
+                return Ok(ElementResult::Unknown {
+                    error: Box::new(unknown_outcome(
+                        VenueError::new(CONTRADICTED_PLACEMENT)
+                            .kind(ErrorKind::Internal)
+                            .outcome(Outcome::Unknown),
+                    )),
                 });
             }
             native_refusal(cx, context, ack)
@@ -3958,6 +4193,7 @@ fn step<T: Serialize + ?Sized>(
         leg_delete: false,
         roles: Vec::new(),
         cascade: None,
+        refused_by_row: false,
     })
 }
 
@@ -4237,6 +4473,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cascade: Vec::new(),
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
+        lost: Vec::new(),
     }
 }
 /// `Some(true)` when cancelling `order`, the SL leg of a two-leg OKX algo whose
@@ -4265,6 +4502,40 @@ fn lone_leg(
             && !observed.get(&sibling).is_some_and(|algo| algo.trigger)
     });
     (held && !cancelling.contains(&sibling)).then_some(stop)
+}
+/// Cancel-algos may take a kept or evicted sibling. Without a live sibling for a
+/// leg deletion, missing copies after capacity eviction cannot prove it safe.
+fn unproven_sibling(
+    cx: &Cx<'_, Pending>,
+    cancelling: &[String],
+    order: &Order,
+    can_delete_leg: bool,
+) -> bool {
+    let sibling = match order.kind {
+        OrderType::StopLoss => order.id.strip_suffix("_sl").map(|a| format!("{a}_tp")),
+        OrderType::TakeProfit => order.id.strip_suffix("_tp").map(|a| format!("{a}_sl")),
+        _ => None,
+    };
+    sibling.is_some_and(|sibling| {
+        !cancelling.contains(&sibling)
+            && (cx
+                .store
+                .lost_order(&sibling)
+                .is_some_and(|o| o.symbol == order.symbol)
+                || (cx.store.lost_order_copies_evicted() && !can_delete_leg))
+    })
+}
+/// Why a cancel of `id` with no row, kept copy or acknowledgement is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
 }
 fn is_algo(kind: OrderType) -> bool {
     !matches!(kind, OrderType::Limit | OrderType::Market)
@@ -4315,6 +4586,12 @@ fn trailing_distance(
     adjusted((last - level).abs(), m.precision.price, false).map_err(|_| {
         format!("OKX trailing stop at {level} is too close to the last price {last}; {outcome}")
     })
+}
+
+/// A trailing stop's minimum `sz`, in contracts as `sz` counts them
+/// (`limits.amount.min` keeps the legacy base `minSz * ctVal`).
+fn trailing_minimum(okx: &Okx, market: &Market) -> f64 {
+    safe_cex_engine::Venue::order_minimum(okx, market, OrderType::TrailingStopLoss).amount
 }
 
 fn adjusted(value: f64, precision: f64, allow_zero: bool) -> Result<f64, String> {
@@ -4400,6 +4677,44 @@ impl PlacementIdentities for [OrderPayload] {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+impl Okx {
+    pub(crate) fn independent_cleanup_expired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        let Some(job) = self
+            .trading
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        let notes = job
+            .cancel_report
+            .notes()
+            .into_iter()
+            .chain(cascade_notes(job))
+            .collect::<Vec<_>>();
+        if !notes.is_empty() {
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
+            error.presents = true;
+        }
+        if let Some(writes) = &job.writes {
+            error = writes.attach(error);
+        }
+        error
+    }
+}
+
 #[cfg(test)]
 mod code_table_tests {
     use super::*;
@@ -4500,5 +4815,65 @@ mod code_tests {
             CODES.verdict(&native("51999", ""), Intent::Place),
             Verdict::Refused(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(51169, "REDUCE_ONLY_NO_POSITION")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }
