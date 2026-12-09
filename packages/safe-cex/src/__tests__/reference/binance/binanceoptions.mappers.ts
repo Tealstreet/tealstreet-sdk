@@ -112,10 +112,11 @@ export const mapBinanceOptionMarket = (
   };
 };
 
-/** A finite number the venue must publish; anything else refuses the row, as Rust does. */
+/** A finite number the venue must publish; anything else refuses the row, as Rust's `parse::<f64>` does. */
 const required = (value: unknown, message: string): number => {
-  const parsed = known(value);
-  if (parsed === null) throw new Error(message);
+  const text = String(value ?? '');
+  const parsed = Number(text);
+  if (text === '' || text.trim() !== text || !Number.isFinite(parsed)) throw new Error(message);
   return parsed;
 };
 

@@ -418,6 +418,9 @@ describe('binanceoptions mapper edge cases', () => {
     expect(() => mapBinanceOptionChainTicker({ ...bare, delta: '0.4' }, BTC_TICKER)).toThrow(
       'Incomplete option Greeks',
     );
+    expect(() => mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '0.4junk' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
     expect(() => mapBinanceAccountGreeks({ greek: [{ underlying: 'BTCUSDT', delta: '1' }] }, contracts)).toThrow(
       'Malformed account Greeks',
     );
