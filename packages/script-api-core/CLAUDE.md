@@ -75,6 +75,14 @@ before editing:
 - **Stop edits: UI edits snap, programmatic edits are refused** (TEAL-464):
   the host passes `'snap'` for a drag or a typed price in the UI and
   `'refuse'` for any program's amend.
+- **A stop's size edits follow R5 too.** `decideStopEdit` takes
+  `fromNativeSize`/`toNativeSize` (native or `'whole'`) from the host's record.
+  Larger, or closer at the same size, always passes. A smaller stop is judged
+  on the whole committed loss (it can leave part of the position unstopped)
+  against `max(maxLoss, loss before)`: programmatic edits refuse, UI edits
+  snap to the smallest lot multiple within it at the new price, rounded up and
+  never past the old size. A partially stopped trade refuses any smaller stop;
+  an unreadable size refuses; data gaps follow the price-edit rules.
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
   takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
   record of the stop, never a book row that may already hold the edit, and the
@@ -123,60 +131,97 @@ before editing:
 - **Every admitted opening send reserves** (design §4.4): market, limit,
   conditional, each scaled leg, chase and TWAP. `reserveSend` must run in the
   same synchronous step as the `enforceOpeningRisk` that admitted it, with no
-  await between. A reservation holds side, native size, the assumed fill and a
-  conditional's `trigger`, so the walk re-prices it at the current stops. The
-  gate reads `withReservations(book, state, account, symbol)`.
+  await between. A reservation holds side, `leg` (`net` one-way, its own
+  side's leg in hedge mode), native size, the assumed fill and a conditional's
+  `trigger`, so the walk re-prices it at the current stops. The gate reads
+  `withReservations(book, state, account, symbol)`. Only openings reserve: a
+  hedge-mode send that closes its leg (a sell on `long`, a buy on `short`,
+  reduce-only or not, Binance's hedge closers included) throws
+  `EnforcedRiskReservationError` with code `hedgeCloser`; a duplicate id throws
+  `alreadyReserved`.
+- **Ids are typed.** `venueOrderIds` holds only ids the venue returns as an
+  order's `id`, in its exact format (from the ack, an amend or a resting row);
+  `clientIds` holds what the host minted: the client order id it sent (matched
+  against a row's or fill's `clientOrderId`), a chase/TWAP algo id (matched
+  against an `extraEntries` id), or a local intent id. Only a venue id proves
+  an order absent from a read.
 - **Rule 2: a live row only deduplicates.** While the send's own working row (or a
   chase/TWAP entry with its algo `id`) is in the book, row and reservation
-  count once: the reservation adds only what neither the row's remaining nor
-  its heard fills cover. A row that fills, shrinks or leaves releases nothing.
+  count once, and one row deduplicates at most one reservation. A row that
+  fills, shrinks or leaves releases nothing.
 - **Release evidence, all tied to that send, and nothing else.** No timer, no
-  elapsed time, no unattributed position growth (the growth ledger is gone:
-  with two sends overlapping it could free the wrong one).
+  elapsed time, no unattributed position growth.
   - Rule 1, `releaseNotSent`: a throw before the send, or a definitive refusal.
-  - Rule 3, `absorbFills`: its own fills, matched by order or client order id, once
-    the store position certainly holds all of them. `recordFill` journals
-    every fill on the trade leg (reduce-only included) from the store position
-    as it is heard; until absorbed, a fill counts as a filled lot at its fill
-    price. A fill is absorbed only if it is in every explanation of the
-    position's move: a subset of heard fills plus whatever each held send may
-    have filled unheard (up to what its heard fills leave unexplained). The
-    true explanation is always among them, so evidence in any order never
-    credits one send with another's fill. More than 14 unabsorbed fills on a
-    leg absorb nothing until a venue read.
+    A send whose own fills were heard reached the venue: rule 1 leaves it.
+  - Rule 3, `absorbFills`: its own fills, matched by venue or client order id,
+    once the store position certainly holds all of them. `recordFill` journals
+    every fill on the trade leg, reduce-only included and whether or not a send
+    is held, from the store position as it is heard; until absorbed, a fill
+    counts as a filled lot at its fill price. A fill is absorbed only if it is
+    in every explanation of the position's move: a subset of heard fills plus
+    whatever each held send may have filled unheard (up to what its heard fills
+    leave unexplained). More than 14 unabsorbed fills on a leg absorb nothing
+    until a venue read. Hosts call it on every frame while the trade holds a
+    send or a journal.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
-    venue round trip later) that shows its order absent or final, applied
-    once the positions read issued after it is in the store. A send with no
-    venue id needs no opening order open on its side at all. A read issued
-    no earlier than a journal's `baselineAt` resyncs it; an older one leaves
-    it blind (no absorption) when a send it released may have filled unheard.
-  - Rule 5, `clearReservation(state, sendId, at)`: the trader's Clear. A cleared send
-    that may have filled unheard blinds its trade's journals until a read
-    issued after `at`.
-- **Risk-adding amends reserve too.** `reserveAmend` holds the order's full new
-  worst case (heard fills plus the new remaining) and replaces the order's row
-  until the venue shows the amend's price and trigger; settle it under
-  `amendSendId` with `acknowledgeSend`, or `releaseNotSent`, which restores
-  the terms before the amend.
+    venue round trip later) that proves its order gone, applied once the
+    positions read issued after it is in the store, and only when that read has
+    a position for the send's leg. With a venue id: no live order carries it or
+    the send's client id. Without one: no opening order is open on its side at
+    all. A read issued no earlier than a journal's `baselineAt` resyncs it; a
+    send it releases while its leg's journal cannot resync, and that may have
+    filled unheard, blinds that leg (keyed by account, symbol and leg).
+  - Rule 5, `clearReservation(state, sendId, at)`: the trader's Clear. Its heard
+    fills the position does not hold keep counting (`clearedSide`) until
+    absorbed. A cleared send that may have filled unheard blinds its leg until
+    a read issued after `at` (creating the journal when none exists), and the
+    leg's unowned fills on its side count too.
+- **Journals outlive their sends.** A journal is dropped only when it holds no
+  fill, is not blind and its leg holds no send, so the next send's baseline
+  never misses a fill heard while nothing was held.
+- **Every amend reserves, risk-adding or risk-lowering.** `reserveAmend` takes a
+  host-minted `amendId`, the venue order id and the row's client order id, and
+  finds its send by either (an amend sent before the ack binds the venue id).
+  It holds the order's new worst case: what it filled since reserved (the most
+  of the row's filled and the heard fills) plus the new remaining. Each amend
+  is a layer (`pendingAmends`, with `settled` the terms before them); while any
+  is pending every layer counts on its own, less a row that shows its price
+  and trigger. Rows are never replaced: a row at other terms (the old ones
+  during the amend, or on a cancel-and-replace venue the replacement not yet
+  shown) counts at its own. Settle under the `amendId`: `releaseNotSent`
+  reverts that amend alone; `acknowledgeSend` settles it and older ones, at
+  its own size when `accepted`, otherwise at the largest any of them held.
+- **Resting orders nobody reserved.** `reserveRestingEntries(state, book,
+account, symbol, { at, hedged })` reserves each working opening row no
+  reservation holds (placed with the mode off, before a reload, or from
+  another device), skipping this app's Creating placeholders. Call it when the
+  trade's ledger starts (the first gate after load); it is idempotent and safe
+  at every gate. It is released only by its own evidence, like a send.
+- **Tolerances are relative to the size**, so a reservation of any positive
+  size counts until its own evidence releases it.
 - **State shape:** `{ sends, journals }` from `NO_RESERVATIONS`. A send carries
-  `sendId`, `orderIds`, trade, side, terms (`price`, `nativeSize`,
-  `marketFilled`, `trigger?`, `amended?`), `readAfter?`, `absorbedNative` and
-  `pendingAmend?`. A journal per trade leg (`net`, `long`, `short`) carries
-  `baseline` (null while blind), `baselineAt` and the unabsorbed fills. A
-  journal is dropped once its trade holds no send. `enforcedRisk.test.ts`
-  checks, over 20,000 seeded runs of 2-5 overlapping sends (180 s timeout:
-  CI is far slower than a laptop), that the gate's book covers what the venue
-  may still put on the trade: in size after every step, and in committed loss
-  at a random quarter of them.
-- **Premises the host must keep** (accepted v1 limits): a fill of an order no
-  reservation holds (another device, the venue's site) reaches `recordFill`
-  before the position frame that holds it, or a held send's fill can read as
-  absorbed; `readAfter` is past the venue's signing window, so nothing still in
-  flight lands after a read that released it; the store position never falls
-  back to an older frame. Absorption waits while overlapping sends' possible
-  unheard fills could explain the move, and the send then double-counts until
-  rule 4 or 5 releases it.
+  `sendId`, `venueOrderIds`, `clientIds`, trade, `side`, `leg`, terms
+  (`price`, `nativeSize`, `marketFilled`, `trigger?`, `amended?`),
+  `readAfter?`, `absorbedNative`, `filledBeforeReserved?`, `pendingAmends?`
+  and `settled?`. A journal per trade leg carries `baseline` (null while
+  blind), `baselineAt` and the unabsorbed fills (`sendId?`, `clearedSide?`,
+  `signedNative`, `price`, `heardAt`). `enforcedRisk.test.ts` checks, over
+  20,000 seeded runs (300 s timeout: CI is far slower than a laptop), that the
+  gate's book covers what the venue may still put on the trade on each side:
+  in size after every step, and in committed loss at a random quarter of them
+  (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat).
+- **Premises the host must keep** (accepted v1 limits). These are not
+  sufficient alone; they hold only together with the journal and blinding
+  rules above. A fill of an order no reservation holds reaches `recordFill`
+  before the position frame that holds it; `readAfter` is past the venue's
+  signing window, so nothing still in flight (send or amend) lands after a
+  read that released it; the venue applies an order's amends in the order
+  sent; the store position never falls back to an older frame. Absorption
+  waits while overlapping sends' possible unheard fills could explain the
+  move, and the send then double-counts until rule 4 or 5 releases it. A
+  timed-out amend that never applied keeps its row counting beside the
+  reservation until the order leaves or the trader clears it.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
