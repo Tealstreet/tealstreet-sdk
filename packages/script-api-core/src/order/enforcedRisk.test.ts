@@ -77,6 +77,7 @@ describe('worked examples (§4.6)', () => {
       kind: 'refuse',
       reason: 'exceedsMaxLoss',
       maxLossPrice: 58_935.4,
+      message: 'Stop not moved: that price risks more than the max loss. The farthest stop within it is 58935.4.',
     });
     // one tick farther is over
     expect(decideStopEdit(book, LONG, 'stop', 58_935.3, 'refuse').kind).toBe('refuse');
@@ -281,7 +282,18 @@ describe('R3: reducing orders always pass', () => {
     expect(exposure.openingSize).toBeCloseTo(0.1, 12);
     expect(decide(book, flip)).toMatchObject({ kind: 'refuse', reason: 'noStop', reducingSize: 0.05 });
     expect(enforceOpeningRisk(book, flip, 'cap')).toMatchObject({ send: true, nativeSize: 0.05, capped: true });
-    expect(enforceOpeningRisk(book, flip, 'refuse')).toMatchObject({ send: false });
+    expect(enforceOpeningRisk(book, flip, 'refuse')).toEqual({
+      send: false,
+      decision: expect.objectContaining({ kind: 'refuse', reason: 'noStop', reducingSize: 0.05 }),
+      message:
+        'Not sent: this order would flip the position, and its opening part is refused. The trade has no stop loss. ' +
+        'A reduce-only close of the existing position goes through.',
+    });
+    // the close it names really does go through
+    expect(enforceOpeningRisk(book, marketSell(60_000, 0.05, { reduceOnly: true }), 'refuse')).toMatchObject({
+      send: true,
+      nativeSize: 0.05,
+    });
 
     const withShortStop = { ...book, plannedStops: { short: 61_000 } };
     const capped = decide(withShortStop, flip);
@@ -308,6 +320,7 @@ describe('R1 and R5: over-risked', () => {
       kind: 'refuse',
       reason: 'overRisked',
       maxLossPrice: null,
+      message: 'Stop not moved farther. The trade already risks more than the max loss. Moving it closer still works.',
     });
   });
 
@@ -365,9 +378,10 @@ describe('available size for the slider', () => {
   it('matches the gate at the assumed fill', () => {
     const budget = readEnforcedRiskBudget(workedExamples.linearAddMore(), LONG, { price: 60_000, marketFilled: true });
     expect(budget?.availableSize).toBe(0.005);
-    expect(readEnforcedRiskBudget(overRiskedBook(), LONG, { price: 60_000, marketFilled: true })?.availableSize).toBe(
-      0,
-    );
+    expect(budget?.availableSizeIsLowerBound).toBe(false);
+    const overRisked = readEnforcedRiskBudget(overRiskedBook(), LONG, { price: 60_000, marketFilled: true });
+    expect(overRisked).toMatchObject({ availableSize: 0, availableSizeIsLowerBound: false });
+    expect(readEnforcedRiskBudget(workedExamples.linearAddMore(), LONG)).not.toHaveProperty('availableSize');
   });
 });
 
@@ -392,14 +406,14 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
   it('releases only on the order showing up, the position growing by it, or dismissal', () => {
     const state = reserveUnknownSend([], reservation);
     const nothingSeen = {
-      orders: [{ id: 'other', status: OrderStatus.Open }],
+      orders: [{ id: 'other', status: OrderStatus.Open, filledNative: 0 }],
       positionNative: { long: 0.1, short: 0 },
     };
     expect(releaseSeenReservations(state, 'main', 'BTCUSDT', nothingSeen)).toBe(state);
     expect(
       releaseSeenReservations(state, 'main', 'BTCUSDT', {
         ...nothingSeen,
-        orders: [{ id: 'x', clientOrderId: 'c1', status: OrderStatus.Open }],
+        orders: [{ id: 'x', clientOrderId: 'c1', status: OrderStatus.Open, filledNative: 0 }],
       }),
     ).toEqual([]);
     expect(
@@ -412,7 +426,7 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     // other accounts and symbols are untouched
     expect(
       releaseSeenReservations(state, 'alt', 'BTCUSDT', {
-        orders: [{ id: 'c1', status: OrderStatus.Open }],
+        orders: [{ id: 'c1', status: OrderStatus.Open, filledNative: 0 }],
         positionNative: { long: 9, short: 0 },
       }),
     ).toBe(state);
@@ -423,13 +437,13 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
   it('a Creating placeholder proves nothing; a venue row matched by either id does', () => {
     const state = reserveUnknownSend([], reservation);
     const flat = { long: 0.089, short: 0 };
-    const placeholder = { id: 'c1', clientOrderId: 'c1', status: OrderStatus.Creating };
+    const placeholder = { id: 'c1', clientOrderId: 'c1', status: OrderStatus.Creating, filledNative: 0 };
     expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [placeholder], positionNative: flat })).toBe(
       state,
     );
     for (const order of [
-      { id: 'c1', status: OrderStatus.Open },
-      { id: '9', clientOrderId: 'c1', status: OrderStatus.Canceled },
+      { id: 'c1', status: OrderStatus.Open, filledNative: 0 },
+      { id: '9', clientOrderId: 'c1', status: OrderStatus.Canceled, filledNative: 0 },
     ]) {
       expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [order], positionNative: flat })).toEqual([]);
     }
@@ -454,6 +468,61 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     expect(releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.129))).toHaveLength(1);
   });
 
+  it('a seen order spends the growth its fill made: the same fill never releases a second send', () => {
+    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
+    const closed = { id: '9', clientOrderId: 'c1', status: OrderStatus.Closed, filledNative: 0.04 };
+    // the order and its fill arrive together
+    const together = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
+      orders: [closed],
+      positionNative: { long: 0.129, short: 0 },
+    });
+    expect(together.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['c2', 0.129]]);
+    // the order first, its fill in a later call
+    const seenFirst = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
+      orders: [closed],
+      positionNative: { long: 0.089, short: 0 },
+    });
+    expect(seenFirst.map((r) => r.clientOrderId)).toEqual(['c2']);
+    expect(
+      releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.129, short: 0 } }),
+    ).toBe(seenFirst);
+    // c2's own fill releases it
+    expect(
+      releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.169, short: 0 } }),
+    ).toEqual([]);
+  });
+
+  it('a later fill never releases a second reservation at the same baseline', () => {
+    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
+    // c1 shows up resting, nothing filled yet: it spends everything it may still fill
+    const resting = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
+      orders: [{ id: '9', clientOrderId: 'c1', status: OrderStatus.Open, filledNative: 0 }],
+      positionNative: { long: 0.089, short: 0 },
+    });
+    expect(resting.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['c2', 0.129]]);
+    // c1 then fills: the long reaches 0.129, which is c1's growth, not c2's
+    const filled = { id: '9', clientOrderId: 'c1', status: OrderStatus.Closed, filledNative: 0.04 };
+    expect(
+      releaseSeenReservations(resting, 'main', 'BTCUSDT', {
+        orders: [filled],
+        positionNative: { long: 0.129, short: 0 },
+      }),
+    ).toBe(resting);
+  });
+
+  it('a cancelled order spends only what it filled; an unreadable fill spends the reserved size', () => {
+    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
+    const seen = (filledNative: number | null, status = OrderStatus.Canceled) =>
+      releaseSeenReservations(pair, 'main', 'BTCUSDT', {
+        orders: [{ id: '9', clientOrderId: 'c1', status, filledNative }],
+        positionNative: { long: 0.089, short: 0 },
+      }).map((r) => [r.clientOrderId, r.positionNativeAtSend]);
+    expect(seen(0)).toEqual([['c2', 0.089]]);
+    expect(seen(0.01)[0][1]).toBeCloseTo(0.099, 12);
+    expect(seen(null)).toEqual([['c2', 0.129]]);
+    expect(seen(NaN)).toEqual([['c2', 0.129]]);
+  });
+
   it('re-reserving the same client order id replaces it', () => {
     const state = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, nativeSize: 0.01 });
     expect(state).toHaveLength(1);
@@ -462,7 +531,7 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
 });
 
 describe('order shapes the walk must read correctly', () => {
-  it('a stop-limit exits at its limit, a trailing stop closes everything, a close flag is a full stop', () => {
+  it('a stop-limit exits at its limit, a sized trailing stop closes its size, a close flag is a full stop', () => {
     const stopLimit = enforcedRiskBook({
       positions: [openPosition(LONG, 0.089, 60_000)],
       orders: [stopOrder(LONG, 59_000, 0, { type: OrderType.Conditional, extra: { conditionalOrderPrice: 58_900 } })],
@@ -470,17 +539,49 @@ describe('order shapes the walk must read correctly', () => {
     const atLimit = readEnforcedRiskBudget(stopLimit, LONG);
     expect(atLimit?.committedLoss).toBeCloseTo(0.089 * (60_000 - 58_900) + 0.0005 * 0.089 * 58_900, 6);
 
-    const trailing = enforcedRiskBook({
-      positions: [openPosition(LONG, 0.1, 60_000)],
-      orders: [stopOrder(LONG, 59_000, 0.01, { type: OrderType.TrailingStopLoss })],
-    });
-    expect(readEnforcedRiskBudget(trailing, LONG)?.stopState).toBe('fully');
+    const trailing = (size: number, overrides: Parameters<typeof stopOrder>[3] = {}) =>
+      enforcedRiskBook({
+        positions: [openPosition(LONG, 0.1, 60_000)],
+        orders: [stopOrder(LONG, 59_000, size, { type: OrderType.TrailingStopLoss, ...overrides })],
+      });
+    // a sized trailing stop protects only its own size; the rest of the position is unstopped
+    expect(readEnforcedRiskBudget(trailing(0.01), LONG)?.stopState).toBe('partially');
+    expect(decide(trailing(0.01), marketBuy(60_000, 0.001))).toMatchObject({ reason: 'notFullyStopped' });
+    // a whole-position trailing stop says so: amount 0 or the close flag
+    expect(readEnforcedRiskBudget(trailing(0), LONG)?.stopState).toBe('fully');
+    expect(readEnforcedRiskBudget(trailing(0.01, { close: true }), LONG)?.stopState).toBe('fully');
 
     const closeFlag = enforcedRiskBook({
       positions: [openPosition(LONG, 0.1, 60_000)],
       orders: [stopOrder(LONG, 59_000, 0.1, { close: true })],
     });
     expect(readEnforcedRiskBudget(closeFlag, LONG)?.stopState).toBe('fully');
+  });
+
+  it('Binance COIN-M: a reduce-only trailing stop for 2 contracts with close false covers only 2 contracts', () => {
+    const coinM = (orders: ReturnType<typeof stopOrder>[]) =>
+      enforcedRiskBook({ market: INVERSE_BTCUSD, positions: [openPosition(LONG, 10, 60_000, INVERSE_BTCUSD)], orders });
+    const trailingTwo = stopOrder(LONG, 59_000, 2, {
+      id: 'trail',
+      type: OrderType.TrailingStopLoss,
+      close: false,
+      reduceOnly: true,
+    });
+    const alone = readEnforcedRiskBudget(coinM([trailingTwo]), LONG);
+    expect(alone?.stopState).toBe('partially');
+    expect(alone?.committedLoss).toBe(Infinity);
+    expect(alone?.slices.map((slice) => [slice.orderId, slice.closedSize])).toEqual([['trail', 2]]);
+    expect(decide(coinM([trailingTwo]), marketBuy(60_000, 1))).toMatchObject({
+      kind: 'refuse',
+      reason: 'notFullyStopped',
+    });
+    // a full stop beyond it takes the other 8
+    const withFull = readEnforcedRiskBudget(coinM([trailingTwo, stopOrder(LONG, 58_000, 0, { id: 'full' })]), LONG);
+    expect(withFull?.stopState).toBe('fully');
+    expect(withFull?.slices.map((slice) => [slice.orderId, slice.closedSize])).toEqual([
+      ['trail', 2],
+      ['full', 8],
+    ]);
   });
 
   it('short side mirrors the long side', () => {
@@ -594,12 +695,74 @@ describe('fail-closed inputs', () => {
     expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
   });
 
+  describe('a stop edit while the trade cannot be modelled', () => {
+    const longBook = workedExamples.linearAddMore();
+    const shortBook = enforcedRiskBook({
+      positions: [openPosition(SHORT, 0.089, 60_000)],
+      orders: [stopOrder(SHORT, 61_000, 0, { id: 'stop' })],
+    });
+    const quantoBook = enforcedRiskBook({
+      market: QUANTO_ETHUSD,
+      referencePrice: 3_000,
+      positions: [openPosition(LONG, 1, 3_000, QUANTO_ETHUSD)],
+      orders: [stopOrder(LONG, 2_950, 0, { id: 'stop' })],
+    });
+    const gaps = [
+      { name: 'positions not loaded', gap: { positionsLoaded: false }, reason: 'unknownSize' },
+      { name: 'no reference price', gap: { referencePrice: undefined }, reason: 'noPrice' },
+      {
+        name: 'an unreadable position size',
+        gap: { positions: [openPosition(LONG, NaN, 60_000), openPosition(SHORT, NaN, 60_000)] },
+        reason: 'unknownSize',
+      },
+    ] as const;
+    // [side, book, a closer stop, a farther stop]
+    const sides = [
+      [LONG, longBook, 59_500, 58_500],
+      [SHORT, shortBook, 60_500, 61_500],
+    ] as const;
+
+    for (const { name, gap, reason } of gaps) {
+      for (const [side, book, closer, farther] of sides) {
+        it(`${side}, ${name}: closer passes, farther refuses with ${reason}`, () => {
+          const blind = { ...book, ...gap };
+          expect(decideStopEdit(blind, side, 'stop', closer, 'snap')).toEqual({ kind: 'allow' });
+          for (const mode of ['snap', 'refuse'] as const) {
+            const refused = decideStopEdit(blind, side, 'stop', farther, mode);
+            expect(refused).toMatchObject({ kind: 'refuse', reason, maxLossPrice: null });
+            expect(refused.kind === 'refuse' && refused.message).toMatch(/^Stop not moved farther\. .*Retry when/);
+            expect(refused.kind === 'refuse' && refused.message).toMatch(/Moving it closer still works\.$/);
+          }
+          // the book already holds a farther edit at its new price (§10): no move reads as farther
+          expect(decideStopEdit(blind, side, 'stop', book.orders[0].price, 'snap').kind).toBe('refuse');
+          // a stop missing from the book has no known direction
+          expect(decideStopEdit(blind, side, 'missing', closer, 'snap').kind).toBe('refuse');
+        });
+      }
+    }
+
+    it('quanto without a BTC price: closer passes, farther refuses with noPrice instead of pricing zero loss', () => {
+      expect(decideStopEdit(quantoBook, LONG, 'stop', 2_980, 'refuse')).toEqual({ kind: 'allow' });
+      for (const btcPrice of [undefined, 0]) {
+        const blind = { ...quantoBook, ctx: { ...quantoBook.ctx, btcPrice } };
+        expect(decideStopEdit(blind, LONG, 'stop', 2_900, 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'noPrice',
+        });
+      }
+      // with a BTC price the edit is priced: 1 contract to 2,000 loses about 0.0167 BTC, past 0.005
+      const priced = { ...quantoBook, ctx: { ...quantoBook.ctx, btcPrice: 60_000 } };
+      expect(decideStopEdit(priced, LONG, 'stop', 2_000, 'refuse')).toMatchObject({ reason: 'exceedsMaxLoss' });
+    });
+  });
+
   it('refuses a stop edit to an unreadable price', () => {
     for (const price of [NaN, Infinity, 0, -1]) {
       expect(decideStopEdit(workedExamples.linearAddMore(), LONG, 'stop', price, 'snap')).toEqual({
         kind: 'refuse',
         reason: 'noPrice',
         maxLossPrice: null,
+        message: 'Stop not moved: the new stop price cannot be read.',
       });
     }
   });
@@ -655,6 +818,9 @@ describe('the solve and the stop-edit cap', () => {
       orders: [stopOrder(LONG, 99, 2), stopOrder(LONG, 90)],
     });
     expect(decide(book, marketBuy(100, 10))).toMatchObject({ kind: 'cap', availableSize: 1.3 });
+    // with 0.5 lots the seed floors to none, yet 1.0 fits ($2) and 1.5 does not ($7)
+    const coarse = { ...book, ctx: { ...book.ctx, market: feeless(0.5) }, lotStep: 0.5 };
+    expect(decide(coarse, marketBuy(100, 10))).toMatchObject({ kind: 'cap', availableSize: 1 });
   });
 
   it('reports the probe size when even the probe fits', () => {
@@ -669,6 +835,7 @@ describe('the solve and the stop-edit cap', () => {
     });
     const budget = readEnforcedRiskBudget(book, LONG, { price: 61_000, marketFilled: false });
     expect(budget?.availableSize).toBe(0.001 * 1e9);
+    expect(budget?.availableSizeIsLowerBound).toBe(true);
   });
 
   it('holds a fixed quote max loss at the proposed exit on an inverse stop edit', () => {

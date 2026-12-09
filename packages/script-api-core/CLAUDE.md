@@ -43,8 +43,8 @@ budget, the stop-edit rule and the max-loss bisection), `enforcedRiskSettings.ts
 permanent fork), `enforcedRiskReservations.ts` (Unknown sends stay reserved
 until seen or dismissed, never on a timer: TEAL-43) and `riskCurrency.ts` (the
 pure half of web's `riskSizing.ts`). Hosts resolve inputs through the order's
-captured account binding; nothing here reads a store. Three rules worth
-knowing before editing:
+captured account binding; nothing here reads a store. Rules worth knowing
+before editing:
 
 - **Reducing parts return before any size check** (R3). `classifyExposure`
   runs first; a reduce-only order or close path never reaches the forward
@@ -61,6 +61,24 @@ knowing before editing:
   buffer) refuse rather than price as zero. `enforcedRisk.fixtures.ts` is not a test file on
   purpose: mobile's sync ships it, and mobile runs `enforcedRisk.test.ts`
   against its synced copy.
+- **A sized trailing stop protects only its native size.** Only `close: true`
+  or amount 0 makes any stop, trailing or not, a whole-position stop. The gate
+  hands every stop to the walk as `StopLoss`, because the walk (and the chart,
+  whose numbers stay pinned) ends at any trailing stop. Binance COIN-M reports
+  sized reduce-only trailing stops with `close: false`.
+- **A data gap never blocks a stop moved closer.** With positions unloaded, a
+  size unreadable, or no price (a quanto BTC price included), `decideStopEdit`
+  allows a move closer than the stop's working price and refuses anything else
+  (`unknownSize`, `noPrice`) until the data returns. The book holds an edited
+  stop at the worse of old and new, so a farther edit reads as no move.
+- **Refusals carry their message.** `enforceOpeningRisk`'s `send: false` and a
+  refused stop edit both return `message`, so every client says the same thing.
+  A refused one-way flip sends nothing; its message says a reduce-only close
+  goes through.
+- **A reservation release spends position growth.** `ReservationEvidence`
+  orders carry `status` and `filledNative`. A seen order spends its fill once
+  it is `Closed` or `Canceled`, otherwise the most it may still fill, so one
+  fill never releases two sends whichever evidence arrives first.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle

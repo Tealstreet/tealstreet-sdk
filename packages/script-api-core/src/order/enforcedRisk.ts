@@ -334,7 +334,9 @@ const modelTrade = (
       continue;
     }
     if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
-    const full = order.close === true || order.amount === 0 || order.type === OrderType.TrailingStopLoss;
+    // A trailing stop is full only by the same evidence as any stop: a sized one (Binance COIN-M
+    // reports them with `close: false`) protects only its native size. The chart's walk still ends at it.
+    const full = order.close === true || order.amount === 0;
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
     const trigger =
       options.stopPriceOverride?.orderId === order.id ? options.stopPriceOverride.price : (order.price as number);
@@ -349,7 +351,8 @@ const modelTrade = (
       orderId: order.id,
       exitPrice: validPrice(limit) ? limit : trigger,
       marketExit: !validPrice(limit),
-      type: order.type === OrderType.TrailingStopLoss ? OrderType.TrailingStopLoss : OrderType.StopLoss,
+      // never TrailingStopLoss: the shared walk would treat it as full whatever its size
+      type: OrderType.StopLoss,
       price: trigger,
       amount: size,
       filled: 0,
@@ -574,8 +577,11 @@ const solveAvailableSize = (
   // lo: the most lots known to fit (0 for none); hi: the most that might
   let lo = 0;
   let hi = lotsOf(requested);
-  if (seed > 0 && fitsAt(seed)) lo = seed;
-  else hi = seed - 1;
+  // a seed that floors to no lots bounds nothing: the cap can still sit above it
+  if (seed > 0) {
+    if (fitsAt(seed)) lo = seed;
+    else hi = seed - 1;
+  }
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     if (fitsAt(mid)) lo = mid;
@@ -593,12 +599,42 @@ export type EnforcedRiskOutcome =
       readonly capped: boolean;
       readonly decision: EnforcedRiskDecision;
     }
-  | { readonly send: false; readonly decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }> };
+  | {
+      readonly send: false;
+      readonly decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>;
+      /** What the host shows the trader; shared so every client says the same thing. */
+      readonly message: string;
+    };
+
+const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
+  noStop: 'The trade has no stop loss.',
+  notFullyStopped: 'Part of the position has no stop loss.',
+  needsAttachedStop: 'Every stop is sized, so new size needs its own stop loss.',
+  overRisked: 'The trade already risks more than the max loss.',
+  exceedsMaxLoss: 'Not even one lot fits within the max loss.',
+  beyondLastStop: 'It would fill past the last stop loss.',
+  unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
+  positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
+  noPrice: 'There is no price to measure the risk at. Retry when prices return.',
+  invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
+};
+
+const openingRefusalMessage = (decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>) => {
+  const why =
+    decision.kind === 'cap'
+      ? `Only ${decision.availableSize} fits within the max loss.`
+      : REFUSAL_TEXT[decision.reason];
+  // refuse mode sends no part of a flip; the close on its own is never refused (R3)
+  return decision.reducingSize > 0
+    ? `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`
+    : `Not sent. ${why}`;
+};
 
 /**
  * What a primitive sends (§5.3). `cap` where a person pressed one key or clicked once,
  * `refuse` where a program acts on the result. A capped one-way flip whose opening part
- * does not fit at all still sends its closing part, which always goes through (R3).
+ * does not fit at all still sends its closing part, which always goes through (R3). A
+ * refused flip sends nothing, and its message says a reduce-only close would go through.
  */
 export const enforceOpeningRisk = (
   book: EnforcedRiskBook,
@@ -609,9 +645,11 @@ export const enforceOpeningRisk = (
   if (decision.kind === 'allow' || decision.kind === 'fits') {
     return { send: true, nativeSize: sumSizes(candidate.legs), capped: false, decision };
   }
-  if (mode === 'refuse') return { send: false, decision };
+  if (mode === 'refuse') return { send: false, decision, message: openingRefusalMessage(decision) };
   const nativeSize = decision.reducingSize + (decision.kind === 'cap' ? decision.availableSize : 0);
-  return nativeSize > 0 ? { send: true, nativeSize, capped: true, decision } : { send: false, decision };
+  return nativeSize > 0
+    ? { send: true, nativeSize, capped: true, decision }
+    : { send: false, decision, message: openingRefusalMessage(decision) };
 };
 
 export interface EnforcedRiskBudget {
@@ -627,11 +665,13 @@ export interface EnforcedRiskBudget {
   readonly restingEntriesRisk: number;
   readonly entriesBeyondLastStop: number;
   readonly slices: readonly EnforcedRiskStopSlice[];
-  /**
-   * The largest new opening order at `assumedFill`, when one was given and the policy is enforced.
-   * When even a billion-lot probe fits, it is the probe's size.
-   */
+  /** The largest new opening order at `assumedFill`, when one was given and the policy is enforced. */
   readonly availableSize?: number;
+  /**
+   * Set with `availableSize`. True when even the billion-lot probe fits: `availableSize` is then
+   * the probe's size, a verified lower bound, and larger orders may fit too.
+   */
+  readonly availableSizeIsLowerBound?: boolean;
 }
 
 /**
@@ -653,7 +693,7 @@ export const readEnforcedRiskBudget = (
   if (model.unknown) return null;
   const withoutEntries = modelTrade(book, side, policy, position, { withoutWorkingEntries: true });
   const bounded = Number.isFinite(model.committedLoss);
-  let availableSize: number | undefined;
+  let available: Pick<EnforcedRiskBudget, 'availableSize' | 'availableSizeIsLowerBound'> = {};
   if (assumedFill && validPrice(assumedFill.price)) {
     const probe = (book.lotStep ?? 1) * 1e9;
     const decision = decideEnforcedRisk(book, {
@@ -661,8 +701,10 @@ export const readEnforcedRiskBudget = (
       legs: [{ ...assumedFill, nativeSize: probe }],
       positionSide: side,
     });
-    // a fitting probe is a verified lower bound; no smaller maximum exists
-    availableSize = decision.kind === 'cap' ? decision.availableSize : decision.kind === 'fits' ? probe : 0;
+    available = {
+      availableSize: decision.kind === 'cap' ? decision.availableSize : decision.kind === 'fits' ? probe : 0,
+      availableSizeIsLowerBound: decision.kind === 'fits',
+    };
   }
   return {
     side,
@@ -675,7 +717,7 @@ export const readEnforcedRiskBudget = (
       bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
     entriesBeyondLastStop: model.entriesBeyondLastStop,
     slices: model.slices,
-    ...(availableSize !== undefined ? { availableSize } : {}),
+    ...available,
   };
 };
 
@@ -715,19 +757,43 @@ export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, sto
   return fitsAt(price) ? price : null;
 };
 
+export type EnforcedRiskStopEditRefusal =
+  'overRisked' | 'exceedsMaxLoss' | 'noPrice' | 'unknownSize' | 'invalidFeeOrBuffer';
+
 export type EnforcedRiskStopEditDecision =
   | { readonly kind: 'allow' }
   | { readonly kind: 'snap'; readonly price: number }
   | {
       readonly kind: 'refuse';
-      readonly reason: 'overRisked' | 'exceedsMaxLoss' | 'noPrice';
+      readonly reason: EnforcedRiskStopEditRefusal;
       readonly maxLossPrice: number | null;
+      /** What the host shows the trader; shared so every client says the same thing. */
+      readonly message: string;
     };
+
+const STOP_CLOSER_STILL_WORKS = 'Moving it closer still works.';
+
+/** Why the trade cannot be modelled right now, or null when it can. */
+const stopEditDataGap = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+): { reason: 'noPrice' | 'unknownSize' | 'invalidFeeOrBuffer' } | { position: SidePosition; before: TradeModel } => {
+  if (!book.positionsLoaded) return { reason: 'unknownSize' };
+  if (!validPrice(book.referencePrice) || !conversionReady(book.ctx)) return { reason: 'noPrice' };
+  if (!costsReady(book.ctx, policy)) return { reason: 'invalidFeeOrBuffer' };
+  const position = sidePosition(book, side);
+  if (position === null) return { reason: 'unknownSize' };
+  const before = modelTrade(book, side, policy, position);
+  return before.unknown ? { reason: before.unknown } : { position, before };
+};
 
 /**
  * R5 for a stop edit (§5.6): closer always passes; farther passes while committed loss stays
  * within `max(maxLoss, committed loss before)`. Past that, UI edits snap to the max-loss price
  * and programmatic amends refuse. Over-risked, a farther edit is refused. Cancels never reach here.
+ * While the trade cannot be modelled (positions unloaded, a size or price unreadable), only a move
+ * closer than the stop's working price passes; anything else refuses until the data returns.
  */
 export const decideStopEdit = (
   book: EnforcedRiskBook,
@@ -739,14 +805,32 @@ export const decideStopEdit = (
   const { policy } = book;
   if (policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return { kind: 'allow' };
   // an unreadable price would drop the stop from the walk and read as less risk
-  if (!validPrice(newPrice)) return { kind: 'refuse', reason: 'noPrice', maxLossPrice: null };
-  if (!book.positionsLoaded || !validPrice(book.referencePrice)) return { kind: 'allow' };
-  const position = sidePosition(book, side);
-  if (position === null) return { kind: 'allow' };
-  // A long's stop at or above the market closes the trade: it can only cut risk.
+  if (!validPrice(newPrice)) {
+    return {
+      kind: 'refuse',
+      reason: 'noPrice',
+      maxLossPrice: null,
+      message: 'Stop not moved: the new stop price cannot be read.',
+    };
+  }
+  const isLong = side === PositionSide.Long;
   const reference = book.referencePrice;
-  if (side === PositionSide.Long ? newPrice >= reference : newPrice <= reference) return { kind: 'allow' };
-  const before = modelTrade(book, side, policy, position);
+  // A long's stop at or above the market closes the trade: it can only cut risk.
+  if (validPrice(reference) && (isLong ? newPrice >= reference : newPrice <= reference)) return { kind: 'allow' };
+  const gap = stopEditDataGap(book, side, policy);
+  if ('reason' in gap) {
+    // The book holds the stop at the worse of old and new (§10), so a farther edit reads as no
+    // move here and refuses; a stop missing from the book has no known direction and refuses too.
+    const working = book.orders.find((order) => order.id === stopOrderId)?.price;
+    if (validPrice(working) && (isLong ? newPrice > working : newPrice < working)) return { kind: 'allow' };
+    return {
+      kind: 'refuse',
+      reason: gap.reason,
+      maxLossPrice: null,
+      message: `Stop not moved farther. ${REFUSAL_TEXT[gap.reason]} ${STOP_CLOSER_STILL_WORKS}`,
+    };
+  }
+  const { position, before } = gap;
   const after = modelTrade(book, side, policy, position, {
     stopPriceOverride: { orderId: stopOrderId, price: newPrice },
   });
@@ -754,9 +838,22 @@ export const decideStopEdit = (
   // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
   if (stoppedLoss(after) <= Math.max(after.maxLoss, beforeLoss) + EPSILON) return { kind: 'allow' };
   if (beforeLoss > before.maxLoss + EPSILON) {
-    return { kind: 'refuse', reason: 'overRisked', maxLossPrice: null };
+    return {
+      kind: 'refuse',
+      reason: 'overRisked',
+      maxLossPrice: null,
+      message: `Stop not moved farther. ${REFUSAL_TEXT.overRisked} ${STOP_CLOSER_STILL_WORKS}`,
+    };
   }
   const maxLossPrice = maxLossStopPrice(book, side, stopOrderId);
   if (mode === 'snap' && maxLossPrice !== null) return { kind: 'snap', price: maxLossPrice };
-  return { kind: 'refuse', reason: 'exceedsMaxLoss', maxLossPrice };
+  return {
+    kind: 'refuse',
+    reason: 'exceedsMaxLoss',
+    maxLossPrice,
+    message:
+      maxLossPrice === null
+        ? 'Stop not moved: that price risks more than the max loss.'
+        : `Stop not moved: that price risks more than the max loss. The farthest stop within it is ${maxLossPrice}.`,
+  };
 };
