@@ -39,5 +39,8 @@
  * 1.5.0 — Add id-targeted closes and optional host close-policy skip results.
  * 1.5.1 — `api.constants.ExchangeName` gains `derive`, matching the
  *         safe-cex ExchangeName union for the dev-only Derive scaffold.
+ * 2.0.0 — Position greeks are each `number | null` (null is unpublished),
+ *         gain `rho` and a `convention`, so a newly stamped script cannot load
+ *         on a host that returns them as numbers with no rho (TEAL-424).
  */
-export const CORE_API_VERSION = '1.5.1';
+export const CORE_API_VERSION = '2.0.0';
