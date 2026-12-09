@@ -4748,3 +4748,18 @@ Cause: TEAL-422 option chain/index/settlementPrice terms plus the merged TEAL-42
 | --- | ---: | ---: | ---: |
 | combined | 19174551 (job 148075856969) | 19172352 | 19185664 |
 | bybit | 2893888 (job 148075858145) | 2891776 | 2905088 |
+
+## 2026-12-09 — #4173 raises the bybit cap at f5bb1442
+
+At #4173 head `f5bb1442`, Rust SDK run 48303756942 measures bybit over its cap; binance and
+combined pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit
+that adds this entry.
+
+Growth against the merge-base `c188459c`, both built locally on strix with the pinned toolchain:
+bybit +11991 B (2895468 → 2907459 B; local builds run about 1.4 KB above CI).
+Cause: TEAL-425 option listing refresh (option-only background walk, in-place merge, expired
+options kept inactive, refresh schedule).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2906091 (job 148303618710) | 2905088 | 2916352 |
