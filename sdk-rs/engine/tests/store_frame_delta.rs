@@ -51,7 +51,7 @@ fn patches_rebuild_every_full_table_byte_for_byte() {
             }
             for (kind, payload) in native(full) {
                 assert_eq!(
-                    session.held(kind),
+                    session.held(kind).as_deref(),
                     Some(payload),
                     "{speed}x frame {n} kind {kind} bytes"
                 );
@@ -106,7 +106,7 @@ fn a_gap_refuses_every_patch_until_a_whole_section() {
             "frame {n}"
         );
         for (kind, payload) in native(full) {
-            assert_eq!(session.held(kind), Some(payload));
+            assert_eq!(session.held(kind).as_deref(), Some(payload));
         }
     }
 }

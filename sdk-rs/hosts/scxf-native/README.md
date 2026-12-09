@@ -31,9 +31,10 @@ interpreted tagged-value reader in `hosts/wasm/js/wire.mjs`
   for a connection that negotiated `scxfSectionDeltas` (TEAL-406), keyed patches
   of it (revision 2, `store_frame_wire::delta`). The legacy UTF-16 revision 0
   comes back as `Status::Error`, for wire.mjs to read.
-- **A session holds each section for patches.** It keeps a kind's revision-1
-  bytes, rebuilds them exactly from each patch and writes the whole section's
-  JSON, the same text revision 1 gives. Feed one session every frame of one
+- **A session holds each section for patches.** It keeps each kind as a tree
+  whose nodes keep their JSON text, applies each patch to it in place and writes
+  the whole section's JSON, the same text revision 1 gives: only what the patch
+  changed is formatted again, and unchanged rows' text is copied. Feed one session every frame of one
   stream, in order; `Session::reset` on every snapshot. A patch against a version
   it does not hold is `Status::Error` and that kind waits for a whole section:
   the host asks for a snapshot. Decoding the same frame twice gives the same text.
@@ -86,10 +87,14 @@ hosted frame's: ORDERS, POSITIONS, tickers and books are unchanged and not count
 
 | Speed | Bytes | Base64 on the wire | V8 decode (wire.mjs) | Hermes decode (wire.mjs) | Native decode (this crate) |
 | ----- | ----- | ------------------ | -------------------- | ------------------------ | -------------------------- |
-| 1x    | 49,696 → 9,963 (−80%)  | 66,264 → 13,288 | 0.336 → 0.137 ms (−59%) | 2.43 → 1.14 ms (−53%) | 0.151 → 0.344 ms |
-| 5x    | 49,920 → 10,669 (−79%) | 66,564 → 14,228 | 0.342 → 0.146 ms (−57%) | 2.44 → 1.19 ms (−51%) | 0.153 → 0.341 ms |
-| 10x   | 50,195 → 11,343 (−77%) | 66,928 → 15,124 | 0.345 → 0.151 ms (−56%) | 2.38 → 1.17 ms (−51%) | 0.156 → 0.346 ms |
+| 1x    | 49,696 → 9,963 (−80%)  | 66,264 → 13,288 | 0.336 → 0.137 ms (−59%) | 2.43 → 1.14 ms (−53%) | 0.143 → 0.102 ms (−29%) |
+| 5x    | 49,920 → 10,669 (−79%) | 66,564 → 14,228 | 0.342 → 0.146 ms (−57%) | 2.44 → 1.19 ms (−51%) | 0.145 → 0.112 ms (−23%) |
+| 10x   | 50,195 → 11,343 (−77%) | 66,928 → 15,124 | 0.345 → 0.151 ms (−56%) | 2.38 → 1.17 ms (−51%) | 0.148 → 0.120 ms (−19%) |
 
-All rows use 300 frames. The native decoder rebuilds and writes whole
-tables, so its time rises and its JSON (and the host's `JSON.parse`, 0.39 ms per
-frame on Hermes) is unchanged; a native host gains the transport bytes only.
+All rows use 300 frames. The native column was measured 2026-12-09 on another
+M-series Mac, `decode_bench` median of 9. When the decoder rebuilt each patched
+section's bytes and decoded them whole, patches cost it 0.40, 0.39 and 0.37 ms
+there, against 0.17, 0.18 and 0.16 ms for whole sections. Its JSON is unchanged,
+and so is the host's `JSON.parse` (0.39 ms per frame on Hermes). About a third
+of the corpus's fields change every frame, and formatting their numbers is most
+of what is left.

@@ -1,27 +1,371 @@
-//! Rebuilds a section's revision-1 bytes from a revision-2 section
-//! (`safe_cex_engine::store_frame_wire::delta` writes it; the grammar is there).
-//! Every count, key and shape is checked, as `NativeSectionState` in wire.mjs
-//! checks it; anything else refuses and the kind needs a whole section again.
-use super::{Refused, Span, u32_at};
-use std::collections::HashMap;
+//! Applies revision-2 sections (`safe_cex_engine::store_frame_wire::delta` writes
+//! them; the grammar is there) in place to a held tree of the section. Each node
+//! keeps its JSON text, so a patch re-formats only what it changed and the
+//! section's JSON is the unchanged nodes' text copied around it: the same text
+//! the revision-1 section gives. Every count, key and shape is checked, as
+//! `NativeSectionState` in wire.mjs checks it; anything else refuses and the kind
+//! needs a whole section again.
+use super::{
+    LINEAR_KEY_SCAN, MAX_DEPTH, PATCH_UNDEFINED, Refused, Span, json_string, number_json,
+    text_skip, u32_at,
+};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+
+/// FNV-1a: keys here are short ids and field names, and SipHash's flood
+/// resistance buys nothing for one session's own section.
+#[derive(Clone, Copy, Default)]
+struct FastHash;
+
+struct Fnv(u64);
+
+impl BuildHasher for FastHash {
+    type Hasher = Fnv;
+    fn build_hasher(&self) -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Up to this many additions to a container known distinct are checked by scan.
+const LINEAR_ADDITIONS: usize = 4;
+
+/// One flag per child, inline for the usual row or table size.
+struct Marks {
+    inline: [u64; 4],
+    heap: Vec<u64>,
+}
+
+impl Marks {
+    fn new(size: usize) -> Self {
+        let words = size.div_ceil(64);
+        Marks {
+            inline: [0; 4],
+            heap: if words > 4 {
+                vec![0; words]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn words(&mut self) -> &mut [u64] {
+        if self.heap.is_empty() {
+            &mut self.inline
+        } else {
+            &mut self.heap
+        }
+    }
+
+    fn get(&mut self, at: usize) -> bool {
+        self.words()[at / 64] & (1 << (at % 64)) != 0
+    }
+
+    /// Sets the flag; whether it was already set.
+    fn set(&mut self, at: usize) -> bool {
+        let word = &mut self.words()[at / 64];
+        let was = *word & (1 << (at % 64)) != 0;
+        *word |= 1 << (at % 64);
+        was
+    }
+}
+
+/// A row's id, kept across the patch of that row without allocating for short ids.
+#[derive(Default)]
+struct RowId {
+    short: [u8; 32],
+    len: usize,
+    long: Vec<u8>,
+}
+
+impl RowId {
+    fn copy(&mut self, id: &[u8]) {
+        self.len = id.len();
+        if id.len() <= self.short.len() {
+            self.short[..id.len()].copy_from_slice(id);
+        } else {
+            self.long = id.to_vec();
+        }
+    }
+
+    fn get(&self) -> &[u8] {
+        if self.len <= self.short.len() {
+            &self.short[..self.len]
+        } else {
+            &self.long
+        }
+    }
+}
 
 pub const REVISION: u16 = 2;
 const PATCH: u8 = 8;
-const MAX_DEPTH: u32 = 128;
 
-#[derive(Default)]
+/// A kind's section as the client now holds it, and the version patches name.
 pub struct Held {
-    pub payload: Vec<u8>,
+    root: Node,
     pub version: u32,
 }
 
-/// Writes the revision-1 payload `section` describes into `out`; its version.
-pub fn rebuild(
-    frame: &[u8],
-    section: Span,
-    held: Option<&Held>,
-    out: &mut Vec<u8>,
-) -> Result<u32, Refused> {
+impl Held {
+    /// Writes the section's JSON.
+    pub fn write_json(&mut self, out: &mut Vec<u8>) {
+        self.root.write(out);
+    }
+
+    /// `,[code,...path]` per special value, in document order, as the reader writes it.
+    pub fn patches(&self, out: &mut Vec<u8>) {
+        let mut path = Vec::new();
+        self.root.patches(&mut path, out);
+    }
+
+    /// The revision-1 payload: u32 length, the value, zero padding to eight bytes.
+    pub fn payload(&self) -> Vec<u8> {
+        let mut out = vec![0; 4];
+        self.root.encode(&mut out);
+        let length = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&length.to_le_bytes());
+        while !out.len().is_multiple_of(8) {
+            out.push(0);
+        }
+        out
+    }
+}
+
+enum Node {
+    Leaf(Leaf),
+    Array(Container<Node>),
+    Record(Container<Field>),
+}
+
+/// A plain value: its tag and payload as written, then its JSON text.
+struct Leaf {
+    data: Vec<u8>,
+    split: usize,
+    special: Option<u8>,
+}
+
+struct Container<T> {
+    children: Vec<T>,
+    /// Empty while a child changed: no container's text is empty.
+    json: Vec<u8>,
+    /// Special values at or under this node.
+    specials: u32,
+    /// Children's keys (or row ids) are known distinct; additions and deletions
+    /// keep them so, as replacements keep their key.
+    distinct: bool,
+}
+
+struct Field {
+    /// The key as written, which is what patches and row ids compare, then its
+    /// JSON text and the colon after it.
+    data: Vec<u8>,
+    split: usize,
+    /// Leading bytes the reader drops from the key's text.
+    skip: usize,
+    node: Node,
+}
+
+impl Field {
+    fn new(key: &[u8], node: Node) -> Result<Self, Refused> {
+        let skip = text_skip(key)?;
+        let mut data = Vec::with_capacity(2 * key.len() + 3);
+        data.extend_from_slice(key);
+        json_string(&mut data, &key[skip..]);
+        data.push(b':');
+        Ok(Field {
+            data,
+            split: key.len(),
+            skip,
+            node,
+        })
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.data[..self.split]
+    }
+
+    /// The key as the reader reads it.
+    fn text(&self) -> &[u8] {
+        &self.data[self.skip..self.split]
+    }
+
+    /// `"key":`
+    fn json(&self) -> &[u8] {
+        &self.data[self.split..]
+    }
+}
+
+impl Node {
+    fn json(&self) -> &[u8] {
+        match self {
+            Node::Leaf(leaf) => &leaf.data[leaf.split..],
+            Node::Array(array) => &array.json,
+            Node::Record(record) => &record.json,
+        }
+    }
+
+    fn specials(&self) -> u32 {
+        match self {
+            Node::Leaf(leaf) => u32::from(leaf.special.is_some()),
+            Node::Array(array) => array.specials,
+            Node::Record(record) => record.specials,
+        }
+    }
+
+    /// Rewrites the text of every container a patch changed.
+    fn refresh(&mut self) {
+        match self {
+            Node::Leaf(_) => {}
+            Node::Array(array) => {
+                if array.json.is_empty() {
+                    let mut json = std::mem::take(&mut array.json);
+                    array.specials = write_array(&mut array.children, &mut json);
+                    array.json = json;
+                }
+            }
+            Node::Record(record) => {
+                if record.json.is_empty() {
+                    let mut json = std::mem::take(&mut record.json);
+                    record.specials = write_record(&mut record.children, &mut json);
+                    record.json = json;
+                }
+            }
+        }
+    }
+
+    /// Writes this node's JSON. A changed container writes straight into `out`
+    /// and keeps no copy: the root, the only caller, changes with every patch.
+    fn write(&mut self, out: &mut Vec<u8>) {
+        match self {
+            Node::Array(array) if array.json.is_empty() => {
+                array.specials = write_array(&mut array.children, out);
+            }
+            Node::Record(record) if record.json.is_empty() => {
+                record.specials = write_record(&mut record.children, out);
+            }
+            node => out.extend_from_slice(node.json()),
+        }
+    }
+
+    fn patches<'a>(&'a self, path: &mut Vec<Step<'a>>, out: &mut Vec<u8>) {
+        if self.specials() == 0 {
+            return;
+        }
+        match self {
+            Node::Leaf(leaf) => {
+                out.extend_from_slice(b",[");
+                out.push(b'0' + leaf.special.unwrap_or(PATCH_UNDEFINED));
+                for step in path.iter() {
+                    out.push(b',');
+                    match step {
+                        Step::Index(index) => out.extend_from_slice(index.to_string().as_bytes()),
+                        Step::Key(key) => json_string(out, key),
+                    }
+                }
+                out.push(b']');
+            }
+            Node::Array(array) => {
+                for (index, child) in array.children.iter().enumerate() {
+                    path.push(Step::Index(index));
+                    child.patches(path, out);
+                    path.pop();
+                }
+            }
+            Node::Record(record) => {
+                for field in &record.children {
+                    path.push(Step::Key(field.text()));
+                    field.node.patches(path, out);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Node::Leaf(leaf) => out.extend_from_slice(&leaf.data[..leaf.split]),
+            Node::Array(array) => {
+                out.push(6);
+                out.extend_from_slice(&(array.children.len() as u32).to_le_bytes());
+                for child in &array.children {
+                    child.encode(out);
+                }
+            }
+            Node::Record(record) => {
+                out.push(7);
+                out.extend_from_slice(&(record.children.len() as u32).to_le_bytes());
+                for field in &record.children {
+                    out.extend_from_slice(&(field.key().len() as u32).to_le_bytes());
+                    out.extend_from_slice(field.key());
+                    field.node.encode(out);
+                }
+            }
+        }
+    }
+
+    /// A keyed row's `id` text, as written.
+    fn row_id(&self) -> Option<&[u8]> {
+        let Node::Record(record) = self else {
+            return None;
+        };
+        let field = record.children.iter().find(|field| field.key() == b"id")?;
+        match &field.node {
+            Node::Leaf(leaf) if leaf.data[0] == 5 => Some(&leaf.data[5..leaf.split]),
+            _ => None,
+        }
+    }
+}
+
+/// Writes an array's JSON from its children's; its special values.
+fn write_array(children: &mut [Node], out: &mut Vec<u8>) -> u32 {
+    let mut specials = 0;
+    out.push(b'[');
+    for (index, child) in children.iter_mut().enumerate() {
+        child.refresh();
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(child.json());
+        specials += child.specials();
+    }
+    out.push(b']');
+    specials
+}
+
+/// Writes a record's JSON from its fields'; its special values.
+fn write_record(fields: &mut [Field], out: &mut Vec<u8>) -> u32 {
+    let mut specials = 0;
+    out.push(b'{');
+    for (index, field) in fields.iter_mut().enumerate() {
+        field.node.refresh();
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(field.json());
+        out.extend_from_slice(field.node.json());
+        specials += field.node.specials();
+    }
+    out.push(b'}');
+    specials
+}
+
+enum Step<'a> {
+    Index(usize),
+    Key(&'a [u8]),
+}
+
+/// Applies `section` to `held` and returns the section now held, or refuses.
+pub fn apply(frame: &[u8], section: Span, held: Option<Held>) -> Result<Held, Refused> {
     let limit = section.offset + section.length;
     if section.length < 12 {
         return Err(Refused);
@@ -42,40 +386,29 @@ pub fn rebuild(
         return Err(Refused);
     }
     let body = &frame[section.offset + 12..end];
-    out.clear();
-    out.extend_from_slice(&[0; 4]);
-    if base == 0 {
-        let mut at = 0;
-        skip(body, &mut at, 0)?;
-        if at != body.len() {
-            return Err(Refused);
-        }
-        out.extend_from_slice(body);
-    } else if let Some(held) = held.filter(|held| held.version == version) {
-        // The same patch decoded again (one frame, two readers) is what it gave before.
-        out.clear();
-        out.extend_from_slice(&held.payload);
-        return Ok(version);
+    let mut at = 0;
+    let root = if base == 0 {
+        build(body, &mut at, 0)?
     } else {
-        let held = held.filter(|held| held.version == base).ok_or(Refused)?;
-        let old = value_of(&held.payload).ok_or(Refused)?;
-        let mut at = 0;
-        update(old, body, &mut at, out, 0)?;
-        if at != body.len() {
+        let mut held = held.ok_or(Refused)?;
+        // The same patch decoded again (one frame, two readers) is what it gave before.
+        if held.version == version {
+            return Ok(held);
+        }
+        if held.version != base {
             return Err(Refused);
         }
+        if body.first() == Some(&PATCH) {
+            patch(&mut held.root, body, &mut at, 0)?;
+            held.root
+        } else {
+            build(body, &mut at, 0)?
+        }
+    };
+    if at != body.len() {
+        return Err(Refused);
     }
-    let length = u32::try_from(out.len() - 4).map_err(|_| Refused)?;
-    out[..4].copy_from_slice(&length.to_le_bytes());
-    while !out.len().is_multiple_of(8) {
-        out.push(0);
-    }
-    Ok(version)
-}
-
-fn value_of(payload: &[u8]) -> Option<&[u8]> {
-    let length = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
-    payload.get(4..4 + length)
+    Ok(Held { root, version })
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], Refused> {
@@ -92,54 +425,140 @@ fn count(bytes: &[u8], at: &mut usize) -> Result<u32, Refused> {
     ))
 }
 
-fn text<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8], Refused> {
-    let n = count(bytes, at)? as usize;
-    take(bytes, at, n)
-}
-
-/// Steps over one plain value (tags 0..=7); the JSON pass validates its text.
-fn skip(bytes: &[u8], at: &mut usize, depth: u32) -> Result<(), Refused> {
+/// Reads one plain value (tags 0..=7) into a node, refusing what the reader refuses.
+fn build(bytes: &[u8], at: &mut usize, depth: u32) -> Result<Node, Refused> {
     if depth > MAX_DEPTH {
         return Err(Refused);
     }
-    match take(bytes, at, 1)?[0] {
-        0..=3 => {}
-        4 => {
-            take(bytes, at, 8)?;
+    Ok(match bytes.get(*at) {
+        Some(0..=5) => {
+            let mut leaf = Leaf {
+                data: Vec::new(),
+                split: 0,
+                special: None,
+            };
+            leaf.read(bytes, at)?;
+            Node::Leaf(leaf)
         }
-        5 => {
-            text(bytes, at)?;
-        }
-        6 => {
-            for _ in 0..count(bytes, at)? {
-                skip(bytes, at, depth + 1)?;
-            }
-        }
-        7 => {
-            for _ in 0..count(bytes, at)? {
-                text(bytes, at)?;
-                skip(bytes, at, depth + 1)?;
-            }
-        }
-        _ => return Err(Refused),
-    }
-    Ok(())
+        _ => container_node(bytes, at, depth)?,
+    })
 }
 
-/// Writes the value at `patch[*at]`, a plain value or a patch of `old`.
-fn update(
-    old: &[u8],
-    patch: &[u8],
-    at: &mut usize,
-    out: &mut Vec<u8>,
-    depth: u32,
-) -> Result<(), Refused> {
-    if patch.get(*at) == Some(&PATCH) {
-        return apply(old, patch, at, out, depth);
+/// `node` replaced by the plain value at `bytes[*at]`; a leaf keeps its buffer.
+fn replace(node: &mut Node, bytes: &[u8], at: &mut usize, depth: u32) -> Result<(), Refused> {
+    match (node, bytes.get(*at)) {
+        (Node::Leaf(leaf), Some(0..=5)) => leaf.read(bytes, at),
+        (node, _) => {
+            *node = build(bytes, at, depth)?;
+            Ok(())
+        }
     }
-    let start = *at;
-    skip(patch, at, depth)?;
-    out.extend_from_slice(&patch[start..*at]);
+}
+
+impl Leaf {
+    /// Reads a plain value with tag 0..=5 into this leaf's buffer.
+    fn read(&mut self, bytes: &[u8], at: &mut usize) -> Result<(), Refused> {
+        let start = *at;
+        let tag = take(bytes, at, 1)?[0];
+        let payload = match tag {
+            4 => 8,
+            5 => count(bytes, at)? as usize,
+            _ => 0,
+        };
+        take(bytes, at, payload)?;
+        let split = *at;
+        let data = &mut self.data;
+        data.clear();
+        data.extend_from_slice(&bytes[start..split]);
+        self.split = split - start;
+        self.special = None;
+        match tag {
+            0 => {
+                data.extend_from_slice(b"null");
+                self.special = Some(PATCH_UNDEFINED);
+            }
+            1 => data.extend_from_slice(b"null"),
+            2 => data.extend_from_slice(b"false"),
+            3 => data.extend_from_slice(b"true"),
+            4 => {
+                let raw: [u8; 8] = bytes[start + 1..split].try_into().map_err(|_| Refused)?;
+                self.special = number_json(data, f64::from_le_bytes(raw));
+            }
+            5 => {
+                let text = &bytes[start + 5..split];
+                json_string(data, &text[text_skip(text)?..]);
+            }
+            _ => return Err(Refused),
+        }
+        Ok(())
+    }
+}
+
+/// Reads one array or record (tags 6 and 7) into a node.
+fn container_node(bytes: &[u8], at: &mut usize, depth: u32) -> Result<Node, Refused> {
+    let tag = take(bytes, at, 1)?[0];
+    Ok(match tag {
+        6 => {
+            let n = count(bytes, at)? as usize;
+            if n > bytes.len() - *at {
+                return Err(Refused);
+            }
+            let mut children = Vec::with_capacity(n);
+            for _ in 0..n {
+                children.push(build(bytes, at, depth + 1)?);
+            }
+            let mut node = Node::Array(Container {
+                children,
+                json: Vec::new(),
+                specials: 0,
+                distinct: false,
+            });
+            node.refresh();
+            node
+        }
+        7 => {
+            let n = count(bytes, at)? as usize;
+            if n.saturating_mul(5) > bytes.len() - *at {
+                return Err(Refused);
+            }
+            let mut children = Vec::with_capacity(n);
+            for _ in 0..n {
+                let length = count(bytes, at)? as usize;
+                let key = take(bytes, at, length)?;
+                let node = build(bytes, at, depth + 1)?;
+                children.push(Field::new(key, node)?);
+            }
+            distinct_keys(&children)?;
+            let mut node = Node::Record(Container {
+                children,
+                json: Vec::new(),
+                specials: 0,
+                distinct: true,
+            });
+            node.refresh();
+            node
+        }
+        _ => return Err(Refused),
+    })
+}
+
+/// The reader refuses a record whose key texts repeat.
+fn distinct_keys(fields: &[Field]) -> Result<(), Refused> {
+    if fields.len() <= LINEAR_KEY_SCAN {
+        for (index, field) in fields.iter().enumerate() {
+            if fields[..index]
+                .iter()
+                .any(|other| other.text() == field.text())
+            {
+                return Err(Refused);
+            }
+        }
+    } else {
+        let mut seen = HashSet::with_capacity_and_hasher(fields.len(), FastHash);
+        if !fields.iter().all(|field| seen.insert(field.text())) {
+            return Err(Refused);
+        }
+    }
     Ok(())
 }
 
@@ -182,234 +601,211 @@ fn js_positions(keys: &[&[u8]]) -> Vec<usize> {
     positions
 }
 
-/// A child's key and its bytes as written.
-type Child<'a> = (&'a [u8], &'a [u8]);
-
-/// A container's children as written: a record's `(key, value bytes)`, an
-/// array's `(empty, value bytes)`.
-fn children(old: &[u8], shape: u8) -> Result<Vec<Child<'_>>, Refused> {
-    let mut at = 0;
-    let tag = take(old, &mut at, 1)?[0];
-    if tag != if shape == 0 { 7 } else { 6 } {
-        return Err(Refused);
-    }
-    let n = count(old, &mut at)?;
-    let mut out = Vec::with_capacity(n as usize);
-    for _ in 0..n {
-        let key = if tag == 7 {
-            text(old, &mut at)?
-        } else {
-            &[][..]
-        };
-        let start = at;
-        skip(old, &mut at, 1)?;
-        out.push((key, &old[start..at]));
-    }
-    Ok(out)
+/// A record's fields or an array's elements, patched alike.
+trait Child {
+    fn node(&self) -> &Node;
+    fn node_mut(&mut self) -> &mut Node;
 }
 
-/// A keyed row's `id` text.
-fn row_id(row: &[u8]) -> Option<&[u8]> {
-    let mut at = 0;
-    if take(row, &mut at, 1).ok()?[0] != 7 {
-        return None;
+impl Child for Node {
+    fn node(&self) -> &Node {
+        self
     }
-    for _ in 0..count(row, &mut at).ok()? {
-        let key = text(row, &mut at).ok()?;
-        if key == b"id" {
-            if take(row, &mut at, 1).ok()?[0] != 5 {
-                return None;
-            }
-            return text(row, &mut at).ok();
-        }
-        skip(row, &mut at, 1).ok()?;
+    fn node_mut(&mut self) -> &mut Node {
+        self
     }
-    None
 }
 
-/// An output child: its key, and an entry index or its unchanged old bytes.
-type Output<'a> = (&'a [u8], Result<usize, &'a [u8]>);
-
-enum Entry {
-    /// A range of the patch.
-    Plain(usize, usize),
-    Rebuilt(Vec<u8>),
+impl Child for Field {
+    fn node(&self) -> &Node {
+        &self.node
+    }
+    fn node_mut(&mut self) -> &mut Node {
+        &mut self.node
+    }
 }
 
-fn apply(
-    old: &[u8],
-    patch: &[u8],
-    at: &mut usize,
-    out: &mut Vec<u8>,
-    depth: u32,
-) -> Result<(), Refused> {
+/// Applies the patch at `patch[*at]` (tag 8) to `node`, in place.
+fn patch(node: &mut Node, patch_bytes: &[u8], at: &mut usize, depth: u32) -> Result<(), Refused> {
     if depth > MAX_DEPTH {
         return Err(Refused);
     }
-    take(patch, at, 1)?;
-    let shape = take(patch, at, 1)?[0];
-    if shape > 2 {
-        return Err(Refused);
-    }
-    let old = children(old, shape)?;
-    // An old child by its position: JS property order for a record, which moves
-    // only canonical array-index keys.
-    let by_position: Option<Vec<usize>> = (shape == 0
-        && old
-            .iter()
-            .any(|(key, _)| key.first().is_some_and(u8::is_ascii_digit)))
-    .then(|| {
-        let keys: Vec<&[u8]> = old.iter().map(|(key, _)| *key).collect();
-        let mut by_position = vec![0; old.len()];
-        for (at, position) in js_positions(&keys).into_iter().enumerate() {
-            by_position[position] = at;
+    take(patch_bytes, at, 1)?;
+    let shape = take(patch_bytes, at, 1)?[0];
+    match (shape, node) {
+        (0, Node::Record(record)) => {
+            // An old field by its position: JS property order, which moves only
+            // canonical array-index keys.
+            let by_position: Option<Vec<usize>> = record
+                .children
+                .iter()
+                .any(|field| field.key().first().is_some_and(u8::is_ascii_digit))
+                .then(|| {
+                    let keys: Vec<&[u8]> = record.children.iter().map(Field::key).collect();
+                    let mut by_position = vec![0; keys.len()];
+                    for (at, position) in js_positions(&keys).into_iter().enumerate() {
+                        by_position[position] = at;
+                    }
+                    by_position
+                });
+            container(record, shape, by_position, patch_bytes, at, depth)
         }
-        by_position
-    });
+        (1 | 2, Node::Array(array)) => container(array, shape, None, patch_bytes, at, depth),
+        _ => Err(Refused),
+    }
+}
+
+/// What patches of a record and of an array share.
+trait Keyed: Child + Sized {
+    /// The child the patch adds: a record's key from the patch, a row's from its `id`.
+    fn added(key: &[u8], node: Node) -> Result<Self, Refused>;
+    /// What an addition must not repeat: a record's key text, a keyed row's `id`.
+    fn taken(&self, shape: u8) -> Result<&[u8], Refused>;
+}
+
+impl Keyed for Node {
+    fn added(_: &[u8], node: Node) -> Result<Self, Refused> {
+        Ok(node)
+    }
+    fn taken(&self, _: u8) -> Result<&[u8], Refused> {
+        self.row_id().ok_or(Refused)
+    }
+}
+
+impl Keyed for Field {
+    fn added(key: &[u8], node: Node) -> Result<Self, Refused> {
+        Field::new(key, node)
+    }
+    /// The key's text: distinct texts are distinct keys, and the reader also
+    /// refuses keys whose texts repeat.
+    fn taken(&self, _: u8) -> Result<&[u8], Refused> {
+        Ok(self.text())
+    }
+}
+
+fn container<T: Keyed>(
+    container: &mut Container<T>,
+    shape: u8,
+    by_position: Option<Vec<usize>>,
+    bytes: &[u8],
+    at: &mut usize,
+    depth: u32,
+) -> Result<(), Refused> {
+    let size = container.children.len();
     let old_at = |position: usize| match &by_position {
         Some(by_position) => by_position.get(position).copied().ok_or(Refused),
-        None => (position < old.len()).then_some(position).ok_or(Refused),
+        None => (position < size).then_some(position).ok_or(Refused),
     };
-    // What each old child becomes, and the added children in entry order.
-    let mut replaced: Vec<Option<usize>> = vec![None; old.len()];
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut added: Vec<(usize, &[u8])> = Vec::new();
-    // Keys taken, built on the first addition: old keys (or row ids) and added ones.
-    let mut taken: Option<HashMap<&[u8], ()>> = None;
-    for _ in 0..varint(patch, at)? {
-        let reference = varint(patch, at)?;
+    container.json.clear();
+    let mut touched = Marks::new(size);
+    // Added children with their entry index, in entry order.
+    let mut added: Vec<(usize, T)> = Vec::new();
+    let entries = varint(bytes, at)?;
+    for entry in 0..entries {
+        let reference = varint(bytes, at)?;
         if reference & 1 == 0 {
             let child = old_at(reference >> 1)?;
-            if replaced[child].is_some() {
+            if touched.set(child) {
                 return Err(Refused);
             }
-            let entry = if patch.get(*at) == Some(&PATCH) {
-                let mut rebuilt = Vec::new();
-                apply(old[child].1, patch, at, &mut rebuilt, depth + 1)?;
-                Entry::Rebuilt(rebuilt)
-            } else {
-                let start = *at;
-                skip(patch, at, depth + 1)?;
-                Entry::Plain(start, *at)
-            };
-            // A keyed row stays under its own id.
+            let mut id = RowId::default();
             if shape == 1 {
-                let new = match &entry {
-                    Entry::Plain(from, to) => &patch[*from..*to],
-                    Entry::Rebuilt(bytes) => bytes.as_slice(),
-                };
-                if row_id(new).is_none() || row_id(new) != row_id(old[child].1) {
-                    return Err(Refused);
-                }
+                id.copy(container.children[child].node().row_id().ok_or(Refused)?);
             }
-            replaced[child] = Some(entries.len());
-            entries.push(entry);
+            let node = container.children[child].node_mut();
+            if bytes.get(*at) == Some(&PATCH) {
+                patch(node, bytes, at, depth + 1)?;
+            } else {
+                replace(node, bytes, at, depth + 1)?;
+            }
+            // A keyed row stays under its own id.
+            if shape == 1 && node.row_id() != Some(id.get()) {
+                return Err(Refused);
+            }
         } else {
             let key = match shape {
-                0 => take(patch, at, reference >> 1)?,
+                0 => take(bytes, at, reference >> 1)?,
                 1 if reference == 1 => &[][..],
                 _ => return Err(Refused),
             };
-            if patch.get(*at) == Some(&PATCH) {
+            if bytes.get(*at) == Some(&PATCH) {
                 return Err(Refused);
             }
-            let start = *at;
-            skip(patch, at, depth + 1)?;
-            let key = if shape == 1 {
-                row_id(&patch[start..*at]).ok_or(Refused)?
-            } else {
-                key
-            };
-            let taken = match &mut taken {
-                Some(taken) => taken,
-                None => {
-                    let mut keys = HashMap::with_capacity(old.len() + 1);
-                    for (key, value) in &old {
-                        let key = if shape == 1 {
-                            row_id(value).ok_or(Refused)?
-                        } else {
-                            key
-                        };
-                        if keys.insert(key, ()).is_some() {
-                            return Err(Refused);
-                        }
-                    }
-                    taken.insert(keys)
-                }
-            };
-            if taken.insert(key, ()).is_some() {
-                return Err(Refused);
-            }
-            added.push((entries.len(), key));
-            entries.push(Entry::Plain(start, *at));
+            let node = build(bytes, at, depth + 1)?;
+            added.push((entry, T::added(key, node)?));
         }
     }
-    let mut deleted = vec![false; old.len()];
-    for _ in 0..varint(patch, at)? {
-        let child = old_at(varint(patch, at)?)?;
-        if shape == 2 || deleted[child] || replaced[child].is_some() {
+    // An addition takes a key no old child (deleted or not) and no other addition
+    // has; old keys (or row ids) must then be distinct too. Replacements keep
+    // their key, so checking after them is checking before.
+    if !added.is_empty() {
+        if container.distinct && added.len() <= LINEAR_ADDITIONS {
+            for (index, (_, child)) in added.iter().enumerate() {
+                let key = child.taken(shape)?;
+                for other in container
+                    .children
+                    .iter()
+                    .chain(added[..index].iter().map(|(_, child)| child))
+                {
+                    if other.taken(shape)? == key {
+                        return Err(Refused);
+                    }
+                }
+            }
+        } else {
+            let mut taken = HashSet::with_capacity_and_hasher(size + added.len(), FastHash);
+            for child in container
+                .children
+                .iter()
+                .chain(added.iter().map(|(_, child)| child))
+            {
+                if !taken.insert(child.taken(shape)?) {
+                    return Err(Refused);
+                }
+            }
+        }
+        container.distinct = true;
+    }
+    let deletes = varint(bytes, at)?;
+    let mut deleted = Marks::new(size);
+    for _ in 0..deletes {
+        let child = old_at(varint(bytes, at)?)?;
+        if shape == 2 || touched.get(child) || deleted.set(child) {
             return Err(Refused);
         }
-        deleted[child] = true;
     }
-    let kept = old.len() - deleted.iter().filter(|deleted| **deleted).count();
-    let old_item = |child: usize| -> Output { (old[child].0, replaced[child].ok_or(old[child].1)) };
-    // Each output child: its key and an entry index, or its unchanged old bytes.
-    let mut order: Vec<Output> = Vec::with_capacity(kept + added.len());
-    match varint(patch, at)? {
-        0 => {
-            order.extend(
-                (0..old.len())
-                    .filter(|&child| !deleted[child])
-                    .map(old_item),
-            );
-            order.extend(added.iter().map(|&(entry, key)| (key, Ok(entry))));
+    let declared = varint(bytes, at)?;
+    if declared == 0 {
+        if deletes > 0 {
+            let mut child = 0;
+            container.children.retain(|_| {
+                child += 1;
+                !deleted.get(child - 1)
+            });
         }
-        declared => {
-            if shape == 2 || declared - 1 != kept + added.len() {
+        container
+            .children
+            .extend(added.into_iter().map(|(_, child)| child));
+        return Ok(());
+    }
+    let kept = size - deletes;
+    if shape == 2 || declared - 1 != kept + added.len() {
+        return Err(Refused);
+    }
+    let mut old: Vec<Option<T>> = container.children.drain(..).map(Some).collect();
+    let mut fresh: HashMap<usize, T> = added.into_iter().collect();
+    for _ in 1..declared {
+        let reference = varint(bytes, at)?;
+        let child = if reference & 1 == 0 {
+            let child = old_at(reference >> 1)?;
+            if deleted.get(child) {
                 return Err(Refused);
             }
-            let mut seen_old = vec![false; old.len()];
-            let mut seen_added = vec![false; entries.len()];
-            for _ in 1..declared {
-                let reference = varint(patch, at)?;
-                if reference & 1 == 0 {
-                    let child = old_at(reference >> 1)?;
-                    if deleted[child] || std::mem::replace(&mut seen_old[child], true) {
-                        return Err(Refused);
-                    }
-                    order.push(old_item(child));
-                } else {
-                    let entry = reference >> 1;
-                    let Some(&(_, key)) = added.iter().find(|&&(added, _)| added == entry) else {
-                        return Err(Refused);
-                    };
-                    if std::mem::replace(&mut seen_added[entry], true) {
-                        return Err(Refused);
-                    }
-                    order.push((key, Ok(entry)));
-                }
-            }
-        }
-    }
-    out.push(if shape == 0 { 7 } else { 6 });
-    out.extend_from_slice(
-        &u32::try_from(order.len())
-            .map_err(|_| Refused)?
-            .to_le_bytes(),
-    );
-    for (key, source) in order {
-        if shape == 0 {
-            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            out.extend_from_slice(key);
-        }
-        match source {
-            Err(bytes) => out.extend_from_slice(bytes),
-            Ok(entry) => match &entries[entry] {
-                Entry::Plain(from, to) => out.extend_from_slice(&patch[*from..*to]),
-                Entry::Rebuilt(bytes) => out.extend_from_slice(bytes),
-            },
-        }
+            old[child].take()
+        } else {
+            fresh.remove(&(reference >> 1))
+        };
+        container.children.push(child.ok_or(Refused)?);
     }
     Ok(())
 }
