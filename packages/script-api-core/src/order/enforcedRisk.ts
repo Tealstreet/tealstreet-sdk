@@ -1,0 +1,687 @@
+import type { Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { LossWalkOrder } from '@tealstreet/safe-cex/src/utils/risk';
+import type { EnforcedRiskAccountPolicy, EnforcedRiskMaxLoss } from './enforcedRiskSettings';
+import type { RiskCurrencyContext } from './riskCurrency';
+
+import { roundDownToMultiple } from '@tealstreet/math/src/roundDownToMultiple';
+import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
+import { roundUpToMultiple } from '@tealstreet/math/src/roundUpToMultiple';
+import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
+import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
+import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
+
+/**
+ * Enforced risk mode (TEAL-452): the pure policy every host calls before an opening order
+ * or a stop edit. Design: docs/plans/ENFORCED_RISK_MODE_v1.md. Hosts resolve the inputs
+ * (settings, balance, positions, the merged working order list, the ticker) through the
+ * order's captured account binding and pass them in; nothing here reads a store.
+ */
+
+/** Taker rate when the venue publishes none: the highest default-tier taker among graded perp venues. */
+export const ENFORCED_RISK_FALLBACK_TAKER_FEE = 0.0006;
+
+/** One leg of an order at its assumed fill. `marketFilled` legs take the safety buffer (§4.3). */
+export interface EnforcedRiskLeg {
+  readonly price: number;
+  readonly nativeSize: number;
+  readonly marketFilled: boolean;
+}
+
+/** Opening size the order list cannot show: running chases and TWAPs, Unknown-outcome sends. */
+export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
+  readonly side: OrderSide;
+}
+
+export interface EnforcedRiskCandidate {
+  readonly side: OrderSide;
+  /** One leg for most orders; a scaled ladder's legs are checked as one order. */
+  readonly legs: readonly EnforcedRiskLeg[];
+  readonly reduceOnly?: boolean;
+  /** Close paths (closePosition, reduce chase, nukes, lock closes, TP/SL): always reducing. */
+  readonly closesPosition?: boolean;
+  /** Hedge mode: the leg the order targets through the venue's position-side parameter. */
+  readonly positionSide?: PositionSide;
+  /** A stop-market trigger sent with the order (`PlaceOrderOpts.stopLoss`); it prices the order's own size. */
+  readonly attachedStop?: number;
+}
+
+export interface EnforcedRiskBook {
+  readonly ctx: RiskCurrencyContext;
+  readonly policy: EnforcedRiskAccountPolicy;
+  /** Margin-currency slice total plus its unrealized PnL, in the risk currency. */
+  readonly adjustedBalance: number;
+  /** This account's rows for this symbol. */
+  readonly positions: readonly Position[];
+  readonly positionsLoaded: boolean;
+  /**
+   * This account's working orders for this symbol, optimistic rows included. A stop being
+   * edited must already sit at the worse of its old and new price (§10).
+   */
+  readonly orders: readonly Order[];
+  /** Native remaining size (`orderNativeRemaining` on web); 0 for a whole-position order. */
+  readonly nativeRemaining: (order: Order) => number;
+  /** Last price: what decides which side of the market an order rests on. */
+  readonly referencePrice: number | undefined;
+  /** `nativeLotStep`; undefined when the venue's units are unknown. */
+  readonly lotStep: number | undefined;
+  readonly plannedStops?: { readonly long?: number; readonly short?: number };
+  readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
+}
+
+export type EnforcedRiskRefusal =
+  | 'noStop'
+  | 'notFullyStopped'
+  | 'needsAttachedStop'
+  | 'overRisked'
+  | 'exceedsMaxLoss'
+  | 'beyondLastStop'
+  | 'unknownSize'
+  | 'positionsNotLoaded'
+  | 'noPrice';
+
+/** Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked. */
+export type EnforcedRiskDecision =
+  | { readonly kind: 'allow'; readonly why: 'reducing' | 'modeOff' | 'exempt' | 'notEnforcedMarket' }
+  | {
+      readonly kind: 'fits';
+      readonly reducingSize: number;
+      readonly openingSize: number;
+      readonly committedLoss: number;
+      readonly maxLoss: number;
+    }
+  | {
+      readonly kind: 'cap';
+      readonly reducingSize: number;
+      readonly openingSize: number;
+      readonly availableSize: number;
+      readonly committedLoss: number;
+      readonly maxLoss: number;
+    }
+  | {
+      readonly kind: 'refuse';
+      readonly reason: EnforcedRiskRefusal;
+      readonly reducingSize: number;
+      readonly openingSize: number;
+      readonly committedLoss?: number;
+      readonly maxLoss?: number;
+    };
+
+export type EnforcedRiskStopState = 'none' | 'planned' | 'fully' | 'sizedLadder' | 'partially';
+
+export interface EnforcedRiskStopSlice {
+  /** Undefined for the planned stop. */
+  readonly orderId?: string;
+  readonly price: number;
+  readonly closedSize: number;
+  /** Loss on the slice at its buffered exit, fees included, in the risk currency. */
+  readonly loss: number;
+}
+
+const WORKING_ENTRY = new Set<string>([
+  OrderStatus.Open,
+  OrderStatus.Creating,
+  OrderStatus.Updating,
+  // a cancel in flight can still fill
+  OrderStatus.Canceling,
+]);
+// a stop being cancelled protects nothing
+const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+
+const EPSILON = 1e-9;
+
+const sideOfOrder = (side: OrderSide) => (side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short);
+const entrySideOf = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell);
+const otherSide = (side: PositionSide) => (side === PositionSide.Long ? PositionSide.Short : PositionSide.Long);
+const sumSizes = (legs: readonly EnforcedRiskLeg[]) => legs.reduce((total, leg) => total + leg.nativeSize, 0);
+const isHedged = (positions: readonly Position[]) => positions.some((p) => p.positionMode === PositionMode.Hedged);
+const validPrice = (price: number | undefined): price is number =>
+  typeof price === 'number' && Number.isFinite(price) && price > 0;
+
+/** The side's open position, or null when its native size is unknown (§10: refuse, never assume flat). */
+const sidePosition = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+): { nativeSize: number; entryPrice: number } | null => {
+  let found = { nativeSize: 0, entryPrice: 0 };
+  for (const position of book.positions) {
+    if (position.side !== side) continue;
+    const nativeSize = nativePositionSize(position, book.ctx.market);
+    if (nativeSize === null) return null;
+    if (nativeSize > 0) found = { nativeSize, entryPrice: position.entryPrice };
+  }
+  return found;
+};
+
+export interface EnforcedRiskExposure {
+  readonly reducingSize: number;
+  readonly openingSize: number;
+  readonly openingSide: PositionSide;
+  /** One-way mode against a position whose native size is unknown: the split cannot be known. */
+  readonly unknown: boolean;
+}
+
+/**
+ * Split an order into what it closes and what it opens (§5.4). Reduce-only orders and close
+ * paths are all reducing and never sized. In one-way mode an opposite-side order closes up to
+ * the position and opens the excess on the other side; in hedge mode the targeted leg decides.
+ */
+export const classifyExposure = (
+  candidate: EnforcedRiskCandidate,
+  positions: readonly Position[],
+  market: RiskCurrencyContext['market'],
+): EnforcedRiskExposure => {
+  const total = sumSizes(candidate.legs);
+  const openingSide = sideOfOrder(candidate.side);
+  if (candidate.reduceOnly || candidate.closesPosition) {
+    return { reducingSize: total, openingSize: 0, openingSide, unknown: false };
+  }
+  if (isHedged(positions)) {
+    const closesLeg = candidate.positionSide !== undefined && candidate.positionSide !== openingSide;
+    return closesLeg
+      ? { reducingSize: total, openingSize: 0, openingSide, unknown: false }
+      : { reducingSize: 0, openingSize: total, openingSide, unknown: false };
+  }
+  let opposite = 0;
+  for (const position of positions) {
+    if (position.side === openingSide) continue;
+    const nativeSize = nativePositionSize(position, market);
+    if (nativeSize === null) return { reducingSize: 0, openingSize: total, openingSide, unknown: true };
+    opposite += nativeSize;
+  }
+  const reducingSize = Math.min(total, opposite);
+  return { reducingSize, openingSize: Math.max(0, total - reducingSize), openingSide, unknown: false };
+};
+
+type Lot = { size: number; price: number };
+type WalkEntry = LossWalkOrder & { role: 'entry'; candidate: boolean };
+type WalkStop = LossWalkOrder & { role: 'stop'; orderId?: string; exitPrice: number; marketExit: boolean };
+type WalkItem = WalkEntry | WalkStop;
+
+interface TradeModel {
+  readonly side: PositionSide;
+  readonly stopState: EnforcedRiskStopState;
+  /** Infinity when the trade's loss is unbounded (no stop, or part of it unstopped). */
+  readonly committedLoss: number;
+  readonly maxLoss: number;
+  readonly slices: readonly EnforcedRiskStopSlice[];
+  /** Existing loss-side entries past the last stop: they would open a stopless position. */
+  readonly entriesBeyondLastStop: number;
+  readonly candidateBeyondLastStop: boolean;
+}
+
+interface ModelOptions {
+  readonly candidateLegs?: readonly EnforcedRiskLeg[];
+  readonly attachedStop?: number;
+  readonly withoutWorkingEntries?: boolean;
+  readonly stopPriceOverride?: { readonly orderId: string; readonly price: number };
+}
+
+const resolveMaxLoss = (book: EnforcedRiskBook, maxLoss: EnforcedRiskMaxLoss, conversionPrice: number): number => {
+  if (maxLoss.kind === 'percentOfAdjustedBalance') {
+    return Number.isFinite(book.adjustedBalance) && book.adjustedBalance > 0
+      ? (maxLoss.value / 100) * book.adjustedBalance
+      : 0;
+  }
+  return quoteToRiskCurrency(book.ctx, maxLoss.value, conversionPrice);
+};
+
+/**
+ * The forward function (§4.1): if price walks from here toward the stops, filling every
+ * working entry and every stop on the way, what does the trade lose, fees and buffer
+ * included? The walk's structure is the chart's (`walkLossDirection`); its slices are priced
+ * with the inverse-safe PnL helper over native sizes, lot by lot, so no averaged entry is
+ * needed and linear, inverse and quanto markets share one path.
+ */
+const modelTrade = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  position: { nativeSize: number; entryPrice: number },
+  options: ModelOptions = {},
+): TradeModel => {
+  const { ctx } = book;
+  const reference = book.referencePrice as number;
+  const isLong = side === PositionSide.Long;
+  const entrySide = entrySideOf(side);
+  const buffer = policy.bufferBps / 10_000;
+  const feeRate = ctx.market.takerFee ?? ENFORCED_RISK_FALLBACK_TAKER_FEE;
+  const entryFill = (price: number, market: boolean) => (market ? price * (isLong ? 1 + buffer : 1 - buffer) : price);
+  const exitFill = (price: number, market: boolean) => (market ? price * (isLong ? 1 - buffer : 1 + buffer) : price);
+  const onLossSide = (price: number) => (isLong ? price < reference : price > reference);
+  const fee = (size: number, price: number) => Math.abs(positionValueInRiskCurrency(ctx, size, price)) * feeRate;
+  const loss = (size: number, entry: number, exit: number) => -pnlInRiskCurrency(ctx, size, entry, exit, isLong);
+
+  const flat = position.nativeSize <= 0;
+  // One-way mode: with the other side open, this side's orders close it first, so none is an entry here.
+  const otherSideOpen =
+    !isHedged(book.positions) &&
+    book.positions.some((p) => p.side !== side && (nativePositionSize(p, ctx.market) ?? 0) > 0);
+
+  const lots: Lot[] = flat ? [] : [{ size: position.nativeSize, price: position.entryPrice }];
+  let committed = 0;
+  const walkItems: WalkItem[] = [];
+  const addEntry = (leg: EnforcedRiskLeg, candidate: boolean) => {
+    if (!(leg.nativeSize > 0)) return;
+    const price = entryFill(leg.price, leg.marketFilled);
+    if (!leg.marketFilled && onLossSide(leg.price)) {
+      walkItems.push({
+        role: 'entry',
+        candidate,
+        type: OrderType.Limit,
+        price,
+        amount: leg.nativeSize,
+        filled: 0,
+        remaining: leg.nativeSize,
+        reduceOnly: false,
+      });
+      return;
+    }
+    // Profit-side and market entries fill before price turns toward the stops: the worst case.
+    lots.push({ size: leg.nativeSize, price });
+    committed += fee(leg.nativeSize, price);
+  };
+
+  let hasVenueStop = false;
+  for (const order of book.orders) {
+    if (order.side === entrySide) {
+      if (options.withoutWorkingEntries || otherSideOpen) continue;
+      if (order.reduceOnly || order.close || !WORKING_ENTRY.has(order.status)) continue;
+      const limit = order.type === OrderType.Conditional ? order.extra?.conditionalOrderPrice : undefined;
+      const resting = order.type === OrderType.Limit || validPrice(limit);
+      addEntry(
+        {
+          price: validPrice(limit) ? limit : order.price,
+          nativeSize: book.nativeRemaining(order),
+          marketFilled: !resting,
+        },
+        false,
+      );
+      continue;
+    }
+    if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
+    const full = order.close === true || order.amount === 0 || order.type === OrderType.TrailingStopLoss;
+    if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
+    const trigger =
+      options.stopPriceOverride?.orderId === order.id ? options.stopPriceOverride.price : (order.price as number);
+    if (!onLossSide(trigger)) continue;
+    const limit = order.type === OrderType.Conditional ? order.extra?.conditionalOrderPrice : undefined;
+    const size = full ? 0 : book.nativeRemaining(order);
+    hasVenueStop = true;
+    walkItems.push({
+      role: 'stop',
+      orderId: order.id,
+      exitPrice: validPrice(limit) ? limit : trigger,
+      marketExit: !validPrice(limit),
+      type: order.type === OrderType.TrailingStopLoss ? OrderType.TrailingStopLoss : OrderType.StopLoss,
+      price: trigger,
+      amount: size,
+      filled: 0,
+      remaining: size,
+      reduceOnly: true,
+    });
+  }
+  if (!options.withoutWorkingEntries && !otherSideOpen) {
+    for (const entry of book.extraEntries ?? []) if (entry.side === entrySide) addEntry(entry, false);
+  }
+
+  let stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
+  const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
+  if (!hasVenueStop && flat && validPrice(planned) && onLossSide(planned)) {
+    stopState = 'planned';
+    walkItems.push({
+      role: 'stop',
+      exitPrice: planned,
+      marketExit: true,
+      type: OrderType.StopLoss,
+      price: planned,
+      amount: 0,
+      filled: 0,
+      remaining: 0,
+      reduceOnly: true,
+    });
+  }
+
+  // The candidate either brings its own stop, priced alone, or rides the book's stops.
+  let attachedLoss = 0;
+  const attachedExit = validPrice(options.attachedStop) ? exitFill(options.attachedStop, true) : undefined;
+  for (const leg of options.candidateLegs ?? []) {
+    if (attachedExit === undefined) {
+      addEntry(leg, true);
+      continue;
+    }
+    const price = entryFill(leg.price, leg.marketFilled);
+    attachedLoss +=
+      loss(leg.nativeSize, price, attachedExit) + fee(leg.nativeSize, price) + fee(leg.nativeSize, attachedExit);
+  }
+
+  // Ties: an entry fills before a stop at the same price.
+  const tieRank = (item: WalkItem) => (item.role === 'entry' ? 0 : 1);
+  walkItems.sort((a, b) =>
+    a.price === b.price ? tieRank(a) - tieRank(b) : isLong ? b.price - a.price : a.price - b.price,
+  );
+  const startSize = lots.reduce((total, lot) => total + lot.size, 0);
+  const steps = walkLossDirection<WalkItem>(
+    { size: startSize, entryPrice: reference },
+    walkItems,
+    (item) => item.remaining,
+  );
+
+  const slices: EnforcedRiskStopSlice[] = [];
+  let lastStopExit: number | undefined;
+  for (const step of steps) {
+    const item = step.order;
+    if (item.role === 'entry') {
+      const added = step.sizeAfter - step.sizeBefore;
+      lots.push({ size: added, price: item.price });
+      committed += fee(added, item.price);
+      continue;
+    }
+    const exit = exitFill(item.exitPrice, item.marketExit);
+    lastStopExit = exit;
+    let toClose = step.realized;
+    let sliceLoss = fee(toClose, exit);
+    while (toClose > EPSILON && lots.length > 0) {
+      const lot = lots[0];
+      const take = Math.min(lot.size, toClose);
+      sliceLoss += loss(take, lot.price, exit);
+      lot.size -= take;
+      toClose -= take;
+      if (lot.size <= EPSILON) lots.shift();
+    }
+    committed += sliceLoss;
+    slices.push({ orderId: item.orderId, price: item.price, closedSize: step.realized, loss: sliceLoss });
+  }
+
+  const visited = new Set(steps.map((step) => step.order));
+  const unvisitedEntries = walkItems.filter((item): item is WalkEntry => item.role === 'entry' && !visited.has(item));
+  const last = steps[steps.length - 1];
+  const remaining = last ? last.sizeAfter : startSize;
+  const endedAtFullStop = last?.kind === 'fullStop';
+  const fullStopBeyond = walkItems.some((item) => item.role === 'stop' && item.remaining === 0 && !visited.has(item));
+
+  if (stopState !== 'none' && stopState !== 'planned') {
+    if (endedAtFullStop || (remaining <= EPSILON && fullStopBeyond)) stopState = 'fully';
+    else if (remaining <= EPSILON) stopState = 'sizedLadder';
+    else stopState = 'partially';
+  }
+  const unbounded = remaining > EPSILON || (stopState === 'none' && (startSize > 0 || walkItems.length > 0));
+  const conversionPrice = lastStopExit ?? attachedExit ?? (validPrice(planned) ? exitFill(planned, true) : reference);
+  return {
+    side,
+    stopState,
+    committedLoss: unbounded ? Infinity : committed + attachedLoss,
+    maxLoss: resolveMaxLoss(book, policy.maxLoss, conversionPrice),
+    slices,
+    entriesBeyondLastStop: unvisitedEntries.filter((item) => !item.candidate).length,
+    candidateBeyondLastStop: unvisitedEntries.some((item) => item.candidate),
+  };
+};
+
+const scaleLegs = (legs: readonly EnforcedRiskLeg[], factor: number): EnforcedRiskLeg[] =>
+  legs.map((leg) => ({ ...leg, nativeSize: leg.nativeSize * factor }));
+
+const refusal = (
+  reason: EnforcedRiskRefusal,
+  exposure: Pick<EnforcedRiskExposure, 'reducingSize' | 'openingSize'>,
+  model?: Pick<TradeModel, 'committedLoss' | 'maxLoss'>,
+): EnforcedRiskDecision => ({
+  kind: 'refuse',
+  reason,
+  reducingSize: exposure.reducingSize,
+  openingSize: exposure.openingSize,
+  ...(model && Number.isFinite(model.committedLoss)
+    ? { committedLoss: model.committedLoss, maxLoss: model.maxLoss }
+    : {}),
+});
+
+/**
+ * The single admission decision (§5): allow, fits, cap or refuse. Reducing orders return
+ * before any size check (R3). An opening order may only keep the trade's committed loss
+ * within the max loss; an over-risked trade admits no opening order (R1, R5). The available
+ * size is solved from the forward function's linearity and then re-verified on the floored
+ * size; the forward function, not the solve, is what admits.
+ */
+export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
+  const { policy, ctx } = book;
+  if (policy.kind === 'off') return { kind: 'allow', why: 'modeOff' };
+  if (policy.kind === 'exempt') return { kind: 'allow', why: 'exempt' };
+  if (ctx.market.isSpot || ctx.market.option) return { kind: 'allow', why: 'notEnforcedMarket' };
+
+  const exposure = classifyExposure(candidate, book.positions, ctx.market);
+  if (exposure.openingSize <= 0 && !exposure.unknown) return { kind: 'allow', why: 'reducing' };
+  if (!book.positionsLoaded) return refusal('positionsNotLoaded', exposure);
+  if (exposure.unknown) return refusal('unknownSize', exposure);
+  if (!validPrice(book.referencePrice) || candidate.legs.some((leg) => !validPrice(leg.price))) {
+    return refusal('noPrice', exposure);
+  }
+  const position = sidePosition(book, exposure.openingSide);
+  if (position === null) return refusal('unknownSize', exposure);
+
+  const before = modelTrade(book, exposure.openingSide, policy, position);
+  const hasAttached = validPrice(candidate.attachedStop);
+  if (before.stopState === 'none') {
+    // Flat with no working entries, an order bringing its own stop is the whole trade.
+    if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
+  }
+  if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
+  if (before.committedLoss > before.maxLoss + EPSILON) return refusal('overRisked', exposure, before);
+
+  const openingLegs = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
+  const withCandidate = (legs: readonly EnforcedRiskLeg[]) =>
+    modelTrade(book, exposure.openingSide, policy, position, {
+      candidateLegs: legs,
+      attachedStop: candidate.attachedStop,
+    });
+  const after = withCandidate(openingLegs);
+  if (after.candidateBeyondLastStop) return refusal('beyondLastStop', exposure, before);
+  if (!Number.isFinite(after.committedLoss)) {
+    return refusal(before.stopState === 'sizedLadder' ? 'needsAttachedStop' : 'notFullyStopped', exposure, before);
+  }
+  if (after.committedLoss <= after.maxLoss + EPSILON) {
+    return { kind: 'fits', ...pickSizes(exposure), committedLoss: after.committedLoss, maxLoss: after.maxLoss };
+  }
+
+  const lotStep = book.lotStep;
+  if (!validPrice(lotStep)) return refusal('unknownSize', exposure, before);
+  const availableSize = solveAvailableSize(exposure.openingSize, lotStep, after.maxLoss, before.committedLoss, (size) =>
+    withCandidate(scaleLegs(openingLegs, size / exposure.openingSize)),
+  );
+  if (availableSize < lotStep - EPSILON) return refusal('exceedsMaxLoss', exposure, before);
+  return {
+    kind: 'cap',
+    ...pickSizes(exposure),
+    availableSize,
+    committedLoss: before.committedLoss,
+    maxLoss: after.maxLoss,
+  };
+};
+
+const pickSizes = ({ reducingSize, openingSize }: EnforcedRiskExposure) => ({ reducingSize, openingSize });
+
+/** Every cost term is linear in size, so one evaluation gives the exact per-unit cost (§4.2). */
+const solveAvailableSize = (
+  requested: number,
+  lotStep: number,
+  maxLoss: number,
+  committedBefore: number,
+  evaluate: (size: number) => TradeModel,
+): number => {
+  const fitsAt = (size: number) => {
+    const model = evaluate(size);
+    return Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+  };
+  const budget = maxLoss - committedBefore;
+  const cost = evaluate(requested).committedLoss - committedBefore;
+  if (!(budget > 0) || !(cost > 0)) return 0;
+  let size = roundToNearestMultipleDown(Math.min(requested, (requested * budget) / cost), lotStep);
+  // Rounding noise only: at most a step or two.
+  for (let i = 0; i < 3 && size > 0 && !fitsAt(size); i++) size = roundToNearestMultipleDown(size - lotStep, lotStep);
+  if (size > 0 && !fitsAt(size)) {
+    let lo = 0;
+    let hi = Math.floor(size / lotStep);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (fitsAt(mid * lotStep)) lo = mid;
+      else hi = mid - 1;
+    }
+    size = roundToNearestMultipleDown(lo * lotStep, lotStep);
+  }
+  return Math.max(0, size);
+};
+
+export type EnforcedRiskGateMode = 'cap' | 'refuse';
+
+export type EnforcedRiskOutcome =
+  | {
+      readonly send: true;
+      readonly nativeSize: number;
+      readonly capped: boolean;
+      readonly decision: EnforcedRiskDecision;
+    }
+  | { readonly send: false; readonly decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }> };
+
+/**
+ * What a primitive sends (§5.3). `cap` where a person pressed one key or clicked once,
+ * `refuse` where a program acts on the result. A capped one-way flip whose opening part
+ * does not fit at all still sends its closing part, which always goes through (R3).
+ */
+export const enforceOpeningRisk = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  mode: EnforcedRiskGateMode,
+): EnforcedRiskOutcome => {
+  const decision = decideEnforcedRisk(book, candidate);
+  if (decision.kind === 'allow' || decision.kind === 'fits') {
+    return { send: true, nativeSize: sumSizes(candidate.legs), capped: false, decision };
+  }
+  if (mode === 'refuse') return { send: false, decision };
+  const nativeSize = decision.reducingSize + (decision.kind === 'cap' ? decision.availableSize : 0);
+  return nativeSize > 0 ? { send: true, nativeSize, capped: true, decision } : { send: false, decision };
+};
+
+export interface EnforcedRiskBudget {
+  readonly side: PositionSide;
+  readonly stopState: EnforcedRiskStopState;
+  /** Infinity while the trade is unbounded (no stop, or part of it unstopped). */
+  readonly committedLoss: number;
+  readonly maxLoss: number;
+  readonly remaining: number;
+  /** > 0 when over-risked. */
+  readonly overBy: number;
+  /** What resting entries add to the committed loss if they fill. */
+  readonly restingEntriesRisk: number;
+  readonly entriesBeyondLastStop: number;
+  readonly slices: readonly EnforcedRiskStopSlice[];
+  /** The largest new opening order at `assumedFill`, when one was given and the policy is enforced. */
+  readonly availableSize?: number;
+}
+
+/**
+ * The over-risked state and everything a UI renders for one trade (§6, §9.2). Null when the
+ * mode does not govern the account, the market is not enforced, or the inputs are not ready.
+ */
+export const readEnforcedRiskBudget = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  assumedFill?: Omit<EnforcedRiskLeg, 'nativeSize'>,
+): EnforcedRiskBudget | null => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return null;
+  if (!book.positionsLoaded || !validPrice(book.referencePrice)) return null;
+  const position = sidePosition(book, side);
+  if (position === null) return null;
+  const model = modelTrade(book, side, policy, position);
+  const withoutEntries = modelTrade(book, side, policy, position, { withoutWorkingEntries: true });
+  const bounded = Number.isFinite(model.committedLoss);
+  let availableSize: number | undefined;
+  if (assumedFill && validPrice(assumedFill.price)) {
+    const probeLot = book.lotStep ?? 1;
+    const decision = decideEnforcedRisk(book, {
+      side: entrySideOf(side),
+      legs: [{ ...assumedFill, nativeSize: probeLot * 1e9 }],
+      positionSide: side,
+    });
+    availableSize = decision.kind === 'cap' ? decision.availableSize : 0;
+  }
+  return {
+    side,
+    stopState: model.stopState,
+    committedLoss: model.committedLoss,
+    maxLoss: model.maxLoss,
+    remaining: model.maxLoss - model.committedLoss,
+    overBy: bounded ? Math.max(0, model.committedLoss - model.maxLoss) : 0,
+    restingEntriesRisk:
+      bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
+    entriesBeyondLastStop: model.entriesBeyondLastStop,
+    slices: model.slices,
+    ...(availableSize !== undefined ? { availableSize } : {}),
+  };
+};
+
+/**
+ * The farthest trigger for `stopOrderId` that keeps committed loss within the max loss
+ * (§5.6, row 19): a bisection over the forward function, rounded toward the market to the
+ * price tick. Null when no price on the stop's side of the market fits.
+ */
+export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: string): number | null => {
+  const { policy } = book;
+  if (policy.kind !== 'enforced' || !validPrice(book.referencePrice)) return null;
+  const position = sidePosition(book, side);
+  if (position === null) return null;
+  const tick = book.ctx.market.precision.price;
+  const reference = book.referencePrice;
+  const isLong = side === PositionSide.Long;
+  const fitsAt = (price: number) => {
+    const model = modelTrade(book, side, policy, position, { stopPriceOverride: { orderId: stopOrderId, price } });
+    return Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+  };
+  let near = isLong ? reference - tick : reference + tick;
+  let far = isLong ? tick : reference * 100;
+  if (!(near > 0) || !fitsAt(near)) return null;
+  if (fitsAt(far)) return far;
+  for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
+    const mid = (near + far) / 2;
+    if (fitsAt(mid)) near = mid;
+    else far = mid;
+  }
+  let price = isLong ? roundUpToMultiple(near, tick) : roundDownToMultiple(near, tick);
+  if (!fitsAt(price)) price = isLong ? roundUpToMultiple(price + tick, tick) : roundDownToMultiple(price - tick, tick);
+  return fitsAt(price) ? price : null;
+};
+
+export type EnforcedRiskStopEditDecision =
+  | { readonly kind: 'allow' }
+  | { readonly kind: 'snap'; readonly price: number }
+  | { readonly kind: 'refuse'; readonly reason: 'overRisked' | 'exceedsMaxLoss'; readonly maxLossPrice: number | null };
+
+/**
+ * R5 for a stop edit (§5.6): closer always passes; farther passes while committed loss stays
+ * within `max(maxLoss, committed loss before)`. Past that, UI edits snap to the max-loss price
+ * and programmatic amends refuse. Over-risked, a farther edit is refused. Cancels never reach here.
+ */
+export const decideStopEdit = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  stopOrderId: string,
+  newPrice: number,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskStopEditDecision => {
+  const { policy } = book;
+  if (policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return { kind: 'allow' };
+  if (!book.positionsLoaded || !validPrice(book.referencePrice)) return { kind: 'allow' };
+  const position = sidePosition(book, side);
+  if (position === null) return { kind: 'allow' };
+  const before = modelTrade(book, side, policy, position);
+  const after = modelTrade(book, side, policy, position, {
+    stopPriceOverride: { orderId: stopOrderId, price: newPrice },
+  });
+  const ceiling = Math.max(before.maxLoss, before.committedLoss);
+  if (after.committedLoss <= ceiling + EPSILON) return { kind: 'allow' };
+  if (before.committedLoss > before.maxLoss + EPSILON) {
+    return { kind: 'refuse', reason: 'overRisked', maxLossPrice: null };
+  }
+  const maxLossPrice = maxLossStopPrice(book, side, stopOrderId);
+  if (mode === 'snap' && maxLossPrice !== null) return { kind: 'snap', price: maxLossPrice };
+  return { kind: 'refuse', reason: 'exceedsMaxLoss', maxLossPrice };
+};
