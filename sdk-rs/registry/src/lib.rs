@@ -998,6 +998,16 @@ pub fn prepare_local_signer_for(
     }
     let policy = signer_setup_policy_for(venue, options);
     let read_policy = construction::read_credentials_policy(venue);
+    // Derive's `key` is the owner wallet, a public address the venue reads; only
+    // the session key in `secret` is custody.
+    #[cfg(feature = "derive")]
+    if venue == "derive" {
+        let wallet = options.key.take();
+        let setup =
+            prepare_local_signer_with_policy(options, policy, public_data_only, read_policy);
+        options.key = wallet;
+        return setup;
+    }
     prepare_local_signer_with_policy(options, policy, public_data_only, read_policy)
 }
 

@@ -16,6 +16,7 @@ use safe_cex_engine::socket_lifecycle::{
     AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, EncodedBatch, FeedId, FeedPolicy,
     Interest, Invalidation, LifecycleEvent, SocketError, TrafficPolicy,
 };
+use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
     ControlFrame, Cx, ErrorKind, Fill, FillFinancials, Level, Method, Response, SocketChannel,
     SocketId, SocketSpec, TimerId, VenueError,
@@ -770,6 +771,32 @@ impl Derive {
             .iter()
             .filter_map(|p| self.position_row(cx, p))
             .collect();
+        // Leverage is per position on Derive; a closed market keeps its last setting.
+        let settings: Vec<(u32, MarketSetting)> = cx
+            .store
+            .markets()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, market)| {
+                positions
+                    .iter()
+                    .find(|p| p.symbol == market.symbol)
+                    .map(|p| MarketSetting {
+                        leverage: p.leverage,
+                        margin_type: Some(MarginType::Cross),
+                        ..MarketSetting::default()
+                    })
+                    .or_else(|| cx.store.setting(&market.symbol))
+                    .map(|setting| (index as u32, setting))
+            })
+            .collect();
+        if settings.iter().any(|(index, setting)| {
+            cx.store
+                .setting(&cx.store.markets()[*index as usize].symbol)
+                != Some(*setting)
+        }) {
+            cx.store.set_settings(settings);
+        }
         let upnl = positions.iter().map(|p| p.unrealized_pnl).sum::<f64>();
         let total = row.subaccount_value.0;
         let free = row.initial_margin.0.max(0.);

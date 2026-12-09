@@ -184,6 +184,13 @@ fn single_subaccount_snapshot_and_signed_reads() {
         (position.leverage, position.liquidation_price),
         (3.1, 2400.)
     );
+    let setting = store
+        .setting("ETHUSDC")
+        .expect("position leverage is the market setting");
+    assert_eq!(
+        (setting.leverage, setting.margin_type),
+        (3.1, Some(safe_cex_engine::model::MarginType::Cross))
+    );
     let order = &store.orders()[0];
     assert_eq!(
         (order.id.as_str(), order.side, order.kind),

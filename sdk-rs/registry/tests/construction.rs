@@ -945,4 +945,26 @@ fn derive_private_requires_wallet_and_session_key() {
     assert_eq!(options.derive_subaccount_id, Some(9));
     let mode = options.construction("derive");
     assert_eq!(mode.can_sign, Some(true));
+    // Local setup takes the session key and leaves the public wallet for the venue.
+    let mut options: EngineOptions = serde_json::from_str(&format!(
+        r#"{{"key":"0x06964A7Cf1f1Ab3De28c711a6B1de5Fc6EAEcA75","secret":"0x{}"}}"#,
+        "ab".repeat(32)
+    ))
+    .unwrap();
+    let (signer, identities) =
+        safe_cex_venues::prepare_local_signer_for("derive", &mut options).unwrap();
+    assert!(options.secret.is_none() && identities.primary.is_some());
+    assert_eq!(
+        options.key.as_deref(),
+        Some("0x06964A7Cf1f1Ab3De28c711a6B1de5Fc6EAEcA75")
+    );
+    options.signing = Some(identities);
+    safe_cex_venues::build_with_signer(
+        "derive",
+        options,
+        Some(safe_cex_engine::test_support::seeded_entropy(17)),
+        Some(signer),
+        Accept,
+    )
+    .unwrap();
 }
