@@ -717,10 +717,12 @@ const openingRefusalMessage = (decision: Extract<EnforcedRiskDecision, { kind: '
 };
 
 /**
- * What a primitive sends (§5.3). `cap` where a person pressed one key or clicked once,
- * `refuse` where a program acts on the result. A capped one-way flip whose opening part
- * does not fit at all still sends its closing part, which always goes through (R3). A
- * refused flip sends nothing, and its message says a reduce-only close would go through.
+ * What a primitive sends (§5.3). Routing (TEAL-462, TEAL-471): `cap` for UI clicks and hotkeys,
+ * where a person pressed something; `refuse` for every programmatic source (custom scripts, the
+ * Agent executor and the CLI), never a silent cap, since a program that believes it sent more
+ * than it did is worse off than one refused. A capped one-way flip whose opening part does not
+ * fit at all still sends its closing part, which always goes through (R3). A refused flip sends
+ * nothing, and its message says a reduce-only close would go through.
  */
 export const enforceOpeningRisk = (
   book: EnforcedRiskBook,
@@ -874,7 +876,9 @@ export type EnforcedRiskStopEditRefusal =
   | 'unknownSize'
   | 'invalidFeeOrBuffer'
   /** The stop is not a working stop loss on this trade, so the walk cannot price moving it farther. */
-  | 'stopNotFound';
+  | 'stopNotFound'
+  /** A larger stop that is neither reduce-only nor a close: its extra size could open a position. */
+  | 'notReduceOnly';
 
 /** A stop's size: native, or the whole position (a `close` or amount-0 stop). */
 export type EnforcedRiskStopSize = number | 'whole';
@@ -892,6 +896,11 @@ export interface EnforcedRiskStopEdit {
   readonly toPrice: number;
   readonly fromNativeSize?: EnforcedRiskStopSize;
   readonly toNativeSize?: EnforcedRiskStopSize;
+  /**
+   * The stop is reduce-only (or a close), from the same record. A larger stop needs it: one that is
+   * not could flip the position with its extra size, so it refuses. A `'whole'` size is a close.
+   */
+  readonly reduceOnly?: boolean;
 }
 
 export type EnforcedRiskStopEditDecision =
@@ -999,7 +1008,9 @@ const smallestStopSize = (
 };
 
 /**
- * R5 for a stop edit (§5.6). Closer or larger always passes, whatever the data. Farther passes while
+ * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, always passes,
+ * whatever the data, once a larger stop is reduce-only or a close (`notReduceOnly` otherwise: its
+ * extra size could open a position). Larger and farther is priced like farther. Farther passes while
  * committed loss stays within `max(maxLoss, committed loss before)`; past that, UI edits snap to the
  * max-loss price and programmatic amends refuse. A smaller stop can leave part of the position
  * unstopped, so the whole committed loss decides it against the same bound; past it, UI edits snap to
@@ -1033,6 +1044,15 @@ export const decideStopEdit = (
       reason: 'unknownSize',
       maxLossPrice: null,
       message: 'Stop not resized: its size cannot be read. A larger stop, or moving it closer, still works.',
+    };
+  }
+  if (sizeChange === 'larger' && edit.toNativeSize !== 'whole' && edit.reduceOnly !== true) {
+    return {
+      kind: 'refuse',
+      reason: 'notReduceOnly',
+      maxLossPrice: null,
+      message:
+        'Stop not made larger: it is not reduce-only, so the extra size could open a position. Moving it closer still works.',
     };
   }
   const isLong = side === PositionSide.Long;
