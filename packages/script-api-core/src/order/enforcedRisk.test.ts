@@ -1045,11 +1045,34 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
   });
 
   it('CodeRabbit: zero growth never releases a send, however small; its own growth does', () => {
-    for (const nativeSize of [1e-9, 1e-12]) {
-      const state = reserveAll({ ...reservation, nativeSize });
-      expect(reservedIds(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0.089)))).toEqual(['c1']);
-      expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0.089 + nativeSize))).toEqual(NO_RESERVATIONS);
+    // at 1,000 the position values' rounding slack (about 3.6e-12) exceeds a 1e-12 send
+    for (const [nativeSize, at] of [
+      [1e-9, 0.089],
+      [1e-12, 0.089],
+      [1e-12, 1_000],
+      [1e-9, 1_000_000],
+    ]) {
+      const state = reserveAll({ ...reservation, nativeSize, positionNativeAtSend: at });
+      expect(reservedIds(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(at)))).toEqual(['c1']);
+      expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(at + nativeSize))).toEqual(NO_RESERVATIONS);
     }
+  });
+
+  it('CodeRabbit: an Unknown conditional send keeps its trigger, so it activates past a stop like a live one', () => {
+    // long 0.03, stop 59,000; an Unknown market buy that triggers at 58,500 opens a long nothing covers
+    const conditional = reserveAll({ ...reservation, price: 58_500, marketFilled: true, trigger: 58_500 });
+    expect(reservedEntries(conditional, 'main', 'BTCUSDT')).toEqual([
+      { side: OrderSide.Buy, price: 58_500, nativeSize: 0.04, marketFilled: true, trigger: 58_500 },
+    ]);
+    const book = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.03, 60_000)],
+      orders: [stopOrder(LONG, 59_000)],
+      extraEntries: reservedEntries(conditional, 'main', 'BTCUSDT'),
+    });
+    expect(readEnforcedRiskBudget(book, LONG)?.entriesBeyondLastStop).toBe(1);
+    expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    // an ordinary market send carries no trigger
+    expect(reservedEntries(reserveAll(reservation), 'main', 'BTCUSDT')[0]).not.toHaveProperty('trigger');
   });
 
   it('re-reserving the same client order id replaces it', () => {

@@ -20,6 +20,11 @@ export interface EnforcedRiskReservation {
   readonly price: number;
   readonly nativeSize: number;
   readonly marketFilled: boolean;
+  /**
+   * The admitted leg's activation trigger, for a conditional send: the walk places it at its trigger
+   * as it does a working conditional entry. Absent for an ordinary order.
+   */
+  readonly trigger?: number;
   /** Native size of the opening side's position when the send went Unknown; null when unknown. */
   readonly positionNativeAtSend: number | null;
   /**
@@ -66,11 +71,12 @@ const sameSide = (a: SideKey, b: SideKey) => a.account === b.account && a.symbol
 const isReserved = (r: EnforcedRiskReservation) => !r.releasedByGrowth && r.seenGrowth === undefined;
 /**
  * `need` fits in `room`, allowing for float noise: in the sum `need` (relative to it) and in the
- * position values `room` was measured from (a few ulps of `scale`, their magnitude). Neither slack
- * can cover a real send's size, so zero growth releases nothing, however small the send.
+ * position values `room` was measured from (a few ulps of `scale`, their magnitude).
  */
 const fits = (need: number, room: number, scale: number) =>
   need <= room + 1e-9 * Math.abs(need) + 8 * Number.EPSILON * scale;
+/** A new release needs measured growth: the slack only covers growth short by rounding, never none. */
+const grownBy = (need: number, growth: number, scale: number) => growth > 0 && fits(need, growth, scale);
 
 /** A side's ledger closes once nothing on that side is left to account for. */
 const closeIdleLedgers = (state: EnforcedRiskReservations): EnforcedRiskReservations => {
@@ -258,8 +264,8 @@ export const releaseSeenReservations = (
       if (now === null) break;
       if (!onSide(r) || !isReserved(r) || r.positionNativeAtSend === null) continue;
       const sinceSend = now - r.positionNativeAtSend;
-      if (!fits(r.nativeSize, sinceSend, Math.abs(now) + Math.abs(r.positionNativeAtSend))) continue;
-      if (!fits(released + r.nativeSize, room, scale)) continue;
+      if (!grownBy(r.nativeSize, sinceSend, Math.abs(now) + Math.abs(r.positionNativeAtSend))) continue;
+      if (!grownBy(released + r.nativeSize, room, scale)) continue;
       sends = sends.map((o) => (o === r ? { ...o, releasedByGrowth: true } : o));
       released += r.nativeSize;
       changed = true;
@@ -284,4 +290,10 @@ export const reservedEntries = (
 ): EnforcedRiskWorkingEntry[] =>
   state.sends
     .filter((r) => r.account === account && r.symbol === symbol && isReserved(r))
-    .map(({ side, price, nativeSize, marketFilled }) => ({ side, price, nativeSize, marketFilled }));
+    .map(({ side, price, nativeSize, marketFilled, trigger }) => ({
+      side,
+      price,
+      nativeSize,
+      marketFilled,
+      ...(trigger === undefined ? {} : { trigger }),
+    }));
