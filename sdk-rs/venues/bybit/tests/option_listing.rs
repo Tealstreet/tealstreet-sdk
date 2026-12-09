@@ -388,3 +388,105 @@ fn a_shared_feed_account_refreshes_options_while_refresh_markets_still_refuses()
     assert_eq!(symbols(&h)[2..], [SOON, LATER, NEW]);
     assert!(!active(&h, SOON));
 }
+
+#[test]
+fn a_frame_fed_engine_lists_and_expires_options_from_its_own_instrument_read() {
+    // The page engine that signs LOCAL and COSIGNED writes keeps its own market rows.
+    let mut engine = support::engine(Options {
+        enable_option_markets: true,
+        key: Some("fixture-public".into()),
+        secret: Some("fixture-provider".into()),
+        ..Options::default()
+    });
+    engine.set_frame_fed().unwrap();
+    let mut h = Harness::started_engine(engine);
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        Some("status=PreLaunch"),
+        EMPTY,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &startup_listing(),
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        &support::untimed(support::INSTRUMENTS),
+    );
+    assert!(h.engine.store().loaded().markets);
+    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    assert!(
+        !active(&h, SOON),
+        "an expired option goes inactive in place"
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
+    );
+    assert_eq!(symbols(&h)[2..], [SOON, LATER, NEW]);
+    assert!(h.sockets.is_empty(), "still no sockets");
+}
+
+#[test]
+fn a_scheduled_refresh_during_a_failed_full_walk_retries_in_a_minute() {
+    let mut h = ready(false);
+    h.advance(SOON_EXPIRY + 120_000. - h.now - 5_000.);
+    h.command(Command::Venue {
+        command: 9,
+        action: VenueAction::RefreshMarkets,
+    });
+    // The option schedule fires while the full walk is still in flight.
+    h.advance(5_000.);
+    assert_eq!(
+        option_listings(&h),
+        1,
+        "only the full walk's option listing"
+    );
+    let full = h.take("category=option");
+    h.reply(full.id, 200, r#"{"retCode":10016,"retMsg":"server error"}"#);
+    assert!(h.result(9).unwrap().is_err());
+    h.requests.clear();
+    h.advance(60_000.);
+    assert_eq!(
+        option_listings(&h),
+        1,
+        "the schedule survives the failed walk"
+    );
+}
+
+#[test]
+fn refresh_markets_refuses_an_empty_option_listing_instead_of_expiring_every_option() {
+    let mut h = ready(false);
+    h.command(Command::Venue {
+        command: 9,
+        action: VenueAction::RefreshMarkets,
+    });
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        Some("status=PreLaunch"),
+        EMPTY,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        &support::untimed(support::INSTRUMENTS),
+    );
+    respond(&mut h, "instruments-info", "option", None, EMPTY);
+    assert!(h.result(9).unwrap().is_err());
+    assert!(active(&h, LATER));
+}

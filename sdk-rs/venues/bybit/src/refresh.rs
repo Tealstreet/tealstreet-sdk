@@ -158,16 +158,20 @@ impl BybitLinear {
 
     /// Lists options again in the background, on the schedule or for a chain view.
     /// Perps, spot and inverse rows are never touched, so the shared public feed
-    /// may run it too. An account whose option product degraded at startup waits
-    /// for restart, as `refreshMarkets` does.
+    /// may run it too. A frame-fed engine keeps its own market rows from its own
+    /// instrument read, so it runs it as well. An account whose option product
+    /// degraded at startup waits for restart, as `refreshMarkets` does.
     fn refresh_options(&mut self, cx: &mut Cx<'_, Pending>) {
         if !self.category_enabled(Category::Option)
-            || cx.frame_fed()
             || self.config_error.is_some()
-            || self.market_refresh.active.is_some()
             || !self.catalog_ready
             || !self.catalogs.contains_key(&Category::Option)
         {
+            return;
+        }
+        // A running full walk re-arms the schedule when it commits; if it fails, this retries.
+        if self.market_refresh.active.is_some() {
+            self.arm_option_timer(cx, OPTION_RETRY_MS);
             return;
         }
         if cx.now < self.discovery_paused_until {
@@ -175,19 +179,16 @@ impl BybitLinear {
             self.arm_option_timer(cx, delay);
             return;
         }
-        let execution = cx
-            .http_context(Scope::Background, refresh_policy())
-            .map_err(|error| error.venue_error())
-            .and_then(|background| {
-                cx.begin_background_execution(&background, refresh_policy(), Window::UntilTerminal)
-                    .map(|execution| (execution, background))
-                    .map_err(|error| error.venue_error())
-            });
-        match execution {
-            Ok((execution, background)) => {
-                self.start_walk(cx, Reach::Options, execution, Some(background));
+        let Ok(background) = cx.http_context(Scope::Background, refresh_policy()) else {
+            self.arm_option_timer(cx, OPTION_RETRY_MS);
+            return;
+        };
+        match cx.begin_background_execution(&background, refresh_policy(), Window::UntilTerminal) {
+            Ok(execution) => self.start_walk(cx, Reach::Options, execution, Some(background)),
+            Err(_) => {
+                let _ = cx.finish_http_context(&background);
+                self.arm_option_timer(cx, OPTION_RETRY_MS);
             }
-            Err(_) => self.arm_option_timer(cx, OPTION_RETRY_MS),
         }
     }
 
@@ -207,7 +208,7 @@ impl BybitLinear {
     /// The option listing is current as of now; the next refresh is two minutes
     /// after the next expiry, or an hour from now.
     pub(crate) fn options_listed(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.category_enabled(Category::Option) || cx.frame_fed() {
+        if !self.category_enabled(Category::Option) {
             return;
         }
         self.market_refresh.options_listed_at = Some(cx.now);
@@ -589,7 +590,8 @@ impl BybitLinear {
         let listed = listed_options.is_some();
         let listed_options = listed_options.unwrap_or_default();
         // An outage can answer an empty listing; it never expires every option.
-        if markets.is_empty() || (options && listed_options.is_empty()) {
+        let unlisted = listed && listed_options.is_empty() && current.iter().any(|m| m.active);
+        if markets.is_empty() || (options && listed_options.is_empty()) || unlisted {
             let error = VenueError::new("Bybit market refresh returned an empty catalogue")
                 .kind(ErrorKind::VenueUnavailable);
             if options {

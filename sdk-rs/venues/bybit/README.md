@@ -149,11 +149,16 @@ restart of the account or the shared public feed:
 - It walks only `category=option`, as a background read. Perp, spot and inverse rows,
   their metadata and the explicit `refreshMarkets` contract are untouched, so a
   `Shared` public-feed account runs it too; `refreshMarkets` still refuses there.
+  A frame-fed engine (the page engine that signs LOCAL and COSIGNED writes) keeps
+  its own market rows from its own instrument read, so it runs it as well.
+- A scheduled refresh that finds a `refreshMarkets` walk in flight retries a minute
+  later; that walk re-arms the schedule when it commits.
 - Rows merge in place (`safe_cex_engine::option_listing`): a listed row keeps its
   slot, a new one appends, and a row the listing dropped, or whose expiry passed,
   stays inactive with its terms, so positions, orders and history keep resolving
   it. Slots are never reused in a session. Chain listings skip inactive rows.
-- An empty or failed listing changes nothing and retries a minute later. A
+- An empty or failed listing changes nothing and retries a minute later; `refreshMarkets`
+  likewise refuses an empty option listing rather than expire every option. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
 ## Balance between wallet events
