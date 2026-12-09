@@ -1031,6 +1031,131 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
 });
 
 describe('order shapes the walk must read correctly', () => {
+  describe('a conditional entry fills no earlier than its trigger, at its own limit', () => {
+    const conditionalBuy = (trigger: number, size: number, limit?: number) =>
+      limitEntry(LONG, trigger, size, {
+        type: OrderType.Conditional,
+        ...(limit === undefined ? {} : { extra: { conditionalOrderPrice: limit } }),
+      });
+    const book = (orders: ReturnType<typeof stopOrder>[]) =>
+      enforcedRiskBook({ positions: [openPosition(LONG, 0.03, 60_000)], orders });
+
+    it('a trigger past the last stop activates only after the stop has flattened the trade', () => {
+      // stop 59,000; a buy that triggers at 58,500 and rests at 59,500 opens a long nothing covers
+      const past = book([stopOrder(LONG, 59_000), conditionalBuy(58_500, 0.01, 59_500)]);
+      expect(readEnforcedRiskBudget(past, LONG)?.entriesBeyondLastStop).toBe(1);
+      expect(decide(past, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+      // a conditional market buy there too
+      const market = book([stopOrder(LONG, 59_000), conditionalBuy(58_500, 0.01)]);
+      expect(decide(market, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+      // an ordinary resting limit at 59,500 still fills before the stop
+      const resting = book([stopOrder(LONG, 59_000), limitEntry(LONG, 59_500, 0.01)]);
+      expect(decide(resting, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'fits' });
+    });
+
+    it('once activated it pays its limit, and a limit beyond the trigger rests until price reaches it', () => {
+      const exit = 58_000 * (1 - 0.0005);
+      const lossWithEntry = (fill: number) =>
+        0.03 * (60_000 - exit) + 0.01 * (fill - exit) + 0.0005 * 0.01 * fill + 0.0005 * 0.04 * exit;
+      const covered = book([stopOrder(LONG, 58_000), conditionalBuy(58_500, 0.01, 59_500)]);
+      expect(readEnforcedRiskBudget(covered, LONG)?.committedLoss).toBeCloseTo(lossWithEntry(59_500), 6);
+      // trigger 59,500, limit 58,500: activated first, then rests at 58,500
+      const restsBeyond = book([stopOrder(LONG, 58_000), conditionalBuy(59_500, 0.01, 58_500)]);
+      expect(readEnforcedRiskBudget(restsBeyond, LONG)?.committedLoss).toBeCloseTo(lossWithEntry(58_500), 6);
+      // a conditional market buy pays its trigger plus the buffer
+      const market = book([stopOrder(LONG, 58_000), conditionalBuy(58_500, 0.01)]);
+      expect(readEnforcedRiskBudget(market, LONG)?.committedLoss).toBeCloseTo(lossWithEntry(58_500 * 1.0005), 6);
+      // a profit-side trigger fills before price turns: at its limit, as before
+      const breakout = book([stopOrder(LONG, 58_000), conditionalBuy(61_000, 0.01, 61_100)]);
+      expect(readEnforcedRiskBudget(breakout, LONG)?.committedLoss).toBeCloseTo(lossWithEntry(61_100), 6);
+    });
+
+    it('a candidate leg with a trigger is walked from its trigger; an unreadable trigger refuses', () => {
+      const stopped = book([stopOrder(LONG, 59_000)]);
+      expect(
+        decide(stopped, { side: OrderSide.Buy, legs: [{ price: 59_500, nativeSize: 0.001, marketFilled: false }] }),
+      ).toMatchObject({ kind: 'fits' });
+      expect(
+        decide(stopped, {
+          side: OrderSide.Buy,
+          legs: [{ price: 59_500, nativeSize: 0.001, marketFilled: false, trigger: 58_500 }],
+        }),
+      ).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+      expect(
+        decide(stopped, {
+          side: OrderSide.Buy,
+          legs: [{ price: 59_500, nativeSize: 0.001, marketFilled: false, trigger: NaN }],
+        }),
+      ).toMatchObject({ kind: 'refuse', reason: 'noPrice' });
+      // a working trigger entry with no readable trigger is unknown, never dropped
+      expect(decide(book([stopOrder(LONG, 59_000), conditionalBuy(0, 0.01)]), marketBuy(60_000, 0.001))).toMatchObject({
+        kind: 'refuse',
+        reason: 'noPrice',
+      });
+    });
+  });
+
+  it("a protective stop-limit exits at its limit where that is worse: Bybit's StopLoss with a limit", () => {
+    const stopLimit = (limit: number) =>
+      enforcedRiskBook({
+        positions: [openPosition(LONG, 0.04, 60_000)],
+        orders: [stopOrder(LONG, 59_000, 0, { extra: { conditionalOrderPrice: limit } })],
+      });
+    expect(readEnforcedRiskBudget(stopLimit(58_000), LONG)?.committedLoss).toBeCloseTo(
+      0.04 * 2_000 + 0.0005 * 0.04 * 58_000,
+      6,
+    );
+    // 80 + 1.16 fits a 100 max; at the trigger alone it read 41.2 + 1.18 and admitted far more
+    expect(decide(stopLimit(58_000), marketBuy(60_000, 0.01))).toMatchObject({ kind: 'cap', availableSize: 0.009 });
+    // a limit better than the trigger may never fill: the exit is the trigger as a market exit
+    const exit = 59_000 * (1 - 0.0005);
+    expect(readEnforcedRiskBudget(stopLimit(59_200), LONG)?.committedLoss).toBeCloseTo(
+      0.04 * (60_000 - exit) + 0.0005 * 0.04 * exit,
+      6,
+    );
+  });
+
+  describe('one-way: entries that close the other side open their excess here', () => {
+    const PER_UNIT = 1_121.0; // a market sell at 60,000 stopped by the planned 61,000 stop
+    const longBook = (extra: Partial<Parameters<typeof enforcedRiskBook>[0]> = {}) =>
+      enforcedRiskBook({ positions: [openPosition(LONG, 0.05, 60_000)], plannedStops: { short: 61_000 }, ...extra });
+    const reservedSell = (nativeSize: number) => ({
+      side: OrderSide.Sell,
+      price: 60_000,
+      nativeSize,
+      marketFilled: true,
+    });
+
+    it('a reserved sell past the open long counts its excess, and the candidate closes nothing it already closed', () => {
+      const book = longBook({ extraEntries: [reservedSell(0.08)] });
+      // the reserved 0.08 closes the long and opens 0.03 short
+      expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
+      // a sell of 0.08: if the reserved send filled, all of it opens; 0.08 + x must fit 100 / 1,121
+      expect(decide(book, marketSell(60_000, 0.08))).toMatchObject({
+        kind: 'cap',
+        reducingSize: 0.05,
+        openingSize: 0.03,
+        availableSize: 0.009,
+      });
+      // R3: a sell that only closes the long still goes through
+      expect(decide(book, marketSell(60_000, 0.05))).toEqual({ kind: 'allow', why: 'reducing' });
+    });
+
+    it('a reserved sell smaller than the long counts in full once the candidate closes the long', () => {
+      const book = longBook({ extraEntries: [reservedSell(0.03)] });
+      expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBe(0);
+      const decision = decide(book, marketSell(60_000, 0.08));
+      expect(decision).toMatchObject({ kind: 'fits', reducingSize: 0.05, openingSize: 0.03 });
+      expect(decision.kind === 'fits' && decision.committedLoss).toBeCloseTo(0.06 * PER_UNIT, 4);
+    });
+
+    it('a resting sell past the open long counts its excess too', () => {
+      const book = longBook({ orders: [limitEntry(SHORT, 60_000, 0.08, { type: OrderType.Market })] });
+      expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
+      expect(decide(book, marketSell(60_000, 0.08))).toMatchObject({ kind: 'cap', availableSize: 0.009 });
+    });
+  });
+
   it('a stop-limit exits at its limit, a sized trailing stop closes its size, a close flag is a full stop', () => {
     const stopLimit = enforcedRiskBook({
       positions: [openPosition(LONG, 0.089, 60_000)],
@@ -1387,6 +1512,20 @@ describe('quanto', () => {
 });
 
 describe('the solve and the stop-edit cap', () => {
+  it('the max-loss stop price is the farthest tick that fits, never past the max loss', () => {
+    // review B: rounding toward the market used to land one tick short, at 57,650.6
+    const withStop = (price: number) =>
+      enforcedRiskBook({
+        positions: [openPosition(LONG, 0.035, 60_450)],
+        orders: [stopOrder(LONG, price, 0, { id: 'stop' })],
+      });
+    const price = maxLossStopPrice(withStop(59_400), LONG, 'stop');
+    expect(price).toBe(57_650.5);
+    const lossAt = (at: number) => readEnforcedRiskBudget(withStop(at), LONG)?.committedLoss ?? NaN;
+    expect(lossAt(57_650.5)).toBeLessThanOrEqual(100);
+    expect(lossAt(57_650.4)).toBeGreaterThan(100);
+  });
+
   const feeless = (precision: number) => ({
     ...LINEAR_BTCUSDT,
     takerFee: 0,
