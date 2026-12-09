@@ -131,6 +131,7 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
   `{"id":<n>,"method":"subscribe","params":{"channels":["ticker_slim.<id>.1000",...]}}`.
   Then send one frame per active book listener, in listen order:
   `{"id":<n>,"method":"subscribe","params":{"channels":["orderbook.<id>.1.100"]}}`.
+- A book listener registered before markets load is held and sent with the on-open frames.
 - **On the first book listener** for a symbol while open, send that same book frame.
   **When the last listener leaves**, send
   `{"id":<n>,"method":"unsubscribe","params":{"channels":["orderbook.<id>.1.100"]}}`.

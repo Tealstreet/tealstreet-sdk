@@ -883,6 +883,8 @@ export const VENUES = {
     matchRequestBody: true,
     compareSubscriptions: true,
     recordPublicCorsDirect: true,
+    tsBooksSubscribed: (exchange, count) => exchange.publicWebsocket.bookListeners.size >= count,
+    virtualPrivateClock: true,
   },
   txflow: {
     rust: 'txflow',

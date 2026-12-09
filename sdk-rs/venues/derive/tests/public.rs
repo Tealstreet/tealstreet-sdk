@@ -202,3 +202,23 @@ fn book_listeners_share_a_subscription_and_last_leave_unsubscribes() {
         r#"{"id":3,"method":"unsubscribe","params":{"channels":["orderbook.ETH-PERP.1.100"]}}"#
     );
 }
+
+#[test]
+fn book_listener_before_markets_subscribes_on_open() {
+    let mut h = Harness::new();
+    h.command(Command::SubscribeOrderBook {
+        symbol: "ETHUSDC".into(),
+    });
+    h.seed();
+    assert_eq!(
+        h.sent(),
+        [
+            r#"{"id":1,"method":"subscribe","params":{"channels":["ticker_slim.ETH-PERP.1000"]}}"#,
+            r#"{"id":2,"method":"subscribe","params":{"channels":["orderbook.ETH-PERP.1.100"]}}"#,
+        ]
+    );
+    h.command(Command::SubscribeOrderBook {
+        symbol: "BTCUSDC".into(),
+    });
+    assert_eq!(h.sent().len(), 2);
+}

@@ -26,13 +26,12 @@ pub struct Options {
 
 struct Depth {
     symbol: String,
-    id: String,
     subscribers: u32,
     book: Book,
     sequence: Option<u64>,
 }
 enum BookChange {
-    Add(String, String),
+    Add(String),
     Remove(String),
 }
 struct Candles {
@@ -317,24 +316,28 @@ impl Derive {
             .iter()
             .map(|m| Interest::from_wire_args(format!("ticker_slim.{}.1000", m.id)))
             .collect();
-        for book in &self.books {
-            if !matches!(change, Some(BookChange::Remove(symbol)) if symbol == &book.symbol) {
+        let added = match change {
+            Some(BookChange::Add(symbol)) => Some(symbol),
+            _ => None,
+        };
+        // Listeners held before markets loaded subscribe once their instrument is known.
+        for symbol in self.books.iter().map(|b| &b.symbol).chain(added) {
+            if matches!(change, Some(BookChange::Remove(removed)) if removed == symbol) {
+                continue;
+            }
+            if let Some(market) = store.market(symbol) {
                 channels.push(Interest::from_wire_args(format!(
                     "orderbook.{}.1.100",
-                    book.id
+                    market.id
                 )));
             }
-        }
-        if let Some(BookChange::Add(_, id)) = change {
-            channels.push(Interest::from_wire_args(format!("orderbook.{id}.1.100")));
         }
         channels
     }
     fn commit_book_change(&mut self, change: BookChange) {
         match change {
-            BookChange::Add(symbol, id) => self.books.push(Depth {
+            BookChange::Add(symbol) => self.books.push(Depth {
                 symbol,
-                id,
                 subscribers: 1,
                 book: Book::default(),
                 sequence: None,
@@ -356,7 +359,7 @@ impl Derive {
                 break;
             };
             match &change {
-                BookChange::Add(symbol, _) => {
+                BookChange::Add(symbol) => {
                     if let Some(book) = self.books.iter_mut().find(|book| &book.symbol == symbol) {
                         book.subscribers += 1;
                         continue;
@@ -674,7 +677,11 @@ impl Venue for Derive {
         book_items.sort_by_key(|item| {
             self.books
                 .iter()
-                .position(|b| item.key.as_ref() == format!("orderbook.{}.1.100", b.id))
+                .position(|b| {
+                    store.market(&b.symbol).is_some_and(|market| {
+                        item.key.as_ref() == format!("orderbook.{}.1.100", market.id)
+                    })
+                })
                 .unwrap_or(usize::MAX)
         });
         for item in book_items {
@@ -743,7 +750,10 @@ impl Venue for Derive {
             .strip_prefix("orderbook.")
             .and_then(|s| s.strip_suffix(".1.100"))
         {
-            let Some(depth) = self.books.iter_mut().find(|b| b.id == id) else {
+            let Some(market) = cx.store.market_by_id(id) else {
+                return;
+            };
+            let Some(depth) = self.books.iter_mut().find(|b| b.symbol == market.symbol) else {
                 return;
             };
             let Ok(row) = serde_json::from_str::<BookNotification>(params.data.get()) else {
@@ -1011,9 +1021,15 @@ impl Venue for Derive {
         match command {
             Command::SetTickerSymbols { .. } => {}
             Command::SubscribeOrderBook { symbol } => {
-                if let Some(market) = cx.store.market(&symbol) {
-                    self.queue_book_change(cx, BookChange::Add(symbol, market.id.clone()));
+                if cx.store.loaded().markets && cx.store.market(&symbol).is_none() {
+                    cx.notice(
+                        Level::Warn,
+                        code::COMMAND_UNSUPPORTED,
+                        "Unknown Derive market",
+                    );
+                    return;
                 }
+                self.queue_book_change(cx, BookChange::Add(symbol));
             }
             Command::UnsubscribeOrderBook { symbol } => {
                 self.queue_book_change(cx, BookChange::Remove(symbol))
