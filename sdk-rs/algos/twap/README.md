@@ -247,6 +247,7 @@ calls an option (`TwapMarketView::is_option`, `AlgoStore::is_option`) is refused
 at `twap:start`, at the typed exec start and when a saved TWAP is restored, with
 `safe_cex_algos::option_refusal`. The factory returns the `twap:start` refusal
 as the op's error rather than a logged effect, so the server finishes a
-DELEGATED receipt `notSent` (`is_option_refusal`). Chase slices refuse the same way in
+DELEGATED receipt `notSent` when the error is exactly that refusal for the
+requested symbol. Chase slices refuse the same way in
 `ChaserBook::start_with_id`, which every chase, direct or TWAP, enters. All of
 it is behind the `options` feature (see the exec README).

@@ -3806,11 +3806,11 @@ async fn an_option_symbol_is_refused_at_start_and_a_perp_still_chases() {
             refused,
             "Chase isn’t available for options: BTCUSDT is an option market. Place a limit order instead."
         );
-        assert!(safe_cex_algos::is_option_refusal(&refused));
+        assert_eq!(refused, safe_cex_algos::option_refusal("Chase", "BTCUSDT"));
         // TWAP slices start through start_with_id: refused the same way.
         let options = serde_json::from_str(BUY_ONE).unwrap();
         let slice = factory.book().start_with_id("twap-1".into(), options);
-        assert!(slice.is_err_and(|e| safe_cex_algos::is_option_refusal(&e)));
+        assert_eq!(slice.unwrap_err(), refused);
         settle(100).await;
         assert!(port.placements().is_empty());
         assert!(factory.book().active_chasers().is_empty());
