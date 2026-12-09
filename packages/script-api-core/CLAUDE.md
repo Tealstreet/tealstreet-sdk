@@ -78,8 +78,31 @@ before editing:
   book's copy of that stop's price is ignored. Closer always passes. Farther is
   priced when it can be; with positions unloaded, a size unreadable, no price
   (a quanto BTC price included), or a stop the walk cannot price (missing, not
-  reduce-only, nothing left), it refuses (`unknownSize`, `noPrice`,
-  `stopNotFound`).
+  reduce-only, being cancelled, nothing left), it refuses (`unknownSize`,
+  `noPrice`, `stopNotFound`). The max-loss price is the farthest tick that
+  fits, never one past the max loss.
+- **A trigger order fills no earlier than its trigger, at its own limit.** A
+  working entry whose type is not `Limit` or `Market` is walked from its
+  trigger (`price`); a stop-limit's `extra.conditionalOrderPrice` beyond the
+  trigger rests until price reaches it, and either way it pays the limit (a
+  market one pays the trigger plus the buffer). A trigger on the profit side
+  activates first and is an ordinary leg. A candidate leg says the same with
+  `trigger`. A protective stop of any type with a limit worse than its trigger
+  exits at that limit (Bybit's protective stop-limit is `StopLoss`); a limit
+  better than the trigger may never fill, so it exits at the trigger as a
+  market exit.
+- **One-way: an entry that closes the other side opens its excess here.** This
+  side's resting and reserved entries close the open opposite position first,
+  in order; the candidate's own reducing part has already closed its share, so
+  after it the rest open in full. The reducing part itself still always goes
+  through (R3).
+- **Host contract (TEAL-458): a stop with no readable trigger refuses every
+  opening.** A reduce-only trailing stop or take profit the walk reads as a
+  stop with `price` 0 or unreadable gives `noPrice` on every opening, and a
+  working trigger entry with no readable trigger does the same. That is
+  deliberate fail-closed behaviour; each host must put the trigger (or a
+  trailing stop's current trigger) in `price`, or venues that report trailing
+  stops at 0 until activated lock openings on those accounts.
 - **Refusals carry their message.** `enforceOpeningRisk`'s `send: false` and a
   refused stop edit both return `message`, so every client says the same thing.
   A refused one-way flip sends nothing; its message says a reduce-only close
@@ -87,14 +110,24 @@ before editing:
 - **One fill never releases two sends: each side keeps a growth ledger.**
   `ReservationEvidence` orders carry `status` and `filledNative`. A seen order
   spends its fill once it is `Closed` or `Canceled`, otherwise the most it may
-  still fill, and stays in state (`seenGrowth`) until final so a later send
-  never reads its fills as its own. Growth alone cannot say which send filled,
-  so a growth release is a guess (`releasedByGrowth`, not reserved): together
-  the releases never exceed growth since the ledger opened less what seen
-  orders spent, and when a seen order shrinks that room the latest releases
-  are reserved again. A send also needs growth of its own size since it went
-  Unknown. `enforcedRisk.test.ts` checks the reserved total against a venue
-  simulator over random interleavings.
+  still fill (re-read on every reconcile, so a fill past its first charge
+  spends the extra), and stays in state (`seenGrowth`) until final so a later
+  send never reads its fills as its own. Growth alone cannot say which send
+  filled, so a growth release is a guess (`releasedByGrowth`, not reserved):
+  together the releases never exceed growth since the ledger opened less what
+  seen orders spent, and when that room shrinks the latest releases are
+  reserved again. With no position to measure, every release is reserved
+  again until one is known. A send also needs growth of its own size since it
+  went Unknown.
+- **A dismissal counts as a fill.** `dismissReservation` keeps the send as a
+  seen order that filled its whole size: that size is spent, so a release that
+  may have been its fill is reserved again, and the row stays until its order
+  is final or absent from the store. Dismissing the send that really filled
+  therefore never leaves another live send unreserved. Re-recording a send
+  keeps what its ledger already charged (`chargedGrowth`), so its next
+  sighting settles against that charge. `enforcedRisk.test.ts` checks the
+  reserved total against a venue simulator over random interleavings,
+  truthful dismissals included.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
