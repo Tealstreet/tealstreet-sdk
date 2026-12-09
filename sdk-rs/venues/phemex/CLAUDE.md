@@ -27,3 +27,9 @@ the source's frames show it or end the order. However reads fail or are outrun, 
 unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
+
+An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
+per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
+0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL
+0.046 replaced it with one 0.046 stop for the whole 300. A resting entry's stop exists only on
+fill. Do not treat a Phemex attached stop as covering only its own order.

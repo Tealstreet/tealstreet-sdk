@@ -383,3 +383,17 @@ carries a non-zero leg, failing the whole command before any write with the engi
 `stop_entry_legs_refusal` copy (`HyroTrader` names Hyro). The check sits at the routing point,
 so it sees the same position the route does. A stop with no covering position goes through
 order create and keeps its legs (live: a `__stop_loss` row came back), as does `conditional`.
+
+## Attached stops are order-scoped (TEAL-478)
+
+A linear or inverse entry that carries a stop-loss or take-profit sends `tpslMode: Partial`
+with `slOrderType`/`tpOrderType: Market`, and every split lot carries its own legs. Without
+`tpslMode`, Bybit applied the attached stop Full: on mainnet (2026-12-09, DOGEUSDT one-way) a
+150 entry with SL 0.044 and a 150 add with SL 0.046 left one `StopLoss` for 300 at 0.046, so
+the add moved the first entry's stop. With `Partial` the same pair left two `PartialStopLoss`
+orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
+only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
+stop path (`plan_partial_stop_amend`; TEAL-159).
+
+Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
+the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.

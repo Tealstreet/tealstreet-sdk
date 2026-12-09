@@ -618,7 +618,7 @@ fn places_a_batch_with_attached_brackets_and_exact_parameters() {
     assert_eq!(batch.url, "https://api.bybit.com/v5/order/create-batch");
     assert_eq!(
         body(&batch),
-        r#"{"category":"linear","request":[{"symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.012","price":"90000","stopLoss":"85000","takeProfit":"99000","reduceOnly":false,"slTriggerBy":"MarkPrice","tpTriggerBy":"LastPrice","timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0},{"symbol":"ETHUSDT","side":"Sell","orderType":"Limit","qty":"1","price":"3100","reduceOnly":false,"timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0}]}"#
+        r#"{"category":"linear","request":[{"symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.012","price":"90000","stopLoss":"85000","takeProfit":"99000","reduceOnly":false,"slTriggerBy":"MarkPrice","tpTriggerBy":"LastPrice","timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0,"tpslMode":"Partial","slOrderType":"Market","tpOrderType":"Market"},{"symbol":"ETHUSDT","side":"Sell","orderType":"Limit","qty":"1","price":"3100","reduceOnly":false,"timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0}]}"#
     );
     assert_eq!(
         Harness::header(&batch, "X-BAPI-SIGN"),
@@ -1122,7 +1122,7 @@ fn ambiguous_batch_responses_never_resend_creates() {
 }
 
 #[test]
-fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() {
+fn a_split_uses_legacy_rounded_quantities_and_partial_brackets_on_every_lot() {
     #[derive(serde::Deserialize)]
     struct Batch {
         request: Vec<Item>,
@@ -1132,6 +1132,7 @@ fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() 
     struct Item {
         qty: String,
         stop_loss: Option<String>,
+        tpsl_mode: Option<String>,
     }
     let mut h = ready();
     let mut markets = h.engine.store().markets().to_vec();
@@ -1158,13 +1159,10 @@ fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() 
         .sum();
     // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for exact TS parity per Sam's decision
     assert_eq!(total, 26.0);
-    assert_eq!(batch.request[0].stop_loss.as_deref(), Some("85000"));
-    assert_eq!(batch.request[3].stop_loss.as_deref(), Some("85000"));
-    assert!(
-        batch.request[1..3]
-            .iter()
-            .all(|row| row.stop_loss.is_none())
-    );
+    // TEAL-478: each lot's Partial stop covers only that lot, so every lot carries one.
+    assert!(batch.request.iter().all(|row| {
+        row.stop_loss.as_deref() == Some("85000") && row.tpsl_mode.as_deref() == Some("Partial")
+    }));
 }
 
 #[test]
