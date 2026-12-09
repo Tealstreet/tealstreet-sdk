@@ -8,7 +8,7 @@ use safe_cex_engine::error::Protection;
 /// warning (DZG, F1W): expected, with a way forward in the text.
 pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attached to an entry order; order unchanged. Edit it on Hyperliquid.";
 /// HL's modify keeps an entry's children but not their size (live 2026-12-09).
-pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price without crossing the market; order unchanged. Edit it on Hyperliquid.";
+pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";

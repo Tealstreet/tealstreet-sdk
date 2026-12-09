@@ -2156,22 +2156,60 @@ fn a_price_only_amend_of_an_unfilled_linked_entry_is_one_native_modify() {
     assert_eq!(e.store().order("12").unwrap().price, 85.0);
     assert!(e.store().order("10").is_some(), "the leg stays");
 
-    // The new oid is a linked entry too: its next price edit is admitted the same way.
+    // The new oid is a linked entry too: moving it past the market still refuses.
     e.handle(
         2600.0,
         Event::Command(Command::AmendOrder {
             command: 8,
             id: "12".into(),
-            price: Some(84.0),
+            price: Some(102.0),
             amount: None,
         }),
     );
     let actions = prepared_now(&mut e);
+    let refused = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    assert_linked_warning(refused);
     assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, .. }))),
-        "{actions:?}"
+        refused.message.contains("unfilled order's price"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_lost_reply_to_an_admitted_entry_modify_warns_about_its_protection() {
+    let (mut e, _) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = fire_timers(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let output = fire_timers(&mut e);
+    let request = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+            _ => None,
+        })
+        .expect("kept-children modify");
+    e.handle(
+        2400.0,
+        Event::HttpFailed {
+            request: request.id,
+            error: "modify reply lost after dispatch",
+        },
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).unwrap_or_else(|| panic!("{actions:?}"));
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Attached protection could not be confirmed"),
+        "{error:?}"
     );
 }
 

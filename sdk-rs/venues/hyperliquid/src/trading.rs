@@ -2039,10 +2039,14 @@ impl Hyperliquid {
             } else {
                 result
             };
-            // An admitted entry modify that HL accepted kept its children; any other
-            // outcome after a write cannot say what happened to them.
+            // An admitted entry modify that HL accepted kept its children; a lost or
+            // unproven one cannot say what happened to them, as a write after a cancel cannot.
             let kept_children = job.linked_entry && result.is_ok();
-            let result = if job.effective
+            let unknown_entry = job.linked_entry
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
+            let result = if (job.effective || unknown_entry)
                 && !kept_children
                 && job
                     .amend_source
