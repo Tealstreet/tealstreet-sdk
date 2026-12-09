@@ -937,9 +937,13 @@ export class ExchangeWorker {
     }, 500);
   }
 
+  /** Makes the exchange's chain views exactly the map: closes the ones it no longer has, too. */
   private _replayOptionInterest() {
-    if (!(this._exchange instanceof RustEngineExchange)) return;
-    for (const [viewId, symbols] of this._optionInterest) this._exchange.setOptionInterest(viewId, symbols);
+    const exchange = this._exchange;
+    if (!(exchange instanceof RustEngineExchange)) return;
+    for (const [viewId] of exchange.getOptionInterest())
+      if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
+    for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
   }
 
   private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {

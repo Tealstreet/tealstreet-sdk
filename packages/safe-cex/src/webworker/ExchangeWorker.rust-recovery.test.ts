@@ -465,6 +465,8 @@ describe('Rust worker engine ownership', () => {
         op: 'ui:state',
         data: { optionInterest: { viewId: 'chain-d', symbols: ['BTC-25DEC26-120000-C-USDT'] } },
       });
+      // ...and one closed there: the replacement was built with it, so it must close too.
+      worker.handlePayload({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-b', symbols: [] } } });
       worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
     };
     const boundary = messages.length;
@@ -491,10 +493,9 @@ describe('Rust worker engine ownership', () => {
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
     expect(
       (worker.exchange as RustEngineExchange).getOptionInterest(),
-      'every chain view survives, not only the latest',
+      'every open chain view survives, not only the latest, and a closed one stays closed',
     ).toEqual([
       ['chain-a', ['BTC-25DEC26-100000-C-USDT']],
-      ['chain-b', ['BTC-25DEC26-90000-P-USDT']],
       ['chain-c', ['BTC-25DEC26-110000-C-USDT']],
       ['chain-d', ['BTC-25DEC26-120000-C-USDT']],
     ]);
