@@ -370,7 +370,7 @@ pub struct DerivativeProduct {
     pub settlement_price: Option<f64>,
 }
 
-/// The scale a venue's greeks are in (`safe_cex_types::GreekConvention`). A venue
+/// The scale a venue's greeks are in (TS `GreekConvention`). A venue
 /// claims one only from a measurement or its own documents; nothing sums across them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
