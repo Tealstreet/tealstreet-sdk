@@ -247,8 +247,6 @@ interface ModelOptions {
   readonly attachedStop?: number;
   readonly withoutWorkingEntries?: boolean;
   readonly stopPriceOverride?: { readonly orderId: string; readonly price: number };
-  /** One-way mode: the opposite position the candidate's own reducing part closes. */
-  readonly closedByCandidate?: number;
 }
 
 const resolveMaxLoss = (book: EnforcedRiskBook, maxLoss: EnforcedRiskMaxLoss, conversionPrice: number): number => {
@@ -287,16 +285,6 @@ const modelTrade = (
   const loss = (size: number, entry: number, exit: number) => -pnlInRiskCurrency(ctx, size, entry, exit, isLong);
 
   const flat = position.nativeSize <= 0;
-  // One-way mode: this side's entries close the other side's position first and open only their excess
-  // here. The candidate's reducing part has already taken its share, so the rest can open in full.
-  let closable = 0;
-  if (!isHedged(book.positions)) {
-    for (const p of book.positions) {
-      const nativeSize = p.side === side ? null : nativePositionSize(p, ctx.market);
-      if (nativeSize !== null && Number.isFinite(nativeSize) && nativeSize > 0) closable += nativeSize;
-    }
-    closable = Math.max(0, closable - (options.closedByCandidate ?? 0));
-  }
   /** Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. */
   const placeEntry = (
     leg: EnforcedRiskLeg,
@@ -355,37 +343,6 @@ const modelTrade = (
     // Profit-side and market entries fill before price turns toward the stops: the worst case.
     lots.push({ size: leg.nativeSize, price: fillPrice });
     committed += fee(leg.nativeSize, fillPrice);
-  };
-
-  /**
-   * One-way mode: the other side's position is closed by this side's entries in the order they fill,
-   * and only what fills after it is gone opens here. At-once fills come first, then the walk's. Fills
-   * whose order cannot be told apart (all at once, or at one walk price) close with their best prices
-   * first, leaving the worst open. An entry that cannot be placed is unknown whatever it would close.
-   */
-  const openingParts = (legs: readonly EnforcedRiskLeg[]): EnforcedRiskLeg[] => {
-    if (closable <= 0) return [...legs];
-    const better = (a: number, b: number) => (isLong ? a - b : b - a);
-    const fillOrder = legs
-      .map((leg, index) => ({ index, placed: placeEntry(leg) }))
-      .flatMap(({ index, placed }) => ('unknown' in placed ? [] : [{ index, ...placed }]))
-      .sort((a, b) => {
-        if (a.walkAt === undefined || b.walkAt === undefined) {
-          if (a.walkAt !== b.walkAt) return a.walkAt === undefined ? -1 : 1;
-        } else if (a.walkAt !== b.walkAt) {
-          return isLong ? b.walkAt - a.walkAt : a.walkAt - b.walkAt;
-        }
-        return better(a.fillPrice, b.fillPrice);
-      });
-    const opening = [...legs];
-    for (const { index } of fillOrder) {
-      if (closable <= 0) break;
-      const size = legs[index].nativeSize;
-      const closes = Math.min(size, closable);
-      closable -= closes;
-      opening[index] = { ...legs[index], nativeSize: closes === size ? 0 : size - closes };
-    }
-    return opening;
   };
 
   const restingEntries: EnforcedRiskLeg[] = [];
@@ -450,7 +407,9 @@ const modelTrade = (
   if (!options.withoutWorkingEntries) {
     for (const entry of book.extraEntries ?? []) if (entry.side === entrySide) restingEntries.push(entry);
   }
-  for (const leg of openingParts(restingEntries)) addEntry(leg, false);
+  // One-way mode: a resting or reserved entry earns no closing credit against the other side. That
+  // position can close first (its own stop, a reduce-only close) and leave the entry opening ungated.
+  for (const leg of restingEntries) addEntry(leg, false);
 
   let stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
   const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
@@ -636,7 +595,6 @@ export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRi
     modelTrade(book, exposure.openingSide, policy, position, {
       candidateLegs: legs,
       attachedStop: candidate.attachedStop,
-      closedByCandidate: exposure.reducingSize,
     });
   const after = withCandidate(openingLegs);
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open

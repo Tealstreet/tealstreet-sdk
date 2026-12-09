@@ -96,15 +96,16 @@ before editing:
   is `StopLoss`): a limit within the buffer of the trigger never prices less
   loss than a market stop there, and a limit better than the trigger may never
   fill, so it exits at the trigger as a market exit.
-- **One-way: an entry that closes the other side opens its excess here.** This
-  side's resting and reserved entries close the open opposite position in the
-  order they fill, never the order they are listed: at-once fills (market,
-  profit-side) first, then the walk's by price. Fills whose order cannot be
-  told apart close with their best prices first, leaving the worst open. The
-  candidate's own reducing part has already closed its share, so after it the
-  rest open in full. An entry whose price or trigger cannot be read refuses
-  (`noPrice`) whatever it would close, so a flip never sends past it; the
-  reducing part itself still always goes through in cap mode (R3).
+- **One-way: resting and reserved entries never earn closing credit.** This
+  side's resting entries, running chases and TWAPs, and reserved Unknown sends
+  each count as fully opening here, whatever opposite position is open. That
+  position can close first (its own stop, a reduce-only close), and the entry
+  would then fill as an ungated opening. Only the candidate's own reducing
+  part, sent now, closes the opposite position (`classifyExposure`); its excess
+  opens in full. An entry whose price or trigger cannot be read refuses
+  (`noPrice`); the reducing part itself still always goes through in cap mode
+  (R3). Accepted limitation: one-way: resting entries never earn closing
+  credit, so an entry that would in fact close can cap or refuse an opening.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a

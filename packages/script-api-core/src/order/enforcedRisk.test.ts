@@ -1172,7 +1172,7 @@ describe('order shapes the walk must read correctly', () => {
     );
   });
 
-  describe('one-way: entries that close the other side open their excess here', () => {
+  describe('one-way: resting and reserved entries never earn closing credit', () => {
     const PER_UNIT = 1_121.0; // a market sell at 60,000 stopped by the planned 61,000 stop
     const longBook = (extra: Partial<Parameters<typeof enforcedRiskBook>[0]> = {}) =>
       enforcedRiskBook({ positions: [openPosition(LONG, 0.05, 60_000)], plannedStops: { short: 61_000 }, ...extra });
@@ -1182,44 +1182,62 @@ describe('order shapes the walk must read correctly', () => {
       nativeSize,
       marketFilled: true,
     });
+    const restingSell = (nativeSize: number) => limitEntry(SHORT, 60_000, nativeSize, { type: OrderType.Market });
 
-    it('a reserved sell past the open long counts its excess, and the candidate closes nothing it already closed', () => {
-      const book = longBook({ extraEntries: [reservedSell(0.08)] });
-      // the reserved 0.08 closes the long and opens 0.03 short
+    it('lead (a): a resting sell smaller than the long counts fully as a short opening', () => {
+      // the long can close first (its own stop, a reduce-only close) and leave the sell opening ungated
+      const book = longBook({ orders: [restingSell(0.03)] });
       expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
-      // a sell of 0.08: if the reserved send filled, all of it opens; 0.08 + x must fit 100 / 1,121
-      expect(decide(book, marketSell(60_000, 0.08))).toMatchObject({
-        kind: 'cap',
-        reducingSize: 0.05,
-        openingSize: 0.03,
-        availableSize: 0.009,
-      });
-      // R3: a sell that only closes the long still goes through
-      expect(decide(book, marketSell(60_000, 0.05))).toEqual({ kind: 'allow', why: 'reducing' });
-    });
-
-    it('a reserved sell smaller than the long counts in full once the candidate closes the long', () => {
-      const book = longBook({ extraEntries: [reservedSell(0.03)] });
-      expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBe(0);
+      // the candidate's reducing part closes the long; its 0.03 excess opens beside the resting 0.03
       const decision = decide(book, marketSell(60_000, 0.08));
       expect(decision).toMatchObject({ kind: 'fits', reducingSize: 0.05, openingSize: 0.03 });
       expect(decision.kind === 'fits' && decision.committedLoss).toBeCloseTo(0.06 * PER_UNIT, 4);
     });
 
-    it('a resting sell past the open long counts its excess too', () => {
-      const book = longBook({ orders: [limitEntry(SHORT, 60_000, 0.08, { type: OrderType.Market })] });
+    it('a reserved Unknown sell earns no closing credit either', () => {
+      const book = longBook({ extraEntries: [reservedSell(0.03)] });
       expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
-      expect(decide(book, marketSell(60_000, 0.08))).toMatchObject({ kind: 'cap', availableSize: 0.009 });
+      const past = longBook({ extraEntries: [reservedSell(0.08)] });
+      expect(readEnforcedRiskBudget(past, SHORT)?.committedLoss).toBeCloseTo(0.08 * PER_UNIT, 4);
+      // 0.08 + x must fit 100 / 1,121
+      expect(decide(past, marketSell(60_000, 0.08))).toMatchObject({
+        kind: 'cap',
+        reducingSize: 0.05,
+        openingSize: 0.03,
+        availableSize: 0.009,
+      });
+    });
+
+    it('a candidate over a side its resting sells over-risk still sends its reducing part in cap mode', () => {
+      // credited, the resting 0.09 opened only 0.04 past the long; in full it is 100.89 against 100
+      const book = longBook({ orders: [restingSell(0.09)] });
+      expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.09 * PER_UNIT, 4);
+      const flip = marketSell(60_000, 0.06);
+      expect(decide(book, flip)).toMatchObject({ kind: 'refuse', reason: 'overRisked', reducingSize: 0.05 });
+      expect(enforceOpeningRisk(book, flip, 'cap')).toMatchObject({ send: true, nativeSize: 0.05, capped: true });
+      expect(enforceOpeningRisk(book, flip, 'refuse').send).toBe(false);
+    });
+
+    it('reduce-only orders and closes still pass over an over-risked side', () => {
+      const book = longBook({ orders: [restingSell(0.09)], extraEntries: [reservedSell(0.05)] });
+      for (const candidate of [
+        marketSell(60_000, 0.05),
+        marketSell(60_000, 0.2, { reduceOnly: true }),
+        marketSell(60_000, 0.2, { closesPosition: true }),
+      ]) {
+        expect(decide(book, candidate)).toEqual({ kind: 'allow', why: 'reducing' });
+        expect(enforceOpeningRisk(book, candidate, 'refuse').send).toBe(true);
+      }
     });
 
     it('review A: a resting sell with an unreadable price or trigger refuses the flip, whose close still goes', () => {
       const flipBook = (resting: ReturnType<typeof limitEntry>) =>
         enforcedRiskBook({ positions: [openPosition(LONG, 1, 60_000)], orders: [stopOrder(SHORT, 61_000), resting] });
       const flip = marketSell(60_000, 1.01);
-      // priced at 60,500, the resting sell opens 0.5 short once the flip closes the long: far past $100
+      // priced at 60,500, the resting sell opens 0.5 short whatever the long does: far past $100
       expect(decide(flipBook(limitEntry(SHORT, 60_500, 0.5)), flip)).toMatchObject({
         kind: 'refuse',
-        reason: 'exceedsMaxLoss',
+        reason: 'overRisked',
       });
       for (const resting of [
         limitEntry(SHORT, NaN, 0.5),
@@ -1233,14 +1251,14 @@ describe('order shapes the walk must read correctly', () => {
       }
     });
 
-    it('CodeRabbit: the long is closed by the sell that fills first, whatever order the sells are listed in', () => {
-      const restingSell = { side: OrderSide.Sell, price: 61_000, nativeSize: 0.05, marketFilled: false };
+    it('CodeRabbit: a sell past the last stop opens there, whatever order the sells are listed in', () => {
+      const pastStop = { side: OrderSide.Sell, price: 61_000, nativeSize: 0.05, marketFilled: false };
       const sentSell = reservedSell(0.05);
       for (const extraEntries of [
-        [restingSell, sentSell],
-        [sentSell, restingSell],
+        [pastStop, sentSell],
+        [sentSell, pastStop],
       ]) {
-        // the market sell closes the long; the 61,000 sell opens a short after the 60,500 stop has fired
+        // the market sell opens a short at once; the 61,000 sell opens another after the 60,500 stop has fired
         const book = enforcedRiskBook({
           positions: [openPosition(LONG, 0.05, 60_000)],
           orders: [stopOrder(SHORT, 60_500)],
@@ -1253,10 +1271,10 @@ describe('order shapes the walk must read correctly', () => {
       }
     });
 
-    it('sells that fill together close the long with their best prices, leaving the worst open', () => {
+    it('sells that fill together all open in full, however they are listed', () => {
       // both fill at once: a market sell (59,970 with the buffer) and a marketable limit sell at 59,000
       const exit = 61_000 * 1.0005;
-      const worst = 0.04 * (exit - 59_000) + 0.0005 * 0.04 * (59_000 + exit);
+      const opened = (fill: number) => 0.04 * (exit - fill) + 0.0005 * 0.04 * (fill + exit);
       const marketable = limitEntry(SHORT, 59_000, 0.04);
       const sent = reservedSell(0.04);
       for (const [orders, extraEntries] of [
@@ -1269,7 +1287,7 @@ describe('order shapes the walk must read correctly', () => {
           orders: [stopOrder(SHORT, 61_000), ...orders],
           extraEntries,
         });
-        expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(worst, 6);
+        expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(opened(59_000) + opened(59_970), 6);
       }
     });
   });
