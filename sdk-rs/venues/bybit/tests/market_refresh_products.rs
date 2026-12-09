@@ -301,7 +301,7 @@ fn malformed_trading_option_terms_do_not_delete_known_products_with_a_valid_peer
 }
 
 #[test]
-fn non_trading_options_remain_deliberately_filtered_without_required_trading_terms() {
+fn non_trading_options_are_not_listed_and_a_dropped_row_stays_inactive() {
     let mut h = ready(false);
     h.command(Command::Venue {
         command: 43,
@@ -346,7 +346,16 @@ fn non_trading_options_remain_deliberately_filtered_without_required_trading_ter
         &payload.to_string(),
     );
     assert!(h.result(43).unwrap().is_ok(), "{:?}", h.result(43));
-    assert!(h.engine.store().market(OPTION).is_none());
-    assert_eq!(h.engine.store().derivative_products().unwrap().len(), 1);
-    assert!(h.engine.store().market("ETH-25DEC26-3000-P-USDT").is_some());
+    // A row that left the listing stays, inactive, in its slot (TEAL-425).
+    let index = h.engine.store().market_index(OPTION).unwrap() as usize;
+    assert_eq!(&h.engine.store().markets()[index].symbol, OPTION);
+    assert!(!h.engine.store().markets()[index].active);
+    assert_eq!(h.engine.store().derivative_products().unwrap().len(), 2);
+    assert!(
+        h.engine
+            .store()
+            .market("ETH-25DEC26-3000-P-USDT")
+            .unwrap()
+            .active
+    );
 }

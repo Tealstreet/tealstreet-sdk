@@ -37,6 +37,7 @@ pub mod nonce;
 pub mod num;
 #[cfg(any(test, feature = "command-options"))]
 pub mod option_chains;
+pub mod option_listing;
 #[cfg(feature = "order-locks")]
 mod order_locks;
 pub mod order_minimum;

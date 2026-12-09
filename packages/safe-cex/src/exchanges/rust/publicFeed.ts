@@ -89,6 +89,20 @@ const feedMarket = (market: Market): FeedMarket => ({
     },
   }),
 });
+/**
+ * Option rows list and expire mid-session (TEAL-425): a catalogue change that only adds or
+ * drops option rows is re-announced. Any other change, to any row, still fails closed.
+ */
+const optionListingOnly = (previous: FeedMarket[], next: FeedMarket[]) => {
+  const before = new Map(previous.map((market) => [market.symbol, JSON.stringify(market)]));
+  const after = new Set(next.map((market) => market.symbol));
+  return (
+    next.every((market) => {
+      const old = before.get(market.symbol);
+      return old === undefined ? Boolean(market.option) : old === JSON.stringify(market);
+    }) && previous.every((market) => after.has(market.symbol) || Boolean(market.option))
+  );
+};
 type Reply = { op: 'ready'; markets: FeedMarket[] } | { op: 'pong' } | { op: 'error'; message: string } | { op: 'publicDiagnostics'; frame: ArrayBuffer } | FeedUpdate;
 
 const tickerFields = [
@@ -156,10 +170,12 @@ export class RustPublicFeedProvider {
     let ready = false;
     let observations = false;
     let lastSeen = Date.now();
-    const catalog = () =>
-      JSON.stringify(this.source.store.markets.map(feedMarket).sort((a, b) => a.symbol.localeCompare(b.symbol)));
-    const initialCatalog = catalog();
+    const catalog = () => this.source.store.markets.map(feedMarket);
+    let announced = catalog();
+    let announcedText = JSON.stringify(announced);
     const subscriptions = new Map<string, () => void>();
+    // Book/candle requests for an option the source has not listed yet wait for its listing.
+    const waiting = new Map<string, Extract<Request, { op: 'book' | 'candle' }>>();
     const send = (message: Reply) => {
       try {
         port.postMessage(message);
@@ -174,10 +190,20 @@ export class RustPublicFeedProvider {
     };
     const unsubscribe = this.source.observePublicFeed({
       updated: (catalogChanged) => {
-        if (catalogChanged && catalog() !== initialCatalog) {
-          send({ op: 'error', message: 'Shared public feed catalog changed; restart provider and accounts' });
-          cleanup();
-        } else seed();
+        const next = catalogChanged ? catalog() : announced;
+        const nextText = catalogChanged ? JSON.stringify(next) : announcedText;
+        if (nextText !== announcedText) {
+          if (!optionListingOnly(announced, next)) {
+            send({ op: 'error', message: 'Shared public feed catalog changed; restart provider and accounts' });
+            cleanup();
+            return;
+          }
+          announced = next;
+          announcedText = nextText;
+          if (ready) send({ op: 'ready', markets: next });
+          for (const request of [...waiting.values()]) subscribe(request);
+        }
+        seed();
       },
       diagnostics: (frame) => {
         if (ready) send({ op: 'publicDiagnostics', frame: frame.buffer.slice(0) });
@@ -198,6 +224,7 @@ export class RustPublicFeedProvider {
       this.updateTickerDemand();
       for (const stop of subscriptions.values()) stop();
       subscriptions.clear();
+      waiting.clear();
       port.removeEventListener('message', onMessage);
       port.removeEventListener('messageerror', onError);
       port.close();
@@ -231,58 +258,65 @@ export class RustPublicFeedProvider {
         // Only a stream this account holds; the source's engine decides resubscribe or reconnect.
         if (subscriptions.has(`candle:${data.symbol}:${data.interval}`))
           this.source.repairOHLCV({ symbol: data.symbol, interval: data.interval });
-      } else if (ready && (data.op === 'book' || data.op === 'candle')) {
-        if (typeof data.symbol !== 'string' || !this.source.store.marketsBySymbol[data.symbol]) {
-          send({ op: 'error', message: 'Shared public feed symbol unavailable' });
-          return;
-        }
-        const interval = data.op === 'candle' ? data.interval : '1m';
-        const key = data.op === 'book' ? `book:${data.symbol}` : `candle:${data.symbol}:${interval}`;
-        if (!data.subscribe) {
-          subscriptions.get(key)?.();
-          subscriptions.delete(key);
-          return;
-        }
-        if (subscriptions.has(key)) return;
-        if (data.op === 'book') {
-          const symbol = data.symbol;
-          const forward = (book: OrderBook) =>
+      } else if (ready && (data.op === 'book' || data.op === 'candle')) subscribe(data);
+    };
+    const subscribe = (data: Extract<Request, { op: 'book' | 'candle' }>) => {
+      if (typeof data.symbol !== 'string') {
+        send({ op: 'error', message: 'Shared public feed symbol unavailable' });
+        return;
+      }
+      const interval = data.op === 'candle' ? data.interval : '1m';
+      const key = data.op === 'book' ? `book:${data.symbol}` : `candle:${data.symbol}:${interval}`;
+      if (!data.subscribe) {
+        subscriptions.get(key)?.();
+        subscriptions.delete(key);
+        waiting.delete(key);
+        return;
+      }
+      if (!this.source.store.marketsBySymbol[data.symbol]) {
+        waiting.set(key, data);
+        return;
+      }
+      waiting.delete(key);
+      if (subscriptions.has(key)) return;
+      if (data.op === 'book') {
+        const symbol = data.symbol;
+        const forward = (book: OrderBook) =>
+          send({
+            op: 'publicFeedUpdate',
+            books: [
+              {
+                symbol,
+                bids: book.bids.map(({ price, amount }) => [price, amount]),
+                asks: book.asks.map(({ price, amount }) => [price, amount]),
+              },
+            ],
+          });
+        subscriptions.set(key, this.source.listenOrderBookForFeed(symbol, forward));
+        const snapshot = this.source.snapshotOrderBook(symbol);
+        if (snapshot) forward(snapshot);
+      } else {
+        const { symbol } = data;
+        subscriptions.set(
+          key,
+          this.source.listenOHLCVForFeed({ symbol, interval }, (candle) =>
             send({
               op: 'publicFeedUpdate',
-              books: [
+              candles: [
                 {
                   symbol,
-                  bids: book.bids.map(({ price, amount }) => [price, amount]),
-                  asks: book.asks.map(({ price, amount }) => [price, amount]),
+                  interval,
+                  timestamp: candle.timestamp,
+                  open: candle.open,
+                  high: candle.high,
+                  low: candle.low,
+                  close: candle.close,
+                  volume: candle.volume,
                 },
               ],
-            });
-          subscriptions.set(key, this.source.listenOrderBookForFeed(symbol, forward));
-          const snapshot = this.source.snapshotOrderBook(symbol);
-          if (snapshot) forward(snapshot);
-        } else {
-          const { symbol } = data;
-          subscriptions.set(
-            key,
-            this.source.listenOHLCVForFeed({ symbol, interval }, (candle) =>
-              send({
-                op: 'publicFeedUpdate',
-                candles: [
-                  {
-                    symbol,
-                    interval,
-                    timestamp: candle.timestamp,
-                    open: candle.open,
-                    high: candle.high,
-                    low: candle.low,
-                    close: candle.close,
-                    volume: candle.volume,
-                  },
-                ],
-              }),
-            ),
-          );
-        }
+            }),
+          ),
+        );
       }
     };
     this.clients.set(port, { cleanup, expired: () => Date.now() - lastSeen > (ready ? 20_000 : 10_000) });
@@ -404,8 +438,9 @@ export class RustPublicFeedClient {
   validateMarkets(markets: Market[]): void {
     for (const market of markets) {
       const shared = this.catalog.get(market.symbol);
-      // exchange-server's source can trail the account's own catalog by a listing.
-      if (!shared && this.policy.inProcess) continue;
+      // exchange-server's source can trail the account's own catalog by a listing, and any
+      // source can trail it by an option listing until its own refresh re-announces `ready`.
+      if (!shared && (this.policy.inProcess || market.option)) continue;
       if (JSON.stringify(shared) !== JSON.stringify(feedMarket(market))) {
         throw new Error(`Shared public feed catalog/product mismatch: ${market.symbol}`);
       }

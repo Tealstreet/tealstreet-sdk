@@ -113,6 +113,7 @@ impl BinanceFutures {
                 };
                 let chains = option_chains::option_chains(
                     cx.store.derivative_products().unwrap_or_default(),
+                    cx.store.markets(),
                 );
                 match encode(&chains) {
                     Ok(result) => {
@@ -137,9 +138,11 @@ impl BinanceFutures {
                     let _ = cx.fail_context(&root, error("Invalid option chain query"));
                     return Ok(());
                 }
-                if let Err(refusal) =
-                    option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
-                {
+                if let Err(refusal) = option_chains::resolve_chain(
+                    cx.store.derivative_products(),
+                    cx.store.markets(),
+                    &mut query,
+                ) {
                     let _ = cx.fail_context(&root, refusal);
                     return Ok(());
                 }

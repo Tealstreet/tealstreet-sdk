@@ -238,6 +238,7 @@ impl BybitLinear {
         if !self.options_enabled(cx, &context) {
             return;
         }
+        self.refresh_stale_options(cx);
         if query.underlying.is_empty()
             || [query.expiry, query.strike_min, query.strike_max]
                 .into_iter()
@@ -249,9 +250,11 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, refusal);
             return;
         }
-        if let Err(refusal) =
-            option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
-        {
+        if let Err(refusal) = option_chains::resolve_chain(
+            cx.store.derivative_products(),
+            cx.store.markets(),
+            &mut query,
+        ) {
             let _ = cx.fail_context(&context, refusal);
             return;
         }
@@ -296,8 +299,10 @@ impl BybitLinear {
         if !self.options_enabled(cx, &context) {
             return;
         }
-        let chains =
-            option_chains::option_chains(cx.store.derivative_products().unwrap_or_default());
+        let chains = option_chains::option_chains(
+            cx.store.derivative_products().unwrap_or_default(),
+            cx.store.markets(),
+        );
         let _ = cx.done_context(&context, serde_json::to_string(&chains).unwrap_or_default());
     }
 

@@ -781,7 +781,11 @@ The caller still owns the exchange after successful `validateAccount`, including
 disposal; validation does not invalidate an instance intended for reuse.
 Venue/network/product identity and native instrument IDs/flags/contract sizes
 must match before account readiness; account-local metadata may be a subset.
-Catalog changes require restarting provider/accounts. Heartbeats release dead
+Catalog changes require restarting provider/accounts, except option rows (TEAL-425):
+options list and expire daily, so a change that only adds or drops option rows
+re-announces `ready`, and an account may list an option before its source does.
+Book/candle requests for a symbol the source has not listed wait for it. Every
+other row keeps its identity check. Heartbeats release dead
 ports; provider loss or incompatible data disposes the receiving account without
 a direct-feed fallback. Cached provider fields stay authoritative across later
 account-local REST ticker polls; private state remains independent.

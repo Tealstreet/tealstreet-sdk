@@ -23,3 +23,7 @@ wallet saw, `free` moved only by marks. See [`sdk-rs/venues/bybit/README.md`](RE
 Bybit public reconnects prune delivered dated contracts using native expiry before
 replaying subscriptions; unknown topics produce one grouped warning. See
 [`README.md`](README.md#unknown-public-topics).
+
+Options list and expire mid-session: an option-only background walk merges rows in
+place and expired options stay inactive (TEAL-425). See
+[`README.md`](README.md#option-listing-teal-425).
