@@ -691,8 +691,9 @@ impl Derive {
         response: Response<'_>,
     ) {
         if cx.validate_http_context(job.read().context()).is_err() {
-            if matches!(job, Request::Snapshot { .. }) {
-                self.account.snapshot_inflight = false;
+            match job {
+                Request::Snapshot { .. } => self.account.snapshot_inflight = false,
+                Request::Subaccounts { .. } => self.retry_selection(cx),
             }
             return;
         }
@@ -856,8 +857,12 @@ impl Derive {
             cx.startup_failed(error.expect("auth error"));
             return;
         }
+        self.retry_selection(cx);
+    }
+
+    /// Selection ended without a subaccount; the next refresh tick retries it.
+    fn retry_selection(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.subaccount.is_none() {
-            // Selection failed transiently; the next refresh tick retries it.
             self.account.started = false;
             self.account.refresh = Some(cx.set_poll_timer(REFRESH_MS));
         }
