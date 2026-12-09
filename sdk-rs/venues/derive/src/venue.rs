@@ -74,7 +74,10 @@ pub struct Derive {
     books: Vec<Depth>,
     candles: HashMap<(String, Interval), Candles>,
     generation: u64,
-    signing: HashMap<String, SigningIdentity>,
+    pub(crate) signing: HashMap<String, SigningIdentity>,
+    /// Each symbol's `(minp, maxp)` order price band from the latest ticker.
+    pub(crate) bounds: HashMap<String, (f64, f64)>,
+    pub(crate) trading: crate::trading::Trading,
     retry: safe_cex_engine::startup::Backoff<bool>,
     live_tickers: safe_cex_engine::startup::LiveTickers,
 }
@@ -100,6 +103,7 @@ pub enum Pending {
         invalid: bool,
     },
     Account(crate::account::Request),
+    Trade(crate::trading::Request),
 }
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -196,6 +200,8 @@ impl Derive {
             candles: HashMap::new(),
             generation: 0,
             signing: HashMap::new(),
+            bounds: HashMap::new(),
+            trading: Default::default(),
             retry: Default::default(),
             live_tickers: Default::default(),
         }
@@ -535,6 +541,7 @@ impl Derive {
                 }
             }
             pending @ Pending::Account(_) => self.on_account_failed(cx, pending, error),
+            Pending::Trade(request) => self.trade_response(cx, request, Err(error)),
         }
     }
 }
@@ -544,7 +551,62 @@ impl Venue for Derive {
         Some("Derive")
     }
     fn http_plans() -> bool {
-        false
+        true
+    }
+    fn dispatch_nonce() -> bool {
+        true
+    }
+    fn http_release() -> safe_cex_engine::HttpRelease<Self> {
+        safe_cex_engine::HttpRelease::NonceUnscheduled(|_, _, _| Ok(()))
+    }
+    fn address_nonce_domain(&self) -> Option<&'static safe_cex_engine::nonce::NonceDomain> {
+        Some(&safe_cex_engine::nonce::DERIVE)
+    }
+    fn public_address_slots(&self) -> safe_cex_engine::AddressSetupSlots {
+        if self.options.public_data_only || self.options.validate().is_err() {
+            safe_cex_engine::AddressSetupSlots::None
+        } else {
+            safe_cex_engine::AddressSetupSlots::Primary
+        }
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
+    fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        self.request_snapshot(cx);
+    }
+    fn on_http_owner_retired_preflight(
+        &mut self,
+        retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trade_owner_retired(retired)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: &safe_cex_engine::request_context::Preflight,
+    ) {
+        self.trade_preflight_ready(cx, owner);
+    }
+    fn on_http_plan_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: &safe_cex_engine::request_context::Plan,
+    ) {
+        self.trade_plan_ready(cx, owner);
+    }
+    fn capture_http_reconciliation(
+        &self,
+        pending: &Pending,
+    ) -> Result<
+        safe_cex_engine::request_context::ReconciliationData,
+        safe_cex_engine::request_context::Error,
+    > {
+        match pending {
+            Pending::Trade(request) => request.reconciliation(),
+            _ => Err(safe_cex_engine::request_context::Error::Invalid),
+        }
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
@@ -803,6 +865,7 @@ impl Venue for Derive {
                 | (u16::from(t.stats.as_ref().is_some_and(|s| s.c.is_some())) << 9)
                 | (u16::from(t.stats.as_ref().is_some_and(|s| s.v.is_some())) << 10);
             cx.store.update_ticker(&symbol, |ticker| t.apply(ticker));
+            t.bounds(self.bounds.entry(symbol.clone()).or_default());
             self.live_tickers.record(cx.store, &symbol, mask);
         } else if let Some(id) = params
             .channel
@@ -891,16 +954,23 @@ impl Venue for Derive {
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
-        if let Pending::Account(request) = pending {
-            self.account_response(cx, request, response);
-            return;
-        }
+        let pending = match pending {
+            Pending::Account(request) => {
+                self.account_response(cx, request, response);
+                return;
+            }
+            Pending::Trade(request) => {
+                self.trade_response(cx, request, Ok(response));
+                return;
+            }
+            pending => pending,
+        };
         if !(200..300).contains(&response.status) {
             self.failed(cx, pending, &format!("HTTP {}", response.status));
             return;
         }
         match pending {
-            Pending::Account(_) => unreachable!("routed above"),
+            Pending::Account(_) | Pending::Trade(_) => unreachable!("routed above"),
             Pending::Markets {
                 context,
                 page,
@@ -974,6 +1044,7 @@ impl Venue for Derive {
                     };
                     if let Some(row) = result.tickers.get(&market.id) {
                         row.apply(&mut ticker);
+                        row.bounds(self.bounds.entry(market.symbol.clone()).or_default());
                     }
                     rows.push(ticker);
                 }
@@ -1169,6 +1240,10 @@ impl Venue for Derive {
                 }
                 self.candle_request(cx, symbol, interval, (from, to), Some(root), None);
             }
+            other @ (Command::PlaceOrders { .. }
+            | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelSymbolOrders { .. }) => self.trade_command(cx, other),
             other => {
                 if other.completion_id().is_some() {
                     let operation = if matches!(
@@ -1188,7 +1263,7 @@ impl Venue for Derive {
                     } else {
                         Operation::Read
                     };
-                    cx.refuse_command(operation, "Derive private operations are not supported");
+                    cx.refuse_command(operation, "Derive does not support this operation yet");
                 }
             }
         }

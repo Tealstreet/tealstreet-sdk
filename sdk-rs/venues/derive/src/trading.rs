@@ -1,0 +1,1040 @@
+//! Derive writes run one at a time through an engine serial plan. An order reply
+//! carries the venue order id; a reply that is not a definite result is Unknown
+//! and never resent. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
+use crate::order_sign::{self, OrderParams, Terms};
+use crate::venue::{Derive, Pending};
+use safe_cex_engine::credential_selection::{CredentialRole, Slots};
+use safe_cex_engine::model::*;
+use safe_cex_engine::request_context::{
+    Context, Operation, Plan, Preflight, PreflightPolicy, PreflightPurpose,
+    plan::{CallAuth, SerialCall, SerialPolicy, Slot},
+};
+use safe_cex_engine::{Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+/// A resting order's signature lifetime: under Derive's 120-day ceiling with margin
+/// for clock skew. The order leaves the book five seconds before it.
+const RESTING_LIFETIME_SEC: u64 = 100 * 86_400;
+/// Market, IOC and FOK orders execute at once; their signature needs only minutes.
+const IMMEDIATE_LIFETIME_SEC: u64 = 300;
+const MAX_LABEL_BYTES: usize = 64;
+
+#[derive(Default)]
+pub struct Trading {
+    queue: VecDeque<Job>,
+    active: Option<Job>,
+    inflight: bool,
+}
+
+struct Job {
+    command: CommandId,
+    custody: Custody,
+    steps: VecDeque<Step>,
+    ids: Vec<String>,
+    /// A write took effect, so a later failure cannot mean nothing happened.
+    effective: bool,
+}
+
+struct Custody {
+    preflight: Preflight,
+    ready: bool,
+    plan: Option<Plan>,
+    slot: Option<Slot>,
+    context: Option<Context>,
+}
+
+struct Step {
+    call: Call,
+    effect: Effect,
+}
+
+enum Call {
+    Order {
+        params: Box<OrderParams>,
+        asset: String,
+        sub_id: String,
+        lifetime_sec: u64,
+    },
+    Cancel {
+        order_id: String,
+        instrument_name: String,
+    },
+    CancelInstrument {
+        instrument_name: String,
+    },
+}
+
+enum Effect {
+    Place,
+    Cancel(String),
+    CancelSymbol,
+}
+
+pub struct Request {
+    context: Context,
+    plan: Plan,
+    command: CommandId,
+    effect: Effect,
+}
+
+/// A write's URL, body and the step that signs it at dispatch.
+type Outbound = (String, Option<String>, Box<dyn safe_cex_engine::SignStep>);
+
+fn call() -> SerialCall {
+    SerialCall {
+        auth: CallAuth::Preflight,
+        pacing: None,
+        operation: Operation::Mutation,
+        timeout_ms: 20_000,
+        attempts: 1,
+    }
+}
+
+impl Derive {
+    fn trade_slots(cx: &Cx<'_, Pending>) -> Slots<safe_cex_engine::signing::Identity> {
+        Slots::new(
+            cx.address_nonce_identities().primary.clone(),
+            None,
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        let (id, built) = match command {
+            Command::PlaceOrders { command, orders } => (command, self.place_steps(cx, &orders)),
+            Command::CancelOrders { command, ids } => {
+                let refs = ids
+                    .into_iter()
+                    .map(|id| {
+                        cx.store
+                            .order(&id)
+                            .map(|o| CancelOrderRef {
+                                id: id.clone(),
+                                symbol: o.symbol.clone(),
+                            })
+                            .ok_or_else(|| format!("Order {id} not found; provide its symbol"))
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
+            }
+            // Only an algo naming its own lost order may supply a rowless symbol.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                let refs = orders
+                    .into_iter()
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(CancelOrderRef {
+                            id: named.id,
+                            symbol: order.symbol.clone(),
+                        }),
+                        None if own_orders => Ok(named),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
+            }
+            Command::CancelSymbolOrders { command, symbol } => {
+                let step = cx
+                    .store
+                    .market(&symbol)
+                    .map(|market| {
+                        VecDeque::from([Step {
+                            call: Call::CancelInstrument {
+                                instrument_name: market.id.clone(),
+                            },
+                            effect: Effect::CancelSymbol,
+                        }])
+                    })
+                    .ok_or_else(|| "Unknown Derive market".to_owned());
+                (command, step)
+            }
+            _ => return,
+        };
+        if self.options.public_data_only || self.account.subaccount.is_none() {
+            let kind = if self.options.public_data_only {
+                ErrorKind::Unsupported
+            } else {
+                ErrorKind::AuthInvalid
+            };
+            cx.refuse_command(
+                Operation::Mutation,
+                not_sent("Derive trading requires a loaded private subaccount").kind(kind),
+            );
+            return;
+        }
+        match built {
+            Err(error) => cx.refuse_command(Operation::Mutation, not_sent(error)),
+            Ok(steps) => {
+                let Some(custody) = self.admit_trade(cx) else {
+                    return;
+                };
+                self.trading.queue.push_back(Job {
+                    command: id,
+                    custody,
+                    steps,
+                    ids: vec![],
+                    effective: false,
+                });
+                self.pump_trades(cx);
+            }
+        }
+    }
+
+    fn place_steps(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: &[PlaceOrderOpts],
+    ) -> Result<VecDeque<Step>, String> {
+        let subaccount = self
+            .account
+            .subaccount
+            .ok_or("Derive trading requires a loaded private subaccount")?;
+        let mut labels = std::collections::HashSet::new();
+        let mut steps = VecDeque::new();
+        for opts in orders {
+            let market = cx
+                .store
+                .market(&opts.symbol)
+                .ok_or("Unknown Derive market")?;
+            if !market.active {
+                return Err("Derive market is not active".into());
+            }
+            if opts.trigger_price.is_some()
+                || opts.trigger_type.is_some()
+                || opts.stop_loss.is_some()
+                || opts.take_profit.is_some()
+                || opts.tp_trigger_type.is_some()
+                || opts.sl_trigger_type.is_some()
+                || !matches!(opts.kind, OrderType::Limit | OrderType::Market)
+            {
+                return Err("Derive trigger and protective orders are not supported yet".into());
+            }
+            if opts.stp_mode.is_some()
+                || opts.bybit_bbo.is_some()
+                || opts.bybit_slippage_tolerance_ticks.is_some()
+                || opts.implied_volatility.is_some()
+                || opts.max_slippage_pct.is_some()
+            {
+                return Err("Derive does not accept these execution controls".into());
+            }
+            let identity = self
+                .signing
+                .get(&market.id)
+                .ok_or("Derive market signing data is missing")?;
+            let (order_type, time_in_force, limit) = match opts.kind {
+                OrderType::Market => {
+                    if opts.price.is_some() {
+                        return Err("Derive market orders take no limit price".into());
+                    }
+                    if !matches!(
+                        opts.time_in_force,
+                        None | Some(TimeInForce::ImmediateOrCancel)
+                    ) {
+                        return Err("Derive market orders execute immediately".into());
+                    }
+                    let (min, max) = self
+                        .bounds
+                        .get(&opts.symbol)
+                        .copied()
+                        .filter(|(min, max)| *min > 0. && *max > 0.)
+                        .ok_or("Derive market orders need the market's live price band")?;
+                    // The band is the protection a market order gets; align it inward.
+                    let limit = if opts.side == OrderSide::Buy {
+                        floor_to(max, market.precision.price)
+                    } else {
+                        ceil_to(min, market.precision.price)
+                    };
+                    ("market", None, limit)
+                }
+                _ => {
+                    let tif = match opts.time_in_force {
+                        None | Some(TimeInForce::GoodTillCancel) => "gtc",
+                        Some(TimeInForce::PostOnly) => "post_only",
+                        Some(TimeInForce::ImmediateOrCancel) => "ioc",
+                        Some(TimeInForce::FillOrKill) => "fok",
+                    };
+                    let price = opts.price.ok_or("Derive limit orders require a price")?;
+                    checked(price, market.precision.price)?;
+                    ("limit", Some(tif), price)
+                }
+            };
+            let immediate = order_type == "market" || matches!(time_in_force, Some("ioc" | "fok"));
+            let reduce_only = opts.reduce_only == Some(true) || opts.close == Some(true);
+            if reduce_only && !immediate {
+                return Err("Derive accepts reduce-only only on market, IOC and FOK orders".into());
+            }
+            checked(opts.amount, market.precision.amount)?;
+            if opts.amount < market.limits.amount.min
+                || (market.limits.amount.max > 0. && opts.amount > market.limits.amount.max)
+            {
+                return Err("Derive order size is outside the market's limits".into());
+            }
+            if let Some(label) = &opts.client_order_id {
+                if label.is_empty() || label.len() > MAX_LABEL_BYTES {
+                    return Err("Derive clientOrderId must be 1 to 64 bytes".into());
+                }
+                if !labels.insert(label.clone())
+                    || cx
+                        .store
+                        .orders()
+                        .iter()
+                        .any(|o| o.client_order_id.as_deref() == Some(label))
+                {
+                    return Err(format!("Derive clientOrderId {label} is already in use"));
+                }
+            }
+            let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
+            let max_fee = max_fee(identity, limit, index, opts.amount)?;
+            steps.push_back(Step {
+                call: Call::Order {
+                    params: Box::new(OrderParams {
+                        instrument_name: market.id.clone(),
+                        subaccount_id: subaccount,
+                        direction: if opts.side == OrderSide::Buy {
+                            "buy"
+                        } else {
+                            "sell"
+                        },
+                        order_type,
+                        time_in_force,
+                        amount: decimal(opts.amount)?,
+                        limit_price: decimal(limit)?,
+                        max_fee,
+                        reduce_only: reduce_only.then_some(true),
+                        label: opts.client_order_id.clone(),
+                        referral_code: crate::REFERRAL_CODE,
+                    }),
+                    asset: identity.base_asset_address.clone(),
+                    sub_id: identity.base_asset_sub_id.clone(),
+                    lifetime_sec: if immediate {
+                        IMMEDIATE_LIFETIME_SEC
+                    } else {
+                        RESTING_LIFETIME_SEC
+                    },
+                },
+                effect: Effect::Place,
+            });
+        }
+        if steps.is_empty() {
+            return Err("Derive order batch is empty".into());
+        }
+        Ok(steps)
+    }
+
+    fn cancel_steps(
+        &self,
+        cx: &Cx<'_, Pending>,
+        refs: &[CancelOrderRef],
+    ) -> Result<VecDeque<Step>, String> {
+        refs.iter()
+            .map(|r| {
+                let market = cx.store.market(&r.symbol).ok_or("Unknown Derive market")?;
+                Ok(Step {
+                    call: Call::Cancel {
+                        order_id: r.id.clone(),
+                        instrument_name: market.id.clone(),
+                    },
+                    effect: Effect::Cancel(r.id.clone()),
+                })
+            })
+            .collect::<Result<VecDeque<_>, String>>()
+            .and_then(|steps| {
+                if steps.is_empty() {
+                    Err("Derive cancel batch is empty".into())
+                } else {
+                    Ok(steps)
+                }
+            })
+    }
+
+    fn admit_trade(&self, cx: &mut Cx<'_, Pending>) -> Option<Custody> {
+        if self.trading.queue.len() >= 256 {
+            cx.refuse_command(
+                Operation::Mutation,
+                not_sent("Derive command queue is full"),
+            );
+            return None;
+        }
+        let slots = Self::trade_slots(cx);
+        let authority = match slots.select(CredentialRole::Mutation) {
+            Ok((selection, identity)) if identity.verified_signing_address().is_ok() => {
+                selection.authority(identity)
+            }
+            _ => {
+                cx.refuse_command(
+                    Operation::Mutation,
+                    not_sent("Derive session-key signing provider is required")
+                        .kind(ErrorKind::AuthInvalid),
+                );
+                return None;
+            }
+        };
+        let preflight = cx
+            .begin_preflight(PreflightPolicy {
+                purpose: PreflightPurpose::WriteAfterReads,
+                read_credential: None,
+                write_credential: Some(authority),
+            })
+            .ok()?;
+        let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
+        if !ready && cx.park_preflight_for(&preflight, None).is_err() {
+            return None;
+        }
+        Some(Custody {
+            preflight,
+            ready,
+            plan: None,
+            slot: None,
+            context: None,
+        })
+    }
+
+    fn pump_trades(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.trading.inflight {
+            return;
+        }
+        if self.trading.active.is_none() {
+            self.trading.active = self.trading.queue.pop_front();
+        }
+        let Some(job) = self.trading.active.as_mut() else {
+            return;
+        };
+        let custody = &mut job.custody;
+        if custody.plan.is_none() && !custody.ready {
+            let _ = cx.request_preflight_ready(&custody.preflight);
+            return;
+        }
+        let Some(step) = job.steps.pop_front() else {
+            self.finish_trade(cx, Ok(()));
+            return;
+        };
+        self.trading.inflight = true;
+        if let Err(error) = self.submit_trade(cx, step) {
+            self.finish_trade(cx, Err(error));
+        }
+    }
+
+    fn submit_trade(&mut self, cx: &mut Cx<'_, Pending>, step: Step) -> Result<(), VenueError> {
+        let slots = Self::trade_slots(cx);
+        let owner = self
+            .options
+            .wallet
+            .clone()
+            .ok_or_else(|| not_sent("Derive owner wallet is missing"))?;
+        let network = if self.options.testnet {
+            crate::sign::Network::Testnet
+        } else {
+            crate::sign::Network::Mainnet
+        };
+        let rest = self.rest();
+        let (url, body, recipe): Outbound = match step.call {
+            Call::Order {
+                params,
+                asset,
+                sub_id,
+                lifetime_sec,
+            } => {
+                let (_, identity, claim) = slots
+                    .select_with_nonce(CredentialRole::Mutation, &safe_cex_engine::nonce::DERIVE)
+                    .map_err(|e| e.sign_error().venue_error())?;
+                let url = format!("{rest}/private/order");
+                if let Some(job) = &self.trading.active {
+                    cx.command_progress(
+                        job.command,
+                        params
+                            .label
+                            .iter()
+                            .map(|label| OrderIdentityReceipt {
+                                symbol: cx
+                                    .store
+                                    .market_by_id(&params.instrument_name)
+                                    .map(|m| m.symbol.clone())
+                                    .unwrap_or_default(),
+                                kind: OrderIdentityKind::ClientOrderId,
+                                identity: label.clone(),
+                            })
+                            .collect(),
+                    );
+                }
+                let recipe = order_sign::Order::new(
+                    identity,
+                    claim,
+                    url.clone(),
+                    *params,
+                    Terms {
+                        asset,
+                        sub_id,
+                        owner,
+                        network,
+                        lifetime_sec,
+                    },
+                )
+                .map_err(|e| e.venue_error())?;
+                (url, None, Box::new(recipe))
+            }
+            Call::Cancel {
+                order_id,
+                instrument_name,
+            } => {
+                #[derive(Serialize)]
+                struct Cancel<'a> {
+                    order_id: &'a str,
+                    subaccount_id: u64,
+                    instrument_name: &'a str,
+                }
+                let body = serde_json::to_string(&Cancel {
+                    order_id: &order_id,
+                    subaccount_id: self.account.subaccount.unwrap_or_default(),
+                    instrument_name: &instrument_name,
+                })
+                .map_err(|_| not_sent("Invalid Derive cancel"))?;
+                self.headers_step(&slots, owner, format!("{rest}/private/cancel"), body)?
+            }
+            Call::CancelInstrument { instrument_name } => {
+                #[derive(Serialize)]
+                struct Cancel<'a> {
+                    subaccount_id: u64,
+                    instrument_name: &'a str,
+                }
+                let body = serde_json::to_string(&Cancel {
+                    subaccount_id: self.account.subaccount.unwrap_or_default(),
+                    instrument_name: &instrument_name,
+                })
+                .map_err(|_| not_sent("Invalid Derive cancel"))?;
+                self.headers_step(
+                    &slots,
+                    owner,
+                    format!("{rest}/private/cancel_by_instrument"),
+                    body,
+                )?
+            }
+        };
+        let (selection, identity) = slots
+            .select(CredentialRole::Mutation)
+            .map_err(|_| not_sent("Derive session-key signing provider is required"))?;
+        let authority = selection.authority(identity);
+        let job = self
+            .trading
+            .active
+            .as_mut()
+            .ok_or_else(|| not_sent("Derive active trade is missing"))?;
+        let custody = &mut job.custody;
+        if let Some(plan) = &custody.plan {
+            if let Some(context) = custody.context.take() {
+                let slot = custody
+                    .slot
+                    .as_ref()
+                    .ok_or_else(|| unknown("Derive trade slot is missing"))?;
+                custody.slot = Some(
+                    cx.continue_serial_plan(plan, slot, &context, call())
+                        .map_err(|e| e.venue_error())?,
+                );
+            }
+        } else {
+            let (plan, slot) = cx
+                .admit_serial_plan(
+                    &custody.preflight,
+                    call(),
+                    SerialPolicy {
+                        credential: Some(authority),
+                        pacing: None,
+                        refusals_complete: false,
+                    },
+                )
+                .map_err(|e| e.venue_error())?;
+            custody.plan = Some(plan);
+            custody.slot = Some(slot);
+        }
+        let plan = custody
+            .plan
+            .clone()
+            .ok_or_else(|| unknown("Derive trade plan is missing"))?;
+        let slot = custody
+            .slot
+            .as_ref()
+            .ok_or_else(|| unknown("Derive trade slot is missing"))?;
+        let context = cx
+            .plan_leg_context(&plan, slot)
+            .map_err(|e| e.venue_error())?;
+        custody.context = Some(context.clone());
+        cx.request_signed_managed(
+            context.clone(),
+            None,
+            Method::Post,
+            url,
+            body,
+            recipe,
+            Pending::Trade(Request {
+                context,
+                plan,
+                command: job.command,
+                effect: step.effect,
+            }),
+        )
+        .map(|_| ())
+        .map_err(|(_, e)| e.venue_error())
+    }
+
+    fn headers_step(
+        &self,
+        slots: &Slots<safe_cex_engine::signing::Identity>,
+        owner: String,
+        url: String,
+        body: String,
+    ) -> Result<Outbound, VenueError> {
+        let (_, identity) = slots
+            .select(CredentialRole::Mutation)
+            .map_err(|_| not_sent("Derive session-key signing provider is required"))?;
+        let recipe =
+            crate::auth::Headers::new(identity.clone(), owner, url.clone(), Some(body.clone()));
+        Ok((url, Some(body), Box::new(recipe)))
+    }
+
+    pub(crate) fn trade_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Result<Response<'_>, &str>,
+    ) {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_none_or(|job| job.command != request.command)
+            || cx
+                .validate_plan_delivery(&request.plan, &request.context)
+                .is_err()
+        {
+            return;
+        }
+        self.trading.inflight = false;
+        let reply = response
+            .map_err(|error| Box::new((unknown(error).kind(ErrorKind::Network), None)))
+            .and_then(parse_reply);
+        let result = match reply {
+            Ok(result) => result,
+            Err(refusal) => {
+                let (error, native) = *refusal;
+                if error.outcome == Some(Outcome::Rejected) {
+                    let table = safe_cex_engine::classify::CodeTable {
+                        rows: &[],
+                        success: &[],
+                        unlisted: safe_cex_engine::classify::Verdict::Refused(
+                            ErrorKind::InvalidInput,
+                        ),
+                        status: &[],
+                    };
+                    let native = native.map(|code| safe_cex_engine::classify::Native {
+                        code: safe_cex_engine::classify::NativeCode::Int(code),
+                        message: &error.message,
+                    });
+                    let _ = cx.http_write_failure(
+                        &request.context,
+                        &table,
+                        native.as_ref(),
+                        error.message.clone(),
+                        None,
+                    );
+                } else if response.is_ok() {
+                    let _ = cx.http_write_unproven(&request.context, &error.message);
+                }
+                self.request_snapshot(cx);
+                self.finish_trade(cx, Err(error));
+                return;
+            }
+        };
+        let order_ids = match &request.effect {
+            Effect::Place => match serde_json::from_str::<OrderResult>(result) {
+                Ok(placed) => {
+                    let id = placed.order.order_id.clone();
+                    if let Some(order) = self.order_row(cx, &placed.order) {
+                        match order.status {
+                            OrderStatus::Open => cx.store.upsert_order(order),
+                            _ => cx.store.remove_orders(&[order.id.as_str()]),
+                        }
+                    }
+                    vec![id]
+                }
+                Err(_) => {
+                    let error = unknown("Derive order reply has no order id");
+                    let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.request_snapshot(cx);
+                    self.finish_trade(cx, Err(error));
+                    return;
+                }
+            },
+            Effect::Cancel(id) => {
+                cx.store.remove_orders(&[id.as_str()]);
+                vec![]
+            }
+            Effect::CancelSymbol => vec![],
+        };
+        if cx
+            .http_write_fact(
+                &request.context,
+                safe_cex_engine::classify::WriteFact::Accepted {
+                    order_ids: order_ids.clone(),
+                },
+                None,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.request_snapshot(cx);
+        let Some(job) = self.trading.active.as_mut() else {
+            return;
+        };
+        job.effective = true;
+        job.ids.extend(order_ids);
+        if job.steps.is_empty() {
+            let (Some(plan), Some(slot)) = (&job.custody.plan, &job.custody.slot) else {
+                self.finish_trade(cx, Err(unknown("Derive trade plan is missing")));
+                return;
+            };
+            if let Err(error) = cx.finish_plan_call(plan, slot, &request.context) {
+                self.finish_trade(cx, Err(error.venue_error()));
+                return;
+            }
+            job.custody.context = None;
+            self.finish_trade(cx, Ok(()));
+            return;
+        }
+        // The retained context continues the same serial plan for the next leg.
+        self.pump_trades(cx);
+    }
+
+    pub(crate) fn trade_owner_retired(
+        &mut self,
+        retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<Preflight> {
+        self.trading
+            .queue
+            .retain(|job| !retired.matches_preflight(&job.custody.preflight));
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| retired.matches_preflight(&job.custody.preflight))
+        {
+            self.trading.active = self.trading.queue.pop_front();
+            self.trading.inflight = false;
+        }
+        self.trading
+            .active
+            .as_ref()
+            .filter(|job| job.custody.plan.is_none())
+            .map(|job| job.custody.preflight.clone())
+    }
+
+    pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
+        if let Some(job) = &mut self.trading.active
+            && job.custody.preflight.owner() == owner.owner()
+        {
+            job.custody.ready = true;
+            self.pump_trades(cx);
+        }
+    }
+
+    pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
+        let Some(job) = &mut self.trading.active else {
+            return;
+        };
+        if job
+            .custody
+            .plan
+            .as_ref()
+            .is_none_or(|plan| plan.owner() != owner.owner())
+        {
+            return;
+        }
+        if job.steps.is_empty() {
+            self.finish_trade(cx, Ok(()));
+            return;
+        }
+        let next = if let Some(context) = job.custody.context.take() {
+            cx.continue_settled_serial_plan(owner, &context, call())
+        } else {
+            cx.plan_slots(owner).and_then(|slots| {
+                slots
+                    .into_iter()
+                    .next()
+                    .ok_or(safe_cex_engine::request_context::Error::State)
+            })
+        };
+        match next {
+            Ok(slot) => job.custody.slot = Some(slot),
+            Err(error) => {
+                self.finish_trade(cx, Err(error.venue_error()));
+                return;
+            }
+        }
+        self.pump_trades(cx);
+    }
+
+    fn finish_trade(&mut self, cx: &mut Cx<'_, Pending>, result: Result<(), VenueError>) {
+        self.trading.inflight = false;
+        if let Some(job) = self.trading.active.take() {
+            let result = match result {
+                Err(mut error) => {
+                    // Once one leg took effect, a later refusal is not "nothing happened".
+                    if (job.effective || !job.ids.is_empty())
+                        && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
+                    {
+                        error.outcome = None;
+                    }
+                    Err(error)
+                }
+                Ok(()) => serde_json::to_string(&job.ids)
+                    .map_err(|_| unknown("Invalid Derive order identity response")),
+            };
+            let custody = &job.custody;
+            match (&custody.plan, result) {
+                (Some(plan), Err(error)) => {
+                    let _ = cx.fail_plan(plan, error);
+                }
+                (Some(plan), Ok(data)) => {
+                    if let (Some(slot), Some(context)) = (&custody.slot, &custody.context)
+                        && let Err(error) = cx.finish_plan_call(plan, slot, context)
+                    {
+                        let _ = cx.fail_plan(plan, error.venue_error());
+                    } else {
+                        let _ = cx.done_plan(plan, data);
+                    }
+                }
+                (None, Err(error)) => {
+                    let _ = cx.fail_preflight(&custody.preflight, error);
+                }
+                (None, Ok(data)) => {
+                    let _ = cx.done_empty_plan(&custody.preflight, data);
+                }
+            }
+        }
+        self.pump_trades(cx);
+    }
+}
+
+impl Request {
+    pub(crate) fn reconciliation(
+        &self,
+    ) -> Result<
+        safe_cex_engine::request_context::ReconciliationData,
+        safe_cex_engine::request_context::Error,
+    > {
+        let identity: Vec<(Option<String>, Option<String>)> = match &self.effect {
+            Effect::Cancel(id) => vec![(Some(id.clone()), None)],
+            _ => vec![],
+        };
+        safe_cex_engine::request_context::ReconciliationData::new(
+            serde_json::to_string(&identity)
+                .map_err(|_| safe_cex_engine::request_context::Error::Invalid)?,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct OrderResult {
+    order: crate::account::WireOrder,
+}
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow, default)]
+    result: Option<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    error: Option<ReplyError>,
+}
+
+#[derive(Deserialize)]
+struct ReplyError {
+    code: i64,
+    message: String,
+    #[serde(default)]
+    data: Option<Detail>,
+}
+
+/// An error's `data`: a text detail such as `"Retry after 200 ms"`, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Detail {
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+
+/// JSON-RPC internal error: the server may have acted before failing.
+const INTERNAL_ERROR: i64 = -32603;
+
+/// The JSON-RPC result, or why there is none. A well-formed error envelope below
+/// HTTP 500 is a refusal; anything else may have executed.
+fn parse_reply(response: Response<'_>) -> Result<&str, Box<(VenueError, Option<i64>)>> {
+    let reply = serde_json::from_str::<Reply<'_>>(response.body).ok();
+    match reply {
+        Some(Reply {
+            error: Some(error), ..
+        }) if response.status < 500 && error.code != INTERNAL_ERROR => {
+            let detail = match &error.data {
+                Some(Detail::Text(text)) if !text.is_empty() => {
+                    format!(": {text}")
+                }
+                _ => String::new(),
+            };
+            Err(Box::new((
+                rejected(format!(
+                    "Derive refused the request ({}): {}{detail}",
+                    error.code, error.message
+                )),
+                Some(error.code),
+            )))
+        }
+        Some(Reply {
+            result: Some(result),
+            error: None,
+        }) if response.status == 200 => Ok(result.get()),
+        _ => Err(Box::new((
+            unknown(format!(
+                "Derive didn’t confirm this change (HTTP {}). Check your open orders before trying again.",
+                response.status
+            )),
+            None,
+        ))),
+    }
+}
+
+/// `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to
+/// a micro-dollar: a cap the venue checks, never the fee charged.
+fn max_fee(
+    identity: &crate::public_data::SigningIdentity,
+    limit: f64,
+    index: f64,
+    amount: f64,
+) -> Result<String, String> {
+    let rate = identity
+        .maker_fee_rate
+        .unwrap_or(0.)
+        .max(identity.taker_fee_rate.unwrap_or(0.));
+    let base = identity.base_fee.unwrap_or(0.);
+    let fee = 2. * rate * limit.max(index) + base / amount;
+    if !fee.is_finite() || fee < 0. {
+        return Err("Derive fee rates are missing".into());
+    }
+    decimal(ceil_to(fee, 1e-6).max(1e-6))
+}
+
+fn checked(value: f64, step: f64) -> Result<(), String> {
+    if !value.is_finite() || value <= 0. || !step.is_finite() || step <= 0. {
+        return Err("Invalid Derive order number".into());
+    }
+    if (safe_cex_engine::num::adjust(value, step) - value).abs() > step * 1e-7 {
+        return Err("Derive order number does not match market precision".into());
+    }
+    Ok(())
+}
+
+fn floor_to(value: f64, step: f64) -> f64 {
+    let steps = (value / step + 1e-9).floor();
+    safe_cex_engine::num::adjust(steps * step, step)
+}
+
+fn ceil_to(value: f64, step: f64) -> f64 {
+    let steps = (value / step - 1e-9).ceil();
+    safe_cex_engine::num::adjust(steps * step, step)
+}
+
+/// A plain decimal with at most twelve fractional digits, as Derive signs it.
+fn decimal(value: f64) -> Result<String, String> {
+    if !value.is_finite() || value <= 0. {
+        return Err("Invalid Derive order number".into());
+    }
+    let text = format!("{value:.12}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    crate::sign::E18::parse(text)
+        .map(|word| word.wire())
+        .map_err(|_| "Derive order number exceeds supported precision".into())
+}
+
+/// Refused before any request was sent.
+fn not_sent(message: impl Into<String>) -> VenueError {
+    VenueError::new(message).outcome(Outcome::NotSent)
+}
+
+fn rejected(message: impl Into<String>) -> VenueError {
+    VenueError::new(message)
+        .kind(ErrorKind::Rejected)
+        .outcome(Outcome::Rejected)
+}
+
+/// The write may have executed; reconcile before resubmitting.
+fn unknown(message: impl Into<String>) -> VenueError {
+    VenueError::new(message).outcome(Outcome::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> crate::public_data::SigningIdentity {
+        crate::public_data::SigningIdentity {
+            base_asset_address: String::new(),
+            base_asset_sub_id: "0".into(),
+            base_fee: Some(0.01),
+            maker_fee_rate: Some(0.0001),
+            taker_fee_rate: Some(0.0003),
+        }
+    }
+
+    #[test]
+    fn max_fee_caps_twice_the_larger_rate_plus_the_base_fee_share() {
+        // 2 × 0.0003 × 3000 + 0.01 / 0.5 = 1.8 + 0.02
+        assert_eq!(max_fee(&identity(), 3000., 2990., 0.5).unwrap(), "1.82");
+        // The index is used when it is above the limit.
+        assert_eq!(max_fee(&identity(), 2900., 3100., 1.).unwrap(), "1.87");
+    }
+
+    #[test]
+    fn decimals_are_plain_and_bounded() {
+        assert_eq!(decimal(0.1 + 0.2).unwrap(), "0.3");
+        assert_eq!(decimal(90_000.).unwrap(), "90000");
+        assert!(decimal(0.).is_err());
+    }
+
+    #[test]
+    fn band_limits_align_inward() {
+        assert_eq!(floor_to(3060.004, 0.01), 3060.);
+        assert_eq!(ceil_to(2939.996, 0.01), 2940.);
+    }
+
+    #[test]
+    fn replies_classify_by_envelope() {
+        let ok = |body| {
+            parse_reply(Response {
+                status: 200,
+                headers: "",
+                body,
+            })
+        };
+        assert_eq!(ok(r#"{"id":1,"result":"ok"}"#).unwrap(), r#""ok""#);
+        let (error, code) =
+            *ok(r#"{"id":1,"error":{"code":11000,"message":"Insufficient funds"}}"#).unwrap_err();
+        assert_eq!(
+            (error.outcome, code),
+            (Some(Outcome::Rejected), Some(11000))
+        );
+        let (error, _) =
+            *ok(r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#).unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        let (error, _) = *parse_reply(Response {
+            status: 502,
+            headers: "",
+            body: "bad gateway",
+        })
+        .unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+    }
+}

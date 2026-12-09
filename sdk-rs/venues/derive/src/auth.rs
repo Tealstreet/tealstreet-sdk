@@ -189,9 +189,14 @@ impl SignStep for Headers {
     }
 
     fn result_header_policy(&self) -> safe_cex_engine::signing_headers::ResultHeaderPolicy {
-        safe_cex_engine::signing_headers::ResultHeaderPolicy::Http {
-            protected: PROTECTED_HEADERS,
-        }
+        result_header_policy()
+    }
+}
+
+/// The login headers are signing results; a caller may not supply them.
+pub(crate) fn result_header_policy() -> safe_cex_engine::signing_headers::ResultHeaderPolicy {
+    safe_cex_engine::signing_headers::ResultHeaderPolicy::Http {
+        protected: PROTECTED_HEADERS,
     }
 }
 
