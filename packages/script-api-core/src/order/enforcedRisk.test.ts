@@ -2705,12 +2705,13 @@ describe('reservations: every admitted opening send (§4.4)', () => {
   it("lead: a second send inside an amend's cancel-and-replace gap never takes committed loss past the max loss", () => {
     // A resting buy, held by its send or by a resting reservation (from the first gate or the amend's own), is
     // amended up or down in price and size. Before the amend it may have filled part at its old price, shown in
-    // its row but unheard, in the store or not. The amend is in flight, accepted or timed out. Its row is gone
-    // (the cancel-and-replace gap), still at the old terms, or at the new. A second opening send is then gated
-    // in cap mode and reserved. In every venue state that book allows, committed loss stays within the max loss.
+    // its row but unheard, in the store or not. The amend is in flight, accepted or timed out, and a venue read
+    // issued after the answer may show the order live. Its row is gone (the cancel-and-replace gap), still at the
+    // old terms, or at the new. A second opening send is then gated in cap mode and reserved. In every venue state
+    // that book allows, committed loss stays within the max loss.
     const RUNS = 6_000;
     const STOP = stopOrder(LONG, 59_000, 0, { id: 'stop' });
-    const stats = { admitted: 0, lowering: 0, adding: 0, gap: 0, filledOld: 0 };
+    const stats = { admitted: 0, lowering: 0, adding: 0, gap: 0, filledOld: 0, readAfterTimeout: 0 };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(700_000 + run);
       const pick = (n: number) => Math.floor(random() * n);
@@ -2719,6 +2720,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       const next = { price: 59_100 + pick(890), size: (1 + pick(40)) * 0.001 };
       const filled = random() < 0.5 ? pick(Math.round(old.size / 0.001)) * 0.001 : 0;
       const inStore = random() < 0.5;
+      // a read issued after the answer: the positions read after it, now in the store, hold the earlier fills
+      const readAfterAnswer = random() < 0.4;
       if (filled > 0) stats.filledOld++;
       const book = (orders: Order[], extraEntries: EnforcedRiskWorkingEntry[] = [], held = position) =>
         enforcedRiskBook({
@@ -2726,7 +2729,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           orders: [STOP, ...orders],
           extraEntries,
         });
-      const store = position + (inStore ? filled : 0);
+      const store = position + (inStore || readAfterAnswer ? filled : 0);
       const oldRow = limitEntry(LONG, old.price, old.size, {
         id: 'v1',
         clientOrderId: 'c1',
@@ -2755,6 +2758,14 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       const answer = pick(3);
       if (answer === 1) state = acknowledgeSend(state, 'a1', { readAfter: 3, accepted: true });
       if (answer === 2) state = acknowledgeSend(state, 'a1', { readAfter: 3 });
+      if (answer !== 0 && readAfterAnswer) {
+        state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+          issuedAt: 4,
+          orders: [{ id: 'v1', clientOrderId: 'c1', status: OrderStatus.Open, side: OrderSide.Buy }],
+          positions: { net: store },
+        });
+        if (answer === 2) stats.readAfterTimeout++;
+      }
       const shown = pick(3);
       const rows = shown === 0 ? [] : [shown === 1 ? oldRow : newRow];
       const outcome = enforceOpeningRisk(
@@ -2807,6 +2818,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
     expect(stats.adding).toBeGreaterThan(RUNS / 10);
     expect(stats.gap).toBeGreaterThan(RUNS / 20);
     expect(stats.filledOld).toBeGreaterThan(RUNS / 4);
+    expect(stats.readAfterTimeout).toBeGreaterThan(RUNS / 20);
   }, 120_000);
 
   it('CodeRabbit: a reservation of any positive size counts until its own evidence releases it', () => {
