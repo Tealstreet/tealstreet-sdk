@@ -79,13 +79,25 @@ export interface EnforcedRiskBook {
   readonly lotStep: number | undefined;
   readonly plannedStops?: { readonly long?: number; readonly short?: number };
   /**
-   * Per side, the farthest planned stop held since the side last had no working opening order, kept
-   * durable by the host beside the planned stop. A resting entry whose bracket is unknown (placed before a
-   * reload or on another device, its row carrying no `stopLoss`) is priced no nearer than this.
+   * Per side, the farthest bracket the side has held since it last had no working opening order: every
+   * planned stop and every bracket an opening send carried (`EnforcedRiskSend.bracketStop`), kept durable by
+   * the host beside the planned stop. Flat, a resting entry whose bracket is unknown (placed before a reload
+   * or on another device, its row carrying no `stopLoss`) is priced no nearer than this; with the side's
+   * value missing or unreadable, such an entry refuses every opening (`unknownBracket`).
    */
-  readonly farthestPlannedStops?: { readonly long?: number; readonly short?: number };
+  readonly farthestBrackets: { readonly long?: number; readonly short?: number };
+  /**
+   * The venue takes a reduce-only market order on this market. One-way closing credit is given only to what
+   * is sent reduce-only, so without it a plain closer gets none and is gated as an opening.
+   */
+  readonly reduceOnlyMarket: boolean;
   /** A working row's bracket when its row does not carry one (`withReservations` supplies its send's). */
   readonly bracketStopOf?: (order: Order) => number | undefined;
+  /**
+   * A working row whose lots may have filled unheard under worse terms than it shows: the walk prices the
+   * row at that fill (`withReservations` supplies its send's worst).
+   */
+  readonly worstFillOf?: (order: Order) => { readonly price: number; readonly marketFilled: boolean } | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
 }
 
@@ -100,7 +112,9 @@ export type EnforcedRiskRefusal =
   | 'positionsNotLoaded'
   | 'noPrice'
   /** A non-finite or negative taker fee or safety buffer: every loss would read low. */
-  | 'invalidFeeOrBuffer';
+  | 'invalidFeeOrBuffer'
+  /** Flat, a resting entry's bracket is unknown and `farthestBrackets` holds nothing readable for its side. */
+  | 'unknownBracket';
 
 /**
  * Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked.
@@ -203,18 +217,26 @@ export interface EnforcedRiskExposure {
   readonly unknown: boolean;
 }
 
+export interface EnforcedRiskClassifyOptions {
+  /** What orders already working on its side may close first (one-way); `Infinity` takes it all. */
+  readonly pendingCloses?: number;
+  /** The venue takes a reduce-only market order here: without it, a plain closer earns no credit. */
+  readonly reduceOnlyMarket?: boolean;
+}
+
 /**
  * Split an order into what it closes and what it opens (§5.4). Reduce-only orders and close
  * paths are all reducing and never sized. In one-way mode an opposite-side market order closes up to
- * the position less `pendingCloses` (what orders already working on its side may close first) and opens
- * the excess on the other side. One that rests (a limit or a trigger) earns no closing credit, as a resting
- * entry earns none: anything may close the position before it fills. In hedge mode the targeted leg decides.
+ * the position less `pendingCloses` and opens the excess on the other side, but only where the venue
+ * takes a reduce-only market order: the credited part is sent reduce-only, so nothing else closing the
+ * position first can make it open. One that rests (a limit or a trigger) earns no closing credit, as a
+ * resting entry earns none. In hedge mode the targeted leg decides.
  */
 export const classifyExposure = (
   candidate: EnforcedRiskCandidate,
   positions: readonly Position[],
   market: RiskCurrencyContext['market'],
-  pendingCloses = 0,
+  { pendingCloses = 0, reduceOnlyMarket = false }: EnforcedRiskClassifyOptions = {},
 ): EnforcedRiskExposure => {
   const total = sumSizes(candidate.legs);
   const openingSide = sideOfOrder(candidate.side);
@@ -235,19 +257,24 @@ export const classifyExposure = (
     opposite += nativeSize;
   }
   const atOnce = candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
-  if (!atOnce || opposite <= 0) return { reducingSize: 0, openingSize: total, openingSide, unknown: false };
-  if (!(Number.isFinite(pendingCloses) && pendingCloses >= 0)) {
-    return { reducingSize: 0, openingSize: total, openingSide, unknown: true };
+  if (!atOnce || !reduceOnlyMarket || opposite <= 0) {
+    return { reducingSize: 0, openingSize: total, openingSide, unknown: false };
   }
-  const reducingSize = Math.min(total, Math.max(0, opposite - pendingCloses));
-  return { reducingSize, openingSize: Math.max(0, total - reducingSize), openingSide, unknown: false };
+  // NaN is unreadable; Infinity is an unsized close in flight, which may take the whole position
+  if (!(pendingCloses >= 0)) return { reducingSize: 0, openingSize: total, openingSide, unknown: true };
+  const credit = Math.min(total, Math.max(0, opposite - pendingCloses));
+  // float noise in either part is no order: a 1e-17 opening would read as a flip
+  const noise = 1e-9 * total;
+  const reducingSize = credit <= noise ? 0 : total - credit <= noise ? total : credit;
+  return { reducingSize, openingSize: total - reducingSize, openingSide, unknown: false };
 };
 
 /**
  * One-way: what orders on `side` may close of the opposite position before a new one does, so none of it
  * is closing credit for that order: its plain working rows, every reservation on it (reduce-only closes in
  * flight included) and fills heard that the position does not hold yet (`withReservations` puts the last
- * two in `extraEntries`). A resting reduce-only row (a stop, a take profit) is not counted. NaN when unreadable.
+ * two in `extraEntries`). A resting reduce-only row (a stop, a take profit) is not counted. NaN when
+ * unreadable; Infinity while an unsized close is in flight.
  */
 const pendingCloseSize = (book: EnforcedRiskBook, side: OrderSide): number => {
   let total = 0;
@@ -257,8 +284,9 @@ const pendingCloseSize = (book: EnforcedRiskBook, side: OrderSide): number => {
     total += Number.isFinite(remaining) && remaining >= 0 ? remaining : NaN;
   }
   for (const entry of book.extraEntries ?? []) {
-    if (entry.side === side)
-      total += Number.isFinite(entry.nativeSize) && entry.nativeSize >= 0 ? entry.nativeSize : NaN;
+    if (entry.side !== side) continue;
+    const size = entry.nativeSize;
+    total += Number.isFinite(size) && size >= 0 ? size : entry.closeOnly && size === Infinity ? Infinity : NaN;
   }
   return total;
 };
@@ -281,11 +309,13 @@ interface TradeModel {
    */
   readonly entriesBeyondLastStop: number;
   readonly candidateBeyondLastStop: boolean;
-  /** A working entry or stop whose size or price cannot be read: the model is not an answer. */
-  readonly unknown?: 'unknownSize' | 'noPrice';
+  /** A working entry or stop whose size, price or bracket cannot be read: the model is not an answer. */
+  readonly unknown?: ModelUnknown;
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
 }
+
+type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket';
 
 interface ModelOptions {
   readonly candidateLegs?: readonly EnforcedRiskLeg[];
@@ -365,7 +395,7 @@ const modelTrade = (
 
   const lots: Lot[] = position.lots.map((lot) => ({ ...lot }));
   let committed = 0;
-  let unknown: TradeModel['unknown'];
+  let unknown: ModelUnknown | undefined;
   const walkItems: WalkItem[] = [];
   const addEntry = (leg: EnforcedRiskLeg, candidate: boolean) => {
     if (leg.nativeSize === 0) return;
@@ -405,11 +435,16 @@ const modelTrade = (
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
       const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
       const stop = validPrice(order.stopLoss) ? order.stopLoss : book.bracketStopOf?.(order);
+      const worst = book.worstFillOf?.(order);
       restingEntries.push({
-        price: validPrice(limit) ? limit : order.price,
+        ...(worst
+          ? { price: worst.price, marketFilled: worst.marketFilled }
+          : {
+              price: validPrice(limit) ? limit : order.price,
+              marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
+              ...(triggered ? { trigger: order.price } : {}),
+            }),
         nativeSize: book.nativeRemaining(order),
-        marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
-        ...(triggered ? { trigger: order.price } : {}),
         ...(validPrice(stop) ? { stop } : {}),
       });
       continue;
@@ -484,10 +519,10 @@ const modelTrade = (
 
   const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
   if (!hasVenueStop && flat && validPrice(planned) && onLossSide(planned)) {
-    // Flat, each entry was sent with the planned stop of its moment as its own sized bracket, and moving
-    // the planned stop moves none of them: each prices at the farther of its bracket and today's.
+    // Flat, each entry was sent with its own attached stop or, without one, the planned stop of its moment,
+    // and moving the planned stop moves none of them: each prices at the farther of its bracket and today's.
     const farther = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
-    const recorded = isLong ? book.farthestPlannedStops?.long : book.farthestPlannedStops?.short;
+    const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
     // an unknown bracket is no nearer than any planned stop or bracket this side is known to have held
     const farthestKnown = [recorded, ...restingEntries.map((leg) => leg.stop)].reduce<number>(
       (far, stop) => (validPrice(stop) ? farther(far, stop) : far),
@@ -515,7 +550,11 @@ const modelTrade = (
       priced.push({ stop, size, loss: loss(size, fillPrice, exit) + fee(size, fillPrice) + fee(size, exit) });
     };
     for (const leg of restingEntries) {
-      priceAlone(leg, false, farther(validPrice(leg.stop) ? leg.stop : farthestKnown, planned));
+      if (validPrice(leg.stop)) priceAlone(leg, false, farther(leg.stop, planned));
+      // without the host's record an unknown bracket has no floor: fail closed rather than price today's
+      else if (!validPrice(recorded)) {
+        if (leg.nativeSize !== 0) unknown ??= 'unknownBracket';
+      } else priceAlone(leg, false, farther(farthestKnown, planned));
     }
     for (const leg of ridingLegs) priceAlone(leg, true, planned);
     // nearest stop first, as the walk lists its slices
@@ -663,7 +702,26 @@ const refusal = (
  * size is solved from the forward function's linearity and then re-verified on the floored
  * size; the forward function, not the solve, is what admits.
  */
-export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
+export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision =>
+  decideWithBracket(book, candidate).decision;
+
+/** The decision, and the stop an admitted opening part was priced at: its attached stop, or flat the planned stop. */
+const decideWithBracket = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+): { readonly decision: EnforcedRiskDecision; readonly bracketStop?: number } => {
+  const decision = decideOpening(book, candidate);
+  if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
+  if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
+  const side = sideOfOrder(candidate.side);
+  const position = sidePosition(book, side);
+  if (book.policy.kind !== 'enforced' || position === null) return { decision };
+  const planned = side === PositionSide.Long ? book.plannedStops?.long : book.plannedStops?.short;
+  const model = modelTrade(book, side, book.policy, position);
+  return model.stopState === 'planned' && validPrice(planned) ? { decision, bracketStop: planned } : { decision };
+};
+
+const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (policy.kind === 'off') return { kind: 'allow', why: 'modeOff' };
   if (policy.kind === 'exempt') return { kind: 'allow', why: 'exempt' };
@@ -733,14 +791,15 @@ export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRi
   };
 };
 
-/** The gate's split: in one-way mode, closing credit already taken by earlier plain orders is not given twice. */
+/**
+ * The gate's split: in one-way mode, closing credit goes only to what the venue takes reduce-only, and
+ * credit already taken by orders working on the order's side is not given twice.
+ */
 const exposureOf = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate) =>
-  classifyExposure(
-    candidate,
-    book.positions,
-    book.ctx.market,
-    isHedged(book.positions) ? 0 : pendingCloseSize(book, candidate.side),
-  );
+  classifyExposure(candidate, book.positions, book.ctx.market, {
+    pendingCloses: isHedged(book.positions) ? 0 : pendingCloseSize(book, candidate.side),
+    reduceOnlyMarket: book.reduceOnlyMarket === true,
+  });
 
 const pickSizes = ({ reducingSize, openingSize }: EnforcedRiskExposure) => ({ reducingSize, openingSize });
 
@@ -784,20 +843,44 @@ const solveAvailableSize = (
 
 export type EnforcedRiskGateMode = 'cap' | 'refuse';
 
+/**
+ * One order the host sends for an admitted candidate. A multi-leg candidate scales each leg of a part by
+ * `nativeSize / sum of its legs`. Each part is reserved in the same synchronous step as the gate (§4.4).
+ */
+export interface EnforcedRiskSend {
+  readonly nativeSize: number;
+  /**
+   * Send it reduce-only (a close path stays a close path). True for a one-way closer's credited closing
+   * part: reduce-only, it cannot open if anything else closes the position first.
+   */
+  readonly reduceOnly: boolean;
+  /**
+   * How the host reserves it. `'send'`: `reserveSend`, for every governed opening part. `'close'`:
+   * `reserveSend` with `closeOnly: true`, for a one-way reduce-only part or close path that executes at once
+   * (no trigger, market or marketable), a credited closing part included. Absent: nothing (a resting
+   * reduce-only order, a hedge-mode order on the leg it closes, or a mode that does not govern the account).
+   */
+  readonly reserve?: 'send' | 'close';
+  /**
+   * The stop an opening part was priced at: the candidate's `attachedStop`, or flat the planned stop. The host
+   * sends it attached, reserves it as `bracketStop` and folds it into `farthestBrackets`.
+   */
+  readonly bracketStop?: number;
+}
+
 export type EnforcedRiskOutcome =
   | {
       readonly send: true;
+      /** Everything sent: the sum of `sends`. */
       readonly nativeSize: number;
       readonly capped: boolean;
       readonly decision: EnforcedRiskDecision;
       /**
-       * How the host reserves the sent size, in the same synchronous step (§4.4). `'send'`: `reserveSend`, for
-       * every governed send that is not reduce-only, a close path or a hedge-mode order on the leg it closes;
-       * a one-way closer's reducing part included, since until the position holds its fills later orders get
-       * no closing credit for it. `'close'`: `reserveSend` with `closeOnly: true`, for a one-way reduce-only
-       * order or close path that executes at once (no trigger, market or marketable). Absent: nothing.
+       * What the host sends, each its own order and reservation. A one-way flip is two: its credited closing
+       * part reduce-only, then its admitted opening part plain, gated as if from flat; either may execute
+       * first. A plain closer wholly within its credit is one reduce-only order.
        */
-      readonly reserve?: 'send' | 'close';
+      readonly sends: readonly EnforcedRiskSend[];
     }
   | {
       readonly send: false;
@@ -817,11 +900,14 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
   invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
+  unknownBracket: "A resting entry's stop loss is not known, so its risk cannot be measured.",
 };
+
+type ClosingDenied = 'taken' | 'resting' | 'noReduceOnly';
 
 const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
-  closingDenied: 'taken' | 'resting' | undefined,
+  closingDenied: ClosingDenied | undefined,
 ) => {
   const why =
     decision.kind === 'cap'
@@ -837,69 +923,115 @@ const openingRefusalMessage = (
   if (closingDenied === 'resting') {
     return `Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ${why} A reduce-only order goes through.`;
   }
+  if (closingDenied === 'noReduceOnly') {
+    return `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why} Closing the position goes through.`;
+  }
   return `Not sent. ${why}`;
 };
 
 /** Why a one-way order gets less closing credit than the position offers, for its message. */
-const closingDeniedOf = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, reducingSize: number) => {
+const closingDeniedOf = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  reducingSize: number,
+): ClosingDenied | undefined => {
   const asMarket = {
     ...candidate,
     legs: candidate.legs.map(({ trigger: _t, ...leg }) => ({ ...leg, marketFilled: true })),
   };
-  if (classifyExposure(asMarket, book.positions, book.ctx.market).reducingSize <= reducingSize) return undefined;
-  const atOnce = candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
-  return atOnce ? ('taken' as const) : ('resting' as const);
+  const offered = classifyExposure(asMarket, book.positions, book.ctx.market, { reduceOnlyMarket: true });
+  if (offered.reducingSize <= reducingSize) return undefined;
+  if (!candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined)) return 'resting';
+  return book.reduceOnlyMarket === true ? 'taken' : 'noReduceOnly';
 };
 
-/** How the host reserves a send the gate lets through: see `EnforcedRiskOutcome.reserve`. */
-const reservationOf = (
+/** A one-way reduce-only part or close path that executes at once takes closing credit until released. */
+const reducingReserve = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, credited: boolean) => {
+  if (isHedged(book.positions)) return {};
+  if (credited) return { reserve: 'close' as const };
+  // a resting reduce-only order executes only once price reaches it, like any stop or take profit
+  const reference = book.referencePrice;
+  const atOnce = (leg: EnforcedRiskLeg) =>
+    leg.trigger === undefined &&
+    (leg.marketFilled ||
+      !validPrice(reference) ||
+      (candidate.side === OrderSide.Buy ? leg.price >= reference : leg.price <= reference));
+  return candidate.legs.every(atOnce) ? { reserve: 'close' as const } : {};
+};
+
+/**
+ * The orders a governed admission sends: the reducing part (reduce-only, or the candidate as it is where
+ * it is already reducing), then the admitted opening part, plain, priced at `bracketStop`.
+ */
+const sendsOf = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   decision: EnforcedRiskDecision,
-): { readonly reserve?: 'send' | 'close' } => {
-  if (decision.kind === 'allow' && decision.why !== 'reducing') return {};
-  const hedged = isHedged(book.positions);
-  if (candidate.reduceOnly || candidate.closesPosition) {
-    // a resting reduce-only order executes only once price reaches it, like any stop or take profit
-    const reference = book.referencePrice;
-    const atOnce = (leg: EnforcedRiskLeg) =>
-      leg.trigger === undefined &&
-      (leg.marketFilled ||
-        !validPrice(reference) ||
-        (candidate.side === OrderSide.Buy ? leg.price >= reference : leg.price <= reference));
-    return !hedged && candidate.legs.every(atOnce) ? { reserve: 'close' } : {};
+  opening: number,
+  bracketStop: number | undefined,
+): EnforcedRiskSend[] => {
+  const total = sumSizes(candidate.legs);
+  if (decision.kind === 'allow' && decision.why !== 'reducing') {
+    return [{ nativeSize: total, reduceOnly: Boolean(candidate.reduceOnly || candidate.closesPosition) }];
   }
+  if (candidate.reduceOnly || candidate.closesPosition) {
+    return [{ nativeSize: total, reduceOnly: true, ...reducingReserve(book, candidate, false) }];
+  }
+  const hedged = isHedged(book.positions);
   const closesLeg = candidate.positionSide !== undefined && candidate.positionSide !== sideOfOrder(candidate.side);
-  return hedged && closesLeg ? {} : { reserve: 'send' };
+  // hedge mode: on the leg it closes it cannot open the other one, so it goes as it is
+  if (hedged && closesLeg) return [{ nativeSize: total, reduceOnly: false }];
+  const reducing = decision.kind === 'allow' ? total : decision.reducingSize;
+  return [
+    ...(reducing > 0 ? [{ nativeSize: reducing, reduceOnly: true, ...reducingReserve(book, candidate, true) }] : []),
+    ...(opening > 0
+      ? [
+          {
+            nativeSize: opening,
+            reduceOnly: false,
+            reserve: 'send' as const,
+            ...(validPrice(bracketStop) ? { bracketStop } : {}),
+          },
+        ]
+      : []),
+  ];
 };
 
 /**
  * What a primitive sends (§5.3). Routing (TEAL-462, TEAL-471): `cap` for UI clicks and hotkeys,
  * where a person pressed something; `refuse` for every programmatic source (custom scripts, custom
  * modules, CoreAdapter hotkey scripts, the Agent executor and the CLI), never a silent cap, since a
- * program that believes it sent more than it did is worse off than one refused. A capped one-way flip
- * whose opening part does not fit at all still sends its closing part, which always goes through (R3).
- * A refused flip sends nothing, and its message says a reduce-only close would go through. A plain
- * one-way order gets no closing credit that working orders on its side already take (`exposureOf`).
+ * program that believes it sent more than it did is worse off than one refused. A one-way closer's
+ * credited part goes reduce-only, so another close reaching the venue first can never make it open; a
+ * capped flip whose opening part does not fit at all still sends that part, which always goes through
+ * (R3). A refused flip sends nothing, and its message says a reduce-only close would go through.
  */
 export const enforceOpeningRisk = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode,
 ): EnforcedRiskOutcome => {
-  const decision = decideEnforcedRisk(book, candidate);
-  const reserve = reservationOf(book, candidate, decision);
-  if (decision.kind === 'allow' || decision.kind === 'fits') {
-    return { send: true, nativeSize: sumSizes(candidate.legs), capped: false, decision, ...reserve };
-  }
+  const { decision, bracketStop } = decideWithBracket(book, candidate);
+  const sent = (opening: number, capped: boolean): EnforcedRiskOutcome => {
+    const sends = sendsOf(book, candidate, decision, opening, bracketStop);
+    return {
+      send: true,
+      nativeSize: sends.reduce((total, part) => total + part.nativeSize, 0),
+      capped,
+      decision,
+      sends,
+    };
+  };
+  if (decision.kind === 'allow') return sent(0, false);
+  if (decision.kind === 'fits') return sent(decision.openingSize, false);
   const refused = () => ({
     send: false as const,
     decision,
     message: openingRefusalMessage(decision, closingDeniedOf(book, candidate, decision.reducingSize)),
   });
   if (mode === 'refuse') return refused();
-  const nativeSize = decision.reducingSize + (decision.kind === 'cap' ? decision.availableSize : 0);
-  return nativeSize > 0 ? { send: true, nativeSize, capped: true, decision, ...reserve } : refused();
+  const opening = decision.kind === 'cap' ? decision.availableSize : 0;
+  return decision.reducingSize + opening > 0 ? sent(opening, true) : refused();
 };
 
 export interface EnforcedRiskBudget {
@@ -1042,7 +1174,9 @@ export type EnforcedRiskStopEditRefusal =
   /** A larger stop that is neither reduce-only nor a close: its extra size could open a position. */
   | 'notReduceOnly'
   /** A smaller stop moved to the far side of the market: it fires at once, so what it leaves unstopped is not priced. */
-  | 'pastMarket';
+  | 'pastMarket'
+  /** Flat, a resting entry's bracket is unknown with no `farthestBrackets` for its side. */
+  | 'unknownBracket';
 
 /** A stop's size: native, or the whole position (a `close` or amount-0 stop). */
 export type EnforcedRiskStopSize = number | 'whole';
@@ -1115,7 +1249,7 @@ const stopEditDataGap = (
   side: PositionSide,
   policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
   edit: EnforcedRiskStopEdit,
-): { reason: 'noPrice' | 'unknownSize' | 'invalidFeeOrBuffer' } | { position: SidePosition; before: TradeModel } => {
+): { reason: 'noPrice' | 'invalidFeeOrBuffer' | ModelUnknown } | { position: SidePosition; before: TradeModel } => {
   if (!book.positionsLoaded) return { reason: 'unknownSize' };
   if (!validPrice(book.referencePrice) || !conversionReady(book.ctx)) return { reason: 'noPrice' };
   if (!costsReady(book.ctx, policy)) return { reason: 'invalidFeeOrBuffer' };

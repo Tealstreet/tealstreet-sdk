@@ -82,7 +82,8 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
-   * closing credit for what it may close.
+   * closing credit for what it may close. Unsized (`nativeSize` 0 or unreadable, a close with no quantity), it
+   * takes the whole position's credit until rule 1, 4 or 5 releases it.
    */
   readonly closeOnly?: true;
   /**
@@ -223,13 +224,17 @@ const worseFill = (
 ): ReservationPriorFill =>
   a ? { price: worsePrice(side, a.price, b.price), marketFilled: a.marketFilled || b.marketFilled } : b;
 
+/** `a` fills no worse than `b`: no worse a price, and buffered only if `b` is. */
+const noWorse = (side: OrderSide, a: ReservationPriorFill, b: ReservationPriorFill) =>
+  worsePrice(side, a.price, b.price) === b.price && (!a.marketFilled || b.marketFilled);
+
 /**
  * A layer's terms for lots it cannot attribute to its row: its own, unless lots filled under older terms
  * may be among them at a worse price. Then the worse price, as a filled lot, buffered if either was.
  */
 const pricedAt = (side: OrderSide, layer: ReservationTerms, prior: ReservationPriorFill | undefined) => {
   const own = fillOf(side, layer);
-  if (!prior || (worsePrice(side, prior.price, own.price) === own.price && (!prior.marketFilled || own.marketFilled))) {
+  if (!prior || noWorse(side, prior, own)) {
     return {
       price: layer.price,
       marketFilled: layer.marketFilled,
@@ -348,6 +353,8 @@ const releaseAbsorbed = (state: EnforcedRiskReservations): EnforcedRiskReservati
   const done = state.sends.filter(
     (r) =>
       ownFills(state, r.sendId).length === 0 &&
+      // an unsized close may still be closing: only rule 1, 4 or 5 releases it
+      r.nativeSize > 0 &&
       r.absorbedNative > 0 &&
       r.nativeSize - r.absorbedNative <= noise(r.nativeSize) &&
       !r.pendingAmends &&
@@ -371,15 +378,17 @@ export type NewReservation = Omit<
 
 /**
  * Admission: call in the same synchronous step as the `enforceOpeningRisk` that admitted the send,
- * with no await between, so a second send never reads the budget without it. One per scaled leg.
- * Only openings reserve: in hedge mode a send that closes its leg throws (`hedgeCloser`), whether or
- * not it is reduce-only, because its fills would move a leg the ledger reads as untouched.
+ * with no await between, so a second send never reads the budget without it. One per scaled leg and
+ * per part the outcome lists. Only openings reserve: in hedge mode an opening send that closes its leg
+ * throws (`hedgeCloser`), because its fills would move a leg the ledger reads as untouched. A `closeOnly`
+ * one never throws: it opens nothing, and a throw would block the close.
  */
 export const reserveSend = (state: EnforcedRiskReservations, send: NewReservation): EnforcedRiskReservations => {
   if (idTaken(state, send.sendId)) {
     throw new EnforcedRiskReservationError('alreadyReserved', `enforced risk: send ${send.sendId} is already reserved`);
   }
-  assertOpening(send.sendId, send.side, send.leg);
+  // a reduce-only close opens nothing, so whatever leg it names it never blocks the close (R3)
+  if (!send.closeOnly) assertOpening(send.sendId, send.side, send.leg);
   return {
     ...state,
     sends: [...state.sends, { ...send, venueOrderIds: send.venueOrderIds ?? [], absorbedNative: 0 }],
@@ -550,9 +559,8 @@ export const reserveAmend = (state: EnforcedRiskReservations, amend: Reservation
   if (held) {
     // since it was reserved, its order has filled at least what the row shows and what was heard
     const heard = held.absorbedNative + sumAbs(ownFills(state, held.sendId));
-    const shown = validSize(nativeFilled)
-      ? Math.max(0, nativeFilled - (held.filledBeforeReserved ?? 0))
-      : held.nativeSize;
+    // once confirmed, its size counts what the row showed filled before it was reserved
+    const shown = validSize(nativeFilled) ? Math.max(0, nativeFilled - unconfirmedFilled(held)) : held.nativeSize;
     const nativeSize = Math.max(heard, shown) + nativeRemaining;
     const pending = [
       ...(held.pendingAmends ?? []),
@@ -811,7 +819,8 @@ const LIVE_AT_VENUE = new Set<string>([
  * reduce-only or close order) is open on its side at all. A read issued no earlier than a journal's `baselineAt` resyncs it: fills heard before the read
  * are in its positions. A send released while its leg's journal cannot resync, and that may have
  * filled unheard, blinds it. It also confirms a resting reservation's earlier fills: they are in its
- * positions, so only fills heard since may be among them.
+ * positions, so only fills heard since may be among them. With no amend pending, it drops `priorFill`: lots
+ * filled under terms the order no longer holds executed before the answer, so its positions hold them.
  */
 export const applyVenueRead = (
   state: EnforcedRiskReservations,
@@ -862,17 +871,19 @@ export const applyVenueRead = (
       return size === undefined ? r : { ...r, absorbedNative: r.absorbedNative + size };
     }),
   };
+  const answered = (r: EnforcedRiskReservation) =>
+    ours(r) && r.readAfter !== undefined && read.issuedAt >= r.readAfter && knownPosition(read.positions[r.leg]);
   // confirmed only where the leg's next move is read from these positions: a resynced or absent journal
-  const sends = credited.sends.map((r) =>
-    ours(r) &&
-    r.filledUnconfirmed &&
-    r.readAfter !== undefined &&
-    read.issuedAt >= r.readAfter &&
-    knownPosition(read.positions[r.leg]) &&
-    (resynced.has(r.leg) || !journals.some(onLeg(r)))
-      ? confirmFilled(credited, r)
-      : r,
-  );
+  const sends = credited.sends.map((r) => {
+    const confirmed =
+      r.filledUnconfirmed && answered(r) && (resynced.has(r.leg) || !journals.some(onLeg(r)))
+        ? confirmFilled(credited, r)
+        : r;
+    // lots filled under terms its order held before an answered amend are in these positions now
+    if (!confirmed.priorFill || confirmed.pendingAmends || !answered(confirmed)) return confirmed;
+    const { priorFill: _p, ...rest } = confirmed;
+    return rest;
+  });
   let result: EnforcedRiskReservations = { sends, journals };
   // with no journal on the leg the next one starts from the store, which holds this read's positions
   for (const r of sends) {
@@ -907,8 +918,20 @@ const showsTerms = (terms: ReservationTerms, order: Order) => {
   );
 };
 
-/** A row covers terms it shows: an unamended send's whatever the row's terms, an amend's once it carries them. */
-const covers = (terms: ReservationTerms, order: Order) => !terms.amended || showsTerms(terms, order);
+/**
+ * A row covers terms it shows. With no amend pending, an unamended send's are covered whatever the row's
+ * terms. While one is pending every layer needs its own terms shown: a row at the amend's terms (an
+ * optimistic `Updating` one included) proves nothing about the old terms the venue may still hold.
+ */
+const covers = (terms: ReservationTerms, order: Order, amending: boolean) =>
+  (!terms.amended && !amending) || showsTerms(terms, order);
+
+/** Where a row's own terms fill: its limit, or a market or trigger row at its price, buffered. */
+const rowFillOf = (order: Order): ReservationPriorFill => {
+  if (order.type === OrderType.Limit) return { price: order.price, marketFilled: false };
+  const limit = order.type === OrderType.Market ? undefined : order.extra?.conditionalOrderPrice;
+  return validPrice(limit) ? { price: limit, marketFilled: false } : { price: order.price, marketFilled: true };
+};
 
 /**
  * The book the gate reads. Each held send counts once beside its own live row, and a row deduplicates
@@ -941,6 +964,7 @@ export const withReservations = (
   );
   if (held.length === 0 && unowned.length === 0) return book;
   const brackets = new Map<Order, number>();
+  const worstFills = new Map<Order, ReservationPriorFill>();
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
   const entries: EnforcedRiskWorkingEntry[] = [];
@@ -952,6 +976,12 @@ export const withReservations = (
       ...(r.closeOnly ? { closeOnly: true as const } : {}),
     };
     if (row && bracket.stop !== undefined) brackets.set(row, bracket.stop);
+    if (row) {
+      // a stale row's remaining may hold lots filled unheard under worse terms: priced there until a read
+      const own = rowFillOf(row);
+      const worst = worstFillOf(r);
+      if (worst && !noWorse(r.side, worst, own)) worstFills.set(row, worseFill(r.side, worst, own));
+    }
     const rowRemaining = row ? book.nativeRemaining(row) : 0;
     const entry = (book.extraEntries ?? []).find(
       (e) => !usedEntries.has(e) && e.side === r.side && e.id !== undefined && r.clientIds.includes(e.id),
@@ -968,10 +998,17 @@ export const withReservations = (
         ...bracket,
       });
     }
+    // an unsized close may take the whole position: it consumes every closing credit on its side
+    if (r.closeOnly && !(Number.isFinite(r.nativeSize) && r.nativeSize > 0)) {
+      entries.push({ side: r.side, price: r.price, nativeSize: Infinity, marketFilled: true, closeOnly: true });
+      continue;
+    }
     const filled = r.absorbedNative + sumAbs(fills) - unconfirmedFilled(r);
     let prior = r.priorFill;
     for (const layer of layersOf(r)) {
-      const covered = entryRemaining + (row && covers(layer, row) && validSize(rowRemaining) ? rowRemaining : 0);
+      const covered =
+        entryRemaining +
+        (row && covers(layer, row, r.pendingAmends !== undefined) && validSize(rowRemaining) ? rowRemaining : 0);
       const pending = layer.nativeSize - filled - covered;
       if (pending > noise(layer.nativeSize)) {
         entries.push({ side: r.side, nativeSize: pending, ...pricedAt(r.side, layer, prior), ...bracket });
@@ -983,9 +1020,11 @@ export const withReservations = (
     entries.push({ side: fill.side, price: fill.price, nativeSize: Math.abs(fill.signedNative), marketFilled: true });
   }
   const hostBracket = book.bracketStopOf;
+  const hostWorst = book.worstFillOf;
   return {
     ...book,
     extraEntries: [...(book.extraEntries ?? []), ...entries],
     ...(brackets.size > 0 ? { bracketStopOf: (order: Order) => brackets.get(order) ?? hostBracket?.(order) } : {}),
+    ...(worstFills.size > 0 ? { worstFillOf: (order: Order) => worstFills.get(order) ?? hostWorst?.(order) } : {}),
   };
 };
