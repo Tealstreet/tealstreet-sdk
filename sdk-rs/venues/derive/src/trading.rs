@@ -772,9 +772,9 @@ impl Derive {
             },
             Effect::Amend(old) => match serde_json::from_str::<ReplaceResult>(result) {
                 Ok(replaced) => {
-                    cx.store.remove_orders(&[old.as_str()]);
                     match (replaced.order, replaced.create_order_error) {
                         (Some(placed), _) => {
+                            cx.store.remove_orders(&[old.as_str()]);
                             let id = placed.order_id.clone();
                             if let Some(order) = self.order_row(cx, &placed) {
                                 match order.status {
@@ -786,6 +786,7 @@ impl Derive {
                         }
                         (None, Some(refused)) => {
                             // The old order is gone; the command must not read as untouched.
+                            cx.store.remove_orders(&[old.as_str()]);
                             partial = Some(VenueError::new(format!(
                                 "Derive cancelled order {old} but refused its replacement ({}): {}",
                                 refused.code, refused.message
@@ -793,6 +794,7 @@ impl Derive {
                             vec![]
                         }
                         (None, None) => {
+                            // Unknown: the old row stays until a snapshot settles it.
                             let error = unknown("Derive replace reply has no new order");
                             let _ = cx.http_write_unproven(&request.context, &error.message);
                             self.request_snapshot(cx);
