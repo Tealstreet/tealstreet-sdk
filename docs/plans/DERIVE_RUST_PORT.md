@@ -231,6 +231,15 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
 - **Not yet:** conditional limit orders, attached TP/SL, leverage, margin type and
   position mode. These are refused as unsupported.
 
+## Beta admission (PR 7)
+
+Derive joins the Rust beta roster (`BETA_VENUES`, `beta-venues.mjs`), and its
+WASM family joins the generated beta loader. The construction rule sets
+`betaAdmitted: true`. Only local session-key accounts are admitted: remote and
+payload signing stay disabled until hosted signing (PR 8), so beta admission
+refuses an account configured with a signing callback. Production availability
+remains a separate gate, in NX's exchange metadata.
+
 ## Attribution
 
 The `referral_code` on every order-writing call is the single crate constant

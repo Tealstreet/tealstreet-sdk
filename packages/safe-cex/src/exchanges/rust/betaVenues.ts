@@ -41,6 +41,8 @@ export const BETA_VENUES = Object.freeze([
   'apexomni',
   'blofin',
   'cryptocom',
+  // Derive perps join the beta build (TEAL-229); production availability is its own gate.
+  'derive',
   'asterdex',
   'mexc',
   'woo',

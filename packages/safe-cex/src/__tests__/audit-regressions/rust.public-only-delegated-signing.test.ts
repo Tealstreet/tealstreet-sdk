@@ -412,8 +412,8 @@ it('enumerates every declared venue outside the beta roster', () => {
   // restored by #3502; #3317 dropped a live venue without a product decision.
   expect(venues).toContain('bitrue');
   // restored by #3502; #3317 dropped a live venue without a product decision.
-  // derive: outside beta until its admission (TEAL-229).
-  expect(outsideBeta.sort()).toEqual(['bingxspot', 'derive', 'polymarket', 'txflow', 'weex']);
+  // derive left this list when it joined the beta roster (TEAL-229).
+  expect(outsideBeta.sort()).toEqual(['bingxspot', 'polymarket', 'txflow', 'weex']);
   expect(rules.venues.hyperliquidspot).toMatchObject({ canSign: [['secret', 'remoteSigner']] });
   expect(rules.venues.hyperliquidspot).not.toHaveProperty('privateEligible');
 });
@@ -680,7 +680,8 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('asterdex');
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
-    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // derive: remote signing is not enabled until its hosted signing lands (TEAL-229).
+    ['derive', 'kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
   );
 });
 
