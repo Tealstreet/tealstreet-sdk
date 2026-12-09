@@ -65,10 +65,14 @@ const decimalsOf = (step: number) => {
   if (exponent) return Number(exponent[1]);
   return text.includes('.') ? text.split('.')[1].length : 0;
 };
-/** A plain decimal with at most twelve fractional digits, as Derive signs it. */
+/** A plain decimal with at most twelve fractional digits, as Derive signs it. Rounded
+ * to twelve digits, then printed shortest, as the Rust venue does: toFixed(12) alone
+ * prints binary noise past about 8192 (90000.1 as 90000.100000000006). */
 const decimal = (value: number) => {
-  if (!Number.isFinite(value) || value <= 0) throw new Error('Invalid Derive order number');
-  return value.toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
+  const rounded = Number.isFinite(value) ? Number(value.toFixed(12)) : 0;
+  if (!(rounded > 0)) throw new Error('Invalid Derive order number');
+  const text = String(rounded);
+  return text.includes('e') ? rounded.toFixed(12).replace(/0+$/, '') : text;
 };
 const floorTo = (value: number, step: number) => Number(adjust(Math.floor(value / step + 1e-9) * step, step));
 const ceilTo = (value: number, step: number) => Number(adjust(Math.ceil(value / step - 1e-9) * step, step));
@@ -148,7 +152,7 @@ export class DeriveTrading {
       orderType = 'limit';
     }
     const immediate = orderType === 'market' || tif === 'ioc' || tif === 'fok';
-    const reduceOnly = opts.reduceOnly === true;
+    const reduceOnly = opts.reduceOnly === true || opts.close === true;
     if (reduceOnly && !immediate) throw new Error('Derive accepts reduce-only only on market, IOC and FOK orders');
     checked(opts.amount, market.precision.amount);
     if (

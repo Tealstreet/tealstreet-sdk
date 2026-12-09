@@ -950,13 +950,18 @@ fn ceil_to(value: f64, step: f64) -> f64 {
 }
 
 /// A plain decimal with at most twelve fractional digits, as Derive signs it.
+/// Rounded to twelve digits first, then printed shortest: `{:.12}` alone prints
+/// binary noise past about 8192 (90000.1 as 90000.100000000006, off the tick).
 fn decimal(value: f64) -> Result<String, String> {
-    if !value.is_finite() || value <= 0. {
+    let rounded = if value.is_finite() {
+        format!("{value:.12}").parse::<f64>().unwrap_or(0.)
+    } else {
+        0.
+    };
+    if rounded <= 0. {
         return Err("Invalid Derive order number".into());
     }
-    let text = format!("{value:.12}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    crate::sign::E18::parse(text)
+    crate::sign::E18::parse(&rounded.to_string())
         .map(|word| word.wire())
         .map_err(|_| "Derive order number exceeds supported precision".into())
 }
@@ -1003,7 +1008,11 @@ mod tests {
     fn decimals_are_plain_and_bounded() {
         assert_eq!(decimal(0.1 + 0.2).unwrap(), "0.3");
         assert_eq!(decimal(90_000.).unwrap(), "90000");
+        assert_eq!(decimal(90_000.1).unwrap(), "90000.1");
+        assert_eq!(decimal(103_456.7).unwrap(), "103456.7");
+        assert_eq!(decimal(0.000_000_000_001).unwrap(), "0.000000000001");
         assert!(decimal(0.).is_err());
+        assert!(decimal(1e-13).is_err());
     }
 
     #[test]
