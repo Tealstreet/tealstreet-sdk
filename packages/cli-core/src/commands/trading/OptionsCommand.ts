@@ -132,6 +132,9 @@ export class OptionsCommand extends BaseCommand {
 
   private async showChain(ctx: CommandContext, account: string): Promise<CommandResult> {
     const exchange = ctx.exchange!;
+    // parseArgs reads a flag with no value as `true`; a filter the user typed must not vanish.
+    const bare = ['chain', 'expiry', 'right', 'min', 'max'].find((flag) => ctx.args[flag] === true);
+    if (bare) return this.error(`--${bare} needs a value`);
     const underlying = this.getArg(ctx, 2)?.toUpperCase();
     if (!underlying) return this.error('Usage: options chain <underlying> [--chain id] [--expiry YYYY-MM-DD]');
     const chain = this.getOption(ctx, 'chain');

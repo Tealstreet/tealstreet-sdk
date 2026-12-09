@@ -154,4 +154,11 @@ describe('options', () => {
     const { result } = await run('options strikes', exchange());
     expect(result.error).toMatch(/^Usage:/);
   });
+
+  it('refuses a filter flag with no value rather than dropping it', async () => {
+    const venue = exchange();
+    const { result } = await run('options chain BTC --right', venue);
+    expect(result.error).toBe('--right needs a value');
+    expect(venue.fetchOptionChain).not.toHaveBeenCalled();
+  });
 });
