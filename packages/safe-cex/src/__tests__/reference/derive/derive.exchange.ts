@@ -69,7 +69,7 @@ export class DeriveExchange extends BaseExchange {
     this.publicWebsocket = this.socket;
     this.privateSocket = new DerivePrivateWebSocket(this);
     this.privateXhr = createPrivateAPI(opts, this);
-    const subaccountId = (opts as { deriveSubaccountId?: number }).deriveSubaccountId;
+    const subaccountId = opts.subaccount?.trim() ? Number(opts.subaccount) : undefined;
     this.account = new DeriveAccount({
       store,
       xhr: this.privateXhr,

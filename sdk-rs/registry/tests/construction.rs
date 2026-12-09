@@ -942,11 +942,15 @@ fn derive_private_requires_wallet_and_session_key() {
         rejected("derive", r#"{"publicDataOnly":false}"#),
         "Derive requires the owner wallet address"
     );
+    assert_eq!(
+        rejected("derive", r#"{"publicDataOnly":true,"subaccount":"main"}"#),
+        "Derive subaccount must be its numeric ID"
+    );
     let options: EngineOptions = serde_json::from_value(serde_json::json!({
-        "applicationId": WALLET, "secret": "secret", "deriveSubaccountId": 9, "publicMode": {}
+        "applicationId": WALLET, "secret": "secret", "subaccount": "9", "publicMode": {}
     }))
     .unwrap();
-    assert_eq!(options.derive_subaccount_id, Some(9));
+    assert_eq!(options.subaccount.as_deref(), Some("9"));
     let mode = options.construction("derive");
     assert_eq!(mode.can_sign, Some(true));
     // The wallet is the Application ID; `key` is the session key's address, kept

@@ -152,8 +152,9 @@ Credentials follow the NX wallet-venue form, as Hyperliquid's do:
 - `key` is the session key's address. Startup checks it against the signing key.
 - `secret` is the session key, the only custody.
 
-Local signer setup takes `secret` and leaves `key` alone. `deriveSubaccountId` picks
-a subaccount.
+Local signer setup takes `secret` and leaves `key` alone. The account form's generic
+`subaccount` field, the numeric subaccount ID, picks a subaccount; a non-numeric value
+fails construction.
 
 - **Login.** Every private REST call carries `X-DeriveWallet`, `X-DeriveTimestamp`
   and `X-DeriveSignature` (EIP-191 over the millisecond stamp), signed fresh at
