@@ -2604,10 +2604,10 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // the close's own evidence releases it, and the frame then credits the sell
       state = acknowledgeSend(state, 'z1', { venueOrderIds: ['vz'], readAfter: 4 });
       expect(applyVenueRead(state, ACCOUNT, SYMBOL, read(5, -0.04))).toEqual(NO_RESERVATIONS);
-      // a Clear of the close blinds the leg instead, so nothing absorbs until a read issued after it
+      // a Clear of the close blinds the leg instead: the frame holding only the close still credits nothing
       const cleared = clearReservation(state, 'z1', 6);
       expect(held(cleared)).toEqual(['c1']);
-      expect(absorbFills(cleared, ACCOUNT, SYMBOL, { net: -0.04 })).toBe(cleared);
+      expect(absorbFills(cleared, ACCOUNT, SYMBOL, { net: 0 })).toBe(cleared);
       expect(applyVenueRead(cleared, ACCOUNT, SYMBOL, read(6, -0.04))).toEqual(NO_RESERVATIONS);
     });
 
