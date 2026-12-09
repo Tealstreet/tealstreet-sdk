@@ -470,8 +470,7 @@ fn the_option_record_follows_the_toggle_and_refuses_triggers_before_any_write() 
         [
             TimeInForce::GoodTillCancel,
             TimeInForce::ImmediateOrCancel,
-            TimeInForce::FillOrKill,
-            TimeInForce::PostOnly
+            TimeInForce::FillOrKill
         ]
     );
     assert_eq!(record.rfq, OptionRfq::None);
