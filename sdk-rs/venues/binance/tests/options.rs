@@ -546,6 +546,30 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
     assert!(h.sockets.is_empty());
 }
 #[test]
+fn an_unqualified_option_chain_query_before_the_catalogue_loads_is_refused_before_sending() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Options,
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.requests.clear();
+    h.event(Event::Command(Command::FetchOptionChain {
+        command: 105,
+        query: safe_cex_engine::model::OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    }));
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 105).unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(!h.has_request("/eapi/v1/ticker"), "nothing is sent");
+}
+#[test]
 fn option_chains_list_each_chain_with_its_expiries_without_io() {
     let mut h = started(false);
     h.event(Event::Command(Command::FetchOptionChains { command: 104 }));

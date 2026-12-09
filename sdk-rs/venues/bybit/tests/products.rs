@@ -1508,6 +1508,70 @@ fn an_option_chain_query_naming_no_chain_of_several_is_refused_before_sending() 
     assert_eq!(rows[0]["market"]["option"]["settleAsset"], "USDC");
 }
 
+/// An unqualified query resolves to the underlying's sole chain at admission, so a
+/// chain a refresh lists while the read is in flight cannot widen its answer.
+#[test]
+fn an_option_chain_query_keeps_its_admitted_chain_across_a_refresh() {
+    let usdc = r#"{"symbol":"BTC-25DEC26-100000-C","status":"Trading","baseCoin":"BTC","quoteCoin":"USDC","settleCoin":"USDC","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}}"#;
+    let mut h = ready(false);
+    h.command(Command::FetchOptionChain {
+        command: 63,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let chain = h.take("/v5/market/tickers");
+    h.command(Command::Venue {
+        command: 64,
+        action: safe_cex_engine::VenueAction::RefreshMarkets,
+    });
+    for category in ["linear", "inverse"] {
+        respond(
+            &mut h,
+            "instruments-info",
+            category,
+            Some("status=PreLaunch"),
+            EMPTY,
+        );
+    }
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        support::INSTRUMENTS,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "inverse",
+        None,
+        &inverse_instruments().replace(r#""category":"linear""#, r#""category":"inverse""#),
+    );
+    let catalogue = OPTIONS.replacen(r#""list":["#, &format!(r#""list":[{usdc},"#), 1);
+    respond(&mut h, "instruments-info", "option", None, &catalogue);
+    assert!(h.result(64).unwrap().is_ok());
+    let usdc_quote = QUOTE
+        .replace("BTC-25DEC26-100000-C-USDT", "BTC-25DEC26-100000-C")
+        .replace(r#"{"retCode":0,"retMsg":"OK","result":{"list":["#, "")
+        .replace("]}}", "");
+    let quotes = QUOTE.replacen(r#""list":["#, &format!(r#""list":[{usdc_quote},"#), 1);
+    h.reply(chain.id, 200, &quotes);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(63).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["market"]["option"]["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["BTCUSDT"]
+    );
+}
+
 /// Q2: option chains are answered from the catalogue only under the
 /// command's own admitted authority.
 #[test]

@@ -123,7 +123,7 @@ impl BinanceFutures {
                     }
                 }
             }
-            Command::FetchOptionChain { query, .. } => {
+            Command::FetchOptionChain { mut query, .. } => {
                 let Ok(root) = Self::read_context(cx, None) else {
                     return Ok(());
                 };
@@ -137,10 +137,9 @@ impl BinanceFutures {
                     let _ = cx.fail_context(&root, error("Invalid option chain query"));
                     return Ok(());
                 }
-                if let Some(refusal) = option_chains::ambiguous_chain(
-                    cx.store.derivative_products().unwrap_or_default(),
-                    &query,
-                ) {
+                if let Err(refusal) =
+                    option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
+                {
                     let _ = cx.fail_context(&root, refusal);
                     return Ok(());
                 }

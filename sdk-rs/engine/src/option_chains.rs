@@ -98,31 +98,39 @@ pub fn option_chains(products: &[DerivativeProduct]) -> Vec<OptionChainSummary> 
     chains
 }
 
-/// The refusal for a query that does not say which of an underlying's chains it means.
-/// Venues call this before sending anything.
-pub fn ambiguous_chain(
-    products: &[DerivativeProduct],
-    query: &OptionChainQuery,
-) -> Option<VenueError> {
+/// Names the underlying's sole listed chain on a query that names none, so a chain
+/// listed while the read is in flight cannot widen it. Refuses, before anything is
+/// sent, a query whose underlying lists no chain yet or several.
+pub fn resolve_chain(
+    products: Option<&[DerivativeProduct]>,
+    query: &mut OptionChainQuery,
+) -> Result<(), VenueError> {
     if query.chain.is_some() {
-        return None;
+        return Ok(());
     }
     let mut chains: Vec<&str> = products
+        .unwrap_or_default()
         .iter()
         .filter(|product| is_option(product) && product.underlying == query.underlying)
         .filter_map(|product| product.chain.as_deref())
         .collect();
     chains.sort_unstable();
     chains.dedup();
-    (chains.len() > 1).then(|| {
-        VenueError::new(format!(
+    let message = match chains.as_slice() {
+        [chain] => {
+            query.chain = Some((*chain).into());
+            return Ok(());
+        }
+        [] => format!("{} lists no option chain yet", query.underlying),
+        _ => format!(
             "{} has more than one option chain ({}); name one with `chain`",
             query.underlying,
             chains.join(", ")
-        ))
+        ),
+    };
+    Err(VenueError::new(message)
         .kind(ErrorKind::InvalidInput)
-        .outcome(Outcome::NotSent)
-    })
+        .outcome(Outcome::NotSent))
 }
 
 /// Whether an option product answers the query. A named chain must match exactly.
@@ -205,14 +213,21 @@ mod tests {
     }
 
     #[test]
-    fn a_query_must_name_one_of_several_chains() {
+    fn a_query_resolves_to_the_sole_chain_or_is_refused() {
+        let resolved = |products: Option<&[DerivativeProduct]>, json: &str| {
+            let mut query = query(json);
+            resolve_chain(products, &mut query).map(|()| query.chain)
+        };
         let single = [option(0, ProductKind::Call, "BTCUSDT", "USDT", 1.)];
-        assert!(ambiguous_chain(&single, &query(r#"{"underlying":"BTC"}"#)).is_none());
+        assert_eq!(
+            resolved(Some(&single), r#"{"underlying":"BTC"}"#).unwrap(),
+            Some("BTCUSDT".into())
+        );
         let double = [
             option(0, ProductKind::Call, "BTCUSDT", "USDT", 1.),
             option(1, ProductKind::Put, "BTCUSDC", "USDC", 1.),
         ];
-        let refusal = ambiguous_chain(&double, &query(r#"{"underlying":"BTC"}"#)).unwrap();
+        let refusal = resolved(Some(&double), r#"{"underlying":"BTC"}"#).unwrap_err();
         assert_eq!(refusal.kind, Some(ErrorKind::InvalidInput));
         assert_eq!(refusal.outcome, Some(Outcome::NotSent));
         assert!(
@@ -220,10 +235,18 @@ mod tests {
             "{}",
             refusal.message
         );
-        assert!(
-            ambiguous_chain(&double, &query(r#"{"underlying":"BTC","chain":"BTCUSDC"}"#)).is_none()
+        assert_eq!(
+            resolved(Some(&double), r#"{"underlying":"BTC","chain":"BTCUSDC"}"#).unwrap(),
+            Some("BTCUSDC".into())
         );
-        assert!(ambiguous_chain(&double, &query(r#"{"underlying":"ETH"}"#)).is_none());
+        for unlisted in [
+            resolved(Some(&double), r#"{"underlying":"ETH"}"#),
+            resolved(None, r#"{"underlying":"BTC"}"#),
+        ] {
+            let refusal = unlisted.unwrap_err();
+            assert_eq!(refusal.kind, Some(ErrorKind::InvalidInput));
+            assert_eq!(refusal.outcome, Some(Outcome::NotSent));
+        }
     }
 
     #[test]

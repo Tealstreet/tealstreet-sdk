@@ -25,8 +25,11 @@ It answers from the catalogue with no I/O: one `OptionChainSummary`
 per chain, ordered by underlying then chain. The capability key is `optionChains`.
 The engine command is `fetchOptionChains`; `fetchOptionExpiries` no longer decodes.
 
-**`OptionChainQuery.chain`** names one chain. A query that names none when its
-underlying lists more than one is refused `invalidInput`/`notSent` before any request.
+**`OptionChainQuery.chain`** names one chain. A query that names none takes its
+underlying's sole listed chain at admission, so a chain listed while the read is in
+flight cannot widen the answer. It is refused `invalidInput`/`notSent` before any
+request when the underlying lists more than one chain, or none yet (including before
+the catalogue loads).
 
 **Frame:** `DERIVATIVE_PRODUCTS` (section 17) appends f64 `settlementPrice[n]` and
 string refs `(chain, index)[n]`. Older readers ignore them. A frame from an older

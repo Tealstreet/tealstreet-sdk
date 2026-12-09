@@ -229,7 +229,11 @@ impl BybitLinear {
         false
     }
 
-    pub(crate) fn fetch_option_chain(&mut self, cx: &mut Cx<'_, Pending>, query: OptionChainQuery) {
+    pub(crate) fn fetch_option_chain(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut query: OptionChainQuery,
+    ) {
         // The engine owns an initial admission refusal.
         let Ok(context) = cx.admit_http_command(read_policy()) else {
             return;
@@ -248,10 +252,9 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, refusal);
             return;
         }
-        if let Some(refusal) = option_chains::ambiguous_chain(
-            cx.store.derivative_products().unwrap_or_default(),
-            &query,
-        ) {
+        if let Err(refusal) =
+            option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
+        {
             let _ = cx.fail_context(&context, refusal);
             return;
         }
