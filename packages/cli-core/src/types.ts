@@ -43,9 +43,9 @@ export interface WebSocketLike {
 
 /**
  * Minimal exchange interface - used to allow both web and standalone exchanges
- * to work with the same code. This is a subset of BaseExchange.
+ * to work with the same code. This is a subset of BaseExchange. The option
+ * reads are optional: a venue without options keeps the base fallback, which rejects.
  */
-/** The option reads are optional: a venue without options keeps the base fallback, which rejects. */
 export interface ExchangeLike extends OptionReadExchange {
   name: string;
   /** Synchronize native private state before making a store-based decision. */

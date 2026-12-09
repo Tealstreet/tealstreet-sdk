@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { OrderType } from '@tealstreet/safe-cex/src/types';
 
 import type { CommandContext } from '../Command';
+import { executeCommand } from '../CommandExecutor';
 import { parseArgs } from '../parseArgs';
-import type { ExchangeLike } from '../../types';
+import type { CLIPlatformAdapter, ExchangeLike } from '../../types';
 import { BuyCommand } from './BuyCommand';
 import { SellCommand } from './SellCommand';
 
@@ -87,5 +88,38 @@ describe('--iv on order commands', () => {
       /applies only to option markets/,
     );
     expect(venue.placeOrder).not.toHaveBeenCalled();
+  });
+
+  /** The executor refuses dash tokens on order commands before dispatch; `--iv` is the one buy/sell flag it lets through. */
+  describe('through executeCommand', () => {
+    const exec = async (line: string) => {
+      const venue = exchange();
+      const adapter = new Proxy(
+        {},
+        { get: (_, key) => (key === 'listAccounts' || key === 'getActiveAccounts' ? () => [] : () => undefined) },
+      ) as unknown as CLIPlatformAdapter;
+      const result = await executeCommand(line, OPTION, 'bybit-main', venue, adapter);
+      return { result, venue };
+    };
+
+    it.each([
+      `buy ${OPTION} $120 at 1200 --iv 0.62`,
+      `b ${OPTION} $120 at 1200 --iv=0.62`,
+      `sell ${OPTION} $120 at 1200 --iv 62%`,
+    ])('places %s with impliedVolatility', async (line) => {
+      const { venue } = await exec(line);
+      expect(venue.placeOrder).toHaveBeenCalledWith(expect.objectContaining({ impliedVolatility: 0.62 }));
+    });
+
+    it.each([
+      [`buy ${OPTION} $120 at 1200 --iv -1`, '--iv'],
+      [`buy ${OPTION} $120 at 1200 --iv`, '--iv'],
+      [`buy ${OPTION} $120 at 1200 --iv=`, '--iv='],
+      [`close --iv 0.5 ${OPTION}`, '--iv'],
+    ])('still refuses %s', async (line, token) => {
+      const { result, venue } = await exec(line);
+      expect((result as { error?: string }).error).toContain(`refusing "${token}"`);
+      expect(venue.placeOrder).not.toHaveBeenCalled();
+    });
   });
 });
