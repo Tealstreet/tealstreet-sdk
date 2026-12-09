@@ -1,23 +1,39 @@
 import type { AxiosInstance } from 'axios';
-import type { Candle, ExchangeName, ExchangeOptions, OHLCVOptions, OrderBook } from '../../../types';
+import type {
+  Candle,
+  ExchangeName,
+  ExchangeOptions,
+  OHLCVOptions,
+  Order,
+  OrderBook,
+  PlaceOrderOpts,
+} from '../../../types';
 
 import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { DeriveAccount } from './derive.account';
 import { createPrivateAPI, createPublicAPI, deriveCall } from './derive.api';
-import { emptyDeriveTicker, mapDeriveCandle, mapDeriveMarket, mapDeriveTicker } from './derive.public';
+import {
+  deriveNumber,
+  emptyDeriveTicker,
+  mapDeriveCandle,
+  mapDeriveMarket,
+  mapDeriveTicker,
+} from './derive.public';
+import { DeriveTrading } from './derive.trading';
 import {
   DERIVE_CANDLE_PERIODS,
   DERIVE_CANDLE_POLL_MS,
   DeriveCandle,
+  DeriveInstrument,
   DeriveInstrumentPage,
   DeriveSlimTicker,
 } from './derive.types';
 import { DerivePrivateWebSocket } from './derive.ws-private';
 import { DeriveWebSocket } from './derive.ws-public';
 
-const TRADING_UNAVAILABLE = 'Derive trading is not available yet';
+const UNSUPPORTED = 'Derive does not support this operation yet';
 
 type CandlePoll = { listeners: Set<(candle: Candle) => void>; last?: Candle; timer?: ReturnType<typeof setTimeout> };
 
@@ -35,6 +51,10 @@ export class DeriveExchange extends BaseExchange {
   socket: DeriveWebSocket;
   privateSocket: DerivePrivateWebSocket;
   account: DeriveAccount;
+  trading: DeriveTrading;
+  /** Signing data by instrument name, and each symbol's `(minp, maxp)` order price band. */
+  readonly instruments = new Map<string, DeriveInstrument>();
+  readonly bounds = new Map<string, [number, number]>();
   private readonly candlePolls = new Map<string, CandlePoll>();
 
   constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
@@ -55,7 +75,28 @@ export class DeriveExchange extends BaseExchange {
       reportError: (error) => this.emitAndLogError(error),
       disposed: () => this.isDisposed,
     });
+    this.trading = new DeriveTrading({
+      store,
+      xhr: this.privateXhr,
+      wallet: opts.key ?? '',
+      secret: opts.secret ?? '',
+      testnet: Boolean(opts.testnet),
+      subaccountId: () => this.account.subaccountId,
+      instrument: (id) => this.instruments.get(id),
+      bounds: (symbol) => this.bounds.get(symbol),
+      snapshot: () => this.account.snapshot(),
+    });
   }
+
+  /** Updates a symbol's held band from whichever bound the ticker row carries. */
+  recordBounds = (symbol: string, row: DeriveSlimTicker) => {
+    const band = this.bounds.get(symbol) ?? [0, 0];
+    const min = deriveNumber(row.minp);
+    const max = deriveNumber(row.maxp);
+    if (min !== undefined && min > 0) band[0] = min;
+    if (max !== undefined && max > 0) band[1] = max;
+    this.bounds.set(symbol, band);
+  };
 
   start = async (): Promise<void> => {
     const external = await this.initExternalPublicData();
@@ -108,6 +149,7 @@ export class DeriveExchange extends BaseExchange {
     }
     const markets = rows.flatMap((row) => {
       const market = mapDeriveMarket(row);
+      if (market) this.instruments.set(market.id, row);
       return market ? [market] : [];
     });
     if (
@@ -127,6 +169,7 @@ export class DeriveExchange extends BaseExchange {
     );
     return this.store.markets.map((market) => {
       const row = result.tickers?.[market.id];
+      if (row) this.recordBounds(market.symbol, row);
       return row ? mapDeriveTicker(emptyDeriveTicker(market), row) : emptyDeriveTicker(market);
     });
   };
@@ -219,14 +262,14 @@ export class DeriveExchange extends BaseExchange {
     await this.account.snapshot();
     return this.store.balance;
   };
-  placeOrder = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  placeOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  cancelOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  cancelSymbolOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  updateOrder = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  setLeverage = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  changeMarginType = () => this.rejectPreflight(TRADING_UNAVAILABLE);
-  changePositionMode = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  placeOrder = (opts: PlaceOrderOpts) => this.trading.placeOrders([opts]);
+  placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
+  cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
+  cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
+  updateOrder = () => this.rejectPreflight(UNSUPPORTED);
+  setLeverage = () => this.rejectPreflight(UNSUPPORTED);
+  changeMarginType = () => this.rejectPreflight(UNSUPPORTED);
+  changePositionMode = () => this.rejectPreflight(UNSUPPORTED);
 
   dispose() {
     this.account.dispose();

@@ -102,6 +102,52 @@ orders = [];
 snapshot({ effectiveAt: 2100 });
 ws(2000, 1, `${SUBACCOUNT}.orders`, [cancelled]);
 
+// Trading. Signed bodies are exact: the nonce is floor(ms) x 10^6 and the expiry is
+// the dispatch second plus the order's lifetime; the signature is compared out.
+const SIGNER = '0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6';
+const REFERRAL = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
+let commands = 0;
+const command = (t, op, args) => { records.push({ type: 'command', t, op, ...args }); commands += 1; };
+const write = (t, method, body, result) => records.push({
+  type: 'http', t, method: 'POST', url: `${REST}/${method}`, requestBody: JSON.stringify(body),
+  status: 200, body: JSON.stringify({ result }),
+});
+const signed = (t, fields, lifetime) => ({
+  ...fields, subaccount_id: SUBACCOUNT, referral_code: REFERRAL,
+  nonce: String(BigInt(EPOCH + t) * 1_000_000n),
+  signature_expiry_sec: Math.floor((EPOCH + t) / 1000) + lifetime,
+  signer: SIGNER, signature: '0x',
+});
+const RESTING = 100 * 86_400;
+
+// A post-only limit buy rests; its reply carries the venue id.
+command(3000, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'limit', side: 'buy', amount: 0.5, price: 2900.5, timeInForce: 'PostOnly', clientOrderId: 'caller-7' }] });
+const placed = order('o-7', 'ETH-PERP', 'buy', 2900.5, 0.5, 0, 'open', 'caller-7', 3000);
+write(3000, 'private/order', signed(3000, {
+  instrument_name: 'ETH-PERP', direction: 'buy', order_type: 'limit', time_in_force: 'post_only',
+  amount: '0.5', limit_price: '2900.5', max_fee: '1.82', label: 'caller-7',
+}, RESTING), { order: { ...placed, time_in_force: 'post_only' }, trades: [] });
+orders = [{ ...placed, time_in_force: 'post_only' }];
+snapshot({ effectiveAt: 3000 });
+
+// A reduce-only market sell is bounded by minp and fills at once.
+command(3400, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'market', side: 'sell', amount: 0.25, reduceOnly: true }] });
+write(3400, 'private/order', signed(3400, {
+  instrument_name: 'ETH-PERP', direction: 'sell', order_type: 'market',
+  amount: '0.25', limit_price: '2940', max_fee: '1.84', reduce_only: true,
+}, 300), { order: { ...order('o-8', 'ETH-PERP', 'sell', 2940, 0.25, 0.25, 'filled', '', 3400), order_type: 'market', time_in_force: 'gtc' }, trades: [] });
+positions = [positions[0], position('ETH-PERP', 0.25, 2900, 3000)];
+snapshot({ effectiveAt: 3400 });
+
+// Cancel by id names the instrument; cancel by symbol clears the rest.
+command(3800, 'cancelOrders', { ids: ['o-7'] });
+write(3800, 'private/cancel', { order_id: 'o-7', subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' },
+  { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' });
+orders = [];
+snapshot({ effectiveAt: 3800 });
+command(4200, 'cancelSymbolOrders', { symbol: 'ETHUSDC' });
+write(4200, 'private/cancel_by_instrument', { subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' }, 0);
+
 mkdirSync(dirname(values.out), { recursive: true });
 writeFileSync(values.out, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
-console.log(JSON.stringify({ out: values.out, events: records.filter((r) => r.type === 'ws').length, expectedExecutions: 1 }));
+console.log(JSON.stringify({ out: values.out, events: records.filter((r) => r.type === 'ws').length, commands, expectedExecutions: 1 }));
