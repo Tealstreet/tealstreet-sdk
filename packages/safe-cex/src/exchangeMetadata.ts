@@ -1682,6 +1682,35 @@ const GrvtMetadata: ExchangeMetadata = {
   },
 };
 
+const DeriveMetadata: ExchangeMetadata = {
+  ...defaultMetaData,
+  exchangeName: 'derive' as ExchangeName,
+  prettyName: 'Derive',
+  logo: '/static/exchanges/logos/DERIVE/logo.svg',
+  lightLogo: '/static/exchanges/logos/DERIVE/light.png',
+  darkLogo: '/static/exchanges/logos/DERIVE/dark.png',
+  refImage: '',
+  // Owner wallet; the key pair is a registered Derive session key.
+  requiresApplicationId: true,
+  supportsSubaccount: true,
+  enabled: false,
+  enabledInDev: true,
+  enableInPreview: false,
+  supportsTestnet: true,
+  defaultQuote: 'USDC',
+  marginTypes: [MarginType.Cross],
+  positionModes: [PositionMode.OneWay],
+  supportsPartialStops: false,
+  supportsInfinityStops: false,
+  features: {
+    kline: false,
+    orderbook: false,
+    orders: false,
+    positions: false,
+    balance: false,
+  },
+};
+
 const TxFlowMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   exchangeName: 'txflow' as ExchangeName,
@@ -2295,6 +2324,7 @@ export const exchangeMetadata: {
   mexc: MexcMetadata,
   coinbase: CoinbaseMetadata,
   cryptocom: CryptocomMetadata,
+  derive: DeriveMetadata,
   grvt: GrvtMetadata,
   phemex: PhemexMetadata,
   bingx: BingxMetadata,

@@ -10,6 +10,7 @@ mod kraken_setup;
 #[cfg(feature = "mexc")]
 mod mexc_setup;
 #[cfg(not(any(
+    feature = "derive",
     feature = "grvt",
     feature = "paradex",
     feature = "bitrue",
@@ -39,7 +40,7 @@ mod mexc_setup;
     feature = "okx"
 )))]
 compile_error!(
-    "safe-cex-venues requires at least one venue feature: paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
+    "safe-cex-venues requires at least one venue feature: derive, paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
 );
 
 #[cfg(any(feature = "kucoin", feature = "kucoinspot"))]
@@ -688,6 +689,8 @@ fn orderly_signer(
 /// Whether this build constructs `venue`.
 pub fn supported(venue: &str) -> bool {
     match venue {
+        #[cfg(feature = "derive")]
+        "derive" => true,
         #[cfg(feature = "grvt")]
         "grvt" => true,
         #[cfg(feature = "coinbase")]
@@ -752,6 +755,7 @@ pub fn supported(venue: &str) -> bool {
 /// Venues that sign with a local key and secret refuse a remote signer in place of one;
 /// the rest delegate or derive signing.
 #[cfg(any(
+    feature = "derive",
     feature = "grvt",
     feature = "coinbase",
     feature = "binance",
@@ -1781,6 +1785,7 @@ pub fn build_with_signer_in_context<T: Visit>(
         options.endpoints = Some(config.resolve(options.testnet)?);
     }
     #[cfg(any(
+        feature = "derive",
         feature = "grvt",
         feature = "coinbase",
         feature = "binance",
@@ -1849,6 +1854,25 @@ pub fn build_with_signer_in_context<T: Visit>(
         },
     };
     match venue {
+        #[cfg(feature = "derive")]
+        "derive" => {
+            if !options.public_data_only
+                || options.private_only
+                || options.account_startup
+                || options.signing.is_some()
+                || signer.is_some()
+            {
+                return Err(invalid("Derive private accounts are not supported"));
+            }
+            let engine = Engine::new(
+                safe_cex_venue_derive::Derive::new(safe_cex_venue_derive::Options {
+                    testnet: options.testnet,
+                    public_data_only: true,
+                }),
+                entropy,
+            )?;
+            finish(visitor, policy, startup, engine)
+        }
         #[cfg(feature = "grvt")]
         "grvt" => {
             let identities = options.signing.take().unwrap_or_default();
@@ -2851,6 +2875,7 @@ pub struct EngineExtra {
     feature = "bingx",
     feature = "mexc",
     feature = "bitget",
+    feature = "derive",
     feature = "grvt",
     feature = "bitrue",
     feature = "backpack",
@@ -2949,6 +2974,7 @@ pub struct EngineOptions {
     pub lighter_signer_provider: Option<String>,
     #[cfg(any(
         feature = "bingx",
+        feature = "derive",
         feature = "grvt",
         feature = "coinbase",
         feature = "paradex",
@@ -3079,6 +3105,7 @@ pub struct EngineOptions {
     feature = "bingx",
     feature = "mexc",
     feature = "bitget",
+    feature = "derive",
     feature = "grvt",
     feature = "bitrue",
     feature = "backpack",
@@ -3147,6 +3174,7 @@ impl EngineOptions {
     feature = "bingx",
     feature = "mexc",
     feature = "bitget",
+    feature = "derive",
     feature = "grvt",
     feature = "bitrue",
     feature = "backpack",

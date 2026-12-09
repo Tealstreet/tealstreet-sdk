@@ -452,6 +452,16 @@
         "SG"
       ]
     },
+    "derive": {
+      "routing": {
+        "restPool": "asia",
+        "howEgress": "sg"
+      },
+      "requiresCors": false,
+      "enforceWsTunnel": false,
+      "supportsTunnel": false,
+      "privateProxyRegions": []
+    },
     "grvt": {
       "routing": {
         "restPool": "tiny",

@@ -37,5 +37,7 @@
  * 1.4.0 — Add `ClosePositionOpts.percent`: partial native closes floor to
  *         the venue step; 100% preserves the full native position size.
  * 1.5.0 — Add id-targeted closes and optional host close-policy skip results.
+ * 1.5.1 — `api.constants.ExchangeName` gains `derive`, matching the
+ *         safe-cex ExchangeName union for the dev-only Derive scaffold.
  */
-export const CORE_API_VERSION = '1.5.0';
+export const CORE_API_VERSION = '1.5.1';

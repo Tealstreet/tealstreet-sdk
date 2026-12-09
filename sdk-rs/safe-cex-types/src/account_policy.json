@@ -60,7 +60,7 @@
     "requiresOmniKeySeed": false,
     "supportsVault": false,
     "supportsTestnet": false,
-    "enabled": false,
+    "enabled": true,
     "requiresCors": false,
     "defaultProxyRegion": "SG"
   },
@@ -259,6 +259,20 @@
     "requiresCors": true,
     "defaultProxyRegion": "JA"
   },
+  "derive": {
+    "prettyName": "Derive",
+    "requiresNoSecret": false,
+    "requiresPassphrase": false,
+    "requiresApplicationId": true,
+    "requiresApiKeyIndex": false,
+    "requiresOmniKeySeed": false,
+    "supportsVault": false,
+    "supportsSubaccount": true,
+    "supportsTestnet": true,
+    "enabled": false,
+    "requiresCors": false,
+    "defaultProxyRegion": "SG"
+  },
   "grvt": {
     "prettyName": "Grvt",
     "requiresNoSecret": false,
@@ -360,7 +374,7 @@
     "requiresOmniKeySeed": false,
     "supportsVault": false,
     "supportsTestnet": false,
-    "enabled": false,
+    "enabled": true,
     "requiresCors": false,
     "defaultProxyRegion": "SG"
   },

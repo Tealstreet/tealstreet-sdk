@@ -27,6 +27,7 @@ const families = Object.freeze({
   coinbase: 'coinbase',
   coinbasespot: 'coinbase',
   cryptocom: 'cryptocom',
+  derive: 'derive',
   grvt: 'grvt',
   hyperliquid: 'hyperliquid',
   hyperliquidspot: 'hyperliquid',

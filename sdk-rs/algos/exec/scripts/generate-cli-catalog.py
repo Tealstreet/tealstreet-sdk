@@ -57,7 +57,7 @@ def property_value(name, field):
 mapping = metadata.split("export const exchangeMetadata:",1)[1].split("} = {",1)[1].split("};",1)[0]
 venues = re.findall(r"^\s*['\"]?([a-z0-9-]+)['\"]?: (\w+),", mapping, re.M)
 # Include fixture-only BingX Spot in the full roster; enabled filtering remains below.
-assert len(venues) == 48
+assert len(venues) == 49
 exchanges = []
 for venue, name in venues:
     if not property_value(name, "enabled") or property_value(name,"hiddenFromNewAccountPicker"):

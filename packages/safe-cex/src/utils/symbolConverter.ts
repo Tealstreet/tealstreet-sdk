@@ -141,6 +141,10 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'hyperliquidspot':
       return symbol.replace('/', '');
 
+    // -- Derive: ETH-PERP → ETHUSDC (USDC-settled perps) --------------------
+    case 'derive':
+      return (symbol.endsWith('-PERP') ? symbol.slice(0, -5) : symbol) + 'USDC';
+
     // -- TxFlow: BTC-USDC / BTC-USDT → BTCUSDC / BTCUSDT -------------------
     case 'txflow':
       return symbol.replace(/-/g, '');
@@ -301,6 +305,12 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
 
     // -- Hyperliquid: BTCUSDC → BTC-PERP -----------------------------------
     case 'hyperliquid': {
+      const { base } = parseBinanceSymbol(symbol);
+      return `${base}-PERP`;
+    }
+
+    // -- Derive: ETHUSDC → ETH-PERP ----------------------------------------
+    case 'derive': {
       const { base } = parseBinanceSymbol(symbol);
       return `${base}-PERP`;
     }
