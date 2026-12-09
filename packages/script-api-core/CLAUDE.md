@@ -74,7 +74,13 @@ before editing:
   unreadable working size refuses (`unknownSize`); an unsized close in flight
   takes the whole position's credit. A split within float noise of the order
   is snapped, so a 1e-17 part never reads as a flip. Hedge mode is unchanged:
-  an order on its leg's closing side cannot open the other leg.
+  an order on its leg's closing side cannot open the other leg. Host note
+  (round 12, review A N2): on a venue that rejects a reduce-only order larger
+  than the position instead of clipping it, a flip whose plain opening part
+  executes first leaves its reduce-only part oversized, and the venue refuses
+  it. That is safe (part of the old position stays open, never more opens),
+  but the flip is incomplete: show the refusal, and resend the close at what
+  is left rather than retrying the original size.
 - **Slices are priced lot by lot, never against an averaged entry.** The walk
   is safe-cex `walkLossDirection`, shared with the chart; its arithmetic
   average is right for the chart's linear numbers and wrong on inverse, so the
@@ -159,8 +165,12 @@ before editing:
 - **Flat, each entry prices at its own bracket** (round 10 F2, round 11).
   While flat an opening order is sent with its own attached stop
   (`attachedStop`, a script's `PlaceOrderOpts.stopLoss`) or, without one, the
-  planned stop of its moment: the outcome names it as the opening part's
-  `bracketStop`, which the host sends attached. Moving the planned stop moves
+  planned stop of its moment. A host passes `attachedStop` ONLY when the venue
+  places that stop atomically with the entry, accepted or refused together;
+  otherwise it must not pass it, since a stop refused after the entry leaves
+  the added size priced against a stop that does not exist. The outcome names
+  that bracket as the opening part's `bracketStop`, which the host sends
+  attached. Moving the planned stop moves
   none of them, so a working entry or reservation prices at the farther of
   its bracket and today's planned stop: tightening frees nothing an older
   entry's bracket still uses, and loosening counts at once (over-risked,
@@ -170,17 +180,20 @@ before editing:
   elsewhere, on a venue whose rows do not report the attached stop) prices no
   nearer than the farthest bracket the side is known to have held: the
   planned stop, every bracket in the book, and `farthestBrackets` (required).
-  The host keeps that record durable beside the planned stop: it folds in
-  each planned stop while the side has a working opening order and every
-  `bracketStop` an outcome names, and resets it to the planned stop only on a
-  loaded book whose side has no working opening order, counting `Creating`
-  placeholders and reservations (a reset between a reload and its orders
-  loading drops the record). That fails closed: it can only overprice an
-  entry whose real bracket was nearer. With the side's value missing or
+  The host keeps that record durable beside the planned stop and folds in
+  every planned stop and every `bracketStop` an outcome names. The record
+  only grows: v1 has no automatic reset (lead decision, round 12). It comes
+  down only through the trader's explicit Clear, a host-side override behind
+  a confirm that bumps a server-side generation; the core never resets it and
+  assumes no reset. That fails closed: it can only overprice an entry whose
+  real bracket was nearer. With the side's value missing or
   unreadable, such an entry refuses every opening on the side
   (`unknownBracket`) and the budget reads null; reducing orders still pass.
-  Once a position is open its brackets are venue stop rows and the walk
-  prices them.
+  With no planned stop (round 12, CodeRabbit), entries whose bracket is known
+  still price at it, an entry with neither a bracket nor a record still
+  refuses, and an order riding no stop has none (`noStop`): only one with its
+  own `attachedStop` is admitted. Once a position is open its brackets are
+  venue stop rows and the walk prices them.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a
@@ -197,7 +210,10 @@ before editing:
   same synchronous step as the `enforceOpeningRisk` that admitted it, with no
   await between, once per part in the outcome's `sends` (each part its own
   order: `nativeSize`, `reduceOnly`, `reserve?`, `bracketStop?`; a multi-leg
-  candidate scales each part's legs by its share). A part's `reserve` says how:
+  candidate scales each part's legs by its share). Each scaled leg of a part
+  is its own order and gets its own reservation, with its own id, size, price
+  and trigger: one set of `ReservationTerms` cannot carry a ladder's prices,
+  and a single-leg part needs one. A part's `reserve` says how:
   `'send'` for every governed opening part, with its `bracketStop`;
   `'close'` (with `closeOnly: true`) for a one-way reduce-only part or close
   path that executes at once (no trigger, market or marketable), a credited
@@ -221,7 +237,10 @@ before editing:
   `clientIds` holds what the host minted: the client order id it sent (matched
   against a row's or fill's `clientOrderId`), a chase/TWAP algo id (matched
   against an `extraEntries` id), or a local intent id. Only a venue id proves
-  an order absent from a read.
+  an order absent from a read. `reserveRestingEntries` names a resting
+  reservation `restingSendId(account, symbol, venueOrderId)` (round 12,
+  CodeRabbit): the same venue id on another account or symbol is another
+  reservation, and `venueOrderIds` keeps the venue's exact id.
 - **Rule 2: a live row only deduplicates.** While the send's own working row (or a
   chase/TWAP entry with its algo `id`) is in the book, row and reservation
   count once, and one row deduplicates at most one reservation. A row that
@@ -237,9 +256,13 @@ before editing:
     counts as a filled lot at its fill price. A fill is absorbed only if it is
     in every explanation of the position's move: a subset of heard fills plus
     whatever each held send may have filled unheard (up to what its heard fills
-    leave unexplained). More than 14 unabsorbed fills on a leg absorb nothing
-    until a venue read. Hosts call it on every frame while the trade holds a
-    send or a journal.
+    leave unexplained). An unsized `closeOnly` send may have closed the whole
+    position (round 12, review A, CodeRabbit), so while one is held any move
+    its way may be that close's alone: nothing that could explain it is
+    absorbed until rule 1, 4 or 5 releases the close, and a release or Clear
+    of it blinds a leg that cannot resync. More than 14 unabsorbed fills on a
+    leg absorb nothing until a venue read. Hosts call it on every frame while
+    the trade holds a send or a journal.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the
@@ -271,6 +294,9 @@ before editing:
   send the amend, refreshes the orders and retries. A cancel never reserves
   and always goes through. It holds the order's new worst case: what it filled since reserved
   (the most of the row's filled and the heard fills) plus the new remaining.
+  Amends send a new total quantity (round 12, reviews A N1 and B): on a venue
+  whose amend or replace sets a new remaining instead, `nativeRemaining` must
+  include what the old order can still fill before the replace lands.
   Each amend is a layer (`pendingAmends`, with `settled` the terms before
   them); while any is pending every layer counts on its own, less a row only
   where the row shows that layer's price and trigger. That holds for the
@@ -285,21 +311,33 @@ before editing:
   `releaseNotSent` reverts that amend alone, back to the terms under it, so
   a refused amend ("already filled") keeps what the order may have filled
   unheard; `acknowledgeSend` settles it and older ones, at its own size when
-  `accepted`, otherwise at the largest any of them held.
+  `accepted`, otherwise at the largest any of them held, and then the order
+  may still rest at the older terms (`settledUnaccepted`, below).
 - **Lots filled under older terms keep their price.** A layer's size beyond
   its row may hold lots the order filled unheard before the amend applied. So
-  that remainder is priced no better than the worst fill among the terms the
-  order has rested at since reserved (`priorFill` keeps the worst once an
-  amend settles). A filled lot there is walked as filled at once, buffered if
-  any of those terms was a market fill. Heard fills count at their own price.
-  A stale row's remaining can hold such lots too (round 11, review B's
-  residual), so a row whose order has rested at worse terms than it shows
-  (`priorFill`, or a layer) is priced at the worst of them through
-  `worstFillOf` until evidence proves otherwise: a venue read issued no
-  earlier than the reservation's `readAfter`, with no amend pending and the
-  leg's position, drops `priorFill`, since those lots executed before the
-  answer and its positions hold them. Only then does a drag toward the stop
-  free its budget.
+  that remainder pays no better than the worst fill among the terms the order
+  has rested at since reserved (`priorFill` keeps the worst once an amend
+  settles), buffered where that fill was a market one, but it is still walked
+  at its own terms, trigger included (round 12, review A B2): the order may
+  still rest there, and a trigger past the last stop stays `beyondLastStop`.
+  Later on the walk and at a worse price, it never prices less loss than any
+  of the terms it stands for. The walk entry carries it as `worstFill`. Heard
+  fills count at their own price. A stale row's remaining can hold such lots
+  too (round 11, review B's residual), so a row whose order has rested at
+  worse terms than it shows (`priorFill`, or a layer) pays the worst of them
+  through `worstFillOf`, walked at its own terms, until evidence proves
+  otherwise: a venue read issued no earlier than the reservation's
+  `readAfter`, with no amend pending, the leg's position, and the newest
+  settled amend `accepted`, drops `priorFill`, since those lots executed
+  before the answer and its positions hold them. Only then does a drag toward
+  the stop free its budget. After an amend that was not accepted (a timeout,
+  or an answer that says nothing) the order may never have applied it and may
+  still rest at the older terms, which the read carries nothing to rule out
+  (round 12, reviews A B1 and B B1, CodeRabbit): `settledUnaccepted` keeps
+  `priorFill` until the order leaves or the trader clears it, and `olderRest`
+  keeps where the walk reaches those older terms, so the settled terms are
+  walked no earlier (the walk entry's `latestRest`). A later accepted amend
+  clears both.
 - **Resting orders nobody reserved.** `reserveRestingEntries(state, book,
 account, symbol, { at, hedged })` reserves each working opening row no
   reservation holds (placed with the mode off, before a reload, or from
@@ -326,23 +364,32 @@ account, symbol, { at, hedged })` reserves each working opening row no
   `sendId`, `venueOrderIds`, `clientIds`, trade, `side`, `leg`, terms
   (`price`, `nativeSize`, `marketFilled`, `trigger?`, `amended?`),
   `bracketStop?`, `closeOnly?`, `readAfter?`, `absorbedNative`,
-  `filledBeforeReserved?`, `filledUnconfirmed?`, `pendingAmends?`, `settled?`
-  and `priorFill?`. A
+  `filledBeforeReserved?`, `filledUnconfirmed?`, `pendingAmends?`, `settled?`,
+  `priorFill?`, `settledUnaccepted?` and `olderRest?`. A
   journal per trade leg carries `baseline` (null while blind), `baselineAt`
   and the unabsorbed fills (`sendId?`, `clearedSide?`, `signedNative`,
   `price`, `heardAt`). `enforcedRisk.test.ts` checks, over
   20,000 seeded runs (300 s timeout: CI is far slower than a laptop), that the
   gate's book covers what the venue may still put on the trade on each side:
   in size after every step, and in committed loss at a random quarter of them
-  (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat).
-  Two smaller properties put the gate in the loop. Concurrent one-way closers
-  (4,000 runs), each part of each outcome its own venue order, raced by the
-  position's stop and take profit firing and by reduce-only and unsized
-  closes, executed in any order, never let the venue open more than the gate
-  admitted or past the max loss at its bracket. Planned-stop moves between
-  entries sent with their own brackets, farther or nearer than the planned
-  stop and folded into the record (3,000 runs), never take the entries' loss
-  at their own brackets past the max loss.
+  (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat), and
+  that no reservation leaves, other than by a Clear, while its order may
+  still fill or before the store holds its fills. Its runs include
+  conditional entries whose amends drag the trigger past the stop, stalls
+  (lost amends, vanishing rows, missing fill events), unsized reduce-only
+  closes whose fills often go unheard, and another account resting the same
+  venue ids. Three smaller properties put the gate in the loop. Concurrent
+  one-way closers (4,000 runs, some losing 40% of fill events), each part of
+  each outcome its own venue order, raced by the position's stop and take
+  profit firing and by reduce-only and unsized closes, executed in any order,
+  never let the venue open more than the gate admitted or past the max loss
+  at its bracket. Planned-stop moves between entries sent with their own
+  brackets, farther or nearer than the planned stop and folded into the
+  record, the planned stop sometimes cleared (3,000 runs), never take the
+  entries' loss at their own brackets past the max loss. A second send inside
+  an amend's gap (6,000 runs), the amend pending, accepted or timed out and a
+  venue read maybe issued after its answer, never takes the venue past the
+  max loss under any terms the order may still hold.
 - **Premises the host must keep** (accepted v1 limits). These are not
   sufficient alone; they hold only together with the journal and blinding
   rules above. A fill of an order no reservation holds reaches `recordFill`
@@ -355,7 +402,13 @@ account, symbol, { at, hedged })` reserves each working opening row no
   read that released it; the venue applies an order's amends in the order
   sent; the store position never falls back to an older frame; every gate,
   the amend's included, runs `reserveRestingEntries` before reading the book,
-  and a live order's row is not dropped before a gate has reserved it.
+  and a live order's row is not dropped before a gate has reserved it; the
+  store's rows hold the read's open orders before `applyVenueRead` runs, and
+  an optimistic row reverts to the venue's when its amend is answered or
+  times out (round 12, review B), so a row still at an amend's terms after its
+  timeout is the venue's own; amends send a new total quantity, or
+  `nativeRemaining` covers what the old order can still fill before a replace
+  lands.
   Absorption
   waits while overlapping sends' possible unheard fills could explain the
   move, and the send then double-counts until rule 4 or 5 releases it. A
@@ -363,7 +416,9 @@ account, symbol, { at, hedged })` reserves each working opening row no
   reservation until the order leaves or the trader clears it. During an
   amend the row counts beside every layer it does not show, a brief double
   count bounded by the amend's size, and a row whose order rested at worse
-  terms prices at them until a read: both cost availability, not safety. The
+  terms pays them until a read issued after an accepted amend's answer (after
+  one not accepted, until the order leaves or the trader clears it): both
+  cost availability, not safety. The
   gate's walk reads sizes under an absolute 1e-9 as flat; native lots on
   listed venues are far larger. Two client-side limits remain (lead-accepted,
   round 11): an add that rides a stop which has already fired unheard (the

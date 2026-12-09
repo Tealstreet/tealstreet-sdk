@@ -405,8 +405,9 @@ export type NewReservation = Omit<
 
 /**
  * Admission: call in the same synchronous step as the `enforceOpeningRisk` that admitted the send,
- * with no await between, so a second send never reads the budget without it. One per scaled leg and
- * per part the outcome lists. Only openings reserve: in hedge mode an opening send that closes its leg
+ * with no await between, so a second send never reads the budget without it. One per part the outcome
+ * lists and, within a part, one per scaled leg, each with its own id, size and terms: one set of terms
+ * cannot carry a ladder's prices. Only openings reserve: in hedge mode an opening send that closes its leg
  * throws (`hedgeCloser`), because its fills would move a leg the ledger reads as untouched. A `closeOnly`
  * one never throws: it opens nothing, and a throw would block the close.
  */
@@ -572,7 +573,11 @@ export interface ReservationAmend extends Omit<ReservationTerms, 'nativeSize' | 
   readonly leg: ReservationLeg;
   /** What the order's row shows filled, native. Unreadable: the held send counts as wholly filled. */
   readonly nativeFilled: number;
-  /** The order's full remaining after the amend, at its worst, from the same row. */
+  /**
+   * The order's full remaining after the amend, at its worst, from the same row. Amends send a new total
+   * quantity; where the venue's amend or replace sets a new remaining instead, this includes what the old
+   * order can still fill before the replace lands.
+   */
   readonly nativeRemaining: number;
 }
 

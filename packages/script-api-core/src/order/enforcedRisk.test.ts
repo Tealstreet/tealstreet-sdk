@@ -1980,7 +1980,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // Flat, long side, limit entries only (each rests). The planned stop is tightened or loosened between
       // entries; each entry goes through the gate in cap mode, riding the planned stop or with its own attached
       // stop (the planned stop, one farther or one nearer), and is sent and reserved with the bracket the outcome
-      // names, which the host folds into its record. Rows show with or without their `stopLoss`, the page reloads
+      // names, which the host folds into its record (it only grows). Rows show with or without their `stopLoss`, the page reloads
       // (the ledger is rebuilt from the rows, with the host's record), and acks bind venue ids. The planned stop
       // is sometimes cleared: entries then price at their own brackets, and only one with its own stop is
       // admitted. After every step the entries' real loss at their own brackets must fit the max loss, and the
@@ -2054,9 +2054,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
                 random() < 0.65 ? Math.min(59_990, planned + 1 + pick(400)) : Math.max(57_500, planned - 1 - pick(500));
               if (random() < 0.65) tightenedSinceEntry = true;
             }
-            // the host's record: the farthest bracket since the side last had no working entry
-            if (entries.length === 0) farthest = planned;
-            else if (planned !== undefined) farthest = fold(planned);
+            // the host's record only grows: no automatic reset, and this trader never clears it
+            if (planned !== undefined) farthest = fold(planned);
           },
           () => {
             state = reserveRestingEntries(state, book(), ACCOUNT, SYMBOL, { at: 0, hedged: false });

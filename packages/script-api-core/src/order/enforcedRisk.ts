@@ -67,7 +67,11 @@ export interface EnforcedRiskCandidate {
   readonly closesPosition?: boolean;
   /** Hedge mode: the leg the order targets through the venue's position-side parameter. */
   readonly positionSide?: PositionSide;
-  /** A stop-market trigger sent with the order (`PlaceOrderOpts.stopLoss`); it prices the order's own size. */
+  /**
+   * A stop-market trigger sent with the order (`PlaceOrderOpts.stopLoss`); it prices the order's own size. Pass
+   * it ONLY when the venue places that stop atomically with the entry, accepted or refused together; otherwise
+   * do not pass it: a stop refused after the entry leaves the added size priced against a stop that does not exist.
+   */
   readonly attachedStop?: number;
 }
 
@@ -95,9 +99,9 @@ export interface EnforcedRiskBook {
   readonly lotStep: number | undefined;
   readonly plannedStops?: { readonly long?: number; readonly short?: number };
   /**
-   * Per side, the farthest bracket the side has held since it last had no working opening order: every
-   * planned stop and every bracket an opening send carried (`EnforcedRiskSend.bracketStop`), kept durable by
-   * the host beside the planned stop. Flat, a resting entry whose bracket is unknown (placed before a reload
+   * Per side, the farthest bracket the side has held: every planned stop and every bracket an opening send
+   * carried (`EnforcedRiskSend.bracketStop`), kept durable by the host beside the planned stop. It only grows:
+   * there is no automatic reset, only the trader's explicit Clear (a host-side override behind a confirm). Flat, a resting entry whose bracket is unknown (placed before a reload
    * or on another device, its row carrying no `stopLoss`) is priced no nearer than this; with the side's
    * value missing or unreadable, such an entry refuses every opening (`unknownBracket`).
    */
@@ -898,7 +902,8 @@ export type EnforcedRiskGateMode = 'cap' | 'refuse';
 
 /**
  * One order the host sends for an admitted candidate. A multi-leg candidate scales each leg of a part by
- * `nativeSize / sum of its legs`. Each part is reserved in the same synchronous step as the gate (§4.4).
+ * `nativeSize / sum of its legs`. Each part is reserved in the same synchronous step as the gate (§4.4): each
+ * scaled leg of it its own reservation, with its own id, size, price and trigger.
  */
 export interface EnforcedRiskSend {
   readonly nativeSize: number;
