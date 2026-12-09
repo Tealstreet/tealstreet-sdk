@@ -1362,9 +1362,10 @@ mod strict_codecs {
         AccountGreeks, BothPositionSide, Candle, ClosedPnlEntry, Execution, ExecutionsOptions,
         ExtendedTimeframe, HistoricalOrder, HistoricalTrade, HistoricalTradeOptions,
         IncomeHistoryOptions, IncomeRecord, MarginType, MessageHandlerStatsType, OHLCVOptions,
-        OHLCVSOptions, OptionChainQuery, OptionChainRow, OptionChainSummary, OptionGreeks, OptionQuote, OrderBook,
-        OrderHistoryOptions, OrderRiskProfile, PositionMode, PublicExchangeOptions, PublicTrade,
-        RequestOutcome, RequestOutcomeCounts, SecondsTimeframe, Ticker, ValidateAccountResult,
+        OHLCVSOptions, OptionChainQuery, OptionChainRow, OptionChainSummary, OptionGreeks,
+        OptionQuote, OrderBook, OrderHistoryOptions, OrderRiskProfile, PositionMode,
+        PublicExchangeOptions, PublicTrade, RequestOutcome, RequestOutcomeCounts, SecondsTimeframe,
+        Ticker, ValidateAccountResult,
     };
     use super::{
         AccountValidationError, AnyTimeframe, Balance, ExchangeOptionsAuth,

@@ -273,10 +273,7 @@ impl BybitLinear {
         }
         let chains =
             option_chains::option_chains(cx.store.derivative_products().unwrap_or_default());
-        let _ = cx.done_context(
-            &context,
-            serde_json::to_string(&chains).unwrap_or_default(),
-        );
+        let _ = cx.done_context(&context, serde_json::to_string(&chains).unwrap_or_default());
     }
 
     /// The GET credential: the read key when configured, else the primary.

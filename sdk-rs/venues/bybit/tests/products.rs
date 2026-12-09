@@ -306,8 +306,7 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
     assert_eq!(chain[0]["quote"]["greeks"]["delta"], 0.4);
     h.command(Command::FetchOptionChains { command: 52 });
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(h.result(52).unwrap().as_ref().unwrap())
-            .unwrap(),
+        serde_json::from_str::<serde_json::Value>(h.result(52).unwrap().as_ref().unwrap()).unwrap(),
         serde_json::json!([
             {"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
             {"chain":"ETHUSDT","underlying":"ETH","index":"ETHUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
@@ -1403,7 +1402,10 @@ fn an_option_chain_query_naming_no_chain_of_several_is_refused_before_sending() 
     let chains: Vec<serde_json::Value> =
         serde_json::from_str(h.result(60).unwrap().as_ref().unwrap()).unwrap();
     assert_eq!(
-        chains.iter().map(|c| c["chain"].as_str().unwrap()).collect::<Vec<_>>(),
+        chains
+            .iter()
+            .map(|c| c["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["BTCUSDC", "BTCUSDT", "ETHUSDT"]
     );
     h.requests.clear();
@@ -1421,7 +1423,11 @@ fn an_option_chain_query_naming_no_chain_of_several_is_refused_before_sending() 
     let error = failed(&h, 61);
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-    assert!(error.message.contains("BTCUSDC, BTCUSDT"), "{}", error.message);
+    assert!(
+        error.message.contains("BTCUSDC, BTCUSDT"),
+        "{}",
+        error.message
+    );
     assert!(!h.has_request("/v5/market/tickers"), "nothing is sent");
     h.command(Command::FetchOptionChain {
         command: 62,

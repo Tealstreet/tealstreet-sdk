@@ -3026,7 +3026,10 @@ fn derivative_from_wire(row: &Instrument<'_>, category: Category) -> Option<Deri
         None
     };
     let option = category == Category::Option;
-    let settle = row.settle_coin.as_deref().unwrap_or(row.quote_coin.as_ref());
+    let settle = row
+        .settle_coin
+        .as_deref()
+        .unwrap_or(row.quote_coin.as_ref());
     Some(DerivativeProduct {
         market: 0,
         kind,

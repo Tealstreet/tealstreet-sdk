@@ -55,7 +55,11 @@ fn catalogue_and_tickers_keep_option_terms_and_native_contract_units() {
         ("BTC", Some(1798185600000.), Some(85000.))
     );
     assert_eq!(
-        (product.chain.as_deref(), product.index.as_deref(), product.settlement_price),
+        (
+            product.chain.as_deref(),
+            product.index.as_deref(),
+            product.settlement_price
+        ),
         (Some("BTCUSDT"), Some("BTCUSDT"), None)
     );
     let ticker = &store.tickers()[0];
@@ -471,7 +475,9 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         .as_ref()
         .unwrap();
     assert!(result.contains("\"right\":\"call\""));
-    assert!(result.contains("\"chain\":\"BTCUSDT\",\"index\":\"BTCUSDT\",\"settlementPrice\":null"));
+    assert!(
+        result.contains("\"chain\":\"BTCUSDT\",\"index\":\"BTCUSDT\",\"settlementPrice\":null")
+    );
     assert!(result.contains("\"isInverse\":false"));
     assert!(result.contains("\"askIv\":0.0"));
     assert!(result.contains("\"vega\":137.16680603"));
@@ -738,10 +744,7 @@ fn advertised_option_commands_cross_the_compiled_json_ingress() {
             r#"{"op":"fetchOptionChain","command":901,"query":{"underlying":"BTC"}}"#,
             Some("/eapi/v1/ticker"),
         ),
-        (
-            r#"{"op":"fetchOptionChains","command":901}"#,
-            None,
-        ),
+        (r#"{"op":"fetchOptionChains","command":901}"#, None),
         (
             r#"{"op":"fetchAccountGreeks","command":901}"#,
             Some("/eapi/v1/marginAccount"),

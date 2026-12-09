@@ -154,7 +154,13 @@ pub fn matches(product: &DerivativeProduct, query: &OptionChainQuery) -> bool {
 mod tests {
     use super::*;
 
-    fn option(market: u32, kind: ProductKind, chain: &str, settle: &str, expiry: f64) -> DerivativeProduct {
+    fn option(
+        market: u32,
+        kind: ProductKind,
+        chain: &str,
+        settle: &str,
+        expiry: f64,
+    ) -> DerivativeProduct {
         DerivativeProduct {
             market,
             kind,
@@ -209,8 +215,14 @@ mod tests {
         let refusal = ambiguous_chain(&double, &query(r#"{"underlying":"BTC"}"#)).unwrap();
         assert_eq!(refusal.kind, Some(ErrorKind::InvalidInput));
         assert_eq!(refusal.outcome, Some(Outcome::NotSent));
-        assert!(refusal.message.contains("BTCUSDC, BTCUSDT"), "{}", refusal.message);
-        assert!(ambiguous_chain(&double, &query(r#"{"underlying":"BTC","chain":"BTCUSDC"}"#)).is_none());
+        assert!(
+            refusal.message.contains("BTCUSDC, BTCUSDT"),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            ambiguous_chain(&double, &query(r#"{"underlying":"BTC","chain":"BTCUSDC"}"#)).is_none()
+        );
         assert!(ambiguous_chain(&double, &query(r#"{"underlying":"ETH"}"#)).is_none());
     }
 
@@ -218,9 +230,15 @@ mod tests {
     fn a_named_chain_filters_rows_and_terms_carry_chain_index_and_settlement() {
         let usdc = option(1, ProductKind::Put, "BTCUSDC", "USDC", 1.);
         let named = query(r#"{"underlying":"BTC","chain":"BTCUSDT"}"#);
-        assert!(matches(&option(0, ProductKind::Call, "BTCUSDT", "USDT", 1.), &named));
+        assert!(matches(
+            &option(0, ProductKind::Call, "BTCUSDT", "USDT", 1.),
+            &named
+        ));
         assert!(!matches(&usdc, &named));
-        assert!(matches(&usdc, &query(r#"{"underlying":"BTC","right":"put"}"#)));
+        assert!(matches(
+            &usdc,
+            &query(r#"{"underlying":"BTC","right":"put"}"#)
+        ));
         let market: Market = serde_json::from_str(
             r#"{"id":"x","symbol":"x","base":"BTC","quote":"USDC","active":true,
             "precision":{"amount":0.01,"price":5},
