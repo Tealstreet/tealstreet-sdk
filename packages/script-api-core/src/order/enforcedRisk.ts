@@ -31,6 +31,12 @@ export interface EnforcedRiskLeg {
   readonly trigger?: number;
 }
 
+/** Where lots may have filled: a price, buffered when it was a market fill. */
+export interface EnforcedRiskFill {
+  readonly price: number;
+  readonly marketFilled: boolean;
+}
+
 /** Opening size the order list cannot show: running chases and TWAPs, reserved sends. */
 export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   readonly side: OrderSide;
@@ -40,6 +46,11 @@ export interface EnforcedRiskWorkingEntry extends EnforcedRiskLeg {
   readonly stop?: number;
   /** A reserved reduce-only order or close in flight: it opens nothing, and only takes closing credit (§5.4). */
   readonly closeOnly?: true;
+  /**
+   * Some of it may have filled unheard under older, worse terms: it is still walked at its own terms (its
+   * trigger included, since it may rest there) and pays no better than this fill.
+   */
+  readonly worstFill?: EnforcedRiskFill;
 }
 
 export interface EnforcedRiskCandidate {
@@ -94,10 +105,10 @@ export interface EnforcedRiskBook {
   /** A working row's bracket when its row does not carry one (`withReservations` supplies its send's). */
   readonly bracketStopOf?: (order: Order) => number | undefined;
   /**
-   * A working row whose lots may have filled unheard under worse terms than it shows: the walk prices the
-   * row at that fill (`withReservations` supplies its send's worst).
+   * A working row whose lots may have filled unheard under worse terms than it shows: the walk still places
+   * the row at its own terms and it pays no better than that fill (`withReservations` supplies its send's worst).
    */
-  readonly worstFillOf?: (order: Order) => { readonly price: number; readonly marketFilled: boolean } | undefined;
+  readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
 }
 
@@ -364,8 +375,21 @@ const modelTrade = (
   const loss = (size: number, entry: number, exit: number) => -pnlInRiskCurrency(ctx, size, entry, exit, isLong);
 
   const flat = position.nativeSize <= 0;
-  /** Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. */
+  /**
+   * Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. Placed by its
+   * own terms; with a `worstFill` it pays the worse of that and its own fill.
+   */
   const placeEntry = (
+    leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill },
+  ): { readonly fillPrice: number; readonly walkAt?: number } | { readonly unknown: 'unknownSize' | 'noPrice' } => {
+    const placed = placeOwnTerms(leg);
+    const { worstFill } = leg;
+    if (!worstFill || 'unknown' in placed) return placed;
+    if (!validPrice(worstFill.price)) return { unknown: 'noPrice' };
+    const worst = entryFill(worstFill.price, worstFill.marketFilled);
+    return { ...placed, fillPrice: isLong ? Math.max(placed.fillPrice, worst) : Math.min(placed.fillPrice, worst) };
+  };
+  const placeOwnTerms = (
     leg: EnforcedRiskLeg,
   ): { readonly fillPrice: number; readonly walkAt?: number } | { readonly unknown: 'unknownSize' | 'noPrice' } => {
     if (!validSize(leg.nativeSize)) return { unknown: 'unknownSize' };
@@ -397,7 +421,7 @@ const modelTrade = (
   let committed = 0;
   let unknown: ModelUnknown | undefined;
   const walkItems: WalkItem[] = [];
-  const addEntry = (leg: EnforcedRiskLeg, candidate: boolean) => {
+  const addEntry = (leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill }, candidate: boolean) => {
     if (leg.nativeSize === 0) return;
     const placed = placeEntry(leg);
     if ('unknown' in placed) {
@@ -424,7 +448,7 @@ const modelTrade = (
     committed += fee(leg.nativeSize, fillPrice);
   };
 
-  const restingEntries: (EnforcedRiskLeg & { readonly stop?: number })[] = [];
+  const restingEntries: (EnforcedRiskLeg & { readonly stop?: number; readonly worstFill?: EnforcedRiskFill })[] = [];
   let hasVenueStop = false;
   let overrideStopPriced = false;
   for (const order of book.orders) {
@@ -435,17 +459,14 @@ const modelTrade = (
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
       const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
       const stop = validPrice(order.stopLoss) ? order.stopLoss : book.bracketStopOf?.(order);
-      const worst = book.worstFillOf?.(order);
+      const worstFill = book.worstFillOf?.(order);
       restingEntries.push({
-        ...(worst
-          ? { price: worst.price, marketFilled: worst.marketFilled }
-          : {
-              price: validPrice(limit) ? limit : order.price,
-              marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
-              ...(triggered ? { trigger: order.price } : {}),
-            }),
+        price: validPrice(limit) ? limit : order.price,
+        marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
+        ...(triggered ? { trigger: order.price } : {}),
         nativeSize: book.nativeRemaining(order),
         ...(validPrice(stop) ? { stop } : {}),
+        ...(worstFill ? { worstFill } : {}),
       });
       continue;
     }
@@ -518,20 +539,28 @@ const modelTrade = (
   }
 
   const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
-  if (!hasVenueStop && flat && validPrice(planned) && onLossSide(planned)) {
+  const plannedStop = validPrice(planned) && onLossSide(planned) ? planned : undefined;
+  if (!hasVenueStop && flat && (plannedStop !== undefined || restingEntries.some((leg) => validPrice(leg.stop)))) {
     // Flat, each entry was sent with its own attached stop or, without one, the planned stop of its moment,
     // and moving the planned stop moves none of them: each prices at the farther of its bracket and today's.
-    const farther = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
+    // With no planned stop, a bracketed entry prices at its own; an order riding none has no stop at all.
+    const farther = (a: number, b: number | undefined) =>
+      b === undefined ? a : isLong ? Math.min(a, b) : Math.max(a, b);
     const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
     // an unknown bracket is no nearer than any planned stop or bracket this side is known to have held
-    const farthestKnown = [recorded, ...restingEntries.map((leg) => leg.stop)].reduce<number>(
-      (far, stop) => (validPrice(stop) ? farther(far, stop) : far),
-      planned,
+    const farthestKnown = [plannedStop, ...restingEntries.map((leg) => leg.stop)].reduce<number | undefined>(
+      (far, stop) => (validPrice(stop) ? farther(stop, far) : far),
+      validPrice(recorded) ? recorded : undefined,
     );
     const priced: { stop: number; size: number; loss: number }[] = [];
     let beyondEntries = 0;
     let candidateBeyond = false;
-    const priceAlone = (leg: EnforcedRiskLeg, candidate: boolean, stop: number) => {
+    let candidateUnstopped = false;
+    const priceAlone = (
+      leg: EnforcedRiskLeg & { readonly worstFill?: EnforcedRiskFill },
+      candidate: boolean,
+      stop: number,
+    ) => {
       if (leg.nativeSize === 0) return;
       const placed = placeEntry(leg);
       if ('unknown' in placed) {
@@ -545,18 +574,23 @@ const modelTrade = (
         else beyondEntries++;
         return;
       }
-      const exit = exitFill(stop, true);
+      // a stop already through the fill fires at once and exits at the fill
+      const atFill = exitFill(fillPrice, true);
+      const exit = isLong ? Math.min(exitFill(stop, true), atFill) : Math.max(exitFill(stop, true), atFill);
       const size = leg.nativeSize;
       priced.push({ stop, size, loss: loss(size, fillPrice, exit) + fee(size, fillPrice) + fee(size, exit) });
     };
     for (const leg of restingEntries) {
-      if (validPrice(leg.stop)) priceAlone(leg, false, farther(leg.stop, planned));
+      if (validPrice(leg.stop)) priceAlone(leg, false, farther(leg.stop, plannedStop));
       // without the host's record an unknown bracket has no floor: fail closed rather than price today's
-      else if (!validPrice(recorded)) {
+      else if (!validPrice(recorded) || farthestKnown === undefined) {
         if (leg.nativeSize !== 0) unknown ??= 'unknownBracket';
-      } else priceAlone(leg, false, farther(farthestKnown, planned));
+      } else priceAlone(leg, false, farthestKnown);
     }
-    for (const leg of ridingLegs) priceAlone(leg, true, planned);
+    for (const leg of ridingLegs) {
+      if (plannedStop !== undefined) priceAlone(leg, true, plannedStop);
+      else if (leg.nativeSize !== 0) candidateUnstopped = true;
+    }
     // nearest stop first, as the walk lists its slices
     const stops = [...new Set(priced.map((item) => item.stop))].sort((a, b) => (isLong ? b - a : a - b));
     const plannedSlices = stops.map((stop) => {
@@ -568,15 +602,18 @@ const modelTrade = (
       };
     });
     const farthestPriced = stops[stops.length - 1];
-    const unbounded = beyondEntries > 0 || candidateBeyond;
+    const unbounded = beyondEntries > 0 || candidateBeyond || candidateUnstopped;
     return {
       side,
-      stopState: 'planned',
+      // with no planned stop an order must bring its own, as from flat with no stop (`noStop`)
+      stopState: plannedStop !== undefined ? 'planned' : 'none',
       committedLoss: unbounded ? Infinity : priced.reduce((total, item) => total + item.loss, 0) + attachedLoss,
       maxLoss: resolveMaxLoss(
         book,
         policy.maxLoss,
-        farthestPriced !== undefined ? exitFill(farthestPriced, true) : (attachedExit ?? exitFill(planned, true)),
+        farthestPriced !== undefined
+          ? exitFill(farthestPriced, true)
+          : (attachedExit ?? (plannedStop !== undefined ? exitFill(plannedStop, true) : reference)),
       ),
       slices: plannedSlices,
       entriesBeyondLastStop: beyondEntries,
