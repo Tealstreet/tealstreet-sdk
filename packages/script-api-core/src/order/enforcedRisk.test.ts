@@ -2790,15 +2790,18 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       for (const terms of venueStates) {
         const remaining = terms === old ? old.size - filled : next.size;
         const truth = readEnforcedRiskBudget(
-          book(
-            [],
-            [
+          enforcedRiskBook({
+            positions: [
+              ...(position > 0 ? [openPosition(LONG, position, 60_000)] : []),
+              // what it filled before the amend is in the venue's position at the old price, its fee paid
+              ...(filled > 0 ? [openPosition(LONG, filled, old.price, LINEAR_BTCUSDT, { id: 'filled' })] : []),
+            ],
+            orders: [STOP],
+            extraEntries: [
               { side: OrderSide.Buy, price: terms.price, nativeSize: remaining, marketFilled: false },
-              // what it filled before the amend, at the old price
-              { side: OrderSide.Buy, price: old.price, nativeSize: filled, marketFilled: false },
               { side: OrderSide.Buy, price: 60_000, nativeSize: outcome.nativeSize, marketFilled: true },
             ],
-          ),
+          }),
           LONG,
         );
         if (
