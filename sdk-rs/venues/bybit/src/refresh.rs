@@ -580,10 +580,10 @@ impl BybitLinear {
                 derivatives.extend(std::mem::take(&mut list.derivatives));
                 order_caps.extend(std::mem::take(&mut list.order_caps));
             }
-            catalogs.insert(category, rows.clone());
             if category == Category::Option {
                 listed_options = Some(rows);
             } else {
+                catalogs.insert(category, rows.clone());
                 markets.extend(rows);
             }
         }
@@ -603,6 +603,9 @@ impl BybitLinear {
             self.market_refresh.active = Some(walk);
             self.fail_refresh(cx, error);
             return;
+        }
+        if listed {
+            catalogs.insert(Category::Option, listed_options.clone());
         }
         // Options append and expire in place, so no held option loses its market.
         let merged = option_listing::merge(&current, listed_options, |_| true);

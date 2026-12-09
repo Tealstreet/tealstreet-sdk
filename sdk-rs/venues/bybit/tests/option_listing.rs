@@ -295,6 +295,9 @@ fn a_failed_or_empty_option_listing_keeps_the_catalogue_and_retries_in_a_minute(
         respond(&mut h, "instruments-info", "option", None, body);
         assert_eq!(h.engine.store().markets()[..2], before[..2]);
         assert!(h.engine.store().market(LATER).unwrap().active);
+        // The listed catalogue survives too: a chain view still answers from it.
+        h.command(Command::FetchOptionChains { command: 7 });
+        assert!(h.result(7).unwrap().is_ok());
         assert_eq!(option_listings(&h), 0);
         h.advance(60_000.);
         assert_eq!(option_listings(&h), 1, "{body}");
