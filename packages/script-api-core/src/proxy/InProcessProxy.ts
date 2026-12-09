@@ -107,6 +107,19 @@ export class InProcessProxy implements ApiProxy {
           limit: opts?.limit,
         })) as ReadMethodResult<M>;
       }
+
+      case 'getOptionChains': {
+        const [opts] = args as ReadMethodArgs<'getOptionChains'>;
+        return (await this.adapter.getOptionChains(this.requireAccount(opts))) as ReadMethodResult<M>;
+      }
+      case 'getOptionChain': {
+        const [query, opts] = args as ReadMethodArgs<'getOptionChain'>;
+        return (await this.adapter.getOptionChain(query, this.requireAccount(opts))) as ReadMethodResult<M>;
+      }
+      case 'getAccountGreeks': {
+        const [opts] = args as ReadMethodArgs<'getAccountGreeks'>;
+        return (await this.adapter.getAccountGreeks(this.requireAccount(opts))) as ReadMethodResult<M>;
+      }
     }
 
     // Exhaustiveness check — if a new method lands in `ReadMethodName`

@@ -46,6 +46,9 @@ export const READ_METHOD_NAMES = [
   'getCombinedBalance',
   'getOrderbook',
   'getCandles',
+  'getOptionChains',
+  'getOptionChain',
+  'getAccountGreeks',
 ] as const;
 
 /**

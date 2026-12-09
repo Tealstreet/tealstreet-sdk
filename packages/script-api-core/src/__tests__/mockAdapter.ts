@@ -8,11 +8,14 @@
  * "the dispatcher actually called placeOrder" without spinning up safe-cex.
  */
 import type {
+  AccountGreeks,
   Balance,
   Candle,
   ExchangeName,
   MarginType,
   Market,
+  OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   Position,
@@ -50,6 +53,10 @@ export interface MockSeed {
   readonly orderbook?: Readonly<Record<string, OrderBook>>;
   /** Keyed `${account}::${symbol}::${timeframe}`. */
   readonly candles?: Readonly<Record<string, readonly Candle[]>>;
+  readonly optionChains?: Readonly<Record<string, readonly OptionChainSummary[]>>;
+  /** Keyed by account; filtered by underlying and expiry. */
+  readonly optionRows?: Readonly<Record<string, readonly OptionChainRow[]>>;
+  readonly accountGreeks?: Readonly<Record<string, readonly AccountGreeks[]>>;
 }
 
 /**
@@ -199,6 +206,15 @@ export const createMockAdapter = (seed: MockSeed): MockAdapter => {
       const list = seed.candles?.[`${account}::${symbol}::${timeframe}`] ?? [];
       return limit && limit < list.length ? list.slice(-limit) : list;
     },
+
+    getOptionChains: (account) => seed.optionChains?.[account] ?? [],
+    getOptionChain: (query, account) =>
+      (seed.optionRows?.[account] ?? []).filter(
+        (row) =>
+          row.market.option?.underlying === query.underlying &&
+          (query.expiry === undefined || row.market.option?.expiry === query.expiry),
+      ),
+    getAccountGreeks: (account) => seed.accountGreeks?.[account] ?? [],
 
     // ── Write surface — no real exchange; record the call for assertions. ──
     placeOrder: (opts, account) => {

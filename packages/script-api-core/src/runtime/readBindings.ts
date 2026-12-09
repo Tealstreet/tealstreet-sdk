@@ -1,6 +1,7 @@
 import type { Timeframe } from '@tealstreet/safe-cex/src/types';
 import type { CoreAdapter, MaybePromise } from '../adapter/AdapterContext';
 import type { ReadMethodName } from '../api/capabilities.types';
+import { toOptionChainQuery } from '../options/optionReads';
 import type { ApiPath } from './runtimeSurface';
 
 /**
@@ -386,6 +387,45 @@ export const CORE_READ_BINDINGS: Readonly<Record<ReadMethodName, ReadBinding>> =
         ...(limit === undefined ? {} : { limit }),
       });
     },
+  },
+  getOptionChains: {
+    method: 'getOptionChains',
+    path: 'api.getOptionChains',
+    summary:
+      'Option chains one account lists: chain id, underlying, index, premium and settle assets, and expiries (epoch ms). Accounts without option markets refuse.',
+    params: objectSchema({ account: ACCOUNT }),
+    costClass: 'store',
+    resultShape: 'rows',
+    invoke: (adapter, args) => adapter.getOptionChains(requireText(args, 'account')),
+  },
+  getOptionChain: {
+    method: 'getOptionChain',
+    path: 'api.getOptionChain',
+    summary:
+      "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price.",
+    params: objectSchema({
+      account: ACCOUNT,
+      underlying: text('Underlying asset, e.g. BTC.'),
+      chain: nullableText('Chain id from getOptionChains. Required when the underlying has more than one chain.'),
+      expiry: nullableCount('One expiry, epoch milliseconds, from getOptionChains. Null means every expiry.'),
+      right: { type: ['string', 'null'], enum: ['call', 'put', null], description: 'Calls or puts only. Null means both.' },
+      strikeMin: nullableCount('Lowest strike to include. Null means no lower bound.'),
+      strikeMax: nullableCount('Highest strike to include. Null means no upper bound.'),
+    }),
+    costClass: 'network',
+    resultShape: 'rows',
+    // The query copy keeps only its own fields, so `account` never reaches the venue.
+    invoke: (adapter, args) => adapter.getOptionChain(toOptionChainQuery(args), requireText(args, 'account')),
+  },
+  getAccountGreeks: {
+    method: 'getAccountGreeks',
+    path: 'api.getAccountGreeks',
+    summary:
+      'Account option greeks per underlying, with their convention and units. A null greek is unpublished, never zero.',
+    params: objectSchema({ account: ACCOUNT }),
+    costClass: 'network',
+    resultShape: 'rows',
+    invoke: (adapter, args) => adapter.getAccountGreeks(requireText(args, 'account')),
   },
 });
 

@@ -41,6 +41,9 @@ export const CORE_READ_API_PATHS = Object.freeze([
   readPath('getCombinedBalance'),
   readPath('getOrderbook'),
   readPath('getCandles'),
+  readPath('getOptionChains'),
+  readPath('getOptionChain'),
+  readPath('getAccountGreeks'),
 ] as const);
 
 export const CORE_WRITE_API_PATHS = Object.freeze([
@@ -196,6 +199,9 @@ export const CLI_READ_API_PATHS = Object.freeze([
   readPath('getCombinedBalance'),
   readPath('getOrderbook'),
   readPath('getCandles'),
+  readPath('getOptionChains'),
+  readPath('getOptionChain'),
+  readPath('getAccountGreeks'),
 ] as const);
 
 export const PORTABLE_READ_ONLY_API_PATHS = Object.freeze([

@@ -36,6 +36,9 @@ export type ReadMethods = Pick<
   | 'getCombinedBalance'
   | 'getOrderbook'
   | 'getCandles'
+  | 'getOptionChains'
+  | 'getOptionChain'
+  | 'getAccountGreeks'
 >;
 
 export type ReadMethodName = keyof ReadMethods;
