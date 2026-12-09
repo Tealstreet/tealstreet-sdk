@@ -40,9 +40,9 @@ and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 `enforcedRisk.ts` (classify, the forward function, the gate decision, the
 budget, the stop-edit rule and the max-loss bisection), `enforcedRiskSettings.ts`
 (the stored types and defaults, here because mobile's `settings.atoms.ts` is a
-permanent fork), `enforcedRiskReservations.ts` (Unknown sends stay reserved
-until seen or dismissed, never on a timer: TEAL-43) and `riskCurrency.ts` (the
-pure half of web's `riskSizing.ts`). Hosts resolve inputs through the order's
+permanent fork), `enforcedRiskReservations.ts` (every admitted opening send
+stays reserved until evidence tied to it releases it, never on a timer) and
+`riskCurrency.ts` (the pure half of web's `riskSizing.ts`). Hosts resolve inputs through the order's
 captured account binding; nothing here reads a store. Rules worth knowing
 before editing:
 
@@ -72,6 +72,9 @@ before editing:
   stops beyond, and an entry that opens a position no stop beyond it covers
   makes the loss unbounded (`beyondLastStop`). Sized and laddered stops beyond
   it count. This is gate-only; the chart's walk still ends at the stop.
+- **Stop edits: UI edits snap, programmatic edits are refused** (TEAL-464):
+  the host passes `'snap'` for a drag or a typed price in the UI and
+  `'refuse'` for any program's amend.
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
   takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
   record of the stop, never a book row that may already hold the edit, and the
@@ -97,7 +100,7 @@ before editing:
   loss than a market stop there, and a limit better than the trigger may never
   fill, so it exits at the trigger as a market exit.
 - **One-way: resting and reserved entries never earn closing credit.** This
-  side's resting entries, running chases and TWAPs, and reserved Unknown sends
+  side's resting entries, running chases and TWAPs, and reserved sends
   each count as fully opening here, whatever opposite position is open. That
   position can close first (its own stop, a reduce-only close), and the entry
   would then fill as an ungated opening. Only the candidate's own reducing
@@ -117,41 +120,63 @@ before editing:
   refused stop edit both return `message`, so every client says the same thing.
   A refused one-way flip sends nothing; its message says a reduce-only close
   goes through.
-- **One fill never releases two sends: each side keeps a growth ledger.**
-  `ReservationEvidence` orders carry `status` and `filledNative`. A seen order
-  spends its fill once it is `Closed` or `Canceled`, otherwise the most it may
-  still fill (re-read on every reconcile, so a fill past its first charge
-  spends the extra), and stays in state (`seenGrowth`) until final so a later
-  send never reads its fills as its own. Growth alone cannot say which send
-  filled, so a growth release is a guess (`releasedByGrowth`, not reserved):
-  together the releases never exceed growth since the ledger opened less what
-  seen orders spent, and when that room shrinks the latest releases are
-  reserved again. With no position to measure, every release is reserved
-  again until one is known. A send also needs growth of its own size since it
-  went Unknown.
-- **A dismissal counts as a fill.** `dismissReservation` keeps the send as a
-  seen order that filled its whole size: that size is spent, and the row stays
-  until its order is final or absent from the store. Every growth release on
-  its side is reserved again in the dismissal itself, since any of them may
-  have been its fill; the next reconcile releases those the remaining growth
-  still covers. Dismissing the send that really filled therefore never leaves
-  another live send unreserved, not even until the next reconcile. Re-recording
-  a send keeps what its ledger already charged (`chargedGrowth`), so its next
-  sighting settles against that charge. `enforcedRisk.test.ts` checks the
-  reserved total against a venue simulator over 20,000 random interleavings,
-  after every reconcile and every truthful dismissal (60 s timeout: CI is far
-  slower than a laptop).
-- **A release needs growth covering the send's whole size.** The float slack
-  in the growth checks is relative to the send and a few ulps of the position
-  values, and only covers measured growth short by rounding: a new release
-  needs positive growth since its send and in the side's remaining room, so
-  zero growth never releases a send, however small (a `1e-12` send at a
-  position of 1,000 included).
-- **An Unknown conditional send keeps its trigger.** A reservation carries
-  the admitted leg's `trigger`, and `reservedEntries` passes it on, so the
-  walk places the send at its trigger as it does a working conditional entry.
-  Without one, a conditional market buy would read as an immediate fill and
-  could pass a stop it activates beyond. Ordinary sends carry none.
+- **Every admitted opening send reserves** (design §4.4): market, limit,
+  conditional, each scaled leg, chase and TWAP. `reserveSend` must run in the
+  same synchronous step as the `enforceOpeningRisk` that admitted it, with no
+  await between. A reservation holds side, native size, the assumed fill and a
+  conditional's `trigger`, so the walk re-prices it at the current stops. The
+  gate reads `withReservations(book, state, account, symbol)`.
+- **Rule 2: a live row only deduplicates.** While the send's own working row (or a
+  chase/TWAP entry with its algo `id`) is in the book, row and reservation
+  count once: the reservation adds only what neither the row's remaining nor
+  its heard fills cover. A row that fills, shrinks or leaves releases nothing.
+- **Release evidence, all tied to that send, and nothing else.** No timer, no
+  elapsed time, no unattributed position growth (the growth ledger is gone:
+  with two sends overlapping it could free the wrong one).
+  - Rule 1, `releaseNotSent`: a throw before the send, or a definitive refusal.
+  - Rule 3, `absorbFills`: its own fills, matched by order or client order id, once
+    the store position certainly holds all of them. `recordFill` journals
+    every fill on the trade leg (reduce-only included) from the store position
+    as it is heard; until absorbed, a fill counts as a filled lot at its fill
+    price. A fill is absorbed only if it is in every explanation of the
+    position's move: a subset of heard fills plus whatever each held send may
+    have filled unheard (up to what its heard fills leave unexplained). The
+    true explanation is always among them, so evidence in any order never
+    credits one send with another's fill. More than 14 unabsorbed fills on a
+    leg absorb nothing until a venue read.
+  - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
+    `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
+    venue round trip later) that shows its order absent or final, applied
+    once the positions read issued after it is in the store. A send with no
+    venue id needs no opening order open on its side at all. A read issued
+    no earlier than a journal's `baselineAt` resyncs it; an older one leaves
+    it blind (no absorption) when a send it released may have filled unheard.
+  - Rule 5, `clearReservation(state, sendId, at)`: the trader's Clear. A cleared send
+    that may have filled unheard blinds its trade's journals until a read
+    issued after `at`.
+- **Risk-adding amends reserve too.** `reserveAmend` holds the order's full new
+  worst case (heard fills plus the new remaining) and replaces the order's row
+  until the venue shows the amend's price and trigger; settle it under
+  `amendSendId` with `acknowledgeSend`, or `releaseNotSent`, which restores
+  the terms before the amend.
+- **State shape:** `{ sends, journals }` from `NO_RESERVATIONS`. A send carries
+  `sendId`, `orderIds`, trade, side, terms (`price`, `nativeSize`,
+  `marketFilled`, `trigger?`, `amended?`), `readAfter?`, `absorbedNative` and
+  `pendingAmend?`. A journal per trade leg (`net`, `long`, `short`) carries
+  `baseline` (null while blind), `baselineAt` and the unabsorbed fills. A
+  journal is dropped once its trade holds no send. `enforcedRisk.test.ts`
+  checks, over 20,000 seeded runs of 2-5 overlapping sends (180 s timeout:
+  CI is far slower than a laptop), that the gate's book covers what the venue
+  may still put on the trade: in size after every step, and in committed loss
+  at a random quarter of them.
+- **Premises the host must keep** (accepted v1 limits): a fill of an order no
+  reservation holds (another device, the venue's site) reaches `recordFill`
+  before the position frame that holds it, or a held send's fill can read as
+  absorbed; `readAfter` is past the venue's signing window, so nothing still in
+  flight lands after a read that released it; the store position never falls
+  back to an older frame. Absorption waits while overlapping sends' possible
+  unheard fills could explain the move, and the send then double-counts until
+  rule 4 or 5 releases it.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
