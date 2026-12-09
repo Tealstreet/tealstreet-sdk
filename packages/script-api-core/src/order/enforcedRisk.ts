@@ -243,7 +243,7 @@ interface TradeModel {
   readonly candidateBeyondLastStop: boolean;
   /** A working entry or stop whose size or price cannot be read: the model is not an answer. */
   readonly unknown?: 'unknownSize' | 'noPrice';
-  /** With `stopPriceOverride`: whether the walk priced that stop at the override price. */
+  /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
 }
 
@@ -251,7 +251,11 @@ interface ModelOptions {
   readonly candidateLegs?: readonly EnforcedRiskLeg[];
   readonly attachedStop?: number;
   readonly withoutWorkingEntries?: boolean;
-  readonly stopPriceOverride?: { readonly orderId: string; readonly price: number };
+  readonly stopOverride?: {
+    readonly orderId: string;
+    readonly price: number;
+    readonly nativeSize?: EnforcedRiskStopSize;
+  };
 }
 
 const resolveMaxLoss = (book: EnforcedRiskBook, maxLoss: EnforcedRiskMaxLoss, conversionPrice: number): number => {
@@ -371,10 +375,12 @@ const modelTrade = (
     if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
     // A trailing stop is full only by the same evidence as any stop: a sized one (Binance COIN-M
     // reports them with `close: false`) protects only its native size. The chart's walk still ends at it.
-    const full = order.close === true || order.amount === 0;
+    const override = options.stopOverride?.orderId === order.id ? options.stopOverride : undefined;
+    const overriddenSize = override?.nativeSize;
+    const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
-    const overridden = options.stopPriceOverride?.orderId === order.id;
-    const trigger = overridden ? options.stopPriceOverride?.price : order.price;
+    const overridden = override !== undefined;
+    const trigger = override ? override.price : order.price;
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
     if (!validPrice(trigger)) {
       unknown ??= 'noPrice';
@@ -386,9 +392,12 @@ const modelTrade = (
     const limit = order.extra?.conditionalOrderPrice;
     const bufferedExit = exitFill(trigger, true);
     const limitExit = validPrice(limit) && (isLong ? limit < bufferedExit : limit > bufferedExit);
-    const size = full ? 0 : book.nativeRemaining(order);
-    // a sized stop with nothing left to close protects nothing
-    if (!full && size === 0) continue;
+    const size = full ? 0 : typeof overriddenSize === 'number' ? overriddenSize : book.nativeRemaining(order);
+    // a sized stop with nothing left to close protects nothing; an edit to nothing was still priced
+    if (!full && size === 0) {
+      if (typeof overriddenSize === 'number') overrideStopPriced = true;
+      continue;
+    }
     if (!full && !validSize(size)) {
       unknown ??= 'unknownSize';
       continue;
@@ -807,9 +816,15 @@ const stoppedLoss = (model: TradeModel) =>
  * bisection over the forward function, rounded toward the market to the price tick. It is the
  * farthest fitting tick wherever loss grows monotonically with distance; where it does not, it
  * is a fitting tick, never one past the max loss. Null when no price on the stop's side of the
- * market fits, or the walk cannot price that stop.
+ * market fits, or the walk cannot price that stop. `nativeSize` prices the stop at a size it is being
+ * edited to, rather than the book's.
  */
-export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: string): number | null => {
+export const maxLossStopPrice = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  stopOrderId: string,
+  nativeSize?: EnforcedRiskStopSize,
+): number | null => {
   const { policy } = book;
   if (policy.kind !== 'enforced' || !validPrice(book.referencePrice) || !conversionReady(book.ctx)) return null;
   if (!costsReady(book.ctx, policy)) return null;
@@ -820,7 +835,9 @@ export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, sto
   const isLong = side === PositionSide.Long;
   // the override replaces the book's copy of the stop's price, whichever price that copy holds
   const fitsAt = (price: number) => {
-    const model = modelTrade(book, side, policy, position, { stopPriceOverride: { orderId: stopOrderId, price } });
+    const model = modelTrade(book, side, policy, position, {
+      stopOverride: { orderId: stopOrderId, price, nativeSize },
+    });
     return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + EPSILON;
   };
   // the first tick strictly on the stop's side of the market, whether or not the reference is on one
@@ -859,20 +876,28 @@ export type EnforcedRiskStopEditRefusal =
   /** The stop is not a working stop loss on this trade, so the walk cannot price moving it farther. */
   | 'stopNotFound';
 
+/** A stop's size: native, or the whole position (a `close` or amount-0 stop). */
+export type EnforcedRiskStopSize = number | 'whole';
+
 /**
  * One stop edit. `fromPrice` is the trigger before this edit, from the host's own record of the
  * stop (the amend's source order), never a book row that may already hold the edit: direction and
  * risk are judged from these two prices alone, so the book's copy of the stop's price is ignored.
+ * A size edit passes `fromNativeSize` and `toNativeSize` the same way, from that record; omitted,
+ * the size is unchanged.
  */
 export interface EnforcedRiskStopEdit {
   readonly orderId: string;
   readonly fromPrice: number;
   readonly toPrice: number;
+  readonly fromNativeSize?: EnforcedRiskStopSize;
+  readonly toNativeSize?: EnforcedRiskStopSize;
 }
 
 export type EnforcedRiskStopEditDecision =
   | { readonly kind: 'allow' }
-  | { readonly kind: 'snap'; readonly price: number }
+  /** UI edits: the farthest price, or with a smaller size the smallest size, that keeps the max loss. */
+  | { readonly kind: 'snap'; readonly price: number; readonly nativeSize?: number }
   | {
       readonly kind: 'refuse';
       readonly reason: EnforcedRiskStopEditRefusal;
@@ -891,6 +916,26 @@ const refuseFarther = (reason: EnforcedRiskStopEditRefusal, why: string): Enforc
   message: `Stop not moved farther. ${why} ${STOP_CLOSER_STILL_WORKS}`,
 });
 
+const refuseSmaller = (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
+  kind: 'refuse',
+  reason,
+  maxLossPrice: null,
+  message: `Stop not made smaller. ${why} A larger stop, or moving it closer, still works.`,
+});
+
+/** How the edit changes the stop's size; unknown when it is not provably larger and cannot be read. */
+const stopSizeChange = ({
+  fromNativeSize: from,
+  toNativeSize: to,
+}: EnforcedRiskStopEdit): 'same' | 'larger' | 'smaller' | 'unknown' => {
+  if (from === undefined && to === undefined) return 'same';
+  if (to === 'whole') return from === 'whole' ? 'same' : 'larger';
+  if (to === undefined || !Number.isFinite(to) || to < 0) return 'unknown';
+  if (from === 'whole') return 'smaller';
+  if (from === undefined || !Number.isFinite(from) || from < 0) return 'unknown';
+  return to > from ? 'larger' : to < from ? 'smaller' : 'same';
+};
+
 /** Why the trade cannot be modelled right now, or the trade with the stop at its old price. */
 const stopEditDataGap = (
   book: EnforcedRiskBook,
@@ -904,18 +949,64 @@ const stopEditDataGap = (
   const position = sidePosition(book, side);
   if (position === null) return { reason: 'unknownSize' };
   const before = modelTrade(book, side, policy, position, {
-    stopPriceOverride: { orderId: edit.orderId, price: edit.fromPrice },
+    stopOverride: { orderId: edit.orderId, price: edit.fromPrice, nativeSize: edit.fromNativeSize },
   });
   return before.unknown ? { reason: before.unknown } : { position, before };
 };
 
 /**
- * R5 for a stop edit (§5.6): closer always passes, whatever the data. Farther passes while
- * committed loss stays within `max(maxLoss, committed loss before)`; past that, UI edits snap to
- * the max-loss price and programmatic amends refuse. Over-risked, a farther edit is refused. While
- * the trade cannot be modelled (positions unloaded, a size or price unreadable), or the walk cannot
- * price this stop (missing, unreadable, not a working reduce-only stop), farther refuses. Cancels
- * never reach here.
+ * The smallest lot multiple, from the requested size up, that a smaller stop at `price` may take: the
+ * minimum native size that keeps committed loss within `bound`, rounded up to the lot. Loss falls as
+ * the stop grows, so a bisection finds it. Null when none up to the old size fits.
+ */
+const smallestStopSize = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  position: SidePosition,
+  edit: EnforcedRiskStopEdit,
+  fits: (model: TradeModel) => boolean,
+): number | null => {
+  const lot = book.lotStep;
+  const to = edit.toNativeSize;
+  if (!validSize(lot) || typeof to !== 'number') return null;
+  const sizeOf = (k: number) => roundToNearestMultiple(k * lot, lot);
+  const fitsAt = (k: number) =>
+    fits(
+      modelTrade(book, side, policy, position, {
+        stopOverride: { orderId: edit.orderId, price: edit.toPrice, nativeSize: sizeOf(k) },
+      }),
+    );
+  let low = Math.max(0, Math.ceil(to / lot - 1e-9));
+  let high: number;
+  if (typeof edit.fromNativeSize === 'number') {
+    // the old size fitted; a snap never grows past it
+    high = Math.floor(edit.fromNativeSize / lot + 1e-9);
+    if (high < low || !fitsAt(high)) return null;
+  } else {
+    // from a whole-position stop: grow until the stop covers enough
+    high = Math.max(low, Math.ceil(position.nativeSize / lot - 1e-9), 1);
+    for (let i = 0; i < 64 && !fitsAt(high); i++) high *= 2;
+    if (!fitsAt(high)) return null;
+  }
+  if (fitsAt(low)) return sizeOf(low);
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (fitsAt(mid)) high = mid;
+    else low = mid;
+  }
+  return sizeOf(high);
+};
+
+/**
+ * R5 for a stop edit (§5.6). Closer or larger always passes, whatever the data. Farther passes while
+ * committed loss stays within `max(maxLoss, committed loss before)`; past that, UI edits snap to the
+ * max-loss price and programmatic amends refuse. A smaller stop can leave part of the position
+ * unstopped, so the whole committed loss decides it against the same bound; past it, UI edits snap to
+ * the smallest size within it at the new price (rounded up to the lot) and programmatic amends
+ * refuse. Over-risked, a farther or smaller edit is refused. While the trade cannot be modelled
+ * (positions unloaded, a size or price unreadable), or the walk cannot price this stop (missing,
+ * unreadable, not a working reduce-only stop), farther or smaller refuses. Cancels never reach here.
  */
 export const decideStopEdit = (
   book: EnforcedRiskBook,
@@ -935,10 +1026,21 @@ export const decideStopEdit = (
       message: 'Stop not moved: the new stop price cannot be read.',
     };
   }
+  const sizeChange = stopSizeChange(edit);
+  if (sizeChange === 'unknown') {
+    return {
+      kind: 'refuse',
+      reason: 'unknownSize',
+      maxLossPrice: null,
+      message: 'Stop not resized: its size cannot be read. A larger stop, or moving it closer, still works.',
+    };
+  }
   const isLong = side === PositionSide.Long;
   const reference = book.referencePrice;
-  // A long's stop at or above the market closes the trade: it can only cut risk.
-  if (validPrice(reference) && (isLong ? toPrice >= reference : toPrice <= reference)) return { kind: 'allow' };
+  // A long's stop at or above the market closes the trade: it can only cut risk, unless it closes less.
+  if (sizeChange !== 'smaller' && validPrice(reference) && (isLong ? toPrice >= reference : toPrice <= reference)) {
+    return { kind: 'allow' };
+  }
   if (!validPrice(fromPrice)) {
     return {
       kind: 'refuse',
@@ -947,20 +1049,44 @@ export const decideStopEdit = (
       message: "Stop not moved: the stop's current price cannot be read.",
     };
   }
-  if (isLong ? toPrice > fromPrice : toPrice < fromPrice) return { kind: 'allow' };
+  const farther = isLong ? toPrice < fromPrice : toPrice > fromPrice;
+  const closer = isLong ? toPrice > fromPrice : toPrice < fromPrice;
+  if (sizeChange === 'larger' ? !farther : sizeChange === 'same' && closer) return { kind: 'allow' };
+  const refuse = sizeChange === 'smaller' ? refuseSmaller : refuseFarther;
   const gap = stopEditDataGap(book, side, policy, edit);
-  if ('reason' in gap) return refuseFarther(gap.reason, REFUSAL_TEXT[gap.reason]);
+  if ('reason' in gap) return refuse(gap.reason, REFUSAL_TEXT[gap.reason]);
   const { position, before } = gap;
   const after = modelTrade(book, side, policy, position, {
-    stopPriceOverride: { orderId: edit.orderId, price: toPrice },
+    stopOverride: { orderId: edit.orderId, price: toPrice, nativeSize: edit.toNativeSize },
   });
   // a stop the walk does not hold would read as adding no loss wherever it moves
-  if (!after.overrideStopPriced) return refuseFarther('stopNotFound', STOP_NOT_FOUND_TEXT);
+  if (!after.overrideStopPriced) return refuse('stopNotFound', STOP_NOT_FOUND_TEXT);
+  if (sizeChange === 'smaller') {
+    // partially stopped before, the trade's loss is already unbounded: a smaller stop can only add to it
+    const beforeLoss = before.committedLoss;
+    const fits = (model: TradeModel) =>
+      !model.unknown &&
+      model.overrideStopPriced &&
+      model.committedLoss <= Math.max(model.maxLoss, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity) + EPSILON;
+    if (fits(after)) return { kind: 'allow' };
+    if (!(beforeLoss <= before.maxLoss + EPSILON)) return refuseSmaller('overRisked', REFUSAL_TEXT.overRisked);
+    const nativeSize = smallestStopSize(book, side, policy, position, edit, fits);
+    if (mode === 'snap' && nativeSize !== null) return { kind: 'snap', price: toPrice, nativeSize };
+    return {
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+      maxLossPrice: null,
+      message:
+        nativeSize === null
+          ? 'Stop not made smaller: that size risks more than the max loss.'
+          : `Stop not made smaller: that size risks more than the max loss. The smallest stop within it is ${nativeSize}.`,
+    };
+  }
   const beforeLoss = stoppedLoss(before);
   // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
   if (stoppedLoss(after) <= Math.max(after.maxLoss, beforeLoss) + EPSILON) return { kind: 'allow' };
   if (beforeLoss > before.maxLoss + EPSILON) return refuseFarther('overRisked', REFUSAL_TEXT.overRisked);
-  const maxLossPrice = maxLossStopPrice(book, side, edit.orderId);
+  const maxLossPrice = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   if (mode === 'snap' && maxLossPrice !== null) return { kind: 'snap', price: maxLossPrice };
   return {
     kind: 'refuse',

@@ -2480,3 +2480,203 @@ describe('the solve and the stop-edit cap', () => {
     expect(editStop(book, SHORT, 'stop', 60_900, 'refuse')).toEqual({ kind: 'allow' });
   });
 });
+
+describe('stop size edits (NX review)', () => {
+  // long 0.1 @ 60,000: a partial stop of 0.05 at 59,800 and a full stop at 58,900, about $71 at risk of $100
+  const ladder = (partial = 0.05, overrides: Partial<Parameters<typeof enforcedRiskBook>[0]> = {}) =>
+    enforcedRiskBook({
+      positions: [openPosition(LONG, 0.1, 60_000)],
+      orders: [stopOrder(LONG, 59_800, partial, { id: 'partial' }), stopOrder(LONG, 58_900, 0, { id: 'full' })],
+      ...overrides,
+    });
+  const resize = (
+    fromNativeSize: number | 'whole',
+    toNativeSize: number | 'whole',
+    toPrice = 59_800,
+    fromPrice = 59_800,
+  ) => ({
+    orderId: 'partial',
+    fromPrice,
+    toPrice,
+    fromNativeSize,
+    toNativeSize,
+  });
+  const lossAt = (book: EnforcedRiskBook, side = LONG) => readEnforcedRiskBudget(book, side)?.committedLoss ?? NaN;
+  /** The smallest lot multiple from `to` up to `from` whose book fits, by checking every one. */
+  const bruteForce = (from: number, to: number, fitsAt: (size: number) => boolean) => {
+    for (let k = Math.ceil(to / 0.001 - 1e-9); k <= Math.floor(from / 0.001 + 1e-9); k++) {
+      const size = Math.round(k) / 1000;
+      if (fitsAt(size)) return size;
+    }
+    return null;
+  };
+
+  it('a smaller stop that keeps the max loss passes; one past it refuses programmatically and snaps in the UI', () => {
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.04), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.01), 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+    });
+    const snap = decideStopEdit(ladder(), LONG, resize(0.05, 0.01), 'snap');
+    expect(snap).toMatchObject({ kind: 'snap', price: 59_800 });
+    const nativeSize = snap.kind === 'snap' ? (snap.nativeSize ?? NaN) : NaN;
+    expect(nativeSize).toBe(bruteForce(0.05, 0.01, (size) => lossAt(ladder(size)) <= 100 + 1e-9));
+    expect(lossAt(ladder(nativeSize))).toBeLessThanOrEqual(100);
+    expect(lossAt(ladder(nativeSize - 0.001))).toBeGreaterThan(100);
+  });
+
+  it('a stop made too small to cover the position leaves it unstopped, so it refuses', () => {
+    const only = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.1, 60_000)],
+      orders: [stopOrder(LONG, 59_800, 0.1, { id: 'partial' })],
+    });
+    expect(decideStopEdit(only, LONG, resize(0.1, 0.05), 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+    });
+    // the snap can only be the old size, which is no snap at all
+    expect(decideStopEdit(only, LONG, resize(0.1, 0.05), 'snap')).toMatchObject({ kind: 'snap', nativeSize: 0.1 });
+    // a whole-position stop made sized is smaller too
+    const whole = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.1, 60_000)],
+      orders: [stopOrder(LONG, 59_800, 0, { id: 'partial' })],
+    });
+    expect(decideStopEdit(whole, LONG, resize('whole', 0.05), 'refuse')).toMatchObject({ kind: 'refuse' });
+    expect(decideStopEdit(whole, LONG, resize('whole', 0.05), 'snap')).toMatchObject({ kind: 'snap', nativeSize: 0.1 });
+    // already partially stopped, a smaller stop refuses in either mode
+    expect(
+      decideStopEdit(
+        ladder(0.05, { orders: [stopOrder(LONG, 59_800, 0.05, { id: 'partial' })] }),
+        LONG,
+        resize(0.05, 0.04),
+        'snap',
+      ),
+    ).toMatchObject({
+      kind: 'refuse',
+      reason: 'overRisked',
+    });
+  });
+
+  it('larger, or closer at the same size, always passes; unknown data refuses only what could add risk', () => {
+    const unloaded = ladder(0.05, { positionsLoaded: false });
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 0.08), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 'whole'), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 0.05, 59_900), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 0.08, 59_900), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 0.04), 'snap')).toMatchObject({
+      kind: 'refuse',
+      reason: 'unknownSize',
+    });
+    // a closer stop that is smaller is still modelled
+    expect(decideStopEdit(unloaded, LONG, resize(0.05, 0.04, 59_900), 'refuse')).toMatchObject({ kind: 'refuse' });
+    // a size that cannot be read is never taken as larger
+    for (const [from, to] of [
+      [NaN, 0.04],
+      [0.05, NaN],
+      [0.05, -1],
+    ] as const) {
+      expect(decideStopEdit(ladder(), LONG, resize(from, to), 'snap')).toMatchObject({
+        kind: 'refuse',
+        reason: 'unknownSize',
+      });
+    }
+    expect(
+      decideStopEdit(
+        ladder(),
+        LONG,
+        { orderId: 'partial', fromPrice: 59_800, toPrice: 59_800, toNativeSize: 0.04 },
+        'snap',
+      ),
+    ).toMatchObject({
+      kind: 'refuse',
+      reason: 'unknownSize',
+    });
+    // moved past the market and made smaller, it is modelled, not waved through
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.01, 60_100), 'snap')).toMatchObject({ kind: 'refuse' });
+  });
+
+  it('farther and smaller together are judged on both; farther and larger snaps the price at the new size', () => {
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.03, 59_700), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.01, 59_700), 'refuse')).toMatchObject({ kind: 'refuse' });
+    const snapped = decideStopEdit(ladder(), LONG, resize(0.05, 0.01, 59_700), 'snap');
+    expect(snapped).toMatchObject({ kind: 'snap', price: 59_700 });
+    const fitsAt = (size: number) => {
+      const book = enforcedRiskBook({
+        positions: [openPosition(LONG, 0.1, 60_000)],
+        orders: [stopOrder(LONG, 59_700, size, { id: 'partial' }), stopOrder(LONG, 58_900, 0, { id: 'full' })],
+      });
+      return lossAt(book) <= 100 + 1e-9;
+    };
+    expect(snapped.kind === 'snap' && snapped.nativeSize).toBe(bruteForce(0.05, 0.01, fitsAt));
+    // larger but much farther: the price snaps, priced at the new size
+    const farther = decideStopEdit(ladder(), LONG, resize(0.05, 0.06, 58_000), 'snap');
+    expect(farther).toMatchObject({ kind: 'snap' });
+    expect(farther).not.toHaveProperty('nativeSize');
+  });
+
+  it('the short side mirrors it', () => {
+    const short = (partial: number) =>
+      enforcedRiskBook({
+        positions: [openPosition(SHORT, 0.1, 60_000)],
+        orders: [stopOrder(SHORT, 60_200, partial, { id: 'partial' }), stopOrder(SHORT, 61_100, 0, { id: 'full' })],
+      });
+    const edit = resize(0.05, 0.01, 60_200, 60_200);
+    expect(decideStopEdit(short(0.05), SHORT, edit, 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+    });
+    const snap = decideStopEdit(short(0.05), SHORT, edit, 'snap');
+    expect(snap.kind === 'snap' && snap.nativeSize).toBe(
+      bruteForce(0.05, 0.01, (size) => lossAt(short(size), SHORT) <= 100 + 1e-9),
+    );
+  });
+
+  it('never lets a smaller stop take committed loss past the max loss, and the UI snap matches brute force', () => {
+    const RUNS = 1_500;
+    const seen = { allow: 0, snap: 0, refuse: 0 };
+    for (let run = 0; run < RUNS; run++) {
+      const random = seededRandom(500_000 + run);
+      const pick = (n: number) => Math.floor(random() * n);
+      const side = random() < 0.5 ? LONG : SHORT;
+      const isLong = side === LONG;
+      const away = (distance: number) => (isLong ? 60_000 - distance : 60_000 + distance);
+      const size = (20 + pick(100)) * 0.001;
+      const fromSize = (1 + pick(Math.round(size / 0.001))) * 0.001;
+      const toSize = pick(Math.round(fromSize / 0.001)) * 0.001;
+      const stopAt = away(50 + pick(900));
+      const toPrice = random() < 0.3 ? away(Math.abs(60_000 - stopAt) + pick(300)) : stopAt;
+      const fullAt = random() < 0.85 ? away(Math.abs(60_000 - stopAt) + 100 + pick(1_500)) : null;
+      const entry = random() < 0.3 ? [limitEntry(side, away(pick(400)), (1 + pick(30)) * 0.001)] : [];
+      const book = (stopSize: number, price: number) =>
+        enforcedRiskBook({
+          positions: [openPosition(side, size, 60_000)],
+          orders: [
+            // the fixture reads a stop of size 0 as a whole-position stop: resized to nothing, it is gone
+            ...(stopSize > 0 ? [stopOrder(side, price, stopSize, { id: 'partial' })] : []),
+            ...(fullAt === null ? [] : [stopOrder(side, fullAt, 0, { id: 'full' })]),
+            ...entry,
+          ],
+        });
+      const before = lossAt(book(fromSize, stopAt), side);
+      const bound = Math.max(100, Number.isFinite(before) ? before : -Infinity) + 1e-9;
+      const fitsAt = (stopSize: number) => lossAt(book(stopSize, toPrice), side) <= bound;
+      const edit = resize(fromSize, toSize, toPrice, stopAt);
+      for (const mode of ['refuse', 'snap'] as const) {
+        const decision = decideStopEdit(book(fromSize, stopAt), side, edit, mode);
+        seen[decision.kind]++;
+        const context = () =>
+          JSON.stringify({ run, side, size, fromSize, toSize, stopAt, toPrice, fullAt, entry, decision });
+        if (decision.kind === 'allow' && !fitsAt(toSize)) throw new Error(`allowed past the max loss: ${context()}`);
+        if (decision.kind === 'snap') {
+          if (mode === 'refuse' || decision.nativeSize !== bruteForce(fromSize, toSize, fitsAt)) {
+            throw new Error(`snap differs from brute force ${bruteForce(fromSize, toSize, fitsAt)}: ${context()}`);
+          }
+        }
+        if (decision.kind === 'refuse' && fitsAt(toSize)) throw new Error(`refused a size that fits: ${context()}`);
+      }
+    }
+    expect(seen.allow).toBeGreaterThan(RUNS / 5);
+    expect(seen.snap).toBeGreaterThan(RUNS / 20);
+    expect(seen.refuse).toBeGreaterThan(RUNS / 5);
+  }, 120_000);
+});
