@@ -175,6 +175,40 @@ and leaves `key` alone. `deriveSubaccountId` picks a subaccount.
   is not a second fill), with its fee and realized PnL. `label` is the client
   order id.
 
+## Trading (PR 4)
+
+Writes run one at a time through an engine serial plan, in `src/trading.rs`.
+
+- **Orders.** `private/order` with the order fields, `referral_code`, and the
+  signed `nonce`, `signature_expiry_sec`, `signer` and `signature`. The same request
+  carries the session-login headers. The step in `src/order_sign.rs` fixes the nonce
+  and expiry at dispatch:
+  - nonce: the engine's `DERIVE` domain, keyed by the session-key address:
+    `floor(ms) × 10^6`, or one more than the last nonce;
+  - expiry: the dispatch second plus 100 days for a resting order (gtc,
+    post_only), or 300 s for market, IOC and FOK. Derive allows at most 120 days,
+    and an order leaves the book 5 s before its expiry.
+- **Order shape.** Limit takes `gtc`, `post_only`, `ioc` or `fok`. Market sends
+  no `time_in_force`; its `limit_price` is the ticker's `maxp` for a buy or
+  `minp` for a sell, rounded inward to the tick. `reduce_only` is accepted only on
+  market, IOC and FOK, as Derive requires. `clientOrderId` is the `label`
+  (1 to 64 bytes, unique among open orders). Trigger, protective, STP and
+  option fields are refused before sending.
+- **`max_fee`** is a cap, not the fee charged:
+  `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to
+  0.000001.
+- **Replies.**
+  - A `result` at HTTP 200 is accepted. An order reply's `order_id` completes the
+    command, and the row updates the store.
+  - A JSON-RPC error envelope below HTTP 500 is Rejected, except -32603
+    (internal error).
+  - Anything else is Unknown and is never resent.
+  - Every write is followed by a subaccount snapshot.
+- **Cancel.** `private/cancel {order_id, subaccount_id, instrument_name}` and
+  `private/cancel_by_instrument {subaccount_id, instrument_name}`.
+- **Not yet:** amend (`private/replace`), trigger orders, leverage, margin type and
+  position mode. These are refused as unsupported.
+
 ## Attribution
 
 The `referral_code` on every order-writing call is the single crate constant
