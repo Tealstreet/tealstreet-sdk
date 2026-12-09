@@ -3,7 +3,7 @@ export type QuantityUnits = 'base' | 'nativePlacement' | 'inverseNative' | 'cont
 
 /** What a venue accepts on an option market (`safe_cex_engine::OptionCapabilities`). */
 export interface OptionCapabilities {
-  /** `fetchOptionChain` and `fetchOptionExpiries` answer. */
+  /** `fetchOptionChains` and `fetchOptionChain` answer. */
   chain: boolean;
   /** `derived`: the venue reports position greeks only, for hosts to sum. */
   accountGreeks: 'none' | 'venue' | 'derived';

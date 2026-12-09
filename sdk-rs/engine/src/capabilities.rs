@@ -81,7 +81,7 @@ pub struct Capabilities {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionCapabilities {
-    /// `FetchOptionChain` and `FetchOptionExpiries` answer.
+    /// `FetchOptionChains` and `FetchOptionChain` answer.
     pub chain: bool,
     pub account_greeks: OptionGreeksSource,
     /// Limit orders priced by `implied_volatility`, never converted locally.

@@ -132,6 +132,10 @@ fn respond(h: &mut Harness, path: &str, category: &str, extra: Option<&str>, bod
 }
 
 fn ready(private: bool) -> Harness {
+    ready_with(private, OPTIONS)
+}
+
+fn ready_with(private: bool, option_catalogue: &str) -> Harness {
     let mut h = Harness::started(options(private));
     if private {
         h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
@@ -148,7 +152,7 @@ fn ready(private: bool) -> Harness {
             respond(&mut h, "fee-rate", category, None, EMPTY);
         }
     }
-    respond(&mut h, "instruments-info", "option", None, OPTIONS);
+    respond(&mut h, "instruments-info", "option", None, option_catalogue);
     respond(
         &mut h,
         "instruments-info",
@@ -163,7 +167,10 @@ fn ready(private: bool) -> Harness {
     );
     respond(&mut h, "instruments-info", "linear", None, &linear);
     assert!(h.engine.store().loaded().markets);
-    assert_eq!(h.engine.store().markets().len(), 6);
+    assert_eq!(
+        h.engine.store().markets().len(),
+        4 + option_catalogue.matches("\"optionsType\"").count()
+    );
     respond(&mut h, "tickers", "option", Some("baseCoin=ETH"), EMPTY);
     respond(
         &mut h,
@@ -247,7 +254,19 @@ fn discovery_is_atomic_across_categories_and_preserves_classification_and_option
     assert_eq!(product.kind, ProductKind::Call);
     assert_eq!(product.strike, Some(100000.0));
     assert_eq!(product.settlement_asset.as_deref(), Some("USDT"));
+    assert_eq!(product.chain.as_deref(), Some("BTCUSDT"));
+    assert_eq!(product.index.as_deref(), Some("BTCUSDT"));
+    assert_eq!(product.settlement_price, None);
     assert_eq!(store.market(OPTION).unwrap().limits.leverage.max, 1.0);
+    assert_eq!(store.market(OPTION).unwrap().is_inverse, Some(false));
+    assert!(
+        store
+            .derivative_products()
+            .unwrap()
+            .iter()
+            .filter(|row| row.kind == ProductKind::Future)
+            .all(|row| row.chain.is_none() && row.index.is_none())
+    );
     assert_eq!(store.market("BTCUSD").unwrap().is_inverse, Some(true));
     assert!(
         h.sent_on("public/option")
@@ -268,6 +287,7 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
         command: 51,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: Some(OptionRight::Call),
             strike_min: Some(90000.0),
@@ -279,12 +299,19 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
         serde_json::from_str(h.result(51).unwrap().as_ref().unwrap()).unwrap();
     assert_eq!(chain.len(), 1);
     assert_eq!(chain[0]["market"]["option"]["right"], "call");
+    assert_eq!(chain[0]["market"]["option"]["chain"], "BTCUSDT");
+    assert_eq!(chain[0]["market"]["option"]["index"], "BTCUSDT");
+    assert!(chain[0]["market"]["option"]["settlementPrice"].is_null());
+    assert_eq!(chain[0]["market"]["isInverse"], false);
     assert_eq!(chain[0]["quote"]["greeks"]["delta"], 0.4);
-    h.command(Command::FetchOptionExpiries {
-        command: 52,
-        underlying: "BTC".into(),
-    });
-    assert_eq!(h.result(52).unwrap().as_ref().unwrap(), "[1798185600000.0]");
+    h.command(Command::FetchOptionChains { command: 52 });
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(h.result(52).unwrap().as_ref().unwrap()).unwrap(),
+        serde_json::json!([
+            {"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
+            {"chain":"ETHUSDT","underlying":"ETH","index":"ETHUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
+        ])
+    );
     h.command(Command::FetchAccountGreeks { command: 53 });
     let request = h.take("/v5/asset/coin-greeks");
     assert!(Harness::header(&request, "X-BAPI-SIGN").is_some());
@@ -611,6 +638,7 @@ fn malformed_option_queries_fail_instead_of_succeeding_with_partial_rows() {
         command: 102,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -1423,6 +1451,7 @@ fn option_queries_are_managed_command_reads() {
         command: 91,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -1438,16 +1467,136 @@ fn option_queries_are_managed_command_reads() {
     assert!(Harness::header(&greeks, "X-BAPI-SIGN").is_some());
 }
 
-/// Q2: option expiries are answered from the catalogue only under the
+/// An underlying listed in two chains (USDT and USDC settled) needs the query to
+/// name one; the refusal precedes any request.
+#[test]
+fn an_option_chain_query_naming_no_chain_of_several_is_refused_before_sending() {
+    let usdc = r#"{"symbol":"BTC-25DEC26-100000-C","status":"Trading","baseCoin":"BTC","quoteCoin":"USDC","settleCoin":"USDC","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}}"#;
+    let catalogue = OPTIONS.replacen(r#""list":["#, &format!(r#""list":[{usdc},"#), 1);
+    let mut h = ready_with(true, &catalogue);
+    h.command(Command::FetchOptionChains { command: 60 });
+    let chains: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(60).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(
+        chains
+            .iter()
+            .map(|c| c["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["BTCUSDC", "BTCUSDT", "ETHUSDT"]
+    );
+    h.requests.clear();
+    h.command(Command::FetchOptionChain {
+        command: 61,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let error = failed(&h, 61);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        error.message.contains("BTCUSDC, BTCUSDT"),
+        "{}",
+        error.message
+    );
+    assert!(!h.has_request("/v5/market/tickers"), "nothing is sent");
+    h.command(Command::FetchOptionChain {
+        command: 62,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: Some("BTCUSDC".into()),
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let quotes = QUOTE.replace("BTC-25DEC26-100000-C-USDT", "BTC-25DEC26-100000-C");
+    respond(&mut h, "tickers", "option", Some("baseCoin=BTC"), &quotes);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(62).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["market"]["symbol"], "BTC-25DEC26-100000-C");
+    assert_eq!(rows[0]["market"]["option"]["chain"], "BTCUSDC");
+    assert_eq!(rows[0]["market"]["option"]["settleAsset"], "USDC");
+}
+
+/// An unqualified query resolves to the underlying's sole chain at admission, so a
+/// chain a refresh lists while the read is in flight cannot widen its answer.
+#[test]
+fn an_option_chain_query_keeps_its_admitted_chain_across_a_refresh() {
+    let usdc = r#"{"symbol":"BTC-25DEC26-100000-C","status":"Trading","baseCoin":"BTC","quoteCoin":"USDC","settleCoin":"USDC","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}}"#;
+    let mut h = ready(false);
+    h.command(Command::FetchOptionChain {
+        command: 63,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let chain = h.take("/v5/market/tickers");
+    h.command(Command::Venue {
+        command: 64,
+        action: safe_cex_engine::VenueAction::RefreshMarkets,
+    });
+    for category in ["linear", "inverse"] {
+        respond(
+            &mut h,
+            "instruments-info",
+            category,
+            Some("status=PreLaunch"),
+            EMPTY,
+        );
+    }
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        support::INSTRUMENTS,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "inverse",
+        None,
+        &inverse_instruments().replace(r#""category":"linear""#, r#""category":"inverse""#),
+    );
+    let catalogue = OPTIONS.replacen(r#""list":["#, &format!(r#""list":[{usdc},"#), 1);
+    respond(&mut h, "instruments-info", "option", None, &catalogue);
+    assert!(h.result(64).unwrap().is_ok());
+    let usdc_quote = QUOTE
+        .replace("BTC-25DEC26-100000-C-USDT", "BTC-25DEC26-100000-C")
+        .replace(r#"{"retCode":0,"retMsg":"OK","result":{"list":["#, "")
+        .replace("]}}", "");
+    let quotes = QUOTE.replacen(r#""list":["#, &format!(r#""list":[{usdc_quote},"#), 1);
+    h.reply(chain.id, 200, &quotes);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(63).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["market"]["option"]["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["BTCUSDT"]
+    );
+}
+
+/// Q2: option chains are answered from the catalogue only under the
 /// command's own admitted authority.
 #[test]
-fn option_expiries_need_command_authority() {
+fn option_chains_need_command_authority() {
     let mut h = ready(true);
     support::park_owners(&mut h);
-    h.command(Command::FetchOptionExpiries {
-        command: 93,
-        underlying: "BTC".into(),
-    });
+    h.command(Command::FetchOptionChains { command: 93 });
     let error = failed(&h, 93);
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 93).count(), 1);
@@ -1501,6 +1650,7 @@ fn an_option_chain_read_expires_as_a_timeout() {
         command: 94,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,

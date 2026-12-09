@@ -2015,6 +2015,18 @@ impl Store {
             rows.iter()
                 .map(|row| crate::market_output::optional(row.strike)),
         );
+        // Appended after the original columns, so older readers ignore them.
+        w.f64s(
+            rows.iter()
+                .map(|row| crate::market_output::optional(row.settlement_price)),
+        );
+        for row in rows {
+            let refs = [
+                w.optional_string(row.chain.as_deref()),
+                w.optional_string(row.index.as_deref()),
+            ];
+            w.u32s(refs);
+        }
         w.end();
     }
 
@@ -4170,6 +4182,9 @@ mod tests {
             premium_asset: None,
             style: None,
             settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
         }]);
         let metadata = PositionGreeks {
             position_id: store.positions[0].id.clone(),

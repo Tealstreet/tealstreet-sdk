@@ -361,6 +361,13 @@ pub struct DerivativeProduct {
     pub premium_asset: Option<String>,
     pub style: Option<String>,
     pub settlement: Option<String>,
+    /// Options only: the venue-scoped chain this instrument belongs to (every expiry
+    /// and strike sharing underlying, index and settlement), never the EIP-712 chain.
+    pub chain: Option<String>,
+    /// Options only: the price index the option settles against.
+    pub index: Option<String>,
+    /// Published after settlement; absent before.
+    pub settlement_price: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -383,6 +390,8 @@ pub struct PositionGreeks {
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainQuery {
     pub underlying: String,
+    /// Required when the underlying has more than one chain.
+    pub chain: Option<String>,
     pub expiry: Option<f64>,
     #[serde(default, deserialize_with = "replayed_enum::optional")]
     pub right: Option<OptionRight>,

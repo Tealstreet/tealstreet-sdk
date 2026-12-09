@@ -270,10 +270,10 @@ for (const inverse of [false, true]) for (const options of [false, true]) {
       }
       const query = { underlying: 'BTC', expiry: EXPIRY, right: 'call', strikeMin: 99999, strikeMax: 100001 };
       assert.deepEqual(chain(native.command({ op: 'fetchOptionChain', query })), chain(await reference.exchange.fetchOptionChain(query)));
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'BTC' }), await reference.exchange.fetchOptionExpiries('BTC'));
+      const chains = native.command({ op: 'fetchOptionChains' });
+      assert.deepEqual(chains, await reference.exchange.fetchOptionChains());
+      assert.deepEqual(chains.map((c) => c.underlying), ['BTC', 'ETH'], 'one chain per listed underlying, none for SOL');
       assert.deepEqual(native.command({ op: 'fetchAccountGreeks' }), await reference.exchange.fetchAccountGreeks());
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'ETH' }), await reference.exchange.fetchOptionExpiries('ETH'));
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'SOL' }), []);
       assert.deepEqual(chain(native.command({ op: 'fetchOptionChain', query: { underlying: 'ETH', right: 'put' } })), chain(await reference.exchange.fetchOptionChain({ underlying: 'ETH', right: 'put' })));
       assert(nativeStore.marketsBySymbol[ETH_PUT] && nativeStore.tickersBySymbol[ETH_PUT].mark > 0, 'discovery and quote seeding include a second listed underlying');
       const optionSocket = native.sockets.find((socket) => socket.url.endsWith('/public/option'));

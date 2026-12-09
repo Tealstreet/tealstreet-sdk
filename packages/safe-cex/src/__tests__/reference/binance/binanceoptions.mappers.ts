@@ -88,10 +88,16 @@ export const mapBinanceOptionMarket = (
       settlement: 'cash',
       premiumAsset: raw.quoteAsset,
       settleAsset: contract.settleAsset,
+      // Binance names a chain, and the index it settles against, by its underlying (`BTCUSDT`).
+      chain: raw.underlying,
+      index: raw.underlying,
+      // Only trading options are listed, and none of those has settled.
+      settlementPrice: null,
     },
     // Prices and quantities are per contract, and a contract is `info.unit` of the underlying.
     contractSize: 1,
     isExpiring: true,
+    isInverse: false,
     info: raw,
   };
 };

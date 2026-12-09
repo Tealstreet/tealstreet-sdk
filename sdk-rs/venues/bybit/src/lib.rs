@@ -2984,7 +2984,12 @@ fn market_from_wire(m: &Instrument<'_>, variant: Variant, category: Category) ->
         },
         contract_size: (category == Category::Option).then_some(1.0),
         is_expiring: Some(expiring || category == Category::Option),
-        is_inverse: (category == Category::Inverse).then_some(true),
+        // A USDT option is a fixed size of the underlying, never an inverse contract.
+        is_inverse: match category {
+            Category::Inverse => Some(true),
+            Category::Option => Some(false),
+            _ => None,
+        },
         is_spot: variant.is_spot().then_some(true),
         is_perpetual: Some(!variant.is_spot() && category != Category::Option && !expiring),
         is_read_only: None,
@@ -3020,9 +3025,20 @@ fn derivative_from_wire(row: &Instrument<'_>, category: Category) -> Option<Deri
     } else {
         None
     };
+    let option = category == Category::Option;
+    let settle = row
+        .settle_coin
+        .as_deref()
+        .unwrap_or(row.quote_coin.as_ref());
     Some(DerivativeProduct {
         market: 0,
         kind,
+        // Bybit names no chain or index: one chain per base and settle coin (its display
+        // name's `BTCUSDT-` family), settling against the base coin's index in the quote coin.
+        chain: option.then(|| format!("{}{settle}", row.base_coin)),
+        index: option.then(|| format!("{}{}", row.base_coin, row.quote_coin)),
+        // The catalogue lists live options only; none has settled.
+        settlement_price: None,
         underlying: row.base_coin.to_string(),
         expiry: present(&row.delivery_time)
             .map(float)
@@ -3977,10 +3993,7 @@ impl Venue for BybitLinear {
         match command {
             // The engine binds the command when each read is admitted.
             Command::FetchOptionChain { command: _, query } => self.fetch_option_chain(cx, query),
-            Command::FetchOptionExpiries {
-                command: _,
-                underlying,
-            } => self.fetch_option_expiries(cx, &underlying),
+            Command::FetchOptionChains { command: _ } => self.fetch_option_chains(cx),
             Command::FetchAccountGreeks { command: _ } => self.fetch_account_greeks(cx),
             Command::SubscribeOrderBook { symbol } => self.subscribe_book(cx, symbol),
             Command::UnsubscribeOrderBook { symbol } => self.unsubscribe_book(cx, &symbol),

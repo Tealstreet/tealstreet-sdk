@@ -167,6 +167,9 @@ describe('PublicExchangeFactory', () => {
         settlement: 'cash',
         settleAsset: 'USDC',
         premiumAsset: 'USDC',
+        chain: 'BTCUSDC',
+        index: 'BTCUSDC',
+        settlementPrice: null,
       },
     } satisfies Market;
     mockExchange.fetchMarkets.mockResolvedValueOnce([linear]).mockResolvedValueOnce([linear, option]);

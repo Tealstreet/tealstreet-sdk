@@ -13,7 +13,7 @@ readers ignore. A reader of an older engine sees no `optionCapabilities` key.
 Callers:
 
 - **NX** (`apps/web/src/utils/exchange/delegatedExchange.ts`, after the import):
-  map `optionChain`/`optionExpiries` from `optionCapabilities?.chain` and
+  map `optionChain`/`optionChains` from `optionCapabilities?.chain` and
   `accountGreeks` from `optionCapabilities?.accountGreeks === 'venue'`, as
   `RustEngineExchange.capabilities` does, instead of from `options`.
 - **Mobile**: the same mapping wherever it reads `fetchEngineCapabilities`.

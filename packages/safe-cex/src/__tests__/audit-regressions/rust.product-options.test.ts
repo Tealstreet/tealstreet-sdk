@@ -74,7 +74,7 @@ it.each(['binance', 'okx', 'grvt', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hy
     Object.assign(exchange, { host: { command, dispose: vi.fn() } });
     adoptEngineCapabilities(exchange);
     expect(() => exchange.fetchOptionChain({ underlying: 'BTC' })).toThrow(/Options are not enabled/);
-    expect(() => exchange.fetchOptionExpiries('BTC')).toThrow(/Options are not enabled/);
+    expect(() => exchange.fetchOptionChains()).toThrow(/Options are not enabled/);
     expect(() => exchange.fetchAccountGreeks()).toThrow(/Options are not enabled/);
     const plain: PlaceOrderOpts = {
       symbol: 'BTCUSDT',
@@ -97,7 +97,7 @@ it('projects the option record onto exchange.capabilities, each read from its ow
     options: true,
     optionCapabilities: BYBIT_OPTION_CAPABILITIES,
     optionChain: true,
-    optionExpiries: true,
+    optionChains: true,
     accountGreeks: true,
   });
   const derived = setup('bybit', { enableOptionMarkets: true });
@@ -105,11 +105,11 @@ it('projects the option record onto exchange.capabilities, each read from its ow
     options: true,
     optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, chain: false, accountGreeks: 'derived' },
   });
-  expect(derived.capabilities).toMatchObject({ optionChain: false, optionExpiries: false, accountGreeks: false });
+  expect(derived.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
   // A record-less engine (one that predates it) answers no option read even with the flag on.
   const recordless = setup('bybit', { enableOptionMarkets: true });
   adoptEngineCapabilities(recordless, { options: true, optionCapabilities: undefined });
-  expect(recordless.capabilities).toMatchObject({ optionChain: false, optionExpiries: false, accountGreeks: false });
+  expect(recordless.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
 });
 
 it('rejects legacy TS public providers before native product construction', async () => {

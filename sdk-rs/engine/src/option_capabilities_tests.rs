@@ -28,13 +28,17 @@ const RECORD: OptionCapabilities = OptionCapabilities {
 #[derive(Default)]
 struct Probe {
     commands: Vec<Command>,
+    chainless: bool,
 }
 
 impl Venue for Probe {
     type Pending = ();
     fn capabilities(&self) -> crate::Capabilities {
         crate::Capabilities {
-            options: Some(RECORD),
+            options: Some(OptionCapabilities {
+                chain: !self.chainless,
+                ..RECORD
+            }),
             ..crate::Capabilities::BASE
         }
     }
@@ -91,7 +95,11 @@ fn market(symbol: &str) -> Market {
 }
 
 fn engine() -> Engine<Probe> {
-    let mut engine = crate::test_support::seeded_engine(Probe::default());
+    engine_for(Probe::default())
+}
+
+fn engine_for(probe: Probe) -> Engine<Probe> {
+    let mut engine = crate::test_support::seeded_engine(probe);
     let store = engine.store_mut();
     store.set_markets(vec![market(PERP), market(OPTION)]);
     store.set_derivative_products(vec![DerivativeProduct {
@@ -104,6 +112,9 @@ fn engine() -> Engine<Probe> {
         premium_asset: Some("USDC".into()),
         style: Some("european".into()),
         settlement: Some("cash".into()),
+        chain: Some("ETHUSDC".into()),
+        index: Some("ETHUSDC".into()),
+        settlement_price: None,
     }]);
     engine
 }
@@ -228,4 +239,22 @@ fn reads_the_record_lacks_are_refused() {
         .expect("derived greeks are summed by hosts, not fetched");
     assert_eq!(error.message, "Probe options report no account greeks");
     assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn a_record_without_a_chain_refuses_both_chain_reads() {
+    let mut engine = engine_for(Probe {
+        chainless: true,
+        ..Probe::default()
+    });
+    let query = serde_json::from_str(r#"{"underlying":"ETH"}"#).unwrap();
+    for command in [
+        Command::FetchOptionChains { command: 1 },
+        Command::FetchOptionChain { command: 2, query },
+    ] {
+        let error = send(&mut engine, command).expect("no chain is published");
+        assert_eq!(error.message, "Probe options publish no option chain");
+        assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
 }
