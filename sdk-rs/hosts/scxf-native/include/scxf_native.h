@@ -9,6 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Defined by headers that decode revision-2 patches and declare
+ * scxf_session_reset, so a binding built against an older header can tell. */
+#define SCXF_NATIVE_SESSION_RESET 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
