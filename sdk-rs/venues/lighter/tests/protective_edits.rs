@@ -92,6 +92,82 @@ fn replacement(e: &mut Engine<Lighter>, t: &mut Timers) -> HttpRequest {
     request(e, NOW + 100.0, "sendTx")
 }
 #[test]
+fn missing_exact_original_refuses_terminally_as_a_warning_until_recaptured() {
+    for missing in ["order_expiry", "client_order_index", "order_flags"] {
+        let (mut engine, feeds, _) = boot();
+        let mut row = original();
+        row.as_object_mut().unwrap().remove(missing);
+        message(
+            &mut engine,
+            feeds.private,
+            NOW,
+            &json!({"channel":"account_all_orders", "orders":[row]}).to_string(),
+        );
+        drain_at(&mut engine, &mut vec![], NOW);
+        let unchanged = engine.store().order("42").unwrap().clone();
+        for command in [8, 9] {
+            engine.handle(
+                NOW,
+                Event::Command(Command::AmendOrder {
+                    command,
+                    id: "42".into(),
+                    price: Some(85.0),
+                    amount: Some(1.0),
+                }),
+            );
+            let out = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW);
+            assert!(
+                !out.iter()
+                    .any(|action| matches!(action, Action::Http(_) | Action::SetTimer { .. })),
+                "{missing}: {out:?}"
+            );
+            let failures: Vec<_> = out
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures.len(), 1, "{missing}: {out:?}");
+            let error = failures[0];
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+            );
+            assert!(error.protection.is_none() && error.partial.is_none());
+            assert!(
+                error
+                    .message
+                    .contains("exact standalone original unavailable")
+            );
+            assert!(error.message.contains("Refresh and check your open orders"));
+            assert!(!out.iter().any(|action| matches!(action,
+                Action::Notice(Notice::Event(event)) if event.level == safe_cex_engine::Level::Error
+            )), "{missing}: {out:?}");
+            assert_eq!(engine.store().order("42"), Some(&unchanged));
+            assert!(safe_cex_engine::test_support::prepared_actions(&mut engine, NOW).is_empty());
+        }
+        message(
+            &mut engine,
+            feeds.private,
+            NOW,
+            &json!({"channel":"account_all_orders", "orders":[original()]}).to_string(),
+        );
+        engine.handle(
+            NOW,
+            Event::Command(Command::AmendOrder {
+                command: 10,
+                id: "42".into(),
+                price: Some(85.0),
+                amount: Some(1.0),
+            }),
+        );
+        request(&mut engine, NOW, "nextNonce");
+    }
+}
+#[test]
 fn wrong_side_and_stale_mark_never_cancel() {
     for (now, fields) in [
         (NOW + 4999.0, json!({"mark_price":"85"})),
@@ -107,7 +183,9 @@ fn wrong_side_and_stale_mark_never_cancel() {
             let reference = out
                 .iter()
                 .find_map(|a| match a {
-                    Action::Http(r) if r.url.ends_with("/api/v1/exchangeStats") => Some(r.clone()),
+                    Action::Http(r) if r.url.ends_with("/api/v1/orderBookDetails?market_id=1") => {
+                        Some(r.clone())
+                    }
                     _ => None,
                 })
                 .expect("a stale native receipt gets one public read");
@@ -120,7 +198,7 @@ fn wrong_side_and_stale_mark_never_cancel() {
                 now,
                 &reference,
                 200,
-                r#"{"code":200,"order_book_stats":[]}"#,
+                r#"{"code":200,"order_book_details":[]}"#,
             );
             out = safe_cex_engine::test_support::prepared_actions(&mut e, now);
         }

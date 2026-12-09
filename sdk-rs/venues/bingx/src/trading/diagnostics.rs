@@ -34,7 +34,7 @@ pub(super) fn capture(
     let meta = id.and_then(|id| observed.get(id));
     let kind = if multiple {
         TargetKind::Multiple
-    } else if meta.is_some_and(|m| m.attached) {
+    } else if meta.is_some_and(|m| m.attached == Some(true)) {
         TargetKind::Attached
     } else if meta
         .is_some_and(|m| matches!(m.native_kind.as_str(), "TRIGGER_MARKET" | "TRIGGER_LIMIT"))

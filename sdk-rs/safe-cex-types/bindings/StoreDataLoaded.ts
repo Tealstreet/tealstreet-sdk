@@ -5,4 +5,5 @@ export type StoreDataLoaded = {
     readonly markets: boolean;
     readonly tickers: boolean;
     readonly positions: boolean;
+    readonly positionsComplete?: boolean;
 };

@@ -296,12 +296,14 @@ impl ContextRegistry {
         let seal = match prepared.journal {
             Some(journal) => {
                 let writes = owner.writes.as_mut().expect("prepared write journal");
+                let venue_unknown = journal.venue_unknown();
                 match writes.commit_seal(journal) {
                     Some(error) => {
                         super::super::unknown_outcome::UnknownOutcomeSource::retain_journal(
                             &mut owner.engine_unknown,
                             writes,
                             &error,
+                            venue_unknown,
                         );
                         Seal::Failure(error, prepared.reports)
                     }
@@ -374,7 +376,9 @@ impl ContextRegistry {
     ) -> Option<VenueError> {
         let plan = self.plan_from_context(&delivery.context)?;
         let body = self.plan_body(&plan).ok()?;
-        if !body.policy.independent_calls || body.policy.operation != Operation::Mutation {
+        if (!body.policy.independent_calls && self.independent_deadline(plan.owner()).is_none())
+            || body.policy.operation != Operation::Mutation
+        {
             return None;
         }
         Some(
@@ -397,10 +401,30 @@ impl ContextRegistry {
             return Err(Error::Invalid);
         }
         let body = self.plan_body(handle)?;
+        self.validate_independent_deadline(handle.owner(), now)?;
         if now >= body.handle.deadline() {
             return Err(Error::TimedOut);
         }
         Ok(body)
+    }
+
+    /// A row-attributed adoption target's policy, only while none of its
+    /// calls has been issued: adopted rows must all be in its first write.
+    #[cfg(feature = "serial-plans")]
+    pub(in crate::engine) fn unissued_plan_policy(
+        &self,
+        handle: &Plan,
+        now: f64,
+    ) -> Result<PlanPolicy, Error> {
+        let body = self.validate_plan(handle, now)?;
+        if body
+            .entries
+            .iter()
+            .any(|entry| entry.credit != Credit::Unissued || entry.call.is_some())
+        {
+            return Err(Error::State);
+        }
+        Ok(body.policy.clone())
     }
 }
 
@@ -856,7 +880,10 @@ impl crate::engine::CoreCx<'_> {
         let execution = match (moved, founder_root) {
             (Some((identity, _)), Some(root)) => {
                 let physical = CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: owner.budget_read_only,
                     engine_unknown: None,
+                    independent: None,
                     request_class: owner.request_class,
                     generation: identity,
                     phase: CommandPhase::Planned(State { body }),
@@ -898,7 +925,7 @@ impl crate::engine::CoreCx<'_> {
             }
         };
         registry.reserved_contexts = future;
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.rearm_plan(&handle);
         Ok((handle, execution))
     }
@@ -1267,7 +1294,13 @@ impl crate::engine::CoreCx<'_> {
         {
             return Err(Error::Revoked);
         }
-        let window = entry.terms.window(self.now, plan.deadline())?;
+        let deadline = self
+            .io
+            .core
+            .request_contexts
+            .independent_deadline(plan.owner())
+            .map_or(plan.deadline(), |bound| plan.deadline().min(bound));
+        let window = entry.terms.window(self.now, deadline)?;
         // Which entry rides the login Session is declared per call.
         #[cfg(all(feature = "serial-plans", feature = "session-bearer"))]
         let session_leg = match body.session.as_ref() {
@@ -1565,6 +1598,18 @@ impl<P> Cx<'_, P> {
     pub fn done_plan(&mut self, plan: &Plan, result: String) -> Result<(), Error> {
         self.validate_preflight_ready_owner(plan.owner())?;
         self.io.core.request_contexts.validate_unbound_plan(plan)?;
+        // A row-attributed success names each observer's rows (`done_row_plan`).
+        #[cfg(feature = "serial-plans")]
+        if self
+            .io
+            .core
+            .request_contexts
+            .planned_observer_rows(plan)
+            .is_some()
+            && !self.io.core.request_contexts.row_success_staged(plan)
+        {
+            return Err(Error::Invalid);
+        }
         let body = self
             .io
             .core
@@ -2746,15 +2791,58 @@ impl crate::engine::CoreCx<'_> {
                 .ok_or(Error::Capacity)?;
             // One reservation covers the notices and the owner's cleanup.
             prepared.retired = self.io.prepare_owner_retirement(plan.owner(), notices)?;
-            for _ in 0..observers {
+            // A row-attributed execution seals each observer with its own rows.
+            #[cfg(feature = "serial-plans")]
+            let rows = self
+                .io
+                .core
+                .request_contexts
+                .planned_observer_rows(plan)
+                .filter(|(layout, _)| layout.len() == observers);
+            #[cfg(feature = "serial-plans")]
+            let success = rows
+                .as_ref()
+                .and_then(|_| self.io.core.request_contexts.take_row_success(plan));
+            for index in 0..observers {
+                #[cfg(feature = "serial-plans")]
+                let terminal = match &rows {
+                    Some((layout, total)) => crate::execution_rows::project(
+                        &projection,
+                        success.as_deref(),
+                        layout[index].clone(),
+                        *total,
+                    ),
+                    None => projection.clone(),
+                };
+                #[cfg(not(feature = "serial-plans"))]
+                let terminal = {
+                    let _ = index;
+                    projection.clone()
+                };
                 let mut reports = Vec::new();
-                if projection.is_err() {
+                if let Err(error) = &terminal {
+                    // A sliced terminal keeps only reports naming its own rows.
+                    let own = |report: &String| {
+                        terminal == projection
+                            || error.elements.as_deref().is_some_and(|rows| {
+                                rows.iter().any(|row| match &row.result {
+                                    crate::write_plan::ElementResult::NotSent {
+                                        error: Some(error),
+                                    }
+                                    | crate::write_plan::ElementResult::Unknown { error } => {
+                                        report.contains(error.message.as_str())
+                                            || error.message.contains(report.as_str())
+                                    }
+                                    _ => false,
+                                })
+                            })
+                    };
                     reports
                         .try_reserve_exact(prepared.reports.len())
                         .map_err(|_| Error::Capacity)?;
-                    reports.extend(prepared.reports.iter().cloned());
+                    reports.extend(prepared.reports.iter().filter(|r| own(r)).cloned());
                 }
-                prepared.fanout.push((projection.clone(), reports));
+                prepared.fanout.push((terminal, reports));
             }
         }
         Ok(prepared)

@@ -52,6 +52,9 @@ struct TestVenue {
 }
 impl Venue for TestVenue {
     type Pending = Pending;
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(trading::engine_unknown_telemetry)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -94,7 +97,7 @@ impl Venue for TestVenue {
         }
         if let Some((order, raw, status)) = self.initial.take() {
             self.trading
-                .observe_order(&order, &raw, "BOTH", false, &status);
+                .observe_order(&order, &raw, "BOTH", Some(false), &status);
             self.trading
                 .observe_original(&order.id, self.original.take());
             cx.store.set_orders(vec![order]);
@@ -105,6 +108,11 @@ impl Venue for TestVenue {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, text: &str) {
+        if let Some(state) = text.strip_prefix("venue-state:") {
+            let state: Vec<u8> = serde_json::from_str(state).unwrap();
+            assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
         let sources = [
             StopTriggerType::LastPrice,
@@ -186,6 +194,18 @@ impl Venue for TestVenue {
     ) {
         self.trading.retired(owner);
     }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.trading.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -296,6 +316,15 @@ impl Harness {
         original: Option<trading::protection::Original>,
         band: Option<trading::PriceBand>,
     ) -> Self {
+        Self::with_trading(initial, status, original, band, Trading::default())
+    }
+    fn with_trading(
+        initial: Option<(Order, &str)>,
+        status: &str,
+        original: Option<trading::protection::Original>,
+        band: Option<trading::PriceBand>,
+        trading: Trading,
+    ) -> Self {
         let (local, identities) =
             safe_cex_crypto::signer::LocalSigner::from_setup(safe_cex_crypto::signer::LocalSetup {
                 primary: Some(safe_cex_crypto::signer::LocalIdentity {
@@ -307,7 +336,7 @@ impl Harness {
             })
             .unwrap();
         let mut engine = safe_cex_engine::test_support::seeded_engine(TestVenue {
-            trading: Trading::default(),
+            trading,
             initial: initial.map(|(o, k)| (o, k.into(), status.into())),
             acknowledgements: Vec::new(),
             admitted_entries: 0,
@@ -349,7 +378,10 @@ impl Harness {
                         .as_ref()
                         .and_then(|body| body["clientOrderId"].as_str())
                         .map(|id| OrderIdentityReceipt {
-                            symbol: "BTCUSDT".into(),
+                            symbol: body.as_ref().unwrap()["symbol"]
+                                .as_str()
+                                .unwrap()
+                                .replace('-', ""),
                             kind: OrderIdentityKind::ClientOrderId,
                             identity: id.into(),
                         })
@@ -3821,6 +3853,19 @@ fn final_claim_refuses_stale_crossed_changed_or_unprotected_stops_and_unwinds() 
         }
         h.collect();
         assert!(h.requests.is_empty(), "{case}");
+        if case == "gone-position" {
+            assert_eq!(
+                h.failures[0].cause_code,
+                Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused),
+                "{case}: {:?}",
+                h.failures[0]
+            );
+            assert!(
+                h.failures[0]
+                    .message
+                    .contains("Refresh and check your positions")
+            );
+        }
         assert_eq!(
             h.failures[0].outcome,
             Some(safe_cex_engine::Outcome::NotSent),

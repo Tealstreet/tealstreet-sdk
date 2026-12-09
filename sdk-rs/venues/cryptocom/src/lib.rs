@@ -654,6 +654,22 @@ impl Venue for Cryptocom {
             }
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct PositionEvidence<'a> {
+            #[serde(borrow)]
+            result: PositionTopic<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            channel: &'a str,
+        }
+        if channel == 1
+            && serde_json::from_str::<PositionEvidence<'_>>(text)
+                .is_ok_and(|event| event.result.channel == "user.positions")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let result = (|| {
             let envelope: Envelope<'_> = serde_json::from_str(text)?;
             if envelope.method == "public/heartbeat" {
@@ -1205,6 +1221,15 @@ impl Venue for Cryptocom {
         if self.account.timer == Some(timer) {
             self.account.timer = None;
             self.reconcile(cx);
+            return;
+        }
+        if self.account.amend_census == Some(timer) || self.account.amend_confirm == Some(timer) {
+            if self.account.amend_census == Some(timer) {
+                self.account.amend_census = None;
+            } else {
+                self.account.amend_confirm = None;
+            }
+            self.amend_census_due(cx);
             return;
         }
         for channel in 0..2 {

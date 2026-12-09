@@ -1,5 +1,5 @@
-//! TEAL-33: a plain resting limit amends through one native `batchModify`, so a refusal
-//! cannot cost the order the way a refused cancel-then-replace replacement did.
+//! Native modify preflight preserves resting orders before release; venue replies
+//! still distinguish validation refusals from a replacement declined after cancellation.
 mod support;
 use safe_cex_engine::model::{OrderStatus, TimeInForce};
 use safe_cex_engine::write_plan::ElementResult;
@@ -12,6 +12,9 @@ const CLOID: &str = "0x00000000000000000000000000000001";
 const BAND: &str = "Order price cannot be more than 80% away from the reference price";
 
 fn resting(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, row: Value) {
+    if row["coin"] == "BTC" {
+        quote(e, socket, "BTC", 1900., 99., 101.);
+    }
     let frame = json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]});
     message(e, socket, 1900.0, &frame.to_string());
     prepared_now(e);
@@ -84,6 +87,23 @@ fn order_status_read(actions: &[Action]) -> Option<HttpRequest> {
 }
 fn unknown_event(actions: &[Action]) -> bool {
     !safe_cex_engine::test_support::outcome_unknown_events(actions).is_empty()
+}
+fn assert_next_edit_is_not_fenced(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId) {
+    let at = safe_cex_engine::test_support::dispatch_now(e) + 1.;
+    quote(e, socket, "BTC", at, 99., 101.);
+    e.handle_command(
+        at,
+        Command::AmendOrder {
+            command: 8,
+            id: "9".into(),
+            price: Some(85.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let request = write(e);
+    assert_eq!(body(&request)["action"]["type"], "batchModify");
 }
 // Follow only emitted readiness/pacing timers, never the live 20-second call timeout.
 fn fire_timers(e: &mut Engine<Hyperliquid>) -> Vec<Action> {
@@ -403,6 +423,8 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
         ("accepted_new_oid_original_cancelled", None),
         ("far_below_oracle_accepted", None),
         ("refused_min_value_cancels_original", Some(Outcome::Unknown)),
+        ("refused_margin_cancels_original", Some(Outcome::Unknown)),
+        ("min_value_uses_limit_price", None),
         ("refused_tick_size_keeps_original", Some(Outcome::Rejected)),
         (
             "refused_unknown_oid_keeps_original",
@@ -420,6 +442,15 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
                 assert_eq!(error.outcome, Some(outcome), "{name}: {error:?}");
                 // HL said whether the original survived: no unknown telemetry for either.
                 assert!(!unknown_event(&actions), "{name}: {actions:?}");
+                if name == "refused_margin_cancels_original" {
+                    assert!(
+                        error
+                            .message
+                            .contains("cancelled and its replacement was declined")
+                            && error.message.contains("Insufficient margin"),
+                        "{error:?}"
+                    );
+                }
             }
         }
         assert_eq!(exchange_writes(&actions), 0, "{name}");
@@ -933,4 +964,1134 @@ fn an_unlisted_top_level_refusal_of_the_modify_stays_unknown() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert!(!error.message.contains("not changed"), "{error:?}");
     assert_eq!(exchange_writes(&actions), 0);
+}
+
+/// TEAL-246: HL values a replacement at the price it receives, so the $10 check uses the wire price.
+#[test]
+fn an_amend_worth_under_ten_dollars_at_the_sent_price_is_not_sent() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    // 0.11 at 90.94 is $10.0034, but BTC prices carry one decimal: HL gets 90.9, $9.999.
+    amend(&mut e, 90.94, Some(0.11));
+    let actions = fire_timers(&mut e);
+    let read = order_status_read(&actions).expect("the sizing read");
+    answer_order_status(&mut e, &read);
+    let mut actions = prepared_now(&mut e);
+    actions.extend(fire_timers(&mut e));
+    let error = failed(&actions).expect("refused before any write");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(error.message.contains("worth under $10"), "{error:?}");
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+
+    // At a price that stays $10 once sent, the same amend is one modify.
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 91.0, Some(0.11));
+    let request = write(&mut e);
+    assert_eq!(body(&request)["action"]["modifies"][0]["order"]["p"], "91");
+}
+
+/// HL values an order at its limit price, not the mark (live, `min_value_uses_limit_price`):
+/// a sell above the mark worth $10 there is modified, one under $10 there is not sent.
+#[test]
+fn a_sell_above_the_mark_is_valued_at_its_limit_price() {
+    for (amount, sent) in [(0.09, true), (0.08, false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("A", "110", "1", "1", "Gtc"));
+        // At 120 the mark (100) values both under $10; the limit price values 0.09 at $10.80.
+        amend(&mut e, 120.0, Some(amount));
+        let actions = fire_timers(&mut e);
+        let read = order_status_read(&actions).expect("the sizing read");
+        answer_order_status(&mut e, &read);
+        let mut actions = prepared_now(&mut e);
+        actions.extend(fire_timers(&mut e));
+        let modify = actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange") && body(r)["action"]["type"] == "batchModify"));
+        assert_eq!(modify, sent, "{amount}: {actions:?}");
+        if !sent {
+            let error = failed(&actions).expect("refused");
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn sparse_stream_cannot_remove_reduce_only_on_amend() {
+    for sparse in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        let mut protected = limit("B", "90", "1", "1", "Gtc");
+        protected["reduceOnly"] = true.into();
+        protected["children"] = json!([]);
+        resting(&mut e, socket, protected.clone());
+        if sparse {
+            let row = json!({"coin":"BTC","oid":9,"cloid":CLOID,"side":"B","limitPx":"90","origSz":"1","sz":"1","timestamp":1901});
+            resting(&mut e, socket, row);
+        }
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).expect("fresh sizing read");
+        let reply_body =
+            json!({"status":"order","order":{"order":protected,"status":"open"}}).to_string();
+        reply(&mut e, &read, 200, &reply_body);
+        let sent = write(&mut e);
+        assert_eq!(
+            body(&sent)["action"]["modifies"][0]["order"]["r"],
+            true,
+            "sparse={sparse}"
+        );
+    }
+}
+
+fn fresh_reduce_only_while_inspecting_is_retained(price: f64) {
+    let (mut e, socket) = ready("disabled");
+    let initial = limit("B", "90", "1", "1", "Gtc");
+    resting(&mut e, socket, initial.clone());
+    assert!(!e.store().order("9").unwrap().reduce_only);
+    amend(&mut e, price, None);
+    let issued = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&issued), 0);
+    let inspect = order_status_read(&issued).expect("fresh source read remains pending");
+
+    let mut current = initial;
+    current["reduceOnly"] = true.into();
+    current["children"] = json!([]);
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    message(
+        &mut e,
+        socket,
+        at,
+        &json!({"channel":"orderUpdates","data":[{
+            "order":current,"status":"open"
+        }]})
+        .to_string(),
+    );
+    assert!(
+        e.store().order("9").unwrap().reduce_only,
+        "complete WS row changed the source before its inspect response"
+    );
+    let output = prepared_now(&mut e);
+    assert_eq!(exchange_writes(&output), 0);
+    reply(
+        &mut e,
+        &inspect,
+        200,
+        &json!({"status":"order","order":{
+            "order":current,"status":"open"
+        }})
+        .to_string(),
+    );
+    let mut output = prepared_now(&mut e);
+    output.extend(fire_timers(&mut e));
+    let mutation = output.iter().find_map(|action| match action {
+        Action::Http(request) if request.url.ends_with("/exchange") => Some(request.clone()),
+        _ => None,
+    });
+    let Some(mutation) = mutation else {
+        let error = failed(&output)
+            .expect("a changed source must preserve protection or visibly refuse before writing");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+        return;
+    };
+    let action = body(&mutation)["action"].clone();
+    if price < 100.0 {
+        assert_eq!(action["type"], "batchModify");
+        assert_eq!(
+            action["modifies"][0]["order"]["r"], true,
+            "fresh WS/REST reduce-only must replace the command's older false flag: {action}"
+        );
+    } else {
+        assert_eq!(action["type"], "cancel");
+        reply(
+            &mut e,
+            &mutation,
+            200,
+            r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+        );
+        let replacement = write(&mut e);
+        let action = body(&replacement)["action"].clone();
+        assert_eq!(action["type"], "order");
+        assert_eq!(
+            action["orders"][0]["r"], true,
+            "the captured replacement must preserve freshly reconciled reduce-only: {action}"
+        );
+    }
+}
+
+#[test]
+fn sparse_same_cloid_update_retains_explicit_reduce_only_after_modify() {
+    let (mut e, socket, request) = boot_and_modify_on_socket();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    prepared_now(&mut e);
+    assert!(!e.store().order("12").unwrap().reduce_only);
+    let mut current = limit("B", "85", "1", "1", "Alo");
+    current["oid"] = 12.into();
+    current["reduceOnly"] = true.into();
+    current["children"] = json!([]);
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    message(
+        &mut e,
+        socket,
+        at,
+        &json!({"channel":"orderUpdates","data":[{
+            "order":current,"status":"open"
+        }]})
+        .to_string(),
+    );
+    prepared_now(&mut e);
+    assert!(e.store().order("12").unwrap().reduce_only);
+    current.as_object_mut().unwrap().remove("reduceOnly");
+    message(
+        &mut e,
+        socket,
+        at + 1.0,
+        &json!({"channel":"orderUpdates","data":[{
+            "order":current,"status":"open"
+        }]})
+        .to_string(),
+    );
+    prepared_now(&mut e);
+    assert!(
+        e.store().order("12").unwrap().reduce_only,
+        "a sparse update must retain observed reduce-only over stale same-cloid placement metadata"
+    );
+}
+
+#[test]
+fn fresh_reduce_only_after_inspection_starts_is_retained_by_passive_modify() {
+    fresh_reduce_only_while_inspecting_is_retained(85.0);
+}
+
+#[test]
+fn fresh_reduce_only_after_inspection_starts_is_retained_by_crossing_replacement() {
+    fresh_reduce_only_while_inspecting_is_retained(105.0);
+}
+
+#[test]
+fn reduce_only_changed_after_binding_refuses_before_the_first_write() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for price in [85.0, 105.0] {
+        let (mut e, socket) = ready("disabled");
+        let initial = limit("B", "90", "1", "1", "Gtc");
+        resting(&mut e, socket, initial.clone());
+        amend(&mut e, price, None);
+        let issued = prepared_now(&mut e);
+        let inspect = order_status_read(&issued).expect("sizing precedes the first write");
+        answer_order_status(&mut e, &inspect);
+        let (preparation, request) = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("first modify or cancel prepared with reconciled reduce-only false");
+        let at = safe_cex_engine::test_support::dispatch_now(&e);
+        e.http_prepared(
+            at,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let (permit, bound) = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    HttpAction::Bind {
+                        permit, request, ..
+                    } => Some((permit, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("signed first mutation is bound but unclaimed");
+        assert_eq!(
+            body(&bound)["action"]["type"],
+            if price < 100.0 {
+                "batchModify"
+            } else {
+                "cancel"
+            }
+        );
+        let mut updated = initial;
+        updated["reduceOnly"] = true.into();
+        updated["children"] = json!([]);
+        message(
+            &mut e,
+            socket,
+            at + 1.0,
+            &json!({"channel":"orderUpdates","data":[{
+                "order":updated,"status":"open"
+            }]})
+            .to_string(),
+        );
+        assert!(e.store().order("9").unwrap().reduce_only);
+        updated.as_object_mut().unwrap().remove("reduceOnly");
+        message(
+            &mut e,
+            socket,
+            at + 2.0,
+            &json!({"channel":"orderUpdates","data":[{
+                "order":updated,"status":"open"
+            }]})
+            .to_string(),
+        );
+        assert!(
+            e.claim_http(at + 2.0, permit).is_err(),
+            "price={price}: changed reduce-only must fence the first destructive Claim"
+        );
+        let output = prepared_now(&mut e);
+        assert_eq!(exchange_writes(&output), 0, "{output:?}");
+        let error = failed(&output).expect("changed protection is visibly refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.contains("reduce-only"), "{error:?}");
+        let source = e.store().order("9").expect("source remains open");
+        assert_eq!(source.status, OrderStatus::Open);
+        assert_eq!(source.price, 90.0);
+        assert!(source.reduce_only);
+    }
+}
+
+#[test]
+fn fresh_rest_protection_metadata_fences_sparse_stream_amends() {
+    for field in ["children", "reduceOnly", "orderType"] {
+        let (mut e, socket) = ready("disabled");
+        let initial = limit("B", "90", "1", "1", "Gtc");
+        resting(&mut e, socket, initial.clone());
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).expect("fresh sizing read");
+        let mut source = initial;
+        source["children"] = json!([]);
+        match field {
+            "children" => {
+                source["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}])
+            }
+            "reduceOnly" => source["reduceOnly"] = true.into(),
+            "orderType" => {
+                source["orderType"] = "Stop Market".into();
+                source["triggerPx"] = "80".into();
+            }
+            _ => unreachable!(),
+        }
+        reply(
+            &mut e,
+            &read,
+            200,
+            &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(
+            exchange_writes(&output),
+            0,
+            "{field}: protection must not be replaced from the sparse row"
+        );
+        assert!(failed(&output).is_some());
+        assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn incomplete_rest_protection_evidence_refuses_before_write() {
+    for field in ["children", "reduceOnly", "orderType"] {
+        let (mut e, socket) = ready("disabled");
+        let initial = limit("B", "90", "1", "1", "Gtc");
+        resting(&mut e, socket, initial.clone());
+        amend(&mut e, 85.0, None);
+        let issued = fire_timers(&mut e);
+        let read = order_status_read(&issued).unwrap();
+        let mut source = initial;
+        source["children"] = json!([]);
+        source.as_object_mut().unwrap().remove(field);
+        reply(
+            &mut e,
+            &read,
+            200,
+            &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), 0, "{field}");
+        assert!(failed(&output).is_some());
+    }
+}
+
+#[test]
+fn observed_parent_children_fence_both_entry_and_leg_amends() {
+    for target in [9, 10] {
+        let (mut e, socket) = ready("disabled");
+        let mut parent = limit("B", "90", "1", "1", "Gtc");
+        parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
+        resting(&mut e, socket, parent);
+        let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+        resting(&mut e, socket, child);
+        e.handle(
+            2001.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: target.to_string(),
+                price: Some(85.0),
+                amount: None,
+            }),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), 0);
+        assert!(failed(&output).unwrap().message.contains("attached"));
+    }
+}
+
+#[test]
+fn late_attached_children_veto_a_prepared_modify_at_final_claim() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for linked_id in [9, 10] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 85.0, None);
+        let issued = prepared_now(&mut e);
+        let read = order_status_read(&issued).expect("sizing precedes the modify");
+        answer_order_status(&mut e, &read);
+        let (preparation, request) = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the modify owns a prepared route before the deadline");
+        e.http_prepared(
+            2001.0,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let permit = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Bind { permit, .. } => Some(permit),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("signed modify bound before the deadline");
+        let parent = json!({"channel":"orderUpdates","data":[{"order":{
+            "coin":"BTC","oid":linked_id,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","reduceOnly":false,
+            "children":[{"oid":if linked_id == 9 {10} else {9}}]
+        },"status":"open"}]});
+        message(&mut e, socket, 2001.0, &parent.to_string());
+        assert!(
+            e.claim_http(2001.0, permit).is_err(),
+            "newly observed linkage must veto the held write"
+        );
+        let actions = prepared_now(&mut e);
+        assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+        let error = failed(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert_eq!(e.store().order("9").unwrap().price, 90.0);
+    }
+}
+
+#[test]
+fn terminal_parent_link_evidence_still_fences_its_live_child() {
+    let (mut e, socket) = ready("disabled");
+    let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+    resting(&mut e, socket, child);
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    let frame =
+        json!({"channel":"orderUpdates","data":[{"order":parent,"status":"filled"}]}).to_string();
+    message(&mut e, socket, 2000.0, &frame);
+    prepared_now(&mut e);
+    e.handle(
+        2001.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "10".into(),
+            price: Some(75.0),
+            amount: None,
+        }),
+    );
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 0);
+    assert!(failed(&output).unwrap().message.contains("attached"));
+}
+
+#[test]
+fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_protection() {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    for after_bind in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 105.0, None);
+        let cancel = write(&mut e);
+        assert_eq!(body(&cancel)["action"]["type"], "cancel");
+        let late = json!({"channel":"orderUpdates","data":[{"order":{
+            "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
+        },"status":"open"}]}).to_string();
+        if !after_bind {
+            message(&mut e, socket, 2002.0, &late);
+        }
+        reply(
+            &mut e,
+            &cancel,
+            200,
+            r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+        );
+        let replacement = if after_bind {
+            let at = safe_cex_engine::test_support::dispatch_now(&e) + 1000.0;
+            e.prepare_dispatch(at);
+            let (preparation, request) = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement prepared after acknowledged cancellation");
+            e.http_prepared(
+                at,
+                preparation,
+                Prepared {
+                    id: request.id.0,
+                    expires_at: None,
+                },
+            );
+            let (permit, bound) = e
+                .drain_actions()
+                .find_map(|a| match a {
+                    Action::ManagedHttp(a) => match *a {
+                        HttpAction::Bind {
+                            permit, request, ..
+                        } => Some((permit, request)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("replacement bound");
+            message(&mut e, socket, at, &late);
+            match e
+                .claim_http(at, permit)
+                .expect("linkage cannot veto after the source cancel")
+            {
+                Claim::Released(_) => bound,
+                other => panic!("replacement must be released: {other:?}"),
+            }
+        } else {
+            write(&mut e)
+        };
+        assert_eq!(body(&replacement)["action"]["type"], "order");
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            &statuses(json!([{"resting":{"oid":12}}])),
+        );
+        let output = prepared_now(&mut e);
+        let error = failed(&output).expect("late native protection is explicitly unknown");
+        assert_ne!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(error.message.contains("check TP/SL"), "{error:?}");
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids.contains(&"12".into())),
+            "{error:?}"
+        );
+        assert!(
+            matches!(rows(&error).as_slice(),[ElementResult::Applied {..},ElementResult::Placed {order_ids}] if order_ids==&["12"]),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_none());
+        assert!(e.store().order("12").is_some());
+        assert_eq!(exchange_writes(&output), 0);
+    }
+}
+
+#[test]
+fn linkage_after_a_native_modify_keeps_accepted_identity_and_warns_about_protection() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let modify = write(&mut e);
+    assert_eq!(body(&modify)["action"]["type"], "batchModify");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &modify,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    let output = prepared_now(&mut e);
+    let error =
+        failed(&output).expect("accepted write still warns about unknown attached protection");
+    assert_ne!(error.outcome, Some(Outcome::NotSent));
+    assert!(error.message.starts_with("Order replaced."), "{error:?}");
+    assert!(error.message.contains("check TP/SL"), "{error:?}");
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_some_and(|p| p.order_ids.contains(&"12".into())),
+        "{error:?}"
+    );
+    assert!(
+        matches!(rows(&error).as_slice(),[ElementResult::Applied {target_order_id:Some(id),..}] if id=="9"),
+        "{error:?}"
+    );
+    assert!(e.store().order("12").is_some());
+    assert_eq!(exchange_writes(&output), 0);
+}
+
+#[test]
+fn late_linkage_warning_survives_a_definite_replacement_refusal() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 105.0, None);
+    let cancel = write(&mut e);
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let replacement = write(&mut e);
+    assert_eq!(body(&replacement)["action"]["type"], "order");
+    reply(
+        &mut e,
+        &replacement,
+        200,
+        &statuses(json!([{"error":"Order must have minimum value of $10."}])),
+    );
+    let output = prepared_now(&mut e);
+    let error = failed(&output).expect("late linkage must remain visible after native refusal");
+    assert!(
+        error.message.contains("Attached protection")
+            && error.message.contains("Check open orders"),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            rows(&error).as_slice(),
+            [ElementResult::Applied { .. }, ElementResult::NotSent { .. }]
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message
+            .contains("Order must have minimum value of $10."),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("may still be open"), "{error:?}");
+    assert_eq!(error.protection, None);
+    assert!(e.store().order("9").is_none());
+    assert_eq!(exchange_writes(&output), 0);
+}
+
+#[test]
+fn late_linkage_warning_survives_unknown_replacement_results() {
+    for lost_reply in [true, false] {
+        for linked in [false, true] {
+            let (mut e, socket) = ready("disabled");
+            resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+            amend(&mut e, 105.0, None);
+            let cancel = write(&mut e);
+            assert_eq!(body(&cancel)["action"]["type"], "cancel");
+            reply(
+                &mut e,
+                &cancel,
+                200,
+                r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+            );
+            if linked {
+                let mut parent = limit("B", "90", "1", "1", "Gtc");
+                parent["children"] = json!([{"oid":10}]);
+                let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+                message(&mut e, socket, at,
+                    &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"canceled"}]}).to_string());
+            }
+            let replacement = write(&mut e);
+            assert_eq!(body(&replacement)["action"]["type"], "order");
+            if lost_reply {
+                let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+                e.handle(
+                    at,
+                    Event::HttpFailed {
+                        request: replacement.id,
+                        error: "reply lost after replacement release",
+                    },
+                );
+            } else {
+                reply(&mut e, &replacement, 500, "not a readable venue reply");
+            }
+            let output = prepared_now(&mut e);
+            let error = failed(&output).expect("one uncertain terminal after claimed replacement");
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+            assert!(
+                matches!(
+                    rows(&error).as_slice(),
+                    [ElementResult::Applied { .. }, ElementResult::Unknown { .. }]
+                ),
+                "{error:?}"
+            );
+            assert!(
+                error
+                    .partial
+                    .as_ref()
+                    .is_none_or(|partial| partial.order_ids.is_empty()),
+                "{error:?}"
+            );
+            assert_eq!(error.protection, None);
+            assert!(e.store().order("9").is_none());
+            assert_eq!(exchange_writes(&output), 0);
+            if linked {
+                assert!(
+                    error.message.contains("TP/SL") && error.message.contains("Check open orders"),
+                    "lost_reply={lost_reply}: {error:?}"
+                );
+            } else {
+                assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                assert!(!error.message.contains("TP/SL"), "{error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn late_linkage_with_a_lost_cancel_reply_never_releases_a_replacement() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 105.0, None);
+    let cancel = write(&mut e);
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    message(
+        &mut e,
+        socket,
+        at,
+        &json!({"channel":"orderUpdates","data":[{"order":parent,"status":"open"}]}).to_string(),
+    );
+    e.handle(
+        at + 1.0,
+        Event::HttpFailed {
+            request: cancel.id,
+            error: "cancel reply lost",
+        },
+    );
+    let output = fire_timers(&mut e);
+    let error = failed(&output).expect("lost cancel remains uncertain");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert!(
+        matches!(
+            rows(&error).as_slice(),
+            [ElementResult::Unknown { .. }, ElementResult::NotSent { .. }]
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|partial| partial.order_ids.is_empty()),
+        "{error:?}"
+    );
+    assert_eq!(exchange_writes(&output), 0);
+}
+
+#[test]
+fn late_rest_linkage_on_a_suppressed_source_warns_after_an_unknown_replacement() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 105.0, None);
+    let cancel = write(&mut e);
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let replacement = write(&mut e);
+    assert_eq!(body(&replacement)["action"]["type"], "order");
+    assert!(e.store().order("9").is_none());
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    e.handle(
+        at,
+        Event::Command(Command::Venue {
+            command: 8,
+            action: safe_cex_engine::VenueAction::RefreshOrders {
+                symbols: Some(vec!["BTC-PERP".into()]),
+            },
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    let read = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Http(request) if kind(request) == "frontendOpenOrders" => Some(request),
+            _ => None,
+        })
+        .expect("physical REST read while the captured replacement is in flight");
+    let mut parent = limit("B", "90", "1", "1", "Gtc");
+    parent["children"] = json!([{"oid":10}]);
+    reply(&mut e, read, 200, &json!([parent]).to_string());
+    prepared_now(&mut e);
+    assert!(
+        e.store().order("9").is_none(),
+        "REST cannot resurrect the cancelled financial row"
+    );
+    let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
+    e.handle(
+        at,
+        Event::HttpFailed {
+            request: replacement.id,
+            error: "replacement reply lost after late REST metadata",
+        },
+    );
+    let actions = prepared_now(&mut e);
+    let error =
+        failed(&actions).expect("unknown replacement retains the late REST protection warning");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        error.message.contains("TP/SL") && error.message.contains("Check open orders"),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            rows(&error).as_slice(),
+            [ElementResult::Applied { .. }, ElementResult::Unknown { .. }]
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|partial| partial.order_ids.is_empty()),
+        "{error:?}"
+    );
+    assert_eq!(exchange_writes(&actions), 0);
+}
+
+fn quote(
+    e: &mut Engine<Hyperliquid>,
+    socket: safe_cex_engine::SocketId,
+    coin: &str,
+    time: f64,
+    bid: f64,
+    ask: f64,
+) {
+    let symbol = if coin == "BTC" {
+        "BTC-PERP"
+    } else {
+        "XYZ|FOO-PERP"
+    };
+    let now = safe_cex_engine::test_support::dispatch_now(e).max(1900.);
+    e.handle(
+        now,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: symbol.into(),
+        }),
+    );
+    prepared_now(e);
+    message(e, socket, now + 1., &json!({"channel":"bbo","data":{"coin":coin,"time":time,"bbo":[{"px":bid.to_string(),"sz":"1","n":1},{"px":ask.to_string(),"sz":"1","n":1}]}}).to_string());
+    prepared_now(e);
+}
+
+#[test]
+fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
+    for (side, price, quote_at, bid, ask) in [
+        ("B", 49.0, Some(1900.), 48., 49.),
+        ("A", 51.0, Some(1900.), 51., 52.),
+        // Both raw prices are passive against the quote; wire rounding crosses.
+        ("B", 49.00051, Some(1900.), 48., 49.001),
+        ("A", 51.00001, Some(1900.), 51., 52.),
+        ("B", 45., None, 48., 49.),
+        ("B", 45., Some(-10_000.), 48., 49.),
+    ] {
+        let (mut e, socket) = ready_with_dex("disabled", true);
+        let mut row = limit(side, if side == "B" { "40" } else { "60" }, "1", "1", "Alo");
+        row["coin"] = json!("xyz:FOO");
+        // Keep mid and mark deceptively passive, as the old preflight did.
+        e.store_mut().update_ticker("XYZ|FOO-PERP", |t| {
+            t.mark = if side == "B" { 100. } else { 1. };
+            t.mid_price = if price == 49. { None } else { Some(t.mark) };
+        });
+        if let Some(at) = quote_at {
+            quote(&mut e, socket, "xyz:FOO", at, bid, ask);
+        }
+        resting(&mut e, socket, row);
+        amend(&mut e, price, None);
+        let mut actions = prepared_now(&mut e);
+        if let Some(read) = order_status_read(&actions) {
+            answer_order_status(&mut e, &read);
+            actions.extend(fire_timers(&mut e));
+        }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            reply(&mut e, &read, 503, "unavailable");
+            actions.extend(fire_timers(&mut e));
+        }
+        assert_eq!(
+            exchange_writes(&actions),
+            0,
+            "{side}/{price}/{quote_at:?}: {actions:?}"
+        );
+        let error = failed(&actions).expect("preflight refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains(if quote_at.is_none() || quote_at == Some(-10_000.) {
+                    "fresh"
+                } else {
+                    "post-only"
+                }),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+    }
+}
+
+#[test]
+fn fresh_hip3_quotes_allow_passive_wire_prices_with_or_without_mid() {
+    for (side, price) in [("B", 45.), ("A", 55.)] {
+        for mid in [None, Some(50.)] {
+            let (mut e, socket) = ready_with_dex("disabled", true);
+            let mut row = limit(side, if side == "B" { "40" } else { "60" }, "1", "1", "Alo");
+            row["coin"] = json!("xyz:FOO");
+            quote(&mut e, socket, "xyz:FOO", 1900., 49., 51.);
+            e.store_mut()
+                .update_ticker("XYZ|FOO-PERP", |t| t.mid_price = mid);
+            resting(&mut e, socket, row);
+            amend(&mut e, price, None);
+            let request = write(&mut e);
+            assert_eq!(body(&request)["action"]["type"], "batchModify");
+            assert_eq!(
+                body(&request)["action"]["modifies"][0]["order"]["p"],
+                price.to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_quote_that_crosses_or_expires_during_sizing_refuses_before_the_modify() {
+    for stale in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        amend(&mut e, 85., None);
+        let issued = prepared_now(&mut e);
+        let read = order_status_read(&issued).expect("sizing");
+        if stale {
+            e.prepare_dispatch(6901.);
+        } else {
+            quote(&mut e, socket, "BTC", 2001., 79., 80.);
+        }
+        answer_order_status(&mut e, &read);
+        let actions = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&actions), 0);
+        let error = failed(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(
+            error
+                .message
+                .contains(if stale { "fresh" } else { "post-only" }),
+            "{error:?}"
+        );
+        assert!(
+            !unknown_event(&actions),
+            "a refusal must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
+    }
+}
+
+#[test]
+fn a_quote_that_crosses_or_expires_after_signing_vetoes_the_final_claim() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    for stale in [false, true] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+        amend(&mut e, 85., None);
+        let issued = prepared_now(&mut e);
+        answer_order_status(&mut e, &order_status_read(&issued).expect("sizing"));
+        let (preparation, request) = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("prepared modify");
+        e.http_prepared(
+            2001.,
+            preparation,
+            Prepared {
+                id: request.id.0,
+                expires_at: None,
+            },
+        );
+        let permit = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::ManagedHttp(a) => match *a {
+                    HttpAction::Bind { permit, .. } => Some(permit),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("bound modify");
+        if !stale {
+            quote(&mut e, socket, "BTC", 2001., 79., 80.);
+        }
+        assert!(
+            e.claim_http(if stale { 6901. } else { 2200. }, permit)
+                .is_err()
+        );
+        let actions = prepared_now(&mut e);
+        assert_eq!(exchange_writes(&actions), 0);
+        let error = failed(&actions).expect("visible veto");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(
+            !unknown_event(&actions),
+            "a refused claim must not report uncertainty"
+        );
+        assert!(
+            rows(&error)
+                .iter()
+                .all(|row| matches!(row, ElementResult::NotSent { .. })),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .message
+                .contains(if stale { "fresh" } else { "post-only" }),
+            "{error:?}"
+        );
+        assert!(e.store().order("9").is_some());
+        assert_next_edit_is_not_fenced(&mut e, socket);
+    }
+}
+
+#[test]
+fn native_amend_quote_age_uses_corrected_protocol_time() {
+    for (raw, offset) in [(2001., 60_000.), (10_001., -8_000.)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        e.prepare_dispatch(raw - 1.);
+        assert!(e.sync_host_time(raw - 1., raw - 1. + offset));
+        quote(&mut e, socket, "BTC", raw + offset - 101., 99., 101.);
+        e.handle(
+            raw + 1.,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: "9".into(),
+                price: Some(85.),
+                amount: None,
+            }),
+        );
+        let issued = prepared_now(&mut e);
+        let read =
+            order_status_read(&issued).unwrap_or_else(|| panic!("offset={offset}: {issued:?}"));
+        answer_order_status(&mut e, &read);
+        let actions = fire_timers(&mut e);
+        let request = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("offset={offset}: {actions:?}"));
+        assert_eq!(body(request)["action"]["type"], "batchModify");
+    }
+}
+
+#[test]
+fn native_amend_quote_allows_bounded_future_skew_but_refuses_large_skew() {
+    for (quote_time, allowed) in [(2500., true), (4000., false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+        quote(&mut e, socket, "BTC", quote_time, 99., 101.);
+        amend(&mut e, 85., None);
+        if allowed {
+            assert_eq!(body(&write(&mut e))["action"]["type"], "batchModify");
+        } else {
+            let mut actions = fire_timers(&mut e);
+            if let Some(read) = order_status_read(&actions) {
+                answer_order_status(&mut e, &read);
+                actions.extend(fire_timers(&mut e));
+            }
+            if let Some(read) = actions.iter().find_map(|a| match a {
+                Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+                _ => None,
+            }) {
+                reply(&mut e, &read, 503, "unavailable");
+                actions.extend(fire_timers(&mut e));
+            }
+            assert_eq!(exchange_writes(&actions), 0);
+            assert_eq!(failed(&actions).unwrap().outcome, Some(Outcome::NotSent));
+        }
+    }
 }

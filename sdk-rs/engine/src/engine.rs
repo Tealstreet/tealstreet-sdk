@@ -425,7 +425,7 @@ pub struct SocketContext {
 }
 
 /// Everything a host needs to open one socket; `Cx::connect` takes it or a bare URL.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct SocketSpec {
     pub url: String,
     /// Logical feed role lets hosts route identical venue URLs independently.
@@ -436,6 +436,12 @@ pub struct SocketSpec {
     pub headers: Vec<(&'static str, String)>,
     /// Binary protocols still receive text control responses through on_message.
     pub binary: bool,
+}
+
+impl std::fmt::Debug for SocketSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocketSpec { .. }")
+    }
 }
 
 impl SocketSpec {
@@ -523,6 +529,11 @@ pub enum Action {
         socket: SocketId,
     },
     Http(HttpRequest),
+    /// Native cleanup: hosts must refuse sends at or after this engine-clock deadline.
+    BoundedHttp {
+        request: HttpRequest,
+        deadline_ms: f64,
+    },
     ManagedHttp(Box<crate::request_context::HttpAction>),
     /// Shared outbound envelope. Drain unwraps nonzero signing attempts;
     /// zero carries a `WebSocketWriteBinding` for the host's final write claim.
@@ -582,6 +593,16 @@ impl PartialEq for Action {
             }
             (Self::WsClose { socket: a }, Self::WsClose { socket: b }) => a == b,
             (Self::Http(a), Self::Http(b)) => a == b,
+            (
+                Self::BoundedHttp {
+                    request: a,
+                    deadline_ms: b,
+                },
+                Self::BoundedHttp {
+                    request: c,
+                    deadline_ms: d,
+                },
+            ) => (a, b) == (c, d),
             (Self::ManagedHttp(a), Self::ManagedHttp(b)) => a == b,
             (
                 Self::SignedOutbound {
@@ -811,6 +832,11 @@ pub enum Command {
         command: CommandId,
         symbol: String,
     },
+    /// A row from this account's UI, used only by the frame-fed manual writer.
+    CancelVisibleOrder {
+        command: CommandId,
+        order: Box<crate::model::Order>,
+    },
     SetLeverage {
         command: CommandId,
         symbol: String,
@@ -883,6 +909,7 @@ impl Command {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
             | Self::CancelOrdersWithSymbols { .. }
+            | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
             | Self::Venue {
                 action: VenueAction::CancelAccountOrders,
@@ -920,6 +947,7 @@ impl Command {
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
+            | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
             | Self::SetLeverage { command, .. }
             | Self::SetMarginType { command, .. }
@@ -1003,12 +1031,20 @@ pub enum Query {
 }
 
 /// An HTTP response as the host received it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Response<'a> {
     pub status: u16,
     /// Raw `name: value` lines separated by `\n`; names in any case.
     pub headers: &'a str,
     pub body: &'a str,
+}
+
+impl std::fmt::Debug for Response<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Response<'a> {
@@ -1032,6 +1068,8 @@ pub enum Event<'a> {
     },
     /// The network came back: sockets waiting out backoff redial now.
     NetworkRestored,
+    /// Explicit user reconnect retries terminal relay routes; automatic recovery does not.
+    ReconnectRoutes,
     WsOpened {
         socket: SocketId,
     },
@@ -1151,7 +1189,19 @@ struct ReadAuth {
     scope: AccountReadScope,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "native_http_budget.rs"]
+mod native_http_budget;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TimerContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
+}
+
 struct PendingHttp<P> {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_owned: bool,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -1227,7 +1277,7 @@ struct Polls {
 /// The engine timer state a poll change writes to.
 struct TimerSink<'a> {
     next_id: &'a mut crate::resource_ids::ResourceIds,
-    timers: &'a mut crate::IdMap<TimerId, ()>,
+    timers: &'a mut crate::IdMap<TimerId, TimerContext>,
     actions: &'a mut Vec<Action>,
 }
 
@@ -1637,7 +1687,7 @@ impl Polls {
         sink: &mut TimerSink<'_>,
     ) {
         self.entries[index].physical = Some(physical);
-        sink.timers.insert(physical, ());
+        sink.timers.insert(physical, Default::default());
         sink.actions.push(Action::SetTimer {
             timer: physical,
             at_ms,
@@ -1978,6 +2028,8 @@ impl OrdersRefresh {
 
 struct IoCore {
     websocket_write_host: bool,
+    independent_write_plans: bool,
+    native_independent_write_plans: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2004,6 +2056,8 @@ struct IoCore {
     http_plans_declared: bool,
     request_contexts: request_context_registry::ContextRegistry,
     http_delivery: Option<request_context_registry::Delivery>,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write_delivery: bool,
     #[cfg(feature = "http-plans")]
     http_history_failure: Option<crate::request_context::Attempt>,
     // Typed cause of the HttpFailed being delivered: Network from the host,
@@ -2105,6 +2159,7 @@ struct IoCore {
     /// A frame-fed engine (`crate::frame_fed`): its account state arrives as
     /// frames from a data source; it opens no socket and makes no account read.
     frame_fed: bool,
+    visible_cancel_commands: Vec<CommandId>,
     /// Frame-fed: settings this engine confirmed, kept over the source's frames.
     setting_holds: crate::setting_holds::SettingHolds,
     /// Frame-fed: the source's VENUE_STATE in the frame being applied was
@@ -2132,7 +2187,7 @@ struct IoCore {
     signing_latch: SigningLatch,
     streams: crate::IdMap<RequestId, (ArrayAt, ItemCheck)>,
     incoming: crate::IdMap<RequestId, Incoming>,
-    timers: crate::IdMap<TimerId, ()>,
+    timers: crate::IdMap<TimerId, TimerContext>,
     polls: Polls,
     next_id: crate::resource_ids::ResourceIds,
     /// Retained symbol buffers; only the active prefix belongs to the next frame.
@@ -2149,6 +2204,9 @@ struct IoCore {
     auth_failure_counted: bool,
     /// A refused key already ended this start.
     startup_refused: bool,
+    unsupported_route_reported: bool,
+    /// Hosts opt in when the account can sign; public-only engines have no account sections.
+    account_startup: bool,
     /// Socket reconnects waiting out plain backoff, with no venue-imposed floor.
     socket_backoffs: Vec<TimerId>,
     /// The slot that signed the read being delivered.
@@ -2291,6 +2349,8 @@ impl Default for IoCore {
     fn default() -> Self {
         Self {
             websocket_write_host: false,
+            independent_write_plans: false,
+            native_independent_write_plans: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -2310,6 +2370,8 @@ impl Default for IoCore {
             http_plans_declared: true,
             request_contexts: Default::default(),
             http_delivery: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_write_delivery: false,
             #[cfg(feature = "http-plans")]
             http_history_failure: None,
             startup_causes: Default::default(),
@@ -2383,6 +2445,7 @@ impl Default for IoCore {
             public_feed_watch: PublicFeedWatch::default(),
             private_feed_policy: Default::default(),
             frame_fed: false,
+            visible_cancel_commands: Vec::new(),
             setting_holds: Default::default(),
             venue_state_unreadable: false,
             venue_state_warned: false,
@@ -2415,6 +2478,8 @@ impl Default for IoCore {
             sockets: SocketRoles::default(),
             auth_failure_counted: false,
             startup_refused: false,
+            unsupported_route_reported: false,
+            account_startup: false,
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
@@ -2961,6 +3026,8 @@ impl<P> Cx<'_, P> {
         self.io.pending.insert(
             id,
             PendingHttp {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_write_owned: self.io.core.budget_write_owned(),
                 startup,
                 value: pending,
                 auth: None,
@@ -3488,6 +3555,29 @@ impl<P> Cx<'_, P> {
         true
     }
 
+    /// A deterministic relay refusal is terminal for reads on that route.
+    /// Keep reporting account-scoped; venue owners stop their affected read clocks.
+    pub fn unsupported_route_refused(&mut self, error: &VenueError) -> bool {
+        if error.cause_code != Some(crate::ErrorCause::UnsupportedVenueRoute) {
+            return false;
+        }
+        if !std::mem::replace(&mut self.io.core.unsupported_route_reported, true) {
+            if startup_sections(
+                self.store.loaded(),
+                self.io.core.account_startup,
+                self.io.core.public_feed_policy,
+            )
+            .into_iter()
+            .all(|(_, done, required)| !required || done)
+            {
+                self.notice_error(Level::Error, log_code::REQUEST_FAILED, error);
+            } else {
+                self.startup_failed(error.clone());
+            }
+        }
+        true
+    }
+
     pub fn startup_failed(&mut self, error: impl Into<VenueError>) {
         self.push_startup_failure(error.into(), false);
     }
@@ -3538,6 +3628,20 @@ impl<P> Cx<'_, P> {
         self.io.core.order_locks.resolved(command);
         #[cfg(not(feature = "order-locks"))]
         let _ = command;
+    }
+
+    /// A fresh authoritative single-order read proves the original command's state.
+    /// Lift only its exclusive symbol fence; retain other uncertainty and its journal.
+    pub fn order_command_reconciled(&mut self, command: CommandId, symbol: &str) {
+        #[cfg(feature = "order-command-proofs")]
+        if let Some(token) = self.io.core.order_response_token {
+            self.io
+                .core
+                .order_locks
+                .reconciled_command(command, symbol, token);
+        }
+        #[cfg(not(feature = "order-command-proofs"))]
+        let _ = (command, symbol);
     }
 
     /// True inside `reconcile_uncertain` when the engine re-asks with backoff and
@@ -3883,7 +3987,29 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        let protective_refusal = error.cause_code
+            == Some(crate::ErrorCause::ProtectiveAmendRefused)
+            && error.unsent_without_effects();
+        let level = if protective_refusal {
+            Level::Warn
+        } else {
+            level
+        };
         let mut fields = Vec::new();
+        let cause = match error.cause_code {
+            Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
+            Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {
+                Some("PROTECTIVE_AMEND_REFUSED")
+            }
+            Some(cause) => cause.order_refusal_str(),
+            None => None,
+        };
+        if let Some(cause) = cause {
+            fields.push(("causeCode", cause.into()));
+        }
+        if protective_refusal {
+            fields.push(("outcome", "notSent".into()));
+        }
         if let Some(kind) = error.kind {
             fields.push(("kind", kind.as_str().into()));
         }
@@ -4124,6 +4250,13 @@ impl crate::engine::CoreCx<'_> {
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
+        self.io
+            .core
+            .visible_cancel_commands
+            .retain(|id| *id != command);
+        if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -4195,7 +4328,15 @@ impl crate::engine::CoreCx<'_> {
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
-                let error = error.with_ip_whitelist_hint();
+                let mut error = error.with_ip_whitelist_hint();
+                error.clear_unsafe_protective_refusal();
+                if error
+                    .cause_code
+                    .is_some_and(crate::ErrorCause::expected_refusal)
+                    && error.outcome != Some(crate::Outcome::Rejected)
+                {
+                    error.cause_code = None;
+                }
                 if credential_evidence {
                     count_auth_failure(self.io.core, Some(&error));
                 }
@@ -4210,7 +4351,7 @@ impl crate::engine::CoreCx<'_> {
         ) {
             (Notice::CommandFailed { error, .. }, Some(source), telemetry)
                 if error.outcome == Some(crate::Outcome::Unknown)
-                    && (source.journal || telemetry.is_some()) =>
+                    && (telemetry.is_some() || source.journal && !source.projected) =>
             {
                 let facts = crate::EngineUnknownOutcome {
                     now: self.now,
@@ -4504,6 +4645,32 @@ pub trait Venue {
     /// has sealed and retired it. No Store, response or completion authority.
     fn discard_unproven_http_command(&mut self, _owner: crate::request_context::Owner) {}
 
+    /// Link bounded independent cancellation cleanup only for adopting venues.
+    fn independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Native queues need their own retirement adapter; other venues omit it.
+    fn native_independent_write_plans() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Compose unresolved leg warnings at expiry; the view cannot send.
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        error
+    }
+
     /// Finish retained queues outside another command's HTTP delivery.
     /// Context validation and journal projection still govern every completion.
     fn finish_deferred_commands(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
@@ -4644,6 +4811,16 @@ pub trait Venue {
         Self: Sized,
     {
         true
+    }
+
+    /// Retire native deferred/queued cancellation state after its engine bound.
+    /// Physical requests have already been retired; this cannot extend the lease.
+    fn on_native_independent_expired(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _owner: crate::request_context::Owner,
+        _error: VenueError,
+    ) {
     }
 
     /// Render a journal-classified write failure and its warnings at publication.
@@ -4904,6 +5081,12 @@ pub trait Venue {
     }
     /// Per-request continuation: what to do with the response.
     type Pending;
+    /// Native accounting only: queued jobs and shared session authentication can name
+    /// write prerequisites. This grants no execution or signing authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
+        None
+    }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
     fn account_auth_outcome(
@@ -5041,6 +5224,8 @@ pub trait Venue {
         None
     }
     fn start(&mut self, cx: &mut Cx<'_, Self::Pending>);
+    /// Resume read lifecycles held by a deterministic relay-route refusal.
+    fn on_reconnect_routes(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_open(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId);
     fn on_binary(&mut self, _cx: &mut Cx<'_, Self::Pending>, _socket: SocketId, _data: &[u8]) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Self::Pending>, socket: SocketId, text: &str);
@@ -5172,28 +5357,41 @@ const STARTUP_WATCH_MS: f64 = 60_000.0;
 const EMPTY_CATALOGUE_WARNING: &str = "Venue returned an empty market catalogue; it was not applied and the previous catalogue is kept";
 const STARTUP_REPEAT_MS: f64 = 300_000.0;
 
-fn watch_startup<P>(
-    cx: &mut Cx<'_, P>,
+fn startup_sections(
+    loaded: crate::model::Loaded,
     account: bool,
-    started_at: Option<f64>,
-    mut fields: Vec<(&'static str, Value)>,
-) -> bool {
-    let loaded = cx.store.loaded();
-    let tickers = cx.io.core.public_feed_policy != PublicFeedPolicy::Disabled;
-    let missing: Vec<&str> = [
+    public_feed: PublicFeedPolicy,
+) -> [(&'static str, bool, bool); 5] {
+    [
         ("markets", loaded.markets, true),
-        ("tickers", loaded.tickers, tickers),
+        (
+            "tickers",
+            loaded.tickers,
+            !account && public_feed != PublicFeedPolicy::Disabled,
+        ),
         ("balance", loaded.balance, account),
         ("orders", loaded.orders, account),
         ("positions", loaded.positions, account),
     ]
+}
+
+fn watch_startup<P>(
+    cx: &mut Cx<'_, P>,
+    started_at: Option<f64>,
+    mut fields: Vec<(&'static str, Value)>,
+) -> bool {
+    let missing: Vec<&str> = startup_sections(
+        cx.store.loaded(),
+        cx.io.core.account_startup,
+        cx.io.core.public_feed_policy,
+    )
     .into_iter()
     .filter_map(|(name, done, required)| (required && !done).then_some(name))
     .collect();
     if missing.is_empty() {
         return false;
     }
-    // Only missing tickers can still leave a private account usable (no prices).
+    // Missing prices do not invalidate the loaded market identities.
     let level = if missing == ["tickers"] {
         Level::Warn
     } else {
@@ -5234,8 +5432,6 @@ pub struct Engine<V: Venue> {
     reconcile_timer: Option<(TimerId, f64)>,
     /// Set while dispatching released commands, which must not be held again.
     releasing: bool,
-    /// Hosts opt in when the account can sign; public-only engines have no account sections.
-    account_startup: bool,
     /// Frame-fed: the data source's market table, between ingested frames.
     ingest: crate::ingest::IngestState,
     /// Frame-fed: when each uncertain fence was raised, as (order-lock epoch,
@@ -5378,6 +5574,8 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.independent_write_plans = V::independent_write_plans();
+        core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -5402,7 +5600,6 @@ impl<V: Venue> Engine<V> {
             #[cfg(feature = "order-locks")]
             reconcile_timer: None,
             releasing: false,
-            account_startup: false,
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
             fence_marks: Vec::new(),
@@ -5592,7 +5789,7 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.public_feed_policy = policy;
         self.store.export_ticker_observations =
-            policy == PublicFeedPolicy::Shared || !self.account_startup;
+            policy == PublicFeedPolicy::Shared || !self.io.core.account_startup;
         Ok(())
     }
 
@@ -5604,7 +5801,7 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.frame_fed = true;
         self.io.core.public_feed_policy = PublicFeedPolicy::Disabled;
-        self.account_startup = false;
+        self.io.core.account_startup = false;
         Ok(())
     }
 
@@ -5637,10 +5834,27 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         self.store.set_clock(now);
-        let parsed = crate::ingest::parse(frame)?;
+        let parsed = match crate::ingest::parse(frame) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.ingest.positions_decoded = false;
+                self.store.invalidate_positions();
+                if snapshot {
+                    crate::ingest::unload_account(&mut self.store);
+                }
+                return Err(error);
+            }
+        };
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
-        let applied = crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot)?;
+        let applied =
+            match crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                    return Err(error);
+                }
+            };
         // Only a frame carrying CAPABILITIES (a snapshot) says; others keep it.
         if let Some(read_covers) = applied.read_covers {
             self.source_read_covers = read_covers;
@@ -5808,7 +6022,7 @@ impl<V: Venue> Engine<V> {
     /// Account sections (balance, orders, positions) are expected at startup only
     /// for an account that can sign, matching the SDK's readiness rule.
     pub fn set_account_startup(&mut self, account: bool) {
-        self.account_startup = account;
+        self.io.core.account_startup = account;
         self.store.export_ticker_observations =
             !account || self.public_feed_policy() == PublicFeedPolicy::Shared;
     }
@@ -5816,13 +6030,13 @@ impl<V: Venue> Engine<V> {
     /// Whether startup expects the account sections (`set_account_startup`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn account_startup(&self) -> bool {
-        self.account_startup
+        self.io.core.account_startup
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn private_startup_pending(&self) -> bool {
         self.started
-            && self.account_startup
+            && self.io.core.account_startup
             && !self.frame_fed()
             && !self.private_startup_complete()
     }
@@ -5831,7 +6045,7 @@ impl<V: Venue> Engine<V> {
     pub fn private_startup_complete(&self) -> bool {
         let loaded = self.store.loaded();
         self.started
-            && self.account_startup
+            && self.io.core.account_startup
             && !self.frame_fed()
             && !self.failed()
             && !self.io.core.signing.refused()
@@ -6043,6 +6257,16 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
+    /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
+    pub fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        self.venue.order_minimum(market, kind)
+    }
+
     /// Whether the venue start boundary has already run.
     pub fn has_started(&self) -> bool {
         self.started
@@ -6076,6 +6300,20 @@ impl<V: Venue> Engine<V> {
         // A poisoned engine traps before any expiry cleanup; then a due root
         // is sealed before this receipt can find it still live.
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &event,
+                Event::Command(
+                    Command::CancelSymbolOrders { .. }
+                        | Command::Venue {
+                            action: VenueAction::CancelAccountOrders,
+                            ..
+                        }
+                )
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
@@ -6093,6 +6331,8 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6124,20 +6364,89 @@ impl<V: Venue> Engine<V> {
         let deadline = command_entry::wait_deadline(now, wait_ms)
             .ok_or(crate::request_context::Error::Invalid)?;
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &command,
+                Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelAccountOrders,
+                        ..
+                    }
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
         Ok(())
     }
 
+    /// Retire every active extra cancel before a bulk cancel: unsent ones NotSent,
+    /// sent ones Unknown. One with no retirable phase keeps its pin until it runs,
+    /// so it never runs without its row.
+    fn preempt_visible_cancels(&mut self, now: f64) {
+        let pending = std::mem::take(&mut self.io.core.visible_cancel_commands);
+        let mut kept = Vec::new();
+        for command in pending {
+            let authority = self.io.core.request_contexts.cancel_authority(command);
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            let error = VenueError::new("Extra cancellation interrupted by a bulk cancel");
+            let retired = match authority {
+                Some(request_context_registry::CancelAuthority::Context(context)) => {
+                    cx.fail_context(&context, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Preflight(preflight)) => {
+                    // A read before the first send (Lighter's nextNonce) would refuse the seal.
+                    cx.io.core_io().discard_unsent_preflight_reads(&preflight);
+                    cx.fail_preflight(&preflight, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Plan(plan)) => {
+                    cx.fail_plan_owned(&plan, error)
+                }
+                None => Err(crate::request_context::Error::State),
+            };
+            if retired.is_err() {
+                kept.push(command);
+            }
+        }
+        self.io.core.visible_cancel_commands.extend(kept);
+        self.flush_http_owner_retirements();
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+    }
+
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
         self.assert_live();
+        self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
+        if let Event::TimerFired { timer } = &event
+            && let Some(at_ms) = self
+                .io
+                .core
+                .request_contexts
+                .independent_timer_deadline(*timer)
+            && now < at_ms
+        {
+            self.io.core.actions.push(Action::SetTimer {
+                timer: *timer,
+                at_ms,
+            });
+            return;
+        }
         #[cfg(feature = "address-nonce")]
         {
             self.poll_address_setup(
@@ -6376,9 +6685,10 @@ impl<V: Venue> Engine<V> {
         {
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(
-                    VenueError::new(*error).kind(self.io.core.http_failure_kind),
-                ),
+                crate::request_context::WriteResult::Failed(VenueError::http_failure(
+                    error,
+                    self.io.core.http_failure_kind,
+                )),
             );
             if recorded.is_ok() && released_unknown {
                 self.io
@@ -6404,6 +6714,23 @@ impl<V: Venue> Engine<V> {
             &mut self.io.core.startup_delivery,
             crate::startup_causes::Delivery::new(sections, status),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_budget = {
+            let write_owned = request
+                .and_then(|id| self.io.pending.get(&id))
+                .map(|pending| pending.budget_write_owned)
+                .or_else(|| match &event {
+                    Event::TimerFired { timer } => self
+                        .io
+                        .core
+                        .timers
+                        .get(timer)
+                        .map(|timer| timer.budget_write_owned),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            std::mem::replace(&mut self.io.core.budget_write_delivery, write_owned)
+        };
         let previous = std::mem::replace(&mut self.io.core.http_delivery, delivery.clone());
         #[cfg(feature = "managed-sockets")]
         let socket_message = self.io.core.socket_message.take();
@@ -6423,6 +6750,10 @@ impl<V: Venue> Engine<V> {
             self.io.core.http_history_failure = None;
         }
         self.io.core.http_delivery = previous;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = previous_budget;
+        }
         #[cfg(feature = "managed-sockets")]
         {
             self.io.core.socket_message = socket_message;
@@ -6540,17 +6871,13 @@ impl<V: Venue> Engine<V> {
             store: &mut self.store,
             io: &mut self.io,
         };
-        if let Some(at) = self.startup_watch_at
+        if !cx.io.core.unsupported_route_reported
+            && let Some(at) = self.startup_watch_at
             && now >= at
         {
             let fields = self.venue.startup_diagnostics(cx.store);
-            self.startup_watch_at = watch_startup(
-                &mut cx,
-                self.account_startup,
-                self.startup_started_at,
-                fields,
-            )
-            .then_some(now + STARTUP_REPEAT_MS);
+            self.startup_watch_at = watch_startup(&mut cx, self.startup_started_at, fields)
+                .then_some(now + STARTUP_REPEAT_MS);
         }
         #[cfg(feature = "managed-sockets")]
         if V::managed_sockets() && self.io.managed_socket_active() {
@@ -6605,6 +6932,13 @@ impl<V: Venue> Engine<V> {
                 self.venue.on_poll_scale(&mut cx, scale)
             }
             Event::NetworkRestored => cx.redial_waiting_sockets(),
+            Event::ReconnectRoutes => {
+                if std::mem::take(&mut cx.io.core.unsupported_route_reported) {
+                    self.startup_started_at = Some(now);
+                    self.startup_watch_at = Some(now + STARTUP_WATCH_MS);
+                    self.venue.on_reconnect_routes(&mut cx);
+                }
+            }
             Event::PollCeilingChanged { ceiling_ms } => {
                 let ceiling_ms = ceiling_ms.filter(|ms| ms.is_finite() && *ms > 0.);
                 let (polls, mut sink) = cx.io.polls();
@@ -6688,30 +7022,43 @@ impl<V: Venue> Engine<V> {
                     cx.store.record_request_outcome(None);
                     cx.io.core.health.count(log_code::HTTP_FAILED);
                     let kind = cx.io.core.http_failure_kind;
-                    let make_failure = || VenueError::new(error).kind(kind);
+                    let make_failure = || VenueError::http_failure(error, kind);
                     cx.io.core.startup_causes.failed(
                         &mut cx.io.core.startup_delivery,
                         &make_failure(),
                         false,
                     );
-                    #[cfg(feature = "http-plans")]
-                    {
-                        use request_context_registry::ReleasedReadFailure;
-                        let origin = if kind == ErrorKind::Network {
-                            Some(ReleasedReadFailure::Network)
-                        } else if _physical_timeout && kind == ErrorKind::Timeout {
-                            Some(ReleasedReadFailure::PhysicalTimeout)
-                        } else {
-                            None
-                        };
-                        cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                    let independent = if V::independent_write_plans() {
+                        cx.io.core.http_delivery.as_ref().and_then(|delivery| {
+                            cx.io.core.request_contexts.independent_failure(delivery)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(failure) = independent {
+                        cx.with_independent_write_failure(failure, |cx, failure| {
+                            self.venue.on_http_failed(cx, pending.value, failure)
+                        });
+                    } else {
+                        #[cfg(feature = "http-plans")]
+                        {
+                            use request_context_registry::ReleasedReadFailure;
+                            let origin = if kind == ErrorKind::Network {
+                                Some(ReleasedReadFailure::Network)
+                            } else if _physical_timeout && kind == ErrorKind::Timeout {
+                                Some(ReleasedReadFailure::PhysicalTimeout)
+                            } else {
+                                None
+                            };
+                            cx.with_read_plan_failure_origin(origin, make_failure, |cx| {
+                                self.venue.on_http_failed(cx, pending.value, make_failure());
+                            });
+                        }
+                        #[cfg(not(feature = "http-plans"))]
+                        cx.with_owned_read_failure(make_failure, |cx| {
                             self.venue.on_http_failed(cx, pending.value, make_failure());
                         });
                     }
-                    #[cfg(not(feature = "http-plans"))]
-                    cx.with_owned_read_failure(make_failure, |cx| {
-                        self.venue.on_http_failed(cx, pending.value, make_failure());
-                    });
                 }
             }
             Event::TimerFired { timer } => {
@@ -6755,7 +7102,20 @@ impl<V: Venue> Engine<V> {
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = !matches!(
+                        action,
+                        VenueAction::ScheduleCancel { .. }
+                            | VenueAction::CancelAccountOrders
+                            | VenueAction::SetAccountTier { .. }
+                    );
+                }
                 self.venue.on_venue_action(&mut cx, command, action);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                }
                 cx.io.core.request_contexts.dispatch_class = Default::default();
                 cx.io.core.request_contexts.dispatch = None;
                 cx.io.end_command_entry();
@@ -6818,6 +7178,30 @@ impl<V: Venue> Engine<V> {
                 cx.refuse_before_entry(command, crate::protective_amend::refused(reason));
             }
             Event::Command(command) => {
+                let command = if let Command::CancelVisibleOrder { command, order } = command {
+                    // Only opted-in venues: a row decoded from JSON loses Rust-only routing
+                    // evidence (Binance's `native_algo`), so no other route may be guessed.
+                    if !cx.io.core.frame_fed
+                        || !self.venue.capabilities().symbol_cancel_misses_unseen
+                        || !cx.store.keep_visible_cancel_order(command, &order)
+                    {
+                        cx.refuse_before_entry(
+                            command,
+                            VenueError::new(
+                                "Visible order cancellation requires this page's open row",
+                            )
+                            .outcome(crate::Outcome::NotSent),
+                        );
+                        return;
+                    }
+                    cx.io.core.visible_cancel_commands.push(command);
+                    Command::CancelOrders {
+                        command,
+                        ids: vec![order.id],
+                    }
+                } else {
+                    command
+                };
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
                 if let Command::PlaceOrders { command, orders } = &command
@@ -7187,6 +7571,8 @@ impl<V: Venue> Engine<V> {
         }
         let delivery = self.io.core.http_delivery.take();
         let entry = self.io.core.command_entry.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let budget_delivery = std::mem::take(&mut self.io.core.budget_write_delivery);
         #[cfg(feature = "order-locks")]
         let order_response = self.io.core.order_response_token.take();
         self.venue.finish_deferred_commands(&mut Cx {
@@ -7229,6 +7615,10 @@ impl<V: Venue> Engine<V> {
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.io.core.budget_write_delivery = budget_delivery;
+        }
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_response_token = order_response;
@@ -7250,8 +7640,8 @@ impl<V: Venue> Engine<V> {
         if self.io.core.command_entry.is_some() {
             return;
         }
-        // A frame-fed engine never re-reads: its data source's frames carry the
-        // outcome, and only they lift a fence (`apply_frame`).
+        // Frame-fed census reconciliation belongs to the source's read covers.
+        // Owned single-order proofs can lift only their exclusive command fence.
         if self.io.core.frame_fed {
             self.io.core.reconcile_due.clear();
             let token = self.io.core.order_locks.token();
@@ -7954,6 +8344,7 @@ impl<V: Venue> Engine<V> {
 
     pub fn prepare_dispatch(&mut self, now: f64) {
         self.assert_live();
+        self.expire_independent_writes(now);
         #[cfg(feature = "address-nonce")]
         self.poll_address_setup(
             now,
@@ -8302,6 +8693,36 @@ impl<V: Venue> Engine<V> {
             self.io.assert_actions_safe();
         }
         self.flush_journal_unknowns();
+        if V::native_independent_write_plans() {
+            // Retirement callbacks can leave packets in dispatch's local queue.
+            let pending = &self.io.pending;
+            self.io.core.actions.retain_mut(|action| {
+                if matches!(action, Action::Http(request) if !pending.contains_key(&request.id)) {
+                    crate::signing_dispatch::wipe(action);
+                    return false;
+                }
+                true
+            });
+            for action in self.io.core.actions.iter_mut() {
+                if let Action::Http(request) = action
+                    && let Some(deadline_ms) = self
+                        .io
+                        .core
+                        .request_contexts
+                        .native_request_deadline(request.id)
+                {
+                    let Action::Http(request) =
+                        std::mem::replace(action, Action::ClearTimer { timer: TimerId(0) })
+                    else {
+                        unreachable!()
+                    };
+                    *action = Action::BoundedHttp {
+                        request,
+                        deadline_ms,
+                    };
+                }
+            }
+        }
         self.io.core.actions.drain(..)
     }
 
@@ -8649,7 +9070,13 @@ impl CoreCx<'_> {
     }
     pub(crate) fn set_timer(&mut self, delay_ms: f64) -> TimerId {
         let timer = TimerId(self.io.next());
-        self.io.core.timers.insert(timer, ());
+        #[cfg(target_arch = "wasm32")]
+        let context = TimerContext::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = TimerContext {
+            budget_write_owned: self.io.core.budget_write_owned(),
+        };
+        self.io.core.timers.insert(timer, context);
         self.io.core.actions.push(Action::SetTimer {
             timer,
             at_ms: self.now + delay_ms,
@@ -9135,6 +9562,38 @@ mod streaming_tests {
     }
 
     #[test]
+    fn legacy_completions_drop_expected_refusal_causes_after_effects_or_uncertainty() {
+        for outcome in [
+            None,
+            Some(crate::Outcome::Unknown),
+            Some(crate::Outcome::NotSent),
+            Some(crate::Outcome::Rejected),
+        ] {
+            let mut engine = frame_engine();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            };
+            let mut error =
+                VenueError::new("native").cause_code(crate::ErrorCause::PostOnlyWouldTake);
+            error.outcome = outcome;
+            cx.fail(9, error);
+            let error = engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                error.cause_code.is_some(),
+                outcome == Some(crate::Outcome::Rejected)
+            );
+        }
+    }
+
+    #[test]
     fn command_errors_are_attributed_before_done_but_replyless_errors_stay_visible() {
         let mut engine = frame_engine();
         let before = engine.snapshot_frame(0.).to_vec();
@@ -9494,6 +9953,7 @@ mod streaming_tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 amend_with_symbol: self.symbol_amend,
+                symbol_cancel_misses_unseen: true,
                 ..Capabilities::BASE
             }
         }
@@ -10303,6 +10763,110 @@ mod streaming_tests {
             scoped: true,
             commands: Vec::new(),
         })
+    }
+
+    #[cfg(feature = "order-command-proofs")]
+    #[test]
+    fn command_fence_lift_requires_a_fresh_read_response() {
+        for frame_fed in [false, true] {
+            let mut engine = frame_engine();
+            if frame_fed {
+                engine.set_frame_fed().unwrap();
+            }
+            let locks = &mut engine.io.core.order_locks;
+            locks
+                .admit_unscoped(
+                    &Command::AmendOrderWithSymbol {
+                        command: 7,
+                        id: "order".into(),
+                        symbol: "A".into(),
+                        price: Some(1.),
+                        amount: None,
+                    },
+                    &engine.store,
+                    false,
+                    false,
+                )
+                .unwrap();
+            locks.settle_mark(7, true);
+            let epoch = locks.token();
+            for token in [None, Some(epoch - 1)] {
+                engine.io.core.order_response_token = token;
+                Cx {
+                    now: 1.,
+                    store: &mut engine.store,
+                    io: &mut engine.io,
+                }
+                .order_command_reconciled(7, "A");
+                assert!(engine.io.core.order_locks.uncertain("A"));
+            }
+            engine.io.core.order_response_token = Some(epoch);
+            Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            }
+            .order_command_reconciled(7, "A");
+            assert!(!engine.io.core.order_locks.uncertain("A"));
+        }
+    }
+
+    /// This venue holds a command with no retirable phase. A bulk cancel cannot
+    /// retire it, so it keeps its pinned row: it must never run without that row.
+    #[test]
+    fn a_bulk_cancel_keeps_the_row_of_an_extra_cancel_it_cannot_retire() {
+        let mut engine = frame_engine();
+        engine.set_frame_fed().unwrap();
+        engine.store.set_markets(vec![market("A")]);
+        let row = crate::model::Order {
+            id: "ui".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "A".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 1.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        };
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelVisibleOrder {
+                command: 1,
+                order: Box::new(row),
+            }),
+        );
+        assert!(matches!(
+            engine.venue.commands.last(),
+            Some(Command::CancelOrders { command: 1, .. })
+        ));
+        assert!(engine.store.lost_order("ui").is_some());
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "A".into(),
+            }),
+        );
+        assert!(
+            engine.store.lost_order("ui").is_some(),
+            "the held cancel keeps its row"
+        );
+        assert!(
+            !engine
+                .drain_actions()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+        );
     }
 
     #[test]
@@ -11821,6 +12385,39 @@ mod public_retry_tests {
                 })
                 .unwrap()
         };
+        for cause in [
+            crate::ErrorCause::ReduceOnlyNoPosition,
+            crate::ErrorCause::PostOnlyWouldTake,
+        ] {
+            cx.notice_error(
+                Level::Error,
+                log_code::ORDER_REJECTED,
+                &VenueError::new("native").cause_code(cause),
+            );
+            let notice = event(std::mem::take(&mut cx.io.core.actions));
+            assert!(
+                notice
+                    .fields
+                    .contains(&("causeCode", cause.order_refusal_str().unwrap().into()))
+            );
+        }
+        let guard =
+            crate::protective_amend::refused(Some("the last price reference is stale".into()));
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &guard);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Warn);
+        assert!(
+            notice
+                .fields
+                .contains(&("causeCode", "PROTECTIVE_AMEND_REFUSED".into()))
+        );
+        assert!(notice.fields.contains(&("outcome", "notSent".into())));
+        let mut unprotected = guard;
+        unprotected.protection = Some(crate::error::Protection::Unprotected);
+        cx.notice_error(Level::Error, log_code::ORDER_REJECTED, &unprotected);
+        let notice = event(std::mem::take(&mut cx.io.core.actions));
+        assert_eq!(notice.level, Level::Error);
+        assert!(!notice.fields.iter().any(|(key, _)| *key == "causeCode"));
         let balance = VenueError {
             venue_code: Some("-2019".into()),
             venue_message: Some("Margin is insufficient.".into()),
@@ -12144,6 +12741,57 @@ mod startup_watch_tests {
     }
 
     #[test]
+    fn private_startup_tickers_are_optional_for_watch_and_route_notice() {
+        for policy in [
+            PublicFeedPolicy::Disabled,
+            PublicFeedPolicy::Direct,
+            PublicFeedPolicy::Shared,
+        ] {
+            let mut engine = crate::test_support::seeded_engine(Idle);
+            engine.set_account_startup(true);
+            engine.set_public_feed_policy(policy).unwrap();
+            engine.start(0.);
+            engine.store.set_markets(vec![market("A")]);
+            engine.store.set_balance(Default::default());
+            engine.store.set_orders(vec![]);
+            engine.store.set_positions(vec![]);
+            assert!(!engine.store.loaded().tickers);
+            assert!(
+                notices(&mut engine, STARTUP_WATCH_MS).is_empty(),
+                "{policy:?}"
+            );
+            Cx {
+                now: STARTUP_WATCH_MS,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            }
+            .unsupported_route_refused(&VenueError::unsupported_venue_route());
+            let actions: Vec<_> = engine.drain_actions().collect();
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. }))),
+                "{policy:?}: {actions:?}"
+            );
+            assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error)).count(), 1);
+        }
+        let mut public = crate::test_support::seeded_engine(Idle);
+        public.start(0.);
+        public.store.set_markets(vec![market("A")]);
+        Cx {
+            now: 1.,
+            store: &mut public.store,
+            io: &mut public.io,
+        }
+        .unsupported_route_refused(&VenueError::unsupported_venue_route());
+        assert!(
+            public
+                .drain_actions()
+                .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
+        );
+    }
+
+    #[test]
     fn startup_watch_reports_only_missing_required_section_causes() {
         let mut engine = crate::test_support::seeded_engine(Idle);
         engine.set_account_startup(true);
@@ -12160,11 +12808,7 @@ mod startup_watch_tests {
                 _ => None,
             })
             .unwrap();
-        for section in [
-            "startupTickersState",
-            "startupOrdersState",
-            "startupPositionsState",
-        ] {
+        for section in ["startupOrdersState", "startupPositionsState"] {
             assert!(
                 event.fields.contains(&(section, "neverStarted".into())),
                 "{section}: {:?}",
@@ -12180,7 +12824,7 @@ mod startup_watch_tests {
         );
         assert_eq!(
             event.message,
-            "Startup incomplete: still waiting for tickers, orders, positions"
+            "Startup incomplete: still waiting for orders, positions"
         );
     }
 
@@ -12201,8 +12845,7 @@ mod startup_watch_tests {
             notices(&mut engine, STARTUP_WATCH_MS),
             [(
                 Level::Error,
-                "Startup incomplete: still waiting for tickers, balance, orders, positions"
-                    .to_owned()
+                "Startup incomplete: still waiting for balance, orders, positions".to_owned()
             )]
         );
         assert!(notices(&mut engine, STARTUP_WATCH_MS + 1.0).is_empty());
@@ -12211,13 +12854,7 @@ mod startup_watch_tests {
         store.set_orders(vec![]);
         store.set_positions(vec![]);
         let repeat = STARTUP_WATCH_MS + STARTUP_REPEAT_MS;
-        assert_eq!(
-            notices(&mut engine, repeat),
-            [(
-                Level::Warn,
-                "Startup incomplete: still waiting for tickers".to_owned()
-            )]
-        );
+        assert!(notices(&mut engine, repeat).is_empty());
         engine.store_mut().set_tickers(vec![]);
         assert!(notices(&mut engine, repeat + STARTUP_REPEAT_MS).is_empty());
         assert!(notices(&mut engine, repeat + 10.0 * STARTUP_REPEAT_MS).is_empty());
@@ -12890,6 +13527,10 @@ mod cold_path_tests;
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "read_cover_lift_tests.rs"]
 mod read_cover_lift_tests;
+
+#[cfg(test)]
+#[path = "refused_frame_hold_tests.rs"]
+mod refused_frame_hold_tests;
 
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "orders_refresh_tests.rs"]

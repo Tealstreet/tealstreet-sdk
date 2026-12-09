@@ -62,7 +62,11 @@ function fakeBinance({ startupOrders = [], losePlacement = false, failAmend = fa
       if (path.endsWith('/exchangeInfo')) body = { timezone: 'UTC', symbols: [symbol] };
       else if (path.endsWith('/leverageBracket')) body = [{ symbol: 'BTCUSDT', brackets: [{ initialLeverage: 125, notionalCap: 1000000, notionalFloor: 0, maintMarginRatio: 0.004, cum: 0 }] }];
       else if (path.endsWith('/ticker/24hr')) body = [{ symbol: 'BTCUSDT', lastPrice: '100000', priceChangePercent: '0', volume: '100', quoteVolume: '10000000' }];
-      else if (path.endsWith('/ticker/bookTicker')) body = [{ symbol: 'BTCUSDT', bidPrice: '99999.9', askPrice: '100000' }];
+      else if (path.endsWith('/ticker/bookTicker')) {
+        // A post-only modify reads one symbol, which USD-M answers as an object.
+        const quote = { symbol: 'BTCUSDT', bidPrice: '99999.9', askPrice: '100000' };
+        body = p.get('symbol') ? quote : [quote];
+      }
       else if (path.endsWith('/premiumIndex')) body = [{ symbol: 'BTCUSDT', markPrice: '100000', indexPrice: '100000', lastFundingRate: '0', nextFundingTime: Date.now() + 1000000 }];
       else if (path.endsWith('/time')) body = { serverTime: Date.now() };
       else if (path.endsWith('/listenKey')) body = { listenKey: 'fake-session-token-that-must-be-redacted' };
@@ -136,7 +140,15 @@ test('real Wasm scripted lifecycle replays every command and protocol through Ru
   for (const secret of [...Object.values(profile.secrets), 'fake-session-token-that-must-be-redacted']) assert.equal(serialized.includes(secret), false);
   const directory = mkdtempSync(join(tmpdir(), 'rust-live-smoke-'));
   try {
-    const tape = join(directory, 'private.jsonl'); writeFileSync(tape, serialized, { mode: 0o600 });
+    // The post-only amend reads its live quote before the PUT. Replay serves a command's
+    // reads from the previous stage until its first write is acknowledged (Tape.readStage),
+    // while the recorder stages a read where it completes, so this one read moves back a stage.
+    const quotes = records.filter((r) => r.type === 'http' && r.url.includes('/ticker/bookTicker?symbol='));
+    assert.equal(quotes.length, 1, 'the post-only amend read its live quote once');
+    const modify = records.findIndex((r) => r.type === 'http' && r.method === 'PUT');
+    assert.ok(records.indexOf(quotes[0]) < modify && quotes[0].afterCommand === records[modify].afterCommand);
+    const replayed = records.map((r) => JSON.stringify(quotes.includes(r) ? { ...r, afterCommand: r.afterCommand - 1 } : r)).join('\n') + '\n';
+    const tape = join(directory, 'private.jsonl'); writeFileSync(tape, replayed, { mode: 0o600 });
     // A fresh capture has random client IDs and wall timestamps. Its job here
     // is lifecycle and transport evidence, not a parity claim. CI separately
     // runs the full strict financial gate on the checked-in, byte-stable

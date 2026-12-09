@@ -39,11 +39,11 @@ pub const BITRUE: CodeTable = CodeTable {
     ],
 };
 
-// Only guarded replacement / put-back calls use this extension. Ordinary
+// Only an amend's replacement and a stop's put-back use this extension; new
 // orders retain BITRUE byte-for-byte. Explicit placement validation/business
 // refusals from the official Futures error list; no blanket numeric ranges:
 // https://www.bitrue.com/api_docs_includes_file/futures/index.html#error-code-list
-pub const GUARDED_REPLACEMENT: CodeTable = CodeTable {
+pub const REPLACEMENT: CodeTable = CodeTable {
     rows: &[
         BITRUE.rows[0],
         BITRUE.rows[1],
@@ -141,6 +141,6 @@ mod tests {
     #[test]
     fn table_is_valid() {
         safe_cex_engine::classify::assert_table(&super::BITRUE);
-        safe_cex_engine::classify::assert_table(&super::GUARDED_REPLACEMENT);
+        safe_cex_engine::classify::assert_table(&super::REPLACEMENT);
     }
 }

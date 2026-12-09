@@ -49,6 +49,8 @@ pub struct InstrumentInfo {
     pub hash: String,
     pub base_decimals: Option<i32>,
     pub quote_decimals: Option<i32>,
+    /// GRVT's minimum order value (`min_notional`), checked before an amend's cancel.
+    pub min_notional: Option<f64>,
 }
 pub struct Pending {
     pub(crate) path: &'static str,
@@ -257,7 +259,7 @@ impl Grvt {
             },
         );
     }
-    fn send_request(&mut self, cx: &mut Cx<'_, Pending>, mut pending: Pending) {
+    fn send_request(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending) {
         if let Job::BookQuery(request) = pending.job {
             self.book_query_send(cx, *request);
             return;
@@ -266,6 +268,9 @@ impl Grvt {
             self.candle_send(cx, *request);
             return;
         }
+        let Some(mut pending) = self.trade_send_gate(cx, pending) else {
+            return;
+        };
         if let Job::Trade(request) = &pending.job
             && let Err(error) = self.trade_pending_guard(cx, request)
         {
@@ -274,6 +279,21 @@ impl Grvt {
         }
         if pending.job.is_private() && self.account.session.is_none() {
             self.account_defer(cx, pending);
+            return;
+        }
+        let native_root = if let Job::Trade(request) = &pending.job {
+            request.native_root().cloned()
+        } else {
+            None
+        };
+        if let Some(root) = &native_root
+            && cx.validate_native_independent_writes(root).is_err()
+        {
+            self.fail_pending(
+                cx,
+                pending,
+                "GRVT cancellation cleanup deadline or request budget exhausted",
+            );
             return;
         }
         pending.auth_generation = self.account.generation;
@@ -295,6 +315,11 @@ impl Grvt {
                     self.account_headers()
                 },
                 request.array_at(),
+            ),
+            Job::Trade(request) if request.is_public() => (
+                self.mdg(),
+                vec![("Content-Type", "application/json".into())],
+                None,
             ),
             Job::Trade(request) => (
                 if self.options.testnet {
@@ -364,7 +389,19 @@ impl Grvt {
             Some(pending.body.clone())
         };
         let builders = matches!(pending.job, Job::Account(account::Request::Builders { .. }));
-        let id = if let Some(at) = at {
+        let id = if let Some(root) = &native_root {
+            match cx.request_native_independent(root, Method::Post, url, headers, body, pending) {
+                Ok(id) => id,
+                Err((pending, _)) => {
+                    self.fail_pending(
+                        cx,
+                        pending,
+                        "GRVT cancellation cleanup deadline or request budget exhausted",
+                    );
+                    return;
+                }
+            }
+        } else if let Some(at) = at {
             cx.request_streamed_body(Method::Post, url, headers, body, at, pending)
         } else {
             cx.request(Method::Post, url, headers, body, pending)
@@ -868,6 +905,13 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(
+            pending.job,
+            Job::Trade(_) | Job::Account(account::Request::Builders { .. })
+        ))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("GRVT")
     }
@@ -917,6 +961,20 @@ impl Venue for Grvt {
         if cx.store.loaded().balance && cx.store.loaded().positions {
             self.sync_balance_upnl(cx);
         }
+    }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn native_independent_write_plans() -> bool {
+        true
+    }
+    fn on_native_independent_expired(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) {
+        self.expire_native_cleanup(cx, owner, error);
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         // GRVT itself refuses an untagged signer; a stale configured address must not block trading.
@@ -1064,6 +1122,7 @@ impl Venue for Grvt {
                         hash: i.hash.into_owned(),
                         base_decimals: i.base_decimals,
                         quote_decimals: i.quote_decimals,
+                        min_notional: i.min_notional.map(|value| value.0),
                     },
                 );
                 rows.push(Market {
@@ -1331,18 +1390,34 @@ impl Venue for Grvt {
         pending: Pending,
         error: safe_cex_engine::VenueError,
     ) {
+        if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+            && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+        {
+            if matches!(pending.job, Job::Account(account::Request::Login)) {
+                self.retire_login_session(cx);
+                self.account_login_unavailable(cx, Some(error));
+                return;
+            }
+            if let Job::History(request) = pending.job {
+                self.history_rejected(cx, *request, error);
+                return;
+            }
+            if let Job::Identity { command } = pending.job {
+                self.identity_failed(cx, command, error);
+                return;
+            }
+            if let Job::Account(request) = pending.job {
+                self.account_failed(cx, request, error);
+                return;
+            }
+        }
         if let Job::Trade(request) = pending.job {
-            self.trade_failed(
-                cx,
-                request,
-                &error.message,
-                error.outcome.unwrap_or(safe_cex_engine::Outcome::NotSent),
-            );
+            self.trade_preparation_failed(cx, request, error);
         } else if matches!(pending.job, Job::Account(account::Request::Login))
             && self.signing.is_some()
         {
             self.retire_login_session(cx);
-            self.account_login_unavailable(cx);
+            self.account_login_unavailable(cx, None);
         } else {
             self.on_request_failed(cx, pending, &error.message);
         }
@@ -1619,6 +1694,7 @@ impl Venue for Grvt {
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
             // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
             | Command::PlaceOrders { .. }

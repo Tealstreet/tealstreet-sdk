@@ -69,6 +69,29 @@ authorize another physical attempt of that write or release its uncertainty
 fence. Documented signature refusals at non-ambiguous statuses keep their bounded
 retry; account and prerequisite read retries are unchanged.
 
+## Amend acknowledgements (TEAL-226)
+
+Crypto.com documents an amend ack as "simply a confirmation of the request", and
+`amend-order` "performs cancel and then create behind the scene". So the ack
+answers the command and moves no row. It asks for an order census 250 ms after the
+last ack, and one confirming census 2 s after it, for a replica that lagged past
+the first; neither waits for the 10 s poll. A burst of acks shares both, so it costs
+two censuses. A census already running reads again right after it ends. The census
+and the private order frames move the rows, under the existing census ordering.
+
+## Cancelling a dropped row (TEAL-289)
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy in
+`CancelOrders` (AGT-394, TEAL-289). The copy's own type picks the path, as a listed
+row's does: a stop-loss or take-profit goes by `private/advanced/cancel-order`,
+anything else by `private/cancel-order` with the copy's own symbol. An accepted
+cancel or a `40401` NOT_FOUND answer ends the copy; that answer reads exactly as it
+does for a listed row. An Unknown answer keeps the copy and is never resent. An id
+with no row or kept copy is still refused NotSent and never guessed onto a symbol:
+"Open orders are still loading" while the store's orders are unloaded, otherwise
+"isn’t among your open orders". Crypto.com does not take `CancelOrdersWithSymbols`.
+
 ## Unknown-outcome telemetry
 
 Crypto.com opts into the engine's immutable Unknown-outcome hook. Native-decoded

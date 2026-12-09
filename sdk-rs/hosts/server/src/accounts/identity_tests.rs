@@ -9,6 +9,50 @@ fn init() -> InitPayload {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn lighter_final_construction_budget_refusal_stays_typed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let init = InitPayload {
+                exchange_name: "lighter".into(),
+                application_id: Some("42".into()),
+                api_key_index: Some("1".into()),
+                signing_mode: Some("cosigned".into()),
+                ..init()
+            };
+            let proof = registry
+                .probe_permit("u", &init)
+                .unwrap()
+                .verified_fixture(7);
+            let budget = registry.venue_budget.admission("u", "lighter", true);
+            for _ in 0..crate::venue_budget::STARTUP_BURST {
+                assert!(budget(
+                    safe_cex_engine::request_budget::RequestClass::Read,
+                    true
+                ));
+            }
+            let Err(refusal) = registry
+                .obtain_probed_join("u", &init, 7, None, Arc::new(|_| true), None, proof)
+                .await
+            else {
+                panic!("exhausted final lookup must refuse construction")
+            };
+            assert!(refusal.transient);
+            assert_eq!(
+                refusal.error_kind,
+                Some(safe_cex_engine::ErrorKind::RateLimited)
+            );
+            assert_eq!(registry.account_count(), 0);
+            let other = registry.venue_budget.admission("other", "lighter", true);
+            assert!(other(
+                safe_cex_engine::request_budget::RequestClass::Read,
+                true
+            ));
+        })
+        .await;
+}
+
 #[test]
 fn bybit_settings_fingerprint_excludes_primary_credentials() {
     let first = init();
@@ -241,7 +285,18 @@ async fn resident_copy_counts_without_a_live_or_parked_holder() {
 }
 
 fn account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
-    let (mut account, _inbox) = testing::account_on(
+    account_with_inbox(registry, user, init).0
+}
+
+fn account_with_inbox(
+    registry: &Registry,
+    user: &str,
+    init: &InitPayload,
+) -> (
+    Arc<Account>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    let (mut account, inbox) = testing::account_on(
         testing::HeldLoad {
             placed: Arc::default(),
             load_after_ms: Some(0.),
@@ -265,7 +320,7 @@ fn account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> 
         inner.fingerprint = crate::delegated::fingerprint(init);
     }
     testing::register(registry, &account);
-    account
+    (account, inbox)
 }
 
 #[tokio::test]
@@ -966,6 +1021,561 @@ async fn equal_labels_keep_distinct_keys_and_users_separate() {
             assert_eq!(registry.account_count(), 3);
             assert!(!registry.holds(&a, 8) && !registry.holds(&a, 9));
             assert!(!registry.holds(&b, 7));
+        })
+        .await;
+}
+
+// Label resolution needs a mode, not credentials or Linux-only protected pages.
+fn live_activity_account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
+    live_activity_account_with_inbox(registry, user, init).0
+}
+
+fn live_activity_account_with_inbox(
+    registry: &Registry,
+    user: &str,
+    init: &InitPayload,
+) -> (
+    Arc<Account>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    use safe_cex_engine::signing::Signer;
+    let (account, inbox) = account_with_inbox(
+        registry,
+        user,
+        &InitPayload {
+            signing_mode: None,
+            ..init.clone()
+        },
+    );
+    if init.signing_mode.as_deref() == Some("delegated") {
+        let protection = Arc::new(safe_cex_crypto::signer::LocalSigner::new())
+            .protect()
+            .unwrap();
+        account
+            .signing
+            .set_test_resident(ResidentCopy::test_protected_provider(
+                protection,
+                Default::default(),
+            ));
+    }
+    (account, inbox)
+}
+
+#[tokio::test]
+async fn live_algo_read_observes_each_host_without_renewing_holders_and_detects_replacement() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = live_activity_account_with_inbox(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let holders = account.holders.version();
+            let read = crate::live_algos::read(registry.clone(), "u".into());
+            let answer = async {
+                let Some(crate::algos::AlgoInput::ActivitySnapshot { reply }) = inbox.recv().await
+                else {
+                    panic!("expected pure observation");
+                };
+                reply
+                    .send(crate::live_algos::rows(
+                        &Default::default(),
+                        &Default::default(),
+                    ))
+                    .ok()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(read, answer);
+            assert_eq!(result["status"], "algos");
+            assert_eq!(result["accounts"][0]["accountId"], account.registry_name());
+            assert_eq!(result["accounts"][0]["total"], 0);
+            assert_eq!(account.holders.version(), holders);
+            let read = crate::live_algos::read(registry.clone(), "u".into());
+            let replaced = async {
+                let Some(crate::algos::AlgoInput::ActivitySnapshot { reply }) = inbox.recv().await
+                else {
+                    panic!("expected pure observation");
+                };
+                registry
+                    .accounts
+                    .lock()
+                    .unwrap()
+                    .remove(&("u".into(), account.registry_name().into()));
+                reply
+                    .send(crate::live_algos::rows(
+                        &Default::default(),
+                        &Default::default(),
+                    ))
+                    .ok()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(read, replaced);
+            assert_eq!(result, json!({"status":"unavailable"}));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_algo_slow_host_is_unavailable_within_one_second() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (_account, _inbox) = live_activity_account_with_inbox(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                crate::live_algos::read(registry, "u".into()).await,
+                json!({"status":"unavailable"})
+            );
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn live_algo_membership_is_owner_scoped_and_detects_account_and_mode_changes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let cosigned = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    key: "synthetic-key-C".into(),
+                    account_name: "Cosigned".into(),
+                    ..init()
+                },
+            );
+            live_activity_account(
+                &registry,
+                "disrupt:u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let snapshot = registry.live_algo_accounts("u").unwrap();
+            assert_eq!(snapshot.accounts.len(), 1);
+            assert!(Arc::ptr_eq(&snapshot.accounts[0], &delegated));
+            assert!(snapshot.unchanged(&registry));
+            use safe_cex_engine::signing::Signer;
+            cosigned
+                .signing
+                .set_test_resident(ResidentCopy::test_protected_provider(
+                    Arc::new(safe_cex_crypto::signer::LocalSigner::new())
+                        .protect()
+                        .unwrap(),
+                    Default::default(),
+                ));
+            assert!(!snapshot.unchanged(&registry));
+            let snapshot = registry.live_algo_accounts("u").unwrap();
+            assert_eq!(snapshot.accounts.len(), 2);
+            registry
+                .accounts
+                .lock()
+                .unwrap()
+                .remove(&("u".into(), delegated.registry_name().into()));
+            assert!(!snapshot.unchanged(&registry));
+            assert!(
+                registry
+                    .live_algo_accounts("nobody")
+                    .unwrap()
+                    .accounts
+                    .is_empty()
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn live_algo_complete_read_never_turns_a_missing_host_into_empty() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            assert_eq!(
+                crate::live_algos::read(registry.clone(), "u".into()).await,
+                json!({"status":"unavailable"})
+            );
+            let foreign = crate::live_algos::read(registry.clone(), "disrupt:u".into()).await;
+            assert_eq!(foreign["status"], "algos");
+            assert_eq!(foreign["accounts"], json!([]));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_retries_interleaved_alias_attachments() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "A".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let b = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "B".into(),
+                    key: "synthetic-key-B".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let mut scans = 0;
+            let found = registry.scan_delegated_label("u", "bybit", "phone", |index, first| {
+                if index == 0 {
+                    scans += 1;
+                    if scans == 1 {
+                        let second = if Arc::ptr_eq(first, &a) { &b } else { &a };
+                        // The first candidate was already scanned without phone. It
+                        // gains phone before the second, so the second is never unique.
+                        first.hold_label(
+                            71,
+                            Live {
+                                outbox: Arc::new(|_| true),
+                                token: None,
+                            },
+                            "phone",
+                        );
+                        second.hold_label(
+                            72,
+                            Live {
+                                outbox: Arc::new(|_| true),
+                                token: None,
+                            },
+                            "phone",
+                        );
+                    }
+                }
+            });
+            assert!(found.is_none());
+            assert_eq!(scans, 2, "the changed scan must be retried");
+            let mut attempts = 0;
+            let found = registry.scan_delegated_label("u", "bybit", "A", |index, first| {
+                if index == 0 {
+                    attempts += 1;
+                    first.hold_label(
+                        73,
+                        Live {
+                            outbox: Arc::new(|_| true),
+                            token: None,
+                        },
+                        "churn",
+                    );
+                }
+            });
+            assert!(found.is_none());
+            assert_eq!(
+                attempts, 3,
+                "continued mutations must exhaust the bounded retries"
+            );
+            registry.dispose(&a, Disposal::PageDisposed);
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_rechecks_membership_and_signing_generations() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "phone".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            for change_membership in [true, false] {
+                let mut scans = 0;
+                let found = registry.scan_delegated_label("u", "bybit", "phone", |_, _| {
+                    scans += 1;
+                    if scans == 1 {
+                        if change_membership {
+                            let mut accounts = registry.accounts.lock().unwrap();
+                            let key = (a.user.clone(), a.registry_name().to_owned());
+                            let removed = accounts.remove(&key).unwrap();
+                            accounts.insert(key, removed);
+                        } else {
+                            a.signing.set_test_resident(a.delegated().unwrap());
+                        }
+                    }
+                });
+                assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &a)));
+                assert_eq!(scans, 2, "even an ABA mutation must trigger another scan");
+            }
+            let mut holders = a.holders.lock().unwrap();
+            holders.departed_labels.insert("changing".into());
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            drop(holders);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_some());
+            registry.dispose(&a, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_engine_read_survives_poisoned_label_locks() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "phone".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let b = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "other".into(),
+                    key: "synthetic-key-B".into(),
+                    ..init()
+                },
+            );
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_some());
+            for poisoned in 0..3 {
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        match poisoned {
+                            0 => {
+                                let _guard = b.holders.lock().unwrap();
+                                panic!("poison another account");
+                            }
+                            1 => {
+                                let _guard = registry.accounts.lock().unwrap();
+                                panic!("poison membership");
+                            }
+                            _ => a.signing.poison_label_state(),
+                        }
+                    }))
+                    .is_err()
+                );
+                let read_registry = registry.clone();
+                let read_account = a.clone();
+                let answer = a
+                    .handle
+                    .read(move |store| {
+                        crate::live_position::read_resolved(
+                            &read_registry,
+                            &read_account,
+                            ("u", "bybit", "phone"),
+                            store,
+                            "BTCUSDT",
+                        )
+                    })
+                    .await;
+                assert_eq!(
+                    answer,
+                    Some(crate::live_position::LivePosition::Unavailable)
+                );
+                assert_eq!(
+                    a.handle.read(|_| 42).await,
+                    Some(42),
+                    "engine remains alive"
+                );
+                match poisoned {
+                    0 => b.holders.clear_poison(),
+                    1 => registry.accounts.clear_poison(),
+                    _ => a.signing.clear_label_poison(),
+                }
+            }
+            registry.dispose(&a, Disposal::PageDisposed);
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_keeps_poisoned_foreign_owners_and_venues_out_of_scope() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let init = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let a = live_activity_account(&registry, "u", &init);
+            let foreign = live_activity_account(&registry, "v", &init);
+            let other_venue = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    exchange_name: "binance".into(),
+                    ..init
+                },
+            );
+            for outside in [&foreign, &other_venue] {
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = outside.holders.lock().unwrap();
+                        panic!("poison an out-of-scope account");
+                    }))
+                    .is_err()
+                );
+            }
+            let found = registry.delegated_by_label("u", "bybit", "phone").unwrap();
+            assert!(Arc::ptr_eq(&found, &a));
+            for outside in [&foreign, &other_venue] {
+                outside.holders.clear_poison();
+                registry.dispose(outside, Disposal::PageDisposed);
+            }
+            registry.dispose(&a, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// Codex on #4046 at 5763cf25: a label shared with a COSIGNED account names
+/// neither, so the Live Activity read never answers with the DELEGATED one's position.
+#[tokio::test]
+async fn a_live_activity_label_shared_across_modes_names_no_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let cosigned = InitPayload {
+                key: "synthetic-key-B".into(),
+                signing_mode: None,
+                ..delegated.clone()
+            };
+            let a = live_activity_account(&registry, "u", &delegated);
+            let found = registry.delegated_by_label("u", "bybit", "phone");
+            assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &a)));
+            let b = live_activity_account(&registry, "u", &cosigned);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            registry.dispose(&a, Disposal::PageDisposed);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// Codex on #4046 at f57440dc: the label is resolved in the same engine turn as the
+/// store read, so a label that moved to another account while the read queued, and
+/// back again before a later check, never answers with this account's position.
+#[tokio::test]
+async fn a_live_activity_read_answers_only_while_its_label_names_the_account() {
+    use safe_cex_engine::model::{Limits, Market, MinMax, Position, PositionSide, Precision};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let a = live_activity_account(&registry, "u", &delegated);
+            let mut store = safe_cex_engine::Store::default();
+            store.set_markets(vec![Market {
+                id: "BTCUSDT".into(),
+                symbol: "BTCUSDT".into(),
+                pretty_symbol: None,
+                base: "BTC".into(),
+                quote: "USDT".into(),
+                active: true,
+                precision: Precision {
+                    amount: 0.001,
+                    price: 0.01,
+                },
+                limits: Limits {
+                    amount: MinMax {
+                        min: 0.001,
+                        max: 1000.,
+                    },
+                    leverage: MinMax { min: 1., max: 100. },
+                    price: None,
+                },
+                contract_size: Some(1.),
+                is_expiring: None,
+                is_inverse: None,
+                is_spot: None,
+                is_perpetual: None,
+                is_read_only: None,
+                taker_fee: None,
+                maker_fee: None,
+            }]);
+            store.set_positions(vec![Position {
+                id: "BTCUSDT-long".into(),
+                symbol: "BTCUSDT".into(),
+                side: PositionSide::Long,
+                entry_price: 100.0,
+                notional: 100.0,
+                leverage: 1.0,
+                margin_type: None,
+                position_mode: None,
+                unrealized_pnl: 0.0,
+                realized_pnl: None,
+                contracts: 1.0,
+                liquidation_price: 0.0,
+                margin_size: None,
+                last_update: None,
+            }]);
+            let label = ("u", "bybit", "phone");
+            let read = |registry: &Registry| {
+                crate::live_position::read_resolved(registry, &a, label, &store, "BTCUSDT")
+            };
+            assert!(matches!(
+                read(&registry),
+                crate::live_position::LivePosition::Open { .. }
+            ));
+            let cosigned = InitPayload {
+                key: "synthetic-key-B".into(),
+                signing_mode: None,
+                ..delegated.clone()
+            };
+            let b = live_activity_account(&registry, "u", &cosigned);
+            assert_eq!(
+                read(&registry),
+                crate::live_position::LivePosition::Unavailable
+            );
+            registry.dispose(&b, Disposal::PageDisposed);
+            registry.dispose(&a, Disposal::PageDisposed);
         })
         .await;
 }

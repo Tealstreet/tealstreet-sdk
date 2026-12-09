@@ -43,6 +43,7 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                     continue;
                 }
                 let (mut e, socket) = ready("disabled");
+                subscribe_amend_quote(&mut e, socket, 1900.);
                 let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"cloid":CLOID,"side":"A","limitPx":"95","origSz":"1","sz":"1","reduceOnly":protective,"orderType":if protective {"Stop Market"} else {"Limit"},"triggerPx":if protective {"80"} else {"0"}},"status":"open"}]});
                 message(&mut e, socket, 1900.0, &row.to_string());
                 prepared_now(&mut e);
@@ -456,6 +457,7 @@ fn amend_cancels_then_replaces_with_fresh_cloid_and_tp_to_sl_only() {
 #[test]
 fn malformed_cancel_ack_stops_replacement_and_keeps_original() {
     let (mut e, s) = ready("disabled");
+    subscribe_amend_quote(&mut e, s, 1900.);
     message(
         &mut e,
         s,
@@ -1387,7 +1389,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -1873,7 +1875,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         s,
         2000.0,
         &format!(
-            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
+            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
         ),
     );
     assert_eq!(
@@ -1902,7 +1904,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         read,
         200,
         &format!(
-            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
+            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
         ),
     );
     let cancel = write(&mut e);
@@ -2111,7 +2113,9 @@ fn a_rowless_perp_id_another_caller_names_is_refused_unsent() {
         })
         .expect("a refusal");
     assert!(
-        error.message.contains("Order 77 not found"),
+        error
+            .message
+            .contains("Order 77 isn’t among your open orders"),
         "{}",
         error.message
     );
@@ -2130,3 +2134,5 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/lost_row_cancel.rs"]
+mod lost_row_cancel;

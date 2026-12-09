@@ -317,6 +317,11 @@ impl ChaserBook {
             self.cx.now_ms(),
         ));
         self.chases.borrow_mut().push(chase.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cx.port.emit(
+            "algo:start",
+            serde_json::to_string(&chase.active()).expect("chaser row serializes"),
+        );
         self.spawn_end_watch(&chase);
         let book = self.clone();
         chase.scope.clone().spawn(async move {
@@ -341,6 +346,20 @@ impl ChaserBook {
                     .find(|(ended, _)| ended == id)
                     .map(|(_, progress)| *progress)
             })
+    }
+
+    /// Measured placement-unit progress for a Live Activity reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn live_activity_rows(&self) -> Vec<serde_json::Value> {
+        self.chases
+            .borrow()
+            .iter()
+            .map(|chase| {
+                let mut row = serde_json::to_value(chase.active()).expect("chaser row serializes");
+                row["filled"] = serde_json::json!(chase.filled_size());
+                row
+            })
+            .collect()
     }
 
     pub fn active_chasers(&self) -> Vec<ActiveChaser> {
@@ -1524,10 +1543,23 @@ impl ChaserBook {
                     && ids.is_empty()
                     && !lost
                 {
-                    self.error(&format!(
-                        "Chaser for {} stopped: {refused}: {}",
-                        chase.options.symbol, error.message
-                    ));
+                    // Refused before sending (the engine's minimum order size): no venue
+                    // answered, so its own text is the reason.
+                    let unsent = error.outcome == Some(Outcome::NotSent)
+                        && error.kind != Some(ErrorKind::AuthInvalid)
+                        && error.kind != Some(ErrorKind::AuthPermission);
+                    let reason = if unsent { &error.message } else { reason };
+                    if unsent {
+                        self.error(&format!(
+                            "Chaser for {} stopped: {}",
+                            chase.options.symbol, error.message
+                        ));
+                    } else {
+                        self.error(&format!(
+                            "Chaser for {} stopped: {refused}: {}",
+                            chase.options.symbol, error.message
+                        ));
+                    }
                     chase.mark_complete(reason);
                     self.check_and_mark_if_complete(chase);
                     return Vec::new();

@@ -659,22 +659,22 @@ fn a_cascade_ended_by_an_unsigned_call_reports_every_unattempted_cancel() {
         elements[1].result
     );
 
-    // The entry is cancelled, then its first leg read can't be signed.
+    // The entry is cancelled, so is "two", then the read of the symbol's open
+    // orders for the entry's legs (no order IDs held here) can't be signed.
     let mut h = start();
     h.release();
     h.reply(&format!(
         r#"{{"code":0,"data":{{"order":{{"symbol":"BTC-USDT","orderId":"one","side":"BUY","positionSide":"BOTH","type":"LIMIT","executedQty":"0","status":"CANCELLED","time":1000,"updateTime":900000,"clientOrderId":"{LINKED}"}}}}}}"#
     ));
+    h.release();
+    h.reply(r#"{"code":0,"data":{"order":{"symbol":"BTC-USDT","orderId":"two","side":"BUY","positionSide":"BOTH","type":"LIMIT","executedQty":"0","status":"CANCELLED","time":1000,"updateTime":900000,"clientOrderId":"plain"}}}"#);
     h.refuse(SignError::Refused);
     let error = h.error().clone();
-    unattempted(&error);
-    for leg in ["stop-loss", "take-profit"] {
-        assert!(
-            error
-                .message
-                .contains(&format!("{leg} of cancelled entry one may still be open")),
-            "{}",
-            error.message
-        );
-    }
+    assert!(
+        error.message.contains(
+            "Entry one was cancelled, but any stop-loss or take-profit placed with it may still be open"
+        ) && error.message.contains("weren’t checked"),
+        "{}",
+        error.message
+    );
 }

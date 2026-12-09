@@ -61,16 +61,27 @@ use std::collections::{HashSet, VecDeque};
 // Canonical engine wording copied under the lead's venue-local literal rule.
 const ENGINE_UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+const LINKED_UNKNOWN_TEXT: &str = "Hyperliquid could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order.";
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
-    if error.elements.as_ref().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            matches!(
-                row.result,
-                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-            )
+    // Projection consumes presents; appended stop notes also strip the final period.
+    // Keep this venue-owned warning through the final formatter.
+    if error
+        .message
+        .starts_with(LINKED_UNKNOWN_TEXT.trim_end_matches('.'))
+    {
+        return error.message.clone();
+    }
+    if !error.presents
+        && error.elements.as_ref().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    row.result,
+                    safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                )
+            })
         })
-    }) {
+    {
         ENGINE_UNKNOWN_TEXT.into()
     } else {
         error.message.clone()
@@ -120,7 +131,9 @@ struct Job {
     amend_read: bool,
     /// A protective amend is re-reading a mark too old to outlast its cancel release.
     amend_mark_read: bool,
-    /// Exclusive absolute bound from command receipt through the cancel release.
+    amend_quote_read: bool,
+    amend_quote: Option<modify::Quote>,
+    /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
     builder_checked: bool,
     /// Optional fee decision captured before the amendment cancels anything.
@@ -134,6 +147,8 @@ struct Job {
     /// What the failure must add: a Plan's text is projected from its recorded fact.
     stop_note: Option<String>,
     protection: Option<Box<protective::Amend>>,
+    /// Queued plain placements sharing this job's one order action.
+    batch: Option<custody::Batch>,
 }
 enum Step {
     ScheduleCancel {
@@ -510,13 +525,17 @@ impl Hyperliquid {
                 }
                 (command, self.place_steps(orders))
             }
+            // A row a snapshot dropped may still rest: its kept copy names its market
+            // (AGT-394, TEAL-289).
             Command::CancelOrders { command, ids } => {
                 let orders = ids
                     .iter()
                     .map(|id| {
-                        cx.store.order(id).cloned().ok_or_else(|| {
-                            format!("Order {id} not found; cancellation requires its market")
-                        })
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .cloned()
+                            .ok_or_else(|| unreconciled_cancel(cx.store, id))
                     })
                     .collect::<Result<Vec<_>, String>>();
                 let orders = match orders {
@@ -529,8 +548,8 @@ impl Hyperliquid {
                 (command, VecDeque::from([Step::Cancel(orders)]))
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
-            // caller's rowless id needs its row: "never placed" on the wrong asset would
-            // read as cancelled while the order rests on its real one (TEAL-25).
+            // caller's rowless id needs its row or kept copy: "never placed" on the wrong
+            // asset would read as cancelled while the order rests on its real one (TEAL-25).
             Command::CancelOrdersWithSymbols {
                 command,
                 orders,
@@ -538,13 +557,16 @@ impl Hyperliquid {
             } => {
                 let orders = orders
                     .iter()
-                    .map(|named| match cx.store.order(&named.id) {
-                        Some(order) => Ok(order.clone()),
-                        None if own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| cx.store.lost_order(&named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if own_orders => Ok(named.limit_stand_in()),
+                            None => Err(unreconciled_cancel(cx.store, &named.id)),
+                        }
                     })
                     .collect::<Result<Vec<_>, String>>();
                 let orders = match orders {
@@ -590,6 +612,10 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
                     return;
                 };
+                if self.account.native_linked_orders.contains(&id) {
+                    cx.refuse_command(Operation::Mutation, not_sent("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged"));
+                    return;
+                }
                 if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
                     replacing_stop = Some((old.symbol.clone(), old.side, old.kind));
                 } else {
@@ -653,6 +679,17 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                if limit_amend(&old, &opts)
+                    && (native || post_only(&opts))
+                    && let Err(detail) = self.amend_quote_check(cx, &opts)
+                    && detail != modify::QUOTE_UNAVAILABLE
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        not_sent(modify::unchanged(&old.symbol, detail)),
+                    );
+                    return;
+                }
                 // A crossing ALO modify loses the order; turning it GTC could fill a post-only one.
                 if !native && limit_amend(&old, &opts) && post_only(&opts) {
                     cx.refuse_command(
@@ -743,6 +780,8 @@ impl Hyperliquid {
                 amend_source,
                 amend_total: amend_size,
                 amend_read: false,
+                amend_quote_read: false,
+                amend_quote: None,
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
@@ -753,6 +792,7 @@ impl Hyperliquid {
                 replacing_order,
                 stop_note: None,
                 protection: None,
+                batch: None,
             },
         );
     }
@@ -1056,6 +1096,8 @@ impl Hyperliquid {
             }
             let job = self.trading.active.as_mut().unwrap();
             job.amend_read = true;
+            // FIFO time uses the caller's bound; only eligible sizing spends this budget.
+            job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
             let amend = job.amend_owner().unwrap();
             self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
             self.trading.amend_issuing = true;
@@ -1098,6 +1140,7 @@ impl Hyperliquid {
             return;
         }
 
+        self.batch_queued_placements(cx);
         let step = self
             .trading
             .active
@@ -1216,20 +1259,36 @@ impl Hyperliquid {
         if let Effect::Modify { record, .. } = effect {
             self.publish_trade_receipts(cx, command, &Effect::Place(vec![(**record).clone()]));
         }
-        if let Effect::Place(records) = effect {
-            cx.command_progress(
-                command,
-                records
-                    .iter()
-                    .filter_map(|record| {
-                        Some(OrderIdentityReceipt {
-                            symbol: record.order.symbol.clone(),
-                            kind: OrderIdentityKind::ClientOrderId,
-                            identity: record.order.client_order_id.clone()?,
-                        })
+        let Effect::Place(records) = effect else {
+            return;
+        };
+        let receipts = |records: &[Placement]| {
+            records
+                .iter()
+                .filter_map(|record| {
+                    Some(OrderIdentityReceipt {
+                        symbol: record.order.symbol.clone(),
+                        kind: OrderIdentityKind::ClientOrderId,
+                        identity: record.order.client_order_id.clone()?,
                     })
-                    .collect(),
-            );
+                })
+                .collect()
+        };
+        match self
+            .trading
+            .active
+            .as_ref()
+            .and_then(|job| job.batch.as_ref())
+        {
+            // Each batched command learns only its own orders' identities.
+            Some(batch) => {
+                for (member, rows) in &batch.members {
+                    if let Some(own) = records.get(rows.clone()) {
+                        cx.command_progress(*member, receipts(own));
+                    }
+                }
+            }
+            None => cx.command_progress(command, receipts(records)),
         }
     }
     fn prepare_write(
@@ -1237,6 +1296,17 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         step: Step,
     ) -> Result<(Action, Effect), String> {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| !job.effective && !job.cancel_missed)
+            .and_then(|job| job.amend_source.as_ref())
+            .is_some_and(|id| self.account.native_linked_orders.contains(id))
+        {
+            return Err("Hyperliquid attached TP/SL children were observed during amendment; replacement withheld. Check the order and protection.".into());
+        }
+        self.present_linked_amend(cx);
         match step {
             Step::ScheduleCancel { time_ms } => {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;
@@ -1300,6 +1370,8 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
+                self.amend_quote_check(cx, &opts)
+                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {
@@ -1747,11 +1819,7 @@ impl Hyperliquid {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
-                        cx.store.update_order(&o.id, |live| {
-                            if live.status == OrderStatus::Canceling {
-                                live.status = o.status;
-                            }
-                        });
+                        restore_cancel_status(cx, &o);
                         continue;
                     }
                     if matches!(status, Status::Error { .. })
@@ -1895,11 +1963,7 @@ impl Hyperliquid {
         }
         if let Effect::Cancel(orders) = effect {
             for o in orders {
-                cx.store.update_order(&o.id, |live| {
-                    if live.status == OrderStatus::Canceling {
-                        live.status = o.status;
-                    }
-                });
+                restore_cancel_status(cx, o);
             }
         }
     }
@@ -1941,6 +2005,48 @@ impl Hyperliquid {
                     .as_ref()
                     .and_then(|p| p.restored_error())
                     .map_or(result, Err)
+            } else {
+                result
+            };
+            let result = if job.effective
+                && job
+                    .amend_source
+                    .as_ref()
+                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            {
+                let message = if job.ids.is_empty() {
+                    if job.journal.row_outcomes().last().is_some_and(|row| {
+                        matches!(
+                            row.result,
+                            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+                        )
+                    }) {
+                        format!(
+                            "{} Attached protection could not be confirmed. Check open orders and TP/SL.",
+                            result
+                                .as_ref()
+                                .err()
+                                .map_or("Replacement was not placed.", |error| error
+                                    .message
+                                    .as_str())
+                        )
+                    } else {
+                        LINKED_UNKNOWN_TEXT.into()
+                    }
+                } else if result.as_ref().is_err_and(|error| {
+                    error.protection == Some(safe_cex_engine::error::Protection::Restored)
+                }) {
+                    "Order placed after the requested change was declined. Attached protection could not be confirmed; check TP/SL.".into()
+                } else {
+                    "Order replaced. Attached protection could not be confirmed; check TP/SL."
+                        .into()
+                };
+                let mut error = result.err().unwrap_or_else(|| unproven(&message));
+                error.outcome = Some(Outcome::Unknown);
+                error.protection = None;
+                error.presents = true;
+                error.message = message;
+                Err(error)
             } else {
                 result
             };
@@ -2001,15 +2107,23 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     fn expire_amend(&mut self, cx: &mut Cx<'_, Pending>) {
-        let message = if self
+        let message = if let Some(Step::Modify { source, .. }) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.amend_quote_read)
+            .and_then(|job| job.steps.front())
+        {
+            modify::unchanged(&source.symbol, modify::QUOTE_UNAVAILABLE)
+        } else if self
             .trading
             .active
             .as_ref()
             .is_some_and(|job| job.amend_mark_read)
         {
-            protective::STALE_MARK
+            protective::STALE_MARK.into()
         } else {
-            "Hyperliquid amendment not sent: the order read did not answer"
+            "Hyperliquid amendment not sent: the order read did not answer".into()
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
@@ -2049,6 +2163,7 @@ impl Hyperliquid {
         if !self.amend_read_pending(cx, id, amend) {
             return;
         }
+        let spot_account = self.spot;
         let job = self.trading.active.as_mut().unwrap();
         // A job popped inside another's callback cannot open a read until it returns.
         if read.is_err() && std::mem::take(&mut self.trading.amend_issuing) {
@@ -2073,13 +2188,19 @@ impl Hyperliquid {
             }
             if total > 0. && left <= 0. { return Err("Hyperliquid amendment source was filled; order unchanged".into()); }
             let filled = (total - left).max(0.0);
+            let reduce_only = cx.store.order(id)
+                .ok_or("Hyperliquid amendment source is no longer open")?.reduce_only;
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
-                Step::Modify { opts, .. } => Some(&mut **opts),
+                Step::Modify { source, opts } => {
+                    source.reduce_only = reduce_only;
+                    Some(&mut **opts)
+                },
                 _ => None,
             }) else {
                 return Err("Hyperliquid amendment has no replacement".into());
             };
+            opts.reduce_only = Some(reduce_only);
             // A full-position stop has no size to carry.
             if total > 0.0 {
                 opts.amount = match job.amend_total {
@@ -2089,7 +2210,15 @@ impl Hyperliquid {
             }
             let market = cx.store.market(&opts.symbol).ok_or("Market not found")?;
             let remaining = num::adjust(opts.amount, market.precision.amount);
-            let value = remaining * opts.price.unwrap_or(0.0);
+            // HL values a limit at the price it receives, after wire rounding (TEAL-246).
+            let price = match (opts.kind, opts.price) {
+                (OrderType::Limit, Some(price)) => {
+                    let spot = spot_account || market.is_spot == Some(true);
+                    price_wire(price, market.precision.amount, spot)?.parse().unwrap_or(0.0)
+                }
+                (_, price) => price.unwrap_or(0.0),
+            };
+            let value = remaining * price;
             if opts.amount > 0. && (remaining < market.limits.amount.min || remaining <= 0.) {
                 return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
             }
@@ -2110,6 +2239,9 @@ impl Hyperliquid {
                     self.trading.active.as_mut().unwrap().amend_mark_read = true;
                     self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
                     self.read_amend_mark(cx, id, amend, &symbol);
+                    return;
+                }
+                if self.read_missing_amend_quote(cx, id, amend) {
                     return;
                 }
                 self.release_trade_builder(cx);
@@ -2272,6 +2404,30 @@ fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
         data.r#type,
         data.data.map_or_else(Vec::new, |data| data.statuses),
     ))
+}
+/// Only listed rows were marked Canceling. A kept Creating/Updating copy is not
+/// terminal evidence; restoring it through Store::update_order would discard it.
+fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_some() {
+        cx.store.update_order(&order.id, |live| {
+            if live.status == OrderStatus::Canceling {
+                live.status = order.status;
+            }
+        });
+    }
+}
+
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
 }
 fn only_terminal_cancel(error: &str) -> bool {
     let prefix = "Order was never placed, already canceled, or filled";

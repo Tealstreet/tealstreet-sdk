@@ -49,8 +49,31 @@ reports these decisions without making them.
 | Trading-stop, partial-stop replacement | Native category, symbol and position index |
 | Leverage, margin mode, position mode | Native symbol/coin scope or setting endpoint |
 
-Partial TP/SL edits cancel then replace. Replacement payloads use native default
-Market execution and omit conditional Limit fields for Full and Partial modes.
+Linear Market Partial TP/SL trigger moves that retain the same kind and quantity
+first use `/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
+The native trigger is rounded to the market tick and validated again at release;
+the fallback retains its existing raw-trigger payload and validation.
+The ack retains the existing row and requests the normal amend census; it never
+cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
+errors and uncertain replies end the edit without cancellation. Only a definite,
+uncontradicted `110060` unsupported-TP/SL-modification reply enables the guarded
+cancel/replace fallback. Echoing only its own `orderId` does not contradict it;
+any other ID or field does. Its cancellation repeats the original order, position
+and reference checks at release. Limit stops, inverse, HyroTrader, quantity changes
+and conversion between SL and TP retain their existing replacement semantics.
+Trigger-only native amendments would leave a Limit stop's execution price unchanged,
+and inverse native amendments have not been verified live.
+
+The live probe on 2026-12-03 used minimum-notional DOGEUSDT positions through the
+shared Tealstreet transport. Both Partial and Full LastPrice market SLs kept their
+IDs on accepted trigger edits. An immediately triggering price returned `10001`
+and left the same untriggered stop at its previous price. After natural execution,
+amend returned `110001` (`order not exists or too late to replace`); history kept
+the filled stop and the position was flat. This verifies trigger edits, not native
+quantity editing or SL/TP conversion. Full stops keep their position-update path.
+
+Replacement payloads use native default Market execution and omit conditional
+Limit fields for Full and Partial modes.
 
 **Exactly one stop (AGT-34).** Once the cancel has landed, the plan ends with
 exactly one live stop (the replacement or the old stop put back) or says plainly
@@ -82,15 +105,24 @@ the put-back. After the landed cancel the guards no longer require a fresh
 reference: a quiet price outlived the 5 s window during the proof and both were
 refused, leaving an inverse BTCUSD long with no stop (TEALSTREET-NEXT-EGG,
 2026-11-27). Bybit judges the trigger, so only a last known price that would fire
-the stop at once refuses. If both guards refuse (the price is through both stops,
-or the position or order changed), the outcome is explicitly Unprotected without
-a venue call. Lineage and the peer census only
+the replacement at once refuses it. The put-back has no local price guard: it is the
+stop Bybit already held, so it is tried on a best-effort basis and Bybit judges its
+trigger. Refusing both on the local price left a live BTCUSDT long with no stop in a
+fast market (TEALSTREET-NEXT-EVZ, 2026-12-03). It is not equivalent to the old stop
+never having been cancelled: one accepted after a crossing that recovered triggers on
+its own later crossing, a put-back Bybit refuses ends explicitly Unprotected, and one
+of unknown outcome is never resent and claims no protection. Without a venue call,
+the edit ends Unprotected only on a changed position or order, on proof reads lost
+for the whole backoff, or when the plan cannot continue. Lineage and the peer census only
 word the put-back (standalone when unproven). An already-gone cancel still never
 puts back, and an Unknown cancel, replacement or put-back still never resends. The
-post-cancel order check forgives only what our own cancel changes: Bybit's terminal
-row zeroes `leavesQty` and, on inverse, its `remaining_native`/`remaining_notional`
-mirrors (M54, 2026-11-19: comparing them vetoed every replacement and
-put-back); `filled` and every other field still compare.
+post-cancel order check vetoes only on positive evidence that the old stop changed:
+a fill, a Filled status, another symbol, side or kind, or a positive size, trigger
+price, trigger source or limit price that differs. Our own cancel's frame zeroes
+`leavesQty` (M54, 2026-11-19) and may carry other fields differently or zeroed; a full
+row comparison vetoed every replacement and put-back on Demo (TEALSTREET-NEXT-ETD,
+2026-12-03). The pre-cancel check still compares the whole row, so a real change
+before the cancel keeps the old stop.
 Put-back preserves the original
 native size, trigger source and conditional execution fields. Its passive report
 appends an Applied TradingStop or failure row without erasing the refused replacement.

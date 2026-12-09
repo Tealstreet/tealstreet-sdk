@@ -12,8 +12,9 @@ PayloadSigner remains unsupported. This activation is held for Sam's approval:
 see `docs/plans/callers/backpack-hosted-signing.md` at the repository root.
 Direct raw-options construction retains its existing compatibility path.
 
-Caller client IDs are canonical decimal strings from `1` through `4294967295`.
-They are sent as JSON uint32 numbers. Preflight rejects unsupported shapes and
+Caller client IDs are canonical decimal strings from `1` through `4294967295`,
+except the bracket-link range `4110417920`–`4127195135` (below). They are sent as
+JSON uint32 numbers. Preflight rejects unsupported shapes and
 invalid IDs before any write. Amend cancels and replaces, preserving trigger
 source and execution limit, and never reuses the original caller ID. A lost
 write response is not retried. Post-only and time-in-force flags survive
@@ -22,11 +23,171 @@ orders, including after a gap.
 
 Split dispatch follows the legacy TypeScript adapter in
 `packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts`.
-Legacy rows round without rechecking wire quantity bounds or native maximum
-prices. Independent rows, pairs, cancel batches and protective children continue
+Legacy placements round without rechecking wire quantity bounds or native
+maximum prices. Limit amends check published price bounds before cancelling. Independent rows, pairs, cancel batches and protective children continue
 after a proven refusal; Unknown stops the remaining writes. A failed entry skips
 its own protective children.
 These inherited partial-placement cases remain known issues for Sam.
+
+## Imported native attachments
+
+The [private order stream](https://docs.backpack.exchange/#tag/Streams/Private/Order-update)
+uses `a/b` for attached TP/SL triggers, `d/g` for their price sources, `j/k` for
+execution limits and `I` for a related order ID. REST uses
+`takeProfitTriggerPrice`/`stopLossTriggerPrice`, `takeProfitTriggerBy`/`stopLossTriggerBy`,
+`takeProfitLimitPrice`/`stopLossLimitPrice` and `relatedOrderId`.
+Both decoders admit these fields and expose attached trigger prices and sources.
+
+Cancel-replace and automatic trigger repair cannot recreate these native linked
+contracts faithfully. An observed attachment or related ID fences amendments
+before cancellation with a visible `NotSent` refusal, leaving the native order
+open for editing on Backpack. Later REST or stream omissions do not clear that
+fence during the session. SDK-created standalone limit brackets keep their
+existing client-ID linkage and amend behavior.
+
+## Limit amends (TEAL-239)
+
+Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
+query and cancel, but no native order modify. Before cancelling a resting limit,
+we check its tick-rounded replacement price against the market's published
+`minPrice`/`maxPrice` and `minMultiplier`/`maxMultiplier`.
+[Limit Price Bands](https://support.backpack.exchange/technical-docs/trading/futures-specs#limit-price-bands)
+defines the multiplier reference as the median of best bid, best ask and last
+trade, for both sides. Mark and index prices are not that reference. A price
+outside a bound is refused `NotSent`, leaving the original order open. A resize
+checks the original price; conditional trigger edits keep their existing path.
+
+The [live catalogue](https://api.backpack.exchange/api/v1/markets), checked on
+2026-12-04, publishes these fields: SOL_USDC_PERP had `minMultiplier=0.25`,
+`maxMultiplier=2`, `minPrice=0.01`, `maxPrice=1000` and `tickSize=0.01`.
+No private trading probe was run; the rule and its reference are published and
+the public endpoint confirms the parameters. This does not claim live order
+acceptance at the boundary.
+
+Only finite positive published bounds are used. If a multiplier is published
+but any of the three active-price inputs is absent, nonpositive or nonfinite,
+the amend is refused before cancellation. No reference price is guessed.
+Absolute bounds also apply without published multipliers. Multiplier products
+use bounded decimal arithmetic so an exactly-on-boundary wire price stays
+allowed; an unrepresentable product refuses before cancellation. Catalogue limits update only with accepted catalogue rows, retaining
+older limits alongside markets retained by a partial refresh. Prices can move
+after this check, so a later ambiguous replacement reply remains Unknown and is
+never retried. This is a deliberate parity exception: legacy TS cancels without
+checking the published limit band.
+
+## Entry-cancel TP/SL cascade (TEAL-180)
+
+A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling
+only the entry used to leave them live. Under TEAL-19 option c, cancelling an
+entry that has not filled at all also cancels its legs; a partly filled entry
+keeps them unchanged. The design follows OKX's and BingX's
+(`../okx/README.md`, `../bingx/README.md`, "Entry-cancel TP/SL cascade").
+
+**The link.** Backpack client IDs are uint32, so the link lives in the bits. A
+bracket's IDs share the top byte `0xF5` (the link namespace) and a random 21-bit
+stem; the low three bits name the order's part. The entry's mark names the legs
+it was placed with (`1` both, `2` stop-loss, `3` take-profit); each leg's is `4`
+(stop-loss) or `5` (take-profit). A caller client ID in that namespace is refused
+before any write, generated plain IDs skip it, and a new stem never shares a
+linked ID with an order the store knows or a stem this client minted lately (the
+last 4,096), so brackets in one batch or still in flight never share a leg ID. Backpack never splits an entry (an
+amount above the market maximum is refused), so every limit bracket is single-lot.
+Market orders keep Backpack's native attached TP/SL and are not linked.
+
+**The cascade.** Only `CancelOrders` cascades; cancel-all already cancels every
+order on the symbol. When the command covers a linked entry with no fill in the
+store, it runs as one serial Plan instead of independent calls, and its preflight
+carries a read role. After each linked entry's cancel:
+
+1. The cancel reply proves it when its row has the entry's ID, `Cancelled` (or
+   `Expired`) and `executedQuantity` 0. A row with a fill above 0 ends the
+   cascade: the legs stay.
+2. A reply without that row is read back from order history
+   (`GET /wapi/v1/history/orders?orderId`) and decided the same way.
+3. Each leg the entry names is read by its linked client ID
+   (`GET /api/v1/order?clientId`). It is cancelled only if Backpack reports it
+   `New`, `TriggerPending` or `PartiallyFilled`, with the exact linked ID, the
+   entry's market, a trigger price, `reduceOnly` and the opposite side, and this
+   command does not already cancel it. Its cancel counts only when the reply is
+   that leg's own terminal row.
+
+Legs come from Backpack, not the store, so a cancel from any client (web,
+mobile/hosted, CLI) finds them. The entry's link is read from its store row, or
+from the links this client placed (the last 256). If neither knew it, the cancel
+reply decides: a linked `clientId` fails the command naming that entry's legs as
+"may still be open", and so does a reply that doesn't report `clientId` at all
+for an unfilled limit whose client ID the store never knew. A reply carrying
+`clientId` (`null` or a valid uint32 outside the link namespace), a fill, or a plain client ID in the store
+rules a link out.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or leg that "may still be open":
+- a refused or unproven leg cancel, naming the leg's order ID;
+- an entry not proven cancelled unfilled, or a failed read-back;
+- a named leg Backpack has no open order for (404): the entry names it, so it was
+  placed or its placement may still be in flight, and an absence never proves it
+  gone. A leg whose placement was refused is therefore named again on its entry's
+  cancel, as is a leg whose trigger was moved (the replacement gets no link);
+- a leg row that fails the checks above, or in an unknown state;
+- a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
+  outcome.
+
+After a proven unfilled entry cancel, failed leg cancels continue bounded
+independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains and its
+cancel is never resent. Entry failures, failed follow-up reads and the cleanup
+deadline still stop with unresolved-leg warnings. Backpack documents no refusal
+codes, so every refused write is already Unknown and stopped a cancel batch
+before this change; what is new is that a call that fails before it is sent
+(for example, signing) also stops it, where it used to let later cancels
+continue. Every cancel the command never attempted then reports not cancelled,
+with the cause, in its `elements` row and in the terminal text, including when
+the engine seals a 408/5xx itself. Every terminal also names earlier unresolved legs and every
+cascade call left unsent. Past about 3.5 KB of detail it lists the linked entries
+instead, ending in "and N more"; the list of cancels never attempted keeps its
+own share of that budget. The cascade's reads and leg cancels add no
+`elements` rows.
+
+Entries placed before this change, and entries whose price was moved (the
+replacement gets no link), keep today's behaviour: their legs stay open.
+
+**Residual.** A plain order placed before this change whose caller or generated
+ID happened to fall in the link namespace with an entry mark reads as linked.
+Cancelling it unfilled reads its phantom legs, finds none and warns that they
+"may still be open". If software outside this SDK also placed a reduce-only
+trigger order on the opposite side with that exact linked leg ID, it would be
+cancelled. This SDK never gives legs caller IDs. Two clients on one account
+could also mint the same 21-bit stem for open brackets on the same market and
+side (about one in two million per pair). Backpack refuses a client ID already
+in use, so the second bracket's leg would be refused at placement, and
+cancelling the second entry would then cancel the first bracket's leg.
+
+**Live check: passed 2026-12-07, 03:16 UTC.** Team key sheet row 48
+(`tsTestBackpack`), mainnet through the Tealstreet tunnel. `yarn keys test 48`
+first authenticated and read about $98.45; it returned Partial because the TS
+order-book consumer rejected unsorted frames. The cascade probe used the Rust
+engine directly and separate signed REST reads, without that book consumer.
+
+TEAL-180 already landed in [#3981](https://github.com/Tealstreet/tealstreet-sdk/pull/3981),
+so the control used its pre-merge master `d2417ba0ffb017be60a24062a48e389d0c77ae9c`;
+the fixed build used `6b44b2da202b1a2139fe465f61741036abb7afb5`.
+Both placed a post-only SOL_USDC_PERP buy of 0.41 at 49.15, with TP 79.87 and
+SL 36.86, and proved zero entry fill before cancelling only the entry:
+
+| Run | Entry | Take-profit | Stop-loss | After entry cancel |
+| --- | --- | --- | --- | --- |
+| Control | `85851406541` | `85851407312` | `85851409207` | Both legs remained `TriggerPending`; separately cancelled during cleanup |
+| Fixed | `85851417232` | `85851417906` | `85851419092` | Both legs cancelled by the same command; no open orders |
+
+The fixed entry carried client ID `4115026953`; its TP and SL carried
+`4115026957` and `4115026956`. The engine queried each untriggered leg by its
+linked client ID and cancelled that leg's native ID. Successful command
+completion also exercised the terminal-row proof on each leg's cancel reply.
+The control's cancel replies reported `clientId: null`. Independent signed
+`GET /api/v1/orders` and `GET /api/v1/position` returned `[]` after each run's
+cleanup: **zero orders, zero positions**. This live check covers zero-fill
+cancellation; partial-fill and lost/unknown-link behavior remain covered by the
+crate's regression tests.
 
 Prepared protective put-backs retain the same rounded quantities without an
 extra rounded-wire bounds check.

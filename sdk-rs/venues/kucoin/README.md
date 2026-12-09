@@ -68,6 +68,21 @@ terminals, including native `500000` and transport failures, direct callers to
 Check Open Orders while retaining native diagnostics. An exhausted cancellation
 confirmation read emits its warning after adding the same uncertainty guidance.
 
+## Unknown outcome telemetry
+
+Classic Futures opts into the engine's sealed-Unknown hook. A legacy job keeps
+its first Unknown source, native-decoded or a signer-refused 400005 resend, and
+its terminal emits that one event; engine-sealed replies use only the engine
+hook. The event does not change dispatch or retry behavior.
+
+`order.outcome_unknown` emits only `command` (`kucoinWrite.<command ID>`), literal
+`unknown` outcome, decimal `request`, `placedOrderIds`, `unknownIndices` and an
+optional HTTP `status` in 100–599. Both lists stop at 16 entries; order IDs also
+stop before the 512-byte log field limit so IDs stay whole. Only decimal native
+IDs of 1–32 digits and indices in 0–65535 enter the lists. Payloads, URLs and
+native error text never enter these fields. NX FIELD_RULES #9262 must be merged
+and shipped before this adoption is published.
+
 ## Futures order size
 
 Futures placement follows the legacy `kucoin.exchange.ts:881-925` formatter:
@@ -76,6 +91,39 @@ sizes. The venue enforces the maximum and its refusal reaches the caller.
 Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
+
+## Futures account reads refusing the key
+
+A private account read KuCoin refuses for the key itself is the account's auth failure, reported
+as `auth.rejected` with its kind, not as a failed read: 400003 (no such key) and 400004 (wrong
+passphrase) are `authInvalid`, 400007 `authPermission`, and 400006 keeps its IP-whitelist path.
+Before this, a wrong passphrase at account add also surfaced as an unclassified `request.failed`
+error (TEALSTREET-NEXT-EVW). 400001 and 400005 can be our own request and stay failed reads;
+400002 resyncs the clock and replays first (`clock.rs`). Spot's failed reads carry no venue code
+and are not covered.
+
+## Futures limit amends (TEAL-242)
+
+KuCoin Classic Futures has no order modify (the UTA amend needs a Unified account), so a limit
+amend cancels the order and then places a replacement. That holds for plain limits, resizes, and
+bracketed limits, whose amend and leg edits re-place the entry. Stops and take-profits read no band.
+
+**Just before the cancel, the amend reads the live band** from public
+`GET /api/v1/contracts/{symbol}`: `buyLimit` for a buy, `sellLimit` for a sell. The band is
+one-sided: a buy is capped above and a sell is floored below. A tick-rounded replacement price past
+the edge is refused `NotSent` and the order stays untouched. A band that can't be read is also
+refused `NotSent`, with "Try again". That covers a failed request, a non-`200000` code, a missing or
+zero edge, or another contract's row. The price is compared to the edge within half a tick. A plain
+limit reads the band as a trading step. A bracketed limit reads it as a public preflight read, then
+validates again and admits its plan.
+
+Why the published row: on 2026-12-03 (team row 78, NEARUSDTM), a buy at 3.61 drew `300011
+"Order price cannot be higher than 3.6."` with `buyLimit` 3.6. A sell at 2.936 drew `300012 "...
+lower than 2.946."` with `sellLimit` 2.946. Both are captured in `tests/fixtures/price-band.json`.
+The edge tracks mark × (1 ± `orderPriceRange`) and moves with it. In the same capture, `buyLimit`
+read 3.611 and a buy at 3.612 was refused at 3.61 about 150 ms later. So a replacement within a tick
+or two of the edge can still be refused after the cancel. That refusal still reads "was cancelled
+and its replacement was declined", never Unknown, and nothing is resent.
 
 ## Hosted signing for Spot
 

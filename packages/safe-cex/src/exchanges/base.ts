@@ -6,6 +6,7 @@ import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
 import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
+import type { CancelTelemetry } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
 import type {
@@ -480,6 +481,8 @@ export interface Exchange {
   externalPublicDataProvider?: ExternalPublicDataProvider | InProcessPublicDataProvider;
 
   get name(): ExchangeName;
+  /** Stable page-telemetry identity when this implementation owns an SDK engine. */
+  readonly engineInstanceId?: string;
   get isOnline(): boolean;
   /** What this venue can answer. Rust venues know theirs once the engine exists. */
   get capabilities(): ExchangeCapabilities;
@@ -531,7 +534,7 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[]) => Promise<void>;
+  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
@@ -619,6 +622,12 @@ export interface Exchange {
 export type AccountMarketOverlay = (markets: Market[]) => Market[];
 
 export class BaseExchange implements Exchange {
+  private readonly _engineInstanceId = nanoid();
+
+  get engineInstanceId(): string {
+    return this._engineInstanceId;
+  }
+
   isDemo = false;
   isSpot = false;
   initTime = Date.now();
@@ -1248,7 +1257,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[]) => {
+  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry) => {
     await Promise.reject(new Error('Not implemented'));
   };
 
@@ -1759,7 +1768,12 @@ export class BaseExchange implements Exchange {
   private workerFrameRecoveryAttempts = 0;
   private workerFrameRecoveryAt = 0;
   private workerFrameRecoveryRevision = 0;
+  private workerFrameLatestTime = -Infinity;
   private readonly workerFrameRejectedSections = new WorkerFrameRecoveryScopes();
+
+  protected noteWorkerFrameTime(time: number): void {
+    if (Number.isFinite(time)) this.workerFrameLatestTime = Math.max(this.workerFrameLatestTime, time);
+  }
 
   fetchEngineSnapshot = async (): Promise<EngineSnapshot> => {
     throw new Error('Account snapshots aren’t available for this exchange');
@@ -1814,6 +1828,11 @@ export class BaseExchange implements Exchange {
     return this.applyWorkerFrameBuffer(buffer, true, snapshot);
   }
 
+  /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
+  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
+    this.applyWorkerFrameBuffer(buffer, false, true);
+  }
+
   private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean, snapshot = false): boolean {
     const applier = this.store;
     let frame: Frame | undefined;
@@ -1844,6 +1863,8 @@ export class BaseExchange implements Exchange {
     }
     if (frame) {
       const decoded = frame;
+      // A partially rejected frame can still publish newer account sections.
+      this.noteWorkerFrameTime(decoded.time);
       try {
         const capabilities = decoded.capabilities();
         if (capabilities) this.adoptEngineCapabilities(capabilities);
@@ -1940,8 +1961,14 @@ export class BaseExchange implements Exchange {
         const requestSnapshot: BaseExchange['callMethodInWorker'] = this.callMethodInWorker;
         const snapshot = await requestSnapshot('fetchEngineSnapshot');
         if (!this.isDisposed && revision === this.workerFrameRecoveryRevision) {
+          const time = snapshot.frame.byteLength >= 16 ? new DataView(snapshot.frame).getFloat64(8, true) : NaN;
+          if (time < this.workerFrameLatestTime) {
+            // Unrepaired sections still need a snapshot; keep both consumers and retry.
+            this.workerFrameRecoveryQueued = true;
+            return;
+          }
           // Rule 5 / #3640 review: recovery establishes a new snapshot sequence domain.
-          this.applyWorkerFrameBuffer(snapshot.frame, false, true);
+          this.applyWorkerRecoverySnapshot(snapshot.frame);
         }
       })
       .catch((error) => {
@@ -2085,7 +2112,14 @@ export class BaseExchange implements Exchange {
       };
       this.emitter.on('callMethod:done', handleDone);
       try {
-        this.emitter.dispatch('callMethod', { method, args, requestId, ...(timing ? { timing: timing.marks } : {}) });
+        // Cancel telemetry belongs to the page request, never the worker's command.
+        const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+        this.emitter.dispatch('callMethod', {
+          method,
+          args: workerArgs,
+          requestId,
+          ...(timing ? { timing: timing.marks } : {}),
+        });
       } catch (error) {
         clearTimeout(timeout);
         this.pendingWorkerCalls.delete(abandon);
@@ -2265,6 +2299,7 @@ export class BaseExchange implements Exchange {
           key !== 'sentryExtra' &&
           key !== 'suppressConsoleLog' &&
           key !== 'transientRead' &&
+          key !== 'cancelRequestId' &&
           key !== 'engineEvent' &&
           key !== 'classified',
       ),
@@ -2386,7 +2421,15 @@ export class BaseExchange implements Exchange {
     } else {
       // In main thread: report directly for a better stack trace (to the host's sink).
       if (errorObject) {
+        const commandId = (errorObject as { commandId?: unknown }).commandId;
         reportException(errorObject, {
+          engine: {
+            instanceId: this.engineInstanceId,
+            ...(typeof structuredExtraData.cancelRequestId === 'string'
+              ? { requestId: structuredExtraData.cancelRequestId }
+              : {}),
+            ...(typeof commandId === 'number' && Number.isSafeInteger(commandId) && commandId > 0 ? { commandId } : {}),
+          },
           tags: {
             exchange: this.name,
             module: 'Exchange',

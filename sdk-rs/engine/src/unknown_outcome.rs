@@ -68,25 +68,42 @@ pub(super) struct UnknownOutcomeSource {
     /// Only the sealed write journal made this Unknown: the venue saw a
     /// definite terminal, so the engine reports it unless the venue did.
     pub journal: bool,
+    /// A journal projection with no unreleased resend behind it (ID budget,
+    /// unproven rows): reported only for a venue with its own projection.
+    pub projected: bool,
 }
 
 impl UnknownOutcomeSource {
     /// The journal's own source, kept only when no engine source exists.
+    /// `venue_unknown`: the venue failed the seal Unknown and owns its report.
     pub(super) fn retain_journal(
         slot: &mut Option<Self>,
         writes: &crate::request_context::CommandWrites,
         error: &VenueError,
+        venue_unknown: bool,
     ) {
-        if slot.is_none()
-            && error.outcome == Some(crate::Outcome::Unknown)
-            && let Some((request, status)) = writes.unreleased_resend_source()
-        {
-            *slot = Some(Self {
+        if slot.is_some() || error.outcome != Some(crate::Outcome::Unknown) {
+            return;
+        }
+        *slot = match writes.unreleased_resend_source() {
+            Some((request, status)) => Some(Self {
                 request,
                 status: Some(status),
                 journal: true,
-            });
-        }
+                projected: false,
+            }),
+            None if !venue_unknown => {
+                writes
+                    .latest_released_source()
+                    .map(|(request, status)| Self {
+                        request,
+                        status,
+                        journal: true,
+                        projected: true,
+                    })
+            }
+            None => None,
+        };
     }
 }
 

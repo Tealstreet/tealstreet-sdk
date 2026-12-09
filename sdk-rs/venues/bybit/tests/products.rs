@@ -1583,3 +1583,89 @@ fn pin_option_capability_and_missing_price_refuse_before_any_io() {
         );
     }
 }
+
+#[test]
+fn total_and_pnl_cover_the_same_rows_with_options_and_inverse_open() {
+    let mut h = ready(true);
+    for category in ["option", "inverse", "linear"] {
+        while h.requests.iter().any(|request| {
+            request.url.contains("order/realtime")
+                && request.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "order/realtime", category, None, EMPTY);
+        }
+        while h.requests.iter().any(|request| {
+            request.url.contains("position/list")
+                && request.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "position/list", category, None, EMPTY);
+        }
+    }
+    h.message("/private", r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"Buy","size":"1","avgPrice":"50000","positionValue":"50000","unrealisedPnl":"2","leverage":"10","positionIdx":0},{"category":"inverse","symbol":"BTCUSD","side":"Buy","size":"1000","avgPrice":"50000","unrealisedPnl":"0.01","leverage":"10","positionIdx":0},{"category":"option","symbol":"BTC-25DEC26-100000-C-USDT","side":"Buy","size":"0.2","avgPrice":"1000","positionValue":"200","unrealisedPnl":"3","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}"#);
+    // Bybit's own perpetual PnL leaves the option out; equity already counts it.
+    h.message("/private", r#"{"topic":"wallet","data":[{"accountType":"UNIFIED","totalEquity":"1000","totalWalletBalance":"990","totalMarginBalance":"997","totalAvailableBalance":"900","totalInitialMargin":"0","totalMaintenanceMargin":"0","totalPerpUPL":"2","coin":[{"coin":"USDT","equity":"1000","walletBalance":"990","usdValue":"1000"}]}]}"#);
+    let balance = h.engine.store().balance();
+    assert!(
+        (balance.total + balance.upnl - 1000.0).abs() < 1e-9,
+        "{balance:?}"
+    );
+}
+
+/// An inverse frame between a refused auth and its clock read's answer selects
+/// inverse; the verified read still belongs to the private socket's primary
+/// category, so the refused re-auth on Bybit's clock is the key's refusal.
+#[test]
+fn a_clock_read_settled_after_other_product_traffic_verifies_the_private_auth() {
+    use safe_cex_engine::log::{Level, code};
+    const REFUSED: &str = r#"{"success":false,"ret_msg":"Params Error","op":"auth"}"#;
+    let events = |h: &Harness, wanted: &str| {
+        h.notices
+            .iter()
+            .filter_map(|notice| match notice {
+                safe_cex_engine::Notice::Event(event) if event.code == wanted => {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut h = ready(true);
+    let mut refused = h.socket("/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: refused,
+        code: 1006,
+    });
+    for attempt in 1..=2 {
+        for _ in 0..60 {
+            if h.socket("/private") != Some(refused) {
+                break;
+            }
+            h.advance(1_000.0);
+        }
+        refused = h.socket("/private").unwrap();
+        h.event(Event::WsOpened { socket: refused });
+        h.message("/private", REFUSED);
+        if attempt == 2 {
+            break;
+        }
+        assert!(events(&h, code::AUTH_REJECTED).is_empty());
+        let read = h.take("/v5/market/time");
+        h.message(
+            "public/inverse",
+            r#"{"topic":"tickers.BTCUSD","type":"delta","data":{"symbol":"BTCUSD","lastPrice":"70001"}}"#,
+        );
+        h.reply(
+            read.id,
+            200,
+            &format!(
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"timeSecond":"{}"}},"retExtInfo":{{}},"time":{}}}"#,
+                (h.now / 1000.0).floor(),
+                h.now
+            ),
+        );
+    }
+    let rejected = events(&h, code::AUTH_REJECTED);
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].level, Level::Error);
+    assert_eq!(events(&h, code::STREAM_UNAVAILABLE).len(), 1);
+}

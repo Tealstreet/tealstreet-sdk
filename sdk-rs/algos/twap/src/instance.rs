@@ -347,7 +347,7 @@ impl TwapInstance {
     /// riding it on let sub-step slices pile into one last-slice order (AGT-144).
     fn whole_steps(&mut self, size: f64, view: &dyn TwapMarketView) -> SliceSize {
         let Some(step) = view
-            .amount_rules(self.options.symbol())
+            .amount_rules(self.options.symbol(), self.options.slice_kind())
             .map(|(step, _)| step)
             .filter(|step| step.is_finite() && *step > 0.0)
         else {

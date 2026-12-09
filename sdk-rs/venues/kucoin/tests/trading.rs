@@ -12,6 +12,11 @@ use support::credentials::Options;
 
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/limit_band.rs"]
+mod limit_band;
+
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 
 struct Harness {
     engine: Engine<Kucoin>,
@@ -314,6 +319,29 @@ impl Harness {
             r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":true,"status":"done","size":{size},"filledSize":{filled}}}}}"#
         ));
         self.pace();
+    }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        self.band(
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+    }
+    fn band(&mut self, status: u16, body: &str) {
+        assert!(
+            !self.has("/api/v1/orders/"),
+            "nothing is cancelled before the band read"
+        );
+        let request = self.take("/api/v1/contracts/XBTUSDTM");
+        assert_eq!(request.method, Method::Get);
+        self.response(&request, status, body);
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.advance(20.0);
+        }
     }
 }
 fn order() -> PlaceOrderOpts {
@@ -626,6 +654,7 @@ fn first_write(h: &mut Harness, write: &str) -> HttpRequest {
                 amount: None,
             });
             h.metadata(false, "CROSS");
+            h.in_band();
             let cancel = h.take("/api/v1/orders/old");
             if write == "amend cancel" {
                 return cancel;
@@ -895,6 +924,7 @@ fn cancel_replace_uses_remaining_native_once_and_a_new_client_id() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     assert_eq!(cancel.method, Method::Delete);
     assert!(!h.has("/api/v1/orders"));
@@ -922,6 +952,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -969,6 +1000,7 @@ fn ambiguous_cancel_prevents_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.event(Event::HttpFailed {
         request: cancel.id,
@@ -1001,6 +1033,7 @@ fn virtual_leg_amend_keeps_both_protections_and_uses_st_orders() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/parent",
         r#"{"code":"200000","data":{"cancelledOrderIds":["parent"]}}"#,
@@ -1313,6 +1346,7 @@ fn cancel_replace_waits_for_terminal_proof_and_subtracts_intervening_fills() {
             amount,
         });
         h.metadata(false, "CROSS");
+        h.in_band();
         h.reply(
             "/orders/old",
             r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1348,6 +1382,7 @@ fn fully_filled_order_during_cancel_is_not_replaced_by_price_only_amend() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1369,6 +1404,7 @@ fn failed_confirmation_reads_retry_without_sending_a_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1402,6 +1438,7 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1436,6 +1473,7 @@ fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1713,6 +1751,7 @@ fn refused_amend_replacement(status: u16, body: &str) -> (String, safe_cex_engin
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -1967,6 +2006,10 @@ fn writes(h: &Harness) -> Vec<String> {
 /// replacement is the next write.
 fn to_replacement(h: &mut Harness, id: &str, filled: f64) -> HttpRequest {
     h.metadata(false, "CROSS");
+    // A limit replacement's band read admits it; stops read none.
+    if h.has("/api/v1/contracts/") {
+        h.in_band();
+    }
     let cancel = h.take(&format!("/api/v1/orders/{id}"));
     assert_eq!(cancel.method, Method::Delete);
     h.response(
@@ -2628,6 +2671,7 @@ fn an_ordinary_limit_amend_keeps_the_original_close_order_wire_shape() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -3549,6 +3593,9 @@ fn dispatched_write_ambiguity_matrix() {
                         }
                     } else {
                         h.metadata(false, "CROSS");
+                        if operation == "amend_cancel" {
+                            h.in_band();
+                        }
                         h.take("/api/v1/orders/old")
                     }
                 }
@@ -3841,6 +3888,7 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
     h.set_order("old", OrderType::Limit, 6.0);
     amend_stop(&mut h, "old", 120.0);
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -3877,5 +3925,292 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
                 .replace("Check your open orders", "Check Open Orders")
                 .contains("Check Open Orders")),
         "{warnings:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_write_reserve_and_typed_reason() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 91,
+        orders: vec![order()],
+    });
+    h.metadata(true, "CROSS");
+    let request = h.take("/orders");
+    assert_eq!(
+        h.engine.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    h.engine
+        .legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+    h.engine.drain_actions().for_each(|action| {
+        let action = plain(action, &mut h.failures);
+        h.actions.push(action);
+    });
+    h.pace();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metadata_prerequisites_use_write_reserve_before_any_order() {
+    use safe_cex_engine::request_context::HttpAction;
+    let mut h = Harness::new();
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let mut reads = 0;
+    for action in actions {
+        if let Action::ManagedHttp(action) = action
+            && let HttpAction::Prepare {
+                preparation,
+                request,
+                ..
+            } = *action
+        {
+            assert_eq!(request.method, Method::Get);
+            assert!(
+                h.engine.http_request_write_owned(preparation),
+                "{}",
+                request.url
+            );
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_metadata_settles_waiting_placement_without_retry_or_timeout() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let token = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("immediate typed metadata refusal: {actions:?}"));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_mode_metadata_leaves_unrelated_cancel_queued() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 1.);
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["old".into()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let token = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getPositionMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let (timer, at_ms) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 20. => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    let margin = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.actions.extend(actions);
+    h.engine.http_prepared(
+        h.now,
+        margin,
+        safe_cex_engine::request_context::Prepared {
+            id: margin.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let margin = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind {
+                    permit, request, ..
+                } => {
+                    h.engine.claim_http(h.now, permit).unwrap();
+                    Some(request)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.response(
+        &margin,
+        200,
+        r#"{"code":"200000","data":{"marginMode":"ISOLATED"}}"#,
+    );
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
+    );
+    h.actions.extend(actions);
+    h.now = at_ms;
+    h.event(Event::TimerFired { timer });
+    let cancel = h.take("/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    assert!(h.done(2).is_ok());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn protective_metadata_refusal_keeps_original_and_typed_error() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    let price = protective_kind(&mut h, OrderType::StopLoss, OrderSide::Sell);
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::AmendOrder {
+            command: 91,
+            id: "old".into(),
+            price: Some(price),
+            amount: None,
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let token = h
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert!(h.engine.http_request_write_owned(token));
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        h.engine.store().order("old").unwrap().status,
+        OrderStatus::Open
     );
 }

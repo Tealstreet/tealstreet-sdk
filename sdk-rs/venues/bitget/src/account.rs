@@ -29,6 +29,8 @@ const REST_PAUSE_MS: f64 = 30_000.0;
 /// How soon `readPositions` tries again after a read the stream's guards overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 1_000.0;
 const FRESH_PAUSED: &str = "Bitget private reads are rate limited";
+/// Expired-timestamp logins in a row that are `auth.rejected` whatever the clock reads did.
+const UNVERIFIED_EXPIRED_LOGINS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OrderSource {
@@ -187,6 +189,10 @@ pub struct Account {
     unanswered_closes: u8,
     /// Every route was refused: the private socket stops, as TS #8093.
     pub route_exhausted: bool,
+    /// `30014` login refusals since the last accepted login.
+    expired_logins: u8,
+    /// The clock read after the last `30014` answered with Bitget's time.
+    login_clock_verified: bool,
     poll: Option<TimerId>,
     /// Backs off the settings probe that gates private startup; transient failures never end it.
     probe: safe_cex_engine::startup::Backoff<()>,
@@ -493,13 +499,16 @@ impl BitgetFutures {
             let _ = cx.finish_http_context(&context);
             return;
         };
+        let mut answered = false;
         if cx
             .validate_background_read_http_delivery(&clock.context)
             .is_ok()
             && let Some(server) = response.and_then(auth_server_time)
         {
             cx.observe_protocol_time(server);
+            answered = true;
         }
+        self.account.login_clock_verified = answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock.waiting.filter(|socket| {
             self.sockets[3].socket == Some(*socket)
@@ -931,6 +940,7 @@ impl BitgetFutures {
                 read,
                 ..
             } => {
+                cx.store.invalidate_positions();
                 match serde_json::from_str::<PositionRow>(item)
                     .map_err(|_| "malformed record".to_owned())
                     .and_then(|row| {
@@ -1179,8 +1189,17 @@ impl BitgetFutures {
                         rows.push(current.clone());
                     }
                 }
-                cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
+                // A position message since this read's cut, even an empty one, supersedes it:
+                // like a held read, it neither proves absence nor answers; the next read can.
+                let superseded = cut.ordinal != self.account.position_ordinal;
+                cx.store.reconcile_positions(
+                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
+                );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
                 for (index, admitted) in admitted {
@@ -1200,7 +1219,12 @@ impl BitgetFutures {
                     self.commit_closable(&admitted, split);
                 }
                 self.prune_closable(cx);
-                self.settle_fresh_positions(cx, read, skipped.rejected() != 0, stream_held);
+                self.settle_fresh_positions(
+                    cx,
+                    read,
+                    skipped.rejected() != 0,
+                    stream_held || superseded,
+                );
             }
             Request::Balance {
                 row,
@@ -2400,7 +2424,35 @@ impl BitgetFutures {
     }
 
     pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        // Only the channel identifies a position message: an unreadable unrelated
+        // argument field must not skip the population fence below.
+        #[derive(Deserialize)]
+        struct Channel<'a> {
+            #[serde(default, borrow)]
+            channel: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            topic: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            #[serde(borrow)]
+            arg: Channel<'a>,
+        }
+        let position_message = self.account.authenticated
+            && serde_json::from_str::<Topic<'_>>(text).is_ok_and(|message| {
+                [message.arg.topic, message.arg.channel]
+                    .iter()
+                    .flatten()
+                    .any(|name| matches!(name.as_ref(), "position" | "positions"))
+            });
+        if position_message {
+            cx.store.invalidate_positions();
+            self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
+        }
         let Ok(header) = serde_json::from_str::<Message<'_, IgnoredAny>>(text) else {
+            if position_message {
+                self.owe_position_repair(cx);
+            }
             return;
         };
         if !header.event.is_empty() && crate::wire::planned_reconnect(&header.msg) {
@@ -2422,6 +2474,8 @@ impl BitgetFutures {
                 self.account.unanswered_closes = 0;
                 self.account.route_refusals = 0;
                 self.account.route_refused = None;
+                self.account.expired_logins = 0;
+                self.account.login_clock_verified = false;
                 self.account.supervisor.authenticated(cx);
                 self.private_subscribe(cx);
             } else {
@@ -2438,12 +2492,36 @@ impl BitgetFutures {
                         rejection("API key login", code, &header.msg, ErrorKind::AuthInvalid);
                     return self.reject_startup(cx, error, true);
                 }
-                cx.notice(
-                    Level::Error,
-                    code::AUTH_REJECTED,
-                    format!("Bitget private WS login failed: {}", header.msg),
-                );
-                if !self.account.authenticated && expired_login_clock(text) {
+                let expired = !self.account.authenticated && expired_login_clock(text);
+                // A login signed before a sleep or a frozen page lapses (TEALSTREET-NEXT-ES0): it is
+                // `auth.rejected` only once one signed on Bitget's own time lapses too, or the third.
+                let verified = std::mem::take(&mut self.account.login_clock_verified);
+                if expired {
+                    let expired_logins = &mut self.account.expired_logins;
+                    *expired_logins = expired_logins.saturating_add(1);
+                }
+                let expired_logins = self.account.expired_logins;
+                if expired
+                    && !(expired_logins > 1 && verified)
+                    && expired_logins < UNVERIFIED_EXPIRED_LOGINS
+                {
+                    cx.notice(
+                        Level::Warn,
+                        code::STREAM_UNAVAILABLE,
+                        format!(
+                            "Bitget private WS login timestamp expired; re-reading the clock: {}",
+                            header.msg
+                        ),
+                    );
+                } else {
+                    let mut error =
+                        VenueError::new(format!("Bitget private WS login failed: {}", header.msg));
+                    if let Some(code) = code {
+                        error = error.venue_code(safe_cex_engine::num::format(code));
+                    }
+                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                }
+                if expired {
                     self.read_auth_clock(cx);
                 }
                 if let Some(socket) = self.sockets[3].socket {
@@ -2466,9 +2544,11 @@ impl BitgetFutures {
                 let Ok(message) =
                     serde_json::from_str::<Message<'_, &serde_json::value::RawValue>>(text)
                 else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let Some(rows) = message.data else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let empty = rows.is_empty();
@@ -2543,7 +2623,6 @@ impl BitgetFutures {
                     })
                     .cloned()
                     .collect();
-                self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
                 let observation = PositionCut {
                     epoch: self.account.position_epoch,
                     ordinal: self.account.position_ordinal,
@@ -2638,6 +2717,23 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
+                    // post_only_cancel: native cancelReason on the private order channel.
+                    // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
+                    if raw.cancel_reason == "post_only_cancel"
+                        && order.status == OrderStatus::Canceled
+                        && !self
+                            .account
+                            .terminal
+                            .get(&order.id)
+                            .is_some_and(|until| *until > cx.now)
+                    {
+                        let error = VenueError::post_only_refused(
+                            "Bitget post-only order cancelled",
+                            raw.cancel_reason.as_ref(),
+                        )
+                        .venue_code("post_only_cancel");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    }
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(
@@ -2970,17 +3066,29 @@ impl BitgetFutures {
 
     /// TP/SL legs preset on an order do not outlive it on the venue.
     fn end_preset_children(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
+        let of_parent = |o: &Order| is_preset_child(o) && o.parent_id.as_deref() == Some(parent);
         let children: Vec<_> = cx
             .store
             .orders()
             .iter()
-            .filter(|o| is_preset_child(o) && o.parent_id.as_deref() == Some(parent))
+            .filter(|o| of_parent(o))
             .map(|o| o.id.clone())
+            .collect();
+        // A snapshot-dropped leg's kept copy, proven by its derived id and its parent.
+        let kept: Vec<_> = ["__stop_loss", "__take_profit"]
+            .into_iter()
+            .map(|suffix| format!("{parent}{suffix}"))
+            .filter(|id| cx.store.lost_order(id).is_some_and(of_parent))
             .collect();
         for id in children {
             self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
             self.account.opened.remove(&id);
             cx.store.set_order_status(&id, OrderStatus::Canceled);
+        }
+        for id in kept {
+            self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
+            self.account.opened.remove(&id);
+            cx.store.forget_lost_orders(&[id.as_str()]);
         }
     }
 
@@ -3278,7 +3386,10 @@ impl BitgetFutures {
             raw.available,
         ])
         .ok_or("Bitget position has no size")?;
-        if cx.store.market(&symbol).is_none() || native_contracts < 0.0 {
+        if cx.store.market(&symbol).is_none()
+            || native_contracts < 0.0
+            || (native_contracts == 0.0 && raw.locked.get() != 0.0)
+        {
             return Err("invalid Bitget position symbol/size".into());
         }
         let side = if matches!(
@@ -3761,7 +3872,7 @@ fn order_row_symbol(store: &safe_cex_engine::Store, item: &str) -> String {
 }
 
 /// A leg mapped from a limit row's preset TP/SL, unlike a strategy order's legs, which set a trigger.
-fn is_preset_child(order: &Order) -> bool {
+pub(crate) fn is_preset_child(order: &Order) -> bool {
     order.parent_id.is_some() && order.trigger_type.is_none()
 }
 

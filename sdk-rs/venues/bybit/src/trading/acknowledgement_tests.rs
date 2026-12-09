@@ -1,14 +1,16 @@
 use super::*;
 
 #[test]
-fn reduce_only_scope_matches_the_original_serde_decoder() {
-    fn original(body: &str) -> Option<Vec<(String, String)>> {
+fn create_batch_scope_matches_the_original_serde_decoder() {
+    fn original(body: &str) -> Option<Vec<(String, String, Option<i64>)>> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Target {
             symbol: String,
             side: String,
+            #[allow(dead_code)]
             reduce_only: Option<bool>,
+            position_idx: Option<i64>,
         }
         #[derive(serde::Deserialize)]
         struct Batch {
@@ -16,14 +18,14 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
             orders: Vec<Target>,
         }
         let batch: Batch = serde_json::from_str(body).ok()?;
-        if batch.orders.is_empty() || batch.orders.iter().any(|row| row.reduce_only != Some(true)) {
+        if batch.orders.is_empty() {
             return None;
         }
         Some(
             batch
                 .orders
                 .into_iter()
-                .map(|row| (row.symbol, row.side))
+                .map(|row| (row.symbol, row.side, row.position_idx))
                 .collect(),
         )
     }
@@ -37,10 +39,15 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
         format!("[[{row}]]"),
         r#"{"request":[["BTCUSDT","Sell",true]]}"#.into(),
         r#"[[["BTCUSDT","Sell",true]]]"#.into(),
+        r#"{"request":[{"symbol":"BTCUSDT","side":"Sell"}]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",false]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",null]]}"#.into(),
         r#"{"request":[]}"#.into(),
         r#"{"request":null}"#.into(),
         r#"{"request":[["BTCUSDT","Sell"]]}"#.into(),
         r#"{"request":[["BTCUSDT","Sell",true,0]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",true,null]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",true,1,2]]}"#.into(),
         format!(r#"{{"request":[{row}],"request":[{row}]}}"#),
         r#"{"request":[{"symbol":"BTCUSDT","symbol":"ETHUSDT","side":"Sell","reduceOnly":true}]}"#.into(),
         r#"{"request":[{"symbol":"BTCUSDT","side":"Sell","reduceOnly":null,"reduceOnly":true}]}"#.into(),
@@ -52,6 +59,15 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
             r#"{{"request":[{{"symbol":"BTCUSDT","side":"Sell","reduceOnly":{value}}}]}}"#
         ));
     }
+    for value in ["0", "1", "2", "null", "1.5", r#""1""#, "true", "-1"] {
+        bodies.push(format!(
+            r#"{{"request":[{{"symbol":"BTCUSDT","side":"Sell","positionIdx":{value}}}]}}"#
+        ));
+    }
+    bodies.push(
+        r#"{"request":[{"symbol":"BTCUSDT","side":"Sell","positionIdx":1,"positionIdx":2}]}"#
+            .into(),
+    );
     for field in ["symbol", "side"] {
         for value in ["null", "1", "true", "[]", "{}"] {
             bodies.push(format!(r#"{{"request":[{row}]}}"#).replace(
@@ -65,7 +81,7 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
     }
     bodies.push(format!(r#"{{"request":[{}]}}"#, vec![row; 501].join(",")));
     for body in bodies {
-        assert_eq!(reduce_only_batch_targets(&body), original(&body), "{body}");
+        assert_eq!(batch_targets(&body), original(&body), "{body}");
     }
 }
 
@@ -96,7 +112,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
             result,
             ext,
             &[Some("caller-a"), Some("caller-b")],
-            &["peer"]
+            &peer_on(&[0, 1])
         ),
         Ok(vec![
             Row::Accepted("new-a".into()),
@@ -104,7 +120,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
         ])
     );
     assert_eq!(
-        created_rows(result, ext, &[None, None], &["peer"]),
+        created_rows(result, ext, &[None, None], &peer_on(&[0, 1])),
         Err(Malformed)
     );
     for response in [
@@ -119,7 +135,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
                 result,
                 ext,
                 &[Some("caller-a"), Some("caller-b")],
-                &["peer"]
+                &peer_on(&[0, 1])
             ),
             Err(Malformed),
             "{response}"
@@ -187,6 +203,46 @@ fn a_single_identity_needs_its_bounded_id_and_consistent_echoes() {
     );
     let (long, _) = success(&long);
     assert_eq!(created(long, None), Err(Malformed));
+}
+
+fn peer_on(rows: &[usize]) -> [CreatePeer; 1] {
+    [CreatePeer {
+        id: "peer".into(),
+        rows: rows.to_vec(),
+    }]
+}
+
+#[test]
+fn a_peer_resize_needs_an_accepted_caller_row() {
+    let body = r#"{"retCode":0,"result":{"list":[
+        {"orderId":"n1","orderLinkId":"c1"},{"orderId":"","orderLinkId":"c2"},
+        {"orderId":"peer","orderLinkId":""}]},
+        "retExtInfo":{"list":[{"code":0},{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
+    let (result, ext) = success(body);
+    assert_eq!(
+        created_rows(result, ext, &[Some("c1"), Some("c2")], &peer_on(&[0, 1])),
+        Ok(vec![
+            Row::Accepted("n1".into()),
+            Row::Refused {
+                code: 110007,
+                message: "no balance".into()
+            }
+        ])
+    );
+    assert_eq!(
+        created_rows(result, ext, &[Some("c1"), Some("c2")], &peer_on(&[1])),
+        Err(Malformed),
+        "only the refused row shares the peer's symbol and side"
+    );
+    let body = r#"{"retCode":0,"result":{"list":[
+        {"orderId":"","orderLinkId":""},{"orderId":"peer","orderLinkId":""}]},
+        "retExtInfo":{"list":[{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
+    let (result, ext) = success(body);
+    assert_eq!(
+        created_rows(result, ext, &[None], &peer_on(&[0])),
+        Err(Malformed),
+        "a refused order cannot have resized a peer"
+    );
 }
 
 #[test]

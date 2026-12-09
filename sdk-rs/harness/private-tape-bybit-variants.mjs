@@ -203,6 +203,89 @@ ws(publicWs, {
 ws(privateWs, { op: 'auth', success: true, ret_msg: '', ...(hyro && { req_id: '@latest' }) });
 if (hyro) ws(privateWs, { op: 'subscribe', success: true, ret_msg: '', req_id: '@latest' });
 if (!spot) stream('position', [btc]);
+// Inverse/native and demo/Hyro writes are compared too; spot precision and
+// execution-control TS defects are covered by native tests rather than bad TS writes.
+let placedRow;
+if (!spot) {
+  const qty = inverse ? '200' : '0.002';
+  const placed = 'placed-variant';
+  command('placeOrders', {
+    orders: [{ symbol: symbols[0], side: 'buy', type: 'limit', amount: inverse ? 200 : 0.002, price: 90500 }],
+  });
+  const payload = {
+    symbol: symbols[0],
+    side: 'Buy',
+    orderType: 'Limit',
+    qty,
+    price: '90500',
+    reduceOnly: false,
+    timeInForce: 'GTC',
+    closeOnTrigger: false,
+    positionIdx: 0,
+  };
+  if (hyro)
+    http('/v5/order/create', null, ok({ orderId: placed }), 'POST', {
+      category,
+      ...payload,
+      orderLinkId: '@generated',
+    });
+  else
+    http(
+      '/v5/order/create-batch',
+      null,
+      ok({ list: [{ orderId: placed }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }),
+      'POST',
+      { category, request: [payload] },
+    );
+  placedRow = order({ orderId: placed, symbol: symbols[0], price: '90500', qty, leavesQty: qty });
+  stream('order', [placedRow]);
+}
+command('amendOrder', { id: 'resting', price: 2810 });
+http('/v5/order/amend', null, ok({ orderId: 'resting' }), 'POST', {
+  category,
+  symbol: symbols[1],
+  orderId: 'resting',
+  price: '2810',
+});
+stream('order', [{ ...resting, price: '2810' }]);
+// The ack moves no row: Rust reads the order list 250 ms and 2 s after it (TEAL-226).
+// A census replaces the list, so it answers with the open set at this stage, and both
+// reads land before the cancel and before any terminal row the stream adds. TS never
+// reads it again.
+records.push({
+  t: 0,
+  type: 'http',
+  method: 'GET',
+  url: `${rest}/v5/order/realtime?${new URLSearchParams(ordersQuery)}`,
+  status: 200,
+  body: JSON.stringify(list([{ ...resting, price: '2810' }, ...(placedRow ? [placedRow] : [])])),
+  afterCommand: spot ? 1 : 2,
+});
+clock += 2400;
+command(hyro ? 'cancelOrders' : 'cancelSymbolOrders', hyro ? { ids: ['resting'] } : { symbol: symbols[1] });
+if (hyro)
+  http('/v5/order/cancel', null, ok({ orderId: 'resting' }), 'POST', {
+    category,
+    symbol: symbols[1],
+    orderId: 'resting',
+  });
+else {
+  const response = ok({ list: [{ orderId: 'resting' }], success: '1' });
+  const body = { category, symbol: symbols[1] };
+  http('/v5/order/cancel-all', null, response, 'POST', body, spot ? 'ts' : undefined);
+  if (spot) {
+    // KNOWN_TS_FIXES: unfiltered spot cancel-all leaves trigger families live.
+    // Only an ordinary order is present here; both replays share its events.
+    for (const orderFilter of ['Order', 'StopOrder', 'tpslOrder']) {
+      const result = orderFilter === 'Order' ? response : ok({ list: [], success: '1' });
+      http('/v5/order/cancel-all', null, result, 'POST', { ...body, orderFilter }, 'rust');
+    }
+  }
+}
+stream('order', [
+  { ...resting, price: '2810', orderStatus: 'Cancelled', leavesQty: '0', rejectReason: 'EC_PerCancelRequest' },
+]);
+// The fill lands after the amend block, so no census drops its terminal row.
 const fillQty = inverse ? '300' : '1';
 const partial = inverse ? '120' : '0.4';
 const remainder = inverse ? '180' : '0.6';
@@ -254,73 +337,6 @@ if (!hyro)
       execPrice: '3000',
     },
   ]);
-// Inverse/native and demo/Hyro writes are compared too; spot precision and
-// execution-control TS defects are covered by native tests rather than bad TS writes.
-if (!spot) {
-  const qty = inverse ? '200' : '0.002';
-  const placed = 'placed-variant';
-  command('placeOrders', {
-    orders: [{ symbol: symbols[0], side: 'buy', type: 'limit', amount: inverse ? 200 : 0.002, price: 90500 }],
-  });
-  const payload = {
-    symbol: symbols[0],
-    side: 'Buy',
-    orderType: 'Limit',
-    qty,
-    price: '90500',
-    reduceOnly: false,
-    timeInForce: 'GTC',
-    closeOnTrigger: false,
-    positionIdx: 0,
-  };
-  if (hyro)
-    http('/v5/order/create', null, ok({ orderId: placed }), 'POST', {
-      category,
-      ...payload,
-      orderLinkId: '@generated',
-    });
-  else
-    http(
-      '/v5/order/create-batch',
-      null,
-      ok({ list: [{ orderId: placed }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }),
-      'POST',
-      { category, request: [payload] },
-    );
-  const placedRow = order({ orderId: placed, symbol: symbols[0], price: '90500', qty, leavesQty: qty });
-  stream('order', [placedRow]);
-}
-command('amendOrder', { id: 'resting', price: 2810 });
-http('/v5/order/amend', null, ok({ orderId: 'resting' }), 'POST', {
-  category,
-  symbol: symbols[1],
-  orderId: 'resting',
-  price: '2810',
-});
-stream('order', [{ ...resting, price: '2810' }]);
-command(hyro ? 'cancelOrders' : 'cancelSymbolOrders', hyro ? { ids: ['resting'] } : { symbol: symbols[1] });
-if (hyro)
-  http('/v5/order/cancel', null, ok({ orderId: 'resting' }), 'POST', {
-    category,
-    symbol: symbols[1],
-    orderId: 'resting',
-  });
-else {
-  const response = ok({ list: [{ orderId: 'resting' }], success: '1' });
-  const body = { category, symbol: symbols[1] };
-  http('/v5/order/cancel-all', null, response, 'POST', body, spot ? 'ts' : undefined);
-  if (spot) {
-    // KNOWN_TS_FIXES: unfiltered spot cancel-all leaves trigger families live.
-    // Only an ordinary order is present here; both replays share its events.
-    for (const orderFilter of ['Order', 'StopOrder', 'tpslOrder']) {
-      const result = orderFilter === 'Order' ? response : ok({ list: [], success: '1' });
-      http('/v5/order/cancel-all', null, result, 'POST', { ...body, orderFilter }, 'rust');
-    }
-  }
-}
-stream('order', [
-  { ...resting, price: '2810', orderStatus: 'Cancelled', leavesQty: '0', rejectReason: 'EC_PerCancelRequest' },
-]);
 if (values.public) {
   if (!hyro) throw new Error('documented public tape is for Hyro; record live Bybit variants');
   const kept = records.filter(

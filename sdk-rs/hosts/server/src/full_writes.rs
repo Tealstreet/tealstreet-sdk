@@ -189,9 +189,9 @@ pub(crate) fn translate(
 /// The same fan-out as RustEngineExchange.setAllLeverage: hedge sides are
 /// independent; flat symbols with published rails are included once.
 pub(crate) fn all_leverage(store: &Store, leverage: f64) -> Result<Vec<Plan>, Refused> {
-    if !store.loaded().markets || !store.loaded().positions {
+    if !store.loaded().markets || !store.positions_complete() {
         return Err(refused(
-            "Positions have not loaded; no leverage changes were sent",
+            "Positions are incomplete; no leverage changes were sent",
         ));
     }
     let mut plans = Vec::new();

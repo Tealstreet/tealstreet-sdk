@@ -185,6 +185,12 @@ pub struct StoreDataLoaded {
     pub markets: bool,
     pub tickers: bool,
     pub positions: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub positions_complete: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -412,6 +418,7 @@ pub fn initial_store_data() -> StoreData {
             markets: false,
             tickers: false,
             positions: false,
+            positions_complete: None,
         },
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
@@ -473,6 +480,12 @@ mod strict_codecs {
         markets: bool,
         tickers: bool,
         positions: bool,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        positions_complete: Option<bool>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::StoreDataLoaded {

@@ -507,16 +507,29 @@ impl Coinbase {
             }
         }
     }
-    pub(super) fn drb_failed(&mut self, cx: &mut Cx<'_, Pending>, sequence: u64, error: &str) {
+    pub(super) fn drb_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        sequence: u64,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        let error = error.into();
         if let Some((id, context, op)) = self.public.drb.pending.remove(&sequence) {
-            self.drb.failed(id, ErrorKind::Network);
+            self.drb
+                .failed(id, error.kind.unwrap_or(ErrorKind::Network));
             if matches!(op, Operation::Instruments | Operation::Summaries) {
                 let _ = cx.finish_http_context(&context);
             }
             self.drb_operation_failed(cx, op, error);
         }
     }
-    fn drb_operation_failed(&mut self, cx: &mut Cx<'_, Pending>, op: Operation, error: &str) {
+    fn drb_operation_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        op: Operation,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        let error = error.into();
         match op {
             Operation::Chart(chart) => {
                 let _ = cx.fail_context(&chart.context, error);
@@ -532,11 +545,17 @@ impl Coinbase {
                             command,
                             query: Query::PublicTrades { .. },
                         } => {
+                            let outcome = error.outcome;
                             let error = safe_cex_engine::VenueError::new(
                                 "Coinbase public catalogue unavailable",
                             )
-                            .kind(ErrorKind::Internal)
-                            .venue_message(error);
+                            .kind(error.kind.unwrap_or(ErrorKind::Internal))
+                            .venue_message(&error.message);
+                            let error = if let Some(outcome) = outcome {
+                                error.outcome(outcome)
+                            } else {
+                                error
+                            };
                             if let Some(context) = self.public.drb.deferred_reads.remove(&command) {
                                 let _ = cx.settle_caller_read_root(&context, Err(error));
                             }
@@ -544,7 +563,7 @@ impl Coinbase {
                         other => self.public.deferred.push(other),
                     }
                 }
-                cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+                cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
                 if let Some(timer) = self.public.poll.take() {
                     cx.clear_timer(timer);
                 }

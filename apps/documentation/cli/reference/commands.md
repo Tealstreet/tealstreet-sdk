@@ -912,6 +912,12 @@ seeded `tsconfig.json` + `types.d.ts`. Full layout in
 
 **Grammar:** `script:<name>` with no space after the colon. `script: foo` is a parse error. `script:` with no name is a parse error. Invoking a name the loader didn't find errors loudly — it does NOT fall through to the regular command dispatcher.
 
+If an account connection is replaced during a script run, later writes are
+refused before sending and the run fails with an owner-change error. A write
+that was already sent keeps its venue result: it is logged and its order ids
+still link later fills. It is not retried
+or canceled; inspect the account before starting a new run.
+
 **Why a prefix?** Eliminates every name-collision case. Filenames like `~/.tealstreet/scripts/buy.ts` are legal; the builtin `buy` keeps working. Future CLI upgrades adding new builtins never silently shadow existing user scripts.
 
 ---

@@ -15,7 +15,10 @@ import type { ResolvedRouting, ResolvedWs, RestTransport, TransportProvider } fr
 
 import { AxiosHeaders } from 'axios';
 
-import { TradeTunnelTimeoutError } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
+import {
+  FROZEN_EXPIRY_MS,
+  TradeTunnelTimeoutError,
+} from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import {
   ConnectionDiagnostics,
   HiddenTimerLateness,
@@ -769,6 +772,8 @@ const httpTransport = (
     let infoRead: ReturnType<HyperliquidStartupFacts['begin']> | undefined;
     let catalogueRead: CatalogueRead | undefined;
     let preparationSource: 'catalogue_coordination' | undefined;
+    // How far past the request deadline the failed catalogue wait ended; a freeze shows as minutes.
+    let catalogueLateMs = 0;
     let physicalRequest = false;
     const settleDeadline = (deadlineFired = false) => {
       if (
@@ -1019,6 +1024,7 @@ const httpTransport = (
           } catch (error) {
             // Attribute the failed await, never a field supplied by the error.
             preparationSource = 'catalogue_coordination';
+            catalogueLateMs = Date.now() - (started + deadlineMs);
             throw error;
           }
         }
@@ -1414,7 +1420,12 @@ const httpTransport = (
         !request.signal?.aborted &&
         !reroute.abandon?.aborted
       ) {
-        if (preparationSource === 'catalogue_coordination')
+        // A wait whose deadline passed while the page was frozen never had a chance (TEALSTREET-NEXT-E5G).
+        if (preparationSource === 'catalogue_coordination' && catalogueLateMs >= FROZEN_EXPIRY_MS)
+          diagnosticConsole.warn(
+            `[${exchange}] A catalogue read expired while the page was frozen for ${Math.round(catalogueLateMs / 1000)} s; not a coordination failure`,
+          );
+        else if (preparationSource === 'catalogue_coordination')
           proxyAuthorization?.failed(
             `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
             'catalogue_coordination',

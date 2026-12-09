@@ -10,6 +10,63 @@ use support::*;
 
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 
+#[test]
+fn a_frame_fed_limit_amend_gets_a_quote_without_a_ui_book() {
+    let (mut source, socket) = ready("disabled");
+    message(
+        &mut source,
+        socket,
+        1500.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Alo"},"status":"open"}]}"#,
+    );
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut page, _) = page_engine();
+    page.apply_frame(1500., &frame, true).unwrap();
+    page.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(85.),
+            amount: None,
+        }),
+    );
+    for expected in ["orderStatus", "l2Book"] {
+        let actions = prepared_now(&mut page);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "{actions:?}");
+        assert_eq!(kind(reads[0]), expected);
+        match expected {
+            "orderStatus" => answer_order_status(&mut page, reads[0]),
+            _ => reply(
+                &mut page,
+                reads[0],
+                200,
+                r#"{"coin":"BTC","time":2000,"levels":[[{"px":"99","sz":"1"}],[{"px":"101","sz":"1"}]]}"#,
+            ),
+        }
+    }
+    let actions = prepared_now(&mut page);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+            .count(),
+        1
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::WsConnect { .. }))
+    );
+}
+
 fn page_engine() -> (Engine<Hyperliquid>, Vec<String>) {
     page_engine_for(Some(ACCOUNT.into()))
 }
@@ -283,9 +340,10 @@ fn a_leverage_write_before_the_source_settings_refuses_visibly_then_uses_them() 
     set(&mut e, 9);
     let refused = e.drain_plain().collect::<Vec<_>>();
     assert!(
-        refused
-            .iter()
-            .any(|a| format!("{a:?}").contains("settings have not arrived")),
+        refused.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("settings have not arrived"))
+        ),
         "{refused:?}"
     );
     assert!(requests(&mut e).is_empty());
@@ -487,7 +545,8 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
         Event::Command(safe_cex_engine::Command::AmendOrder {
             command: 7,
             id: "592084223302".into(),
-            price: Some(99.0),
+            // Executable GTC uses cancel-replace and still needs the account-bound sizing read.
+            price: Some(105.0),
             amount: None,
         }),
     );
@@ -1074,5 +1133,96 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
                     .any(|action| matches!(action, Action::Http(_)))
             );
         }
+    }
+}
+
+#[test]
+fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
+    for (native_type, positions_loaded) in [
+        "Stop Market",
+        "Stop Limit",
+        "Take Profit Market",
+        "Take Profit Limit",
+    ]
+    .into_iter()
+    .flat_map(|kind| [false, true].map(|loaded| (kind, loaded)))
+    {
+        let (mut source, socket) = ready("disabled");
+        let take_profit = native_type.starts_with("Take Profit");
+        let trigger = if take_profit { "120" } else { "80" };
+        let child = serde_json::json!({
+            "coin":"BTC","oid":10,"side":"A","limitPx":trigger,"triggerPx":trigger,
+            "origSz":"1","sz":"1","reduceOnly":true,"orderType":native_type,
+            "children":[],"isPositionTpsl":false,"isTrigger":true
+        });
+        let parent = serde_json::json!({
+            "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
+        });
+        message(
+            &mut source,
+            socket,
+            1200.,
+            &serde_json::json!({
+                "channel":"orderUpdates","data":[
+                    {"order":parent,"status":"open"},{"order":child,"status":"open"}
+                ]
+            })
+            .to_string(),
+        );
+        let frame = source.snapshot_frame(1500.).to_vec();
+        let command = || Command::AmendOrder {
+            command: 90,
+            id: "10".into(),
+            price: Some(if take_profit { 125. } else { 75. }),
+            amount: None,
+        };
+        source.handle(1600., Event::Command(command()));
+        let control = prepared_now(&mut source);
+        assert!(control.iter().any(|a| matches!(a,
+            Action::Notice(Notice::CommandFailed {command:90,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
+        )), "the source already knows the parent-child link: {control:?}");
+        let (mut page, _) = page_engine();
+        page.apply_frame(1500., &frame, true).unwrap();
+        if !positions_loaded {
+            let child_order = page.store().order("10").unwrap().clone();
+            page.store_mut().reset_account();
+            page.store_mut().upsert_order(child_order);
+            page.store_mut().set_orders_loaded();
+        }
+        assert_eq!(page.store().loaded().positions, positions_loaded);
+        page.handle(2000., Event::Command(command()));
+        let actions = prepared_now(&mut page);
+        let status = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+                _ => None,
+            })
+            .expect("the page reads the child's own status before any write");
+        reply(
+            &mut page,
+            status,
+            200,
+            &serde_json::json!({
+                "status":"order","order":{"order":child,"status":"open"}
+            })
+            .to_string(),
+        );
+        let actions = prepared_now(&mut page);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{native_type}: own-row children[]/isPositionTpsl=false cannot authorize a linked child's cancellation: {actions:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(a,
+            Action::Notice(Notice::CommandFailed {command:90,error})
+                if error.outcome==Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("linkage")
+        )), "{native_type}: unknown linkage must refuse visibly: {actions:?}");
+        assert_eq!(
+            page.store().order("10").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
     }
 }

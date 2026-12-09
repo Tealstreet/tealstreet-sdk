@@ -15,7 +15,6 @@ enum Path {
     Split,
     Batch,
     Bracket,
-    Replace,
     Capacity,
     Cancels,
     Runtime,
@@ -103,20 +102,6 @@ fn check(path: Path, cases: &[Uncertain]) {
                     (4, 1, Method::Post)
                 }
             }
-            Path::Replace => {
-                h.engine
-                    .store_mut()
-                    .set_orders(vec![order("10", OrderType::Limit)]);
-                h.command(Command::AmendOrder {
-                    command: 1,
-                    id: "10".into(),
-                    price: Some(1.0),
-                    amount: Some(12.0),
-                });
-                let cancel = h.take(Method::Delete);
-                h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-                (4, 2, Method::Post)
-            }
             Path::Cancels => {
                 h.engine.store_mut().set_orders(vec![
                     order("10", OrderType::Limit),
@@ -176,15 +161,6 @@ fn check(path: Path, cases: &[Uncertain]) {
                 .all(|row| row.result == ElementResult::NotSent { error: None }),
             "{label}"
         );
-        if matches!(path, Path::Replace) {
-            assert!(
-                matches!(&rows[0].result, ElementResult::Applied {
-                effect: safe_cex_engine::write_plan::AppliedEffect::Cancel,
-                target_order_id: Some(id), ..
-            } if id == "10"),
-                "{label}"
-            );
-        }
         if method == Method::Delete {
             assert!(
                 matches!(rows[0].result, ElementResult::Applied { .. }),
@@ -340,11 +316,6 @@ fn unknown_exception_serial_batch() {
 fn unknown_exception_protection_children() {
     check(Path::Bracket, VENUE_FAILURES);
 }
-// PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/asterdex/asterdex.exchange.ts:1040,867,975-997.
-#[test]
-fn unknown_exception_split_replacement() {
-    check(Path::Replace, VENUE_FAILURES);
-}
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/asterdex/asterdex.exchange.ts:773-774,975-997.
 #[test]
 fn unknown_exception_admitted_algo_intents() {
@@ -390,7 +361,6 @@ macro_rules! gateway_pin {
 gateway_pin!(unknown_exception_gateway_split, Split);
 gateway_pin!(unknown_exception_gateway_batch, Batch);
 gateway_pin!(unknown_exception_gateway_bracket, Bracket);
-gateway_pin!(unknown_exception_gateway_replace, Replace);
 gateway_pin!(unknown_exception_gateway_capacity, Capacity);
 gateway_pin!(unknown_exception_gateway_cancels, Cancels);
 gateway_pin!(unknown_exception_gateway_runtime, Runtime);

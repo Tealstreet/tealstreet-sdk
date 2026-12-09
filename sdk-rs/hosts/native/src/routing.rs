@@ -28,7 +28,7 @@ pub enum HttpRouteMode {
     How,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRoute {
     pub mode: HttpRouteMode,
@@ -40,6 +40,12 @@ pub struct HttpRoute {
     pub header_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_url: Option<String>,
+}
+
+impl std::fmt::Debug for HttpRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpRoute { .. }")
+    }
 }
 
 impl Default for HttpRoute {
@@ -82,7 +88,7 @@ impl HttpRoute {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +103,12 @@ pub struct WsRoute {
     pub ignored_messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_urls: Vec<String>,
+}
+
+impl std::fmt::Debug for WsRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WsRoute { .. }")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -133,7 +145,7 @@ fn is_get(request: &HttpRequest) -> bool {
 }
 
 /// Serializable output of TS resolution. This host has no venue routing table.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingPlan {
     pub http: HttpRoute,
@@ -164,6 +176,12 @@ pub struct RoutingPlan {
     /// Private sockets whose native URL has its own route (Bitget UTA).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_ws_routes: Vec<PublicWsRoute>,
+}
+
+impl std::fmt::Debug for RoutingPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoutingPlan { .. }")
+    }
 }
 
 pub(crate) struct RoutingState {
@@ -814,6 +832,11 @@ pub(crate) fn http_response(
 ) -> Result<(u16, String, Vec<u8>), String> {
     let response = message.data.ok_or("tunnel response missing data")?;
     if let Some(error) = response.error {
+        if serde_json::from_str::<String>(error.get()).ok().as_deref()
+            == Some("HTTP request error: The URL is not allowed")
+        {
+            return Err(safe_cex_engine::error::UNSUPPORTED_VENUE_ROUTE_FAILURE.into());
+        }
         return Err(format!(
             "tunnel request failed: {}",
             tunnel_error_text(&error)
@@ -875,6 +898,40 @@ pub(crate) fn report_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_exact_allowlist_refusal_is_terminal() {
+        for (error, terminal) in [
+            (
+                serde_json::json!("HTTP request error: The URL is not allowed"),
+                true,
+            ),
+            (serde_json::json!("The URL is not allowed"), false),
+            (
+                serde_json::json!("HTTP request error: The URL is not allowed: timeout"),
+                false,
+            ),
+            (
+                serde_json::json!({"message": "HTTP request error: The URL is not allowed"}),
+                false,
+            ),
+            (
+                serde_json::json!("HTTP request error: transport timeout"),
+                false,
+            ),
+        ] {
+            let message: TunnelMessage = serde_json::from_value(serde_json::json!({
+                "type": "rpc.http", "data": { "error": error }
+            }))
+            .unwrap();
+            let failure = http_response(message, None).unwrap_err();
+            assert_eq!(
+                failure == "HTTP transport request failed (cause: unsupported-venue-route)",
+                terminal,
+                "{failure}"
+            );
+        }
+    }
+
     #[test]
     fn a_tunnel_error_keeps_its_text() {
         let text = |json: &str| {

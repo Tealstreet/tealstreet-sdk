@@ -1523,6 +1523,265 @@
      "body": []
     }
    ]
+  },
+  "refused_margin_cancels_original": {
+   "note": "TEAL-246, 2026-12-03, same team account. A resting SOL buy at half the mark, modified to a size the account cannot margin: HL cancels the original, then refuses the new order.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "35.615",
+       "s": "0.5",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Alo"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 622726513869
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 622726513869,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "35.615",
+        "s": "100",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Alo"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Error placing new order during modify: Insufficient margin to place order."
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 622726513869
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "35.615",
+       "sz": "0.5",
+       "oid": 622726513869,
+       "timestamp": 1796270391181,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.5",
+       "tif": "Alo",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796270392046
+     }
+    },
+    "endpoint": "/info"
+   }
+  },
+  "min_value_uses_limit_price": {
+   "note": "TEAL-246, 2026-12-03, same team account, DOGE mark 0.057955. Two post-only sells of 139 above the mark, both worth $8.06 at the mark: $10.47 at its limit price rests, $9.60 is refused. A modify to $10.20 at its limit price is accepted. With refused_min_value_cancels_original (a buy worth $1.62 at its limit price and about $16 at the mark, refused), HL values an order at its limit price on both sides.",
+   "placeOver": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 12,
+       "b": false,
+       "p": "0.075342",
+       "s": "139",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Alo"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 622726496279
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "placeUnder": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 12,
+       "b": false,
+       "p": "0.069065",
+       "s": "139",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Alo"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Order must have minimum value of $10. asset=12"
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 622726496279,
+       "order": {
+        "a": 12,
+        "b": false,
+        "p": "0.073381",
+        "s": "139",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Alo"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 622726505988
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 622726496279
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "DOGE",
+       "side": "A",
+       "limitPx": "0.075342",
+       "sz": "139.0",
+       "oid": 622726496279,
+       "timestamp": 1796270388633,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "139.0",
+       "tif": "Alo",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796270390227
+     }
+    },
+    "endpoint": "/info"
+   }
   }
  }
 }

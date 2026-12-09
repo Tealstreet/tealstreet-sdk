@@ -15,11 +15,198 @@ pub(super) const NOW_EXECUTABLE: &str = "the market reached its new price before
 pub(super) const POST_ONLY_CROSSES: &str =
     "a post-only order can't move through the market; cancel it and place a new order";
 
+pub(super) const QUOTE_UNAVAILABLE: &str =
+    "a fresh opposing quote is unavailable; load the order book and try again";
+const QUOTE_MAX_AGE_MS: f64 = 5_000.;
+const QUOTE_MAX_FUTURE_SKEW_MS: f64 = 1_000.;
+
+pub(super) struct Quote {
+    symbol: String,
+    time: f64,
+    levels: [Option<crate::wire::Level>; 2],
+}
+
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
 }
 
+fn check_quote(
+    level: Option<&crate::wire::Level>,
+    time: f64,
+    now: f64,
+    order_side: OrderSide,
+    price: f64,
+) -> Result<(), &'static str> {
+    let level = level
+        .filter(|l| l.px.is_finite() && l.px > 0. && l.sz.is_finite() && l.sz > 0.)
+        .ok_or(QUOTE_UNAVAILABLE)?;
+    if !time.is_finite() || time - now > QUOTE_MAX_FUTURE_SKEW_MS || now - time > QUOTE_MAX_AGE_MS {
+        return Err(QUOTE_UNAVAILABLE);
+    }
+    let crosses = if order_side == OrderSide::Buy {
+        price >= level.px
+    } else {
+        price <= level.px
+    };
+    if crosses {
+        Err(POST_ONLY_CROSSES)
+    } else {
+        Ok(())
+    }
+}
+
 impl Hyperliquid {
+    /// Native modify cancels first even for GTC; compare the exact wire price before release.
+    pub(super) fn amend_quote_check(
+        &self,
+        cx: &Cx<'_, Pending>,
+        opts: &PlaceOrderOpts,
+    ) -> Result<(), &'static str> {
+        let market = cx.store.market(&opts.symbol).ok_or(QUOTE_UNAVAILABLE)?;
+        let price: f64 = price_wire(
+            opts.price.unwrap_or(0.),
+            market.precision.amount,
+            self.spot_market(cx, &opts.symbol),
+        )
+        .map_err(|_| QUOTE_UNAVAILABLE)?
+        .parse()
+        .map_err(|_| QUOTE_UNAVAILABLE)?;
+        self.modify_quote_check(&opts.symbol, opts.side, price, cx.protocol_now())
+    }
+
+    pub(crate) fn modify_quote_check(
+        &self,
+        symbol: &str,
+        order_side: OrderSide,
+        price: f64,
+        now: f64,
+    ) -> Result<(), &'static str> {
+        let side = if order_side == OrderSide::Buy { 1 } else { 0 };
+        let acquired = self
+            .trading
+            .active
+            .as_ref()
+            .and_then(|job| job.amend_quote.as_ref())
+            .filter(|quote| quote.symbol == symbol);
+        let Some(ladder) = self.books.get(symbol) else {
+            let quote = acquired.ok_or(QUOTE_UNAVAILABLE)?;
+            return check_quote(
+                quote.levels[side].as_ref(),
+                quote.time,
+                now,
+                order_side,
+                price,
+            );
+        };
+        let (time, level) = if self.spot {
+            // A coarser tier cannot freshen the finer tier providing the best quote.
+            let finest = ladder.spot_depth.iter().flatten().next();
+            let (time, level) = match (finest, acquired) {
+                (Some((time, _)), Some(quote)) if quote.time > *time => {
+                    (quote.time, quote.levels[side].as_ref())
+                }
+                (Some((time, depth)), _) => (*time, depth[side].first()),
+                (None, Some(quote)) => (quote.time, quote.levels[side].as_ref()),
+                _ => return Err(QUOTE_UNAVAILABLE),
+            };
+            for (newer, levels) in ladder
+                .spot_depth
+                .iter()
+                .flatten()
+                .filter(|(other, _)| *other >= time)
+            {
+                if *newer <= now + QUOTE_MAX_FUTURE_SKEW_MS && now - newer <= QUOTE_MAX_AGE_MS {
+                    check_quote(levels[side].first(), *newer, now, order_side, price)?;
+                }
+            }
+            (time, level)
+        } else {
+            let streamed = match &ladder.bbo {
+                Some((time, bbo)) if ladder.depth_time.is_none_or(|depth| *time >= depth) => {
+                    Some((*time, bbo[side].as_ref()))
+                }
+                _ => ladder.depth_time.map(|time| {
+                    (
+                        time,
+                        ladder.fast_depth.as_ref().unwrap_or(&ladder.depth)[side].first(),
+                    )
+                }),
+            };
+            match (streamed, acquired) {
+                (Some((time, _)), Some(quote)) if quote.time > time => {
+                    (quote.time, quote.levels[side].as_ref())
+                }
+                (Some(streamed), _) => streamed,
+                (None, Some(quote)) => (quote.time, quote.levels[side].as_ref()),
+                _ => return Err(QUOTE_UNAVAILABLE),
+            }
+        };
+        check_quote(level, time, now, order_side, price)
+    }
+
+    pub(super) fn read_missing_amend_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: AmendRead,
+    ) -> bool {
+        let Some(job) = self.trading.active.as_ref() else {
+            return false;
+        };
+        let Some(Step::Modify { opts, .. }) = job.steps.front() else {
+            return false;
+        };
+        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
+            return false;
+        }
+        let symbol = opts.symbol.clone();
+        self.trading.active.as_mut().unwrap().amend_quote_read = true;
+        self.trading.amend_wait = Some((cx.set_timer(amend.deadline - cx.now), amend));
+        self.read_amend_quote(cx, id, amend, &symbol);
+        true
+    }
+
+    pub(crate) fn amend_quote_answered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: AmendRead,
+        symbol: &str,
+        raw: Option<&str>,
+    ) {
+        if !self.amend_read_pending(cx, id, amend) {
+            return;
+        }
+        let quote = raw
+            .and_then(|raw| serde_json::from_str::<crate::wire::Depth>(raw).ok())
+            .filter(|depth| {
+                self.coin(cx, symbol) == Some(depth.coin.as_ref())
+                    && !depth.fast
+                    && crate::valid_perp_depth(depth)
+            })
+            .map(|depth| Quote {
+                symbol: symbol.to_owned(),
+                time: depth.time,
+                levels: depth.levels.map(|levels| levels.into_iter().next()),
+            });
+        self.trading.active.as_mut().unwrap().amend_quote = quote;
+        let job = self.trading.active.as_ref().unwrap();
+        let detail = match job.steps.front() {
+            Some(Step::Modify { opts, .. }) if job.amend_quote.is_some() => {
+                self.amend_quote_check(cx, opts).err()
+            }
+            _ => Some(QUOTE_UNAVAILABLE),
+        };
+        if let Some((timer, _)) = self.trading.amend_wait.take() {
+            cx.clear_timer(timer);
+        }
+        if let Some(detail) = detail {
+            self.finish_trade(cx, Err(not_sent(unchanged(symbol, detail))));
+        } else {
+            self.release_trade_builder(cx);
+        }
+    }
+
     pub(super) fn modify_reply(
         &mut self,
         cx: &mut Cx<'_, Pending>,

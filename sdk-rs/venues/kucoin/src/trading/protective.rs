@@ -5,9 +5,9 @@ use safe_cex_engine::classify::{
 };
 use safe_cex_engine::credential_selection::{CredentialRole, Selection};
 use safe_cex_engine::request_context::{
-    Context, Error, HttpOwnerRetirement, HttpRelease, Operation, Plan, Preflight, PreflightPolicy,
-    PreflightPurpose, ReconciliationData,
-    plan::{CallAuth, SerialCall, SerialPolicy, Slot},
+    Context, Error, HttpOwnerRetirement, HttpRelease, Operation, Plan, Policy, Preflight,
+    PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy,
+    plan::{CallAuth, CallTerms, RetryWindow, SerialCall, SerialPolicy, Slot},
 };
 use safe_cex_engine::signing::Identity;
 
@@ -81,6 +81,8 @@ enum At {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    metadata_refusals: Vec<(Preflight, VenueError)>,
     runs: HashMap<CommandId, Run>,
     references: HashMap<String, [Option<(f64, f64)>; 3]>,
 }
@@ -101,6 +103,18 @@ struct Run {
     stop: Option<Box<StopProtect>>,
     cancelled: bool,
     restore_taken: bool,
+    request_id: safe_cex_engine::RequestId,
+    response_status: Option<u16>,
+    /// The in-flight band read, then whether the band admitted the replacement.
+    band: Option<Context>,
+    band_checked: bool,
+}
+/// KuCoin's live limit-price band, read before a guarded limit amend's plan (TEAL-242).
+pub struct BandRead {
+    command: CommandId,
+    preflight: Preflight,
+    context: Context,
+    band: Band,
 }
 pub struct Request {
     command: CommandId,
@@ -333,10 +347,48 @@ impl Kucoin {
                 stop: None,
                 cancelled: false,
                 restore_taken: false,
+                request_id: safe_cex_engine::RequestId(0),
+                response_status: None,
+                band: None,
+                band_checked: false,
             },
         );
         if !self.account_metadata_ready(cx, &symbol) {
             self.account_metadata(cx, &symbol);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn protective_metadata_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+        error: &VenueError,
+    ) {
+        let commands: Vec<_> = self
+            .trading
+            .protective
+            .runs
+            .iter()
+            .filter(|(_, run)| {
+                run.plan.is_none() && symbol.is_none_or(|symbol| run.original.symbol == symbol)
+            })
+            .map(|(command, _)| *command)
+            .collect();
+        for command in commands {
+            let run = self.trading.protective.runs.remove(&command).unwrap();
+            if let Some(timer) = run.timer {
+                cx.clear_timer(timer);
+            }
+            self.trading
+                .protective
+                .metadata_refusals
+                .push((run.preflight, error.clone()));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn finish_protective_metadata_refusals(&mut self, cx: &mut Cx<'_, Pending>) {
+        for (preflight, error) in std::mem::take(&mut self.trading.protective.metadata_refusals) {
+            let _ = cx.fail_preflight(&preflight, error);
         }
     }
     pub(crate) fn protective_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
@@ -380,6 +432,7 @@ impl Kucoin {
         };
         let mut run = self.trading.protective.runs.remove(&command).unwrap();
         let result = (|| {
+            run.guards.clear();
             if run
                 .related
                 .iter()
@@ -444,6 +497,7 @@ impl Kucoin {
                 .and_then(|e| e.filled_in_placement_units)
                 .unwrap_or(parent.filled / crate::account::contract_size(cx.store, &parent.symbol));
             let step = cancel(&parent.id, &api_symbol(cx.store, &parent.symbol));
+            let band = Band::of(cx, &opts);
             run.replacement = Some(Replacement {
                 amended: (run.original.side, run.original.kind),
                 id: parent.id,
@@ -454,15 +508,19 @@ impl Kucoin {
                 read_retries: 0,
             });
             run.stop = Some(stop);
-            Ok(step)
+            Ok((step, band))
         })();
-        let step = match result {
+        let (step, band) = match result {
             Ok(step) => step,
             Err(error) => {
                 let _ = cx.fail_preflight(preflight, not_sent(error));
                 return;
             }
         };
+        if let Some(band) = band.filter(|_| !run.band_checked) {
+            self.protective_band_start(cx, command, run, preflight, band);
+            return;
+        }
         let (plan, slot) = match cx.admit_serial_plan(
             preflight,
             WRITE,
@@ -482,6 +540,118 @@ impl Kucoin {
         run.plan = Some(plan.clone());
         self.trading.protective.runs.insert(command, run);
         self.protective_issue(cx, command, plan, slot, At::Cancel, step);
+    }
+    fn protective_band_start(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        mut run: Run,
+        preflight: &Preflight,
+        band: Band,
+    ) {
+        let context = match cx.preflight_public_read_context(
+            preflight,
+            Policy {
+                operation: Operation::Read,
+                credential: None,
+                timeout_ms: READ.timeout_ms,
+                pacing: None,
+                retry: RetryPolicy::Never,
+            },
+            CallTerms {
+                wait_ms: 0,
+                timeout_ms: READ.timeout_ms,
+                attempts: 1,
+                retry_window: RetryWindow::FreshAttempt,
+            },
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = cx.fail_preflight(preflight, error.venue_error().outcome(Outcome::NotSent));
+                return;
+            }
+        };
+        let path = band.path();
+        let unreadable = band.unreadable();
+        run.band = Some(context.clone());
+        self.trading.protective.runs.insert(command, run);
+        let read = BandRead {
+            command,
+            preflight: preflight.clone(),
+            context: context.clone(),
+            band,
+        };
+        if cx
+            .request_managed(
+                context,
+                None,
+                Method::Get,
+                format!("{}{}", crate::REST, crate::encoded_path(&path)),
+                None,
+                Pending::Band(read),
+            )
+            .is_err()
+        {
+            self.trading.protective.runs.remove(&command);
+            let _ = cx.fail_preflight(preflight, not_sent(unreadable));
+        }
+    }
+    /// The run still waiting on exactly this band read.
+    fn band_run(&mut self, read: &BandRead) -> Option<Run> {
+        let runs = &mut self.trading.protective.runs;
+        runs.get(&read.command)
+            .filter(|run| {
+                run.preflight.owner() == read.preflight.owner()
+                    && run.band.as_ref() == Some(&read.context)
+            })
+            .is_some()
+            .then(|| runs.remove(&read.command).unwrap())
+    }
+    pub(crate) fn protective_band_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: BandRead,
+        status: u16,
+        body: &str,
+    ) {
+        if cx
+            .validate_preflight_delivery(&read.preflight, &read.context)
+            .is_err()
+        {
+            return;
+        }
+        let Some(mut run) = self.band_run(&read) else {
+            return;
+        };
+        if let Err(message) = read.band.check(status, body) {
+            let _ = cx.fail_preflight(&read.preflight, not_sent(message));
+            return;
+        }
+        if let Err(error) = cx.finish_preflight_call(&read.preflight, &read.context) {
+            let _ = cx.fail_preflight(&read.preflight, error.venue_error());
+            return;
+        }
+        run.band = None;
+        run.band_checked = true;
+        self.trading.protective.runs.insert(read.command, run);
+        self.protective_ready(cx, &read.preflight);
+    }
+    pub(crate) fn protective_band_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: BandRead,
+        error: VenueError,
+    ) {
+        if self.band_run(&read).is_some() {
+            let error = if error.kind == Some(ErrorKind::RateLimited)
+                && error.outcome == Some(Outcome::NotSent)
+            {
+                error
+            } else {
+                not_sent(read.band.unreadable())
+            };
+            let _ = cx.fail_preflight(&read.preflight, error);
+        }
     }
     pub(crate) fn protective_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {
         let Some(command) = self.trading.protective.runs.iter().find_map(|(id, run)| {
@@ -571,7 +741,8 @@ impl Kucoin {
         if let Some(receipt) = &pending.step.receipt {
             cx.command_progress(pending.command, vec![receipt.clone()]);
         }
-        if let Err((Pending::Protective(pending), error)) = cx.request_signed_managed(
+        let command = pending.command;
+        match cx.request_signed_managed(
             pending.context.clone(),
             None,
             pending.step.method,
@@ -580,7 +751,17 @@ impl Kucoin {
             Box::new(recipe),
             Pending::Protective(pending),
         ) {
-            self.protective_failed(cx, pending, error.venue_error());
+            Ok(request) => {
+                if let Some(run) = self.trading.protective.runs.get_mut(&command) {
+                    run.request_id = request;
+                    run.response_status = None;
+                }
+            }
+            Err((Pending::Protective(pending), error)) => {
+                self.protective_failed(cx, pending, error.venue_error());
+            }
+            // As before this hook: any other returned Pending is not this run's.
+            Err(_) => {}
         }
     }
     pub(crate) fn protective_veto(
@@ -706,12 +887,13 @@ impl Kucoin {
         {
             return;
         }
-        let run = self
+        let mut run = self
             .trading
             .protective
             .runs
             .remove(&pending.command)
             .unwrap();
+        run.response_status = None;
         if pending.at == At::Proof {
             self.protective_proof_error(cx, &pending, run, error.message);
             return;
@@ -747,7 +929,11 @@ impl Kucoin {
             self.protective_next(cx, pending, run, At::Proof, step, 100);
         } else {
             let _ = cx.inherit_plan_uncertainty(&pending.plan);
-            let _ = cx.fail_plan(&pending.plan, unknown(format!("KuCoin cancel was sent but could not be confirmed: {message}. Check Open Orders")));
+            let error = unknown(format!(
+                "KuCoin cancel was sent but could not be confirmed: {message}. Check Open Orders"
+            ));
+            native_unknown(cx, pending.command, &run, &error);
+            let _ = cx.fail_plan(&pending.plan, error);
         }
     }
     fn protective_next(
@@ -787,6 +973,7 @@ impl Kucoin {
         let Some(mut run) = self.trading.protective.runs.remove(&pending.command) else {
             return;
         };
+        run.response_status = Some(status);
         let envelope = serde_json::from_str::<Envelope<'_>>(body).ok();
         let success =
             (200..300).contains(&status) && envelope.as_ref().is_some_and(|e| e.code == "200000");
@@ -963,6 +1150,9 @@ impl Kucoin {
             } else {
                 error
             };
+            if error.outcome == Some(Outcome::Unknown) {
+                native_unknown(cx, pending.command, &run, &error);
+            }
             let _ = cx.fail_plan(&pending.plan, error);
         }
     }
@@ -1044,7 +1234,9 @@ impl Kucoin {
         if !cancelled && !fully_filled {
             if replacement.polls >= 30 {
                 let _ = cx.inherit_plan_uncertainty(&pending.plan);
-                let _ = cx.fail_plan(&pending.plan, unknown(words(&run, At::Proof)));
+                let error = unknown(words(&run, At::Proof));
+                native_unknown(cx, pending.command, &run, &error);
+                let _ = cx.fail_plan(&pending.plan, error);
                 return;
             }
             replacement.polls += 1;
@@ -1070,4 +1262,12 @@ impl Kucoin {
             .expect("the validated replacement was captured before cancellation");
         self.protective_next(cx, &pending, run, At::Place, step, 20);
     }
+}
+
+fn native_unknown(cx: &mut Cx<'_, Pending>, command: CommandId, run: &Run, error: &VenueError) {
+    crate::unknown_outcome::NativeSource {
+        request_id: run.request_id,
+        status: run.response_status,
+    }
+    .emit(cx, command, error, std::iter::empty());
 }

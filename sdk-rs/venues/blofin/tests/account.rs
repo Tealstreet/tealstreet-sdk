@@ -2976,3 +2976,32 @@ fn a_quick_cancel_of_an_ordinary_order_stays_quiet() {
     h.ws(&ordinary("canceled"));
     assert_quiet_cancel(&mut h, "611");
 }
+
+#[test]
+fn authoritative_position_size_must_be_readable_before_certifying_flat() {
+    for size in [Some("bad"), None, Some("0")] {
+        let mut h = Harness::new();
+        h.modes();
+        let row = match size {
+            Some(size) => {
+                POSITION.replace("\"positions\":\"4\"", &format!("\"positions\":\"{size}\""))
+            }
+            None => POSITION.replace("\"positions\":\"4\",", ""),
+        };
+        h.reply(
+            "account/positions",
+            &format!(r#"{{"code":"0","data":[{row}]}}"#),
+        );
+        if h.pending
+            .iter()
+            .any(|request| request.url.contains("balances"))
+        {
+            h.reply("balances", r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#);
+        }
+        assert_eq!(
+            h.e.store().positions_complete(),
+            size == Some("0"),
+            "{size:?}"
+        );
+    }
+}

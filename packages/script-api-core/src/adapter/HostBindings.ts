@@ -6,6 +6,7 @@ import type {
   Order,
   OrderBook,
   PlaceOrderOpts,
+  Position,
   PositionSide,
   Ticker,
   Timeframe,
@@ -14,7 +15,7 @@ import type {
 import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
-import type { HistoricalPosition, PrintKind, RunCommandResult } from '../api/CoreApi.types';
+import type { ClosePositionResult, HistoricalPosition, PrintKind, RunCommandResult } from '../api/CoreApi.types';
 import type { MaybePromise } from './AdapterContext';
 
 /**
@@ -96,6 +97,7 @@ export interface HostWriteEvent {
 
 export interface HostBindings {
   // ── Where the host keeps things ────────────────────────────────────────
+  /** Stable identity for this account's connection; replacement returns a new object. */
   getExchange(account: string): HostExchange | undefined;
   getStore(account: string): StoreData | undefined;
   /** Host-owned optimistic ids and wake/account lifetime checks, after shared rounding. */
@@ -170,6 +172,15 @@ export interface HostBindings {
    * That is a real position in the venn diagram, not a gap.
    */
   readonly writesRefusedReason?: string;
+
+  /** Host close policy, once per batch. Execute supplied candidates sequentially,
+   *  at most once; propagate failures without retrying unknown outcomes.
+   *  Custom hotkey scripts omit this binding. */
+  runPositionCloses?(
+    account: string,
+    positions: readonly Position[],
+    execute: (position: Position) => Promise<readonly string[]>,
+  ): Promise<ClosePositionResult>;
 
   // ── Side channels ──────────────────────────────────────────────────────
   print?(text: string, kind: PrintKind): MaybePromise<void>;

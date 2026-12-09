@@ -427,6 +427,7 @@ fn original_timeout_callback_revokes_a_held_binding_even_if_the_wall_clock_rolle
 #[test]
 fn expiring_an_amend_read_cannot_leave_its_wait_or_old_timer_on_the_next_owner() {
     let (mut e, socket) = ready("disabled");
+    subscribe_amend_quote(&mut e, socket, 1500.);
     message(
         &mut e,
         socket,
@@ -514,6 +515,7 @@ fn expiring_an_amend_read_cannot_leave_its_wait_or_old_timer_on_the_next_owner()
 fn amend_read_receipts_use_the_shorter_caller_bound_before_any_timer_delivery() {
     for (delay, allowed) in [(9., true), (10., false), (11., false)] {
         let (mut e, socket) = ready("disabled");
+        subscribe_amend_quote(&mut e, socket, 1500.);
         message(
             &mut e,
             socket,
@@ -546,7 +548,7 @@ fn amend_read_receipts_use_the_shorter_caller_bound_before_any_timer_delivery() 
                 .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == NOW + 5000.))
         );
         e.handle(NOW + delay, Event::HttpResponse { request:read.id, response:safe_cex_engine::Response {
-            status:200, headers:"", body:r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1"},"status":"open"}}"#,
+            status:200, headers:"", body:r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","children":[]},"status":"open"}}"#,
         }});
         let actions = prepared_now(&mut e);
         assert_eq!(!writes(&actions).is_empty(), allowed, "receipt at {delay}");

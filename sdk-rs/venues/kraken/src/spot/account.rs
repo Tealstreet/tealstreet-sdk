@@ -33,7 +33,7 @@ pub enum Kind {
     Trade(super::trading::Step),
 }
 impl Kind {
-    fn is_trade(&self) -> bool {
+    pub(super) fn is_trade(&self) -> bool {
         matches!(self, Self::Trade(_))
     }
 }
@@ -44,6 +44,7 @@ pub struct Request {
     pub params: Vec<(&'static str, String)>,
     pub retries: u8,
     pub signature_retries: u8,
+    pub route_generation: u64,
 }
 #[derive(Default)]
 pub struct Account {
@@ -230,7 +231,7 @@ pub(super) fn form(params: &[(&str, String)]) -> String {
         .join_with("&")
 }
 impl KrakenSpot {
-    fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
+    pub(super) fn current_token(&self, cx: &Cx<'_, Pending>, kind: &Kind) -> bool {
         match kind {
             Kind::Token { epoch } => {
                 cx.socket_epoch(epoch.feed()) == Some(*epoch)
@@ -240,8 +241,34 @@ impl KrakenSpot {
             _ => true,
         }
     }
+    pub(super) fn current_private_read(&self, request: &Request) -> bool {
+        request.kind.is_trade() || request.route_generation == self.private_route_generation
+    }
+    pub(super) fn resume_private_poll(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.poll = Some(cx.set_poll_timer(10_000.));
+    }
+    pub(super) fn stop_private_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.private_route_generation += 1;
+        for timer in [
+            self.account.poll.take(),
+            self.account.orders_throttle.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        for (timer, _) in self.account.retries.drain(..) {
+            cx.clear_timer(timer);
+        }
+        self.account.balance_flight.clear();
+        self.account.orders_flight = false;
+    }
     pub(super) fn send_private(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
-        if !self.current_token(cx, &request.kind) {
+        if self.private_route_unsupported && !request.kind.is_trade() {
+            return;
+        }
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let signed = (|| {
@@ -283,15 +310,22 @@ impl KrakenSpot {
                 }
             }
             Err(e) => {
+                let mut error = super::trading::not_sent(e);
                 if !self.options.public_data_only && self.signer.is_none() {
-                    self.reject_auth(cx, &e);
+                    error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
+                    self.reject_auth(cx, error.clone());
                 }
-                self.private_failed(cx, request, super::trading::not_sent(e));
+                self.private_failed(cx, request, error);
             }
         }
     }
-    pub(super) fn reject_auth(&self, cx: &mut Cx<'_, Pending>, error: &str) {
-        cx.notice(Level::Error, code::AUTH_REJECTED, error);
+    pub(super) fn reject_auth(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        let error = error.into();
+        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
         cx.deactivate();
     }
     pub(super) fn request_private(
@@ -309,6 +343,7 @@ impl KrakenSpot {
                 params,
                 retries: 0,
                 signature_retries: 0,
+                route_generation: self.private_route_generation,
             },
         );
     }
@@ -354,11 +389,13 @@ impl KrakenSpot {
             })
             .collect();
         cx.store.set_positions(vec![]);
+        // Reached only for a private spot account, which holds no positions.
+        cx.store.reconcile_positions(true);
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
     }
     pub(super) fn balance_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.account.balance_flight.is_empty() {
+        if self.private_route_unsupported || !self.account.balance_flight.is_empty() {
             return;
         }
         self.account.balance_revision += 1;
@@ -382,7 +419,7 @@ impl KrakenSpot {
         self.orders_read(cx);
     }
     fn orders_read(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.orders_flight {
+        if self.private_route_unsupported || self.account.orders_flight {
             return;
         }
         self.account.orders_flight = true;
@@ -698,7 +735,7 @@ impl KrakenSpot {
         request: Request,
         response: Response<'_>,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         if let Kind::Trade(_) = &request.kind {
@@ -707,7 +744,7 @@ impl KrakenSpot {
         let text = match result(response) {
             Ok(t) => t,
             Err(e) => {
-                let error =
+                let mut error =
                     super::trading::write_failure(response.status, response.body, e.clone());
                 // An ambiguous write response cannot prove a signature refusal.
                 // Reads retain their bounded signature retry policy.
@@ -716,6 +753,29 @@ impl KrakenSpot {
                     && response.status < 500
                     && (response.status != 429 || !is_trade)
                     && (!is_trade || error.outcome == Some(safe_cex_engine::Outcome::Rejected));
+                if !is_trade && definitive {
+                    if e.contains("EAPI:Invalid key")
+                        || e.contains("EAPI:Invalid signature")
+                        || e.contains("EAPI:Invalid nonce")
+                    {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthInvalid);
+                    } else if e.contains("EGeneral:Permission denied") {
+                        error = error.kind(safe_cex_engine::ErrorKind::AuthPermission);
+                    }
+                }
+                if !is_trade && error.kind == Some(safe_cex_engine::ErrorKind::AuthPermission) {
+                    let permission = match &request.kind {
+                        Kind::Balance { .. } => "Funds permissions - Query",
+                        Kind::Orders { .. } => "Orders and trades - Query open orders & trades",
+                        Kind::Token { .. } => "WebSocket interface - On",
+                        Kind::Trade(_) => unreachable!("read permission guidance"),
+                    };
+                    let path = request.path;
+                    error.message = format!(
+                        "{}; {path} requires Kraken API permission: {permission}",
+                        error.message
+                    );
+                }
                 let signature_refused = definitive
                     && if is_trade {
                         error.venue_code.as_deref() == Some("EAPI:Invalid signature")
@@ -725,6 +785,13 @@ impl KrakenSpot {
                 if signature_refused && request.signature_retries < 1 {
                     let mut r = request;
                     r.signature_retries += 1;
+                    // The retry is a new send: compare against the row as resent.
+                    if let Kind::Trade(super::trading::Step::Amend { id, observed, .. }) =
+                        &mut r.kind
+                        && let Some(row) = cx.store.order(id)
+                    {
+                        *observed = (row.price, row.amount);
+                    }
                     self.send_private(cx, r);
                     return;
                 }
@@ -735,11 +802,13 @@ impl KrakenSpot {
                         || (e.contains("EGeneral:Permission denied") && !is_trade)
                         || (signature_refused && request.signature_retries == 1));
                 if credential_refused {
-                    self.reject_auth(cx, &e);
-                    cx.startup_read_refused(
-                        &safe_cex_engine::VenueError::new(e.clone())
-                            .kind(safe_cex_engine::ErrorKind::AuthInvalid),
-                    );
+                    let auth_error = if is_trade {
+                        error.clone().kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                    } else {
+                        error.clone()
+                    };
+                    self.reject_auth(cx, auth_error.clone());
+                    cx.startup_read_refused(&auth_error);
                 }
                 // A documented code in a 200 proves nothing rested; other refusals still read.
                 if response.status < 300
@@ -844,11 +913,10 @@ impl KrakenSpot {
         request: Request,
         error: safe_cex_engine::VenueError,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
         let Kind::Trade(_) = request.kind else {
-            let error = error.message.as_str();
             match request.kind {
                 Kind::Balance { revision } => {
                     self.account.balance_flight.remove(&revision);
@@ -867,7 +935,7 @@ impl KrakenSpot {
                 }
                 Kind::Trade(_) => unreachable!("trade failures return below"),
             }
-            cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+            cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
             return;
         };
         cx.notice(Level::Warn, code::ORDER_REJECTED, &error.message);
@@ -879,7 +947,10 @@ impl KrakenSpot {
         mut request: Request,
         error: &str,
     ) {
-        if !self.current_token(cx, &request.kind) {
+        if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
+            return;
+        }
+        if self.private_route_unsupported && !request.kind.is_trade() {
             return;
         }
         if !matches!(request.kind, Kind::Trade(_)) && request.retries < 3 {
@@ -1222,6 +1293,38 @@ impl KrakenSpot {
             self.account.orders_throttle = Some(cx.set_timer(1_000.));
         }
         true
+    }
+    /// A proven amend moves its stored row at once: with the private socket down no
+    /// frame follows, and the next census is up to 10 s away (TEAL-219). A row that
+    /// no longer reads as planned was changed by a newer frame and keeps it.
+    pub(super) fn apply_proven_amend(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        observed: (f64, f64),
+        (price, amount): (Option<f64>, Option<f64>),
+    ) {
+        let Some(row) = cx.store.order(id) else {
+            return;
+        };
+        let (price, amount) = (price.unwrap_or(row.price), amount.unwrap_or(row.amount));
+        if row.status != OrderStatus::Open
+            || self.account.terminal.contains(id)
+            // Exact: Kraken's decimals are copied, never computed, so a hair is a change.
+            || row.price != observed.0
+            || row.amount != observed.1
+            // Kraken cancels the remainder of a size cut to the filled part or below.
+            || amount <= row.filled
+        {
+            return;
+        }
+        let now = cx.now;
+        cx.store.update_order(id, |o| {
+            o.price = price;
+            o.amount = amount;
+            o.remaining = (amount - o.filled).max(0.);
+            o.last_update = now;
+        });
     }
     /// Logs a skipped execution row once per order and records its id in `orders`.
     fn execution_rejected(

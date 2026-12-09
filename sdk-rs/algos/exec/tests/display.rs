@@ -62,9 +62,40 @@ fn orders_and_positions_keep_scope_status_and_side_filters() {
     assert!(!out.contains("LONG"));
     assert!(p.calls.is_empty());
 }
+
+#[test]
+fn an_empty_population_is_unknown_until_complete() {
+    let mut p = port();
+    p.store["positions"] = json!([]);
+    run(&mut p, "ps --all");
+    assert!(logs(&p).contains("Positions are incomplete"));
+    p.events.clear();
+    run(&mut p, "position BTCUSDT");
+    assert!(logs(&p).contains("Positions are incomplete"));
+    p.events.clear();
+    run(&mut p, "margin");
+    let out = logs(&p);
+    for label in ["Position Size", "Account Lev", "Margin Ratio"] {
+        assert!(
+            out.lines()
+                .find(|l| l.contains(label))
+                .unwrap()
+                .contains('—'),
+            "{out}"
+        );
+    }
+    p.events.clear();
+    p.store["loaded"] = json!({"positionsComplete": true});
+    run(&mut p, "ps --all");
+    assert!(logs(&p).contains("No open positions"));
+    p.events.clear();
+    run(&mut p, "position BTCUSDT");
+    assert!(logs(&p).contains("No open position for BTCUSDT"));
+}
 #[test]
 fn margin_ports_the_no_double_currency_oracles() {
     let mut p = port();
+    p.store["loaded"] = json!({"positionsComplete": true});
     run(&mut p, "bal");
     let out = logs(&p);
     assert!(!out.contains("$$"));

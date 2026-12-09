@@ -222,9 +222,10 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
   );
   ws(1000, PRIVATE, event(1002, { q: '0.003', p: '91' }));
   command(1400, 'amendOrder', { id: '1002', price: 92 });
-  // Rust amends a V3 limit in place with PUT /fapi/v3/order (Sentry TEALSTREET-NEXT-ENF);
-  // the legacy TS reference cancels and replaces. Each sees its own writes and frames.
-  const ts = v3 ? { impl: 'ts' } : {};
+  // Rust amends a V3 limit in place with PUT /fapi/v3/order (Sentry TEALSTREET-NEXT-ENF) and
+  // refuses a V1 limit amend before any write, since Aster retired the V1 order routes
+  // (TEAL-245); the legacy TS reference cancels and replaces. Each sees its own writes and frames.
+  const ts = { impl: 'ts' };
   http(
     'DELETE',
     'order',
@@ -240,6 +241,7 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
     ts,
   );
   const rust = { impl: 'rust' };
+  const rustPrice = v3 ? '92' : '91';
   if (v3)
     http(
       'PUT',
@@ -248,12 +250,17 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
       order(1002, { origQty: '0.003', price: '92' }),
       rust,
     );
+  // A refused V1 amend has no frames; its waits keep both replays on the same checkpoints.
+  const amended = (t) =>
+    v3
+      ? ws(t, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust)
+      : records.push({ t, type: 'wait', ...rust });
   ws(1800, PRIVATE, event(1002, { q: '0.003', p: '91', X: 'CANCELED', x: 'CANCELED' }), ts);
-  if (v3) ws(1800, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust);
+  amended(1800);
   ws(2200, PRIVATE, event(1003, { q: '0.003', p: '92' }), ts);
-  if (v3) ws(2200, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust);
+  amended(2200);
   command(2600, 'cancelOrders', { ids: ['1003'] }, ts);
-  if (v3) command(2600, 'cancelOrders', { ids: ['1002'] }, rust);
+  command(2600, 'cancelOrders', { ids: ['1002'] }, rust);
   http(
     'DELETE',
     'order',
@@ -261,16 +268,15 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
     order(1003, { origQty: '0.003', price: '92', status: 'CANCELED' }),
     ts,
   );
-  if (v3)
-    http(
-      'DELETE',
-      'order',
-      'symbol=BTCUSDT&orderId=1002',
-      order(1002, { origQty: '0.003', price: '92', status: 'CANCELED' }),
-      rust,
-    );
+  http(
+    'DELETE',
+    'order',
+    'symbol=BTCUSDT&orderId=1002',
+    order(1002, { origQty: '0.003', price: rustPrice, status: 'CANCELED' }),
+    rust,
+  );
   ws(3000, PRIVATE, event(1003, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }), ts);
-  if (v3) ws(3000, PRIVATE, event(1002, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }), rust);
+  ws(3000, PRIVATE, event(1002, { q: '0.003', p: rustPrice, X: 'CANCELED', x: 'CANCELED' }), rust);
   const fills = [
     {
       symbol: 'BTCUSDT',

@@ -80,8 +80,22 @@ Only actual uncertainty in the aggregate or native journal halts the action.
 One whole-plan admission gate exists (AGT-286, Sam): a new start whose smallest
 slice (the worst draw randomness allows, floored to the step as `whole_steps` sends
 it, as the web preflight checks) is below the
-larger of the amount step and `limits.amount.min` is refused with `TWAP <symbol>
+larger of the amount step and the venue's minimum is refused with `TWAP <symbol>
 rejected: a slice is below the market minimum; use fewer slices or a larger size`.
+The step and minimum are the venue's own for the slice kind
+(`AlgoStore::order_minimums`), in order units. OKX and BloFin keep
+`limits.amount.min` as `minSz * ctVal` in base, and MEXC scales its step to base,
+while slices count contracts, so the raw values refused valid plans there. Market
+slices take the market minimum (Binance's MARKET_LOT_SIZE), so a plan the engine
+would refuse slice by slice is refused at start. Slices are floored to that step
+too: MEXC slices are whole contracts, and Polymarket slices are floored to 0.01
+shares (`10^-precision.amount`) where they used to be floored, and gated, to
+multiples of 2 shares (the decimal count `precision.amount` read as a step).
+A limit plan can still send a market order (no ticker, or a timeout/fail
+`SliceAction::Market` remainder); on Binance one between LOT_SIZE and
+MARKET_LOT_SIZE is refused by the engine and recorded as a definite refusal.
+PARITY-EXCEPTION: legacy TS `TwapInstance` has no start gate, and a caller
+preflight that compares slices with raw `limits.amount.min` disagrees on these markets.
 The text is static and the step and minimum share one `amount_rules` market read
 because every venue's wasm carries this code; the web preflight names the numbers.
 A 1000-slice plan of sub-step slices used to start and refuse, and toast, every

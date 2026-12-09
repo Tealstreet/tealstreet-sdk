@@ -860,7 +860,7 @@ impl Grvt {
             })();
             match result {
                 Ok(data) => cx.done(r.history.command(), data),
-                Err(error) => cx.fail(r.history.command(), error),
+                Err(error) => Self::command_failed(cx, r.history.command(), error),
             };
             return;
         }
@@ -951,12 +951,13 @@ impl Grvt {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
+        let error = error.into();
         if request.kind == Kind::Lookup {
-            cx.fail(request.history.command(), error.to_owned());
+            Self::command_failed(cx, request.history.command(), error);
         } else {
-            request.history.reject(cx, VenueError::new(error));
+            request.history.reject(cx, error);
         }
     }
     pub(crate) fn history_failed(

@@ -291,7 +291,8 @@ export function consumerFrame(
           (Number(data.loaded?.orders ?? false) << 1) |
           (Number(data.loaded?.markets ?? false) << 2) |
           (Number(data.loaded?.tickers ?? false) << 3) |
-          (Number(data.loaded?.positions ?? false) << 4),
+          (Number(data.loaded?.positions ?? false) << 4) |
+          (Number(data.loaded?.positionsComplete ?? false) << 5),
         Number(data.options?.isHedged) | (data.latency != null ? 2 : 0),
       ],
       [[data.latency ?? 0]],

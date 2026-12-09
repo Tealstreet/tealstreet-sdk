@@ -383,9 +383,9 @@ fn legacy_rounds_without_rechecking_wire_quantity_bounds() -> Result {
 }
 
 // Legacy TS: packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts:906-923,1121-1135.
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: backpack | native maxPrice gate (placement, trigger, attached price and amendment)
+// KNOWN-ISSUE: native maxPrice gates remain absent for placement, trigger and attached prices.
 #[test]
-fn legacy_does_not_gate_price_caps_before_placement_or_cancel() -> Result {
+fn placement_keeps_legacy_price_caps_but_amend_refuses_before_cancel() -> Result {
     let markets = r#"[{"symbol":"SOL_USDC_PERP","marketType":"PERP","quantityIncrement":"0.01","priceIncrement":"0.01","maxQuantity":"1000","filters":{"price":{"maxPrice":"1000"}}}]"#;
     let (mut engine, _, _) = ready_catalogue(markets, "[]");
     let mut transport = vec![];
@@ -403,7 +403,7 @@ fn legacy_does_not_gate_price_caps_before_placement_or_cancel() -> Result {
         ],
     );
     let (mut engine, _, _) = ready_catalogue(markets, &format!("[{ORDER}]"));
-    let mut transport = vec![];
+    // PARITY-EXCEPTION (TEAL-239): an over-cap amend must keep its resting order.
     engine.handle(
         2000.,
         Event::Command(Command::AmendOrder {
@@ -413,30 +413,20 @@ fn legacy_does_not_gate_price_caps_before_placement_or_cancel() -> Result {
             amount: None,
         }),
     );
-    let cancel = packet(&mut engine, &mut transport)?;
-    assert_eq!(cancel.method, Method::Delete);
-    reply(
-        &mut engine,
-        &cancel,
-        200,
-        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
-    );
-    let replacement = packet(&mut engine, &mut transport)?;
-    let row: Value =
-        serde_json::from_str(replacement.body.as_deref().ok_or("missing replacement")?)?;
-    assert_eq!(row["price"], "1000.01");
-    sequence(
-        &transport,
-        &[
-            (Method::Delete, "/api/v1/order"),
-            (Method::Post, "/api/v1/order"),
-        ],
+    let out = actions(&mut engine);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    let error = failure(&out)?;
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.message.contains("was not changed"));
+    assert_eq!(
+        engine.store().order("123").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Open
     );
     Ok(())
 }
 
 // Legacy TS: packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts:906-923,991-1025,1031-1044.
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: backpack | native maxPrice gate (placement, trigger, attached price and amendment)
+// KNOWN-ISSUE: native maxPrice gates remain absent for placement, trigger and attached prices.
 #[test]
 fn legacy_trigger_and_attached_prices_are_sent_past_catalogue_cap() -> Result {
     let markets = r#"[{"symbol":"SOL_USDC_PERP","marketType":"PERP","quantityIncrement":"0.01","priceIncrement":"0.01","maxQuantity":"1000","filters":{"price":{"maxPrice":"1000"}}}]"#;

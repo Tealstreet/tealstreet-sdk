@@ -286,6 +286,174 @@ fn a_cancel_of_an_ingested_order_is_its_one_write() {
 }
 
 #[test]
+fn a_stale_page_cancels_a_visible_row_missing_from_its_store() {
+    let (mut e, mut timers) = fed();
+    let mut visible = e.store().order("42").unwrap().clone();
+    visible.id = "43".into();
+    assert!(e.apply_frame(NOW, &[0], false).is_err());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 20,
+            symbol: "ETH".into(),
+        }),
+    );
+    let sent = http(&seed_nonce(&mut e, &mut timers));
+    assert_eq!(sent.len(), 1);
+    ack(&mut e, &mut timers, &sent[0]);
+    assert!(e.store().order("43").is_none());
+    assert!(e.store().lost_order("43").is_none());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelVisibleOrder {
+            command: 21,
+            order: Box::new(visible),
+        }),
+    );
+    let sent = http(&run(&mut e, &mut timers, NOW));
+    assert_eq!(sent.len(), 1, "the UI-only row must reach the venue");
+    assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
+    assert_eq!(
+        tx_info(&sent[0])["Index"],
+        43,
+        "the pin names the native order"
+    );
+    let done = ack(&mut e, &mut timers, &sent[0]);
+    assert!(matches!(
+        terminal(&done, 21),
+        Some(Notice::CommandDone { .. })
+    ));
+}
+
+fn stale_page_with_visible_row() -> (Engine<Lighter>, Timers, Order) {
+    let (mut e, timers) = fed();
+    let mut visible = e.store().order("42").unwrap().clone();
+    visible.id = "43".into();
+    assert!(e.apply_frame(NOW, &[0], false).is_err());
+    (e, timers, visible)
+}
+
+fn visible_cancel(e: &mut Engine<Lighter>, command: u32, order: &Order) {
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelVisibleOrder {
+            command,
+            order: Box::new(order.clone()),
+        }),
+    );
+}
+
+fn nuke(e: &mut Engine<Lighter>, command: u32) {
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders {
+            command,
+            symbol: "ETH".into(),
+        }),
+    );
+}
+
+/// TEAL-303 double nuke: the extra cancel is the page's first write, still waiting
+/// on nextNonce, when the next nuke arrives. It never sent, so it ends NotSent.
+#[test]
+fn another_nuke_retires_an_extra_cancel_still_reading_its_nonce() {
+    let (mut e, mut timers, visible) = stale_page_with_visible_row();
+    visible_cancel(&mut e, 21, &visible);
+    let nonce = http(&run(&mut e, &mut timers, NOW));
+    assert_eq!(nonce.len(), 1, "{nonce:?}");
+    assert!(
+        nonce[0].url.contains("/api/v1/nextNonce?"),
+        "{}",
+        nonce[0].url
+    );
+    nuke(&mut e, 22);
+    let actions = run(&mut e, &mut timers, NOW);
+    assert!(
+        matches!(terminal(&actions, 21), Some(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::NotSent)),
+        "{actions:?}"
+    );
+    assert!(e.store().lost_order("43").is_none(), "its pin ends with it");
+    reply(&mut e, &nonce[0], 200, r#"{"code":200,"nonce":10}"#);
+    let late = run(&mut e, &mut timers, NOW);
+    assert!(terminal(&late, 21).is_none(), "{late:?}");
+    let reseed = http(&actions)
+        .into_iter()
+        .chain(http(&late))
+        .filter(|r| r.url.contains("/api/v1/nextNonce?"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reseed.len(),
+        1,
+        "the nuke seeds its own nonce: {actions:?} {late:?}"
+    );
+    reply(&mut e, &reseed[0], 200, r#"{"code":200,"nonce":10}"#);
+    let sent = http(&run(&mut e, &mut timers, NOW));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].url.ends_with("/api/v1/sendTx"), "{}", sent[0].url);
+    let done = ack(&mut e, &mut timers, &sent[0]);
+    assert!(
+        matches!(terminal(&done, 22), Some(Notice::CommandDone { .. })),
+        "{done:?}"
+    );
+    // The page engine keeps writing.
+    visible_cancel(&mut e, 23, &visible);
+    let sent = http(&run(&mut e, &mut timers, NOW));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
+}
+
+/// Control: an extra cancel already sent ends Unknown, and its late reply settles nothing.
+#[test]
+fn another_nuke_leaves_a_sent_extra_cancel_unknown() {
+    let (mut e, mut timers, visible) = stale_page_with_visible_row();
+    visible_cancel(&mut e, 21, &visible);
+    let extra = http(&seed_nonce(&mut e, &mut timers));
+    assert_eq!(extra.len(), 1, "{extra:?}");
+    assert!(extra[0].body.as_deref().unwrap().contains("tx_type=15"));
+    nuke(&mut e, 22);
+    let mut actions = run(&mut e, &mut timers, NOW);
+    assert!(
+        matches!(terminal(&actions, 21), Some(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown)),
+        "{actions:?}"
+    );
+    if let Some(nonce) = http(&actions)
+        .into_iter()
+        .find(|r| r.url.contains("/api/v1/nextNonce?"))
+    {
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":11}"#);
+        actions = run(&mut e, &mut timers, NOW);
+    }
+    let main = http(&actions);
+    assert_eq!(main.len(), 1, "{actions:?}");
+    assert!(main[0].url.ends_with("/api/v1/sendTx"), "{}", main[0].url);
+    let late = ack(&mut e, &mut timers, &extra[0]);
+    assert!(
+        terminal(&late, 21).is_none() && terminal(&late, 22).is_none(),
+        "{late:?}"
+    );
+    let done = ack(&mut e, &mut timers, &main[0]);
+    assert!(
+        matches!(terminal(&done, 22), Some(Notice::CommandDone { .. })),
+        "{done:?}"
+    );
+}
+
+/// A creating row's id is a placeholder: never a UI-only cancel target.
+#[test]
+fn a_creating_visible_row_is_refused_unsent() {
+    let (mut e, mut timers, mut visible) = stale_page_with_visible_row();
+    visible.status = OrderStatus::Creating;
+    visible_cancel(&mut e, 21, &visible);
+    let actions = run(&mut e, &mut timers, NOW);
+    assert!(http(&actions).is_empty(), "{actions:?}");
+    assert!(
+        matches!(terminal(&actions, 21), Some(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::NotSent)),
+        "{actions:?}"
+    );
+    assert!(e.store().lost_order("43").is_none());
+}
+
+#[test]
 fn an_unknown_placement_is_never_re_sent_or_read_back() {
     let (mut e, mut timers) = fed();
     place(&mut e, 4, vec![limit(90.0)]);
@@ -519,6 +687,22 @@ fn v1_frame_keeps_ordinary_writes_without_inventing_native_stop_provenance() {
     );
     let out = run(&mut e, &mut timers, NOW + 1000.0);
     assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed{command:77,error}) if error.outcome==Some(Outcome::NotSent)&&error.message.contains("original unavailable"))),"{out:?}");
+    assert!(
+        out.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 77, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+                    && error.kind == Some(safe_cex_engine::ErrorKind::InvalidInput)
+                    && error.protection.is_none() && error.partial.is_none()
+        )),
+        "{out:?}"
+    );
+    assert!(
+        !out.iter().any(|action| matches!(action,
+            Action::Notice(Notice::Event(event))
+                if event.level == safe_cex_engine::Level::Error
+        )),
+        "{out:?}"
+    );
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
     e.handle(
         NOW + 1000.0,
@@ -533,4 +717,43 @@ fn v1_frame_keeps_ordinary_writes_without_inventing_native_stop_provenance() {
             .any(|a| matches!(a,Action::Http(r) if r.url.contains("nextNonce"))),
         "v1 identity remains loaded: {out:?}"
     );
+}
+
+/// Claude review on #4024 at 3ca6a08: a frame-fed page's rows come from its source,
+/// which records no write against a proven modify, so the page never moves the row
+/// itself; the source streams the edit (TEAL-219).
+#[test]
+fn a_frame_fed_proven_modify_leaves_the_row_to_its_source() {
+    let (mut e, mut timers) = fed();
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 79,
+            id: "42".into(),
+            price: Some(95.0),
+            amount: None,
+        }),
+    );
+    let sent = seed_nonce(&mut e, &mut timers);
+    let modify = http(&sent)
+        .into_iter()
+        .find(|r| r.url.ends_with("/api/v1/sendTx"))
+        .expect("the modify write");
+    reply(&mut e, &modify, 200, r#"{"code":200,"tx_hash":"0xmodify"}"#);
+    let out = run(&mut e, &mut timers, NOW);
+    let tx = http(&out)
+        .into_iter()
+        .find(|r| r.url.contains("/api/v1/tx?by=hash&value=0xmodify"))
+        .expect("the modify's tx read");
+    // The source streams an edit made elsewhere after the tx.
+    e.store_mut().update_order("42", |o| o.price = 97.0);
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877}"#,
+    );
+    let out = run(&mut e, &mut timers, NOW);
+    assert!(terminal(&out, 79).is_some(), "{out:?}");
+    assert_eq!(e.store().order("42").unwrap().price, 97.0);
 }

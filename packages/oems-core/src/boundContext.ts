@@ -61,6 +61,7 @@ const boundAccount = (account: OemsAccountRef): OemsAccountRef => ({
 });
 
 const boundPosition = (position: OemsPositionRef): OemsPositionRef => ({
+  ...(typeof position.id === 'string' ? { id: position.id } : {}),
   account: clipName(position.account),
   symbol: clipName(position.symbol),
   side: position.side === 'short' ? 'short' : 'long',

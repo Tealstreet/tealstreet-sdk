@@ -14,6 +14,7 @@ mod paths;
 mod rate;
 mod socket_codec;
 mod trading;
+mod unknown_telemetry;
 mod wire;
 use safe_cex_engine::ErrorKind;
 use safe_cex_engine::backoff::Backoff;
@@ -83,6 +84,7 @@ enum Task {
 #[derive(Default)]
 struct Catalogue {
     rows: Vec<Market>,
+    price_limits: HashMap<String, (f64, f64)>,
     context: Option<Context>,
 }
 impl Task {
@@ -748,6 +750,22 @@ fn interval(i: Interval, stream: bool) -> bool {
     matches!(i, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1) || (stream && matches!(i, H2 | H6))
 }
 impl Venue for WeexFutures {
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_telemetry::project)
+    }
+
+    fn on_signing_release(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        _release: safe_cex_engine::SigningRelease,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http { request, pending } = target
+            && let Task::Trade(trade) = &mut pending.task
+        {
+            trade.observe_release(request);
+        }
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("WEEX")
     }
@@ -978,8 +996,21 @@ impl Venue for WeexFutures {
             Task::Account(r) => self.account_item(cx, r, item),
             Task::History(r) => self.history_item(cx, r, item),
             Task::Markets(request) => {
-                match serde_json::from_str::<Symbol<'_>>(item).map(Symbol::market) {
-                    Ok(Some(market)) if market.precision.is_tradable() => request.rows.push(market),
+                let row = serde_json::from_str::<Symbol<'_>>(item);
+                let limits = row
+                    .as_ref()
+                    .ok()
+                    .map(|row| (row.buy_limit_price_ratio, row.sell_limit_price_ratio));
+                match row.map(Symbol::market) {
+                    Ok(Some(market)) if market.precision.is_tradable() => {
+                        if let Some((buy, sell)) = limits {
+                            request.price_limits.insert(
+                                market.symbol.clone(),
+                                (buy.unwrap_or(0.0), sell.unwrap_or(0.0)),
+                            );
+                        }
+                        request.rows.push(market);
+                    }
                     Ok(None) => {}
                     _ => {
                         p.skipped.push(row_symbol(item));
@@ -1203,6 +1234,7 @@ impl Venue for WeexFutures {
                     return;
                 }
                 cx.store.set_markets(markets.rows);
+                self.trading.price_limits = markets.price_limits;
                 self.seed = Seed {
                     rows: cx
                         .store

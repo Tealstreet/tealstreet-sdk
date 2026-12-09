@@ -452,8 +452,15 @@ impl MexcFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: ManagedRequest,
-        error: VenueError,
+        mut error: VenueError,
     ) {
+        if let Call::ProtectiveRead {
+            after_cancel: true, ..
+        } = &request.native.call
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            error.outcome = Some(Outcome::Unknown);
+        }
         if error.outcome == Some(Outcome::NotSent) {
             // The venue path's composed message for a definite transport
             // refusal on a protective amend; override because the outcome

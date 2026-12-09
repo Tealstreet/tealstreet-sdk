@@ -96,6 +96,10 @@ emits only allowlisted `error_command` values. This is caller-operation evidence
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
 
+`classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
+caller warning presentation. Its NotSent/no-effects contract is documented in
+`sdk-rs/README.md`; all-NotSent element reports are not an applied partial.
+
 Hyperliquid `/info` weight is coordinated by the resolved egress, never by account:
 direct clients keep the origin row, Tokyo HOW aliases and HTTP private fallback
 share one private-fleet row, and public CORS has a separate row. New fleet rows
@@ -944,7 +948,34 @@ A write refused for the page engine's own MARKETS uses the static
 first such refusal opens a watch: markets arriving later log one Info line and
 the next write sends normally; the refused write is never resent. Markets still
 missing `PAGE_MARKETS_GIVE_UP_MS` (2 min) after that refusal report once as
-`PAGE_MARKETS_MISSING`, an error. Keep both texts static. The host feeds it
+`PAGE_MARKETS_MISSING`, an error. Keep both texts static. An order cancel or
+amend also waits up to `PAGE_ORDERS_WAIT_MS` (10 s) while the page engine's own frames
+say its orders are unloaded, or from a refused or skipped orders delta (or one too malformed to read) until its
+next snapshot;
+then a cancel sends anyway and an amend is refused `notSent` with the static
+`PAGE_ORDERS_LOADING` (TEAL-290); a symbol cancel, which a
+nuke sends per symbol, never waits. During that stale/unloaded window, venues whose symbol cancel can miss unseen
+orders also collect the matching rows from this account's UI FrameStore.
+After all active page bulk cancels/nuke legs settle, `cancelVisibleOrder` sends
+those rows one at a time through the page engine's kept-copy path. This also
+keeps extra requests off the venue queue while a nuke is closing positions. Their
+copies last only until the command settles and do not evict native lost rows.
+A later bulk cancel retires active extras first: one not yet sent (even one
+still awaiting a pre-send read such as Lighter's nonce) ends NotSent, a sent one
+Unknown, so no extra can block a subsequent nuke. One the engine cannot retire
+keeps its row until it runs.
+Extra failures neither delay nor fail the main operation. Cancel-all includes
+UI symbols even when the source's current order read omits them. Native rows
+and terminal evidence take precedence, and a listed native row supersedes the
+copy for good; an open native row that caught up after the bulk cancel still
+receives its extra cancel. The extra command is refused outside frame-fed engines
+of `symbolCancelMissesUnseen` venues (a decoded row lacks Rust-only routing such
+as Binance's algo flag) and for creating rows, and never publishes its copy into
+current orders. Venue planners
+must consult kept copies for explicit cancels, while retaining their routing
+checks: a trigger whose native plan metadata is unavailable is refused unsent,
+never guessed onto an endpoint or plan type (TEAL-303).
+The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and
 the engine's own frames fill the UI store. Books, candles and fills still come
@@ -1941,6 +1972,25 @@ tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
 
+Page-path exceptions also carry `context.engine.instanceId`, a random opaque ID
+minted once per exchange instance and exposed as `exchange.engineInstanceId`.
+The getter is always present on `BaseExchange`; the `Exchange` interface makes
+it optional so external implementations such as NX's DELEGATED proxy remain
+compatible. Only install a page-engine cleanup mark when the ID is present.
+When the refusing error has a valid host `commandId`, `context.engine.commandId`
+identifies the native command, but the caller learns it after capture. To mark a
+cleanup before calling it, mint a fresh `createCancelTelemetry()` object, record
+its `requestId` with `exchange.engineInstanceId`, then pass it as the second
+argument to `exchange.cancelOrders(orders, telemetry)`. The page exception carries
+that ID as `context.engine.requestId`, including across page-readiness waits.
+Match both instance and request IDs against the live cleanup mark, never account,
+order, or another batch's held state. Use a fresh object for each cancel call.
+Only SDK-minted objects are read, via weak identity lookup; caller properties,
+getters and functions are never invoked. The passive object is omitted from
+worker/source RPCs, and absent request identity is not evidence of cleanup.
+These are correlation fields, not grouping tags. Redaction, worker reports,
+existing tags/extra and native command dispatch are unchanged.
+
 **A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
 at warning level. Only the caller can say it was a read: `RustEngineExchange.command`
 passes `{ transientRead: true, sentryTags: { transient_read_op } }` for an op in
@@ -2367,6 +2417,23 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
+  across callers within one realm; the worker's immediate fallback can overlap
+  a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
+  BroadcastChannel or `setToken`, settling callers immediately and aborting the
+  fetch. Late responses and bodies cannot change the winner or failure cause.
+  Retirement aborts use `AbortError: Request superseded or retired`, matching
+  NX's closed cancellation filter. The detached transport task has a rejection
+  handler, and a successful fetch does not abort its own consumed response.
+  Direct setters retain the last fetch failure and do not emit update callbacks:
+  the facade writes its cached fallback back after a failed refresh, which must
+  not hide a real 401 or retire the host's pending session confirmation.
+  `accessToken.setProxyToken` explicitly retires the prior local session, unlike
+  an ordinary refresh setter; logout disables broadcasts until a trusted local
+  token or fetch establishes the replacement. JWTs have no session-ID claim, so
+  this fences local session changes and known owners, not same-user tab sessions
+  that the host never reports. Keep the 10 s fetch, 15 s private authorization
+  and 30 s discovery deadlines; add no retry loop here.
 - **Static validation**: `exchangeMetadata.test.ts` has invariant tests that catch impossible configurations (e.g., `requiresCors + forbidCors`). Run `yarn test-ci` after changing metadata.
 - **Unknown metadata fails closed**: `getExchangeMetadata` throws for runtime
   names outside the exhaustive registry. Never restore a venue-shaped fallback;
@@ -2624,6 +2691,18 @@ interval set, which excludes seconds and 6h; neither may reach a candle subscrip
 
 ### Candle history across account-worker replacement
 
+CandleCache normalizes seconds/milliseconds before checking order, aligns both
+inclusive endpoints and caps future bars against the request's captured `nowMs`.
+Negative, inverted or exhausted windows return `[]` before persistent hydration
+or exchange I/O (DS4); a single missing candle with equal bounds remains valid.
+`fetch` also returns `[]` for a non-finite window; `fetchWithExchange` forwards
+one to the exchange, whose record decides. Rust `fetchOHLCV` also skips negative, inverted or out-of-range supplied
+bounds/limits before waiting for markets; a zero bound is unset, never inverted.
+NaN/Infinity is skipped only once the record is known, and stays a refusal where
+it sets `finiteCommandNumbers`. A candle command's exact local queue-capacity refusal (EYB) follows
+the existing rate-limited candle warning path while retaining its rejection for
+the chart's retry/backoff; unrelated internal failures and writes still report.
+
 `fetchOHLCVInWorker` is authoritative for Rust mirrors as well as CandleCache.
 Only Bitrue, Lighter and LighterRobinhood opt in. Other mirrors share one
 credential-free public source per JavaScript realm and venue configuration
@@ -2777,6 +2856,9 @@ lock released (closed tab or worker) reclaims the lease at once. Rows without a 
 waiting for peer coordination retain their timedOut and notSent settlement and
 report local catalogue coordination with closed
 `http_preparation_source=catalogue_coordination`, bound to the failed catalogue await.
+A wait whose deadline passed while the page was frozen (it ended `FROZEN_EXPIRY_MS` or more past
+the deadline: a sleeping laptop, TEALSTREET-NEXT-E5G) logs one warning and raises no notice, like
+`reportRelayFailure`; the request still fails `notSent`, and an on-time expiry still reports.
 HOW still waits for connection, clock and authentication within its original budget.
 Waiter cancellation never deletes a peer's
 lease/cooldown; each engine still parses and publishes its own catalogue.
@@ -2870,3 +2952,19 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
+
+
+Expected native order refusals retain `causeCode` through worker serialization
+and public error-event classification: `REDUCE_ONLY_NO_POSITION` or
+`POST_ONLY_WOULD_TAKE`. Background `order.rejected` events expose the same field.
+The mapping and conservative untyped cases are in `sdk-rs/README.md` under
+"Expected order refusal causes". Unknown cause values never enter the closed
+public classification.
+
+Exact tradetunnel URL-allowlist refusals retain `unsupported` and
+`UNSUPPORTED_VENUE_ROUTE` through the host and worker boundaries. A Rust account
+held on this route keeps its engine after startup refusal; explicit `reconnect()`
+resumes held reads in place, while network/wake socket recovery keeps the hold.
+Worker startup also retains this held engine and finishes its startup pipeline
+after explicit reconnect succeeds, without reconstructing the account.
+Other startup failures retain their existing disposal and single-use behavior.

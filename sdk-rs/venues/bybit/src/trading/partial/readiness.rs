@@ -71,11 +71,9 @@ impl Readiness {
     /// Nothing was sent because Bybit shows the edited order no longer as it was.
     fn changed(&self) -> VenueError {
         let what = self.what();
-        VenueError::new(format!(
+        safe_cex_engine::protective_amend::refused(Some(format!(
             "Your {what} changed or already triggered, so the edit wasn't sent. Refresh and check it before editing."
-        ))
-        .kind(ErrorKind::Network)
-        .outcome(Outcome::NotSent)
+        )))
     }
 
     pub(in crate::trading) fn observe(
