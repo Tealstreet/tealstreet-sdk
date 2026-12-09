@@ -190,7 +190,11 @@ mod tests {
             },
             coins: None,
             order_minimums: Vec::new(),
-            option_symbols: classified.then(|| vec!["ETHUSDT".into()]).unwrap_or_default(),
+            option_symbols: if classified {
+                vec!["ETHUSDT".into()]
+            } else {
+                Vec::new()
+            },
             classifications: classified.then(|| {
                 vec![InstrumentClassification {
                     market: 1,
@@ -316,9 +320,14 @@ mod review_b {
         use safe_cex_engine::model::{DerivativeProduct, ProductKind};
         let mut engine = safe_cex_engine::Store::default();
         engine.set_markets(
-            ["BTCUSDT", "BTC-27DEC26-100000-C", "BTC-27DEC26-90000-P", "BTC-27DEC26"]
-                .map(super::tests::market)
-                .to_vec(),
+            [
+                "BTCUSDT",
+                "BTC-27DEC26-100000-C",
+                "BTC-27DEC26-90000-P",
+                "BTC-27DEC26",
+            ]
+            .map(super::tests::market)
+            .to_vec(),
         );
         let product = |market, kind| DerivativeProduct {
             market,

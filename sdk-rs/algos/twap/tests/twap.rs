@@ -2279,5 +2279,8 @@ fn a_saved_twap_on_an_option_symbol_is_not_restored() {
     assert!(book.get("saved").is_none());
     assert!(placements(&effects).is_empty());
     book.handle("twap:state", &json!([row]), &mut env, &View::default());
-    assert!(book.get("saved").is_some(), "a perp TWAP restores as before");
+    assert!(
+        book.get("saved").is_some(),
+        "a perp TWAP restores as before"
+    );
 }

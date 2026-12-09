@@ -455,7 +455,7 @@ impl Adapter {
         Some(
             open.iter()
                 .map(|row| {
-                    let attempt = attempts.iter().find(|attempt| still_open(&[row.clone()], attempt.position()));
+                    let attempt = attempts.iter().find(|attempt| still_open(std::slice::from_ref(row), attempt.position()));
                     let (reason, outcome) = match attempt {
                         Some(OptionAttempt::NotSent(_, reason)) => (reason.clone(), Some(json!("notSent"))),
                         Some(OptionAttempt::Failed(_, error)) => (

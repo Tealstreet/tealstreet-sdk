@@ -3164,8 +3164,14 @@ async fn an_option_twap_start_is_refused_as_the_ops_error() {
             let options: safe_cex_algo_twap::TwapOptions =
                 serde_json::from_str(&twap_options(json!({ "origin": "cli" }))).unwrap();
             let typed = factory.start(options).unwrap_err();
-            assert!(safe_cex_algos::is_option_refusal(&typed.message), "{typed:?}");
-            assert_eq!(typed.outcome, Some(safe_cex_engine::error::Outcome::NotSent));
+            assert!(
+                safe_cex_algos::is_option_refusal(&typed.message),
+                "{typed:?}"
+            );
+            assert_eq!(
+                typed.outcome,
+                Some(safe_cex_engine::error::Outcome::NotSent)
+            );
             settle().await;
             assert!(placed_amounts(&port).is_empty());
             assert!(factory.active_twaps("a").is_empty());
