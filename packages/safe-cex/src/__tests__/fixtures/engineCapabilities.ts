@@ -15,7 +15,7 @@ export const BYBIT_OPTION_CAPABILITIES: OptionCapabilities = {
   triggerOrders: false,
   restingReduceOnly: true,
   nativeAmend: true,
-  timeInForce: ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill'],
+  timeInForce: ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'],
   rfq: 'none',
 };
 

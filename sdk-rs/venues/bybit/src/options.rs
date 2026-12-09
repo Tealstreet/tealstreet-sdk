@@ -21,8 +21,9 @@ pub(crate) const GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying
 
 /// Bybit option orders, from `POST /v5/order/create` and `/v5/order/amend`
 /// (bybit-exchange.github.io/docs/v5/order/create-order): `orderType` Market or
-/// Limit; `timeInForce` GTC, IOC or FOK (PostOnly is unproven for options and
-/// stays refused until verified live); `orderIv` is option only; `triggerPrice`
+/// Limit; `timeInForce` GTC, IOC, FOK or PostOnly (verified live on mainnet
+/// 2026-12-09: a resting option PostOnly reports `PostOnly` back, a crossing one
+/// cancels with `EC_PostOnlyWillTakeLiquidity`); `orderIv` is option only; `triggerPrice`
 /// is linear and inverse only, and option orders carry only full-size market
 /// TP/SL, which this SDK does not send; `reduceOnly` is valid for option with no
 /// time-in-force condition. Amends
@@ -36,11 +37,7 @@ pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
         trigger_orders: false,
         resting_reduce_only: true,
         native_amend: true,
-        time_in_force: &[
-            safe_cex_engine::model::TimeInForce::GoodTillCancel,
-            safe_cex_engine::model::TimeInForce::ImmediateOrCancel,
-            safe_cex_engine::model::TimeInForce::FillOrKill,
-        ],
+        time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
         rfq: safe_cex_engine::OptionRfq::None,
     };
 
