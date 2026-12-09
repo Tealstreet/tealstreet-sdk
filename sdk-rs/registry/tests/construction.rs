@@ -933,31 +933,32 @@ fn binance_options_raw_and_explicit_setups_start_eapi_with_the_binance_provider_
 #[cfg(feature = "derive")]
 #[test]
 fn derive_private_requires_wallet_and_session_key() {
+    const WALLET: &str = "0x1111111111111111111111111111111111111111";
+    // The public disposable signing-vector key's address.
+    const SESSION: &str = "0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6";
     construct("derive", r#"{"publicDataOnly":true}"#).unwrap();
     construct("derive", r#"{"publicDataOnly":true,"testnet":true}"#).unwrap();
     assert_eq!(
         rejected("derive", r#"{"publicDataOnly":false}"#),
         "Derive requires the owner wallet address"
     );
-    let options: EngineOptions =
-        serde_json::from_str(r#"{"key":"0x1111111111111111111111111111111111111111","secret":"secret","deriveSubaccountId":9,"publicMode":{}}"#)
-            .unwrap();
+    let options: EngineOptions = serde_json::from_value(serde_json::json!({
+        "applicationId": WALLET, "secret": "secret", "deriveSubaccountId": 9, "publicMode": {}
+    }))
+    .unwrap();
     assert_eq!(options.derive_subaccount_id, Some(9));
     let mode = options.construction("derive");
     assert_eq!(mode.can_sign, Some(true));
-    // Local setup takes the session key and leaves the public wallet for the venue.
-    let mut options: EngineOptions = serde_json::from_str(&format!(
-        r#"{{"key":"0x1111111111111111111111111111111111111111","secret":"0x{}"}}"#,
-        "ab".repeat(32)
-    ))
+    // The wallet is the Application ID; `key` is the session key's address, kept
+    // for the venue's startup check while setup takes the session key itself.
+    let mut options: EngineOptions = serde_json::from_value(serde_json::json!({
+        "applicationId": WALLET, "key": SESSION, "secret": format!("0x{}", "ab".repeat(32))
+    }))
     .unwrap();
     let (signer, identities) =
         safe_cex_venues::prepare_local_signer_for("derive", &mut options).unwrap();
     assert!(options.secret.is_none() && identities.primary.is_some());
-    assert_eq!(
-        options.key.as_deref(),
-        Some("0x1111111111111111111111111111111111111111")
-    );
+    assert_eq!(options.key.as_deref(), Some(SESSION));
     options.signing = Some(identities);
     safe_cex_venues::build_with_signer(
         "derive",

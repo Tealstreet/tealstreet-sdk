@@ -170,6 +170,8 @@ pub(crate) fn check_sealed_signer(
             Family::Ethereum,
             address(init.grvt_signer_address.as_deref())?,
         ),
+        // Derive's `key` is the session key's address.
+        "derive" => (Family::Ethereum, address(Some(&init.key))?),
         "paradex" => (Family::Stark, stark_public(init.subkey_address.as_deref())?),
         _ => return Ok(()),
     };
@@ -211,6 +213,11 @@ pub(super) fn key_id(init: &InitPayload) -> Result<String, String> {
         "grvt" => Ok(tuple(&[
             decimal(init.grvt_trading_account_id.as_deref(), u64::MAX)?.to_string(),
             address(init.grvt_signer_address.as_deref())?,
+        ])),
+        // One session key for one owner wallet (the Application ID).
+        "derive" => Ok(tuple(&[
+            address(Some(&init.key))?,
+            address(init.application_id.as_deref())?,
         ])),
         "paradex" => Ok(tuple(&[
             stark_address(init.paradex_address.as_deref())?,

@@ -40,7 +40,7 @@ export class DerivePrivateWebSocket extends BaseWebSocket<DeriveExchange> {
       JSON.stringify({
         id: 'login',
         method: 'public/login',
-        params: { wallet: this.parent.options.key, timestamp, signature },
+        params: { wallet: this.parent.options.applicationId, timestamp, signature },
       }),
     );
     this.startHeartbeat();

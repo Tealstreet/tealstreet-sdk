@@ -998,8 +998,8 @@ pub fn prepare_local_signer_for(
     }
     let policy = signer_setup_policy_for(venue, options);
     let read_policy = construction::read_credentials_policy(venue);
-    // Derive's `key` is the owner wallet, a public address the venue reads; only
-    // the session key in `secret` is custody.
+    // Derive's `key` is the session key's address, which the venue checks at startup;
+    // only the session key in `secret` is custody.
     #[cfg(feature = "derive")]
     if venue == "derive" {
         let wallet = options.key.take();
@@ -1882,8 +1882,9 @@ pub fn build_with_signer_in_context<T: Visit>(
             let config = safe_cex_venue_derive::Options {
                 testnet: options.testnet,
                 public_data_only: options.public_data_only,
-                wallet: options.key.take(),
+                wallet: options.application_id.take(),
                 credentials: identities.primary.clone(),
+                session_key: options.key.take().filter(|key| !key.is_empty()),
                 subaccount_id: options.derive_subaccount_id,
             };
             config.validate().map_err(|error| invalid(&error))?;

@@ -26,6 +26,8 @@ pub struct Options {
     pub wallet: Option<String>,
     /// The session key's signing identity.
     pub credentials: Option<safe_cex_engine::signing::Identity>,
+    /// The session key's address as the user entered it; startup checks it.
+    pub session_key: Option<String>,
     /// Required only when the wallet has more than one subaccount.
     pub subaccount_id: Option<u64>,
 }
@@ -42,6 +44,10 @@ impl Options {
             .ok_or("Derive requires its session key")?
             .signing_ref()
             .map_err(|_| "Derive requires its session key")?;
+        if let Some(address) = self.session_key.as_deref() {
+            safe_cex_crypto::ethereum::get_address(address)
+                .map_err(|_| "Derive session key address is not an address")?;
+        }
         Ok(())
     }
 }

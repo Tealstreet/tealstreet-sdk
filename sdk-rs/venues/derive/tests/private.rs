@@ -30,15 +30,23 @@ struct Harness {
 
 impl Harness {
     fn new(subaccount_id: Option<u64>) -> Self {
+        Self::with(subaccount_id, None)
+    }
+    /// With a claimed session key address, which startup checks against the verified key.
+    fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
             subaccount_id,
+            session_key: session_key.map(Into::into),
             ..Default::default()
         }));
         e.set_signer(Some(provider)).unwrap();
         e.set_identities(identities).unwrap();
+        if session_key.is_some() {
+            e.initialize_address_nonce(NOW - 1.).unwrap();
+        }
         e.start(NOW);
         let mut h = Self {
             e,
@@ -226,6 +234,30 @@ fn several_subaccounts_without_a_choice_refuse_startup() {
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
     );
+}
+
+#[test]
+fn a_session_key_address_must_name_the_signing_key() {
+    // The public disposable signing-vector key's address, then another address.
+    for (claimed, starts) in [
+        ("0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6", true),
+        ("0x2222222222222222222222222222222222222222", false),
+    ] {
+        let mut h = Harness::with(Some(9), Some(claimed));
+        h.seed_public();
+        let failed = h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })));
+        assert_eq!(!failed, starts, "{claimed}");
+        assert_eq!(
+            h.requests
+                .iter()
+                .any(|r| r.url.ends_with("/private/get_subaccount")),
+            starts,
+            "{claimed}"
+        );
+    }
 }
 
 #[test]

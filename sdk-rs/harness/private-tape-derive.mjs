@@ -11,9 +11,11 @@ const WS = 'wss://api.derive.xyz/v3/ws';
 const EPOCH = 1_796_221_963_000;
 const WALLET = '0x1111111111111111111111111111111111111111';
 const SUBACCOUNT = 9;
+// The session key's address; the owner wallet is the Application ID.
+const SESSION = '0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6';
 const records = [
   { type: 'meta', venue: 'derive', private: true, t: 0, epoch: EPOCH },
-  { type: 'config', private: true, t: 0, options: { key: WALLET, secret: '0x' + 'ab'.repeat(32) } },
+  { type: 'config', private: true, t: 0, options: { applicationId: WALLET, key: SESSION, secret: '0x' + 'ab'.repeat(32) } },
 ];
 const http = (method, requestBody, result, extra = {}) => records.push({
   type: 'http', t: 0, method: 'POST', url: `${REST}/${method}`,
@@ -106,7 +108,6 @@ ws(2000, 1, `${SUBACCOUNT}.orders`, [cancelled]);
 
 // Trading. Signed bodies are exact: the nonce is floor(ms) x 10^6 and the expiry is
 // the dispatch second plus the order's lifetime; the signature is compared out.
-const SIGNER = '0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6';
 const REFERRAL = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
 let commands = 0;
 const command = (t, op, args) => { records.push({ type: 'command', t, op, ...args }); commands += 1; };
@@ -118,7 +119,7 @@ const signed = (t, fields, lifetime) => ({
   ...fields, subaccount_id: SUBACCOUNT, referral_code: REFERRAL,
   nonce: String(BigInt(EPOCH + t) * 1_000_000n),
   signature_expiry_sec: Math.floor((EPOCH + t) / 1000) + lifetime,
-  signer: SIGNER, signature: '0x',
+  signer: SESSION, signature: '0x',
 });
 const RESTING = 100 * 86_400;
 
