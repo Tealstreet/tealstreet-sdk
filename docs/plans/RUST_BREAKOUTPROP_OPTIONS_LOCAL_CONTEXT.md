@@ -8,7 +8,7 @@ claude-ddi2il (after #2048, `12da3363cb9`). Reviewer: codex-hcmq3f.
 
 ## Finding
 
-The `on_command` arm for FetchOptionChain, FetchOptionChains and
+The `on_command` arm for FetchOptionChain, FetchOptionExpiries and
 FetchAccountGreeks (`lib.rs` ~1290, `cx.fail(command, "Options are not enabled
 on this account")`) is unreachable:
 - **Engine gate.** The engine refuses these commands before command entry
