@@ -801,7 +801,7 @@ const refusal = (
 export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision =>
   decideWithBracket(book, candidate).decision;
 
-/** The decision, and the stop an admitted opening part was priced at: its attached stop, or flat the planned stop. */
+/** The decision, and an admitted opening part's own bracket: its attached stop, or flat the planned stop. */
 const decideWithBracket = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
@@ -963,8 +963,9 @@ export interface EnforcedRiskSend {
    */
   readonly reserve?: 'send' | 'close';
   /**
-   * The stop an opening part was priced at: the candidate's `attachedStop`, or flat the planned stop. The host
-   * sends it attached, reserves it as `bracketStop` and folds it into `farthestBrackets`.
+   * The opening part's own bracket: the candidate's `attachedStop`, or flat the planned stop. The host sends it
+   * attached, reserves it as `bracketStop` and folds it into `farthestBrackets`. Flat, the gate priced the part no
+   * nearer than this: at the farthest bracket among the side's entries.
    */
   readonly bracketStop?: number;
 }
