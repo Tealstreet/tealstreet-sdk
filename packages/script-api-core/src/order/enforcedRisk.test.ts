@@ -943,7 +943,8 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     expect({ runs: RUNS, maxSends }).toEqual({ runs: 20_000, maxSends: 5 });
     expect(reconciliations).toBeGreaterThan(RUNS * 5);
     expect(dismissals).toBeGreaterThan(RUNS / 2);
-  });
+    // 20,000 runs take about 9 s on a CI runner; vitest's 5 s default would fail them
+  }, 60_000);
 
   it('a seen order spends the growth its fill made: the same fill never releases a second send', () => {
     const pair = reserveAll(reservation, { ...reservation, clientOrderId: 'c2' });
