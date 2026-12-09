@@ -84,10 +84,17 @@ before editing:
   refused stop edit both return `message`, so every client says the same thing.
   A refused one-way flip sends nothing; its message says a reduce-only close
   goes through.
-- **A reservation release spends position growth.** `ReservationEvidence`
-  orders carry `status` and `filledNative`. A seen order spends its fill once
-  it is `Closed` or `Canceled`, otherwise the most it may still fill, so one
-  fill never releases two sends whichever evidence arrives first.
+- **One fill never releases two sends: each side keeps a growth ledger.**
+  `ReservationEvidence` orders carry `status` and `filledNative`. A seen order
+  spends its fill once it is `Closed` or `Canceled`, otherwise the most it may
+  still fill, and stays in state (`seenGrowth`) until final so a later send
+  never reads its fills as its own. Growth alone cannot say which send filled,
+  so a growth release is a guess (`releasedByGrowth`, not reserved): together
+  the releases never exceed growth since the ledger opened less what seen
+  orders spent, and when a seen order shrinks that room the latest releases
+  are reserved again. A send also needs growth of its own size since it went
+  Unknown. `enforcedRisk.test.ts` checks the reserved total against a venue
+  simulator over random interleavings.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle

@@ -21,18 +21,89 @@ export interface EnforcedRiskReservation {
   readonly marketFilled: boolean;
   /** Native size of the opening side's position when the send went Unknown; null when unknown. */
   readonly positionNativeAtSend: number | null;
+  /**
+   * Released by position growth: no longer reserved, but kept while a send still reserved could
+   * prove that growth was its own, which reserves this one again.
+   */
+  readonly releasedByGrowth?: true;
+  /**
+   * Its order has shown and may still fill: no longer reserved, kept until it is final or gone from
+   * the store, with the growth its side's ledger counted for it.
+   */
+  readonly seenGrowth?: number;
 }
 
-export type EnforcedRiskReservations = readonly EnforcedRiskReservation[];
+/**
+ * The growth one side has accounted for since its ledger opened, across calls. Growth since then,
+ * less what seen orders spent, is what Unknown sends can have filled; growth releases never take
+ * more than that, so one fill never releases two sends.
+ */
+export interface ReservationSideLedger {
+  readonly account: string;
+  readonly symbol: string;
+  readonly side: OrderSide;
+  /** The position when the side's first open send went Unknown; null when unknown (no growth release). */
+  readonly positionAtOpen: number | null;
+  /** Growth seen orders filled or may still fill, and growth settled releases took. */
+  readonly spentGrowth: number;
+}
+
+export interface EnforcedRiskReservations {
+  readonly sends: readonly EnforcedRiskReservation[];
+  readonly ledgers: readonly ReservationSideLedger[];
+}
+
+export const NO_RESERVATIONS: EnforcedRiskReservations = { sends: [], ledgers: [] };
+
+type SideKey = Pick<EnforcedRiskReservation, 'account' | 'symbol' | 'side'>;
+const sameSide = (a: SideKey, b: SideKey) => a.account === b.account && a.symbol === b.symbol && a.side === b.side;
+const isReserved = (r: EnforcedRiskReservation) => !r.releasedByGrowth && r.seenGrowth === undefined;
+/** `need` fits in `room`, allowing for float noise in sums of native sizes. */
+const fits = (need: number, room: number) => need <= room + 1e-9 * Math.max(1, Math.abs(need));
+
+/** A side's ledger closes once nothing on that side is left to account for. */
+const closeIdleLedgers = (state: EnforcedRiskReservations): EnforcedRiskReservations => {
+  const ledgers = state.ledgers.filter((ledger) => state.sends.some((r) => sameSide(r, ledger)));
+  return ledgers.length === state.ledgers.length ? state : { ...state, ledgers };
+};
 
 export const reserveUnknownSend = (
   state: EnforcedRiskReservations,
   reservation: EnforcedRiskReservation,
-): EnforcedRiskReservations => [...state.filter((r) => r.clientOrderId !== reservation.clientOrderId), reservation];
+): EnforcedRiskReservations => {
+  const sends = [...state.sends.filter((r) => r.clientOrderId !== reservation.clientOrderId), reservation];
+  const opened = state.ledgers.some((ledger) => sameSide(ledger, reservation));
+  const ledgers = opened
+    ? state.ledgers
+    : [
+        ...state.ledgers,
+        {
+          account: reservation.account,
+          symbol: reservation.symbol,
+          side: reservation.side,
+          positionAtOpen: reservation.positionNativeAtSend,
+          spentGrowth: 0,
+        },
+      ];
+  return closeIdleLedgers({ sends, ledgers });
+};
 
-/** The trader checked the venue and dismissed the notice. */
-export const dismissReservation = (state: EnforcedRiskReservations, clientOrderId: string): EnforcedRiskReservations =>
-  state.some((r) => r.clientOrderId === clientOrderId) ? state.filter((r) => r.clientOrderId !== clientOrderId) : state;
+/** The trader checked the venue and dismissed the notice. Growth a release took stays spent. */
+export const dismissReservation = (
+  state: EnforcedRiskReservations,
+  clientOrderId: string,
+): EnforcedRiskReservations => {
+  const dismissed = state.sends.find((r) => r.clientOrderId === clientOrderId);
+  if (!dismissed) return state;
+  return closeIdleLedgers({
+    sends: state.sends.filter((r) => r !== dismissed),
+    ledgers: dismissed.releasedByGrowth
+      ? state.ledgers.map((ledger) =>
+          sameSide(ledger, dismissed) ? { ...ledger, spentGrowth: ledger.spentGrowth + dismissed.nativeSize } : ledger,
+        )
+      : state.ledgers,
+  });
+};
 
 export interface ReservationOrderEvidence extends Pick<Order, 'id' | 'clientOrderId' | 'status'> {
   /** Native size the order has filled (its fill is already in the position); null when unreadable. */
@@ -48,25 +119,31 @@ export interface ReservationEvidence {
 
 const FINAL_FILL = new Set<string>([OrderStatus.Closed, OrderStatus.Canceled]);
 
+const readableFill = (filled: number | null) =>
+  filled !== null && Number.isFinite(filled) && filled >= 0 ? filled : null;
+
 /**
  * Position growth a seen order accounts for: its fill once it can fill no more, otherwise
  * everything it may still fill, so a fill that lands after the order was seen spends nothing
  * twice. An unreadable fill spends the reserved size.
  */
 const growthOfSeenOrder = (r: EnforcedRiskReservation, order: ReservationOrderEvidence): number => {
-  const filled = order.filledNative;
-  if (filled === null || !Number.isFinite(filled) || filled < 0) return r.nativeSize;
+  const filled = readableFill(order.filledNative);
+  if (filled === null) return r.nativeSize;
   return FINAL_FILL.has(order.status) ? filled : Math.max(filled, r.nativeSize);
 };
 
 /**
  * Release what the store now shows: the order itself (it then counts as a working order),
- * or position growth of at least the reserved size (it then counts in the position). Every
- * release spends position growth: a seen order spends what it filled or may still fill, a
- * growth release spends its reserved size, and each lifts the baseline of every other same-side
- * reservation past the growth it took. One fill therefore never releases two sends, whether
- * its evidence is the order, the position or both, in this call or a later one. Returns the
- * same array when nothing changed.
+ * or position growth of at least the reserved size (it then counts in the position).
+ *
+ * Each side keeps a ledger across calls. Growth since it opened, less what seen orders filled or may
+ * still fill, is all the Unknown sends can have filled; growth releases together never take more.
+ * Growth alone cannot say which send filled, so a growth release is a guess: when a seen order
+ * later shows that growth was its own, the room shrinks and releases are undone until they fit
+ * again, reserving those sends again. One fill therefore never releases two sends, whether the
+ * order or the position shows it first, in this call or a later one. A send also needs growth of
+ * its own size since it went Unknown. Returns the same state when nothing changed.
  */
 export const releaseSeenReservations = (
   state: EnforcedRiskReservations,
@@ -82,36 +159,83 @@ export const releaseSeenReservations = (
     seen.set(order.id, order);
     if (order.clientOrderId) seen.set(order.clientOrderId, order);
   }
-  const ours = (r: EnforcedRiskReservation) => r.account === account && r.symbol === symbol;
-  let next: EnforcedRiskReservation[] = [...state];
-  const release = (index: number, growth: number) => {
-    const r = next[index];
-    const base = r.positionNativeAtSend;
-    next = next.flatMap((o, j) => {
-      if (j === index) return [];
-      if (!ours(o) || o.side !== r.side || o.positionNativeAtSend === null) return [o];
-      // a release with no baseline may have taken any of the growth: lift by all of it
-      const overlap = base === null ? growth : Math.min(growth, base + growth - o.positionNativeAtSend);
-      return [overlap > 0 ? { ...o, positionNativeAtSend: o.positionNativeAtSend + overlap } : o];
-    });
+  const ours = (key: SideKey) => key.account === account && key.symbol === symbol;
+  let changed = false;
+  const spentBySide = new Map<OrderSide, number>();
+  const spend = (side: OrderSide, growth: number) => {
+    if (growth !== 0) spentBySide.set(side, (spentBySide.get(side) ?? 0) + growth);
   };
+
   // order evidence first: its growth must be spent before any send claims the same growth
-  for (let i = 0; i < next.length; i++) {
-    const order = ours(next[i]) ? seen.get(next[i].clientOrderId) : undefined;
-    if (!order) continue;
-    release(i, growthOfSeenOrder(next[i], order));
-    i--;
+  let sends = state.sends.flatMap((r): EnforcedRiskReservation[] => {
+    if (!ours(r)) return [r];
+    const order = seen.get(r.clientOrderId);
+    if (r.seenGrowth !== undefined) {
+      // gone from the store: whatever it filled stays spent
+      if (!order) {
+        changed = true;
+        return [];
+      }
+      if (!FINAL_FILL.has(order.status)) return [r];
+      changed = true;
+      // final: what it really filled replaces what may still have come
+      const filled = readableFill(order.filledNative);
+      if (filled !== null) spend(r.side, filled - r.seenGrowth);
+      return [];
+    }
+    if (!order) return [r];
+    changed = true;
+    const growth = growthOfSeenOrder(r, order);
+    spend(r.side, growth);
+    if (FINAL_FILL.has(order.status)) return [];
+    const { releasedByGrowth: _, ...placed } = r;
+    return [{ ...placed, seenGrowth: growth }];
+  });
+
+  let ledgers = state.ledgers.map((ledger) => {
+    const spent = ours(ledger) ? spentBySide.get(ledger.side) : undefined;
+    return spent === undefined ? ledger : { ...ledger, spentGrowth: ledger.spentGrowth + spent };
+  });
+
+  for (const ledger of ledgers) {
+    if (!ours(ledger) || ledger.positionAtOpen === null) continue;
+    const now = ledger.side === OrderSide.Buy ? evidence.positionNative.long : evidence.positionNative.short;
+    // with no position to measure, room a seen order just took may have been a release's: undo them all
+    const room =
+      now === null
+        ? spentBySide.has(ledger.side)
+          ? -Infinity
+          : Infinity
+        : now - ledger.positionAtOpen - ledger.spentGrowth;
+    const onSide = (r: EnforcedRiskReservation) => sameSide(r, ledger);
+    let released = sends.filter((r) => onSide(r) && r.releasedByGrowth).reduce((t, r) => t + r.nativeSize, 0);
+    // a seen order took growth a release counted on: undo the latest releases until they fit
+    for (let i = sends.length - 1; i >= 0 && !fits(released, room); i--) {
+      const r = sends[i];
+      if (!onSide(r) || !r.releasedByGrowth) continue;
+      const { releasedByGrowth: _, ...reserved } = r;
+      sends = sends.map((o) => (o === r ? reserved : o));
+      released -= r.nativeSize;
+      changed = true;
+    }
+    for (const r of sends) {
+      if (now === null) break;
+      if (!onSide(r) || !isReserved(r) || r.positionNativeAtSend === null) continue;
+      if (!fits(r.nativeSize, now - r.positionNativeAtSend) || !fits(released + r.nativeSize, room)) continue;
+      sends = sends.map((o) => (o === r ? { ...o, releasedByGrowth: true } : o));
+      released += r.nativeSize;
+      changed = true;
+    }
+    // With nothing on the side still reserved, the releases fit only if every one of them filled:
+    // they can no longer be wrong, so their growth stays spent.
+    if (released > 0 && !sends.some((r) => onSide(r) && isReserved(r))) {
+      sends = sends.filter((r) => !(onSide(r) && r.releasedByGrowth));
+      changed = true;
+      ledgers = ledgers.map((o) => (o === ledger ? { ...o, spentGrowth: o.spentGrowth + released } : o));
+    }
   }
-  for (let i = 0; i < next.length; i++) {
-    const r = next[i];
-    if (!ours(r)) continue;
-    const now = r.side === OrderSide.Buy ? evidence.positionNative.long : evidence.positionNative.short;
-    const base = r.positionNativeAtSend;
-    if (base === null || now === null || now - base < r.nativeSize * (1 - 1e-9)) continue;
-    release(i, r.nativeSize);
-    i--;
-  }
-  return next.length === state.length ? state : next;
+  if (!changed) return state;
+  return closeIdleLedgers({ sends, ledgers });
 };
 
 /** The reservations as working entries for `EnforcedRiskBook.extraEntries`. */
@@ -120,6 +244,6 @@ export const reservedEntries = (
   account: string,
   symbol: string,
 ): EnforcedRiskWorkingEntry[] =>
-  state
-    .filter((r) => r.account === account && r.symbol === symbol)
+  state.sends
+    .filter((r) => r.account === account && r.symbol === symbol && isReserved(r))
     .map(({ side, price, nativeSize, marketFilled }) => ({ side, price, nativeSize, marketFilled }));

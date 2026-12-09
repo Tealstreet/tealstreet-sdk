@@ -29,7 +29,10 @@ import {
   releaseSeenReservations,
   reservedEntries,
   reserveUnknownSend,
+  NO_RESERVATIONS,
   type EnforcedRiskReservation,
+  type EnforcedRiskReservations,
+  type ReservationEvidence,
 } from './enforcedRiskReservations';
 
 /**
@@ -495,6 +498,18 @@ describe('available size for the slider', () => {
   });
 });
 
+const reservedIds = (state: EnforcedRiskReservations) =>
+  state.sends.filter((r) => !r.releasedByGrowth && r.seenGrowth === undefined).map((r) => r.clientOrderId);
+const spentGrowth = (state: EnforcedRiskReservations) => state.ledgers.map((ledger) => ledger.spentGrowth);
+
+/** mulberry32: a small seeded generator, so a failing run is reproducible by its number. */
+const seededRandom = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+};
+
 describe('Unknown-outcome reservations (TEAL-43)', () => {
   const reservation: EnforcedRiskReservation = {
     clientOrderId: 'c1',
@@ -506,33 +521,40 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     marketFilled: true,
     positionNativeAtSend: 0.089,
   };
+  const reserveAll = (...sends: EnforcedRiskReservation[]) => sends.reduce(reserveUnknownSend, NO_RESERVATIONS);
+  const grown = (long: number | null, orders: ReservationEvidence['orders'] = []) => ({
+    orders,
+    positionNative: { long, short: 0 },
+  });
+  const order = (clientOrderId: string, status: OrderStatus, filledNative: number | null) => ({
+    id: `v-${clientOrderId}`,
+    clientOrderId,
+    status,
+    filledNative,
+  });
 
   it('keeps an Unknown send reserved against the budget', () => {
-    const state = reserveUnknownSend([], reservation);
+    const state = reserveAll(reservation);
     const book = { ...workedExamples.linearFirstEntry(), extraEntries: reservedEntries(state, 'main', 'BTCUSDT') };
     expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'cap', availableSize: 0.049 });
   });
 
   it('releases only on the order showing up, the position growing by it, or dismissal', () => {
-    const state = reserveUnknownSend([], reservation);
-    const nothingSeen = {
-      orders: [{ id: 'other', status: OrderStatus.Open, filledNative: 0 }],
-      positionNative: { long: 0.1, short: 0 },
-    };
+    const state = reserveAll(reservation);
+    const nothingSeen = grown(0.1, [{ id: 'other', status: OrderStatus.Open, filledNative: 0 }]);
     expect(releaseSeenReservations(state, 'main', 'BTCUSDT', nothingSeen)).toBe(state);
-    expect(
-      releaseSeenReservations(state, 'main', 'BTCUSDT', {
-        ...nothingSeen,
-        orders: [{ id: 'x', clientOrderId: 'c1', status: OrderStatus.Open, filledNative: 0 }],
-      }),
-    ).toEqual([]);
-    expect(
-      releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.129, short: 0 } }),
-    ).toEqual([]);
+    // a resting order is no longer reserved; it is kept, unreserved, while it may still fill
+    const resting = releaseSeenReservations(state, 'main', 'BTCUSDT', {
+      ...nothingSeen,
+      orders: [{ id: 'x', clientOrderId: 'c1', status: OrderStatus.Open, filledNative: 0 }],
+    });
+    expect(reservedEntries(resting, 'main', 'BTCUSDT')).toEqual([]);
+    expect(resting.sends).toMatchObject([{ clientOrderId: 'c1', seenGrowth: 0.04 }]);
+    // and dropped once it is gone from the store (or final), closing the side's ledger
+    expect(releaseSeenReservations(resting, 'main', 'BTCUSDT', nothingSeen)).toEqual(NO_RESERVATIONS);
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0.129))).toEqual(NO_RESERVATIONS);
     // unknown position size proves nothing
-    expect(
-      releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [], positionNative: { long: null, short: 0 } }),
-    ).toBe(state);
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(null))).toBe(state);
     // other accounts and symbols are untouched
     expect(
       releaseSeenReservations(state, 'alt', 'BTCUSDT', {
@@ -540,103 +562,319 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
         positionNative: { long: 9, short: 0 },
       }),
     ).toBe(state);
-    expect(dismissReservation(state, 'c1')).toEqual([]);
+    expect(dismissReservation(state, 'c1')).toEqual(NO_RESERVATIONS);
     expect(dismissReservation(state, 'nope')).toBe(state);
   });
 
   it('a Creating placeholder proves nothing; a venue row matched by either id does', () => {
-    const state = reserveUnknownSend([], reservation);
-    const flat = { long: 0.089, short: 0 };
+    const state = reserveAll(reservation);
     const placeholder = { id: 'c1', clientOrderId: 'c1', status: OrderStatus.Creating, filledNative: 0 };
-    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [placeholder], positionNative: flat })).toBe(
-      state,
-    );
-    for (const order of [
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0.089, [placeholder]))).toBe(state);
+    for (const seen of [
       { id: 'c1', status: OrderStatus.Open, filledNative: 0 },
       { id: '9', clientOrderId: 'c1', status: OrderStatus.Canceled, filledNative: 0 },
     ]) {
-      expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [order], positionNative: flat })).toEqual([]);
+      expect(reservedIds(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(0.089, [seen])))).toEqual([]);
     }
   });
 
   it('spends position growth once: one fill never releases two sends', () => {
     const first = { ...reservation, clientOrderId: 'a', nativeSize: 1, positionNativeAtSend: 0 };
     const second = { ...reservation, clientOrderId: 'b', nativeSize: 1, positionNativeAtSend: 0 };
-    const state = reserveUnknownSend(reserveUnknownSend([], first), second);
-    const grown = (long: number) => ({ orders: [], positionNative: { long, short: 0 } });
+    const state = reserveAll(first, second);
     const afterOne = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(1));
-    expect(afterOne.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['b', 1]]);
+    expect(reservedIds(afterOne)).toEqual(['b']);
     // a later reconciliation of the same growth still holds the second send
     expect(releaseSeenReservations(afterOne, 'main', 'BTCUSDT', grown(1))).toBe(afterOne);
-    expect(releaseSeenReservations(afterOne, 'main', 'BTCUSDT', grown(2))).toEqual([]);
-    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(2))).toEqual([]);
+    expect(releaseSeenReservations(afterOne, 'main', 'BTCUSDT', grown(2))).toEqual(NO_RESERVATIONS);
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(2))).toEqual(NO_RESERVATIONS);
     // a send whose baseline already includes the first fill needs only its own growth
-    const later = reserveUnknownSend(reserveUnknownSend([], first), { ...second, positionNativeAtSend: 1 });
-    expect(releaseSeenReservations(later, 'main', 'BTCUSDT', grown(2))).toEqual([]);
+    const later = reserveAll(first, { ...second, positionNativeAtSend: 1 });
+    expect(releaseSeenReservations(later, 'main', 'BTCUSDT', grown(2))).toEqual(NO_RESERVATIONS);
+    // but never growth from before it went Unknown
+    expect(reservedIds(releaseSeenReservations(later, 'main', 'BTCUSDT', grown(1)))).toEqual(['b']);
     // the 0.04 example: two sends at baseline 0.089, the long reaches 0.129
-    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
-    expect(releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.129))).toHaveLength(1);
+    const pair = reserveAll(reservation, { ...reservation, clientOrderId: 'c2' });
+    expect(reservedIds(releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.129)))).toHaveLength(1);
+  });
+
+  describe('growth first, then the order of the send that really filled', () => {
+    const buy = (clientOrderId: string, nativeSize: number, positionNativeAtSend: number) => ({
+      ...reservation,
+      clientOrderId,
+      nativeSize,
+      positionNativeAtSend,
+    });
+
+    it("review B: c1 fills, growth releases c0, then c1's order shows: c0 is reserved again", () => {
+      const state = reserveAll(buy('c0', 3, 5), buy('c1', 3, 5));
+      const afterGrowth = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(8));
+      expect(reservedIds(afterGrowth)).toEqual(['c1']);
+      const seen = releaseSeenReservations(
+        afterGrowth,
+        'main',
+        'BTCUSDT',
+        grown(8, [order('c1', OrderStatus.Closed, 3)]),
+      );
+      expect(reservedIds(seen)).toEqual(['c0']);
+      expect(seen.sends).toHaveLength(1);
+      expect(spentGrowth(seen)).toEqual([3]);
+      // c0's own fill releases it
+      expect(releaseSeenReservations(seen, 'main', 'BTCUSDT', grown(11))).toEqual(NO_RESERVATIONS);
+    });
+
+    it('review A: r1 fills, growth releases r2, then r1 shows: r2 is reserved again', () => {
+      const state = reserveAll(buy('r2', 1, 0), buy('r1', 1, 0));
+      const afterGrowth = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(1));
+      expect(reservedIds(afterGrowth)).toEqual(['r1']);
+      const seen = releaseSeenReservations(
+        afterGrowth,
+        'main',
+        'BTCUSDT',
+        grown(1, [order('r1', OrderStatus.Closed, 1)]),
+      );
+      expect(reservedIds(seen)).toEqual(['r2']);
+    });
+
+    it('the guess confirmed by its own order stands, and its growth stays spent', () => {
+      const state = reserveAll(buy('c0', 3, 5), buy('c1', 3, 5));
+      const afterGrowth = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(8));
+      const confirmed = releaseSeenReservations(
+        afterGrowth,
+        'main',
+        'BTCUSDT',
+        grown(8, [order('c0', OrderStatus.Closed, 3)]),
+      );
+      expect(reservedIds(confirmed)).toEqual(['c1']);
+      expect(confirmed.sends).toHaveLength(1);
+      expect(spentGrowth(confirmed)).toEqual([3]);
+    });
+
+    it('both filled: growth releases both, and a late order changes nothing', () => {
+      const state = reserveAll(buy('c0', 3, 5), buy('c1', 3, 5));
+      const afterGrowth = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(8));
+      const both = releaseSeenReservations(afterGrowth, 'main', 'BTCUSDT', grown(11));
+      expect(both).toEqual(NO_RESERVATIONS);
+      expect(releaseSeenReservations(both, 'main', 'BTCUSDT', grown(11, [order('c1', OrderStatus.Closed, 3)]))).toBe(
+        both,
+      );
+    });
+
+    it('dismissing a growth release keeps the growth it took spent', () => {
+      const afterGrowth = releaseSeenReservations(
+        reserveAll(buy('c0', 3, 5), buy('c1', 3, 5)),
+        'main',
+        'BTCUSDT',
+        grown(8),
+      );
+      const dismissed = dismissReservation(afterGrowth, 'c0');
+      expect(reservedIds(dismissed)).toEqual(['c1']);
+      expect(spentGrowth(dismissed)).toEqual([3]);
+      expect(releaseSeenReservations(dismissed, 'main', 'BTCUSDT', grown(8))).toBe(dismissed);
+    });
+
+    it('a position that falls back reserves the guess again while another send is still reserved', () => {
+      const afterGrowth = releaseSeenReservations(
+        reserveAll(buy('c0', 3, 5), buy('c1', 3, 5)),
+        'main',
+        'BTCUSDT',
+        grown(8),
+      );
+      expect(reservedIds(releaseSeenReservations(afterGrowth, 'main', 'BTCUSDT', grown(5)))).toEqual(['c0', 'c1']);
+    });
+  });
+
+  it('never reserves less than the placed sends nobody can see yet, over random interleavings', () => {
+    // A small venue simulator. Each send is placed or not; a placed one fills in random chunks, may be
+    // cancelled, and shows in the store at a random point. Every reconciliation checks that what is
+    // reserved covers what is live and unseen, so the gate never under-counts.
+    const RUNS = 20_000;
+    let reconciliations = 0;
+    let maxSends = 0;
+    for (let run = 0; run < RUNS; run++) {
+      const random = seededRandom(run + 1);
+      const pick = (n: number) => Math.floor(random() * n);
+      const count = 2 + pick(4);
+      maxSends = Math.max(maxSends, count);
+      type Send = {
+        id: string;
+        size: number;
+        placed: boolean;
+        sent: boolean;
+        filled: number;
+        shown: boolean;
+        cancelled: boolean;
+      };
+      const sends: Send[] = Array.from({ length: count }, (_, i) => ({
+        id: `s${i}`,
+        size: 1 + pick(4),
+        placed: random() < 0.75,
+        sent: false,
+        filled: 0,
+        shown: false,
+        cancelled: false,
+      }));
+      let position = pick(5);
+      let state = NO_RESERVATIONS;
+      // each send's own steps, in order: send, then fill chunks with its showing (and maybe a cancel) mixed in
+      const queues = sends.map((send) => {
+        const own: (() => void)[] = [
+          () => {
+            send.sent = true;
+            state = reserveUnknownSend(state, {
+              ...reservation,
+              clientOrderId: send.id,
+              nativeSize: send.size,
+              positionNativeAtSend: random() < 0.05 ? null : position,
+            });
+          },
+        ];
+        if (!send.placed) return own;
+        const chunks: number[] = [];
+        for (let left = send.size; left > 0;) {
+          const chunk = 1 + pick(left);
+          chunks.push(chunk);
+          left -= chunk;
+        }
+        const cancelAt = random() < 0.2 ? pick(chunks.length + 1) : -1;
+        const tail: (() => void)[] = [];
+        chunks.forEach((chunk, i) => {
+          if (i === cancelAt) tail.push(() => (send.cancelled = true));
+          tail.push(() => {
+            if (send.cancelled) return;
+            send.filled += chunk;
+            position += chunk;
+          });
+        });
+        tail.splice(pick(tail.length + 1), 0, () => (send.shown = true));
+        return [...own, ...tail];
+      });
+      const reconcile = () => {
+        reconciliations++;
+        state = releaseSeenReservations(state, 'main', 'BTCUSDT', {
+          orders: sends
+            .filter((send) => send.shown)
+            .map((send) => ({
+              id: `v-${send.id}`,
+              clientOrderId: send.id,
+              status: send.cancelled
+                ? OrderStatus.Canceled
+                : send.filled === send.size
+                  ? OrderStatus.Closed
+                  : OrderStatus.Open,
+              filledNative: random() < 0.1 ? null : send.filled,
+            })),
+          positionNative: { long: random() < 0.05 ? null : position, short: 0 },
+        });
+        const reserved = reservedEntries(state, 'main', 'BTCUSDT').reduce(
+          (total, entry) => total + entry.nativeSize,
+          0,
+        );
+        const liveUnseen = sends
+          .filter((send) => send.sent && send.placed && !send.shown && !send.cancelled)
+          .reduce((total, send) => total + send.size - send.filled, 0);
+        if (reserved < liveUnseen) {
+          throw new Error(
+            `run ${run}: ${reserved} reserved, ${liveUnseen} live and unseen: ${JSON.stringify({ sends, state })}`,
+          );
+        }
+      };
+      for (let pending = queues; pending.length > 0; pending = queues.filter((queue) => queue.length > 0)) {
+        (pending[pick(pending.length)].shift() as () => void)();
+        if (random() < 0.6) reconcile();
+      }
+      for (const send of sends) send.shown = true;
+      reconcile();
+      // every placed send has shown and finished, so none of them is still held
+      const held = state.sends.map((r) => r.clientOrderId);
+      expect(sends.filter((send) => send.placed && held.includes(send.id))).toEqual([]);
+    }
+    expect({ runs: RUNS, maxSends }).toEqual({ runs: 20_000, maxSends: 5 });
+    expect(reconciliations).toBeGreaterThan(RUNS * 5);
   });
 
   it('a seen order spends the growth its fill made: the same fill never releases a second send', () => {
-    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
-    const closed = { id: '9', clientOrderId: 'c1', status: OrderStatus.Closed, filledNative: 0.04 };
+    const pair = reserveAll(reservation, { ...reservation, clientOrderId: 'c2' });
+    const closed = order('c1', OrderStatus.Closed, 0.04);
     // the order and its fill arrive together
-    const together = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
-      orders: [closed],
-      positionNative: { long: 0.129, short: 0 },
-    });
-    expect(together.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['c2', 0.129]]);
+    const together = releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.129, [closed]));
+    expect(reservedIds(together)).toEqual(['c2']);
+    expect(spentGrowth(together)).toEqual([0.04]);
     // the order first, its fill in a later call
-    const seenFirst = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
-      orders: [closed],
-      positionNative: { long: 0.089, short: 0 },
-    });
-    expect(seenFirst.map((r) => r.clientOrderId)).toEqual(['c2']);
-    expect(
-      releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.129, short: 0 } }),
-    ).toBe(seenFirst);
+    const seenFirst = releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.089, [closed]));
+    expect(reservedIds(seenFirst)).toEqual(['c2']);
+    expect(releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', grown(0.129))).toBe(seenFirst);
     // c2's own fill releases it
-    expect(
-      releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.169, short: 0 } }),
-    ).toEqual([]);
+    expect(releaseSeenReservations(seenFirst, 'main', 'BTCUSDT', grown(0.169))).toEqual(NO_RESERVATIONS);
   });
 
   it('a later fill never releases a second reservation at the same baseline', () => {
-    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
+    const pair = reserveAll(reservation, { ...reservation, clientOrderId: 'c2' });
     // c1 shows up resting, nothing filled yet: it spends everything it may still fill
-    const resting = releaseSeenReservations(pair, 'main', 'BTCUSDT', {
-      orders: [{ id: '9', clientOrderId: 'c1', status: OrderStatus.Open, filledNative: 0 }],
-      positionNative: { long: 0.089, short: 0 },
-    });
-    expect(resting.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['c2', 0.129]]);
+    const resting = releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.089, [order('c1', OrderStatus.Open, 0)]));
+    expect(reservedIds(resting)).toEqual(['c2']);
+    expect(spentGrowth(resting)).toEqual([0.04]);
     // c1 then fills: the long reaches 0.129, which is c1's growth, not c2's
-    const filled = { id: '9', clientOrderId: 'c1', status: OrderStatus.Closed, filledNative: 0.04 };
+    const filled = releaseSeenReservations(
+      resting,
+      'main',
+      'BTCUSDT',
+      grown(0.129, [order('c1', OrderStatus.Closed, 0.04)]),
+    );
+    expect(reservedIds(filled)).toEqual(['c2']);
+    expect(filled.sends).toHaveLength(1);
+  });
+
+  it('a send made while a seen order may still fill never takes that fill as its own', () => {
+    // c1 shows resting for 0.04 with nothing filled; c2 goes Unknown afterwards at the same position
+    const resting = releaseSeenReservations(
+      reserveAll(reservation),
+      'main',
+      'BTCUSDT',
+      grown(0.089, [order('c1', OrderStatus.Open, 0)]),
+    );
+    const later = reserveUnknownSend(resting, { ...reservation, clientOrderId: 'c2' });
+    // c1's fill reaching the position is not c2's
     expect(
-      releaseSeenReservations(resting, 'main', 'BTCUSDT', {
-        orders: [filled],
-        positionNative: { long: 0.129, short: 0 },
-      }),
-    ).toBe(resting);
+      reservedIds(
+        releaseSeenReservations(later, 'main', 'BTCUSDT', grown(0.129, [order('c1', OrderStatus.Open, 0.04)])),
+      ),
+    ).toEqual(['c2']);
+    expect(
+      reservedIds(
+        releaseSeenReservations(later, 'main', 'BTCUSDT', grown(0.129, [order('c1', OrderStatus.Closed, 0.04)])),
+      ),
+    ).toEqual(['c2']);
   });
 
   it('a cancelled order spends only what it filled; an unreadable fill spends the reserved size', () => {
-    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
-    const seen = (filledNative: number | null, status = OrderStatus.Canceled) =>
-      releaseSeenReservations(pair, 'main', 'BTCUSDT', {
-        orders: [{ id: '9', clientOrderId: 'c1', status, filledNative }],
-        positionNative: { long: 0.089, short: 0 },
-      }).map((r) => [r.clientOrderId, r.positionNativeAtSend]);
-    expect(seen(0)).toEqual([['c2', 0.089]]);
-    expect(seen(0.01)[0][1]).toBeCloseTo(0.099, 12);
-    expect(seen(null)).toEqual([['c2', 0.129]]);
-    expect(seen(NaN)).toEqual([['c2', 0.129]]);
+    const pair = reserveAll(reservation, { ...reservation, clientOrderId: 'c2' });
+    const seen = (filledNative: number | null) =>
+      spentGrowth(
+        releaseSeenReservations(
+          pair,
+          'main',
+          'BTCUSDT',
+          grown(0.089, [order('c1', OrderStatus.Canceled, filledNative)]),
+        ),
+      );
+    expect(seen(0)).toEqual([0]);
+    expect(seen(0.01)).toEqual([0.01]);
+    expect(seen(null)).toEqual([0.04]);
+    expect(seen(NaN)).toEqual([0.04]);
+  });
+
+  it('a send with no baseline is never released by growth, and growth with no ledger baseline releases nothing', () => {
+    const blind = reserveAll({ ...reservation, positionNativeAtSend: null });
+    expect(releaseSeenReservations(blind, 'main', 'BTCUSDT', grown(9))).toBe(blind);
+    const opened = reserveAll({ ...reservation, positionNativeAtSend: null }, { ...reservation, clientOrderId: 'c2' });
+    expect(releaseSeenReservations(opened, 'main', 'BTCUSDT', grown(9))).toBe(opened);
   });
 
   it('re-reserving the same client order id replaces it', () => {
-    const state = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, nativeSize: 0.01 });
-    expect(state).toHaveLength(1);
-    expect(state[0].nativeSize).toBe(0.01);
+    const state = reserveAll(reservation, { ...reservation, nativeSize: 0.01 });
+    expect(state.sends).toHaveLength(1);
+    expect(state.sends[0].nativeSize).toBe(0.01);
   });
 });
 
