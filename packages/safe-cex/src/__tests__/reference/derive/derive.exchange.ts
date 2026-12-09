@@ -5,7 +5,14 @@ import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { createPublicAPI, deriveCall } from './derive.api';
-import { emptyDeriveTicker, mapDeriveCandle, mapDeriveMarket, mapDeriveTicker } from './derive.public';
+import type { DeriveCandleWindow } from './derive.public';
+import {
+  deriveCandleWindow,
+  emptyDeriveTicker,
+  mapDeriveCandle,
+  mapDeriveMarket,
+  mapDeriveTicker,
+} from './derive.public';
 import {
   DERIVE_CANDLE_PERIODS,
   DERIVE_CANDLE_POLL_MS,
@@ -109,11 +116,10 @@ export class DeriveExchange extends BaseExchange {
     });
   };
 
-  private candles = async (id: string, period: number, start: number, end: number): Promise<Candle[]> => {
+  private candles = async (id: string, period: number, window: DeriveCandleWindow): Promise<Candle[]> => {
     const rows = await deriveCall<DeriveCandle[]>(this.publicXhr, 'public/get_tradingview_chart_data', {
       instrument_name: id,
-      start_timestamp: Math.floor(start),
-      end_timestamp: Math.floor(end),
+      ...window,
       period: String(period),
     });
     if (!Array.isArray(rows)) throw new Error('Invalid Derive candle response');
@@ -125,11 +131,9 @@ export class DeriveExchange extends BaseExchange {
     if (!market) return this.rejectPreflight('Market not found');
     const period = DERIVE_CANDLE_PERIODS[opts.interval];
     if (!period) return this.rejectPreflight('Unsupported candle interval');
-    const to = opts.to ?? Math.floor(Date.now() / 1000);
-    const from = opts.from ?? to - period * Math.min(opts.limit ?? 500, 1000);
-    if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || from > to)
-      return this.rejectPreflight('Invalid candle time range');
-    return this.candles(market.id, period, from, to);
+    const window = deriveCandleWindow(period, Date.now(), opts);
+    if (!window) return this.rejectPreflight('Invalid candle time range');
+    return this.candles(market.id, period, window);
   };
 
   listenOrderBook = (symbol: string, callback: (book: OrderBook) => void) =>
@@ -152,8 +156,7 @@ export class DeriveExchange extends BaseExchange {
         state.timer = undefined;
         if (this.isDisposed || this.candlePolls.get(key) !== state) return;
         try {
-          const now = Math.floor(Date.now() / 1000);
-          const rows = await this.candles(market.id, period, now - 2 * period, now);
+          const rows = await this.candles(market.id, period, deriveCandleWindow(period, Date.now(), { limit: 2 })!);
           if (this.candlePolls.get(key) !== state) return;
           const fresh = state.last
             ? rows.filter(
