@@ -297,11 +297,33 @@ const modelTrade = (
     }
     closable = Math.max(0, closable - (options.closedByCandidate ?? 0));
   }
-  const openingPart = (nativeSize: number) => {
-    if (!validSize(nativeSize) || closable <= 0) return nativeSize;
-    const closes = Math.min(nativeSize, closable);
-    closable -= closes;
-    return closes === nativeSize ? 0 : nativeSize - closes;
+  /** Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. */
+  const placeEntry = (
+    leg: EnforcedRiskLeg,
+  ): { readonly fillPrice: number; readonly walkAt?: number } | { readonly unknown: 'unknownSize' | 'noPrice' } => {
+    if (!validSize(leg.nativeSize)) return { unknown: 'unknownSize' };
+    const { trigger } = leg;
+    if (trigger !== undefined) {
+      if (!validPrice(trigger) || !(leg.marketFilled || validPrice(leg.price))) return { unknown: 'noPrice' };
+      if (onLossSide(trigger)) {
+        // inactive until price reaches the trigger; a limit beyond it then rests until price reaches that
+        const walkAt = leg.marketFilled
+          ? trigger
+          : isLong
+            ? Math.min(trigger, leg.price)
+            : Math.max(trigger, leg.price);
+        return { walkAt, fillPrice: entryFill(leg.marketFilled ? trigger : leg.price, leg.marketFilled) };
+      }
+      // a profit-side trigger activates before price turns toward the stops: an ordinary leg from then on
+    }
+    let legPrice = leg.price;
+    if (!validPrice(legPrice)) {
+      // a market row fills at the market; a resting row with no price could rest anywhere
+      if (!leg.marketFilled) return { unknown: 'noPrice' };
+      legPrice = reference;
+    }
+    const fillPrice = entryFill(legPrice, leg.marketFilled);
+    return !leg.marketFilled && onLossSide(legPrice) ? { walkAt: fillPrice, fillPrice } : { fillPrice };
   };
 
   const lots: Lot[] = position.lots.map((lot) => ({ ...lot }));
@@ -310,51 +332,19 @@ const modelTrade = (
   const walkItems: WalkItem[] = [];
   const addEntry = (leg: EnforcedRiskLeg, candidate: boolean) => {
     if (leg.nativeSize === 0) return;
-    if (!validSize(leg.nativeSize)) {
-      unknown ??= 'unknownSize';
+    const placed = placeEntry(leg);
+    if ('unknown' in placed) {
+      unknown ??= placed.unknown;
       return;
     }
-    const { trigger } = leg;
-    if (trigger !== undefined) {
-      if (!validPrice(trigger) || !(leg.marketFilled || validPrice(leg.price))) {
-        unknown ??= 'noPrice';
-        return;
-      }
-      if (onLossSide(trigger)) {
-        // inactive until price reaches the trigger; a limit beyond it then rests until price reaches that
-        const at = leg.marketFilled ? trigger : isLong ? Math.min(trigger, leg.price) : Math.max(trigger, leg.price);
-        walkItems.push({
-          role: 'entry',
-          candidate,
-          type: OrderType.Limit,
-          price: at,
-          fillPrice: entryFill(leg.marketFilled ? trigger : leg.price, leg.marketFilled),
-          amount: leg.nativeSize,
-          filled: 0,
-          remaining: leg.nativeSize,
-          reduceOnly: false,
-        });
-        return;
-      }
-      // a profit-side trigger activates before price turns toward the stops: an ordinary leg from then on
-    }
-    let legPrice = leg.price;
-    if (!validPrice(legPrice)) {
-      // a market row fills at the market; a resting row with no price could rest anywhere
-      if (!leg.marketFilled) {
-        unknown ??= 'noPrice';
-        return;
-      }
-      legPrice = reference;
-    }
-    const price = entryFill(legPrice, leg.marketFilled);
-    if (!leg.marketFilled && onLossSide(legPrice)) {
+    const { walkAt, fillPrice } = placed;
+    if (walkAt !== undefined) {
       walkItems.push({
         role: 'entry',
         candidate,
         type: OrderType.Limit,
-        price,
-        fillPrice: price,
+        price: walkAt,
+        fillPrice,
         amount: leg.nativeSize,
         filled: 0,
         remaining: leg.nativeSize,
@@ -363,10 +353,42 @@ const modelTrade = (
       return;
     }
     // Profit-side and market entries fill before price turns toward the stops: the worst case.
-    lots.push({ size: leg.nativeSize, price });
-    committed += fee(leg.nativeSize, price);
+    lots.push({ size: leg.nativeSize, price: fillPrice });
+    committed += fee(leg.nativeSize, fillPrice);
   };
 
+  /**
+   * One-way mode: the other side's position is closed by this side's entries in the order they fill,
+   * and only what fills after it is gone opens here. At-once fills come first, then the walk's. Fills
+   * whose order cannot be told apart (all at once, or at one walk price) close with their best prices
+   * first, leaving the worst open. An entry that cannot be placed is unknown whatever it would close.
+   */
+  const openingParts = (legs: readonly EnforcedRiskLeg[]): EnforcedRiskLeg[] => {
+    if (closable <= 0) return [...legs];
+    const better = (a: number, b: number) => (isLong ? a - b : b - a);
+    const fillOrder = legs
+      .map((leg, index) => ({ index, placed: placeEntry(leg) }))
+      .flatMap(({ index, placed }) => ('unknown' in placed ? [] : [{ index, ...placed }]))
+      .sort((a, b) => {
+        if (a.walkAt === undefined || b.walkAt === undefined) {
+          if (a.walkAt !== b.walkAt) return a.walkAt === undefined ? -1 : 1;
+        } else if (a.walkAt !== b.walkAt) {
+          return isLong ? b.walkAt - a.walkAt : a.walkAt - b.walkAt;
+        }
+        return better(a.fillPrice, b.fillPrice);
+      });
+    const opening = [...legs];
+    for (const { index } of fillOrder) {
+      if (closable <= 0) break;
+      const size = legs[index].nativeSize;
+      const closes = Math.min(size, closable);
+      closable -= closes;
+      opening[index] = { ...legs[index], nativeSize: closes === size ? 0 : size - closes };
+    }
+    return opening;
+  };
+
+  const restingEntries: EnforcedRiskLeg[] = [];
   let hasVenueStop = false;
   let overrideStopPriced = false;
   for (const order of book.orders) {
@@ -376,15 +398,12 @@ const modelTrade = (
       // a trigger order's `price` is its trigger; a stop-limit executes at its own limit once activated
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
       const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
-      addEntry(
-        {
-          price: validPrice(limit) ? limit : order.price,
-          nativeSize: openingPart(book.nativeRemaining(order)),
-          marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
-          ...(triggered ? { trigger: order.price } : {}),
-        },
-        false,
-      );
+      restingEntries.push({
+        price: validPrice(limit) ? limit : order.price,
+        nativeSize: book.nativeRemaining(order),
+        marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
+        ...(triggered ? { trigger: order.price } : {}),
+      });
       continue;
     }
     if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
@@ -400,9 +419,11 @@ const modelTrade = (
       continue;
     }
     if (!onLossSide(trigger)) continue;
-    // a stop-limit (Bybit's protective StopLoss included) exits at its limit where that is worse than the trigger
+    // a stop-limit (Bybit's protective StopLoss included) exits at its limit where that is worse than a
+    // market exit at the trigger, buffer included; a limit within the buffer exits no better than that
     const limit = order.extra?.conditionalOrderPrice;
-    const limitExit = validPrice(limit) && (isLong ? limit < trigger : limit > trigger);
+    const bufferedExit = exitFill(trigger, true);
+    const limitExit = validPrice(limit) && (isLong ? limit < bufferedExit : limit > bufferedExit);
     const size = full ? 0 : book.nativeRemaining(order);
     // a sized stop with nothing left to close protects nothing
     if (!full && size === 0) continue;
@@ -427,10 +448,9 @@ const modelTrade = (
     });
   }
   if (!options.withoutWorkingEntries) {
-    for (const entry of book.extraEntries ?? []) {
-      if (entry.side === entrySide) addEntry({ ...entry, nativeSize: openingPart(entry.nativeSize) }, false);
-    }
+    for (const entry of book.extraEntries ?? []) if (entry.side === entrySide) restingEntries.push(entry);
   }
+  for (const leg of openingParts(restingEntries)) addEntry(leg, false);
 
   let stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
   const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
@@ -619,6 +639,8 @@ export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRi
       closedByCandidate: exposure.reducingSize,
     });
   const after = withCandidate(openingLegs);
+  // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
+  if (after.unknown) return refusal(after.unknown, exposure, before);
   if (after.candidateBeyondLastStop) return refusal('beyondLastStop', exposure, before);
   if (!Number.isFinite(after.committedLoss)) {
     return refusal(before.stopState === 'sizedLadder' ? 'needsAttachedStop' : 'notFullyStopped', exposure, before);
@@ -660,7 +682,7 @@ const solveAvailableSize = (
   const lotsOf = (size: number) => Math.round(roundToNearestMultipleDown(size, lotStep) / lotStep);
   const fitsAt = (lots: number) => {
     const model = evaluate(sizeOf(lots));
-    return Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+    return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
   };
   const budget = maxLoss - committedBefore;
   const cost = evaluate(requested).committedLoss - committedBefore;
@@ -818,10 +840,11 @@ const stoppedLoss = (model: TradeModel) =>
   Number.isFinite(model.committedLoss) ? model.committedLoss : model.slices.reduce((total, s) => total + s.loss, 0);
 
 /**
- * The farthest trigger for `stopOrderId` that keeps committed loss within the max loss
- * (§5.6, row 19): a bisection over the forward function, rounded toward the market to the
- * price tick. Null when no price on the stop's side of the market fits, or the walk cannot
- * price that stop.
+ * A trigger for `stopOrderId` that keeps committed loss within the max loss (§5.6, row 19): a
+ * bisection over the forward function, rounded toward the market to the price tick. It is the
+ * farthest fitting tick wherever loss grows monotonically with distance; where it does not, it
+ * is a fitting tick, never one past the max loss. Null when no price on the stop's side of the
+ * market fits, or the walk cannot price that stop.
  */
 export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: string): number | null => {
   const { policy } = book;
@@ -838,7 +861,8 @@ export const maxLossStopPrice = (book: EnforcedRiskBook, side: PositionSide, sto
     return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + EPSILON;
   };
   let near = isLong ? reference - tick : reference + tick;
-  let far = isLong ? tick : reference * 100;
+  // rounded toward the market, so the far bound is itself a tick
+  let far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   if (!(near > 0) || !fitsAt(near)) return null;
   if (fitsAt(far)) return far;
   for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
