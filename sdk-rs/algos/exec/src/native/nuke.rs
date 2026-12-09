@@ -1,5 +1,5 @@
 use super::{Adapter, CancelAllScope, serialize_error, translate};
-use crate::{Host, protection, rows};
+use crate::{Host, placement, protection, rows};
 use safe_cex_engine::command::decode_command;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
@@ -18,6 +18,7 @@ impl Adapter {
         let mut cancelled = 0;
         let mut swept = 0;
         let mut cancelled_symbols = Vec::new();
+        let mut uncancelled = Vec::new();
         let mut close_failures = Vec::new();
         // Running chasers and TWAPs would place again after the cancels below, so a
         // close-all would not close all: stop them first, waiting for their cancels.
@@ -59,14 +60,81 @@ impl Adapter {
                         cancelled += 1;
                         cancelled_symbols.push(target);
                     }
-                    Err(error) => failures.push(named(error, "cancel", &target)),
+                    Err(error) => {
+                        failures.push(named(error, "cancel", &target));
+                        uncancelled.push(target);
+                    }
                 }
             }
         }
         if !matches!(mode, "orders" | "ord") {
+            let (option_positions, mut positions): (Vec<_>, Vec<_>) =
+                open_positions(&self.snapshot())
+                    .into_iter()
+                    .partition(|position| self.is_option(position));
+            // A close-all cancels nothing else, but an option's orders still go first.
+            if matches!(mode, "positions" | "pos") {
+                let mut symbols: Vec<String> = option_positions
+                    .iter()
+                    .filter_map(|p| p["symbol"].as_str().map(str::to_owned))
+                    .collect();
+                symbols.sort();
+                symbols.dedup();
+                for symbol in symbols {
+                    let command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol});
+                    let Ok(command) = decode_command(&command.to_string()) else {
+                        uncancelled.push(symbol);
+                        continue;
+                    };
+                    match self.run_command(command).await {
+                        Ok(_) => {
+                            completed += 1;
+                            cancelled += 1;
+                        }
+                        Err(error) => {
+                            failures.push(named(error, "cancel", &symbol));
+                            uncancelled.push(symbol);
+                        }
+                    }
+                }
+            }
+            // Each option gets ONE reduce-only IOC limit at its band edge: never a
+            // market order, never a retry. Whatever stays open is reported below.
+            let mut option_attempts = Vec::new();
+            for position in option_positions {
+                if self.cx.scope.is_disposed() {
+                    return Err(
+                        json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
+                    );
+                }
+                let order = match self.option_close(&position, &uncancelled) {
+                    Err(reason) => {
+                        option_attempts.push(OptionAttempt::NotSent(position, reason));
+                        continue;
+                    }
+                    Ok(order) => order,
+                };
+                match self.nuke_command("placeOrder", json!([order])).await {
+                    Ok(value) if value.as_array().is_some_and(|a| a.iter().all(Value::is_string)) => {
+                        ids.extend(value.as_array().into_iter().flatten().cloned());
+                        completed += 1;
+                        closed += 1;
+                        option_attempts.push(OptionAttempt::Accepted(position));
+                    }
+                    Ok(_) => option_attempts.push(OptionAttempt::Failed(
+                        position,
+                        json!({"message":"The exchange reply didn’t confirm this order. Check your open orders before trying again.","outcome":"unknown"}),
+                    )),
+                    Err(error) => {
+                        if let Some(partial) = error["partialOrderIds"].as_array() {
+                            ids.extend(partial.iter().cloned());
+                        }
+                        option_attempts.push(OptionAttempt::Failed(position, error));
+                    }
+                }
+            }
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
-            let mut positions = open_positions(&self.snapshot());
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -109,7 +177,7 @@ impl Adapter {
                         safe_cex_algos::executor::sleep_ms(NUKE_READ_SETTLE_MS).await;
                         let remaining = NUKE_FLAT_SETTLE_MS - NUKE_READ_SETTLE_MS;
                         for _ in 0..remaining / NUKE_CLOSE_RETRY_MS {
-                            if open_positions(&self.snapshot()).is_empty() {
+                            if self.open_non_options().is_empty() {
                                 break;
                             }
                             safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
@@ -121,11 +189,17 @@ impl Adapter {
                         );
                     }
                     let read = self.read_fresh_positions().await;
-                    let store_open = open_positions(&self.snapshot());
-                    let open = match read {
+                    let store_open = self.open_non_options();
+                    let open: Vec<OpenRow> = match read {
                         Ok(answer) => {
                             skipped = answer.skipped;
-                            answer.open
+                            // Options are closed once, above, and reported below.
+                            let store = self.cx.port.store();
+                            answer
+                                .open
+                                .into_iter()
+                                .filter(|row| !store.is_option(&row.symbol))
+                                .collect()
                         }
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
@@ -178,7 +252,7 @@ impl Adapter {
                 }
                 // Retry only a failed close whose position still shows open; a
                 // close that succeeded behind a lagging store is never resent.
-                let open = open_positions(&self.snapshot());
+                let open = self.open_non_options();
                 failed.retain(|(position, _)| {
                     open.iter().any(|row| {
                         row["symbol"] == position["symbol"] && row["side"] == position["side"]
@@ -201,6 +275,14 @@ impl Adapter {
                 failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
             }
             failures.append(&mut close_failures);
+            match self.options_left_open(option_attempts).await {
+                Some(mut left) => failures.append(&mut left),
+                None => {
+                    return Err(
+                        json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
+                    );
+                }
+            }
             if !skipped.is_empty() {
                 failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {} on no listed market", skipped.join(", "))}));
             }
@@ -280,6 +362,130 @@ impl Adapter {
             }
             Err(error)
         }
+    }
+    fn is_option(&self, position: &Value) -> bool {
+        position["symbol"]
+            .as_str()
+            .is_some_and(|symbol| self.cx.port.store().is_option(symbol))
+    }
+    /// Open positions nuke closes and retries the ordinary way: every non-option.
+    fn open_non_options(&self) -> Vec<Value> {
+        open_positions(&self.snapshot())
+            .into_iter()
+            .filter(|position| !self.is_option(position))
+            .collect()
+    }
+    /// The one close nuke sends for an option position, or why it sends none.
+    /// Only a long closes: the sole band any venue publishes is a lower one
+    /// (`limits.price.min`), so a short's buy has no edge to price at.
+    fn option_close(&self, position: &Value, uncancelled: &[String]) -> Result<Value, String> {
+        let symbol = position["symbol"].as_str().unwrap_or("unknown");
+        if uncancelled
+            .iter()
+            .any(|target| target == symbol || target == "all symbols")
+        {
+            return Err(OPTION_UNCANCELLED.into());
+        }
+        if position["side"] != "long" {
+            return Err(OPTION_NO_UPPER_BAND.into());
+        }
+        let ioc = self.cx.port.capabilities().options.is_some_and(|options| {
+            options
+                .time_in_force
+                .contains(&safe_cex_engine::model::TimeInForce::ImmediateOrCancel)
+        });
+        if !ioc {
+            return Err(OPTION_NO_IOC.into());
+        }
+        let store = self.snapshot();
+        let market = rows(&store, "markets")
+            .iter()
+            .find(|m| m["symbol"] == symbol)
+            .cloned()
+            .ok_or_else(|| format!("its market isn’t listed. {OPTION_CLOSE_YOURSELF}"))?;
+        let positive = |value: &Value| value.as_f64().filter(|p| p.is_finite() && *p > 0.);
+        let price = positive(&market["limits"]["price"]["min"])
+            .or_else(|| positive(&market["precision"]["price"]))
+            .ok_or_else(|| {
+                format!(
+                    "the exchange publishes no price band or tick for it. {OPTION_CLOSE_YOURSELF}"
+                )
+            })?;
+        let amount = placement::native_position(position, &market)
+            .map_err(|message| format!("{message}. {OPTION_CLOSE_YOURSELF}"))?;
+        placement::prepare_order(
+            json!({"symbol":symbol,"side":"sell","type":"limit","price":price,"amount":amount,
+                "reduceOnly":true,"timeInForce":"ImmediateOrCancel"}),
+            &store,
+        )
+        .map_err(|message| format!("{message}. {OPTION_CLOSE_YOURSELF}"))
+    }
+    /// Every option position still open once its close settles, named with why.
+    /// `None` when the account closed while waiting.
+    async fn options_left_open(&self, attempts: Vec<OptionAttempt>) -> Option<Vec<Value>> {
+        let sent: Vec<&Value> = attempts
+            .iter()
+            .filter_map(|attempt| match attempt {
+                OptionAttempt::Accepted(position) | OptionAttempt::Failed(position, _) => {
+                    Some(position)
+                }
+                OptionAttempt::NotSent(..) => None,
+            })
+            .collect();
+        let still_open = |open: &[Value], position: &Value| {
+            open.iter()
+                .any(|row| row["symbol"] == position["symbol"] && row["side"] == position["side"])
+        };
+        if !sent.is_empty() {
+            for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
+                let open = open_positions(&self.snapshot());
+                if !sent.iter().any(|position| still_open(&open, position)) {
+                    break;
+                }
+                safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
+                if self.cx.scope.is_disposed() {
+                    return None;
+                }
+            }
+        }
+        let open: Vec<Value> = open_positions(&self.snapshot())
+            .into_iter()
+            .filter(|position| self.is_option(position))
+            .collect();
+        Some(
+            open.iter()
+                .map(|row| {
+                    let attempt = attempts.iter().find(|attempt| still_open(&[row.clone()], attempt.position()));
+                    let (reason, outcome) = match attempt {
+                        Some(OptionAttempt::NotSent(_, reason)) => (reason.clone(), Some(json!("notSent"))),
+                        Some(OptionAttempt::Failed(_, error)) => (
+                            format!(
+                                "the immediate-or-cancel close failed, and nuke never retries an option close: {}",
+                                error["message"].as_str().unwrap_or("command failed")
+                            ),
+                            error.get("outcome").cloned(),
+                        ),
+                        Some(OptionAttempt::Accepted(_)) => (OPTION_UNFILLED.into(), None),
+                        None => (OPTION_APPEARED.into(), Some(json!("notSent"))),
+                    };
+                    let symbol = row["symbol"].as_str().unwrap_or("unknown");
+                    let mut failure = json!({
+                        "message": format!(
+                            "{symbol} {} option position of {} was left open: {reason}",
+                            row["side"].as_str().unwrap_or(""),
+                            row["contracts"]
+                        ),
+                        "symbol": symbol,
+                        "operation": "close",
+                        "option": true,
+                    });
+                    if let Some(outcome) = outcome {
+                        failure["outcome"] = outcome;
+                    }
+                    failure
+                })
+                .collect(),
+        )
     }
     /// The traded symbols, each with its cancel: open orders, open positions and
     /// the host's attempted placements; on a venue-wide cancel, that cancel alone.
@@ -376,6 +582,31 @@ const NUKE_NOT_CONFIRMED: &str = "Nuke couldn’t confirm all positions were clo
 /// The target an account-wide cancel is named by in a nuke's failures.
 const ACCOUNT_TARGET: &str = "the account";
 const NUKE_ORDERS_MAY_REMAIN: &str = "Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.";
+/// The action every option left open ends with: nuke never closes one at market.
+const OPTION_CLOSE_YOURSELF: &str = "Close it with a limit order.";
+const OPTION_NO_UPPER_BAND: &str = "the exchange publishes no upper price band, and nuke never closes an option at market. Close it with a limit order.";
+const OPTION_NO_IOC: &str = "the exchange accepts no immediate-or-cancel order on options, and nuke never closes an option at market. Close it with a limit order.";
+const OPTION_UNCANCELLED: &str = "its orders weren’t confirmed cancelled, so nuke didn’t close it. Check your open orders, then close it with a limit order.";
+const OPTION_UNFILLED: &str = "the immediate-or-cancel close at the edge of the price band didn’t fill in full, and nuke never retries an option close or closes one at market. Close it with a limit order.";
+const OPTION_APPEARED: &str = "it appeared after nuke’s close round, and nuke never retries an option close. Close it with a limit order.";
+
+/// What nuke did with one option position's single close.
+enum OptionAttempt {
+    NotSent(Value, String),
+    Accepted(Value),
+    Failed(Value, Value),
+}
+
+impl OptionAttempt {
+    fn position(&self) -> &Value {
+        match self {
+            Self::NotSent(position, _) | Self::Accepted(position) | Self::Failed(position, _) => {
+                position
+            }
+        }
+    }
+}
+
 const NUKE_UNSEEN_ORDERS: &str =
     "Cancellation doesn’t cover every newly placed order on this exchange. Check your open orders.";
 
