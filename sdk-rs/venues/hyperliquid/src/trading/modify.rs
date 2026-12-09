@@ -19,6 +19,9 @@ pub(super) const QUOTE_UNAVAILABLE: &str =
     "a fresh opposing quote is unavailable; load the order book and try again";
 const QUOTE_MAX_AGE_MS: f64 = 5_000.;
 const QUOTE_MAX_FUTURE_SKEW_MS: f64 = 1_000.;
+/// HL pushes bbo only on change, so a quiet book's quote can expire between sizing and
+/// release; one that would not stay fresh this much longer is re-read first (F3N).
+const QUOTE_HEADROOM_MS: f64 = 1_000.;
 
 pub(super) struct Quote {
     symbol: String,
@@ -62,6 +65,15 @@ impl Hyperliquid {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
     ) -> Result<(), &'static str> {
+        self.amend_quote_check_at(cx, opts, cx.protocol_now())
+    }
+
+    fn amend_quote_check_at(
+        &self,
+        cx: &Cx<'_, Pending>,
+        opts: &PlaceOrderOpts,
+        now: f64,
+    ) -> Result<(), &'static str> {
         let market = cx.store.market(&opts.symbol).ok_or(QUOTE_UNAVAILABLE)?;
         let price: f64 = price_wire(
             opts.price.unwrap_or(0.),
@@ -71,7 +83,7 @@ impl Hyperliquid {
         .map_err(|_| QUOTE_UNAVAILABLE)?
         .parse()
         .map_err(|_| QUOTE_UNAVAILABLE)?;
-        self.modify_quote_check(&opts.symbol, opts.side, price, cx.protocol_now())
+        self.modify_quote_check(&opts.symbol, opts.side, price, now)
     }
 
     pub(crate) fn modify_quote_check(
@@ -156,7 +168,10 @@ impl Hyperliquid {
         let Some(Step::Modify { opts, .. }) = job.steps.front() else {
             return false;
         };
-        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
+        let release_by = cx.protocol_now() + QUOTE_HEADROOM_MS;
+        if job.amend_quote_read
+            || self.amend_quote_check_at(cx, opts, release_by) != Err(QUOTE_UNAVAILABLE)
+        {
             return false;
         }
         let symbol = opts.symbol.clone();

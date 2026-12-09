@@ -430,3 +430,78 @@ fn an_unsubscribed_amend_reads_its_own_opposing_quote_before_writing() {
         )));
     }
 }
+
+#[test]
+fn an_amend_unknown_fence_clears_once_a_fresh_orders_read_settles_it() {
+    let mut e = begin(false);
+    let (request, _) = quote_read(&mut e);
+    reply(&mut e, &request, 200, &quote_body("BTC", 2000., 51.));
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2334.);
+    let write = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/exchange") => Some(request.clone()),
+            _ => None,
+        })
+        .expect("native modify");
+    reply(&mut e, &write, 503, "unavailable");
+    let mut actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|action| matches!(action,
+        Action::Notice(Notice::CommandFailed { command: 7, error })
+            if error.outcome == Some(Outcome::Unknown)
+    )));
+    // Every owed census read answers with the order still resting, unchanged.
+    let row = serde_json::json!([{
+        "coin":"BTC","oid":9,"side":"B","limitPx":"40","origSz":"1","sz":"1",
+        "reduceOnly":false,"orderType":"Limit","tif":"Alo","children":[],"timestamp":1
+    }])
+    .to_string();
+    let mut now = 2400.;
+    for _ in 0..4 {
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        actions = Vec::new();
+        for r in reads {
+            now += 100.;
+            e.handle(
+                now,
+                Event::HttpResponse {
+                    request: r.id,
+                    response: safe_cex_engine::Response {
+                        status: 200,
+                        headers: "",
+                        body: &row,
+                    },
+                },
+            );
+            actions.extend(prepared_now(&mut e));
+        }
+        actions = advance_packet_timers(&mut e, actions, now + 2_000.);
+        now += 2_000.;
+    }
+    e.handle_command(
+        now + 100.,
+        Command::AmendOrder {
+            command: 8,
+            id: "9".into(),
+            price: Some(46.),
+            amount: None,
+        },
+        Some(20_000),
+    )
+    .unwrap();
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.message.contains("An earlier order hasn’t been confirmed")
+        )),
+        "a reconciled amend Unknown must not fence every later edit (F3R): {actions:?}"
+    );
+}

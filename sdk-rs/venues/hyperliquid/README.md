@@ -136,6 +136,10 @@ orders and protection. A definite replacement refusal retains its native reason
 alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
 contracts must be edited on Hyperliquid until reconstruction can preserve them.
+That refusal, and the frame-fed unverified entry-linkage refusal, carry the typed
+`PROTECTIVE_AMEND_REFUSED` NotSent warning with the way forward in the text (DZG,
+F1W). The mid-write linkage vetoes and the unconfirmed-protection outcomes keep their
+existing severity.
 
 ## Native limit amends
 
@@ -242,7 +246,10 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes trigger the bounded on-demand read above; if it cannot
+missing or stale quotes trigger the bounded on-demand read above. HL pushes bbo only
+when it changes, so at sizing a quote that would not stay fresh for one more second
+counts as stale too: otherwise a quiet book's quote passes sizing and expires before
+the final release claim (F3N). If the read cannot
 provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
 the best ask for a buy or best bid for a sell; equality crosses. No mark fallback

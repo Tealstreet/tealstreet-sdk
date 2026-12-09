@@ -613,7 +613,12 @@ impl Hyperliquid {
                     return;
                 };
                 if self.account.native_linked_orders.contains(&id) {
-                    cx.refuse_command(Operation::Mutation, not_sent("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged"));
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        safe_cex_engine::protective_amend::refused(Some(
+                            protective::LINKED_CHILDREN.into(),
+                        )),
+                    );
                     return;
                 }
                 if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
@@ -2245,6 +2250,16 @@ impl Hyperliquid {
                     return;
                 }
                 self.release_trade_builder(cx);
+            }
+            Err(error)
+                if [
+                    protective::LINKED_CHILDREN,
+                    protective::UNVERIFIED_ENTRY_LINK,
+                ]
+                .contains(&error.as_str()) =>
+            {
+                let error = safe_cex_engine::protective_amend::refused(Some(error));
+                self.finish_trade(cx, Err(error));
             }
             Err(error) => {
                 let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));

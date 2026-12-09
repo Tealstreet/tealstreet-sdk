@@ -4,6 +4,10 @@ use crate::wire::OrderRow;
 use safe_cex_engine::Store;
 use safe_cex_engine::error::Protection;
 
+/// Known native linkage cannot be rebuilt by an edit, so these refuse NotSent as typed
+/// protective-amend warnings (DZG, F1W): expected, with a way forward in the text.
+pub(crate) const LINKED_CHILDREN: &str = "Hyperliquid can't safely edit an order with attached TP/SL; order unchanged. Edit it on Hyperliquid, or cancel it and place it again with its TP/SL.";
+pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
 /// A mark that would not stay fresh this long past sizing (or until the amend bound,
@@ -40,7 +44,7 @@ impl Hyperliquid {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
         if self.account.native_linked_orders.contains(id) {
-            return Err("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged".into());
+            return Err(LINKED_CHILDREN.into());
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if row.children.is_none()
@@ -142,7 +146,7 @@ impl Hyperliquid {
         .then_some("positionTpsl");
         // A child's empty children list does not prove it has no entry parent.
         if cx.frame_fed() && grouping.is_none() {
-            return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
+            return Err(UNVERIFIED_ENTRY_LINK.into());
         }
         if !cx.store.loaded().positions {
             return Err("Hyperliquid positions still loading; try again".into());

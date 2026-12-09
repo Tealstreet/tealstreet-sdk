@@ -26,6 +26,13 @@ wire price. Mid/mark eligibility alone does not establish passivity. Missing/sta
 quotes get one bounded on-demand depth read after sizing; unavailable or crossing
 evidence refuses NotSent before release, including HIP-3. A later venue refusal can
 still report a cancelled original. Socket retirement clears retained BBO evidence.
+At sizing, a quote with less than one second of freshness left counts as missing,
+because HL pushes bbo only on change and a quiet book's quote can expire before
+release (F3N).
+
+Known native TP/SL linkage (DZG) and frame-fed unverified entry linkage (F1W) refuse
+as `PROTECTIVE_AMEND_REFUSED` NotSent warnings. Keep the guard: the native modify's
+effect on `normalTpsl` children has not been verified live.
 
 Protective source capture distinguishes positions still loading (NotSent, try again)
 from a loaded account with no matching position (the existing closed-position refusal).

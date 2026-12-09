@@ -2095,3 +2095,97 @@ fn native_amend_quote_allows_bounded_future_skew_but_refuses_large_skew() {
         }
     }
 }
+
+fn assert_linked_warning(error: &VenueError) {
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused),
+        "an expected linked-order refusal is a typed warning (DZG): {error:?}"
+    );
+    assert!(error.message.contains("attached"), "{error:?}");
+    assert!(error.message.contains("on Hyperliquid"), "{error:?}");
+}
+
+#[test]
+fn a_known_linked_entry_or_leg_amend_is_a_typed_warning_refusal() {
+    for target in [9, 10] {
+        let (mut e, socket) = ready("disabled");
+        let mut parent = limit("B", "90", "1", "1", "Gtc");
+        parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
+        resting(&mut e, socket, parent);
+        let child = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","children":[]});
+        resting(&mut e, socket, child);
+        e.handle(
+            2001.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: target.to_string(),
+                price: Some(85.0),
+                amount: None,
+            }),
+        );
+        let output = fire_timers(&mut e);
+        assert_eq!(exchange_writes(&output), 0);
+        assert_linked_warning(&failed(&output).expect("refused"));
+        assert!(!unknown_event(&output));
+    }
+}
+
+#[test]
+fn children_first_seen_by_the_sizing_read_are_a_typed_warning_refusal() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let issued = fire_timers(&mut e);
+    let read = order_status_read(&issued).expect("sizing read");
+    let mut source = limit("B", "90", "1", "1", "Gtc");
+    source["children"] = json!([{"oid":10}]);
+    reply(
+        &mut e,
+        &read,
+        200,
+        &json!({"status":"order","order":{"order":source,"status":"open"}}).to_string(),
+    );
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 0);
+    assert_linked_warning(&failed(&output).expect("refused"));
+    assert!(!unknown_event(&output));
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+}
+
+#[test]
+fn a_streamed_quote_too_old_to_last_until_release_is_reread_before_the_write() {
+    let (mut e, socket) = ready("disabled");
+    let frame = json!({"channel":"orderUpdates","data":[{"order":limit("B", "90", "1", "1", "Gtc"),"status":"open"}]});
+    message(&mut e, socket, 1900.0, &frame.to_string());
+    prepared_now(&mut e);
+    // HL pushes bbo only on change: a quiet book is still 4.8 s old at sizing.
+    quote(&mut e, socket, "BTC", 2001. - 4_800., 99., 101.);
+    amend(&mut e, 85.0, None);
+    let issued = fire_timers(&mut e);
+    let read = order_status_read(&issued).expect("sizing read");
+    answer_order_status(&mut e, &read);
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 0, "{output:?}");
+    assert!(failed(&output).is_none(), "{output:?}");
+    let depth = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("a quote that would expire before release is read again (F3N)");
+    let at = safe_cex_engine::test_support::dispatch_now(&e);
+    reply(
+        &mut e,
+        &depth,
+        200,
+        &json!({"coin":"BTC","time":at,"levels":[
+            [{"px":"99","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]
+        ]})
+        .to_string(),
+    );
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 1, "{output:?}");
+}
