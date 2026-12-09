@@ -421,7 +421,8 @@ const processOrdersRiskForPositions = (
             orderPnl === rollingUnrealizedPnl
               ? `PnL: ${formatPnl(orderPnl)}`
               : `RPnL: ${orderPnl > 0 ? `+${formatPnl(orderPnl)}` : formatPnl(orderPnl)} UPnL: ${formatPnl(rollingUnrealizedPnl)}`,
-          fee: multiply((sizeBefore - sizeAfter) * order.price, makerFee),
+          // the pre-walk operand, not `sizeBefore - sizeAfter`: float subtraction would move the fee
+          fee: multiply((order.reduceOnly ? realized : order.remaining) * order.price, makerFee),
           positionSize: sizeAfter,
         });
       }

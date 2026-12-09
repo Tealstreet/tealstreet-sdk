@@ -115,6 +115,185 @@ describe('calculateOrdersRisk loss walk (pinned across the walkLossDirection ext
   });
 });
 
+describe('calculateOrdersRisk parity across the branches the walk replaced', () => {
+  // Each snapshot was generated against the pre-extraction risk.ts (merge base); sizes are
+  // chosen so `sizeBefore - sizeAfter` does not round-trip in floating point.
+  const stop = (overrides: Partial<Order>) =>
+    order({ type: OrderType.StopLoss, side: OrderSide.Sell, reduceOnly: true, ...overrides });
+
+  it('prices a reduce-only partial stop fee from its own size', () => {
+    const risk = calculateOrdersRisk(
+      [market],
+      [ticker],
+      [position({})],
+      [
+        stop({ id: 'tenth', price: 59_500, amount: 0.01, remaining: 0.01 }),
+        stop({ id: 'odd', price: 59_400, amount: 0.03, remaining: 0.03 }),
+        stop({ id: 'full', price: 59_000, amount: 0, remaining: 0 }),
+      ],
+    );
+    expect(risk).toMatchInlineSnapshot(`
+      {
+        "full": [
+          {
+            "fee": 1.7700000000000005,
+            "isLookingLikeAFullStop": true,
+            "orderLinePosSide": "long",
+            "orderLineText": "PnL: -83.00",
+            "orderPnl": -60.00000000000001,
+            "positionSize": 0,
+            "rollingUnrealizedPnl": -60.00000000000001,
+            "totalRealizedPnl": -83,
+          },
+        ],
+        "odd": [
+          {
+            "fee": 0.3564,
+            "orderLinePosSide": "long",
+            "orderLineText": "RPnL: -18.00 UPnL: -54.00",
+            "orderPnl": -18,
+            "positionSize": 0.06000000000000001,
+            "rollingUnrealizedPnl": -54.00000000000001,
+            "totalRealizedPnl": -23,
+          },
+        ],
+        "tenth": [
+          {
+            "fee": 0.119,
+            "orderLinePosSide": "long",
+            "orderLineText": "RPnL: -5.00 UPnL: -50.00",
+            "orderPnl": -5,
+            "positionSize": 0.09000000000000001,
+            "rollingUnrealizedPnl": -50,
+            "totalRealizedPnl": -5,
+          },
+        ],
+      }
+    `);
+  });
+
+  it('keeps a short ladder ending at a sized trailing stop', () => {
+    const risk = calculateOrdersRisk(
+      [market],
+      [ticker],
+      [position({ side: PositionSide.Short, contracts: -1.1, notional: 66_000 })],
+      [
+        order({ id: 'entry', side: OrderSide.Sell, price: 60_300, amount: 0.7, remaining: 0.7 }),
+        stop({ id: 'partial', side: OrderSide.Buy, price: 60_500, amount: 0.3, remaining: 0.3 }),
+        stop({ id: 'trail', side: OrderSide.Buy, type: OrderType.TrailingStopLoss, price: 61_000, amount: 0.2 }),
+        stop({ id: 'after', side: OrderSide.Buy, price: 61_500, amount: 0, remaining: 0 }),
+      ],
+    );
+    expect(risk).toMatchInlineSnapshot(`
+      {
+        "entry": [
+          {
+            "fee": 8.442,
+            "orderLinePosSide": "short",
+            "orderLineText": "UPnL: -330.00",
+            "orderPnl": 0,
+            "positionSize": 1.8,
+            "rollingUnrealizedPnl": -330,
+            "totalRealizedPnl": 0,
+          },
+        ],
+        "partial": [
+          {
+            "fee": 3.63,
+            "orderLinePosSide": "short",
+            "orderLineText": "RPnL: -115.00 UPnL: -690.00",
+            "orderPnl": -115.00000000000072,
+            "positionSize": 1.5,
+            "rollingUnrealizedPnl": -690.0000000000044,
+            "totalRealizedPnl": -115.00000000000072,
+          },
+        ],
+        "trail": [
+          {
+            "fee": 45.75,
+            "isLookingLikeAFullStop": true,
+            "orderLinePosSide": "short",
+            "orderLineText": "PnL: -1,440.00",
+            "orderPnl": -1325.0000000000036,
+            "positionSize": 0,
+            "rollingUnrealizedPnl": -1325.0000000000036,
+            "totalRealizedPnl": -1440.0000000000043,
+          },
+        ],
+      }
+    `);
+  });
+
+  it('keeps a non-reduce-only trigger that flips the position', () => {
+    const risk = calculateOrdersRisk(
+      [market],
+      [ticker],
+      [position({ contracts: 0.3 })],
+      [
+        stop({ id: 'flip', price: 59_500, amount: 0.7, remaining: 0.7, reduceOnly: false }),
+        order({ id: 'beyond', price: 59_000, amount: 0.1, remaining: 0.1 }),
+      ],
+    );
+    expect(risk).toMatchInlineSnapshot(`
+      {
+        "flip": [
+          {
+            "fee": 8.33,
+            "orderLinePosSide": "long",
+            "orderLineText": "PnL: -150.00",
+            "orderPnl": -150,
+            "positionSize": -0.39999999999999997,
+            "rollingUnrealizedPnl": -150,
+            "totalRealizedPnl": -150,
+          },
+        ],
+      }
+    `);
+  });
+
+  it('skips a symbol with no price and walks both sides of a flat one-way book', () => {
+    const risk = calculateOrdersRisk(
+      [market],
+      [ticker],
+      [
+        position({ contracts: 0, notional: 0 }),
+        position({ id: 'q', symbol: 'ETHUSDT', contracts: 1.1, entryPrice: 3_000 }),
+      ],
+      [
+        order({ id: 'buy', price: 59_700, amount: 0.3, remaining: 0.3 }),
+        order({ id: 'sell', side: OrderSide.Sell, price: 60_400, amount: 0.3, remaining: 0.3 }),
+        stop({ id: 'noPrice', symbol: 'ETHUSDT', price: 2_900, amount: 0.3, remaining: 0.3 }),
+      ],
+    );
+    expect(risk).toMatchInlineSnapshot(`
+      {
+        "buy": [
+          {
+            "fee": 3.582,
+            "orderLinePosSide": "long",
+            "orderLineText": "Opens Long",
+            "orderPnl": 0,
+            "positionSize": 0.3,
+            "rollingUnrealizedPnl": -0,
+            "totalRealizedPnl": 0,
+          },
+        ],
+        "sell": [
+          {
+            "fee": 3.624,
+            "orderLinePosSide": "short",
+            "orderLineText": "Opens Short",
+            "orderPnl": 0,
+            "positionSize": 0.3,
+            "rollingUnrealizedPnl": -0,
+            "totalRealizedPnl": 0,
+          },
+        ],
+      }
+    `);
+  });
+});
+
 describe('walkLossDirection', () => {
   it('re-averages entries, closes partial slices and ends at the full stop', () => {
     const steps = walkLossDirection({ size: 0.1, entryPrice: 60_000 }, ladder);
