@@ -25,5 +25,10 @@ so `src/history.rs` stops on `num_pages` and never on an empty page. In a scope 
 `Cx` escapes, `scripts/check-request-context.py` counts any macro that names a variable
 called `request`. That is why `history_request` binds its read as `r`.
 
+Every sign request opens with a `src/statement.rs` statement, and the venue's digests
+come from that statement. A keyless server's device rebuilds them from the same text, so
+change a digest only in `statement.rs`, never beside it. Result values are
+`[sha256, address, signature...]`; `auth::signature` reads the address at index 1.
+
 `REFERRAL_CODE` in `src/lib.rs` is the only copy of Tealstreet's referral wallet. Derive has
 not confirmed it yet.

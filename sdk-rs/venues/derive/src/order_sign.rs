@@ -2,9 +2,8 @@
 //! address-bound claim and the expiry from the dispatch stamp, so both are fixed
 //! only once the request is about to leave. The same step adds the session-login
 //! headers every private call carries.
-use crate::sign::{
-    Action, E18, Network, TRADE_MODULE, TradeData, login_digest, parse_address, parse_uint256,
-};
+use crate::sign::{E18, Network, TradeData, parse_address, parse_uint256};
+use crate::statement;
 use safe_cex_crypto::{ethereum, hex};
 use safe_cex_engine::signing::{
     Algorithm, Context, Identity, KeyRef, Operation, PayloadPart, SignError, SignReceipt,
@@ -57,6 +56,7 @@ pub struct Terms {
 
 struct Prepared {
     work: SignRequest,
+    statement: String,
     digest: [u8; 32],
     login: [u8; 32],
     stamp_ms: u64,
@@ -74,7 +74,6 @@ pub struct Order {
     path: String,
     params: OrderParams,
     data: TradeData,
-    owner: [u8; 20],
     terms: Terms,
     prepared: Option<Prepared>,
 }
@@ -109,7 +108,7 @@ impl Order {
             is_bid: params.direction == "buy",
         };
         data.encode().map_err(|_| SignError::InvalidRequest)?;
-        let owner = parse_address(&terms.owner).map_err(|_| SignError::InvalidRequest)?;
+        parse_address(&terms.owner).map_err(|_| SignError::InvalidRequest)?;
         Ok(Self {
             signing,
             claim,
@@ -120,7 +119,6 @@ impl Order {
             path,
             params,
             data,
-            owner,
             terms,
             prepared: None,
         })
@@ -172,19 +170,33 @@ impl SignStep for Order {
             return Err(SignError::InvalidRequest);
         }
         let stamp = stamp_ms.floor() as u64;
-        let login = login_digest(stamp);
         let expiry = stamp / 1000 + self.terms.lifetime_sec;
-        let encoded = self.data.encode().map_err(|_| SignError::InvalidRequest)?;
-        let digest = Action {
+        let testnet = self.terms.network == Network::Testnet;
+        let text = statement::order(&statement::Order {
+            kind: statement::ORDER.into(),
+            owner: self.terms.owner.clone(),
+            testnet,
             subaccount_id: self.params.subaccount_id,
             nonce,
-            module: TRADE_MODULE,
-            data: &encoded,
             expiry,
-            owner: self.owner,
-            signer: self.address,
-        }
-        .digest(self.terms.network);
+            timestamp: stamp,
+            asset: self.terms.asset.clone(),
+            sub_id: self.terms.sub_id.clone(),
+            limit_price: self.params.limit_price.clone(),
+            amount: self.params.amount.clone(),
+            max_fee: self.params.max_fee.clone(),
+            is_bid: self.data.is_bid,
+        });
+        // The same derivation the device runs, so a hosted signature matches.
+        let (digest, login) = statement::order_digests(
+            &text,
+            &statement::Signer {
+                owner: &self.terms.owner,
+                address: self.address,
+                testnet,
+                now_ms: stamp as f64,
+            },
+        )?;
         let work = SignRequest {
             receipt: SignReceipt {
                 stamp_ms: Some(stamp_ms),
@@ -198,6 +210,11 @@ impl SignStep for Order {
                 path: self.path.clone(),
             },
             operations: vec![
+                Operation::Sha256 {
+                    payload: vec![PayloadPart::Bytes {
+                        bytes: text.clone().into_bytes(),
+                    }],
+                },
                 Operation::PublicAddress {
                     key: self.signing.clone(),
                 },
@@ -220,6 +237,7 @@ impl SignStep for Order {
         work.validate()?;
         self.prepared = Some(Prepared {
             work: work.clone(),
+            statement: text,
             digest,
             login,
             stamp_ms: stamp,
@@ -239,11 +257,13 @@ impl SignStep for Order {
         };
         self.attest(request)?;
         prepared.work.validate_result(result)?;
-        if result.values[0].as_slice() != self.address {
+        if result.values[0] != safe_cex_crypto::sha256(prepared.statement.as_bytes())
+            || result.values[1].as_slice() != self.address
+        {
             return Err(SignError::InvalidResult);
         }
-        let signature = crate::auth::signature(&result.values, 1, &prepared.digest)?;
-        let login = crate::auth::signature(&result.values, 2, &prepared.login)?;
+        let signature = crate::auth::signature(&result.values, 2, &prepared.digest)?;
+        let login = crate::auth::signature(&result.values, 3, &prepared.login)?;
         #[derive(Serialize)]
         struct Body<'a> {
             #[serde(flatten)]

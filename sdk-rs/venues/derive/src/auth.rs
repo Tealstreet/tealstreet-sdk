@@ -30,14 +30,18 @@ fn signing(identity: &Identity) -> Result<KeyRef, SignError> {
     Ok(identity.signing_ref()?.clone())
 }
 
+/// `[statement, address, login signature]`: the statement lets a keyless server
+/// ask the device holding the session key, which rebuilds the digest itself.
 fn login_work(
     key: &KeyRef,
+    owner: &str,
     stamp_ms: u64,
     host: &str,
     path: &str,
     method: &str,
 ) -> Result<(SignRequest, Prepared), SignError> {
     let digest = login_digest(stamp_ms);
+    let statement = crate::statement::login(owner, stamp_ms);
     let work = SignRequest {
         receipt: SignReceipt {
             stamp_ms: Some(stamp_ms as f64),
@@ -51,6 +55,11 @@ fn login_work(
             path: path.into(),
         },
         operations: vec![
+            Operation::Sha256 {
+                payload: vec![PayloadPart::Bytes {
+                    bytes: statement.into_bytes(),
+                }],
+            },
             Operation::PublicAddress { key: key.clone() },
             Operation::Sign {
                 algorithm: Algorithm::Secp256k1Digest,
@@ -65,7 +74,7 @@ fn login_work(
     Ok((work, Prepared { stamp_ms, digest }))
 }
 
-/// `0x` + r || s || v (27/28) by the provider's own public address (value 0),
+/// `0x` + r || s || v (27/28) by the provider's own public address (value 1),
 /// refusing a high-S signature or one that does not recover to that address.
 pub(crate) fn signature(
     values: &[Vec<u8>],
@@ -79,7 +88,7 @@ pub(crate) fn signature(
     ];
     let signature = values.get(index).ok_or(SignError::InvalidResult)?;
     let address = values
-        .first()
+        .get(1)
         .filter(|a| a.len() == 20)
         .ok_or(SignError::InvalidResult)?;
     let signer = ethereum::get_address(&format!("0x{}", hex(address)))
@@ -162,8 +171,14 @@ impl SignStep for Headers {
         ethereum::get_address(&self.wallet).map_err(|_| SignError::InvalidRequest)?;
         let key = signing(&self.identity)?;
         let (host, path) = split_url(&self.url)?;
-        let (work, prepared) =
-            login_work(&key, dispatch.stamp_ms().floor() as u64, host, path, "POST")?;
+        let (work, prepared) = login_work(
+            &key,
+            &self.wallet,
+            dispatch.stamp_ms().floor() as u64,
+            host,
+            path,
+            "POST",
+        )?;
         self.prepared = Some((work.clone(), prepared));
         Ok(work)
     }
@@ -172,7 +187,7 @@ impl SignStep for Headers {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         self.attest(outbound)?;
         work.validate_result(result)?;
-        let signature = signature(&result.values, 1, &prepared.digest)?;
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::Http(http) = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -233,6 +248,7 @@ impl SignStep for WsLogin {
         let key = signing(&self.identity)?;
         let (work, prepared) = login_work(
             &key,
+            &self.wallet,
             dispatch.stamp_ms().floor() as u64,
             self.host,
             "/v3/ws",
@@ -245,7 +261,7 @@ impl SignStep for WsLogin {
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         work.validate_result(result)?;
-        let signature = signature(&result.values, 1, &prepared.digest)?;
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::WsSend { text, .. } = outbound else {
             return Err(SignError::InvalidRequest);
         };
