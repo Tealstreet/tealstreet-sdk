@@ -848,7 +848,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // the store lands both closes: net 0, which c1's fill alone would explain too
       const landed = absorbFills(state, ACCOUNT, SYMBOL, { net: 0 });
       expect(held(landed)).toEqual(['c1']);
-      expect(counted(landed, enforcedRiskBook(), OrderSide.Sell)).toBe(2);
+      // c1's heard 2, and both closes, which the store may not hold yet either
+      expect(counted(landed, enforcedRiskBook(), OrderSide.Sell)).toBe(4);
       expect(absorbFills(landed, ACCOUNT, SYMBOL, { net: -2 })).toEqual(NO_RESERVATIONS);
     });
 
@@ -902,8 +903,10 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // the venue shows c1 finished; the store holds neither fill yet
       state = clearReservation(state, 'c1', 3);
       expect(state.sends).toEqual([]);
+      // the close no reservation holds counts on the side it moves until the store holds it too
       expect(withReservations(enforcedRiskBook(), state, ACCOUNT, SYMBOL).extraEntries).toEqual([
         { side: OrderSide.Buy, price: 60_010, nativeSize: 1, marketFilled: true },
+        { side: OrderSide.Sell, price: 60_000, nativeSize: 1, marketFilled: true },
       ]);
       // a sell opens next: the store landing only the close cannot read as its fill
       state = reserveSend(state, sell('c2', 1));
@@ -1161,7 +1164,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       state = recordFill(state, fill('c1', 1, 2), 0);
       const framed = absorbFills(state, ACCOUNT, SYMBOL, { net: 1 });
       expect(held(framed)).toEqual(['c1']);
-      expect(counted(framed)).toBe(1);
+      // either fill may be the one the frame holds, so both still count
+      expect(counted(framed)).toBe(2);
     });
 
     it('only venue ids prove an order absent: a local intent id never does', () => {
@@ -1261,6 +1265,696 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       const state = reserveAll(send('c3', 1, { leg: 'long' }), sell('c4', 1, { leg: 'short' }), sell('c5', 1));
       expect(held(state)).toEqual(['c3', 'c4', 'c5']);
     });
+  });
+
+  describe('review round 10', () => {
+    const longStop = () => stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
+    const gate = (
+      state: EnforcedRiskReservations,
+      book: EnforcedRiskBook,
+      candidate: Parameters<typeof enforceOpeningRisk>[1],
+      mode: 'cap' | 'refuse',
+    ) => enforceOpeningRisk(withReservations(book, state, ACCOUNT, SYMBOL), candidate, mode);
+    /** A long entry's loss at its own bracket, linear, fee 0.05% and buffer 5 bps as in the fixtures. */
+    const lossAtBracket = (price: number, size: number, bracket: number) => {
+      const exit = bracket * (1 - 0.0005);
+      return size * (price - exit) + 0.0005 * size * (price + exit);
+    };
+
+    it('NX doc review F1: a double-tapped plain sell never opens an unstopped short', () => {
+      const book = enforcedRiskBook({ positions: [openPosition(LONG, 1, 60_000)], orders: [longStop()] });
+      const tap = marketSell(60_000, 1);
+      let state = NO_RESERVATIONS;
+      expect(gate(state, book, tap, 'cap')).toMatchObject({
+        send: true,
+        nativeSize: 1,
+        capped: false,
+        reserve: 'send',
+        decision: { kind: 'allow', why: 'reducing' },
+      });
+      state = reserveSend(state, sell('c1', 1));
+      // the first sell may close the whole long first: the second would open a short with no stop
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(gate(state, book, tap, mode)).toMatchObject({
+          send: false,
+          decision: { kind: 'refuse', reason: 'noStop', reducingSize: 0 },
+        });
+      }
+      // with a planned stop for the short, the first sell's reservation already counts as a short
+      const planned = { ...book, plannedStops: { short: 61_000 } };
+      expect(gate(state, planned, tap, 'cap')).toMatchObject({ send: false, decision: { reason: 'overRisked' } });
+      // its fill heard before the store holds it still takes the credit
+      state = recordFill(state, fill('c1', 1, 1, 60_000, OrderSide.Sell), 1);
+      expect(gate(state, book, tap, 'cap').send).toBe(false);
+      // once the store holds it the trade is flat, and a sell is an opening like any other
+      state = absorbFills(state, ACCOUNT, SYMBOL, { net: 0 });
+      expect(state).toEqual(NO_RESERVATIONS);
+      expect(gate(state, enforcedRiskBook({ orders: [longStop()] }), tap, 'cap')).toMatchObject({
+        send: false,
+        decision: { reason: 'noStop' },
+      });
+    });
+
+    it('a reduce-only close in flight takes the closing credit a plain order would get, and opens nothing', () => {
+      const book = enforcedRiskBook({
+        positions: [openPosition(LONG, 1, 60_000)],
+        orders: [longStop()],
+        plannedStops: { short: 61_000 },
+      });
+      const close = marketSell(60_000, 1, { reduceOnly: true });
+      expect(gate(NO_RESERVATIONS, book, close, 'refuse')).toMatchObject({ send: true, reserve: 'close' });
+      // a resting take profit or a stop executes only once price reaches it: not a pending close
+      expect(
+        gate(NO_RESERVATIONS, book, { ...close, legs: [{ price: 60_500, nativeSize: 1, marketFilled: false }] }, 'cap'),
+      ).not.toHaveProperty('reserve');
+      let state = reserveSend(NO_RESERVATIONS, sell('r1', 1, { closeOnly: true }));
+      // the close may take the whole long first: a plain sell is all opening, and only 0.089 fits its stop
+      expect(gate(state, book, marketSell(60_000, 1), 'cap')).toMatchObject({
+        send: true,
+        nativeSize: 0.089,
+        decision: { kind: 'cap', reducingSize: 0, openingSize: 1 },
+      });
+      // the walk never prices it: the short side's budget is untouched
+      expect(readEnforcedRiskBudget(withReservations(book, state, ACCOUNT, SYMBOL), SHORT)?.committedLoss).toBe(0);
+      expect(gate(state, book, close, 'refuse')).toMatchObject({ send: true, nativeSize: 1 });
+      // its own evidence releases it, like any send
+      state = acknowledgeSend(state, 'r1', { venueOrderIds: ['vr1'], readAfter: 2 });
+      state = recordFill(state, fill('vr1', 1, 1, 60_000, OrderSide.Sell), 1);
+      expect(
+        applyVenueRead(
+          state,
+          ACCOUNT,
+          SYMBOL,
+          read(2, 0, [{ id: 'stop-long', status: OrderStatus.Open, side: OrderSide.Sell, reduceOnly: true }]),
+        ),
+      ).toEqual(NO_RESERVATIONS);
+      // without a venue id, any reduce-only order open on its side may be it
+      const timedOut = acknowledgeSend(reserveSend(NO_RESERVATIONS, sell('r2', 1, { closeOnly: true })), 'r2', {
+        readAfter: 2,
+      });
+      expect(
+        held(
+          applyVenueRead(
+            timedOut,
+            ACCOUNT,
+            SYMBOL,
+            read(2, 1, [{ id: 'stop-long', status: OrderStatus.Open, side: OrderSide.Sell, reduceOnly: true }]),
+          ),
+        ),
+      ).toEqual(['r2']);
+    });
+
+    it('hedge mode: a closer on its leg cannot open the other leg, so two of them open nothing', () => {
+      const hedged = { positionMode: PositionMode.Hedged };
+      const book = enforcedRiskBook({ positions: [openPosition(LONG, 1, 60_000, LINEAR_BTCUSDT, hedged)] });
+      const closer = marketSell(60_000, 1, { positionSide: LONG });
+      for (const mode of ['cap', 'refuse'] as const) {
+        const outcome = gate(NO_RESERVATIONS, book, closer, mode);
+        expect(outcome).toMatchObject({ send: true, nativeSize: 1, decision: { why: 'reducing' } });
+        expect(outcome).not.toHaveProperty('reserve');
+      }
+      expect(() => reserveSend(NO_RESERVATIONS, sell('h1', 1, { leg: 'long' }))).toThrow(
+        expect.objectContaining({ code: 'hedgeCloser' }),
+      );
+      // without its leg named, the venue opens the short leg with it: an opening like any other
+      expect(gate(NO_RESERVATIONS, book, marketSell(60_000, 1), 'cap')).toMatchObject({
+        send: false,
+        decision: { reason: 'noStop' },
+      });
+    });
+
+    it("NX doc review F2: tightening the planned stop frees nothing a resting entry's bracket still uses", () => {
+      const flat = (long: number, extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
+        enforcedRiskBook({ plannedStops: { long }, ...extra });
+      const first = decide(flat(59_000), limitBuy(59_950, 1));
+      if (first.kind !== 'cap') throw new Error(`expected a cap, got ${first.kind}`);
+      const size = first.availableSize;
+      const used = lossAtBracket(59_950, size, 59_000);
+      expect(used).toBeLessThanOrEqual(100);
+      expect(used).toBeGreaterThan(99);
+      const state = reserveSend(
+        NO_RESERVATIONS,
+        send('c1', size, { price: 59_950, marketFilled: false, bracketStop: 59_000 }),
+      );
+      const row = (extra: Partial<Order> = {}) =>
+        limitEntry(LONG, 59_950, size, { id: 'v1', clientOrderId: 'c1', ...extra });
+      // the trader drags the planned stop to 59,900; the first entry still prices at its 59,000 bracket
+      const books = {
+        reserved: withReservations(flat(59_900), state, ACCOUNT, SYMBOL),
+        'its row, deduplicated': withReservations(flat(59_900, { orders: [row()] }), state, ACCOUNT, SYMBOL),
+        'a row carrying its stop, after a reload': withReservations(
+          flat(59_900, { orders: [row({ stopLoss: 59_000 })] }),
+          reserveRestingEntries(
+            NO_RESERVATIONS,
+            flat(59_900, { orders: [row({ stopLoss: 59_000 })] }),
+            ACCOUNT,
+            SYMBOL,
+            {
+              at: 1,
+              hedged: false,
+            },
+          ),
+          ACCOUNT,
+          SYMBOL,
+        ),
+        'a row without one, after a reload': withReservations(
+          flat(59_900, { orders: [row()], farthestPlannedStops: { long: 59_000 } }),
+          reserveRestingEntries(NO_RESERVATIONS, flat(59_900, { orders: [row()] }), ACCOUNT, SYMBOL, {
+            at: 1,
+            hedged: false,
+          }),
+          ACCOUNT,
+          SYMBOL,
+        ),
+      };
+      for (const [name, book] of Object.entries(books)) {
+        expect(readEnforcedRiskBudget(book, LONG)?.committedLoss, name).toBeCloseTo(used, 4);
+        const second = decide(book, limitBuy(59_950, 1));
+        const admitted = second.kind === 'cap' ? second.availableSize : second.kind === 'fits' ? 1 : 0;
+        expect(used + lossAtBracket(59_950, admitted, 59_900), name).toBeLessThanOrEqual(100 + 1e-9);
+      }
+      // moving the planned stop farther prices the entry there: over-risked until it is moved back
+      const farther = readEnforcedRiskBudget(withReservations(flat(58_500), state, ACCOUNT, SYMBOL), LONG);
+      expect(farther?.overBy).toBeGreaterThan(0);
+      // a later entry sent with the tighter bracket prices at that one, not the first entry's
+      const both = reserveSend(state, send('c2', 0.01, { price: 59_950, marketFilled: false, bracketStop: 59_900 }));
+      expect(
+        readEnforcedRiskBudget(withReservations(flat(59_900), both, ACCOUNT, SYMBOL), LONG)?.committedLoss,
+      ).toBeCloseTo(used + lossAtBracket(59_950, 0.01, 59_900), 4);
+    });
+
+    it('review A N1: a fill of an order placed elsewhere counts once heard, until the store holds it', () => {
+      // flat with a stop at 59,000; another device's buy limit fills 0.04 @ 59,900 and its row leaves
+      const stop = stopOrder(LONG, 59_000, 0);
+      const truth = enforcedRiskBook({ positions: [openPosition(LONG, 0.04, 59_900)], orders: [stop] });
+      const trueLoss = readEnforcedRiskBudget(truth, LONG)?.committedLoss ?? NaN;
+      expect(trueLoss).toBeGreaterThan(38);
+      let state = recordFill(NO_RESERVATIONS, { ...fill('elsewhere', 0.04, 1, 59_900), clientOrderId: undefined }, 0);
+      const book = withReservations(enforcedRiskBook({ orders: [stop] }), state, ACCOUNT, SYMBOL);
+      expect(readEnforcedRiskBudget(book, LONG)?.committedLoss).toBeGreaterThanOrEqual(trueLoss);
+      // a cap-mode buy is admitted only within what is left
+      const capped = decide(book, marketBuy(60_000, 1));
+      if (capped.kind !== 'cap') throw new Error(`expected a cap, got ${capped.kind}`);
+      const after = enforcedRiskBook({
+        positions: [openPosition(LONG, 0.04, 59_900)],
+        orders: [stop],
+        extraEntries: [{ side: OrderSide.Buy, price: 60_000, nativeSize: capped.availableSize, marketFilled: true }],
+      });
+      expect(readEnforcedRiskBudget(after, LONG)?.committedLoss).toBeLessThanOrEqual(100);
+      // once the store holds it, it counts through the position alone
+      state = absorbFills(state, ACCOUNT, SYMBOL, { net: 0.04 });
+      expect(state).toEqual(NO_RESERVATIONS);
+    });
+
+    it('never opens more than the gate admitted, over concurrent plain closers and any order of evidence', () => {
+      // One-way, long 1-4 lots fully stopped, a short planned stop or none. 2-5 sells: plain market or limit
+      // sells (some past the long), and reduce-only market closes the venue caps at the long. Each goes through
+      // the gate on the book the page reads, in either mode, and is reserved as the outcome says. The venue
+      // places, refuses or loses each; fills, acks, events (some lost), frames, rows, reads and Clears land in
+      // any order. After every step, the short the venue holds or may still open must be no more than the gate
+      // admitted as opening, and that admitted part must fit the max loss at its bracket.
+      const RUNS = 4_000;
+      const LOT = 0.01;
+      const EPS = 1e-9;
+      const stats = {
+        plainAfterHeld: 0,
+        creditedAfterHeld: 0,
+        refusedAfterHeld: 0,
+        closesHeld: 0,
+        opened: 0,
+        read: 0,
+        cleared: 0,
+      };
+      const VENUE_STOP = { id: 'stop-long', status: OrderStatus.Open, side: OrderSide.Sell, reduceOnly: true };
+      for (let run = 0; run < RUNS; run++) {
+        const random = seededRandom(run + 700_001);
+        const pick = (n: number) => Math.floor(random() * n);
+        const startLots = 1 + pick(4);
+        const plannedShort = random() < 0.5 ? 61_000 : undefined;
+        const count = 2 + pick(4);
+        type Send = {
+          id: string;
+          vid: string;
+          size: number;
+          price: number;
+          market: boolean;
+          reduceOnly: boolean;
+          opening: number;
+          reserved: boolean;
+          clientId: boolean;
+          venue: 'pending' | 'placed' | 'refused' | 'lost';
+          acked: boolean;
+          filled: number;
+          cancelled: boolean;
+          row: 'creating' | 'open' | null;
+        };
+        const sends: Send[] = [];
+        type Execution = { send: number; size: number; price: number; heard: boolean; lost: boolean };
+        const executions: Execution[] = [];
+        let landed = 0;
+        let clock = 0;
+        let state = NO_RESERVATIONS;
+        const reads: {
+          issuedAt: number;
+          orders: ReservationVenueRead['orders'];
+          executed: number;
+          positions: boolean;
+        }[] = [];
+        const netAfter = (n: number) => executions.slice(0, n).reduce((net, e) => net - e.size, startLots * LOT);
+        const positionsOf = (net: number) =>
+          net > EPS ? [openPosition(LONG, net, 60_000)] : net < -EPS ? [openPosition(SHORT, -net, 60_000)] : [];
+        const isOpen = (s: Send) => s.venue === 'placed' && !s.cancelled && s.filled < s.size - EPS;
+        const rows = () =>
+          sends.flatMap((s) =>
+            s.row && !s.reduceOnly
+              ? [
+                  limitEntry(SHORT, s.price, s.size, {
+                    id: s.row === 'creating' ? `ghost-${s.id}` : s.vid,
+                    clientOrderId: s.clientId ? s.id : undefined,
+                    remaining: s.size - s.filled,
+                    filled: s.filled,
+                    status: s.row === 'creating' ? OrderStatus.Creating : OrderStatus.Open,
+                  }),
+                ]
+              : [],
+          );
+        const storeBook = () =>
+          enforcedRiskBook({
+            positions: positionsOf(netAfter(landed)),
+            orders: [longStop(), ...rows()],
+            ...(plannedShort ? { plannedStops: { short: plannedShort } } : {}),
+          });
+        const fail = (what: string) =>
+          new Error(
+            `run ${run}: ${what}: ${JSON.stringify({ startLots, plannedShort, sends, executions, landed, state })}`,
+          );
+        const check = () => {
+          // the worst the venue may still do: what it executed, then the sends it has not decided in the order
+          // sent, then every resting sell it still holds; a market sell at its worst assumed fill
+          let net = startLots * LOT;
+          const shortLots: { size: number; price: number }[] = [];
+          const sellAt = (size: number, price: number) => {
+            const closing = Math.min(size, Math.max(0, net));
+            net -= size;
+            if (size - closing > EPS) shortLots.push({ size: size - closing, price });
+          };
+          for (const e of executions) sellAt(e.size, e.price);
+          for (const s of sends) {
+            if (s.venue !== 'pending') continue;
+            sellAt(
+              s.reduceOnly ? Math.min(s.size, Math.max(0, net)) : s.size,
+              s.market ? 60_000 * (1 - 0.0005) : s.price,
+            );
+          }
+          for (const s of sends) if (!s.reduceOnly && isOpen(s)) sellAt(s.size - s.filled, s.price);
+          const worstShort = Math.max(0, -net);
+          // a refused or lost send opened nothing
+          const reached = sends.filter((s) => s.venue === 'pending' || s.venue === 'placed');
+          const admitted = reached.reduce((total, s) => total + s.opening, 0);
+          if (worstShort > admitted + EPS)
+            throw fail(`the venue may open ${worstShort}, the gate admitted ${admitted}`);
+          if (worstShort <= EPS) return;
+          stats.opened++;
+          // each short lot stopped by its send's bracket at the planned stop
+          const exit = (plannedShort ?? NaN) * (1 + 0.0005);
+          const shortLoss = shortLots.reduce(
+            (total, lot) => total + lot.size * (exit - lot.price) + 0.0005 * lot.size * (lot.price + exit),
+            0,
+          );
+          if (!(shortLoss <= 100 + 1e-6)) throw fail(`the short the venue may open risks ${shortLoss}`);
+        };
+        const hear = (e: Execution) => {
+          e.heard = true;
+          const s = sends[e.send];
+          state = recordFill(
+            state,
+            {
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              leg: 'net',
+              side: OrderSide.Sell,
+              nativeSize: e.size,
+              price: e.price,
+              orderId: s.vid,
+              clientOrderId: s.clientId ? s.id : undefined,
+              heardAt: clock,
+            },
+            netAfter(landed),
+          );
+        };
+        const execute = (i: number, size: number, price: number) => {
+          if (size <= EPS) return;
+          sends[i].filled += size;
+          executions.push({ send: i, size, price, heard: false, lost: random() < 0.05 });
+        };
+        const actions: (() => boolean)[] = [
+          // the trader sends a sell through the gate
+          () => {
+            if (sends.length >= count) return false;
+            state = reserveRestingEntries(state, storeBook(), ACCOUNT, SYMBOL, { at: clock, hedged: false });
+            const reduceOnly = random() < 0.25;
+            const market = reduceOnly || random() < 0.6;
+            const price = market ? 60_000 : 60_001 + pick(99);
+            const size = (1 + pick(startLots + 2)) * LOT;
+            const candidate = {
+              side: OrderSide.Sell,
+              legs: [{ price, nativeSize: size, marketFilled: market }],
+              ...(reduceOnly ? { reduceOnly: true } : {}),
+            };
+            const heldBefore = state.sends.length > 0;
+            const outcome = gate(state, storeBook(), candidate, random() < 0.5 ? 'cap' : 'refuse');
+            if (!outcome.send) {
+              if (heldBefore && !reduceOnly) stats.refusedAfterHeld++;
+              return true;
+            }
+            const { decision } = outcome;
+            const reducing = decision.kind === 'allow' ? outcome.nativeSize : decision.reducingSize;
+            const clientId = random() < 0.8;
+            const s: Send = {
+              id: `c${sends.length}`,
+              vid: `v${sends.length}`,
+              size: outcome.nativeSize,
+              price,
+              market,
+              reduceOnly,
+              opening: Math.max(0, outcome.nativeSize - reducing),
+              reserved: outcome.reserve !== undefined,
+              clientId,
+              venue: 'pending',
+              acked: false,
+              filled: 0,
+              cancelled: false,
+              row: !market && clientId && random() < 0.5 ? 'creating' : null,
+            };
+            if (reduceOnly) {
+              expect(outcome.reserve).toBe('close');
+              stats.closesHeld++;
+            } else expect(outcome.reserve).toBe('send');
+            if (heldBefore && !reduceOnly) stats.plainAfterHeld++;
+            if (heldBefore && !reduceOnly && reducing > 0) stats.creditedAfterHeld++;
+            state = reserveSend(state, {
+              sendId: s.id,
+              clientIds: clientId ? [s.id] : [],
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              side: OrderSide.Sell,
+              leg: 'net',
+              price,
+              nativeSize: s.size,
+              marketFilled: market,
+              ...(outcome.reserve === 'close' ? { closeOnly: true as const } : {}),
+              ...(plannedShort && s.opening > 0 ? { bracketStop: plannedShort } : {}),
+            });
+            sends.push(s);
+            return true;
+          },
+          // the venue decides, in the order sent; a market sell executes at once, a reduce-only one only
+          // against the long
+          () => {
+            const s = sends.find((o) => o.venue === 'pending');
+            if (!s) return false;
+            const i = sends.indexOf(s);
+            const r = random();
+            s.venue = r < 0.8 ? 'placed' : r < 0.9 ? 'refused' : 'lost';
+            if (s.venue !== 'placed' || !s.market) return true;
+            const size = s.reduceOnly ? Math.min(s.size, Math.max(0, netAfter(executions.length))) : s.size;
+            const first = size > LOT && random() < 0.5 ? LOT : size;
+            execute(i, first, 60_000 - pick(5));
+            execute(i, size - first, 60_000 - pick(5));
+            // a capped close's rest is cancelled at once
+            s.cancelled = true;
+            return true;
+          },
+          // the answer, or a timeout
+          () => {
+            const ready = sends.filter((s) => !s.acked && s.venue !== 'pending');
+            if (ready.length === 0) return false;
+            const s = ready[pick(ready.length)];
+            s.acked = true;
+            if (s.venue === 'refused' && random() < 0.6) state = releaseNotSent(state, s.id);
+            else {
+              const venueOrderIds = s.venue === 'placed' && random() < 0.85 ? [s.vid] : [];
+              state = acknowledgeSend(state, s.id, { venueOrderIds, readAfter: clock + 1 + pick(3) });
+            }
+            return true;
+          },
+          // a resting sell fills
+          () => {
+            const open = sends.filter((s) => isOpen(s) && !s.market);
+            if (open.length === 0) return false;
+            const s = open[pick(open.length)];
+            // a capped size need not be a whole lot of this simulation
+            const left = s.size - s.filled;
+            execute(sends.indexOf(s), Math.min(left, (1 + pick(Math.ceil(left / LOT - 1e-9))) * LOT), s.price);
+            return true;
+          },
+          () => {
+            const open = sends.filter((s) => isOpen(s) && !s.market);
+            if (open.length === 0) return false;
+            open[pick(open.length)].cancelled = true;
+            return true;
+          },
+          // the store lands a later prefix
+          () => {
+            if (landed >= executions.length) return false;
+            landed += 1 + pick(executions.length - landed);
+            state = absorbFills(state, ACCOUNT, SYMBOL, { net: netAfter(landed) });
+            return true;
+          },
+          // a fill event arrives, in any order
+          () => {
+            const waiting = executions.filter((e) => !e.heard && !e.lost);
+            if (waiting.length === 0) return false;
+            hear(waiting[pick(waiting.length)]);
+            return true;
+          },
+          // a resting sell's row shows, goes stale or leaves
+          () => {
+            const resting = sends.filter((s) => !s.market && s.venue !== 'pending');
+            if (resting.length === 0) return false;
+            const s = resting[pick(resting.length)];
+            s.row = isOpen(s) && random() < 0.7 ? 'open' : null;
+            return true;
+          },
+          () => {
+            reads.push({
+              issuedAt: clock,
+              orders: [
+                VENUE_STOP,
+                ...sends.filter(isOpen).map((s) => ({
+                  id: s.vid,
+                  ...(s.clientId ? { clientOrderId: s.id } : {}),
+                  status: OrderStatus.Open,
+                  side: OrderSide.Sell,
+                  reduceOnly: s.reduceOnly,
+                })),
+              ],
+              executed: executions.length,
+              positions: random() < 0.9,
+            });
+            return true;
+          },
+          () => {
+            if (reads.length === 0) return false;
+            const [snapshot] = reads.splice(pick(reads.length), 1);
+            if (snapshot.positions) landed = Math.max(landed, snapshot.executed);
+            const before = state.sends.length;
+            state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+              issuedAt: snapshot.issuedAt,
+              orders: snapshot.orders,
+              positions: snapshot.positions ? { net: netAfter(snapshot.executed) } : {},
+            });
+            stats.read += before - state.sends.length;
+            return true;
+          },
+          // the trader clears a finished send
+          () => {
+            const done = sends.filter(
+              (s) => s.venue !== 'pending' && !isOpen(s) && state.sends.some((r) => r.sendId === s.id),
+            );
+            if (done.length === 0 || random() < 0.7) return false;
+            state = clearReservation(state, done[pick(done.length)].id, clock);
+            stats.cleared++;
+            return true;
+          },
+        ];
+        const weights = [3, 2, 2, 1, 0.5, 2, 2.5, 1, 0.6, 0.6, 0.3];
+        const total = weights.reduce((t, w) => t + w, 0);
+        check();
+        for (let step = 0; step < 50; step++) {
+          clock++;
+          let roll = random() * total;
+          if (actions[weights.findIndex((w) => (roll -= w) < 0)]()) check();
+        }
+        // drain: the venue finishes everything, every event is heard and landed, and a final read lands
+        for (const s of sends) {
+          if (s.venue === 'pending') s.venue = 'lost';
+          s.cancelled = true;
+          if (!s.acked) {
+            s.acked = true;
+            state = acknowledgeSend(state, s.id, { readAfter: clock });
+          }
+        }
+        clock += 10;
+        for (const e of executions) if (!e.heard && !e.lost) hear(e);
+        landed = executions.length;
+        state = absorbFills(state, ACCOUNT, SYMBOL, { net: netAfter(landed) });
+        check();
+        // a timed-out close has no venue id, and the stop is a reduce-only order its read cannot rule out
+        for (const r of state.sends)
+          if (r.closeOnly && r.venueOrderIds.length === 0) state = clearReservation(state, r.sendId, clock);
+        check();
+        clock++;
+        state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+          issuedAt: clock,
+          orders: [VENUE_STOP],
+          positions: { net: netAfter(landed) },
+        });
+        check();
+        expect(state, `run ${run}: ${JSON.stringify({ sends, executions, state })}`).toEqual(NO_RESERVATIONS);
+      }
+      // closers stack on each other, the gate refuses the ones whose credit is taken, and some really open
+      expect(stats.plainAfterHeld).toBeGreaterThan(RUNS / 2);
+      expect(stats.creditedAfterHeld).toBeGreaterThan(RUNS / 10);
+      expect(stats.refusedAfterHeld).toBeGreaterThan(RUNS);
+      expect(stats.closesHeld).toBeGreaterThan(RUNS);
+      expect(stats.opened).toBeGreaterThan(RUNS);
+      expect(stats.read).toBeGreaterThan(RUNS / 5);
+      expect(stats.cleared).toBeGreaterThan(RUNS / 10);
+    }, 120_000);
+
+    it('alternating planned-stop moves and new entries never take committed loss past the max loss', () => {
+      // Flat, long side, limit entries only (each rests). The planned stop is tightened or loosened between
+      // entries; each entry goes through the gate in cap mode, with or without the planned stop attached, and is
+      // reserved with that stop as its bracket. Rows show with or without their `stopLoss`, the page reloads
+      // (the ledger is rebuilt from the rows, with the host's farthest planned stop), and acks bind venue ids.
+      // After every step the entries' real loss at their own brackets must fit the max loss, and the gate's book
+      // must count at least that.
+      const RUNS = 3_000;
+      const stats = { admitted: 0, admittedAfterTightening: 0, reloads: 0, rowsWithoutStop: 0 };
+      for (let run = 0; run < RUNS; run++) {
+        const random = seededRandom(run + 900_001);
+        const pick = (n: number) => Math.floor(random() * n);
+        let planned = 58_500 + pick(1_000);
+        let farthest = planned;
+        let tightenedSinceEntry = false;
+        type Entry = {
+          id: string;
+          price: number;
+          size: number;
+          bracket: number;
+          row: boolean;
+          rowStop: boolean;
+          clientId: boolean;
+          acked: boolean;
+        };
+        const entries: Entry[] = [];
+        let state = NO_RESERVATIONS;
+        const rows = () =>
+          entries.flatMap((e) =>
+            e.row
+              ? [
+                  limitEntry(LONG, e.price, e.size, {
+                    id: `v-${e.id}`,
+                    clientOrderId: e.clientId ? e.id : undefined,
+                    ...(e.rowStop ? { stopLoss: e.bracket } : {}),
+                  }),
+                ]
+              : [],
+          );
+        const book = () =>
+          enforcedRiskBook({
+            plannedStops: { long: planned },
+            farthestPlannedStops: { long: farthest },
+            orders: rows(),
+          });
+        const fail = (what: string) =>
+          new Error(`run ${run}: ${what}: ${JSON.stringify({ planned, farthest, entries, state })}`);
+        const check = () => {
+          const trueLoss = entries.reduce((total, e) => total + lossAtBracket(e.price, e.size, e.bracket), 0);
+          if (trueLoss > 100 + 1e-6) throw fail(`the entries risk ${trueLoss}`);
+          const counted = readEnforcedRiskBudget(withReservations(book(), state, ACCOUNT, SYMBOL), LONG)?.committedLoss;
+          // the risk-currency helpers round to about a millionth of a dollar
+          if (counted === undefined || counted < trueLoss - 1e-5 * (1 + entries.length)) {
+            throw fail(`the gate counts ${counted}, true ${trueLoss}`);
+          }
+        };
+        const actions: (() => void)[] = [
+          // the planned stop moves: mostly closer
+          () => {
+            planned =
+              random() < 0.65 ? Math.min(59_990, planned + 1 + pick(400)) : Math.max(57_500, planned - 1 - pick(500));
+            if (random() < 0.65) tightenedSinceEntry = true;
+            // the host's record: the farthest planned stop since the side last had no working entry
+            farthest = entries.length > 0 ? Math.min(farthest, planned) : planned;
+          },
+          () => {
+            state = reserveRestingEntries(state, book(), ACCOUNT, SYMBOL, { at: 0, hedged: false });
+            const price = 59_000 + pick(1_000);
+            const attached = random() < 0.5 ? { attachedStop: planned } : {};
+            const outcome = enforceOpeningRisk(
+              withReservations(book(), state, ACCOUNT, SYMBOL),
+              limitBuy(price, (1 + pick(200)) * 0.001, attached),
+              'cap',
+            );
+            if (!outcome.send) return;
+            const id = `c${entries.length}`;
+            const clientId = random() < 0.8;
+            entries.push({
+              id,
+              price,
+              size: outcome.nativeSize,
+              bracket: planned,
+              row: false,
+              rowStop: random() < 0.5,
+              clientId,
+              acked: false,
+            });
+            state = reserveSend(
+              state,
+              send(id, outcome.nativeSize, {
+                clientIds: clientId ? [id] : [],
+                price,
+                marketFilled: false,
+                bracketStop: planned,
+              }),
+            );
+            stats.admitted++;
+            if (tightenedSinceEntry && entries.length > 1) stats.admittedAfterTightening++;
+            tightenedSinceEntry = false;
+          },
+          () => {
+            const e = entries[pick(entries.length)];
+            if (!e) return;
+            e.row = true;
+            if (!e.rowStop) stats.rowsWithoutStop++;
+          },
+          () => {
+            const e = entries.find((o) => !o.acked);
+            if (!e) return;
+            e.acked = true;
+            state = acknowledgeSend(state, e.id, { venueOrderIds: [`v-${e.id}`], readAfter: 1 });
+          },
+          // a reload: the store shows every row, and the first gate reserves them again
+          () => {
+            for (const e of entries) e.row = true;
+            state = reserveRestingEntries(NO_RESERVATIONS, book(), ACCOUNT, SYMBOL, { at: 0, hedged: false });
+            stats.reloads++;
+          },
+        ];
+        const weights = [3, 3, 1.5, 1, 0.4];
+        const total = weights.reduce((t, w) => t + w, 0);
+        for (let step = 0; step < 14; step++) {
+          let roll = random() * total;
+          actions[weights.findIndex((w) => (roll -= w) < 0)]();
+          check();
+        }
+      }
+      expect(stats.admitted).toBeGreaterThan(RUNS * 2);
+      expect(stats.admittedAfterTightening).toBeGreaterThan(RUNS / 3);
+      expect(stats.reloads).toBeGreaterThan(RUNS / 2);
+      expect(stats.rowsWithoutStop).toBeGreaterThan(RUNS / 2);
+    }, 120_000);
   });
 
   it("lead: a second send inside an amend's cancel-and-replace gap never takes committed loss past the max loss", () => {
@@ -2113,7 +2807,7 @@ describe('order shapes the walk must read correctly', () => {
     );
   });
 
-  describe('one-way: resting and reserved entries never earn closing credit', () => {
+  describe('one-way: resting and reserved entries never earn closing credit, and take the credit they could', () => {
     const PER_UNIT = 1_121.0; // a market sell at 60,000 stopped by the planned 61,000 stop
     const longBook = (extra: Partial<Parameters<typeof enforcedRiskBook>[0]> = {}) =>
       enforcedRiskBook({ positions: [openPosition(LONG, 0.05, 60_000)], plannedStops: { short: 61_000 }, ...extra });
@@ -2129,45 +2823,91 @@ describe('order shapes the walk must read correctly', () => {
       // the long can close first (its own stop, a reduce-only close) and leave the sell opening ungated
       const book = longBook({ orders: [restingSell(0.03)] });
       expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
-      // the candidate's reducing part closes the long; its 0.03 excess opens beside the resting 0.03
+      // the resting sell may close 0.03 of the long first, so the candidate closes only 0.02 and opens 0.06
+      // beside it: 0.09 x 1,121 is past 100, and 0.03 + x must fit 100 / 1,121
       const decision = decide(book, marketSell(60_000, 0.08));
-      expect(decision).toMatchObject({ kind: 'fits', reducingSize: 0.05, openingSize: 0.03 });
-      expect(decision.kind === 'fits' && decision.committedLoss).toBeCloseTo(0.06 * PER_UNIT, 4);
+      expect(decision).toMatchObject({ kind: 'cap', availableSize: 0.059 });
+      expect(decision.kind === 'cap' && decision.reducingSize).toBeCloseTo(0.02, 12);
+      expect(decision.kind === 'cap' && decision.openingSize).toBeCloseTo(0.06, 12);
     });
 
-    it('a reserved sell earns no closing credit either', () => {
+    it('a reserved sell earns no closing credit either, and takes what it may close', () => {
       const book = longBook({ extraEntries: [reservedSell(0.03)] });
       expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.03 * PER_UNIT, 4);
       const past = longBook({ extraEntries: [reservedSell(0.08)] });
       expect(readEnforcedRiskBudget(past, SHORT)?.committedLoss).toBeCloseTo(0.08 * PER_UNIT, 4);
-      // 0.08 + x must fit 100 / 1,121
+      // the reserved 0.08 may close the whole long first: the candidate is all opening, and 0.08 + x must fit
       expect(decide(past, marketSell(60_000, 0.08))).toMatchObject({
         kind: 'cap',
-        reducingSize: 0.05,
-        openingSize: 0.03,
+        reducingSize: 0,
+        openingSize: 0.08,
         availableSize: 0.009,
       });
     });
 
     it('a candidate over a side its resting sells over-risk still sends its reducing part in cap mode', () => {
-      // credited, the resting 0.09 opened only 0.04 past the long; in full it is 100.89 against 100
-      const book = longBook({ orders: [restingSell(0.09)] });
+      // credited, the resting 0.09 opened nothing past the 0.2 long; in full it is 100.89 against 100
+      const book = longBook({ positions: [openPosition(LONG, 0.2, 60_000)], orders: [restingSell(0.09)] });
       expect(readEnforcedRiskBudget(book, SHORT)?.committedLoss).toBeCloseTo(0.09 * PER_UNIT, 4);
-      const flip = marketSell(60_000, 0.06);
-      expect(decide(book, flip)).toMatchObject({ kind: 'refuse', reason: 'overRisked', reducingSize: 0.05 });
-      expect(enforceOpeningRisk(book, flip, 'cap')).toMatchObject({ send: true, nativeSize: 0.05, capped: true });
+      // the long less the resting 0.09 leaves 0.11 to close
+      const flip = marketSell(60_000, 0.15);
+      const decision = decide(book, flip);
+      expect(decision).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+      expect(decision.kind === 'refuse' && decision.reducingSize).toBeCloseTo(0.11, 12);
+      const outcome = enforceOpeningRisk(book, flip, 'cap');
+      expect(outcome).toMatchObject({ send: true, capped: true, reserve: 'send' });
+      expect(outcome.send && outcome.nativeSize).toBeCloseTo(0.11, 12);
       expect(enforceOpeningRisk(book, flip, 'refuse').send).toBe(false);
+    });
+
+    it('a resting plain sell earns no closing credit either: anything may close the long before it fills', () => {
+      // the long's own stop, a reduce-only close or a take profit may close it first; the sell then opens
+      const book = longBook();
+      const resting = { side: OrderSide.Sell, legs: [{ price: 60_050, nativeSize: 0.05, marketFilled: false }] };
+      expect(classifyExposure(resting, book.positions, LINEAR_BTCUSDT)).toMatchObject({
+        reducingSize: 0,
+        openingSize: 0.05,
+      });
+      expect(decide(book, resting)).toMatchObject({ kind: 'fits', reducingSize: 0, openingSize: 0.05 });
+      expect(decide({ ...book, plannedStops: undefined }, resting)).toMatchObject({ kind: 'refuse', reason: 'noStop' });
+      // as a reduce-only order it is a take profit, and always passes
+      expect(decide({ ...book, plannedStops: undefined }, { ...resting, reduceOnly: true })).toEqual({
+        kind: 'allow',
+        why: 'reducing',
+      });
+    });
+
+    it('NX doc review F1: a plain order gets no closing credit an over-risked side has already taken', () => {
+      // the resting 0.09 and the reserved 0.05 may close the whole 0.05 long first: a plain sell would open
+      const book = longBook({ orders: [restingSell(0.09)], extraEntries: [reservedSell(0.05)] });
+      const plain = marketSell(60_000, 0.05);
+      expect(decide(book, plain)).toMatchObject({ kind: 'refuse', reason: 'overRisked', reducingSize: 0 });
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(book, plain, mode)).toEqual({
+          send: false,
+          decision: expect.objectContaining({ kind: 'refuse', reason: 'overRisked' }),
+          message:
+            'Not sent: orders already working close the position first, so this order would open. ' +
+            'The trade already risks more than the max loss. A reduce-only close goes through.',
+        });
+      }
     });
 
     it('reduce-only orders and closes still pass over an over-risked side', () => {
       const book = longBook({ orders: [restingSell(0.09)], extraEntries: [reservedSell(0.05)] });
       for (const candidate of [
-        marketSell(60_000, 0.05),
         marketSell(60_000, 0.2, { reduceOnly: true }),
         marketSell(60_000, 0.2, { closesPosition: true }),
       ]) {
         expect(decide(book, candidate)).toEqual({ kind: 'allow', why: 'reducing' });
-        expect(enforceOpeningRisk(book, candidate, 'refuse').send).toBe(true);
+        for (const mode of ['cap', 'refuse'] as const) {
+          // the venue caps these at the position: they reserve only as pending closes
+          expect(enforceOpeningRisk(book, candidate, mode)).toMatchObject({
+            send: true,
+            nativeSize: 0.2,
+            reserve: 'close',
+          });
+        }
       }
     });
 
@@ -2186,9 +2926,10 @@ describe('order shapes the walk must read correctly', () => {
         limitEntry(SHORT, 0, 0.5, { type: OrderType.Conditional }),
       ]) {
         const book = flipBook(resting);
-        expect(decide(book, flip)).toMatchObject({ kind: 'refuse', reason: 'noPrice', reducingSize: 1 });
+        // the resting 0.5 may close half the long first, so the flip closes only the other half
+        expect(decide(book, flip)).toMatchObject({ kind: 'refuse', reason: 'noPrice', reducingSize: 0.5 });
         expect(enforceOpeningRisk(book, flip, 'refuse').send).toBe(false);
-        expect(enforceOpeningRisk(book, flip, 'cap')).toMatchObject({ send: true, nativeSize: 1, capped: true });
+        expect(enforceOpeningRisk(book, flip, 'cap')).toMatchObject({ send: true, nativeSize: 0.5, capped: true });
       }
     });
 
@@ -2725,6 +3466,21 @@ describe('stop size edits (NX review)', () => {
     }
     return null;
   };
+
+  it('review A N4: a stop moved past the market and made smaller says why it is refused', () => {
+    for (const mode of ['snap', 'refuse'] as const) {
+      expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.04, 60_500), mode)).toEqual({
+        kind: 'refuse',
+        reason: 'pastMarket',
+        maxLossPrice: null,
+        message:
+          'Stop not made smaller: past the market it fires at once, and what it would leave unstopped cannot be measured. Keep its size there, or make it smaller on the loss side of the market.',
+      });
+    }
+    // past the market at its size, or larger, it only closes the trade
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.05, 60_500), 'refuse')).toEqual({ kind: 'allow' });
+    expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.06, 60_500), 'refuse')).toEqual({ kind: 'allow' });
+  });
 
   it('a smaller stop that keeps the max loss passes; one past it refuses programmatically and snaps in the UI', () => {
     expect(decideStopEdit(ladder(), LONG, resize(0.05, 0.04), 'refuse')).toEqual({ kind: 'allow' });

@@ -74,6 +74,18 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   /** The position leg its fills move: `net` in one-way mode, its own side's leg in hedge mode. */
   readonly leg: ReservationLeg;
   /**
+   * The stop sent attached to it (`PlaceOrderOpts.stopLoss`, its bracket), or a resting row's `stopLoss`.
+   * Flat, its order and fills price at the farther of this and the planned stop; omitted, no nearer than
+   * the farthest stop the side is known to have held. An amend keeps it.
+   */
+  readonly bracketStop?: number;
+  /**
+   * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
+   * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
+   * closing credit for what it may close.
+   */
+  readonly closeOnly?: true;
+  /**
    * Set when the send was answered or timed out: the earliest issue time of a venue read that can
    * release it, at least one venue round trip later. Absent while it is in flight.
    */
@@ -616,6 +628,7 @@ export const reserveRestingEntries = (
           nativeSize: remaining,
           marketFilled: order.type === OrderType.Market || (conditional && !validPrice(limit)),
           ...(conditional ? { trigger: order.price } : {}),
+          ...(validPrice(order.stopLoss) ? { bracketStop: order.stopLoss } : {}),
           readAfter: options.at,
           absorbedNative: 0,
           filledBeforeReserved: filled,
@@ -794,8 +807,8 @@ const LIVE_AT_VENUE = new Set<string>([
  * Rule 4, once the positions read issued after the open-orders read has reached the store. Releases
  * each answered send with no pending amend whose leg the read's positions hold, when the read proves
  * its order gone: a send with a venue id when no live order carries that id or its client id, one
- * without (a timeout holding only its client id) only when no opening order is open on its side at
- * all. A read issued no earlier than a journal's `baselineAt` resyncs it: fills heard before the read
+ * without (a timeout holding only its client id) only when no opening order (for a `closeOnly` send, no
+ * reduce-only or close order) is open on its side at all. A read issued no earlier than a journal's `baselineAt` resyncs it: fills heard before the read
  * are in its positions. A send released while its leg's journal cannot resync, and that may have
  * filled unheard, blinds it. It also confirms a resting reservation's earlier fills: they are in its
  * positions, so only fills heard since may be among them.
@@ -821,7 +834,7 @@ export const applyVenueRead = (
       .filter((r) =>
         r.venueOrderIds.length > 0
           ? !live.some((o) => isOrderOf(r, o))
-          : !live.some((o) => o.side === r.side && !o.reduceOnly && !o.close),
+          : !live.some((o) => o.side === r.side && Boolean(o.reduceOnly || o.close) === Boolean(r.closeOnly)),
       )
       .map((r) => r.sendId),
   );
@@ -904,8 +917,10 @@ const covers = (terms: ReservationTerms, order: Order) => !terms.amended || show
  * own, less those fills and less its row where the row shows those terms. What is left of a layer may
  * include lots filled unheard under older terms, so it is priced no better than the worst of them. A
  * row showing none, such as the old terms during an amend, stays in the book at its own terms. A chase
- * or TWAP entry in `extraEntries` with the send's algo id deduplicates like a row. A cleared send's
- * fills count until the position holds them.
+ * or TWAP entry in `extraEntries` with the send's algo id deduplicates like a row. Each carries the
+ * send's bracket, and its row gets it through `bracketStopOf`. A cleared send's fills, and every heard
+ * fill no reservation holds that opens its side (an order placed elsewhere that filled before any gate
+ * reserved it), count as filled lots until the position holds them.
  */
 export const withReservations = (
   book: EnforcedRiskBook,
@@ -915,18 +930,28 @@ export const withReservations = (
 ): EnforcedRiskBook => {
   const ours = onTrade(account, symbol);
   const held = state.sends.filter(ours);
-  const cleared = state.journals
-    .filter(ours)
-    .flatMap((journal) =>
-      journal.fills.flatMap((fill) => (fill.clearedSide === undefined ? [] : [{ ...fill, side: fill.clearedSide }])),
-    );
-  if (held.length === 0 && cleared.length === 0) return book;
+  const unowned = state.journals.filter(ours).flatMap((journal) =>
+    journal.fills.flatMap((fill) => {
+      if (fill.sendId !== undefined) return [];
+      if (fill.clearedSide !== undefined) return [{ ...fill, side: fill.clearedSide }];
+      // a hedge-mode fill that shrinks its leg opens nothing; one-way, either direction may open
+      const side = sideOfMove(journal.leg, fill.signedNative);
+      return closesLeg(side, journal.leg) ? [] : [{ ...fill, side }];
+    }),
+  );
+  if (held.length === 0 && unowned.length === 0) return book;
+  const brackets = new Map<Order, number>();
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
   const entries: EnforcedRiskWorkingEntry[] = [];
   for (const r of held) {
     const row = book.orders.find((o) => !usedRows.has(o) && isWorkingOpeningOrder(o, r.side) && isOrderOf(r, o));
     if (row) usedRows.add(row);
+    const bracket = {
+      ...(validPrice(r.bracketStop) ? { stop: r.bracketStop } : {}),
+      ...(r.closeOnly ? { closeOnly: true as const } : {}),
+    };
+    if (row && bracket.stop !== undefined) brackets.set(row, bracket.stop);
     const rowRemaining = row ? book.nativeRemaining(row) : 0;
     const entry = (book.extraEntries ?? []).find(
       (e) => !usedEntries.has(e) && e.side === r.side && e.id !== undefined && r.clientIds.includes(e.id),
@@ -940,6 +965,7 @@ export const withReservations = (
         price: validPrice(fill.price) ? fill.price : r.price,
         nativeSize: Math.abs(fill.signedNative),
         marketFilled: true,
+        ...bracket,
       });
     }
     const filled = r.absorbedNative + sumAbs(fills) - unconfirmedFilled(r);
@@ -948,13 +974,18 @@ export const withReservations = (
       const covered = entryRemaining + (row && covers(layer, row) && validSize(rowRemaining) ? rowRemaining : 0);
       const pending = layer.nativeSize - filled - covered;
       if (pending > noise(layer.nativeSize)) {
-        entries.push({ side: r.side, nativeSize: pending, ...pricedAt(r.side, layer, prior) });
+        entries.push({ side: r.side, nativeSize: pending, ...pricedAt(r.side, layer, prior), ...bracket });
       }
       prior = worseFill(r.side, prior, fillOf(r.side, layer));
     }
   }
-  for (const fill of cleared) {
+  for (const fill of unowned) {
     entries.push({ side: fill.side, price: fill.price, nativeSize: Math.abs(fill.signedNative), marketFilled: true });
   }
-  return { ...book, extraEntries: [...(book.extraEntries ?? []), ...entries] };
+  const hostBracket = book.bracketStopOf;
+  return {
+    ...book,
+    extraEntries: [...(book.extraEntries ?? []), ...entries],
+    ...(brackets.size > 0 ? { bracketStopOf: (order: Order) => brackets.get(order) ?? hostBracket?.(order) } : {}),
+  };
 };

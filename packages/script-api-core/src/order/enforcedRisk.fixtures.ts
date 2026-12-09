@@ -126,6 +126,7 @@ export interface BookOptions {
   orders?: Order[];
   referencePrice?: number;
   plannedStops?: EnforcedRiskBook['plannedStops'];
+  farthestPlannedStops?: EnforcedRiskBook['farthestPlannedStops'];
   extraEntries?: EnforcedRiskBook['extraEntries'];
   positionsLoaded?: boolean;
 }
@@ -141,6 +142,7 @@ export const enforcedRiskBook = ({
   orders = [],
   referencePrice = 60_000,
   plannedStops,
+  farthestPlannedStops,
   extraEntries,
   positionsLoaded = true,
 }: BookOptions = {}): EnforcedRiskBook => ({
@@ -154,6 +156,7 @@ export const enforcedRiskBook = ({
   referencePrice,
   lotStep: market.precision.amount,
   plannedStops,
+  ...(farthestPlannedStops ? { farthestPlannedStops } : {}),
   extraEntries,
 });
 
