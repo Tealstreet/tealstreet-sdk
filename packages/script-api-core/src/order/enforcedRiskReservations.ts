@@ -52,6 +52,8 @@ export interface ReservationPendingAmend {
   readonly amendId: string;
   /** The order's terms once it applies, at its worst. */
   readonly terms: ReservationTerms;
+  /** The attached stop it sets, when it changes it (`ReservationAmend.bracketStop`). */
+  readonly bracketStop?: number | null;
 }
 
 export interface EnforcedRiskReservation extends ReservationTerms {
@@ -75,10 +77,11 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   readonly leg: ReservationLeg;
   /**
    * The stop sent attached to it (`PlaceOrderOpts.stopLoss`, its bracket), or a resting row's `stopLoss`.
-   * Flat, its order and fills price at the farther of this and the planned stop; omitted, no nearer than
-   * the farthest stop the side is known to have held. An amend keeps it.
+   * Flat, every entry on its side prices no nearer than the farthest bracket among them and the planned stop;
+   * omitted, no nearer than the farthest stop the side is known to have held. An amend that moves it keeps the
+   * farther of the two, and one that removes it sets null (no stop), until the reservation leaves.
    */
-  readonly bracketStop?: number;
+  readonly bracketStop?: number | null;
   /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
@@ -232,6 +235,16 @@ const fillOf = (side: OrderSide, terms: ReservationTerms): ReservationPriorFill 
 /** A buy fills worse higher, a sell lower. */
 const worsePrice = (side: OrderSide, a: number, b: number) =>
   side === OrderSide.Buy ? Math.max(a, b) : Math.min(a, b);
+/**
+ * The bracket an entry may carry after an amend sets `next`: the farther of the two (a buy's lower, a sell's
+ * higher), null (none) once any amend may have removed it, and unknown while the old one is.
+ */
+const widerBracket = (side: OrderSide, current: number | null | undefined, next: number | null | undefined) => {
+  if (current === null || next === null) return null;
+  // an unknown bracket stays unknown: the farther of it and the new one is no nearer than the side's record
+  if (!validPrice(current) || !validPrice(next)) return current;
+  return side === OrderSide.Buy ? Math.min(current, next) : Math.max(current, next);
+};
 const worseFill = (
   side: OrderSide,
   a: ReservationPriorFill | undefined,
@@ -479,7 +492,12 @@ export const acknowledgeSend = (
   const applied = ack.accepted
     ? rest
     : { ...rest, settledUnaccepted: true as const, ...(olderRest === undefined ? {} : { olderRest }) };
-  return replaceSend(state, holder, withTerms({ ...applied, priorFill }, settled, pending.slice(at + 1)));
+  // a bracket an answered amend set stays beside the older one: lots it filled before may still carry that
+  const bracketStop = pending
+    .slice(0, at + 1)
+    .reduce<number | null | undefined>((wide, a) => widerBracket(holder.side, wide, a.bracketStop), holder.bracketStop);
+  const bracketed = bracketStop === undefined ? applied : { ...applied, bracketStop };
+  return replaceSend(state, holder, withTerms({ ...bracketed, priorFill }, settled, pending.slice(at + 1)));
 };
 
 /**
@@ -576,9 +594,17 @@ export interface ReservationAmend extends Omit<ReservationTerms, 'nativeSize' | 
   /**
    * The order's full remaining after the amend, at its worst, from the same row. Amends send a new total
    * quantity; where the venue's amend or replace sets a new remaining instead, this includes what the old
-   * order can still fill before the replace lands.
+   * order can still fill before the replace lands. Host premise: the venue refuses an amend whose new total
+   * is below what the order has filled (answer it `accepted: false` or `releaseNotSent`, never accepted);
+   * where it accepts one, fills the row does not show yet are undercounted.
    */
   readonly nativeRemaining: number;
+  /**
+   * The order's attached stop once the amend applies, when the amend changes it: its price, or null when the
+   * amend removes it. Omitted, unchanged. Until its reservation leaves, the order prices at the farther of the
+   * old and new brackets, and with null it has no stop (flat, every opening on its side refuses).
+   */
+  readonly bracketStop?: number | null;
 }
 
 /**
@@ -591,8 +617,19 @@ export interface ReservationAmend extends Omit<ReservationTerms, 'nativeSize' | 
  * Settle it under its `amendId` with `acknowledgeSend` or `releaseNotSent`.
  */
 export const reserveAmend = (state: EnforcedRiskReservations, amend: ReservationAmend): EnforcedRiskReservations => {
-  const { amendId, venueOrderId, clientOrderId, account, symbol, side, leg, nativeFilled, nativeRemaining, ...terms } =
-    amend;
+  const {
+    amendId,
+    venueOrderId,
+    clientOrderId,
+    account,
+    symbol,
+    side,
+    leg,
+    nativeFilled,
+    nativeRemaining,
+    bracketStop,
+    ...terms
+  } = amend;
   if (idTaken(state, amendId)) {
     throw new EnforcedRiskReservationError('alreadyReserved', `enforced risk: amend ${amendId} is already reserved`);
   }
@@ -608,7 +645,11 @@ export const reserveAmend = (state: EnforcedRiskReservations, amend: Reservation
     const nativeSize = Math.max(heard, shown) + nativeRemaining;
     const pending = [
       ...(held.pendingAmends ?? []),
-      { amendId, terms: { ...termsOf({ ...terms, nativeSize }), amended: true as const } },
+      {
+        amendId,
+        terms: { ...termsOf({ ...terms, nativeSize }), amended: true as const },
+        ...(bracketStop === undefined ? {} : { bracketStop }),
+      },
     ];
     const bound = {
       ...held,
@@ -623,21 +664,20 @@ export const reserveAmend = (state: EnforcedRiskReservations, amend: Reservation
   );
 };
 
+/** The id `reserveRestingEntries` gives a resting order's reservation. */
+export const restingSendId = (account: string, symbol: string, venueOrderId: string) =>
+  `resting:${JSON.stringify([account, symbol, venueOrderId])}`;
+
 /**
  * Reserves each resting opening order on the trade that no reservation holds: one placed with the mode
  * off, before a reload, or from another device. Its row can leave the store before the position holds
  * its fills, and it would then count nowhere. Call it at every gate before the book is read, the
  * first after load and an amend's included, so an order placed elsewhere is reserved at the first gate
- * that sees its row. `at` is when the rows were
- * read: a venue read issued no earlier can release it. It is released only by its own evidence, as a
+ * that sees its row. `at` is when the rows were read: a venue read issued no earlier can release it. It is released only by its own evidence, as a
  * send is. What its row shows filled may not be in the position yet, so it counts as unheard fills
  * until a read issued no earlier than `at` confirms it. This app's Creating placeholders are skipped:
  * their sends hold them.
  */
-/** The id `reserveRestingEntries` gives a resting order's reservation. */
-export const restingSendId = (account: string, symbol: string, venueOrderId: string) =>
-  `resting:${JSON.stringify([account, symbol, venueOrderId])}`;
-
 export const reserveRestingEntries = (
   state: EnforcedRiskReservations,
   book: EnforcedRiskBook,
@@ -874,7 +914,8 @@ const LIVE_AT_VENUE = new Set<string>([
  * positions, so only fills heard since may be among them. With no amend pending and the newest settled one
  * accepted, it drops `priorFill`: lots filled under terms the order no longer holds executed before the answer,
  * so its positions hold them. After an amend that was not accepted the order may still rest at those terms,
- * and the read carries no terms to tell, so `priorFill` stays until the order leaves or the trader clears it.
+ * and the read carries no terms to tell, so `priorFill` stays until the order leaves, a later amend is accepted, or
+ * the trader clears it.
  */
 export const applyVenueRead = (
   state: EnforcedRiskReservations,
@@ -1022,7 +1063,7 @@ export const withReservations = (
     }),
   );
   if (held.length === 0 && unowned.length === 0) return book;
-  const brackets = new Map<Order, number>();
+  const brackets = new Map<Order, number | null>();
   const worstFills = new Map<Order, ReservationPriorFill>();
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
@@ -1030,8 +1071,13 @@ export const withReservations = (
   for (const r of held) {
     const row = book.orders.find((o) => !usedRows.has(o) && isWorkingOpeningOrder(o, r.side) && isOrderOf(r, o));
     if (row) usedRows.add(row);
+    // a pending amend may move or remove its stop: the farther of every bracket it may carry
+    const stop = (r.pendingAmends ?? []).reduce<number | null | undefined>(
+      (wide, a) => widerBracket(r.side, wide, a.bracketStop),
+      r.bracketStop,
+    );
     const bracket = {
-      ...(validPrice(r.bracketStop) ? { stop: r.bracketStop } : {}),
+      ...(stop === null || validPrice(stop) ? { stop } : {}),
       ...(r.closeOnly ? { closeOnly: true as const } : {}),
     };
     if (row && bracket.stop !== undefined) brackets.set(row, bracket.stop);
@@ -1090,7 +1136,9 @@ export const withReservations = (
   return {
     ...book,
     extraEntries: [...(book.extraEntries ?? []), ...entries],
-    ...(brackets.size > 0 ? { bracketStopOf: (order: Order) => brackets.get(order) ?? hostBracket?.(order) } : {}),
+    ...(brackets.size > 0
+      ? { bracketStopOf: (order: Order) => (brackets.has(order) ? brackets.get(order) : hostBracket?.(order)) }
+      : {}),
     ...(worstFills.size > 0 ? { worstFillOf: (order: Order) => worstFills.get(order) ?? hostWorst?.(order) } : {}),
   };
 };
