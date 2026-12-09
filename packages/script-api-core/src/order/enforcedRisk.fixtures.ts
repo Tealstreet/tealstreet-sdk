@@ -38,6 +38,21 @@ export const INVERSE_BTCUSD: Market = {
   takerFee: 0.0005,
 };
 
+/** Quanto: 1 contract = 1 USD per ETH-dollar, settled in BTC (PnL divides by the BTC price). */
+export const QUANTO_ETHUSD: Market = {
+  id: 'ETHUSD',
+  symbol: 'ETHUSD',
+  base: 'ETH',
+  quote: 'USD',
+  active: true,
+  precision: { amount: 1, price: 0.05 },
+  limits: { amount: { min: 1, max: 10_000_000 }, leverage: { min: 1, max: 100 } },
+  contractSize: 1,
+  isInverse: false,
+  takerFee: 0.0005,
+  info: { isQuanto: true },
+};
+
 let orderSeq = 0;
 const baseOrder = (overrides: Partial<Order>): Order => ({
   id: `o${++orderSeq}`,
@@ -103,6 +118,7 @@ export const openPosition = (
 export interface BookOptions {
   market?: Market;
   balanceInQuote?: boolean;
+  btcPrice?: number;
   adjustedBalance?: number;
   maxLoss?: EnforcedRiskMaxLoss;
   bufferBps?: number;
@@ -116,8 +132,9 @@ export interface BookOptions {
 
 export const enforcedRiskBook = ({
   market = LINEAR_BTCUSDT,
-  balanceInQuote = !market.isInverse,
-  adjustedBalance = market.isInverse ? 0.5 : 10_000,
+  balanceInQuote = !market.isInverse && !market.info?.isQuanto,
+  btcPrice,
+  adjustedBalance = market.isInverse || market.info?.isQuanto ? 0.5 : 10_000,
   maxLoss = { kind: 'percentOfAdjustedBalance', value: 1 },
   bufferBps = DEFAULT_ENFORCED_RISK_BUFFER_BPS,
   positions = [],
@@ -127,7 +144,7 @@ export const enforcedRiskBook = ({
   extraEntries,
   positionsLoaded = true,
 }: BookOptions = {}): EnforcedRiskBook => ({
-  ctx: { market, balanceInQuote },
+  ctx: { market, balanceInQuote, btcPrice },
   policy: { kind: 'enforced', maxLoss, bufferBps },
   adjustedBalance,
   positions,

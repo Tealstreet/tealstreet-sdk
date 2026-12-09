@@ -19,6 +19,7 @@ import {
   marketSell,
   openPosition,
   overRiskedBook,
+  QUANTO_ETHUSD,
   stopOrder,
   workedExamples,
 } from './enforcedRisk.fixtures';
@@ -390,10 +391,16 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
 
   it('releases only on the order showing up, the position growing by it, or dismissal', () => {
     const state = reserveUnknownSend([], reservation);
-    const nothingSeen = { orders: [{ id: 'other' }], positionNative: { long: 0.1, short: 0 } };
+    const nothingSeen = {
+      orders: [{ id: 'other', status: OrderStatus.Open }],
+      positionNative: { long: 0.1, short: 0 },
+    };
     expect(releaseSeenReservations(state, 'main', 'BTCUSDT', nothingSeen)).toBe(state);
     expect(
-      releaseSeenReservations(state, 'main', 'BTCUSDT', { ...nothingSeen, orders: [{ id: 'x', clientOrderId: 'c1' }] }),
+      releaseSeenReservations(state, 'main', 'BTCUSDT', {
+        ...nothingSeen,
+        orders: [{ id: 'x', clientOrderId: 'c1', status: OrderStatus.Open }],
+      }),
     ).toEqual([]);
     expect(
       releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [], positionNative: { long: 0.129, short: 0 } }),
@@ -405,12 +412,46 @@ describe('Unknown-outcome reservations (TEAL-43)', () => {
     // other accounts and symbols are untouched
     expect(
       releaseSeenReservations(state, 'alt', 'BTCUSDT', {
-        orders: [{ id: 'c1' }],
+        orders: [{ id: 'c1', status: OrderStatus.Open }],
         positionNative: { long: 9, short: 0 },
       }),
     ).toBe(state);
     expect(dismissReservation(state, 'c1')).toEqual([]);
     expect(dismissReservation(state, 'nope')).toBe(state);
+  });
+
+  it('a Creating placeholder proves nothing; a venue row matched by either id does', () => {
+    const state = reserveUnknownSend([], reservation);
+    const flat = { long: 0.089, short: 0 };
+    const placeholder = { id: 'c1', clientOrderId: 'c1', status: OrderStatus.Creating };
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [placeholder], positionNative: flat })).toBe(
+      state,
+    );
+    for (const order of [
+      { id: 'c1', status: OrderStatus.Open },
+      { id: '9', clientOrderId: 'c1', status: OrderStatus.Canceled },
+    ]) {
+      expect(releaseSeenReservations(state, 'main', 'BTCUSDT', { orders: [order], positionNative: flat })).toEqual([]);
+    }
+  });
+
+  it('spends position growth once: one fill never releases two sends', () => {
+    const first = { ...reservation, clientOrderId: 'a', nativeSize: 1, positionNativeAtSend: 0 };
+    const second = { ...reservation, clientOrderId: 'b', nativeSize: 1, positionNativeAtSend: 0 };
+    const state = reserveUnknownSend(reserveUnknownSend([], first), second);
+    const grown = (long: number) => ({ orders: [], positionNative: { long, short: 0 } });
+    const afterOne = releaseSeenReservations(state, 'main', 'BTCUSDT', grown(1));
+    expect(afterOne.map((r) => [r.clientOrderId, r.positionNativeAtSend])).toEqual([['b', 1]]);
+    // a later reconciliation of the same growth still holds the second send
+    expect(releaseSeenReservations(afterOne, 'main', 'BTCUSDT', grown(1))).toBe(afterOne);
+    expect(releaseSeenReservations(afterOne, 'main', 'BTCUSDT', grown(2))).toEqual([]);
+    expect(releaseSeenReservations(state, 'main', 'BTCUSDT', grown(2))).toEqual([]);
+    // a send whose baseline already includes the first fill needs only its own growth
+    const later = reserveUnknownSend(reserveUnknownSend([], first), { ...second, positionNativeAtSend: 1 });
+    expect(releaseSeenReservations(later, 'main', 'BTCUSDT', grown(2))).toEqual([]);
+    // the 0.04 example: two sends at baseline 0.089, the long reaches 0.129
+    const pair = reserveUnknownSend(reserveUnknownSend([], reservation), { ...reservation, clientOrderId: 'c2' });
+    expect(releaseSeenReservations(pair, 'main', 'BTCUSDT', grown(0.129))).toHaveLength(1);
   });
 
   it('re-reserving the same client order id replaces it', () => {
@@ -447,5 +488,203 @@ describe('order shapes the walk must read correctly', () => {
     const decision = decide(book, marketSell(60_000, 1));
     // gross 61,030.5 − 59,970 = 1,060.5; fees 0.0005 × (59,970 + 61,030.5) = 60.50
     expect(decision).toMatchObject({ kind: 'cap', availableSize: Math.floor((100 / 1_121.0) * 1000) / 1000 });
+  });
+});
+
+describe('fail-closed inputs', () => {
+  it('refuses a leg whose size is NaN, infinite, negative or missing, and never sends it', () => {
+    const book = workedExamples.linearFirstEntry();
+    const empty = { side: OrderSide.Buy, legs: [] };
+    for (const candidate of [
+      marketBuy(60_000, NaN),
+      marketBuy(60_000, Infinity),
+      marketBuy(60_000, -5),
+      marketBuy(60_000, 0),
+      empty,
+    ]) {
+      expect(decide(book, candidate)).toEqual({
+        kind: 'refuse',
+        reason: 'unknownSize',
+        reducingSize: 0,
+        openingSize: 0,
+      });
+      expect(enforceOpeningRisk(book, candidate, 'refuse').send).toBe(false);
+      expect(enforceOpeningRisk(book, candidate, 'cap').send).toBe(false);
+    }
+    // a one-way flip with an unreadable leg sends not even its closing part
+    const long = enforcedRiskBook({ positions: [openPosition(LONG, 0.05, 60_000)], orders: [stopOrder(LONG, 59_000)] });
+    expect(enforceOpeningRisk(long, marketSell(60_000, NaN), 'cap').send).toBe(false);
+    // R3 still needs no size
+    expect(decide(book, marketSell(60_000, NaN, { reduceOnly: true }))).toEqual({ kind: 'allow', why: 'reducing' });
+  });
+
+  it('treats a position with no entry price as unknown, never as profit', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.089, 0)],
+      orders: [stopOrder(LONG, 59_000, 0, { id: 'stop' })],
+    });
+    expect(decide(book, marketBuy(60_000, 50))).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
+    expect(readEnforcedRiskBudget(book, LONG)).toBeNull();
+    expect(maxLossStopPrice(book, LONG, 'stop')).toBeNull();
+  });
+
+  it('counts every open row on the side, one lot each', () => {
+    // isolated and cross rows for one symbol: together they are A2's 0.089 BTC
+    const book = enforcedRiskBook({
+      positions: [
+        openPosition(LONG, 0.05, 60_000, LINEAR_BTCUSDT, { id: 'isolated' }),
+        openPosition(LONG, 0.039, 60_000, LINEAR_BTCUSDT, { id: 'cross' }),
+      ],
+      orders: [stopOrder(LONG, 59_000, 0, { id: 'stop' })],
+    });
+    expect(readEnforcedRiskBudget(book, LONG)?.committedLoss).toBeCloseTo(94.25, 2);
+    expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'cap', availableSize: 0.005 });
+  });
+
+  it('prices a working market row with no price at the market, and refuses a resting row with none', () => {
+    const marketRow = limitEntry(LONG, 0, 0.05, { type: OrderType.Market, status: OrderStatus.Creating });
+    const book = enforcedRiskBook({ plannedStops: { long: 59_000 }, orders: [marketRow] });
+    const decision = decide(book, marketBuy(60_000, 50));
+    expect(decision.kind).toBe('cap');
+    // the row costs what a 0.05 market buy at 60,000 costs, so 0.089 − 0.05 is left
+    expect(decision.kind === 'cap' && decision.availableSize).toBe(0.039);
+    const restingRow = enforcedRiskBook({ plannedStops: { long: 59_000 }, orders: [limitEntry(LONG, 0, 0.05)] });
+    expect(decide(restingRow, marketBuy(60_000, 50))).toMatchObject({ kind: 'refuse', reason: 'noPrice' });
+    expect(readEnforcedRiskBudget(restingRow, LONG)).toBeNull();
+    const unreadable = enforcedRiskBook({
+      plannedStops: { long: 59_000 },
+      orders: [limitEntry(LONG, 59_800, 0.05, { extra: { remainingNative: NaN } })],
+    });
+    expect(decide(unreadable, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
+  });
+
+  it('a sized stop with no native size left protects nothing', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(LONG, 0.1, 60_000)],
+      orders: [stopOrder(LONG, 59_000, 0.05, { extra: { remainingNative: 0 } })],
+    });
+    expect(readEnforcedRiskBudget(book, LONG)?.stopState).toBe('none');
+    expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'noStop' });
+  });
+
+  it('an attached stop already through its fill exits at the fill, so its loss is the buffer and fees', () => {
+    // a 50,000 buy limit with a stop at 55,000: once filled the stop fires at about 49,975
+    const decision = decide(enforcedRiskBook(), limitBuy(50_000, 900, { attachedStop: 55_000 }));
+    // 25 slippage + 0.0005 × (50,000 + 49,975) fees = 74.99 per BTC
+    expect(decision).toMatchObject({ kind: 'cap', availableSize: 1.333 });
+    const fits = decide(enforcedRiskBook(), limitBuy(50_000, 1.333, { attachedStop: 55_000 }));
+    expect(fits.kind === 'fits' && fits.committedLoss).toBeCloseTo(1.333 * 74.9875, 4);
+  });
+
+  it('refuses on a NaN buffer or a negative or NaN taker fee', () => {
+    const planned = { plannedStops: { long: 59_000 } };
+    for (const book of [
+      enforcedRiskBook({ ...planned, bufferBps: NaN }),
+      enforcedRiskBook({ ...planned, bufferBps: -5 }),
+      enforcedRiskBook({ ...planned, market: { ...LINEAR_BTCUSDT, takerFee: -0.0005 } }),
+      enforcedRiskBook({ ...planned, market: { ...LINEAR_BTCUSDT, takerFee: NaN } }),
+    ]) {
+      expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'invalidFeeOrBuffer' });
+      expect(readEnforcedRiskBudget(book, LONG)).toBeNull();
+    }
+  });
+
+  it('refuses on a NaN position entry', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(LONG, 0.089, NaN)], orders: [stopOrder(LONG, 59_000)] });
+    expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
+  });
+
+  it('refuses a stop edit to an unreadable price', () => {
+    for (const price of [NaN, Infinity, 0, -1]) {
+      expect(decideStopEdit(workedExamples.linearAddMore(), LONG, 'stop', price, 'snap')).toEqual({
+        kind: 'refuse',
+        reason: 'noPrice',
+        maxLossPrice: null,
+      });
+    }
+  });
+});
+
+describe('quanto', () => {
+  const quanto = (extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
+    enforcedRiskBook({ market: QUANTO_ETHUSD, referencePrice: 3_000, plannedStops: { long: 2_950 }, ...extra });
+
+  it('sizes against the BTC-settled loss', () => {
+    // (3,001.5 − 2,948.525 + 0.0005 × (3,001.5 + 2,948.525)) / 60,000 BTC per contract; 0.005 BTC max
+    expect(decide(quanto({ btcPrice: 60_000 }), marketBuy(3_000, 1_000))).toMatchObject({
+      kind: 'cap',
+      availableSize: 5,
+      maxLoss: 0.005,
+    });
+    const amount = decide(
+      quanto({ btcPrice: 60_000, maxLoss: { kind: 'amount', value: 300 } }),
+      marketBuy(3_000, 1_000),
+    );
+    expect(amount).toMatchObject({ kind: 'cap', availableSize: 5 });
+  });
+
+  it('refuses without a BTC price, in either max-loss kind, and reports no budget', () => {
+    for (const maxLoss of [undefined, { kind: 'amount' as const, value: 300 }]) {
+      expect(decide(quanto({ maxLoss }), marketBuy(3_000, 1_000))).toMatchObject({ kind: 'refuse', reason: 'noPrice' });
+    }
+    for (const btcPrice of [0, NaN]) {
+      expect(decide(quanto({ btcPrice }), marketBuy(3_000, 1))).toMatchObject({ reason: 'noPrice' });
+    }
+    expect(readEnforcedRiskBudget(quanto(), LONG)).toBeNull();
+    // reducing orders still pass
+    expect(decide(quanto(), marketSell(3_000, 1, { reduceOnly: true }))).toEqual({ kind: 'allow', why: 'reducing' });
+  });
+});
+
+describe('the solve and the stop-edit cap', () => {
+  const feeless = (precision: number) => ({
+    ...LINEAR_BTCUSDT,
+    takerFee: 0,
+    precision: { amount: precision, price: 0.1 },
+  });
+
+  it('searches above the average-cost seed when sized stops make the cost convex', () => {
+    // long 1 @ 100, 2 sized at 99, full at 90, $5: 1 + x at 99 and x − 1 at 90 allows 1.3
+    const market = feeless(0.1);
+    const book = enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      maxLoss: { kind: 'amount', value: 5 },
+      referencePrice: 100,
+      positions: [openPosition(LONG, 1, 100, market)],
+      orders: [stopOrder(LONG, 99, 2), stopOrder(LONG, 90)],
+    });
+    expect(decide(book, marketBuy(100, 10))).toMatchObject({ kind: 'cap', availableSize: 1.3 });
+  });
+
+  it('reports the probe size when even the probe fits', () => {
+    // locked profit, no fees or buffer: entries resting at the stop add no loss
+    const market = feeless(0.001);
+    const book = enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      referencePrice: 62_000,
+      positions: [openPosition(LONG, 0.1, 60_000, market)],
+      orders: [stopOrder(LONG, 61_000)],
+    });
+    const budget = readEnforcedRiskBudget(book, LONG, { price: 61_000, marketFilled: false });
+    expect(budget?.availableSize).toBe(0.001 * 1e9);
+  });
+
+  it('holds a fixed quote max loss at the proposed exit on an inverse stop edit', () => {
+    const market = { ...INVERSE_BTCUSD, takerFee: 0 };
+    const book = enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      maxLoss: { kind: 'amount', value: 1_000 },
+      positions: [openPosition(SHORT, 60_000, 60_000, market)],
+      orders: [stopOrder(SHORT, 60_100, 0, { id: 'stop' })],
+    });
+    // 61,010 loses $1,010; the old exit's BTC cap would have let it through
+    expect(decideStopEdit(book, SHORT, 'stop', 61_010, 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+    });
+    expect(decideStopEdit(book, SHORT, 'stop', 60_900, 'refuse')).toEqual({ kind: 'allow' });
   });
 });

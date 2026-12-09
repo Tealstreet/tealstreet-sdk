@@ -54,9 +54,11 @@ knowing before editing:
   average is right for the chart's linear numbers and wrong on inverse, so the
   gate closes FIFO lots through `pnlInRiskCurrency` (total PnL is independent
   of the pairing).
-- **The solve is a convenience; the forward function admits.** Every cost is
-  linear in size, so one evaluation gives the exact per-unit cost; the floored
-  size is then re-verified. `enforcedRisk.fixtures.ts` is not a test file on
+- **The solve is a convenience; the forward function admits.** The request's
+  average cost only seeds a bisection over whole lots: sized stops ahead of the
+  full stop make the cost convex, so the cap can sit above the seed. Unreadable
+  inputs (leg sizes, entries, working-row prices, a quanto BTC price, fee or
+  buffer) refuse rather than price as zero. `enforcedRisk.fixtures.ts` is not a test file on
   purpose: mobile's sync ships it, and mobile runs `enforcedRisk.test.ts`
   against its synced copy.
 

@@ -1,7 +1,7 @@
 import type { Order } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskWorkingEntry } from './enforcedRisk';
 
-import { OrderSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Opening sends whose outcome is Unknown (TEAL-43), reserved against the enforced-risk
@@ -36,15 +36,17 @@ export const dismissReservation = (state: EnforcedRiskReservations, clientOrderI
 
 export interface ReservationEvidence {
   /** Every order the store holds for this account and symbol, in any status. */
-  readonly orders: readonly Pick<Order, 'id' | 'clientOrderId'>[];
+  readonly orders: readonly Pick<Order, 'id' | 'clientOrderId' | 'status'>[];
   /** Current native position size per side; null when unknown. */
   readonly positionNative: { readonly long: number | null; readonly short: number | null };
 }
 
 /**
  * Release what the store now shows: the order itself (it then counts as a working order),
- * or position growth of at least the reserved size (it then counts in the position).
- * Returns the same array when nothing changed.
+ * or position growth of at least the reserved size (it then counts
+ * in the position). Growth is spent in send order: a release lifts the baseline of every other
+ * same-side reservation past the growth it took, so one fill never releases two sends, in this
+ * call or a later one. Returns the same array when nothing changed.
  */
 export const releaseSeenReservations = (
   state: EnforcedRiskReservations,
@@ -54,16 +56,29 @@ export const releaseSeenReservations = (
 ): EnforcedRiskReservations => {
   const seen = new Set<string>();
   for (const order of evidence.orders) {
+    // a Creating row can be this app's own placeholder; any other status means the venue has it
+    if (order.status === OrderStatus.Creating) continue;
+    // some venues return the caller's id as the order id (as `orderCarriesClientOrderId` matches)
     seen.add(order.id);
     if (order.clientOrderId) seen.add(order.clientOrderId);
   }
-  const next = state.filter((r) => {
-    if (r.account !== account || r.symbol !== symbol) return true;
-    if (seen.has(r.clientOrderId)) return false;
+  const ours = (r: EnforcedRiskReservation) => r.account === account && r.symbol === symbol;
+  let next = state.filter((r) => !(ours(r) && seen.has(r.clientOrderId)));
+  for (let i = 0; i < next.length; i++) {
+    const r = next[i];
+    if (!ours(r)) continue;
     const now = r.side === OrderSide.Buy ? evidence.positionNative.long : evidence.positionNative.short;
-    if (r.positionNativeAtSend === null || now === null) return true;
-    return now - r.positionNativeAtSend < r.nativeSize * (1 - 1e-9);
-  });
+    const base = r.positionNativeAtSend;
+    if (base === null || now === null || now - base < r.nativeSize * (1 - 1e-9)) continue;
+    const spentTo = base + r.nativeSize;
+    next = next.flatMap((o, j) => {
+      if (j === i) return [];
+      if (!ours(o) || o.side !== r.side || o.positionNativeAtSend === null) return [o];
+      const overlap = spentTo - Math.max(base, o.positionNativeAtSend);
+      return [overlap > 0 ? { ...o, positionNativeAtSend: o.positionNativeAtSend + overlap } : o];
+    });
+    i--;
+  }
   return next.length === state.length ? state : next;
 };
 
