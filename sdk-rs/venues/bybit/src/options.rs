@@ -18,6 +18,31 @@ type Opt<'a> = Option<Str<'a>>;
 
 pub(crate) const GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day";
 
+/// Bybit option orders, from `POST /v5/order/create` and `/v5/order/amend`
+/// (bybit-exchange.github.io/docs/v5/order/create-order): `orderType` Market or
+/// Limit; `timeInForce` GTC, IOC or FOK (PostOnly is unproven for options and
+/// stays refused until verified live); `orderIv` is option only; `triggerPrice`
+/// is linear and inverse only, and option orders carry only full-size market
+/// TP/SL, which this SDK does not send; `reduceOnly` is valid for option with no
+/// time-in-force condition. Amends
+/// go through `/v5/order/amend`; greeks come from `/v5/asset/coin-greeks`.
+pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
+    safe_cex_engine::OptionCapabilities {
+        chain: true,
+        account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+        iv_orders: true,
+        market_orders: true,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: true,
+        time_in_force: &[
+            safe_cex_engine::model::TimeInForce::GoodTillCancel,
+            safe_cex_engine::model::TimeInForce::ImmediateOrCancel,
+            safe_cex_engine::model::TimeInForce::FillOrKill,
+        ],
+        rfq: safe_cex_engine::OptionRfq::None,
+    };
+
 /// One option query in flight under its command's Read Context.
 pub enum Request {
     Chain {

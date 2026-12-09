@@ -473,6 +473,64 @@ fn product_toggles_are_disabled_on_demo_and_standalone_variants() {
 }
 
 #[test]
+fn the_option_record_follows_the_toggle_and_refuses_triggers_before_any_write() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_engine::{ErrorKind, Notice, OptionGreeksSource, OptionRfq, Outcome, Venue};
+    let mut demo = options(false);
+    demo.variant = Variant::Demo;
+    assert!(
+        Harness::started(demo)
+            .engine
+            .venue()
+            .capabilities()
+            .options
+            .is_none()
+    );
+    let mut h = ready(true);
+    let record = h.engine.venue().capabilities().options.expect("options on");
+    assert!(record.chain && record.iv_orders && record.market_orders);
+    assert_eq!(record.account_greeks, OptionGreeksSource::Venue);
+    assert!(!record.trigger_orders);
+    assert!(record.resting_reduce_only && record.native_amend);
+    assert_eq!(
+        record.time_in_force,
+        [
+            TimeInForce::GoodTillCancel,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill
+        ]
+    );
+    assert_eq!(record.rfq, OptionRfq::None);
+    let trigger = PlaceOrderOpts {
+        trigger_price: Some(900.0),
+        ..order(OPTION, 1.0)
+    };
+    h.command(Command::PlaceOrders {
+        command: 91,
+        orders: vec![order("BTCUSDT", 1.0), trigger],
+    });
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            Notice::CommandFailed { command: 91, error } => Some(error),
+            _ => None,
+        })
+        .expect("refused");
+    assert_eq!(
+        error.message,
+        "Bybit options accept no trigger, stop-loss or take-profit order"
+    );
+    assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        h.requests
+            .iter()
+            .all(|request| request.method != safe_cex_engine::Method::Post)
+    );
+}
+
+#[test]
 fn invalid_option_in_a_mixed_batch_fails_before_any_native_write() {
     let mut h = ready(true);
     let mut invalid = order(OPTION, 1.0);

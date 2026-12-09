@@ -10,7 +10,7 @@ import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
-import { adoptEngineCapabilities, engineCapabilities } from '../fixtures/engineCapabilities';
+import { adoptEngineCapabilities, BYBIT_OPTION_CAPABILITIES, engineCapabilities } from '../fixtures/engineCapabilities';
 
 vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
   const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
@@ -89,6 +89,28 @@ it.each(['binance', 'okx', 'grvt', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hy
     expect(command).not.toHaveBeenCalled();
   },
 );
+
+it('projects the option record onto exchange.capabilities, each read from its own field', () => {
+  const venueGreeks = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(venueGreeks, { options: true });
+  expect(venueGreeks.capabilities).toMatchObject({
+    options: true,
+    optionCapabilities: BYBIT_OPTION_CAPABILITIES,
+    optionChain: true,
+    optionChains: true,
+    accountGreeks: true,
+  });
+  const derived = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(derived, {
+    options: true,
+    optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, chain: false, accountGreeks: 'derived' },
+  });
+  expect(derived.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+  // A record-less engine (one that predates it) answers no option read even with the flag on.
+  const recordless = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(recordless, { options: true, optionCapabilities: undefined });
+  expect(recordless.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+});
 
 it('rejects legacy TS public providers before native product construction', async () => {
   const constructor = vi.fn();

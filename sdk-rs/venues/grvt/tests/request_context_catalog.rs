@@ -657,7 +657,7 @@ fn full_context_pool_refuses_before_transport_and_recovers_with_all_peers() {
 fn option_refused(command: Command) {
     let (mut e, a) = boot(false, true);
     assert!(a.is_empty());
-    assert!(!e.venue().capabilities().options);
+    assert!(e.venue().capabilities().options.is_none());
     e.handle_command(NOW, command, Some(60_000)).unwrap();
     let a = drain(&mut e);
     no_outbound(&a);

@@ -931,11 +931,13 @@ export class RustEngineExchange extends BaseExchange {
 
   override get capabilities() {
     const answers = super.capabilities;
-    if (!this.capabilityRecord?.options) {
+    // An engine without the option record (one that predates it) answers no option read.
+    const options = this.capabilityRecord?.optionCapabilities;
+    if (!options?.chain) {
       answers.optionChain = false;
       answers.optionChains = false;
-      answers.accountGreeks = false;
     }
+    if (options?.accountGreeks !== 'venue') answers.accountGreeks = false;
     return { ...this.capabilityRecord, ...answers };
   }
 
