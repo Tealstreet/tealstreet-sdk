@@ -239,6 +239,9 @@ mod tests {
             },
         };
         let json = serde_json::to_value(&row).unwrap();
+        let mut expected = serde_json::to_value(&row.ticker).unwrap();
+        expected["option"] = serde_json::to_value(&row.option).unwrap();
+        assert_eq!(json, expected, "the ordinary ticker fields, then option");
         assert_eq!(json["symbol"], "BTC-C");
         assert_eq!(json["option"]["markIv"], 0.5);
         for field in [
