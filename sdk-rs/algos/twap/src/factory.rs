@@ -780,6 +780,12 @@ pub fn placement_outcome(result: Result<String, VenueError>) -> Result<Vec<Strin
 }
 
 fn place_command(cx: &AlgoCx, request: &TwapOrderRequest) -> Result<Command, String> {
+    // Every slice and remainder: an option list loaded after start or restore
+    // still stops a market or limit slice from going out (a notSent refusal).
+    #[cfg(feature = "options")]
+    if cx.port.store().is_option(&request.symbol) {
+        return Err(safe_cex_algos::option_refusal("TWAP", &request.symbol));
+    }
     let mut opts = json!({
         "symbol": request.symbol,
         "type": match request.kind {

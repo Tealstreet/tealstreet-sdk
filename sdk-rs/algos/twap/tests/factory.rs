@@ -3175,3 +3175,42 @@ async fn an_option_twap_start_is_refused_as_the_ops_error() {
         })
         .await;
 }
+
+#[cfg(feature = "options")]
+#[tokio::test(start_paused = true)]
+async fn a_slice_on_a_symbol_marked_option_after_start_is_refused_unsent() {
+    LocalSet::new()
+        .run_until(async {
+            let owner = Owner::new(Rc::new(Chasers::default()));
+            owner.start(json!({}));
+            settle().await;
+            assert_eq!(placed_amounts(&owner.port), [0.5]);
+            // The option list arrived after the start (or a restore) admitted it.
+            owner
+                .port
+                .store
+                .borrow_mut()
+                .option_symbols
+                .insert("BTCUSDT".into());
+            tokio::time::advance(Duration::from_secs(31)).await;
+            settle().await;
+            assert_eq!(
+                placed_amounts(&owner.port),
+                [0.5],
+                "no option slice goes out"
+            );
+            let refusal = safe_cex_algos::option_refusal("TWAP", "BTCUSDT");
+            assert!(
+                owner
+                    .port
+                    .emits
+                    .borrow()
+                    .iter()
+                    .any(|(_, data)| data.to_string().contains(&refusal)),
+                "{:?}",
+                owner.port.emits.borrow()
+            );
+            owner.cx.scope.dispose();
+        })
+        .await;
+}

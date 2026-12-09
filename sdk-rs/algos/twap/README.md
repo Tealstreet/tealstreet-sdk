@@ -248,6 +248,8 @@ at `twap:start`, at the typed exec start and when a saved TWAP is restored, with
 `safe_cex_algos::option_refusal`. The factory returns the `twap:start` refusal
 as the op's error rather than a logged effect, so the server finishes a
 DELEGATED receipt `notSent` when the error is exactly that refusal for the
-requested symbol. Chase slices refuse the same way in
+requested symbol. Every market or limit slice and remainder is checked again in
+`place_command`, so an option list that loads after a start or restore still
+refuses the slice `notSent`. Chase slices refuse the same way in
 `ChaserBook::start_with_id`, which every chase, direct or TWAP, enters. All of
 it is behind the `options` feature (see the exec README).
