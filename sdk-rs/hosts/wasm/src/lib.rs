@@ -2850,6 +2850,7 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                enforces_reduce_only: false,
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
