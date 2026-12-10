@@ -1,11 +1,19 @@
 //! Caller-owned option chain observations and account Greeks.
 use crate::{BinanceFutures, Pending, Query, reads};
 use safe_cex_engine::credential_selection::CredentialRole;
-use safe_cex_engine::model::{Market, OptionChainQuery, OptionGreeks, OptionRight, ProductKind};
+use safe_cex_engine::model::{GreekConvention, OptionChainQuery, OptionGreeks};
+use safe_cex_engine::option_chains::{
+    self, ChainRow, OptionMarket, OptionTicker, TickerOption, implied_volatility,
+};
 use safe_cex_engine::request_context::Context;
 use safe_cex_engine::{Command, Cx, ErrorKind, Response, VenueError};
 use serde::{Deserialize, Serialize};
 
+/// `bsQuote`, measured 2026-12-09 on 658 live BTC rows of `/eapi/v1/mark` against
+/// Black-Scholes at `markIV`, the ticker's `exercisePrice`, `riskFreeInterest` and the
+/// listed `expiryDate`: delta and vega per vol point match to a median 0.00%; gamma
+/// (per one USDT move) to 1.4%, and theta to the rate-free decay per calendar day to
+/// 1.4%, both in USDT. Same scale, so one convention.
 const GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day";
 const ACCOUNT_UNITS: &str = "As /eapi/v1/marginAccount reports them; scale not measured";
 pub struct Request {
@@ -25,6 +33,14 @@ struct Ticker {
     bid_price: String,
     ask_price: String,
     exercise_price: String,
+    #[serde(default)]
+    last_price: Option<String>,
+    #[serde(default)]
+    price_change_percent: Option<String>,
+    #[serde(default)]
+    volume: Option<String>,
+    #[serde(default)]
+    amount: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +57,12 @@ struct Mark {
     gamma: Option<String>,
     vega: Option<String>,
     theta: Option<String>,
+    /// The highest price a buy may rest at and the lowest a sell may: "Current
+    /// highest buy price" and "Current lowest sell price" in the `/eapi/v1/mark` docs.
+    #[serde(default)]
+    high_price_limit: Option<String>,
+    #[serde(default)]
+    low_price_limit: Option<String>,
 }
 #[derive(Deserialize)]
 struct Account {
@@ -60,43 +82,6 @@ struct AccountGreeks {
     #[serde(flatten)]
     greeks: OptionGreeks,
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Quote {
-    symbol: String,
-    bid: f64,
-    ask: f64,
-    mark: f64,
-    mark_iv: f64,
-    bid_iv: f64,
-    ask_iv: f64,
-    underlying_price: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    greeks: Option<OptionGreeks>,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Terms<'a> {
-    underlying: &'a str,
-    expiry: f64,
-    strike: f64,
-    right: &'static str,
-    style: &'static str,
-    settlement: &'static str,
-    premium_asset: &'a str,
-    settle_asset: &'a str,
-}
-#[derive(Serialize)]
-struct OptionMarket<'a> {
-    #[serde(flatten)]
-    market: &'a Market,
-    option: Terms<'a>,
-}
-#[derive(Serialize)]
-struct ChainRow<'a> {
-    market: OptionMarket<'a>,
-    quote: Quote,
-}
 fn error(message: &str) -> VenueError {
     VenueError::new(message).kind(ErrorKind::InvalidInput)
 }
@@ -106,6 +91,13 @@ fn number(value: &str) -> Result<f64, VenueError> {
         .ok()
         .filter(|v| v.is_finite())
         .ok_or_else(|| error("Malformed option quote or Greeks"))
+}
+fn optional(value: &Option<String>) -> Result<Option<f64>, VenueError> {
+    value
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(number)
+        .transpose()
 }
 fn encode(value: &impl Serialize) -> Result<String, VenueError> {
     serde_json::to_string(value).map_err(|_| error("Option result encoding failed"))
@@ -118,21 +110,14 @@ impl BinanceFutures {
         command: Command,
     ) -> Result<(), Command> {
         match command {
-            Command::FetchOptionExpiries { underlying, .. } => {
+            Command::FetchOptionChains { .. } => {
                 let Ok(root) = Self::read_context(cx, None) else {
                     return Ok(());
                 };
-                let mut expiries: Vec<f64> = cx
-                    .store
-                    .derivative_products()
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| p.underlying == underlying)
-                    .filter_map(|p| p.expiry)
-                    .collect();
-                expiries.sort_by(f64::total_cmp);
-                expiries.dedup();
-                match encode(&expiries) {
+                let chains = option_chains::option_chains(
+                    cx.store.derivative_products().unwrap_or_default(),
+                );
+                match encode(&chains) {
                     Ok(result) => {
                         let _ = cx.done_context(&root, result);
                     }
@@ -141,7 +126,7 @@ impl BinanceFutures {
                     }
                 }
             }
-            Command::FetchOptionChain { query, .. } => {
+            Command::FetchOptionChain { mut query, .. } => {
                 let Ok(root) = Self::read_context(cx, None) else {
                     return Ok(());
                 };
@@ -153,6 +138,12 @@ impl BinanceFutures {
                     || matches!((query.strike_min,query.strike_max),(Some(a),Some(b)) if a>b)
                 {
                     let _ = cx.fail_context(&root, error("Invalid option chain query"));
+                    return Ok(());
+                }
+                if let Err(refusal) =
+                    option_chains::resolve_chain(cx.store.derivative_products(), &mut query)
+                {
+                    let _ = cx.fail_context(&root, refusal);
                     return Ok(());
                 }
                 self.issue_option_product(cx, root, Stage::Tickers(query));
@@ -266,10 +257,12 @@ impl BinanceFutures {
                             Ok(AccountGreeks {
                                 underlying,
                                 greeks: OptionGreeks {
-                                    delta: number(&g.delta)?,
-                                    gamma: number(&g.gamma)?,
-                                    vega: number(&g.vega)?,
-                                    theta: number(&g.theta)?,
+                                    delta: Some(number(&g.delta)?),
+                                    gamma: Some(number(&g.gamma)?),
+                                    vega: Some(number(&g.vega)?),
+                                    theta: Some(number(&g.theta)?),
+                                    rho: None,
+                                    convention: GreekConvention::Unmeasured,
                                     units: ACCOUNT_UNITS.into(),
                                 },
                             })
@@ -306,28 +299,7 @@ impl BinanceFutures {
             serde_json::from_str(body).map_err(|_| error("Malformed option marks"))?;
         let mut rows = Vec::new();
         for product in cx.store.derivative_products().into_iter().flatten() {
-            if product.underlying != query.underlying
-                || query.expiry.is_some_and(|v| Some(v) != product.expiry)
-                || query
-                    .strike_min
-                    .is_some_and(|v| product.strike.is_none_or(|s| s < v))
-                || query
-                    .strike_max
-                    .is_some_and(|v| product.strike.is_none_or(|s| s > v))
-            {
-                continue;
-            }
-            let right = match product.kind {
-                ProductKind::Call => "call",
-                ProductKind::Put => "put",
-                _ => continue,
-            };
-            if query.right.is_some_and(|r| {
-                matches!(
-                    (r, product.kind),
-                    (OptionRight::Call, ProductKind::Put) | (OptionRight::Put, ProductKind::Call)
-                )
-            }) {
+            if !option_chains::matches(product, query) {
                 continue;
             }
             let Some(market) = cx.store.markets().get(product.market as usize) else {
@@ -339,64 +311,70 @@ impl BinanceFutures {
             let ticker = tickers.iter().find(|t| t.symbol == market.symbol);
             let greeks = match (&mark.delta, &mark.gamma, &mark.vega, &mark.theta) {
                 (None, None, None, None) => None,
+                // Binance publishes no rho.
                 (Some(d), Some(g), Some(v), Some(t)) => Some(OptionGreeks {
-                    delta: number(d)?,
-                    gamma: number(g)?,
-                    vega: number(v)?,
-                    theta: number(t)?,
+                    delta: Some(number(d)?),
+                    gamma: Some(number(g)?),
+                    vega: Some(number(v)?),
+                    theta: Some(number(t)?),
+                    rho: None,
+                    convention: GreekConvention::BsQuote,
                     units: GREEK_UNITS.into(),
                 }),
                 _ => return Err(error("Incomplete option Greeks")),
             };
-            let quote = Quote {
-                symbol: market.symbol.clone(),
-                bid: ticker
-                    .map(|t| number(&t.bid_price))
-                    .transpose()?
-                    .unwrap_or(0.),
-                ask: ticker
-                    .map(|t| number(&t.ask_price))
-                    .transpose()?
-                    .unwrap_or(0.),
-                underlying_price: ticker
-                    .map(|t| number(&t.exercise_price))
-                    .transpose()?
-                    .unwrap_or(0.),
-                mark: number(&mark.mark_price)?,
-                mark_iv: number(&mark.mark_iv)?.max(0.),
-                bid_iv: number(&mark.bid_iv)?.max(0.),
-                ask_iv: number(&mark.ask_iv)?.max(0.),
-                greeks,
+            let price = |field: fn(&Ticker) -> &str| {
+                ticker
+                    .map(|t| number(field(t)))
+                    .transpose()
+                    .map(|v| v.unwrap_or(0.))
+            };
+            let optional_field = |field: fn(&Ticker) -> &Option<String>| {
+                ticker
+                    .map(|t| optional(field(t)))
+                    .transpose()
+                    .map(|v| v.flatten())
+            };
+            let underlying = price(|t| &t.exercise_price)?;
+            // Binance's ticker carries no touch sizes and it publishes no forward.
+            let row = OptionTicker {
+                ticker: safe_cex_engine::model::Ticker {
+                    id: market.symbol.clone(),
+                    symbol: market.symbol.clone(),
+                    bid: price(|t| &t.bid_price)?,
+                    ask: price(|t| &t.ask_price)?,
+                    last: optional_field(|t| &t.last_price)?.unwrap_or(0.),
+                    mark: number(&mark.mark_price)?,
+                    index: underlying,
+                    percentage: optional_field(|t| &t.price_change_percent)?.unwrap_or(0.) * 100.,
+                    volume: optional_field(|t| &t.volume)?.unwrap_or(0.),
+                    quote_volume: optional_field(|t| &t.amount)?.unwrap_or(0.),
+                    ..Default::default()
+                },
+                option: TickerOption {
+                    // Binance sends -1 for an IV it cannot quote.
+                    mark_iv: implied_volatility(number(&mark.mark_iv)?),
+                    bid_iv: implied_volatility(number(&mark.bid_iv)?),
+                    ask_iv: implied_volatility(number(&mark.ask_iv)?),
+                    bid_size: None,
+                    ask_size: None,
+                    underlying_price: (underlying > 0.).then_some(underlying),
+                    forward_price: None,
+                    greeks,
+                    min_price: optional(&mark.low_price_limit)?,
+                    max_price: optional(&mark.high_price_limit)?,
+                },
             };
             rows.push(ChainRow {
                 market: OptionMarket {
                     market,
-                    option: Terms {
-                        underlying: &product.underlying,
-                        expiry: product
-                            .expiry
-                            .ok_or_else(|| error("Missing option expiry"))?,
-                        strike: product
-                            .strike
-                            .ok_or_else(|| error("Missing option strike"))?,
-                        right,
-                        style: "european",
-                        settlement: "cash",
-                        premium_asset: product.premium_asset.as_deref().unwrap_or(&market.quote),
-                        settle_asset: product.settlement_asset.as_deref().unwrap_or(&market.quote),
-                    },
+                    option: option_chains::terms(product, market)
+                        .ok_or_else(|| error("Incomplete option terms"))?,
                 },
-                quote,
+                ticker: row,
             });
         }
-        rows.sort_by(|a, b| {
-            a.market
-                .option
-                .expiry
-                .total_cmp(&b.market.option.expiry)
-                .then_with(|| a.market.option.strike.total_cmp(&b.market.option.strike))
-                .then_with(|| a.market.option.right.cmp(b.market.option.right))
-        });
+        option_chains::sort_rows(&mut rows);
         encode(&rows)
     }
 }

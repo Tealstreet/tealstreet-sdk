@@ -64,7 +64,12 @@ mirrors accept source frames without constructing a page engine.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;
-explicit empty values clear it. Unknown displayed-margin values remain null.
+explicit empty values clear it. A connection that sent `scxfSectionDeltas: 2`
+receives them as revision-2 patches (TEAL-406): FrameStore reads every section
+through one `NativeSectionState`, resets it on each snapshot and on `reset()`, and
+reads managed orders even when markets failed so the chain stays whole. Unchanged
+rows keep their identity. A patch it cannot apply rejects the frame like any
+section error, and recovery asks for a snapshot. Unknown displayed-margin values remain null.
 Native subscription diagnostics retain their existing table protocol. Section 33 joins Rust-authored managed-order ownership by exact order ID; TypeScript only copies those facts and clears previous tags on empty replacement.
 
 ## Orders read covers

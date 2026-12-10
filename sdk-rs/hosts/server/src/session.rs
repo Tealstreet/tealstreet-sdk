@@ -10,6 +10,7 @@ use crate::publication::Preferences;
 use crate::state::{Log, Metrics};
 use safe_cex_algo_twap::{PersistedTwap, TwapStatus};
 use safe_cex_engine::capabilities::CancelAll;
+use safe_cex_engine::store_frame_wire::delta::SectionDeltas;
 use safe_cex_native::{AccountHandle, ClientLink, Outgoing, SocketSummary};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -3691,10 +3692,21 @@ async fn release_hold(
     }
 }
 
-fn publish_frames(out: &Out, name: &str, seq: &mut u64, frames: Vec<Arc<[u8]>>) -> bool {
+/// Sends each frame with the next seq. A negotiated connection's native sections
+/// go as patches against what this pump last sent it (TEAL-406); a new pump, as
+/// every re-snapshot is, starts from whole sections.
+fn publish_frames(
+    out: &Out,
+    name: &str,
+    seq: &mut u64,
+    deltas: &mut Option<SectionDeltas>,
+    frames: Vec<Arc<[u8]>>,
+) -> bool {
     for bytes in frames {
         *seq += 1;
-        if !out.send(envelope::frame(name, *seq, *seq == 1, &bytes)) {
+        let rewritten = deltas.as_mut().and_then(|deltas| deltas.rewrite(&bytes));
+        let bytes = rewritten.as_deref().unwrap_or(&bytes);
+        if !out.send(envelope::frame(name, *seq, *seq == 1, bytes)) {
             return false;
         }
     }
@@ -3718,6 +3730,7 @@ async fn pump(
     // Set while frames are withheld: when holding began.
     let mut held: Option<std::time::Instant> = None;
     let mut seq = 0u64;
+    let mut deltas = publication.borrow().section_deltas.then(SectionDeltas::new);
     let mut publisher = crate::publication::Publisher::new(
         publication.borrow().interval,
         safe_cex_native::ServerConfig::default().max_frame_bytes,
@@ -3743,7 +3756,7 @@ async fn pump(
                 });
             match ready {
                 Ok(frames) => {
-                    if !publish_frames(&out, &name, &mut seq, frames) {
+                    if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
                         break;
                     }
                 }
@@ -3807,7 +3820,7 @@ async fn pump(
                 let initial = seq == 0;
                 match publisher.receive(bytes, initial) {
                     Ok(frames) => {
-                        if !publish_frames(&out, &name, &mut seq, frames) {
+                        if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
                             break;
                         }
                     }

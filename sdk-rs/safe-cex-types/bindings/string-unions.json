@@ -253,6 +253,20 @@
       "value": "1M"
     }
   ],
+  "GreekConvention": [
+    {
+      "name": "BsQuote",
+      "value": "bsQuote"
+    },
+    {
+      "name": "PaPremium",
+      "value": "paPremium"
+    },
+    {
+      "name": "Unmeasured",
+      "value": "unmeasured"
+    }
+  ],
   "IncomeCategory": [
     {
       "name": "RealizedPnl",

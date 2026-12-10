@@ -54,7 +54,8 @@ type FeedMarket = Pick<
   underlying?: string;
   expiry?: number;
   strike?: number;
-  option?: Market['option'];
+  // A published settlement price is an outcome, not identity, so it never fails the catalogue check.
+  option?: Omit<NonNullable<Market['option']>, 'settlementPrice'>;
 };
 const stringValue = (value: unknown) => (typeof value === 'string' ? value : undefined);
 const numberValue = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
@@ -83,6 +84,8 @@ const feedMarket = (market: Market): FeedMarket => ({
       settlement: market.option.settlement,
       settleAsset: market.option.settleAsset,
       premiumAsset: market.option.premiumAsset,
+      chain: market.option.chain,
+      index: market.option.index,
     },
   }),
 });
