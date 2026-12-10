@@ -6877,15 +6877,20 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
-          message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(95)}.`,
+          message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`,
           unknownBracketEntries: [entry],
         });
       });
 
-      it(`${side}: in the UI it snaps to the nearest price that keeps every entry covered`, () => {
-        expect(editStop(book(), side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(95) });
-        // an entry at the stop's own price fills before it
-        expect(readEnforcedRiskBudget(book(at(95)), side)?.entriesBeyondLastStop).toBe(0);
+      it(`${side}: in the UI it snaps one tick past the entry, never to the entry's own price`, () => {
+        expect(editStop(book(), side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(94.99) });
+        // a stop at the entry's own price fires on a touch and may close the trade before the entry fills
+        expect(readEnforcedRiskBudget(book(at(95)), side)?.entriesBeyondLastStop).toBe(1);
+        expect(readEnforcedRiskBudget(book(at(94.99)), side)?.entriesBeyondLastStop).toBe(0);
+        expect(editStop(book(), side, 'stop', at(95), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+        });
         // two entries whose stops an amend removed (an unread one may carry a nearer stop, stranding the other at
         // any price): the farther one bounds the snap
         const two = {
@@ -6896,7 +6901,7 @@ describe("Luke's review (TEAL-485)", () => {
           bracketStopOf: () => null,
         };
         expect(readEnforcedRiskBudget(two, side)?.entriesBeyondLastStop).toBe(0);
-        expect(editStop(two, side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(93) });
+        expect(editStop(two, side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(92.99) });
         expect(editStop(two, side, 'stop', at(97), 'refuse')).toMatchObject({
           reason: 'beyondLastStop',
           unknownBracketEntries: [entry, { orderId: 'second', side: entrySide, price: at(93), nativeSize: 1 }],
@@ -6965,6 +6970,110 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'allow',
         });
       });
+
+      it(`${side}: a tightening that strands no entry the old stop did not already strand passes`, () => {
+        // the buy at 85 is already past the stop at 90 (its stop unread, at most the record): moving the stop to 97
+        // leaves it exactly as exposed as before
+        const stranded = book(at(90), [limitEntry(side, at(85), 1, { id: 'far' })]);
+        expect(readEnforcedRiskBudget(stranded, side)?.entriesBeyondLastStop).toBe(1);
+        expect(editStop(stranded, side, 'stop', at(97), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(stranded, side, 'stop', at(92), 'snap')).toEqual({ kind: 'allow' });
+        // with the buy at 95 beside it, only that one is newly stranded: it alone is named, and the snap clears it
+        const both = book(at(90), [
+          limitEntry(side, at(85), 1, { id: 'far' }),
+          limitEntry(side, at(95), 1, { id: 'entry' }),
+        ]);
+        expect(editStop(both, side, 'stop', at(97), 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          maxLossPrice: null,
+          message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`,
+          unknownBracketEntries: [entry],
+        });
+        expect(editStop(both, side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(94.99) });
+      });
+
+      it(`${side}: an entry's stop moved closer passes where every entry it leaves past the stops was already past them`, () => {
+        // stopped at 90; entry a at 95 carries its stop at 85; entry c at 75 has none this app can read (record 85),
+        // so it is past the last stop before and after the amend
+        const amendBook = (stopLoss: number) =>
+          enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(90), 0, { id: 'stop' }),
+              limitEntry(side, at(95), 1, { id: 'a', stopLoss: at(stopLoss) }),
+              limitEntry(side, at(75), 1, { id: 'c' }),
+            ],
+            farthestBrackets: record(side, at(85)),
+          });
+        expect(readEnforcedRiskBudget(amendBook(85), side)?.entriesBeyondLastStop).toBe(1);
+        expect(decideEntryStopAmend(amendBook(85), amendBook(87), side, { fromStop: at(85), toStop: at(87) })).toEqual({
+          kind: 'allow',
+        });
+      });
+    }
+  });
+
+  describe('a stop moved closer past a resting entry still respects the max loss when a farther stop remains', () => {
+    for (const { side, at, entrySide } of sides) {
+      // long 1 @ 100, whole stops at 90 and 60, a buy for 1 resting at 95 known to carry no stop, max loss 30: at 90
+      // the entry fills first and the near stop closes both; at 97 the near stop closes the 1 held, then the entry
+      // fills and only the stop at 60 closes it
+      const book = (near: number, orders: Order[] = [limitEntry(side, at(95), 1, { id: 'entry' })]) => ({
+        ...enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 30 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [stopOrder(side, near, 0, { id: 'near' }), stopOrder(side, at(60), 0, { id: 'far' }), ...orders],
+        }),
+        bracketStopOf: () => null,
+      });
+      const entry = { orderId: 'entry', side: entrySide, price: at(95), nativeSize: 1 };
+      const lossAt = (near: number) => readEnforcedRiskBudget(book(near), side)?.committedLoss as number;
+      const [before, past] = side === LONG ? [15.23, 38.2] : [15.27, 38.3];
+
+      it(`${side}: moving the near stop past the entry refuses, naming it, with the nearest stop within the max loss`, () => {
+        expect(lossAt(at(90))).toBeCloseTo(before, 2);
+        expect(lossAt(at(97))).toBeCloseTo(past, 2);
+        expect(editStop(book(at(90)), side, 'near', at(97), 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          maxLossPrice: at(94.99),
+          message: `Stop not moved: that price risks more than the max loss. The resting entry ${entrySide} 1 at ${at(95)} would fill after this stop closes the trade, and only a farther stop closes it. Cancel it first. The nearest stop within the max loss is ${at(94.99)}.`,
+          unknownBracketEntries: [entry],
+        });
+      });
+
+      it(`${side}: in the UI it snaps one tick past the entry, within the larger of the max loss and the loss before`, () => {
+        expect(editStop(book(at(90)), side, 'near', at(97), 'snap')).toEqual({ kind: 'snap', price: at(94.99) });
+        expect(lossAt(at(94.99))).toBeLessThanOrEqual(Math.max(30, before));
+        // the stop at the entry's own price may fire first, and the entry then fills for the stop at 60 to close
+        expect(lossAt(at(95))).toBeGreaterThan(30);
+      });
+
+      it(`${side}: a closer move short of the entry, one with the entry cancelled, or past the market passes`, () => {
+        expect(editStop(book(at(90)), side, 'near', at(94), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(book(at(90), []), side, 'near', at(97), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(book(at(90)), side, 'near', at(101), 'refuse')).toEqual({ kind: 'allow' });
+      });
+
+      it(`${side}: an over-risked book may still move a stop closer that does not raise its loss`, () => {
+        // with the far stop at 20 the trade already risks more than 30 on the 90 → 97 move; a move to 93 lowers it
+        const deep = (near: number) => ({
+          ...book(near),
+          orders: [
+            stopOrder(side, near, 0, { id: 'near' }),
+            stopOrder(side, at(20), 0, { id: 'far' }),
+            limitEntry(side, at(95), 1, { id: 'entry' }),
+            limitEntry(side, at(65), 1, { id: 'deep' }),
+          ],
+        });
+        expect(readEnforcedRiskBudget(deep(at(60)), side)?.committedLoss).toBeGreaterThan(30);
+        expect(editStop(deep(at(60)), side, 'near', at(93), 'refuse')).toEqual({ kind: 'allow' });
+      });
     }
   });
 
@@ -6999,6 +7108,27 @@ describe("Luke's review (TEAL-485)", () => {
         });
         // with the stop beyond it, it is covered whatever is cancelled
         expect(readEnforcedRiskBudget(book(at(90)), side)?.entriesBeyondLastStop).toBe(0);
+      });
+
+      it(`${side}: another entry's stop at its own price does not cover it: that stop may fire first`, () => {
+        // stopped at 80; a buy at 97 carries its stop at 95, which may replace the position's; a buy at `price` is
+        // known to carry none
+        const tie = (price: number) => ({
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(80), 0, { id: 'stop' }),
+              limitEntry(side, at(97), 1, { id: 'bracketed', stopLoss: at(95) }),
+              limitEntry(side, at(price), 1, { id: 'bare' }),
+            ],
+            farthestBrackets: record(side, at(95)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+        });
+        expect(readEnforcedRiskBudget(tie(95), side)?.entriesBeyondLastStop).toBe(1);
+        expect(readEnforcedRiskBudget(tie(95.01), side)?.entriesBeyondLastStop).toBe(0);
       });
 
       it(`${side}: a stop moved closer past it refuses, naming it`, () => {
