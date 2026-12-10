@@ -732,7 +732,8 @@ impl Venue for Kraken {
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             fresh_positions: true,
             // `prepare_order` sends reduceOnly on every shape; "Any order which increases an existing
-            // position will be rejected" (docs.kraken.com futures send-order, TEAL-486).
+            // position will be rejected" (futures send-order) and "it cannot increase or open new
+            // positions" (futures websocket open_orders), docs.kraken.com (TEAL-486).
             enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
