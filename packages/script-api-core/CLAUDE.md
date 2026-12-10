@@ -831,7 +831,9 @@ before editing:
     the older ones, and its bracket may flatten the trade there), starts the
     sized flatten from each place, with a part of the size as small as it may
     fill there, and prices the entry at the worst exit over its places; where
-    it is stranded it reads the latest place.
+    it is stranded it reads the latest place. Cancelling an entry the advice
+    names cancels its order, so every check of a cancel drops each reserved
+    entry sharing its id with it (an unanswered amend's layers).
   - **The venue floor is a lower bound** (above): it prices one world the
     venue may be in, each entry at one set of its terms (its own, or the one
     its row shows while an amend is unanswered) with the least of its

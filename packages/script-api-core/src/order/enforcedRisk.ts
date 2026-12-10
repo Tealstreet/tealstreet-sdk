@@ -671,6 +671,8 @@ const walkTrade = (
 ): TradeModel => {
   const { ctx } = book;
   const reference = book.referencePrice as number;
+  // an order cancelled takes every layer of it
+  const excluded = options.excludeEntries && cancelledWith(book.extraEntries, options.excludeEntries);
   const isLong = side === PositionSide.Long;
   const entrySide = entrySideOf(side);
   const buffer = policy.bufferBps / 10_000;
@@ -865,7 +867,7 @@ const walkTrade = (
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
       if (order.reduceOnly || order.close || !WORKING_ENTRY.has(order.status)) continue;
-      if (options.excludeEntries?.has(order)) continue;
+      if (excluded?.has(order)) continue;
       // a trigger order's `price` is its trigger; a stop-limit executes at its own limit once activated
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
       const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
@@ -951,7 +953,7 @@ const walkTrade = (
   }
   if (!options.withoutWorkingEntries) {
     for (const entry of book.extraEntries ?? []) {
-      if (entry.side !== entrySide || entry.closeOnly || options.excludeEntries?.has(entry)) continue;
+      if (entry.side !== entrySide || entry.closeOnly || excluded?.has(entry)) continue;
       const named = {
         side: entry.side,
         price: entry.trigger ?? entry.price,
@@ -2694,9 +2696,25 @@ const mayRest = (book: EnforcedRiskBook, { source }: BeyondCause) => {
   return (source as Order).type !== OrderType.Market;
 };
 
-/** The book with `cancelled` cancelled: their rows and reserved entries gone. */
+/**
+ * What cancelling `sources` takes: each with every reserved entry sharing its id, as the layers of an order whose amend
+ * is unanswered do (TEAL-504).
+ */
+const cancelledWith = (
+  entries: readonly EnforcedRiskWorkingEntry[] | undefined,
+  sources: ReadonlySet<EntrySource>,
+): ReadonlySet<EntrySource> => {
+  const ids = new Set(
+    (entries ?? []).flatMap((entry) => (sources.has(entry) && entry.id !== undefined ? [entry.id] : [])),
+  );
+  return ids.size === 0
+    ? sources
+    : new Set([...sources, ...(entries ?? []).filter((entry) => entry.id !== undefined && ids.has(entry.id))]);
+};
+
+/** The book with `cancelled` cancelled: their rows and reserved entries gone, each with its order's other layers. */
 const withoutEntries = (book: EnforcedRiskBook, cancelled: readonly BeyondCause[]): EnforcedRiskBook => {
-  const sources = new Set<EntrySource>(cancelled.map((cause) => cause.source));
+  const sources = cancelledWith(book.extraEntries, new Set<EntrySource>(cancelled.map((cause) => cause.source)));
   return {
     ...book,
     orders: book.orders.filter((order) => !sources.has(order)),
