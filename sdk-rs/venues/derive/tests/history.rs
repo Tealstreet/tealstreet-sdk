@@ -331,6 +331,7 @@ fn income_reads_pnl_and_fees_from_trades_then_funding() {
 #[test]
 fn order_history_keeps_the_symbol_locally_and_a_refusal_fails_the_read() {
     let mut h = Harness::new();
+    assert!(h.e.capabilities().reject_order_history_filters);
     h.query(
         10,
         Query::OrderHistory {

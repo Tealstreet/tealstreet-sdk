@@ -247,9 +247,8 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   page completes it, and an empty page before the last continues it.
 - **Order history has no instrument filter.** The symbol is applied locally. It holds only
   terminal orders; live trigger orders come from `get_trigger_orders`.
-  The `orderId` and `status` options never reach the engine (its command has no such
-  fields), and Derive does not yet set `rejectOrderHistoryFilters`, so they are ignored
-  rather than refused.
+  Derive sets `rejectOrderHistoryFilters`: the venue has no order id or status filter,
+  so a read asking for either is refused rather than answered unfiltered.
 - **Income.** Each trade gives `REALIZED_PNL` (`realized_pnl_excl_fees`) and `COMMISSION`,
   or `REBATE` when the fee is negative, with ids `<trade_id>:pnl` and `<trade_id>:fee`.
   Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`, only

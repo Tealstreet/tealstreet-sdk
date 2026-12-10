@@ -96,8 +96,12 @@ export class DeriveHistory {
   fetchHistoricalFills = (opts: ExecutionsOptions) =>
     this.read('fills', opts.symbol, opts.from, opts.to, opts.limit, { orderId: opts.orderId }) as Promise<Execution[]>;
 
-  fetchHistoricalOrders = (opts: OrderHistoryOptions = {}) =>
-    this.read('orders', opts.symbol, opts.from, opts.to, opts.limit) as Promise<HistoricalOrder[]>;
+  // `get_order_history` has no order id or status filter; production refuses both.
+  fetchHistoricalOrders = async (opts: OrderHistoryOptions = {}) => {
+    if (opts.orderId !== undefined || opts.status !== undefined)
+      throw new Error('Derive order history does not support orderId or status filters');
+    return (await this.read('orders', opts.symbol, opts.from, opts.to, opts.limit)) as HistoricalOrder[];
+  };
 
   fetchIncomeHistory = (opts: IncomeHistoryOptions = {}) =>
     this.read('incomeTrades', opts.symbol, opts.startTime, opts.endTime, opts.limit, {

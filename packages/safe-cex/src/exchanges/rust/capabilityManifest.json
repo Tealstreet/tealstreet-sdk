@@ -1166,7 +1166,7 @@
     "rejectClientSlippage": false,
     "finiteCommandNumbers": false,
     "finiteHistoryBounds": false,
-    "rejectOrderHistoryFilters": false,
+    "rejectOrderHistoryFilters": true,
     "publicCatalogueValidation": false,
     "isolatedBookSubscriptions": false,
     "inverseClosedPositions": false,
