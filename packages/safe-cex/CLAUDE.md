@@ -2349,10 +2349,39 @@ return **before** issuing any request when off, so opting out costs nothing.
 existing connection only where the venue keeps them in the same account as its
 derivatives, so balance, margin and positions stay one view. A venue with a separate
 options account gets its own exchange name instead. Option markets carry
-`Market.option`; chains, expiries and account greeks come from `fetchOptionChain`,
-`fetchOptionExpiries` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChain`, `optionExpiries`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
+`Market.option`; the chain list, one chain's quotes and account greeks come from
+`fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
 perp ticker path is unchanged when options are on.
+
+**A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
+IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.
+Every one is `number | null`, and null is unpublished, never zero; on an option a bid or
+ask of 0 is no quote. **Greeks name a closed `convention`** (`bsQuote`, `paPremium`,
+`unmeasured`), claimed only from a measurement or the venue's docs; never sum greeks
+across conventions or count `unmeasured` ones. Position greeks cross SCXF section 18
+with NaN for unpublished and trailing rho and convention columns; an older frame reads
+`unmeasured`. Contract and venue assignments: `docs/plans/callers/option-tickers.md`.
+
+**`Market.option.chain` is how one underlying carries several chains** (different
+settlement, index or Derive risk universe). A `fetchOptionChain` query that names no
+`chain` takes its underlying's only listed chain; when the underlying lists more than
+one, or none yet (catalogue not loaded), it is refused `invalidInput`/`notSent` by the
+engine (`safe_cex_engine::option_chains::resolve_chain`) before any request.
+**Every option market reports `isInverse: false`**: a coin-settled option is a fixed
+size of the underlying, and `isInverse` would send its sizing down the inverse-contract
+branch; settlement currency lives in `option.settleAsset`. The frame decoder sets it
+from the product kind, so it holds even for an option whose terms are incomplete.
+
+**What an option order may look like is `exchange.capabilities.optionCapabilities`**
+(`safe_cex_engine::OptionCapabilities`, TEAL-423): market orders, IV pricing, triggers,
+reduce-only on a resting order, native amend, the time-in-force set, the greek source
+and RFQ. Hide a control it lacks; the engine refuses that shape `unsupported`/`notSent`
+before I/O on any market whose derivative terms name a call or put. `optionChains` and
+`optionChain` follow its `chain`; `accountGreeks` is true only for `'venue'`
+(`'derived'` means hosts sum position greeks). The `options` boolean stays on the JSON
+record and the wire only because deployed DELEGATED clients validate it; read the record.
+Each venue declares its record beside its option code, citing the venue's docs.
 
 ### Decision Flow
 

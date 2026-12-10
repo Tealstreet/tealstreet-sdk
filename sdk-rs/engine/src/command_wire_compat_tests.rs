@@ -30,9 +30,8 @@ mod legacy {
             query: crate::model::OptionChainQuery,
         },
         #[cfg(feature = "command-options")]
-        FetchOptionExpiries {
+        FetchOptionChains {
             command: u32,
-            underlying: String,
         },
         #[cfg(feature = "command-options")]
         FetchAccountGreeks {
@@ -274,13 +273,7 @@ mod legacy {
                     Self::FetchOptionChain { command, query }
                 }
                 #[cfg(feature = "command-options")]
-                CommandIn::FetchOptionExpiries {
-                    command,
-                    underlying,
-                } => Self::FetchOptionExpiries {
-                    command,
-                    underlying,
-                },
+                CommandIn::FetchOptionChains { command } => Self::FetchOptionChains { command },
                 #[cfg(feature = "command-options")]
                 CommandIn::FetchAccountGreeks { command } => Self::FetchAccountGreeks { command },
                 CommandIn::FindOrderByClientOrderId {
@@ -727,8 +720,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
     ];
     #[cfg(feature = "command-options")]
     all.extend([
-        vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
-        vec![("op", r#""fetchOptionExpiries""#), ("command", "23"), ("underlying", r#""BTC""#)],
+        vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
+        vec![("op", r#""fetchOptionChains""#), ("command", "23")],
         vec![("op", r#""fetchAccountGreeks""#), ("command", "24")],
     ]);
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]

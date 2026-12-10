@@ -2,6 +2,10 @@
 import type { OptionRight } from "./OptionRight";
 export type OptionChainQuery = {
     readonly underlying: string;
+    /**
+     * Required when the underlying has more than one chain.
+     */
+    readonly chain?: string;
     readonly expiry?: number;
     readonly right?: OptionRight;
     readonly strikeMin?: number;

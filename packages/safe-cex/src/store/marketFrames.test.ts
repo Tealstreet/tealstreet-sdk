@@ -59,9 +59,14 @@ describe('native Market output through the real packed decoder', () => {
       settlement: 'cash',
       premiumAsset: 'USDT',
       settleAsset: 'USDT',
+      chain: 'BTCUSDT',
+      index: 'BTCUSDT',
+      settlementPrice: 0,
     });
     expect(rows[3].info.instrumentKind).toBe('PUT');
     expect(rows[3]).not.toHaveProperty('option');
+    // Every option reports isInverse false, even one whose terms are incomplete; a future is untouched.
+    expect([rows[1].isInverse, rows[2].isInverse, rows[3].isInverse]).toEqual([undefined, false, false]);
     expect(JSON.parse(JSON.stringify(rows[3].info))).not.toHaveProperty('strike');
   });
 
