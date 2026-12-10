@@ -157,12 +157,28 @@ before editing:
   2,100,001 run 4, short: the whole-position walk priced every lot at a
   bracket that exists only once the trade is flat, about 250; a whole stop
   moved farther past a farther one took the venue from 20.85 to 98.07 with a
-  max loss of 50). It is the venue floor (`venueFloor`): the loss of one venue
-  world the walk prices exactly, where each entry's own bracket closes its
-  own size from its fill (an at-once entry's too), the venue's stops stand
-  once flat and a stop fires first at a tie, the worse of that and the same
-  world with every entry carrying a stop cancelled, and never more than the
-  committed loss. Where that world never closes the trade the venue is surely
+  max loss of 50). It is the venue floor (`venueFloor`), never more than the
+  committed loss. **Invariant: the floor is a lower bound on the venue's
+  worst loss over every world the gate models** (round 6). It walks one such
+  world's sequence: every entry at its own terms, as if each amend landed
+  and nothing filled unheard (a `worstFill` or `latestRest` entry included),
+  each entry's own bracket closing its own size from its fill (an at-once
+  entry's too), the venue's stops standing once flat, and a stop firing first
+  at a tie; and it charges each fill no more than that world does (its own
+  fill, and a limit marketable once its trigger activates it no more than
+  the market there). Its loss is then at most that world's, so at most the
+  worst. It takes the worse of that and the same world with every entry
+  carrying a stop cancelled, which is a world too. Round 5 walked a
+  `worstFill` entry at its own price but charged it the worse fill (and a
+  `latestRest` one at its older terms but charged its own): in no world, and
+  above the venue (review A B2: long 0.1 @ 100, a whole stop at 96, a sized
+  stop for 1 at 94.5 and a reserved stopless buy for 1 at 95 that may have
+  filled unheard at 97, max loss 1: the floor read 3.05 against a venue of
+  1.55, and 96 → 94.8 took the venue to 2.87). The committed loss keeps that
+  pricing: there it is an upper bound (below). A property checks the floor
+  against the venue over generated books with unheard fills, older terms,
+  stop-limits, ties, riders and review B's world. Where that world never
+  closes the trade the venue is surely
   unbounded before, and anything passes the venue's bound; the gate still
   holds a farther edit's stopped part to its stopped part before. Farther,
   closer and smaller edits all use it. An unbounded reading after the edit
@@ -214,7 +230,12 @@ before editing:
   `restingNeedsStop` advice): "Cancel it first" only where the cancel lets the
   edit through outright (a stop-limit's far limit can still be past the max
   loss once the entry is gone), the nearest passing price where there is one,
-  and otherwise a stop moved past the market. `exceedsMaxLoss` also returns
+  and otherwise a stop moved past the market. A farther edit's
+  `beyondLastStop` likewise says "Cancel it first" only where that cancel
+  lets the edit through (round 6, review A N1: the cancelled book may still
+  refuse over the max loss), and a lowering `exceedsMaxLoss` never names a
+  heard fill or a market send in flight, which fill at once and cannot be
+  cancelled. `exceedsMaxLoss` also returns
   that price as `maxLossPrice`; `beyondLastStop` carries it in the message
   only, with `maxLossPrice` null (CodeRabbit r4869130265). A property follows
   every refusal's advice and checks the gate admits each action. While the trade cannot
@@ -283,7 +304,9 @@ before editing:
   rather than refusing it as a bracket: dropping it can only add loss, so it
   fails closed, and reduce-only stops never reach the gate to be refused. An
   edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
-  or smaller). This is the gate's walk only: the chart's `calculateOrdersRisk`
+  or smaller; moved farther past its own limit, the refusal says so and names
+  the farthest price that passes where there is one, review A N3 of round 6).
+  This is the gate's walk only: the chart's `calculateOrdersRisk`
   (safe-cex) is unchanged and still prices it at its trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
   side's resting entries, running chases and TWAPs, and reserved sends
@@ -341,7 +364,23 @@ before editing:
   the one that may flatten it. Once any bracket is in play it may have
   replaced the full stops, so a sized venue stop that flattens the trade
   alone, from the start or again from any flat, is such a point too,
-  wherever the bracketed entries rest (round 16, review A N1; round 3 of
+  wherever the bracketed entries rest. From the start it closes only what is
+  surely held there, the position and the fills heard: an at-once entry, a
+  reserved rider or the candidate's at-once legs may fill in part or not at
+  all (round 6, review B: short 0.015 beside a sized stop for 0.025 and
+  stopless sells at its trigger read 51.33 with a 0.013 rider in flight,
+  though the venue is unbounded if it never fills), and an entry that may
+  have filled unheard (`worstFill`) may already hold part of its size, its
+  bracket with it (the round-6 floor property: a stopless sell at a whole
+  stop's trigger, beside a bracketed one that may have filled unheard, was
+  left unbounded when that whole stop was made sized). With nothing held and
+  nothing to fill at once, the start is a flat like any other, from which one
+  bracketed entry fills first (round 6, review A B1: round 3 skipped the
+  start on a side with no position, so beside resting stops a market opening
+  stopped at 73.5 next to a sized stop-limit at 96 and a stopless buy at 88
+  passed, and a sized stop made whole and moved closer left the venue
+  unbounded). The opening's own attached stop is such a bracket (round 16,
+  review A N1; round 3 of
   TEAL-485 reverted waiting for the first bracketed fill: a full stop may
   close the trade first, a bracket then replace the rest, and the sized
   stops close the trade again, review A's long 1 @ 100 with full stops at 95
@@ -370,6 +409,12 @@ before editing:
   holds, so any single full group is priced; two entries beside six stops, or
   two tied prices of one entry and four stops each, are not (round 5: each
   order is a whole walk, and 256 of them took a stop-edit snap past 500 ms).
+  Nor are orders past `MAX_TIE_WORK` (128 × 32) divided by the orders the
+  walk holds: a full group is priced beside up to 32 working orders and
+  stops (round 6, review B: a full group beside forty entries took 0.4 s per
+  stop edit). A cancel list is trimmed to the fewest only up to 12 entries
+  (`MAX_TRIMMED_CANCELS`); past that it names every entry found, which
+  together still clear it. Both fail closed: neither ever admits more.
   The whole-position walk's sized flatten from a flat also walks the stops at
   that flat's own trigger after it, once a bracketed entry there has filled
   (round 4, review A B2: long 1 @ 100, whole stops at 95 and 70, a sized
@@ -726,7 +771,9 @@ before editing:
   at its own terms, trigger included (round 12, review A B2): the order may
   still rest there, and a trigger past the last stop stays `beyondLastStop`.
   Later on the walk and at a worse price, it never prices less loss than any
-  of the terms it stands for. The walk entry carries it as `worstFill`. Heard
+  of the terms it stands for: an upper bound for the committed loss, in no
+  single world. The venue floor instead walks each entry at its own terms
+  and fill (above). The walk entry carries it as `worstFill`. Heard
   fills count at their own price. A stale row's remaining can hold such lots
   too (round 11, review B's residual), so a row whose order has rested at
   worse terms than it shows (`priorFill`, or a layer) pays the worst of them
