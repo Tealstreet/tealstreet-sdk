@@ -476,9 +476,15 @@ before editing:
   - The core models Clear only as the ledger operation. Its three guards are
     host obligations (TEAL-469): the trader's confirm, the server-side
     generation bump, and refusing the Clear while this device has an opening
-    order working on that side or a send in flight there (sent, not yet
-    answered or timed out). A held reservation whose order is answered and
-    not working is not in flight; otherwise no Clear could ever release one.
+    order working on that side or a send in flight there. A send is in
+    flight from when it is sent until it is resolved: by an answer, or by a
+    venue read issued no earlier than its `readAfter`. A timeout alone
+    resolves nothing: its outcome is unknown and the order may be working, so
+    it keeps refusing the Clear until such a read. Answered as resting, it is
+    a working order and refuses; answered and no longer working, it does not.
+    That cannot wedge: the read that resolves a timed-out rider is path (b),
+    which releases it. The reservation does not record answer against
+    timeout, so the host tracks resolution (TEAL-469).
   - The round-17 property (2,000 runs, long and short, 1-3 riders answered,
     timed out or unanswered, fills heard whole, split, in part or lost,
     frames at random, a take profit flattening) ends every blocked run with

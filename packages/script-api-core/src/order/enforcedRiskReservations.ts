@@ -21,7 +21,9 @@ import { isWorkingOpeningOrder } from './enforcedRisk';
  *
  * A market rider (`bracketStop: null`) whose fill the position does not hold blocks a flat side; rule 3, 4 or 5
  * releases it (round 17), and an ack or timeout only sets `readAfter`. The Clear's confirm, generation bump and
- * refusal while this device has an order working or in flight on the side are the host's (TEAL-469).
+ * refusal while this device has an order working or a send in flight on the side are the host's (TEAL-469). A send
+ * is in flight until resolved by an answer or a venue read issued no earlier than its `readAfter`; a timeout alone
+ * resolves nothing. The reservation does not record answer against timeout, so the host tracks resolution.
  *
  * Every resting opening order no send holds reserves too (`reserveRestingEntries`), and every amend
  * of one reserves on top of its order's reservation (`reserveAmend`). Pure state: the host keeps it in
@@ -107,7 +109,8 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   readonly closeOnly?: true;
   /**
    * Set when the send was answered or timed out: the earliest issue time of a venue read that can
-   * release it, at least one venue round trip later. Absent while it is in flight.
+   * release it, at least one venue round trip later. Absent until then. A timed-out send stays in flight until a
+   * read issued no earlier than this resolves it.
    */
   readonly readAfter?: number;
   /** Native size of its own fills the store position has absorbed. */

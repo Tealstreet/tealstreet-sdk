@@ -4733,10 +4733,23 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       const rider = (c: Case, size: number) => (c.side === LONG ? marketBuy(60_000, size) : marketSell(60_000, size));
       const outcome = (c: Case, state: EnforcedRiskReservations, extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
         enforceOpeningRisk(withReservations(flatBook(c, extra), state, ACCOUNT, SYMBOL), rider(c, 0.001), 'refuse');
-      /** The host's own Clear guard (TEAL-469): nothing of this device's working or in flight on the side. */
-      const hostMayClear = (c: Case, state: EnforcedRiskReservations, book: ReturnType<typeof flatBook>) =>
+      /**
+       * The host's own Clear guard (TEAL-469): nothing of this device's working or in flight on the side. A send is in
+       * flight until resolved: `answered`, or by a venue read issued no earlier than its `readAfter` (`latestRead`). A
+       * timeout alone resolves nothing; an answered order still working is refused through the book.
+       */
+      const hostMayClear = (
+        c: Case,
+        state: EnforcedRiskReservations,
+        book: ReturnType<typeof flatBook>,
+        answered: readonly string[],
+        latestRead = -Infinity,
+      ) =>
         !book.orders.some((o) => isWorkingOpeningOrder(o, c.buy)) &&
-        state.sends.every((r) => r.side !== c.buy || r.readAfter !== undefined);
+        state.sends.every(
+          (r) =>
+            r.side !== c.buy || answered.includes(r.sendId) || (r.readAfter !== undefined && latestRead >= r.readAfter),
+        );
       /**
        * Long (or short) 0.05 @ 60,000 stopped at the planned stop; the rider (0.01) is admitted with `bracketStop:
        * null`, `heard` of its fill reaches `recordFill` at 5, the take profit closes everything at 6 and the store
@@ -4827,9 +4840,9 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           for (const heard of [0.01, 0.004, 0]) {
             // the host's guards: confirmed, the generation bumped, and nothing of this device working or in flight
             const inFlight = flattened(c, heard, false);
-            expect(hostMayClear(c, inFlight, flatBook(c))).toBe(false);
+            expect(hostMayClear(c, inFlight, flatBook(c), [])).toBe(false);
             const state = acknowledgeSend(inFlight, 'r1', { venueOrderIds: ['v1'], readAfter: 10 });
-            expect(hostMayClear(c, state, flatBook(c))).toBe(true);
+            expect(hostMayClear(c, state, flatBook(c), ['r1'])).toBe(true);
             const cleared = clearReservation(state, 'r1', 20);
             expect(held(cleared)).toEqual([]);
             // what the position may not hold yet still counts, now at the record rather than unbounded
@@ -4847,7 +4860,43 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           }
           // a resting order of this device's on the side keeps the Clear refused: the trader cancels it first
           const resting = flatBook(c, { orders: [limitEntry(c.side, 60_000 - c.sign * 100, 0.01, { id: 'e1' })] });
-          expect(hostMayClear(c, flattened(c, 0.01), resting)).toBe(false);
+          expect(hostMayClear(c, flattened(c, 0.01), resting, ['r1'])).toBe(false);
+        }
+      });
+
+      it('(c) a timed-out rider keeps the Clear refused until a venue read issued no earlier than readAfter resolves it', () => {
+        for (const c of sides) {
+          // part or none of its fill heard: a fill heard whole is absorbed by any flat position, path (a)
+          for (const heard of [0.004, 0]) {
+            // timed out: its outcome is unknown and the order may be working, so it is still in flight
+            const timedOut = flattened(c, heard, { readAfter: 10 });
+            expect(hostMayClear(c, timedOut, flatBook(c), [])).toBe(false);
+            expect(hostMayClear(c, timedOut, flatBook(c), [], 100)).toBe(true);
+            // a read before readAfter resolves nothing and releases nothing
+            const early = applyVenueRead(timedOut, ACCOUNT, SYMBOL, read(9, 0));
+            expect(held(early)).toEqual(['r1']);
+            expect(hostMayClear(c, early, flatBook(c), [], 9)).toBe(false);
+            expect(outcome(c, early)).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+            // the read at readAfter resolves the send and is path (b): it releases the rider outright
+            const resolved = applyVenueRead(early, ACCOUNT, SYMBOL, read(10, 0));
+            expect(held(resolved)).toEqual([]);
+            expect(hostMayClear(c, resolved, flatBook(c), [], 10)).toBe(true);
+            expect(outcome(c, resolved)).toMatchObject({ send: true });
+            // where that read cannot release it (an entry rests beside it), it still resolves the send: once the
+            // trader cancels the entry the Clear is allowed, and releases it
+            const entry = limitEntry(c.side, 60_000 - c.sign * 100, 0.01, { id: 'e1' });
+            const beside = applyVenueRead(
+              early,
+              ACCOUNT,
+              SYMBOL,
+              read(10, 0, [{ id: 'e1', clientOrderId: 'e1', status: OrderStatus.Open, side: c.buy }]),
+            );
+            expect(held(beside)).toEqual(['r1']);
+            expect(hostMayClear(c, beside, flatBook(c, { orders: [entry] }), [], 10)).toBe(false);
+            expect(hostMayClear(c, beside, flatBook(c), [], 9)).toBe(false);
+            expect(hostMayClear(c, beside, flatBook(c), [], 10)).toBe(true);
+            expect(outcome(c, clearReservation(beside, 'r1', 20))).toMatchObject({ send: true });
+          }
         }
       });
 
@@ -4858,9 +4907,21 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         // they come. A take profit (always heard: no reservation holds it) flattens the position, with or without a
         // frame after it. Every run left blocked is then released by one evidence path: (a) the flat frame, only where
         // every fill was heard; (b) a venue read issued at the latest readAfter; (c) the trader's Clear of every held
-        // rider, once nothing of this device's is in flight. Each must leave an opening that fits admitted.
+        // rider, once nothing of this device's is in flight. A timed-out send stays in flight until a read issued no
+        // earlier than its readAfter resolves it, so the Clear first refuses and then follows that read, which is
+        // itself path (b). Each must leave an opening that fits admitted.
         const RUNS = 2_000;
-        const stats = { blocked: 0, wedged: 0, absorbed: 0, read: 0, cleared: 0, lost: 0, timedOut: 0, unanswered: 0 };
+        const stats = {
+          blocked: 0,
+          wedged: 0,
+          absorbed: 0,
+          read: 0,
+          cleared: 0,
+          clearRefused: 0,
+          lost: 0,
+          timedOut: 0,
+          unanswered: 0,
+        };
         for (let run = 0; run < RUNS; run++) {
           const random = seededRandom(run + 1_700_001);
           const pick = (n: number) => Math.floor(random() * n);
@@ -4960,8 +5021,20 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             released = applyVenueRead(state, ACCOUNT, SYMBOL, read(issuedAt, 0, orders));
           } else {
             stats.cleared++;
-            if (!hostMayClear(c, state, flat())) throw new Error(`run ${run}: the host's guard refuses the Clear`);
-            released = state.sends.reduce((at, r) => clearReservation(at, r.sendId, t + 1), state);
+            const answered = riders.filter((r) => r.ack === 'venue').map((r) => r.id);
+            let latestRead = -Infinity;
+            let resolving = state;
+            if (!hostMayClear(c, state, flat(), answered)) {
+              // only a timed-out send, unresolved, refuses it; the read that resolves it is itself path (b)
+              if (!state.sends.some((r) => !answered.includes(r.sendId)))
+                throw new Error(`run ${run}: the host's guard refuses the Clear with every send answered`);
+              stats.clearRefused++;
+              latestRead = Math.max(t, ...state.sends.map((r) => r.readAfter ?? 0));
+              resolving = applyVenueRead(state, ACCOUNT, SYMBOL, read(latestRead, 0));
+              if (!hostMayClear(c, resolving, flat(), answered, latestRead))
+                throw new Error(`run ${run}: a read at readAfter left the Clear refused`);
+            }
+            released = resolving.sends.reduce((at, r) => clearReservation(at, r.sendId, t + 1), resolving);
           }
           if (!fits(released)) {
             stats.wedged++;
@@ -4973,6 +5046,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(stats.absorbed).toBeGreaterThan(RUNS / 20);
         expect(stats.read).toBeGreaterThan(RUNS / 10);
         expect(stats.cleared).toBeGreaterThan(RUNS / 10);
+        expect(stats.clearRefused).toBeGreaterThan(RUNS / 50);
         expect(stats.lost).toBeGreaterThan(RUNS / 5);
         expect(stats.timedOut).toBeGreaterThan(RUNS / 20);
         expect(stats.unanswered).toBeGreaterThan(RUNS / 20);
