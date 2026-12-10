@@ -40,7 +40,13 @@ describe('native Market output through the real packed decoder', () => {
       makerFee: 0,
     });
     expect(serialized[0]).not.toHaveProperty('option');
-    expect(serialized[1]).toMatchObject({ id: 'dated-native', prettySymbol: 'BTC/USDT XPERP', isExpiring: true });
+    expect(serialized[0]).not.toHaveProperty('isolatedOnly');
+    expect(serialized[1]).toMatchObject({
+      id: 'dated-native',
+      prettySymbol: 'BTC/USDT XPERP',
+      isExpiring: true,
+      isolatedOnly: true,
+    });
     expect(serialized[1]).not.toHaveProperty('contractSize');
     expect(serialized[1]).not.toHaveProperty('takerFee');
     expect(serialized[1].limits).not.toHaveProperty('price');

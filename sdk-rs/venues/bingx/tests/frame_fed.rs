@@ -138,6 +138,7 @@ fn source_frame_version(version: u8, hedged: bool, with_order: bool) -> Vec<u8> 
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }]);

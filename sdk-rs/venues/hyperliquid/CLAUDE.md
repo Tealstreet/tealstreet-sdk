@@ -52,3 +52,7 @@ short-lived intent, so quote admission does not mask the deadline assertions.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
+
+`onlyIsolated` or `marginMode: strictIsolated | noCross` meta (`Instrument::isolated_only`)
+fills both the private `isolated_only` set behind the cross refusal and the public
+`Market.isolated_only` (TEAL-505); other markets leave it unset. The refusal stays as the backstop.

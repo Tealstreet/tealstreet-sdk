@@ -1816,6 +1816,12 @@ mod strict_codecs {
         is_read_only: Option<bool>,
         #[serde(
             default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        isolated_only: Option<bool>,
+        #[serde(
+            default,
             deserialize_with = "crate::retained_json::deserialize_present_retained_info",
             skip_serializing_if = "Option::is_none"
         )]

@@ -31,6 +31,10 @@ export type Market = {
     readonly isSpot?: boolean;
     readonly isPerpetual?: boolean;
     readonly isReadOnly?: boolean;
+    /**
+     * The venue refuses cross margin on this market; only isolated is offered.
+     */
+    readonly isolatedOnly?: boolean;
     readonly info?: any;
     readonly takerFee?: number;
     readonly makerFee?: number;

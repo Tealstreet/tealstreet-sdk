@@ -1203,6 +1203,7 @@ fn market_rows(
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: meta.isolated_only().then_some(true),
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1340,6 +1341,7 @@ fn spot_rows(
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         });

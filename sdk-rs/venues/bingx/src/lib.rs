@@ -1169,6 +1169,7 @@ impl Venue for Bingx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     }

@@ -1020,6 +1020,7 @@ impl Venue for Kraken {
                         is_spot: Some(false),
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     });

@@ -75,6 +75,7 @@ impl Venue for LateOrders {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         }]);
