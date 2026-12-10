@@ -18,10 +18,32 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub testnet: bool,
     pub public_data_only: bool,
+    /// The owner wallet (EOA or multisig) whose subaccount trades; public.
+    pub wallet: Option<String>,
+    /// The session key's signing identity.
+    pub credentials: Option<safe_cex_engine::signing::Identity>,
+    /// Required only when the wallet has more than one subaccount.
+    pub subaccount_id: Option<u64>,
+}
+safe_cex_crypto::redacted_debug!(Options);
+impl Options {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.public_data_only {
+            return Ok(());
+        }
+        safe_cex_crypto::ethereum::get_address(self.wallet.as_deref().unwrap_or(""))
+            .map_err(|_| "Derive requires the owner wallet address")?;
+        self.credentials
+            .as_ref()
+            .ok_or("Derive requires its session key")?
+            .signing_ref()
+            .map_err(|_| "Derive requires its session key")?;
+        Ok(())
+    }
 }
 
 struct Depth {
@@ -41,7 +63,8 @@ struct Candles {
     timer: Option<TimerId>,
 }
 pub struct Derive {
-    options: Options,
+    pub(crate) options: Options,
+    pub(crate) account: crate::account::Account,
     socket: Option<SocketId>,
     open: bool,
     feed: Option<FeedId>,
@@ -76,6 +99,7 @@ pub enum Pending {
         rows: Vec<Candle>,
         invalid: bool,
     },
+    Account(crate::account::Request),
 }
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -161,6 +185,7 @@ impl Derive {
     pub fn new(options: Options) -> Self {
         Self {
             options,
+            account: Default::default(),
             socket: None,
             open: false,
             feed: None,
@@ -175,14 +200,21 @@ impl Derive {
             live_tickers: Default::default(),
         }
     }
-    fn rest(&self) -> &'static str {
+    pub(crate) fn rest(&self) -> &'static str {
         if self.options.testnet {
             "https://testnet.api.derive.xyz/v3"
         } else {
             "https://api.derive.xyz/v3"
         }
     }
-    fn ws(&self) -> &'static str {
+    pub(crate) fn ws_host(&self) -> &'static str {
+        if self.options.testnet {
+            "testnet.api.derive.xyz"
+        } else {
+            "api.derive.xyz"
+        }
+    }
+    pub(crate) fn ws(&self) -> &'static str {
         if self.options.testnet {
             "wss://testnet.api.derive.xyz/v3/ws"
         } else {
@@ -502,6 +534,7 @@ impl Derive {
                     state.timer = Some(cx.set_timer(10_000.));
                 }
             }
+            pending @ Pending::Account(_) => self.on_account_failed(cx, pending, error),
         }
     }
 }
@@ -518,14 +551,15 @@ impl Venue for Derive {
         match pending {
             Pending::Markets { .. } => S::MARKETS,
             Pending::Tickers { .. } => S::TICKERS,
+            Pending::Account(request) if request.startup() => S::ACCOUNT,
             _ => S::NONE,
         }
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.options.public_data_only {
+        if let Err(error) = self.options.validate() {
             cx.startup_failed(
-                safe_cex_engine::VenueError::new("Derive private accounts are not supported")
-                    .kind(safe_cex_engine::ErrorKind::Unsupported),
+                safe_cex_engine::VenueError::new(error)
+                    .kind(safe_cex_engine::ErrorKind::InvalidInput),
             );
             return;
         }
@@ -540,10 +574,13 @@ impl Venue for Derive {
     fn socket_control(
         &self,
         _: &safe_cex_engine::Store,
-        _: FeedId,
+        feed: FeedId,
         _: bool,
         text: &str,
     ) -> Control {
+        if self.is_private_feed(feed) {
+            return self.private_control(text);
+        }
         if text == "pong" {
             Control::Pong
         } else {
@@ -555,6 +592,21 @@ impl Venue for Derive {
         cx: &mut Cx<'_, Pending>,
         event: LifecycleEvent,
     ) -> Result<(), SocketError> {
+        let feed = match &event {
+            LifecycleEvent::Opened(e) | LifecycleEvent::Ping(e) | LifecycleEvent::RetryLogin(e) => {
+                e.feed()
+            }
+            LifecycleEvent::Ready { epoch, .. }
+            | LifecycleEvent::Authenticated { epoch, .. }
+            | LifecycleEvent::AuthFailure { epoch, .. }
+            | LifecycleEvent::Retired { epoch, .. } => epoch.feed(),
+            LifecycleEvent::Reconnect(feed)
+            | LifecycleEvent::InterestsCommitted { feed, .. }
+            | LifecycleEvent::InterestsRefused { feed, .. } => *feed,
+        };
+        if self.is_private_feed(feed) {
+            return self.private_socket_event(cx, event);
+        }
         match event {
             LifecycleEvent::Opened(epoch) => {
                 self.socket = Some(epoch.socket());
@@ -629,6 +681,9 @@ impl Venue for Derive {
         interests: &[Interest],
         emit: &mut dyn FnMut(EncodedBatch) -> Result<(), SocketError>,
     ) -> Result<(), SocketError> {
+        if self.is_private_feed(feed) {
+            return self.encode_private_interests(subscribe, interests, emit);
+        }
         if self.feed != Some(feed) {
             return Err(SocketError::Stale);
         }
@@ -691,6 +746,10 @@ impl Venue for Derive {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
+        if self.is_private_socket(socket) {
+            self.private_message(cx, text);
+            return;
+        }
         if self.socket != Some(socket) || !self.open {
             return;
         }
@@ -832,11 +891,16 @@ impl Venue for Derive {
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        if let Pending::Account(request) = pending {
+            self.account_response(cx, request, response);
+            return;
+        }
         if !(200..300).contains(&response.status) {
             self.failed(cx, pending, &format!("HTTP {}", response.status));
             return;
         }
         match pending {
+            Pending::Account(_) => unreachable!("routed above"),
             Pending::Markets {
                 context,
                 page,
@@ -916,9 +980,13 @@ impl Venue for Derive {
                 self.live_tickers.finish(cx.store, &mut rows);
                 cx.store.set_tickers(rows);
                 self.retry.succeeded(cx, &false);
-                cx.store.set_orders(vec![]);
-                cx.store.set_positions(vec![]);
-                cx.store.set_balance(Default::default());
+                if self.private() {
+                    self.account_start(cx);
+                } else {
+                    cx.store.set_orders(vec![]);
+                    cx.store.set_positions(vec![]);
+                    cx.store.set_balance(Default::default());
+                }
             }
             Pending::Candles {
                 context,
@@ -994,6 +1062,9 @@ impl Venue for Derive {
         self.failed(cx, pending, error);
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.account_timer(cx, timer) {
+            return;
+        }
         if let Some(markets) = self.retry.on_timer(timer) {
             if markets {
                 self.markets(cx, 1, vec![], HashMap::new(), HashSet::new());

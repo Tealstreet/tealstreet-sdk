@@ -965,7 +965,7 @@ jobs:
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/fixtures/bingxspot-public.jsonl.gz --books BTCUSDT
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/tapes/bingxspot-private.jsonl --books ''
       - name: Account and trading (correctness)
-        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase' && matrix.venue != 'derive'
+        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase'
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --books ''
@@ -1469,7 +1469,7 @@ jobs:
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/fixtures/bingxspot-public.jsonl.gz --books BTCUSDT --runs 16
           corepack yarn -s rust:gate:record --venue bingxspot --tape sdk-rs/harness/tapes/bingxspot-private.jsonl --books '' --runs "$PRIVATE_REPLAY_RUNS"
       - name: Account and trading (correctness)
-        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase' && matrix.venue != 'derive'
+        if: matrix.venue != 'okx' && matrix.venue != 'orderly' && matrix.venue != 'coinbase'
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''

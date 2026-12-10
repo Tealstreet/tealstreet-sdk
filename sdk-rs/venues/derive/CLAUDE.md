@@ -12,5 +12,8 @@ instrument is a perp.
 Book listeners are held by symbol. One registered before markets load subscribes when the
 socket opens, after the ticker frame; the instrument id is resolved from the store then.
 
+`key` is the owner wallet, not a credential. The registry's local signer setup must leave it
+in the options for the venue; only `secret` (the session key) goes to the provider.
+
 `REFERRAL_CODE` in `src/lib.rs` is the only copy of Tealstreet's referral wallet. Derive has
 not confirmed it yet.

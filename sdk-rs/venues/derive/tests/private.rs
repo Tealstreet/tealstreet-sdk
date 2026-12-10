@@ -1,0 +1,277 @@
+use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide};
+use safe_cex_engine::signing::{Identities, Provider};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId};
+use safe_cex_venue_derive::sign::login_digest;
+use safe_cex_venue_derive::{Derive, Options};
+
+const NOW: f64 = 1_796_221_963_877.;
+const WALLET: &str = "0x1111111111111111111111111111111111111111";
+// The public disposable signing-vector key; it controls no account.
+const SESSION_KEY: &str = "0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6";
+const MARKET: &str = r#"{"instrument_type":"perp","instrument_name":"ETH-PERP","is_active":true,"tick_size":"0.01","minimum_amount":"0.1","maximum_amount":"10000","amount_step":"0.001","maker_fee_rate":"0.0001","taker_fee_rate":"0.0003","base_fee":"0.01","base_currency":"ETH","quote_currency":"USDC","perp_details":{"srm_perp_margin_requirements":{"im_perp_req":"0.066","max_leverage":"15.15"}},"base_asset_address":"0xAf65752C4643E25C02F693f9D4FE19cF23a095E3","base_asset_sub_id":"0"}"#;
+const ORDER: &str = r#"{"order_id":"o-1","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","order_type":"limit","order_status":"open","time_in_force":"gtc","amount":"1.5","filled_amount":"0.5","limit_price":"1600","average_price":"1600","label":"caller-1","trigger_price":null,"trigger_type":null,"last_update_timestamp":1796221963000,"creation_timestamp":1796221962000,"max_fee":"1","nonce":"1","signer":"0x","signature":"0x","signature_expiry_sec":1,"mmp":false,"is_transfer":false,"order_fee":"0","extra_fee":"0","quote_id":null,"replaced_order_id":null,"signed_limit_price":null}"#;
+
+fn signer() -> (Provider, Identities) {
+    let policy = serde_json::from_str(r#"{"primary":{"source":"scalarOnly","signingAlgorithm":"secp256k1Digest","secretEncoding":"hex","trimSigning":false}}"#).unwrap();
+    let (provider, identities, _) = safe_cex_crypto::signer::LocalSigner::from_json_with_facts(
+        serde_json::json!({"primary":{"secret":format!("0x{}", "ab".repeat(32))}}).to_string(),
+        policy,
+        false,
+    )
+    .unwrap();
+    (std::sync::Arc::new(provider), identities)
+}
+
+struct Harness {
+    e: Engine<Derive>,
+    actions: Vec<Action>,
+    requests: Vec<HttpRequest>,
+}
+
+impl Harness {
+    fn new(subaccount_id: Option<u64>) -> Self {
+        let (provider, identities) = signer();
+        let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
+            wallet: Some(WALLET.into()),
+            credentials: identities.primary.clone(),
+            subaccount_id,
+            ..Default::default()
+        }));
+        e.set_signer(Some(provider)).unwrap();
+        e.set_identities(identities).unwrap();
+        e.start(NOW);
+        let mut h = Self {
+            e,
+            actions: vec![],
+            requests: vec![],
+        };
+        h.collect();
+        h
+    }
+    fn collect(&mut self) {
+        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
+            match a {
+                Action::Http(r) => self.requests.push(r),
+                a => self.actions.push(a),
+            }
+        }
+    }
+    fn reply(&mut self, needle: &str, body: &str) -> HttpRequest {
+        let i = self
+            .requests
+            .iter()
+            .position(|r| r.url.ends_with(needle))
+            .unwrap_or_else(|| panic!("no request {needle}"));
+        let request = self.requests.remove(i);
+        self.e.handle(
+            NOW,
+            Event::HttpResponse {
+                request: request.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        self.collect();
+        request
+    }
+    fn seed_public(&mut self) {
+        let body = format!(
+            r#"{{"result":{{"instruments":[{MARKET}],"pagination":{{"count":1,"num_pages":1}}}}}}"#
+        );
+        self.reply("/public/get_all_instruments", &body);
+        self.reply(
+            "/public/get_tickers",
+            r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"1669.57","a":"1669.58","M":"1669","I":"1668","f":"0.0000125","minp":"1600","maxp":"1740","stats":{"p":"-0.018"}}}}}"#,
+        );
+    }
+    fn sockets(&self) -> Vec<(SocketId, String)> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::WsConnect { socket, url, .. } => Some((*socket, url.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+    fn sent(&self, socket: SocketId) -> Vec<&str> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::WsSend { socket: s, text } if *s == socket => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn ws(&mut self, socket: SocketId, text: &str) {
+        self.e.handle(NOW, Event::WsMessage { socket, text });
+        self.collect();
+    }
+    fn open(&mut self, socket: SocketId) {
+        self.e.handle(NOW, Event::WsOpened { socket });
+        self.collect();
+    }
+}
+
+fn header<'a>(request: &'a HttpRequest, name: &str) -> &'a str {
+    request
+        .headers
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("missing header {name}"))
+}
+
+fn assert_login_headers(request: &HttpRequest) {
+    assert_eq!(header(request, "X-DeriveWallet"), WALLET);
+    let stamp: u64 = header(request, "X-DeriveTimestamp").parse().unwrap();
+    let signature = header(request, "X-DeriveSignature");
+    let raw = signature.strip_prefix("0x").unwrap();
+    let bytes: Vec<u8> = (0..raw.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(bytes.len(), 65);
+    assert!(matches!(bytes[64], 27 | 28));
+    assert!(safe_cex_crypto::ethereum::signed_by(
+        &login_digest(stamp),
+        &bytes,
+        &safe_cex_crypto::ethereum::get_address(SESSION_KEY).unwrap()
+    ));
+}
+
+fn snapshot(orders: &str, positions: &str) -> String {
+    format!(
+        r#"{{"result":{{"subaccount_id":9,"subaccount_value":"10250.5","initial_margin":"8000","maintenance_margin":"9000","collaterals":[],"positions":[{positions}],"open_orders":[{orders}],"label":"","currency":"USDC","margin_type":"SM","is_under_liquidation":false}}}}"#
+    )
+}
+
+const POSITION: &str = r#"{"instrument_name":"ETH-PERP","instrument_type":"perp","amount":"-2","average_price":"1700","mark_price":"1669","mark_value":"-3338","unrealized_pnl":"62","liquidation_price":"2400","leverage":"3.1","initial_margin":"-500"}"#;
+
+#[test]
+fn single_subaccount_snapshot_and_signed_reads() {
+    let mut h = Harness::new(None);
+    h.seed_public();
+    let request = h.reply(
+        "/private/get_subaccounts",
+        r#"{"result":{"subaccount_ids":[9],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
+    );
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"wallet":"0x1111111111111111111111111111111111111111"}"#)
+    );
+    assert_login_headers(&request);
+    let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
+    assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+    assert_login_headers(&request);
+    let store = h.e.store();
+    assert!(store.loaded().balance && store.loaded().orders && store.loaded().positions);
+    let balance = store.balance();
+    assert_eq!(
+        (balance.total, balance.free, balance.upnl),
+        (10250.5, 8000., 62.)
+    );
+    let position = &store.positions()[0];
+    assert_eq!(position.symbol, "ETHUSDC");
+    assert_eq!(position.side, PositionSide::Short);
+    assert_eq!(
+        (position.contracts, position.notional, position.entry_price),
+        (2., 3338., 1700.)
+    );
+    assert_eq!(
+        (position.leverage, position.liquidation_price),
+        (3.1, 2400.)
+    );
+    let setting = store
+        .setting("ETHUSDC")
+        .expect("position leverage is the market setting");
+    assert_eq!(
+        (setting.leverage, setting.margin_type),
+        (3.1, Some(safe_cex_engine::model::MarginType::Cross))
+    );
+    let order = &store.orders()[0];
+    assert_eq!(
+        (order.id.as_str(), order.side, order.kind),
+        ("o-1", OrderSide::Buy, OrderType::Limit)
+    );
+    assert_eq!(
+        (order.amount, order.filled, order.remaining),
+        (1.5, 0.5, 1.)
+    );
+    assert_eq!(order.client_order_id.as_deref(), Some("caller-1"));
+}
+
+#[test]
+fn several_subaccounts_without_a_choice_refuse_startup() {
+    let mut h = Harness::new(None);
+    h.seed_public();
+    h.reply(
+        "/private/get_subaccounts",
+        r#"{"result":{"subaccount_ids":[9,10],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
+    );
+    assert!(
+        h.requests
+            .iter()
+            .all(|r| !r.url.ends_with("/private/get_subaccount"))
+    );
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
+    );
+}
+
+#[test]
+fn login_frame_then_stream_orders_and_fills() {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    assert!(
+        h.requests
+            .iter()
+            .all(|r| !r.url.ends_with("/private/get_subaccounts"))
+    );
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    let sockets: Vec<_> = h.sockets().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(sockets.len(), 2, "public and private sockets");
+    let private = sockets[1];
+    h.open(private);
+    let login: serde_json::Value = serde_json::from_str(h.sent(private)[0]).unwrap();
+    assert_eq!(login["id"], "login");
+    assert_eq!(login["method"], "public/login");
+    assert_eq!(login["params"]["wallet"], WALLET);
+    h.ws(private, r#"{"id":"login","result":[9]}"#);
+    assert!(h.sent(private).contains(
+        &r#"{"id":1,"method":"subscribe","params":{"channels":["9.balances","9.orders","9.trades"]}}"#
+    ));
+    h.ws(
+        private,
+        &format!(
+            r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{ORDER}]}}}}"#
+        ),
+    );
+    assert_eq!(h.e.store().orders()[0].status, OrderStatus::Open);
+    let filled = ORDER.replace(r#""order_status":"open""#, r#""order_status":"filled""#);
+    h.ws(
+        private,
+        &format!(
+            r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{filled}]}}}}"#
+        ),
+    );
+    assert!(h.e.store().orders().is_empty());
+    let trade = r#"{"trade_id":"t-1","order_id":"o-1","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","trade_price":"1600","trade_amount":"1.5","trade_fee":"0.73","realized_pnl":"0","liquidity_role":"maker","timestamp":1796221964000,"mark_price":"1600","index_price":"1600","is_transfer":false,"tx_hash":null,"expected_rebate":"0","extra_fee":"0","op_uuid":"x","quote_id":null,"rfq_id":null,"block_trade_id":null}"#;
+    let frame = format!(
+        r#"{{"method":"subscription","params":{{"channel":"9.trades","data":[{trade}]}}}}"#
+    );
+    h.ws(private, &frame);
+    h.ws(private, &frame);
+    let fills = safe_cex_engine::wire::fills(h.e.take_frame(NOW).unwrap()).unwrap_or_default();
+    assert_eq!(fills.len(), 1, "a replayed trade is one fill");
+    assert_eq!((fills[0].order_id.as_str(), fills[0].amount), ("o-1", 1.5));
+    assert!(
+        h.requests
+            .iter()
+            .any(|r| r.url.ends_with("/private/get_subaccount"))
+    );
+}

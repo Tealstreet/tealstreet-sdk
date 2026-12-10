@@ -5,7 +5,8 @@ import type { DeriveCandleWindow } from './derive.public';
 import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { createPublicAPI, deriveCall } from './derive.api';
+import { DeriveAccount } from './derive.account';
+import { createPrivateAPI, createPublicAPI, deriveCall } from './derive.api';
 import {
   deriveCandleWindow,
   emptyDeriveTicker,
@@ -20,9 +21,10 @@ import {
   DeriveInstrumentPage,
   DeriveSlimTicker,
 } from './derive.types';
+import { DerivePrivateWebSocket } from './derive.ws-private';
 import { DeriveWebSocket } from './derive.ws-public';
 
-const PRIVATE_UNAVAILABLE = 'Derive private accounts are not available yet';
+const TRADING_UNAVAILABLE = 'Derive trading is not available yet';
 
 type CandlePoll = { listeners: Set<(candle: Candle) => void>; last?: Candle; timer?: ReturnType<typeof setTimeout> };
 
@@ -36,7 +38,10 @@ const sameCandle = (a: Candle, b: Candle) =>
 
 export class DeriveExchange extends BaseExchange {
   publicXhr: AxiosInstance;
+  privateXhr: AxiosInstance;
   socket: DeriveWebSocket;
+  privateSocket: DerivePrivateWebSocket;
+  account: DeriveAccount;
   private readonly candlePolls = new Map<string, CandlePoll>();
 
   constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
@@ -44,10 +49,22 @@ export class DeriveExchange extends BaseExchange {
     this.publicXhr = createPublicAPI(opts, this);
     this.socket = new DeriveWebSocket(this);
     this.publicWebsocket = this.socket;
+    this.privateSocket = new DerivePrivateWebSocket(this);
+    this.privateXhr = createPrivateAPI(opts, this);
+    const subaccountId = (opts as { deriveSubaccountId?: number }).deriveSubaccountId;
+    this.account = new DeriveAccount({
+      store,
+      xhr: this.privateXhr,
+      wallet: opts.key ?? '',
+      subaccountId,
+      marketById: (id) => this.store.markets.find((m) => m.id === id),
+      emitFill: (fill) => this.emitter.emit('fill', fill),
+      reportError: (error) => this.emitAndLogError(error),
+      disposed: () => this.isDisposed,
+    });
   }
 
   start = async (): Promise<void> => {
-    if (!this.options.publicDataOnly) this.rejectPreflight(PRIVATE_UNAVAILABLE);
     const external = await this.initExternalPublicData();
     if (!external) {
       const markets = await this.fetchMarkets();
@@ -65,6 +82,11 @@ export class DeriveExchange extends BaseExchange {
         this.store.markets.map((row) => row.symbol),
       );
       this.socket.connectAndSubscribe();
+    }
+    if (!this.options.publicDataOnly) {
+      await this.account.start();
+      if (!this.isDisposed) this.privateSocket.connectAndSubscribe();
+      return;
     }
     applyReferenceFixture(
       this.store,
@@ -188,19 +210,30 @@ export class DeriveExchange extends BaseExchange {
     };
   };
 
-  fetchOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  fetchPositions = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  fetchBalance = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  placeOrder = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  placeOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  cancelOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  cancelSymbolOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  updateOrder = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  setLeverage = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  changeMarginType = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  changePositionMode = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
+  fetchOrders = async () => {
+    await this.account.snapshot();
+    return this.store.orders;
+  };
+  fetchPositions = async () => {
+    await this.account.snapshot();
+    return this.store.positions;
+  };
+  fetchBalance = async () => {
+    await this.account.snapshot();
+    return this.store.balance;
+  };
+  placeOrder = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  placeOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  cancelOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  cancelSymbolOrders = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  updateOrder = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  setLeverage = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  changeMarginType = () => this.rejectPreflight(TRADING_UNAVAILABLE);
+  changePositionMode = () => this.rejectPreflight(TRADING_UNAVAILABLE);
 
   dispose() {
+    this.account.dispose();
+    this.privateSocket.dispose();
     for (const poll of this.candlePolls.values()) if (poll.timer) clearTimeout(poll.timer);
     this.candlePolls.clear();
     super.dispose();
