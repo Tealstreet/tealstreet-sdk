@@ -55,6 +55,8 @@ const CREDENTIAL_SHAPES: Partial<Record<ExchangeName, Partial<ExchangeOptions>>>
   coinbase: { key: COINBASE_KEY, secret: Buffer.alloc(32, 0x22).toString('base64') },
   coinbasespot: { key: COINBASE_KEY, secret: Buffer.alloc(32, 0x22).toString('base64') },
   backpack: { secret: Buffer.alloc(32, 0x22).toString('base64') },
+  // Derive's owner wallet is the Application ID; `key`, the session key's address, is optional.
+  derive: { applicationId: '0x1111111111111111111111111111111111111111', key: '' },
   kodiakfi: ORDERLY_KEYS,
   mode: ORDERLY_KEYS,
   what: ORDERLY_KEYS,

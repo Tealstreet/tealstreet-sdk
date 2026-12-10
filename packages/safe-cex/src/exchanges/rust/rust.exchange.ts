@@ -1186,7 +1186,7 @@ export class RustEngineExchange extends BaseExchange {
     options = withoutDelegatedSigningSnapshot(options);
     if (signerSetup || setupError)
       options = delegated ? withoutDelegatedSigning(options) : withoutSigningCredentials(options);
-    // Derive's `key` is its owner wallet, a public address the engine reads; only `secret` signs.
+    // Derive's `key` is its session key's address, public, which startup checks against the signer.
     const keepsKey = agentWallet || exchangeName === 'derive';
     if (keepsKey && (signerSetup || setupError)) options = { ...options, key: agentAccount };
     const commandTimeoutMs = options.extra?.rustCommandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;

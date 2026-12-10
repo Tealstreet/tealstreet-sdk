@@ -35,7 +35,7 @@ export const createPrivateAPI = (options: ExchangeOptions, exchange: BaseExchang
   const xhr = createPublicAPI(options, exchange);
   xhr.interceptors.request.use(async (config) => {
     const { timestamp, signature } = await signLogin(options.secret ?? '');
-    config.headers.set('X-DeriveWallet', ownerWallet(options.key));
+    config.headers.set('X-DeriveWallet', ownerWallet(options.applicationId));
     config.headers.set('X-DeriveTimestamp', timestamp);
     config.headers.set('X-DeriveSignature', signature);
     return config;
