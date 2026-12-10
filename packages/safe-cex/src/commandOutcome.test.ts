@@ -15,9 +15,8 @@ import {
 describe('command outcome serialization', () => {
   it('carries an amend target across the worker clone into closed diagnostic tags', () => {
     const amendTarget = { orderType: 'stop_market', reduceOnly: false, market: 'builderPerp' };
-    const restored = deserializeCommandError(
-      structuredClone(serializeCommandError({ message: 'not sent', outcome: 'notSent', amendTarget: { ...amendTarget, symbol: 'X' } })),
-    );
+    const source = { message: 'not sent', outcome: 'notSent', amendTarget: { ...amendTarget, symbol: 'X' } };
+    const restored = deserializeCommandError(structuredClone(serializeCommandError(source)));
     expect(restored.amendTarget).toEqual(amendTarget);
     expect(classifiedError(restored)?.amendTarget).toEqual(amendTarget);
     expect(exchangeErrorTags(restored)).toMatchObject({
