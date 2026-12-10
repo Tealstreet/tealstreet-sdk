@@ -2071,6 +2071,21 @@ export const readEnforcedRiskBudget = (
 };
 
 /**
+ * The trade's venue floor as the book stands (`TradeModel.venueFloor`): a lower bound on the venue's worst loss over
+ * every world the gate models, Infinity where it is surely unbounded and -Infinity where the walk prices no such world.
+ * Null where the trade cannot be modelled.
+ */
+export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: PositionSide): number | null => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || !book.positionsLoaded || !validPrice(book.referencePrice)) return null;
+  if (!conversionReady(ctx) || !costsReady(ctx, policy)) return null;
+  const position = sidePosition(book, side);
+  if (position === null) return null;
+  const model = modelTrade(book, side, policy, position);
+  return model.unknown ? null : model.venueFloor;
+};
+
+/**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
  * the walk does not price, nothing is: Infinity.
  */
