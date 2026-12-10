@@ -689,6 +689,8 @@ impl Trading {
         }
     }
 
+    /// Returns whether this observation newly fenced an open order's price moves
+    /// on unknown attachments, so only an open-orders read can release it.
     pub fn observe_order(
         &mut self,
         order: &Order,
@@ -696,7 +698,7 @@ impl Trading {
         position_side: &str,
         attached: Option<bool>,
         native_status: &str,
-    ) {
+    ) -> bool {
         let attached = attached.or_else(|| {
             self.observed.get(&order.id).and_then(|known| {
                 (matches!(native_kind, "LIMIT" | "MARKET")
@@ -716,13 +718,14 @@ impl Trading {
         }
         if order.status != OrderStatus::Open {
             self.observe_terminal_order(&order.id);
-            return;
+            return false;
         }
-        if attached.is_none() {
-            self.observe_protection_evidence(order.id.clone(), false);
+        let newly_fenced = if attached.is_none() {
+            self.observe_protection_evidence(order.id.clone(), false)
         } else {
             self.unconfirmed_protection.remove(&order.id);
-        }
+            false
+        };
         let attached = if attached == Some(true) || self.native_protection.contains(&order.id) {
             self.observe_protection_evidence(order.id.clone(), true);
             Some(true)
@@ -740,22 +743,25 @@ impl Trading {
                 original: None,
             },
         );
+        newly_fenced
     }
 
-    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) {
+    /// Returns whether absent evidence newly fenced `id` on unknown attachments.
+    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) -> bool {
         for run in self.jobs.values_mut() {
             if run.job.amend_source.as_deref() == Some(id.as_str()) {
                 run.job.attachment_unconfirmed = true;
             }
         }
         if !attached {
-            self.unconfirmed_protection.insert(id);
-            return;
+            let protected = self.native_protection.contains(&id);
+            return self.unconfirmed_protection.insert(id) && !protected;
         }
         if let Some(seen) = self.observed.get_mut(&id) {
             seen.attached = Some(true);
         }
         self.native_protection.insert(id);
+        false
     }
 
     pub(crate) fn observe_terminal_order(&mut self, id: &str) {

@@ -67,4 +67,11 @@ export interface EngineCapabilities {
   symbolCancelMissesUnseen: boolean;
   /** The source writes read covers; a frame-fed page lifts fences on them (Rust ingest only). */
   orderReadCovers: boolean;
+  /**
+   * The venue itself refuses or clips a reduce-only order that would open or increase a
+   * position (TEAL-486). False for any venue not verified, and absent from older engines.
+   * It describes derivative markets: for a spot symbol on `hyperliquid`, whose perp engine
+   * also lists spot markets, rely on each order's own recorded `reduceOnly` (false there).
+   */
+  enforcesReduceOnly: boolean;
 }

@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { CandleCache } from '../../candleCache/CandleCache';
+import { enforcesReduceOnly } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
@@ -182,6 +183,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     nukeAccountCancel: enabled,
     symbolCancelMissesUnseen: enabled,
     orderReadCovers: enabled,
+    enforcesReduceOnly: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -196,4 +198,15 @@ it('keeps native policy unknown before a record arrives and retains the base met
   expect(exchange.capabilities).not.toHaveProperty('orderHistoryNeedsSymbol');
   expect(exchange.capabilities).toHaveProperty('startup', true);
   expect(exchange.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+});
+
+it('reads venue reduce-only enforcement as false until a record says otherwise (TEAL-486)', () => {
+  const unloaded = new RustEngineExchange('bybit', { key: 'fixture', secret: 'fixture' }, new FrameStore());
+  running.push(unloaded);
+  expect(enforcesReduceOnly(unloaded.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(undefined)).toBe(false);
+  // An older engine's record has no such flag.
+  expect(enforcesReduceOnly({ orderReadCovers: true })).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: false }).exchange.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
 });
