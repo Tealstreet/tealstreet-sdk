@@ -1,5 +1,5 @@
 import type { Order, Position } from '@tealstreet/safe-cex/src/types';
-import type { LossWalkOrder } from '@tealstreet/safe-cex/src/utils/risk';
+import type { LossWalkOrder, LossWalkStep } from '@tealstreet/safe-cex/src/utils/risk';
 import type { EnforcedRiskAccountPolicy, EnforcedRiskMaxLoss } from './enforcedRiskSettings';
 import type { RiskCurrencyContext } from './riskCurrency';
 
@@ -261,6 +261,20 @@ export const isWorkingOpeningOrder = (order: Order, side: OrderSide) =>
 const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
 
 const EPSILON = 1e-9;
+
+/**
+ * The shared walk, ended at the first stop that leaves the trade flat within float noise: it stops only at exactly
+ * zero, so a position of 0.013 + 0.009 against a stop for 0.022 walked on past its flatten (review B, round 3).
+ */
+const walkToFlat = <T extends LossWalkOrder>(
+  start: { size: number; entryPrice: number },
+  orders: readonly T[],
+  sizeOf: (order: T) => number,
+): LossWalkStep<T>[] => {
+  const steps = walkLossDirection(start, orders, sizeOf);
+  const flat = steps.findIndex((step) => step.kind !== 'entry' && step.sizeAfter <= EPSILON);
+  return flat < 0 ? steps : steps.slice(0, flat + 1).map((step, k) => (k === flat ? { ...step, sizeAfter: 0 } : step));
+};
 
 const sideOfOrder = (side: OrderSide) => (side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short);
 /** The stop farther from the market on the loss side: a long's lower, a short's higher; undefined ignored. */
@@ -928,13 +942,25 @@ const walkTrade = (
   const stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
 
   // Ties: a stop fires on a touch, before an entry at its price can fill (TEAL-485), but an entry's own bracket at its
-  // price exists only once that entry has filled.
-  const tieRank = (item: WalkItem) => (item.role === 'entry' ? 1 : item.atOwnFill ? 2 : 0);
-  const walkOrder = (a: WalkItem, b: WalkItem) =>
-    a.price === b.price ? tieRank(a) - tieRank(b) : isLong ? b.price - a.price : a.price - b.price;
+  // price exists only once that entry has filled; stops at one trigger fire worst exit first. The print at an entry's
+  // price may fill it first instead (review A B2, round 3): that order is walked too and the worse loss kept, while
+  // stop first decides what is stranded.
+  type WalkOrder = (a: WalkItem, b: WalkItem) => number;
+  const exitOf = (item: WalkStop) => exitFill(item.exitPrice, item.marketExit);
+  const ordering =
+    (entryFirst: boolean): WalkOrder =>
+    (a, b) => {
+      if (a.price !== b.price) return isLong ? b.price - a.price : a.price - b.price;
+      const rank = (item: WalkItem) =>
+        item.role === 'entry' ? (entryFirst ? 0 : 1) : item.atOwnFill ? 2 : entryFirst ? 1 : 0;
+      const byRank = rank(a) - rank(b);
+      if (byRank !== 0 || a.role !== 'stop' || b.role !== 'stop') return byRank;
+      return isLong ? exitOf(a) - exitOf(b) : exitOf(b) - exitOf(a);
+    };
+  const walkOrder = ordering(false);
   walkItems.sort(walkOrder);
   /** Each entry's own bracket as a stop of its size, never before its fill (one through the fill fires there). */
-  const withOwnBrackets = (items: WalkItem[]): WalkItem[] =>
+  const withOwnBrackets = (items: WalkItem[], order: WalkOrder): WalkItem[] =>
     [
       ...items,
       ...items.flatMap((item): WalkStop[] => {
@@ -955,60 +981,84 @@ const walkTrade = (
           },
         ];
       }),
-    ].sort(walkOrder);
+    ].sort(order);
   const startSize = lots.reduce((total, lot) => total + lot.size, 0);
-  const firstPhase = walkLossDirection<WalkItem>(
-    { size: startSize, entryPrice: reference },
-    walkItems,
-    (item) => item.remaining,
+  /**
+   * The chart's walk ends once the stops flatten the trade. Price walks on, so a later entry opens a new position: only
+   * the stops still beyond it cover that, and with none its loss is unbounded.
+   */
+  const walkPhases = (order: WalkOrder) => {
+    const items = [...walkItems].sort(order);
+    const firstPhase = walkToFlat<WalkItem>(
+      { size: startSize, entryPrice: reference },
+      items,
+      (item) => item.remaining,
+    );
+    const steps = [...firstPhase];
+    let laterPhase: typeof firstPhase = [];
+    let pending = items;
+    let bracketed = false;
+    for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
+      pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
+      // flat, a stop closes nothing until the next entry fills
+      const nextEntry = pending.findIndex((item) => item.role === 'entry');
+      if (nextEntry < 0) break;
+      pending = pending.slice(nextEntry);
+      // an entry filling once the trade is flat opens a new one, which its own bracket closes (review B F1)
+      if (!bracketed) {
+        pending = withOwnBrackets(pending, order);
+        bracketed = true;
+      }
+      phase = walkToFlat<WalkItem>({ size: 0, entryPrice: reference }, pending, (item) => item.remaining);
+      steps.push(...phase);
+      laterPhase = phase;
+    }
+    const last = steps[steps.length - 1];
+    return { firstPhase, steps, laterPhase, remaining: last ? last.sizeAfter : startSize };
+  };
+  /** What the walked steps lose, lot by lot from the position's (and at-once entries') lots. */
+  const priceSteps = (walked: readonly LossWalkStep<WalkItem>[]) => {
+    const held = lots.map((lot) => ({ ...lot }));
+    let total = committed;
+    const slices: EnforcedRiskStopSlice[] = [];
+    let lastStopExit: number | undefined;
+    for (const step of walked) {
+      const item = step.order;
+      if (item.role === 'entry') {
+        const added = step.sizeAfter - step.sizeBefore;
+        held.push({ size: added, price: item.fillPrice });
+        total += fee(added, item.fillPrice);
+        continue;
+      }
+      const exit = exitFill(item.exitPrice, item.marketExit);
+      lastStopExit = exit;
+      let toClose = step.realized;
+      let sliceLoss = fee(toClose, exit);
+      while (toClose > EPSILON && held.length > 0) {
+        const lot = held[0];
+        const take = Math.min(lot.size, toClose);
+        sliceLoss += loss(take, lot.price, exit);
+        lot.size -= take;
+        toClose -= take;
+        if (lot.size <= EPSILON) held.shift();
+      }
+      total += sliceLoss;
+      slices.push({ orderId: item.orderId, price: item.price, closedSize: step.realized, loss: sliceLoss });
+    }
+    return { total, slices, lastStopExit };
+  };
+  const { firstPhase, steps, laterPhase, remaining } = walkPhases(walkOrder);
+  const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(steps);
+  const entryTies = walkItems.some(
+    (item, i) => item.role === 'entry' && walkItems.some((other, j) => j !== i && other.price === item.price),
   );
-  // The chart's walk ends once the stops flatten the trade. Price walks on, so a later entry opens
-  // a new position: only the stops still beyond it cover that, and with none its loss is unbounded.
-  const steps = [...firstPhase];
-  let laterPhase: typeof firstPhase = [];
-  let pending = walkItems;
-  let bracketed = false;
-  for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
-    pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
-    // flat, a stop closes nothing until the next entry fills
-    const nextEntry = pending.findIndex((item) => item.role === 'entry');
-    if (nextEntry < 0) break;
-    pending = pending.slice(nextEntry);
-    // an entry filling once the trade is flat opens a new one, which its own bracket closes (review B F1)
-    if (!bracketed) {
-      pending = withOwnBrackets(pending);
-      bracketed = true;
-    }
-    phase = walkLossDirection<WalkItem>({ size: 0, entryPrice: reference }, pending, (item) => item.remaining);
-    steps.push(...phase);
-    laterPhase = phase;
-  }
-
-  const slices: EnforcedRiskStopSlice[] = [];
-  let lastStopExit: number | undefined;
-  for (const step of steps) {
-    const item = step.order;
-    if (item.role === 'entry') {
-      const added = step.sizeAfter - step.sizeBefore;
-      lots.push({ size: added, price: item.fillPrice });
-      committed += fee(added, item.fillPrice);
-      continue;
-    }
-    const exit = exitFill(item.exitPrice, item.marketExit);
-    lastStopExit = exit;
-    let toClose = step.realized;
-    let sliceLoss = fee(toClose, exit);
-    while (toClose > EPSILON && lots.length > 0) {
-      const lot = lots[0];
-      const take = Math.min(lot.size, toClose);
-      sliceLoss += loss(take, lot.price, exit);
-      lot.size -= take;
-      toClose -= take;
-      if (lot.size <= EPSILON) lots.shift();
-    }
-    committed += sliceLoss;
-    slices.push({ orderId: item.orderId, price: item.price, closedSize: step.realized, loss: sliceLoss });
-  }
+  const entryFirst = entryTies ? walkPhases(ordering(true)) : undefined;
+  const walkedLoss =
+    entryFirst === undefined
+      ? stopFirstLoss
+      : entryFirst.remaining > EPSILON
+        ? Infinity
+        : Math.max(stopFirstLoss, priceSteps(entryFirst.steps).total);
 
   // The stop state is the trade's own: what its stops do before it first goes flat.
   const visited = new Set(firstPhase.map((step) => step.order));
@@ -1021,15 +1071,13 @@ const walkTrade = (
     else if (firstRemaining <= EPSILON) tradeStopState = 'sizedLadder';
     else tradeStopState = 'partially';
   }
-  const last = steps[steps.length - 1];
-  const remaining = last ? last.sizeAfter : startSize;
   // entries of a later phase that ends open fill past every stop that could close them
   const beyond =
     laterPhase.length > 0 && remaining > EPSILON
       ? laterPhase.flatMap((step) => (step.order.role === 'entry' ? [step.order] : []))
       : [];
   const unbounded = remaining > EPSILON || (stopState === 'none' && (startSize > 0 || walkItems.length > 0));
-  const perOrderLoss = unbounded ? Infinity : committed + attachedLoss;
+  const perOrderLoss = unbounded ? Infinity : walkedLoss + attachedLoss;
   const perOrderBeyond = beyond.filter((item) => !item.candidate).length;
   const perOrderCandidateBeyond = beyond.some((item) => item.candidate);
   // the later phase ends open through an entry with no bracket of its own; a bracketed one closes what it opens
@@ -1061,8 +1109,8 @@ const walkTrade = (
    * may be gone) that fills after a bracket may have flattened the trade has nothing to close it: beyond. An entry
    * whose bracket cannot be read may carry the host's record, any nearer bracket (flattening the trade at its fill)
    * or none; with no record for the side it refuses every opening (`unknownBracket`), as when flat. Once a bracket
-   * has replaced the full stops, the sized ones may flatten the trade too, and an entry with no bracket of its own
-   * that fills after that is beyond as well.
+   * has replaced the full stops, the sized ones may flatten the trade too, from the start or again from any flat, and an
+   * entry with no bracket of its own that fills after that is beyond as well.
    */
   const wholePosition = () => {
     if (!hasVenueStop) return undefined;
@@ -1135,32 +1183,57 @@ const walkTrade = (
       const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
       return [{ item, point: after(nearest, fill) ? nearest : fill, tieStrands: true }];
     });
-    // once a bracket has replaced every full stop (its entry has filled), the sized ones alone may flatten the trade; a
-    // flatten before any bracket can fill is the per-order walk's, whose stops still stand (a full stop reached first
-    // still fires, at that fill included: a stop fires on a touch)
+    // A bracket may have replaced every full stop, and a flattened trade keeps no stop: the sized ones alone may then
+    // flatten the trade, from the start with every resting entry cancelled, or again from any flat once one bracketed
+    // entry fills, in either order at a tie. A full stop may close the trade first, a bracket then replace the rest, and
+    // the sized ones close it again (review A, round 3).
     if (venueStops.some((stop) => stop.remaining === 0)) {
-      const firstBracket = placed
-        .filter((item) => item.known.length > 0)
-        .map((item) => item.walkAt ?? reference)
-        .reduce<number | undefined>(
-          (first, fill) => (first === undefined || after(first, fill) ? fill : first),
-          undefined,
-        );
-      const sized = walkItems.filter(
-        (item) =>
-          item.role !== 'stop' ||
-          item.remaining > 0 ||
-          (firstBracket !== undefined && !after(item.price, firstBracket)),
+      const sizedStops = walkItems.filter((item) => item.role === 'stop' && item.remaining > 0);
+      const bracketedFills = placed.flatMap((item): WalkEntry[] =>
+        item.known.length > 0 && item.walkAt !== undefined
+          ? [
+              {
+                role: 'entry',
+                candidate: item.candidate,
+                type: OrderType.Limit,
+                price: item.walkAt,
+                fillPrice: item.fillPrice,
+                amount: item.leg.nativeSize,
+                filled: 0,
+                remaining: item.leg.nativeSize,
+                reduceOnly: false,
+              },
+            ]
+          : [],
       );
-      const phase = walkLossDirection<WalkItem>({ size: startSize, entryPrice: reference }, sized, (i) => i.remaining);
-      const end = phase[phase.length - 1];
-      if (
-        end &&
-        end.sizeAfter <= EPSILON &&
-        end.order.role === 'stop' &&
-        (firstBracket === undefined || after(end.order.price, firstBracket))
-      ) {
-        flattens.push({ point: end.order.price, tieStrands: true });
+      const flats: (WalkItem | undefined)[] = [
+        ...(startSize > EPSILON ? [undefined] : []),
+        ...venueStops.filter((stop) => stop.remaining === 0),
+        ...[...steps, ...(entryFirst?.steps ?? [])].flatMap((step) =>
+          step.order.role === 'stop' && step.sizeAfter <= EPSILON ? [step.order] : [],
+        ),
+      ];
+      const points = new Set<number>();
+      for (let i = 0; i < flats.length; i++) {
+        const flat = flats[i];
+        const later = (item: WalkItem) => flat === undefined || walkOrder(flat, item) < 0;
+        const fills = flat === undefined ? [[]] : bracketedFills.filter(later).map((fill) => [fill]);
+        for (const filled of fills) {
+          for (const order of [walkOrder, ordering(true)]) {
+            const items = [...sizedStops.filter(later), ...filled].sort(order);
+            const phase = walkToFlat<WalkItem>(
+              { size: flat === undefined ? startSize : 0, entryPrice: reference },
+              flat === undefined ? items : items.slice(items.findIndex((item) => item.role === 'entry')),
+              (item) => item.remaining,
+            );
+            const end = phase[phase.length - 1];
+            if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop' && !points.has(end.order.price)) {
+              points.add(end.order.price);
+              flattens.push({ point: end.order.price, tieStrands: true });
+              flats.push(end.order);
+            }
+          }
+        }
       }
     }
     let total = 0;
@@ -2218,17 +2291,55 @@ const smallestStopSize = (
 const surelyBeyond = (model: TradeModel): BeyondCause[] =>
   Object.entries(model.beyondByView ?? {}).flatMap(([view, causes]) => (view.endsWith('wholePosition') ? [] : causes));
 
+/** Each working entry `model` holds, walked on its own: every other entry cancelled. */
+interface AloneWalk {
+  readonly cause: BeyondCause;
+  readonly model: TradeModel;
+}
+
+const walkAlone = (model: TradeModel, walk: (excluded: ReadonlySet<EntrySource>) => TradeModel): AloneWalk[] =>
+  (model.resting ?? []).map((cause) => ({
+    cause,
+    model: walk(new Set((model.resting ?? []).flatMap((other) => (other === cause ? [] : [other.source])))),
+  }));
+
+const foundBeyond = (causes: readonly BeyondCause[] | undefined, cause: BeyondCause) =>
+  (causes ?? []).some((found) => found.source === cause.source);
+
 /**
- * The entries a view of `now` finds beyond the last stop that the same view of `was` did not, and that `was` did not
- * surely leave there (review A B2).
+ * The entries the old stop leaves beyond the last stop on their own (review A B1, round 3): surely, walked with every
+ * other entry cancelled. Beside others, a walk may find an entry beyond only through their size or bracket, which a
+ * cancel removes.
+ */
+const strandedAlone = (alone: readonly AloneWalk[]): BeyondCause[] =>
+  alone.flatMap(({ cause, model }) => (foundBeyond(surelyBeyond(model), cause) ? [cause] : []));
+
+/**
+ * The entries a view of `now` finds beyond the last stop that the same view of `was` did not, unless `already`
+ * stranded (review A B2). With `alone`, also each entry a view finds beyond walked on its own after the edit where the
+ * same view of it on its own before did not: beside others, a view may blame entries the edit then strands in the world
+ * where the others are cancelled (review A B1, round 3).
  */
 const newlyBeyond = (
   was: TradeModel,
   now: TradeModel,
+  already: readonly BeyondCause[],
   same: (a: BeyondCause, b: BeyondCause) => boolean = (a, b) => a.source === b.source,
+  alone?: { readonly was: readonly AloneWalk[]; readonly now: readonly AloneWalk[] },
 ): BeyondCause[] => {
-  const already = surelyBeyond(was);
   const found: BeyondCause[] = [];
+  for (const { cause, model } of alone?.now ?? []) {
+    if (already.some((old) => same(old, cause))) continue;
+    const old = alone?.was.find((walk) => same(walk.cause, cause));
+    const fresh =
+      model.unknown !== undefined ||
+      old?.model.unknown !== undefined ||
+      Object.entries(model.beyondByView ?? {}).some(
+        ([view, causes]) =>
+          foundBeyond(causes, cause) && !(old && foundBeyond(old.model.beyondByView?.[view], old.cause)),
+      );
+    if (fresh) found.push(cause);
+  }
   for (const [view, causes] of Object.entries(now.beyondByView ?? {})) {
     const before = [...already, ...(was.beyondByView?.[view] ?? [])];
     for (const cause of causes) {
@@ -2241,10 +2352,12 @@ const newlyBeyond = (
 
 /**
  * A stop edit closer, or larger and not farther, with entries resting on the side. It strands an entry anew where one of
- * the walk's views finds that entry beyond the last stop, the same view of the old stop did not, and no view of the old
- * stop surely left it there, or where,
- * with those already stranded set aside (as if cancelled), the walk finds any beyond (review A B2: an entry already
- * stranded never refuses the edit by itself; one found beyond only through a bracket that may not exist is judged).
+ * the walk's views finds that entry beyond the last stop and the same view of the old stop did not, or where a view of
+ * that entry on its own (every other cancelled) does and the same view of it on its own before did not, unless the old
+ * stop already left it beyond on its own; or where, with those already stranded set aside (as if cancelled), the walk
+ * finds any beyond (review A B2: an entry already stranded never refuses the edit by itself; one found beyond only
+ * through a bracket that may not exist is judged; round 3, B1: only on its own, since beside others a walk may blame an
+ * entry for their size or bracket).
  * With them set aside, committed loss must also stay within `max(maxLoss, committed loss before)` (review B B1: a
  * nearer stop can close the trade before an entry fills, leaving only a farther stop to close it). Otherwise UI edits
  * snap to the nearest tick between the old and new price that does neither, and programmatic edits refuse, naming the
@@ -2268,17 +2381,26 @@ const decideLoweringStopEdit = (
           stopOverride: { orderId: edit.orderId, price: edit.fromPrice, nativeSize: edit.fromNativeSize },
           excludeEntries,
         });
-  const strandedBy = (model: TradeModel) => new Set(surelyBeyond(model).map((cause) => cause.source));
-  const stranded = strandedBy(before);
+  const aloneWas = walkAlone(before, walkFrom);
+  const already = strandedAlone(aloneWas);
+  const stranded = new Set(already.map((cause) => cause.source));
   /** The edit at `price`, with `cancelled` cancelled first; `fits` when it strands nothing anew within the loss bound. */
   const judge = (price: number, cancelled: ReadonlySet<EntrySource> = new Set()) => {
     const was = walkFrom(cancelled);
     const all = walkAt(price, cancelled);
-    const setAside = new Set([...(cancelled.size > 0 ? strandedBy(was) : stranded), ...cancelled]);
+    const setAside = new Set([...stranded, ...cancelled]);
     const rest = walkAt(price, setAside);
     const restWas = walkFrom(setAside);
     const known = !all.unknown && !rest.unknown && rest.overrideStopPriced;
-    const fresh = known ? [...newlyBeyond(was, all), ...newlyBeyond(restWas, rest)] : [];
+    const aloneNow = walkAlone(before, (excluded) => walkAt(price, excluded)).filter(
+      ({ cause }) => !cancelled.has(cause.source),
+    );
+    const fresh = known
+      ? [
+          ...newlyBeyond(was, all, already, undefined, { was: aloneWas, now: aloneNow }),
+          ...newlyBeyond(restWas, rest, already),
+        ]
+      : [];
     // with those set aside, the old stop left every entry covered and the new one does not, naming none
     const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
     const strands = !known || fresh.length > 0 || unnamed;
@@ -2301,7 +2423,7 @@ const decideLoweringStopEdit = (
       const cancelled = new Set(found.map((cause) => cause.source));
       const at = judge(edit.toPrice, cancelled);
       if (!at.strands) break;
-      const setAside = new Set([...(cancelled.size > 0 ? strandedBy(walkFrom(cancelled)) : stranded), ...cancelled]);
+      const setAside = new Set([...stranded, ...cancelled]);
       const fresh = [
         ...at.fresh,
         ...(entriesToClear((excluded) => walkAt(edit.toPrice, excluded), setAside) ?? []),
@@ -2595,17 +2717,20 @@ export const decideEntryStopAmend = (
   const [was, now] = models;
   if (closer) {
     if (coversEveryEntry(now)) return { kind: 'allow' };
-    // entries the old stop surely left beyond are set aside, found again in `after` (review A B2)
-    const already = surelyBeyond(was);
+    // entries the old stop left beyond on their own are set aside, found again in `after` (review A B2, B1 round 3)
+    const positionWas = sidePosition(before, side) as SidePosition;
+    const aloneWas = walkAlone(was, (excluded) =>
+      modelTrade(before, side, policy, positionWas, { excludeEntries: excluded }),
+    );
+    const already = strandedAlone(aloneWas);
+    const same = (a: BeyondCause, b: BeyondCause) => sameEntry(a.named, b.named);
     const stranded = new Set(
-      (now.resting ?? [])
-        .filter((cause) => already.some((old) => sameEntry(old.named, cause.named)))
-        .map((cause) => cause.source),
+      (now.resting ?? []).filter((cause) => already.some((old) => same(old, cause))).map((cause) => cause.source),
     );
     const position = sidePosition(afterFolded, side) as SidePosition;
     const walkNow = (excluded: ReadonlySet<EntrySource>) =>
       modelTrade(afterFolded, side, policy, position, { excludeEntries: excluded });
-    const fresh = newlyBeyond(was, now, (a, b) => sameEntry(a.named, b.named));
+    const fresh = newlyBeyond(was, now, already, same, { was: aloneWas, now: walkAlone(now, walkNow) });
     const rest = walkNow(stranded);
     if (fresh.length === 0 && !rest.unknown && coversEveryEntry(rest)) return { kind: 'allow' };
     const entries = [

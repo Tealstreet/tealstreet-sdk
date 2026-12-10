@@ -143,13 +143,18 @@ before editing:
   closer (or larger, not farther) stop passes whatever the data, unless it is
   a stop-limit (below). With one, it passes only where it strands no entry
   anew and keeps committed loss within `max(maxLoss, committed loss before)`,
-  both judged with the entries the old stop already surely left beyond set
-  aside as if cancelled (review A B2: long 1 @ 100 stopped at 90 with a
-  stopless buy at 85, 90 → 97 passes). An entry is stranded anew where one of
-  the walk's views (per order, whole position, flat, or any of those with
-  only the entries that carry no stop of their own) finds it beyond and the
-  same view of the old stop did not, unless a view that assumes no unread or
-  replacing bracket (per order or flat) already found it there. One found
+  both judged with the entries the old stop already left beyond set aside as
+  if cancelled (review A B2: long 1 @ 100 stopped at 90 with a stopless buy at
+  85, 90 → 97 passes). Already left beyond means on its own: walked with every
+  other entry cancelled, a view that assumes no unread or replacing bracket
+  (per order or flat) finds it beyond (round 3, review A B1: beside a deeper
+  bracketed buy, or a second stopless one, a walk blamed entries the edit then
+  stranded once the others were cancelled). An entry is stranded anew where
+  one of the walk's views (per order, whole position, flat, or any of those
+  with only the entries that carry no stop of their own) finds it beyond and
+  the same view of the old stop did not, or where a view of it on its own
+  finds it beyond after the edit and the same view of it on its own before
+  did not, unless it was already left beyond. One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
   that stranded such an entry for real). Otherwise `'snap'` moves the stop to
@@ -270,14 +275,28 @@ before editing:
   another entry's nearest possible bracket may have flattened the trade has
   nothing to close it: `beyondLastStop`, also when the candidate's bracket is
   the one that may flatten it. Once any bracket is in play it may have
-  replaced the full stops once its entry has filled, so a sized venue stop
-  that flattens the trade alone after the first bracketed entry can fill is
-  such a point too (round 16, review A N1; a full stop reached before then
-  still fires, and a flatten before any bracket can fill is the per-order
-  walk's, whose stops stand). A flattened trade keeps no stop. Ties: a stop
+  replaced the full stops, so a sized venue stop that flattens the trade
+  alone, from the start or again from any flat, is such a point too,
+  wherever the bracketed entries rest (round 16, review A N1; round 3 of
+  TEAL-485 reverted waiting for the first bracketed fill: a full stop may
+  close the trade first, a bracket then replace the rest, and the sized
+  stops close the trade again, review A's long 1 @ 100 with full stops at 95
+  and 70, a bracketed buy at 93, a sized stop for 2 at 92 and a stopless buy
+  at 90; with that sized stop for 1 only a walk from the flat at 95 finds
+  it). A flattened trade keeps no stop. Ties: a stop
   fires on a touch, before an entry at its price can fill (TEAL-485, review
   A B1), so a stop or possible bracket at an entry's price does not cover
-  it; an entry's own bracket exists only once it has filled. Hedge legs price on their own. `decideEntryStopAmend` and stop
+  it; an entry's own bracket exists only once it has filled. For loss the
+  print may fill the entry first, so the per-order walk is priced in both
+  orders and keeps the worse, and stops at one trigger fire worst exit first
+  (round 3, review A B2: a whole stop-limit at 96 with its limit at 88 beside
+  a stopless buy at 96 exits both lots at 88, 20.14 rather than 16.18); stop
+  first still decides what is stranded. Worst exit first is the worst of
+  every order of those stops: what they close together does not depend on the
+  order, so closing it at the worst exits first costs most (review B N4). The
+  shared walk stops only at exactly zero, so the gate ends each walk at the
+  first stop that leaves the trade within `EPSILON` of flat (review B: 0.001 +
+  0.017 against a stop for 0.018 leaves 3.5e-18). Hedge legs price on their own. `decideEntryStopAmend` and stop
   edits see the same pricing. In the per-order walk, an entry that fills
   once the trade has gone flat is closed by its own known bracket (round 16,
   review B F1: an admitted entry with its own stop past the position's stop
