@@ -669,9 +669,9 @@ mod tests {
 
     #[test]
     fn enforces_reduce_only_defaults_false_and_takes_the_last_flag_bit() {
-        assert!(!Capabilities::BASE.enforces_reduce_only);
+        const { assert!(!Capabilities::BASE.enforces_reduce_only) };
+        const { assert!(!Capabilities::NO_HISTORY.enforces_reduce_only) };
         assert!(!Capabilities::default().enforces_reduce_only);
-        assert!(!Capabilities::NO_HISTORY.enforces_reduce_only);
         let flag_word = |record: Capabilities| {
             let mut w = FrameWriter::new(vec![], 0.0);
             record.write(&mut w);
@@ -686,7 +686,10 @@ mod tests {
             ..Capabilities::BASE
         };
         assert_eq!(flag_word(enforcing) & bit, bit);
-        assert_eq!(serde_json::to_value(enforcing).unwrap()["enforcesReduceOnly"], true);
+        assert_eq!(
+            serde_json::to_value(enforcing).unwrap()["enforcesReduceOnly"],
+            true
+        );
     }
 
     #[test]
