@@ -269,8 +269,9 @@ WASM family joins the generated beta loader. The construction rule sets
 `betaAdmitted: true`. Only local session-key accounts are admitted: remote and
 payload signing stay disabled until hosted signing (PR 8), so beta admission
 refuses an account that is not `publicDataOnly` and is configured with a signing callback.
-A `publicDataOnly` account is admitted even with a callback, which it never uses. Production availability
-remains a separate gate, in NX's exchange metadata.
+A `publicDataOnly` account is admitted even with a callback, which it never uses. Hosted
+signing (PR 8) lifts the refusal for server signing, but not for an SDK `remoteSigner`; see
+below. Production availability remains a separate gate, in NX's exchange metadata.
 
 ## Hosted signing (PR 8)
 
@@ -278,8 +279,12 @@ COSIGNED and DELEGATED follow the wallet-venue pattern of GRVT, Hyperliquid and 
 Every Derive sign request opens with `Sha256{statement}`: `derive-login/1` (the login
 stamp and owner wallet) for headers and the socket login, and `derive-order/1` for an order
 or replace. An order statement carries the owner, network, subaccount, nonce, expiry, login
-stamp and the trade data. The venue derives its own digests from the statement through
-`statement::order_digests`, the same function the device runs, so the two cannot disagree.
+stamp and the trade data. The venue derives its own digests from the statement through the
+same derivation the device runs, so the two cannot disagree. Only the device also binds the
+nonce to the stamp: the engine's nonce comes from the raw host clock and its stamp from the
+calibrated protocol clock, which sit apart after a suspend or a clock correction, and a LOCAL
+order must still sign then. A COSIGNED device would refuse such an order; that is one of the
+gaps COSIGNED waits on.
 
 - **Device (`hosted_wallet`).** `derive-address` returns the session key's address only for
   the device's own wallet. `derive-login` and `derive-order` rebuild the digests for the
@@ -296,8 +301,13 @@ stamp and the trade data. The venue derives its own digests from the statement t
   (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
   The venue checks that each signature recovers to the bound address over its own digest.
 - **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. Its
-  account identity is the opaque owner wallet: two session keys for one wallet are one
-  account, and the newest init takes signing ownership.
+  account identity is the opaque owner wallet, scoped to the Tealstreet user. What a second
+  session key for a live account should do (replace the signer, be refused, or be a separate
+  account) is undecided (TEAL-503); today it joins the existing resident, which keeps
+  signing with the key it was built with. This is an open gap, not the intended contract.
+- **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
+  admission refuses a private Derive account with a `remoteSigner` callback
+  (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).
 - **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
   funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
 
