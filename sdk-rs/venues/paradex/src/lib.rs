@@ -182,6 +182,9 @@ impl Venue for Paradex {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
+            // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

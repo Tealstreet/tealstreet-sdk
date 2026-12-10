@@ -13,6 +13,9 @@ fence remains authoritative. Unknown never triggers a retry or protective put-ba
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
 (post-only would match, margin, minimum value, …) settle the replacement as
@@ -135,7 +138,20 @@ reports unconfirmed protection and explicitly asks the user to check replacement
 orders and protection. A definite replacement refusal retains its native reason
 alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
-contracts must be edited on Hyperliquid until reconstruction can preserve them.
+contracts must be edited on Hyperliquid until reconstruction can preserve them,
+with one exception. A price-only native modify of an unfilled entry keeps its
+children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
+same child oids and triggers under it. HL does not resize the children, so a size
+change, a partly filled entry (checked again by the sizing read), a leg, and a price
+that needs cancel-then-replace still refuse. Those refusals and the frame-fed
+unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
+warning with the way forward in the text (DZG, F1W), ahead of the generic post-only
+and quote refusals. A fill or size change seen after the sizing read withdraws the
+admission at the final release claim with the same warning. Linkage first seen after the
+sizing read still vetoes the write, and an admitted modify whose reply is lost or
+unproven keeps the unconfirmed-protection outcome. A definite refusal keeps its native
+reason: after HL's cancel it also says the original was cancelled and its replacement
+declined; before the cancel it says the order was not changed.
 
 ## Native limit amends
 
@@ -242,7 +258,11 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes trigger the bounded on-demand read above; if it cannot
+missing or stale quotes trigger the bounded on-demand read above. HL pushes bbo only
+when it changes, so at sizing a quote that would not stay fresh for one more second
+counts as stale too: otherwise a quiet book's quote passes sizing and expires before
+the final release claim (F3N). The headroom only ages the quote; future skew is still
+judged at the current venue time. If the read cannot
 provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
 the best ask for a buy or best bid for a sell; equality crosses. No mark fallback

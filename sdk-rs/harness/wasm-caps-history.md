@@ -7,6 +7,61 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-10 — Derive history and beta admission
+
+Derive gains fills, order history and income reads, settled-only funding, refusal of
+order-history filters, and Rust beta admission (TEAL-229), merged onto the trigger-order
+branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2143290 B (web and Node identical); rule 17 gives ceil((2143290 + 10 KiB) / 1 KiB) KiB = 2154496 B, 48128 B over the
+trigger-order cap. The combined engine was not built locally: CI measured it at 19656961 B
+before the last 3261 B of Derive growth, and rule 17 over 19656961 + 3261 B gives 19671040 B.
+The combined artifact carries no seal, and the `WASM caps` workflow only raises caps, so a
+higher CI measurement raises the combined cap; a lower one leaves it.
+
+## 2026-12-10 — Derive trigger orders
+
+Derive gains stop and take-profit trigger orders and the trigger-order read (TEAL-229), merged
+onto the amend branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132
+measured 2096008 B (web and Node identical); rule 17 gives ceil((2096008 + 10 KiB) / 1 KiB) KiB
+= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19608576 B;
+it was not built locally. CI's sealed measurement replaces either if it differs.
+
+## 2026-12-10 — Derive amend by replace
+
+Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A
+local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 2087074 B (web and Node
+identical); rule 17 gives ceil((2087074 + 10 KiB) / 1 KiB) KiB = 2098176 B, 5120 B over the
+trading cap. The combined cap rises by the same 5120 B to 19600384 B; it was not built locally.
+CI's sealed measurement replaces either if it differs.
+
+## 2026-12-10 — Derive trading on master's option safety
+
+Derive trading merged with master's option safety (TEAL-229, TEAL-426). A local `rust:build-wasm
+--venue derive` with pinned binaryen 132 measured 2081796 B on the merged tree (web and Node
+identical); rule 17 gives ceil((2081796 + 10 KiB) / 1 KiB) KiB = 2093056 B, 1024 B over the
+trading cap. The branch's combined increase, 73728 B over its old base of 19494912 B plus this
+1024 B, applied to master's 19520512 B gives 19595264 B; it was not built locally. CI's sealed
+measurement replaces either if it differs.
+
+## 2026-12-10 — Derive trading: release-time pricing
+
+Derive prices a queued order when it is released, decodes a placement reply's id apart from
+its row, keeps live price bands over the startup ticker read and normalizes the owner wallet
+(TEAL-229). A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2081325 B (web and Node identical); rule 17 gives ceil((2081325 + 10 KiB) / 1 KiB) KiB =
+2092032 B, 6144 B over the trading cap. The combined cap rises by the same 6144 B to
+19568640 B; it was not built locally. CI's sealed measurement replaces either if it differs.
+
+## 2026-12-09 — Derive perpetual trading
+
+Derive gains order placement and cancellation, with the address-bound nonce setup
+(TEAL-229). A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2074727 B (web and Node identical); rule 17 gives ceil((2074727 + 10 KiB) / 1 KiB) KiB =
+2085888 B. The combined engine measured 19538277 B locally with the same toolchain; rule 17
+gives ceil((19538277 + 10 KiB) / 1 KiB) KiB = 19549184 B. CI's sealed measurement replaces
+either if it differs. That combined cap was 67584 B over the private read's 19481600 B; on
+master's merged base of 19494912 B the same increase gives 19562496 B.
+
 ## 2026-12-09 — Option safety in the option families (TEAL-426)
 
 PR #4174 source `4196cfe65791351d1d34bbe1e360f4dc9bfd918d`, measured by

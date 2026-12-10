@@ -77,6 +77,8 @@ let orders = [resting];
 let positions = [position('BTC-PERP', -0.02, 91000, 90000)];
 const snapshot = (extra = {}) => http('private/get_subaccount', { subaccount_id: SUBACCOUNT }, subaccount(orders, positions, 10_000), extra);
 snapshot();
+const triggers = (rows, extra = {}) => http('private/get_trigger_orders', { subaccount_id: SUBACCOUNT }, { subaccount_id: SUBACCOUNT, orders: rows }, extra);
+triggers([]);
 
 // A partial fill streams the order and its trade; the next snapshot carries the new position.
 const partial = { ...resting, filled_amount: '0.5', average_price: '2900', last_update_timestamp: EPOCH + 1200 };
@@ -102,6 +104,108 @@ orders = [];
 snapshot({ effectiveAt: 2100 });
 ws(2000, 1, `${SUBACCOUNT}.orders`, [cancelled]);
 
+// Trading. Signed bodies are exact: the nonce is floor(ms) x 10^6 and the expiry is
+// the dispatch second plus the order's lifetime; the signature is compared out.
+const SIGNER = '0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6';
+const REFERRAL = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
+let commands = 0;
+const command = (t, op, args) => { records.push({ type: 'command', t, op, ...args }); commands += 1; };
+const write = (t, method, body, result) => records.push({
+  type: 'http', t, method: 'POST', url: `${REST}/${method}`, requestBody: JSON.stringify(body),
+  status: 200, body: JSON.stringify({ result }),
+});
+const signed = (t, fields, lifetime) => ({
+  ...fields, subaccount_id: SUBACCOUNT, referral_code: REFERRAL,
+  nonce: String(BigInt(EPOCH + t) * 1_000_000n),
+  signature_expiry_sec: Math.floor((EPOCH + t) / 1000) + lifetime,
+  signer: SIGNER, signature: '0x',
+});
+const RESTING = 100 * 86_400;
+
+// A post-only limit buy rests; its reply carries the venue id.
+command(3000, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'limit', side: 'buy', amount: 0.5, price: 2900.5, timeInForce: 'PostOnly', clientOrderId: 'caller-7' }] });
+const placed = order('o-7', 'ETH-PERP', 'buy', 2900.5, 0.5, 0, 'open', 'caller-7', 3000);
+write(3000, 'private/order', signed(3000, {
+  instrument_name: 'ETH-PERP', direction: 'buy', order_type: 'limit', time_in_force: 'post_only',
+  amount: '0.5', limit_price: '2900.5', max_fee: '1.82', label: 'caller-7',
+}, RESTING), { order: { ...placed, time_in_force: 'post_only' }, trades: [] });
+orders = [{ ...placed, time_in_force: 'post_only' }];
+snapshot({ effectiveAt: 3000 });
+
+// An amend replaces the open size, guarded by the fill so far; the venue issues a new id.
+command(3200, 'amendOrder', { id: 'o-7', price: 2910 });
+const moved = { ...order('o-9', 'ETH-PERP', 'buy', 2910, 0.5, 0, 'open', 'caller-7', 3200), time_in_force: 'post_only' };
+write(3200, 'private/replace', signed(3200, {
+  instrument_name: 'ETH-PERP', direction: 'buy', order_type: 'limit', time_in_force: 'post_only',
+  amount: '0.5', limit_price: '2910', max_fee: '1.82', label: 'caller-7',
+  order_id_to_cancel: 'o-7', expected_filled_amount: '0',
+}, RESTING), { cancelled_order: { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' }, order: moved, trades: [], create_order_error: null });
+orders = [moved];
+snapshot({ effectiveAt: 3200 });
+
+// A reduce-only market sell is bounded by minp and fills at once.
+command(3400, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'market', side: 'sell', amount: 0.25, reduceOnly: true }] });
+write(3400, 'private/order', signed(3400, {
+  instrument_name: 'ETH-PERP', direction: 'sell', order_type: 'market',
+  amount: '0.25', limit_price: '2940', max_fee: '1.84', reduce_only: true,
+}, 300), { order: { ...order('o-8', 'ETH-PERP', 'sell', 2940, 0.25, 0.25, 'filled', '', 3400), order_type: 'market', time_in_force: 'gtc' }, trades: [] });
+positions = [positions[0], position('ETH-PERP', 0.25, 2900, 3000)];
+snapshot({ effectiveAt: 3400 });
+
+// A reduce-only stop is a mark trigger; its limit is the band scaled to the trigger price.
+command(3600, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'stop_market', side: 'sell', amount: 0.25, triggerPrice: 2800, reduceOnly: true }] });
+const stop = { ...order('s-1', 'ETH-PERP', 'sell', 2744, 0.25, 0, 'untriggered', '', 3600), order_type: 'market', trigger_type: 'stoploss', trigger_price: '2800' };
+write(3600, 'private/order', signed(3600, {
+  instrument_name: 'ETH-PERP', direction: 'sell', order_type: 'market', amount: '0.25', limit_price: '2744',
+  max_fee: '1.84', reduce_only: true, trigger_type: 'stoploss', trigger_price_type: 'mark', trigger_price: '2800',
+}, 60 * 86_400), { order: stop, trades: [] });
+snapshot({ effectiveAt: 3600 });
+triggers([stop], { effectiveAt: 3600 });
+
+// Cancel by id names the instrument; cancel by symbol clears the rest, stops included.
+command(3800, 'cancelOrders', { ids: ['o-9'] });
+write(3800, 'private/cancel', { order_id: 'o-9', subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' },
+  { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' });
+orders = [];
+snapshot({ effectiveAt: 3800 });
+command(4200, 'cancelSymbolOrders', { symbol: 'ETHUSDC' });
+write(4200, 'private/cancel_by_instrument', { subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' }, 0);
+write(4200, 'private/cancel_trigger_order', { order_id: 's-1', subaccount_id: SUBACCOUNT }, { ...stop, order_status: 'cancelled', cancel_reason: 'user_request' });
+triggers([], { effectiveAt: 4200 });
+
+// History reads walk numbered pages under the command time as the window end.
+// Funding pages name the subaccount on each event, never on the page.
+const page = (method, body, field, rows, numPages, t) => records.push({
+  type: 'http', t: 0, method: 'POST', url: `${REST}/${method}`,
+  requestBody: JSON.stringify({ subaccount_id: SUBACCOUNT, ...body, page_size: 1000 }), status: 200,
+  body: JSON.stringify({ result: {
+    ...(field === 'events' ? {} : { subaccount_id: SUBACCOUNT }), [field]: rows,
+    pagination: { count: rows.length, num_pages: numPages },
+  } }),
+  effectiveAt: t,
+});
+const filled = { ...trade, trade_id: 't-2', order_id: 'o-8', direction: 'sell', trade_price: '2940', trade_amount: '0.25',
+  trade_fee: '0.22', realized_pnl_excl_fees: '10', liquidity_role: 'taker', timestamp: EPOCH + 3400, label: '' };
+const range = { from: EPOCH, limit: 50 };
+command(4600, 'fetchFills', { symbol: 'ETHUSDC', ...range });
+page('private/get_trade_history', { instrument_name: 'ETH-PERP', from_timestamp: EPOCH, to_timestamp: EPOCH + 4600, page: 1 }, 'trades', [filled], 2, 4600);
+// The second page repeats the first page's execution, which stays one fill.
+page('private/get_trade_history', { instrument_name: 'ETH-PERP', from_timestamp: EPOCH, to_timestamp: EPOCH + 4600, page: 2 }, 'trades', [filled, trade], 2, 4600);
+command(4800, 'fetchOrderHistory', { symbol: 'ETHUSDC', ...range });
+page('private/get_order_history', { from_timestamp: EPOCH, to_timestamp: EPOCH + 4800, page: 1 }, 'orders', [
+  { ...order('o-8', 'ETH-PERP', 'sell', 2940, 0.25, 0.25, 'filled', '', 3400), order_type: 'market', average_price: '2940', order_fee: '0.22' },
+  { ...order('b-1', 'BTC-PERP', 'buy', 89000, 0.01, 0, 'cancelled', '', 2500), cancel_reason: 'user_request' },
+  cancelled,
+], 1, 4800);
+command(5000, 'fetchIncome', { ...range });
+page('private/get_trade_history', { from_timestamp: EPOCH, to_timestamp: EPOCH + 5000, page: 1 }, 'trades', [filled, trade], 1, 5000);
+page('private/get_funding_history', { start_timestamp: EPOCH, end_timestamp: EPOCH + 5000, page: 1 }, 'events', [
+  { batch_uuid: 'b-7', instrument_name: 'BTC-PERP', funding: '0.04', pnl: '-2', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3600, batch_status: 'Settled', tx_hash: null },
+  // Only a settled batch has reached the account; a failed or unfinished one is not income.
+  { batch_uuid: 'b-8', instrument_name: 'BTC-PERP', funding: '0.04', pnl: '-2', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3700, batch_status: 'SettlingError', tx_hash: null },
+  { batch_uuid: 'b-9', instrument_name: 'BTC-PERP', funding: '0.02', pnl: '0', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3800, batch_status: 'Proving' },
+], 1, 5000);
+
 mkdirSync(dirname(values.out), { recursive: true });
 writeFileSync(values.out, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
-console.log(JSON.stringify({ out: values.out, events: records.filter((r) => r.type === 'ws').length, expectedExecutions: 1 }));
+console.log(JSON.stringify({ out: values.out, events: records.filter((r) => r.type === 'ws').length, commands, expectedExecutions: 1 }));

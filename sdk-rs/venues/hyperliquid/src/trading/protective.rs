@@ -4,6 +4,12 @@ use crate::wire::OrderRow;
 use safe_cex_engine::Store;
 use safe_cex_engine::error::Protection;
 
+/// Native linkage the SDK cannot carry refuses NotSent as a typed protective-amend
+/// warning (DZG, F1W): expected, with a way forward in the text.
+pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attached to an entry order; order unchanged. Edit it on Hyperliquid.";
+/// HL's modify keeps an entry's children but not their size (live 2026-12-09).
+pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
+pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
 /// A mark that would not stay fresh this long past sizing (or until the amend bound,
@@ -40,7 +46,7 @@ impl Hyperliquid {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
         if self.account.native_linked_orders.contains(id) {
-            return Err("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged".into());
+            self.admit_linked_entry(row)?;
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if row.children.is_none()
@@ -142,7 +148,7 @@ impl Hyperliquid {
         .then_some("positionTpsl");
         // A child's empty children list does not prove it has no entry parent.
         if cx.frame_fed() && grouping.is_none() {
-            return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
+            return Err(UNVERIFIED_ENTRY_LINK.into());
         }
         if !cx.store.loaded().positions {
             return Err("Hyperliquid positions still loading; try again".into());
@@ -176,6 +182,26 @@ impl Hyperliquid {
         };
         let job = self.trading.active.as_mut().unwrap();
         job.protection = Some(Box::new(captured));
+        Ok(())
+    }
+    /// A price-only native modify of an unfilled entry keeps its TP/SL children: HL
+    /// rests the new oid with the same children (live 2026-12-09). Anything else refuses.
+    fn admit_linked_entry(&mut self, row: &OrderRow<'_>) -> Result<(), String> {
+        let parent = row.children.as_ref().is_some_and(|c| !c.is_empty());
+        if !parent {
+            return Err(LINKED_LEG.into());
+        }
+        let job = self
+            .trading
+            .active
+            .as_mut()
+            .ok_or("Hyperliquid amendment owner is unavailable")?;
+        let unfilled = row.sz > 0. && row.sz == row.orig_sz;
+        let price_only = job.amend_total.is_none_or(|total| total == row.orig_sz);
+        if !(matches!(job.steps.front(), Some(Step::Modify { .. })) && unfilled && price_only) {
+            return Err(LINKED_ENTRY.into());
+        }
+        job.linked_entry = true;
         Ok(())
     }
     /// The protected symbol, when its mark must be re-read before the cancel.
@@ -303,9 +329,26 @@ impl Hyperliquid {
                 &record.order.symbol,
                 record.order.side,
                 record.order.price,
-                release.time.protocol_ms,
+                (release.time.protocol_ms, 0.),
             )
             .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+            // HL keeps an admitted entry's children but never resizes them: a fill
+            // seen after the sizing read withdraws the admission.
+            let admitted = self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            if admitted
+                && store.order(&source.id).is_none_or(|live| {
+                    live.filled > 0.
+                        || (live.remaining - record.order.amount).abs() > record.order.amount * 1e-9
+                })
+            {
+                return Err(safe_cex_engine::protective_amend::refused(Some(
+                    LINKED_ENTRY.into(),
+                )));
+            }
         }
         let Some(job) = self
             .trading
@@ -315,13 +358,7 @@ impl Hyperliquid {
         else {
             return Ok(());
         };
-        if !job.effective
-            && !job.cancel_missed
-            && job
-                .amend_source
-                .as_ref()
-                .is_some_and(|id| self.account.native_linked_orders.contains(id))
-        {
+        if !job.effective && !job.cancel_missed && self.linkage_fenced(job) {
             return Err(not_sent(
                 "Hyperliquid attached TP/SL children were observed during amendment; pending write not sent. Check the order and protection.",
             ));

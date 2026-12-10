@@ -2850,6 +2850,23 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                // TEAL-486: the venue's flag on every shape and its docs; everything else is false.
+                enforces_reduce_only: any(
+                    &[
+                        "bybit",
+                        "bybitdemo",
+                        "bybitinverse",
+                        "cryptocom",
+                        "grvt",
+                        "hyperliquid",
+                        "kraken",
+                        "lighter",
+                        "lighter-robinhood",
+                        "paradex",
+                        "woo",
+                    ],
+                    venue,
+                ),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");

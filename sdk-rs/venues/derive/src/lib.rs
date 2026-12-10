@@ -1,7 +1,10 @@
 //! Derive (formerly Lyra) v3 perpetuals: public data, the private account and action signing.
 mod account;
 mod auth;
+mod history;
+mod order_sign;
 pub mod public_data;
+mod trading;
 mod venue;
 pub use venue::{Derive, Options, Pending};
 pub mod sign;

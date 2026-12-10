@@ -283,6 +283,8 @@ pub struct Account {
     state_refresh_timer: Option<TimerId>,
     pub orders_revision: HashMap<String, u64>,
     pub native_linked_orders: HashSet<String>,
+    /// The entries among `native_linked_orders`, each seen with its own `children`.
+    pub native_linked_parents: HashSet<String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -3002,6 +3004,9 @@ impl Hyperliquid {
         {
             self.account
                 .native_linked_orders
+                .insert(row.oid.to_string());
+            self.account
+                .native_linked_parents
                 .insert(row.oid.to_string());
             #[derive(serde::Deserialize)]
             struct Child {
