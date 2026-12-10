@@ -278,6 +278,8 @@ const MAX_TIE_ORDERS = 2 ** (MAX_TIE_GROUP - 1);
  * whole walk, so a full group beside forty entries took 0.4 s per stop edit. A full group is priced beside 32 orders.
  */
 const MAX_TIE_WORK = MAX_TIE_ORDERS * 32;
+/** Entries walked at each of two places (TEAL-504): each doubles the walks, which share `MAX_TIE_WORK`. */
+const MAX_TERM_CHOICES = 4;
 
 /**
  * The shared walk, ended at the first stop that leaves the trade flat within float noise: it stops only at exactly
@@ -523,7 +525,8 @@ interface TradeModel {
   readonly overrideStopPriced: boolean;
   /**
    * The loss reads unbounded because of tied prices, naming no entry: an order there the walk does not price (past
-   * `MAX_TIE_PRICES` or `MAX_TIE_ORDERS`), or one that leaves the trade open. Nothing bounds it, so no bound passes.
+   * `MAX_TIE_PRICES` or `MAX_TIE_ORDERS`), or one that leaves the trade open; or past `MAX_TERM_CHOICES` entries that
+   * may rest at two places (TEAL-504). Nothing bounds it, so no bound passes.
    */
   readonly tiesUnpriced?: true;
   /**
@@ -671,7 +674,7 @@ const walkTrade = (
   /**
    * Where an entry fills: on the walk at `walkAt`, or at once (market and profit-side) without one. Placed by its
    * own terms, no earlier than a loss-side `latestRest`; with a `worstFill` it pays the worse of that and its own
-   * fill. Later on the walk and at a worse price, it never prices less loss than any of those terms.
+   * fill. That is one of its worlds, not a bound over them (TEAL-504): `termsOf` gives the others.
    */
   const placeEntry = (
     leg: WalkedLeg,
@@ -722,6 +725,20 @@ const walkTrade = (
     const fillPrice = entryFill(legPrice, leg.marketFilled);
     return !leg.marketFilled && onLossSide(legPrice) ? { walkAt: fillPrice, fillPrice } : { fillPrice };
   };
+  /**
+   * Every set of terms an entry may stand at (TEAL-504), each paying `placeEntry`'s fill: `places` are where it may
+   * fill on the walk, its own terms and the older ones it may still rest at; `mayHold` where some of it may already be
+   * held at the start, filled unheard (`worstFill`) or under older terms that fill at once.
+   */
+  const termsOf = (leg: WalkedLeg, placed: { readonly walkAt?: number }) => {
+    const own = placeOwnTerms(leg) as { readonly walkAt?: number };
+    const places = [...new Set([placed.walkAt, own.walkAt].filter((at): at is number => at !== undefined))];
+    const { latestRest } = leg;
+    const olderAtOnce = latestRest !== undefined && !(Number.isFinite(latestRest) && onLossSide(latestRest));
+    const mayHold =
+      placed.walkAt !== undefined && (leg.worstFill !== undefined || olderAtOnce || own.walkAt === undefined);
+    return { places, mayHold };
+  };
 
   const lots: Lot[] = position.lots.map((lot) => ({ ...lot }));
   let committed = 0;
@@ -732,6 +749,10 @@ const walkTrade = (
   const entryFills: [number, number][] = [];
   /** Heard fills the position does not hold yet: with its lots, all that is surely held at the start. */
   let heardSize = 0;
+  /** What walked entries may already hold at the start in some world (`termsOf`'s `mayHold`): `heldBound` prices it. */
+  let movable = 0;
+  /** A walked entry at its latest place, and the same entry at an earlier one its own terms rest at. */
+  const termChoices: (readonly [WalkEntry, WalkEntry])[] = [];
   /**
    * The venue floor's world (round 6, review A B2): every entry at its own terms, as if each amend landed and nothing
    * filled unheard, paying no more than where it fills on the walk.
@@ -777,10 +798,15 @@ const walkTrade = (
       if (bracket !== undefined) floor.atOnceBrackets.push({ price: bracket, size: leg.nativeSize });
     }
     if (walkAt !== undefined) {
-      walkItems.push({
+      const late = {
         ...walkEntry(leg, candidate, { price: walkAt, fillPrice }, bracket),
         ...(resting ? { resting } : {}),
-      });
+      };
+      walkItems.push(late);
+      const { places, mayHold } = termsOf(leg, placed);
+      if (mayHold) movable += leg.nativeSize;
+      // its own terms rest earlier on the walk than older ones it may still rest at: a world for each (TEAL-504, F2)
+      for (const at of places) if (at !== walkAt) termChoices.push([late, { ...late, price: at }]);
       return;
     }
     // Profit-side and market entries fill before price turns toward the stops: the worst case.
@@ -1126,9 +1152,6 @@ const walkTrade = (
           : [],
       ),
     );
-  const ownBrackets = ownBracketsOf(walkItems);
-  const withOwnBrackets = (items: WalkItem[], order: WalkOrder): WalkItem[] =>
-    [...items, ...items.flatMap((item) => ownBrackets.get(item) ?? [])].sort(order);
   const startSize = lots.reduce((total, lot) => total + lot.size, 0);
   /**
    * The venue floor's world: the venue's stops, every entry at its own terms with its own bracket (an at-once entry's
@@ -1140,17 +1163,30 @@ const walkTrade = (
     ...floor.atOnceBrackets.map(({ price, size }) => bracketStop(price, size, reference)),
   );
   const floorStart = floor.lots.reduce((total, lot) => total + lot.size, 0);
+  type Closure = { readonly stop: WalkStop; readonly closed: number };
   /**
    * The chart's walk ends once the stops flatten the trade. Price walks on, so a later entry opens a new position: only
-   * the stops still beyond it cover that, and with none its loss is unbounded. `inFloorWorld`: the venue floor's world.
+   * the stops still beyond it cover that, and with none its loss is unbounded. `'floor'`: the venue floor's world.
+   * `sequence`: every stop in walk order with what it closes, those passed while flat closing nothing.
    */
-  const walkPhases = (order: WalkOrder, inFloorWorld = false) => {
-    const items = (inFloorWorld ? [...floorItems] : [...walkItems]).sort(order);
+  const walkPhases = (
+    order: WalkOrder,
+    world: readonly WalkItem[] | 'floor',
+    brackets: ReadonlyMap<WalkItem, WalkStop> = new Map(),
+  ) => {
+    const inFloorWorld = world === 'floor';
+    const items = (inFloorWorld ? [...floorItems] : [...world]).sort(order);
+    const sequence: Closure[] = [];
+    const record = (phase: readonly LossWalkStep<WalkItem>[]) => {
+      for (const step of phase)
+        if (step.order.role === 'stop') sequence.push({ stop: step.order, closed: step.realized });
+    };
     const firstPhase = walkToFlat<WalkItem>(
       { size: inFloorWorld ? floorStart : startSize, entryPrice: reference },
       items,
       (item) => item.remaining,
     );
+    record(firstPhase);
     const steps = [...firstPhase];
     let laterPhase: typeof firstPhase = [];
     let pending = items;
@@ -1160,18 +1196,22 @@ const walkTrade = (
       // flat, a stop closes nothing until the next entry fills
       const nextEntry = pending.findIndex((item) => item.role === 'entry');
       if (nextEntry < 0) break;
+      for (const item of pending.slice(0, nextEntry))
+        if (item.role === 'stop') sequence.push({ stop: item, closed: 0 });
       pending = pending.slice(nextEntry);
       // an entry filling once the trade is flat opens a new one, which its own bracket closes (review B F1)
       if (!bracketed) {
-        pending = withOwnBrackets(pending, order);
+        pending = [...pending, ...pending.flatMap((item) => brackets.get(item) ?? [])].sort(order);
         bracketed = true;
       }
       phase = walkToFlat<WalkItem>({ size: 0, entryPrice: reference }, pending, (item) => item.remaining);
+      record(phase);
       steps.push(...phase);
       laterPhase = phase;
     }
     const last = steps[steps.length - 1];
-    return { firstPhase, steps, laterPhase, remaining: last ? last.sizeAfter : inFloorWorld ? floorStart : startSize };
+    const remaining = last ? last.sizeAfter : inFloorWorld ? floorStart : startSize;
+    return { firstPhase, steps, laterPhase, remaining, sequence };
   };
   /** What the walked steps lose, lot by lot from the position's (and at-once entries') lots. */
   const priceSteps = (walked: readonly LossWalkStep<WalkItem>[], inFloorWorld = false) => {
@@ -1204,58 +1244,109 @@ const walkTrade = (
     }
     return { total, slices, lastStopExit };
   };
-  const { firstPhase, steps, laterPhase, remaining } = walkPhases(walkOrder);
-  const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(steps);
-  // the prices where an entry ties with a stop or another entry's bracket, and the orders of the events at each; past
-  // `MAX_TIE_PRICES` such prices or `MAX_TIE_ORDERS` orders in all they are not walked, and the trade reads as unbounded
-  // (fail closed)
-  const tieStops = [...walkItems, ...ownBrackets.values()].filter((item): item is WalkStop => item.role === 'stop');
-  const tieOrders: WalkItem[][][] = [];
-  let tiesListed = true;
-  // the most orders walked in all: each is a whole walk (round 6)
-  const maxOrders = Math.min(MAX_TIE_ORDERS, Math.floor(MAX_TIE_WORK / Math.max(1, walkItems.length)));
-  let tieCount = 1;
-  for (const price of new Set(walkItems.flatMap((item) => (item.role === 'entry' ? [item.price] : [])))) {
-    const stops = tieStops.filter((stop) => stop.price === price);
-    if (stops.length === 0) continue;
-    const orders = ordersAtTie(
-      walkItems.filter((item) => item.role === 'entry' && item.price === price),
-      stops.sort(worstExitFirst),
-      ownBrackets,
-      exitOf,
-      Math.floor(maxOrders / tieCount),
-    );
-    if (orders === undefined || (orders.length > 1 && tieOrders.length >= MAX_TIE_PRICES)) {
-      tiesListed = false;
-      break;
+  /** One unit closed at `stop`'s exit against any fixed entry: moving a unit's close between stops costs the difference. */
+  const unitExitLoss = (stop: WalkStop) => {
+    const exit = exitOf(stop);
+    return loss(1, reference, exit) + fee(1, exit);
+  };
+  /**
+   * The most a walked world loses more where up to `movable` of its entries' size is held from the start instead
+   * (TEAL-504, F1): lots filled unheard, or under older terms that fill at once, in any part. Each such lot pays no
+   * more held than walked, so only where the stops close it moves. Against the walk, size held from the start makes
+   * every stop close no less until that entry's place and no more after it, so with C(j) the extra the first j stops
+   * close, C(j) lies in [0, min(movable, what those stops had left to close)], and the extra loss is
+   * sum C(j) * (u(j) - u(j + 1)) for u the unit loss at each exit. A stop that exits worse than a later one (a stop-limit
+   * with a far limit) is where holding costs; with exits worsening along the walk it costs nothing.
+   */
+  const heldBound = (sequence: readonly Closure[]) => {
+    if (movable <= EPSILON) return 0;
+    let spare = 0;
+    let bound = 0;
+    for (let j = 0; j + 1 < sequence.length; j++) {
+      const { stop, closed } = sequence[j];
+      spare += stop.remaining === 0 ? Infinity : Math.max(0, stop.remaining - closed);
+      const gain = unitExitLoss(stop) - unitExitLoss(sequence[j + 1].stop);
+      if (gain > 0) bound += Math.min(movable, spare) * gain;
     }
-    if (orders.length > 1) {
-      tieOrders.push(orders);
-      tieCount *= orders.length;
+    return bound;
+  };
+  /**
+   * One world of the per-order walk: the stop-first walk, and every order of the events at each tied price. The prices
+   * where an entry ties with a stop or another entry's bracket, and the orders of the events at each; past
+   * `MAX_TIE_PRICES` such prices or `maxOrders` orders in all they are not walked, and the trade reads as unbounded
+   * (fail closed).
+   */
+  const walkWorld = (items: readonly WalkItem[], maxOrders: number) => {
+    const ownBrackets = ownBracketsOf(items);
+    const walked = walkPhases(walkOrder, items, ownBrackets);
+    const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(walked.steps);
+    const tieStops = [...items, ...ownBrackets.values()].filter((item): item is WalkStop => item.role === 'stop');
+    const tieOrders: WalkItem[][][] = [];
+    let tiesListed = true;
+    let tieCount = 1;
+    for (const price of new Set(items.flatMap((item) => (item.role === 'entry' ? [item.price] : [])))) {
+      const stops = tieStops.filter((stop) => stop.price === price);
+      if (stops.length === 0) continue;
+      const orders = ordersAtTie(
+        items.filter((item) => item.role === 'entry' && item.price === price),
+        stops.sort(worstExitFirst),
+        ownBrackets,
+        exitOf,
+        Math.floor(maxOrders / tieCount),
+      );
+      if (orders === undefined || (orders.length > 1 && tieOrders.length >= MAX_TIE_PRICES)) {
+        tiesListed = false;
+        break;
+      }
+      if (orders.length > 1) {
+        tieOrders.push(orders);
+        tieCount *= orders.length;
+      }
     }
-  }
-  const tieWalks =
-    !tiesListed || tieCount > maxOrders
-      ? undefined
-      : Array.from({ length: tieOrders.length === 0 ? 0 : tieCount }, (_, index) => {
-          const rank = new Map<WalkItem, number>();
-          for (let k = 0, rest = index; k < tieOrders.length; rest = Math.floor(rest / tieOrders[k].length), k++) {
-            tieOrders[k][rest % tieOrders[k].length].forEach((item, at) => rank.set(item, at));
-          }
-          return walkPhases((a, b) => {
-            const [ra, rb] = [rank.get(a), rank.get(b)];
-            return a.price === b.price && ra !== undefined && rb !== undefined ? ra - rb : walkOrder(a, b);
+    const tieWalks =
+      !tiesListed || tieCount > maxOrders
+        ? undefined
+        : Array.from({ length: tieOrders.length === 0 ? 0 : tieCount }, (_, index) => {
+            const rank = new Map<WalkItem, number>();
+            for (let k = 0, rest = index; k < tieOrders.length; rest = Math.floor(rest / tieOrders[k].length), k++) {
+              tieOrders[k][rest % tieOrders[k].length].forEach((item, at) => rank.set(item, at));
+            }
+            const tied: WalkOrder = (a, b) => {
+              const [ra, rb] = [rank.get(a), rank.get(b)];
+              return a.price === b.price && ra !== undefined && rb !== undefined ? ra - rb : walkOrder(a, b);
+            };
+            return walkPhases(tied, items, ownBrackets);
           });
-        });
-  // an order at a tie the walk does not price, or one that leaves the trade open: unbounded, naming no entry
-  const tiesUnpriced =
-    remaining <= EPSILON && (tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON));
-  const walkedLoss =
-    tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON)
-      ? Infinity
-      : Math.max(stopFirstLoss, ...tieWalks.map((walk) => priceSteps(walk.steps).total));
+    // an order at a tie the walk does not price, or one that leaves the trade open: unbounded, naming no entry
+    const tiesUnpriced =
+      walked.remaining <= EPSILON && (tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON));
+    const walkedLoss =
+      tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON)
+        ? Infinity
+        : Math.max(
+            stopFirstLoss + heldBound(walked.sequence),
+            ...tieWalks.map((walk) => priceSteps(walk.steps).total + heldBound(walk.sequence)),
+          );
+    return { ...walked, slices, lastStopExit, tieWalks, tiesUnpriced, walkedLoss };
+  };
+  // Every set of terms an entry may stand at (TEAL-504): an entry whose own terms rest earlier on the walk than older
+  // ones it may still rest at is walked at each, in every combination, and the worst kept; the first world places each at
+  // its latest. Past `MAX_TERM_CHOICES` such entries the worlds are not walked, and the trade reads as unbounded.
+  const termsListed = termChoices.length <= MAX_TERM_CHOICES;
+  const worldCount = termsListed ? 2 ** termChoices.length : 1;
+  // the most orders walked in all: each is a whole walk (round 6), in each world
+  const maxOrders = Math.min(MAX_TIE_ORDERS, Math.floor(MAX_TIE_WORK / Math.max(1, walkItems.length) / worldCount));
+  const worlds = Array.from({ length: worldCount }, (_, mask) => {
+    const swapped = new Map<WalkItem, WalkItem>(
+      termChoices.flatMap(([late, early], k) => (mask & (1 << k) ? [[late, early] as const] : [])),
+    );
+    return walkWorld(swapped.size === 0 ? walkItems : walkItems.map((item) => swapped.get(item) ?? item), maxOrders);
+  });
+  const { firstPhase, slices, lastStopExit } = worlds[0];
+  const tiesUnpriced = !termsListed || worlds.some((world) => world.tiesUnpriced);
+  const walkedLoss = termsListed ? Math.max(...worlds.map((world) => world.walkedLoss)) : Infinity;
   // a floor under the venue's worst case (rounds 5 and 6); a candidate's own stop is no part of its world
-  const floorWalk = (options.candidateLegs ?? []).length > 0 ? undefined : walkPhases(walkOrder, true);
+  const floorWalk = (options.candidateLegs ?? []).length > 0 ? undefined : walkPhases(walkOrder, 'floor');
   const venueFloor =
     floorWalk === undefined
       ? -Infinity
@@ -1274,12 +1365,21 @@ const walkTrade = (
     else if (firstRemaining <= EPSILON) tradeStopState = 'sizedLadder';
     else tradeStopState = 'partially';
   }
+  /** One walk entry per working entry or candidate leg: a world may walk an entry at another of its places. */
+  const distinct = (items: readonly WalkEntry[]) => [
+    ...new Map(items.map((item) => [item.resting ?? item, item])).values(),
+  ];
+  const entriesOf = (walked: readonly LossWalkStep<WalkItem>[]) =>
+    walked.flatMap((step) => (step.order.role === 'entry' ? [step.order] : []));
   // entries of a later phase that ends open fill past every stop that could close them
-  const beyond =
-    laterPhase.length > 0 && remaining > EPSILON
-      ? laterPhase.flatMap((step) => (step.order.role === 'entry' ? [step.order] : []))
-      : [];
-  const unbounded = remaining > EPSILON || (stopState === 'none' && (startSize > 0 || walkItems.length > 0));
+  const beyond = distinct(
+    worlds.flatMap((world) =>
+      world.laterPhase.length > 0 && world.remaining > EPSILON ? entriesOf(world.laterPhase) : [],
+    ),
+  );
+  const unbounded =
+    worlds.some((world) => world.remaining > EPSILON) ||
+    (stopState === 'none' && (startSize > 0 || walkItems.length > 0));
   const perOrderLoss = unbounded ? Infinity : walkedLoss + attachedLoss;
   const perOrderBeyond = beyond.filter((item) => !item.candidate).length;
   const perOrderCandidateBeyond = beyond.some((item) => item.candidate);
@@ -1290,10 +1390,13 @@ const walkTrade = (
     item.resting ? [item.resting] : [],
   );
   // never flat, the trade ends open: every entry it fills opens into a position nothing closes
-  const openRows =
-    laterPhase.length === 0 && remaining > EPSILON
-      ? steps.flatMap((step) => (step.order.role === 'entry' && !step.order.candidate ? [step.order] : []))
-      : [];
+  const openRows = distinct(
+    worlds.flatMap((world) =>
+      world.laterPhase.length === 0 && world.remaining > EPSILON
+        ? entriesOf(world.steps).filter((item) => !item.candidate)
+        : [],
+    ),
+  );
   const openUnbracketed = openRows.filter((item) => item.bracket === undefined);
   const perOrderView =
     openRows.length > 0
@@ -1371,20 +1474,22 @@ const walkTrade = (
         unknown ??= at.unknown;
         return [];
       }
-      return [{ ...item, ...at }];
+      return [{ ...item, ...at, ...termsOf(item.leg, at) }];
     });
     // where each entry's nearest possible bracket may flatten the trade: once price reaches it, or at its fill when
-    // the fill is already past it. `tieStrands`: an entry filling at that very price may fill after it (a stop fires on
-    // a touch, TEAL-485)
+    // the fill is already past it, wherever it may fill (TEAL-504, F2: its own terms, older ones, or held from the start).
+    // `tieStrands`: an entry filling at that very price may fill after it (a stop fires on a touch, TEAL-485)
     type Flatten = { item?: (typeof placed)[number]; point: number; tieStrands: boolean };
     const flattens: Flatten[] = placed.flatMap((item): Flatten[] => {
       if (item.known.length === 0) return [];
-      const fill = item.walkAt ?? reference;
-      // an unread bracket may sit just past the fill; venues refuse a stop at or through a limit entry's price, so an
-      // entry filling at the same price fills first (review B F3: pricing that as beyond would lock same-price ladders)
-      if (item.unreadable) return [{ item, point: fill, tieStrands: false }];
-      const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
-      return [{ item, point: after(nearest, fill) ? nearest : fill, tieStrands: true }];
+      const fills = [...item.places, ...(item.mayHold || item.places.length === 0 ? [reference] : [])];
+      return fills.map((fill): Flatten => {
+        // an unread bracket may sit just past the fill; venues refuse a stop at or through a limit entry's price, so an
+        // entry filling at the same price fills first (review B F3: pricing that as beyond would lock same-price ladders)
+        if (item.unreadable) return { item, point: fill, tieStrands: false };
+        const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
+        return { item, point: after(nearest, fill) ? nearest : fill, tieStrands: true };
+      });
     });
     // A bracket may have replaced every full stop, and a flattened trade keeps no stop: the sized ones alone may then
     // flatten the trade, from the start with every resting entry cancelled, or again from any flat once one bracketed
@@ -1400,23 +1505,21 @@ const walkTrade = (
         sureSize > EPSILON ||
         startSize > EPSILON ||
         attachedAtOnce ||
-        restingEntries.some((leg) => leg.worstFill !== undefined && leg.nativeSize !== 0);
+        placed.some((item) => item.mayHold && !item.candidate);
       const sizedStops = walkItems.filter((item) => item.role === 'stop' && item.remaining > 0);
       const bracketedFills = placed.flatMap((item): WalkEntry[] =>
-        item.known.length > 0 && item.walkAt !== undefined
-          ? [
-              {
-                role: 'entry',
-                candidate: item.candidate,
-                type: OrderType.Limit,
-                price: item.walkAt,
-                fillPrice: item.fillPrice,
-                amount: item.leg.nativeSize,
-                filled: 0,
-                remaining: item.leg.nativeSize,
-                reduceOnly: false,
-              },
-            ]
+        item.known.length > 0
+          ? item.places.map((at) => ({
+              role: 'entry',
+              candidate: item.candidate,
+              type: OrderType.Limit,
+              price: at,
+              fillPrice: item.fillPrice,
+              amount: item.leg.nativeSize,
+              filled: 0,
+              remaining: item.leg.nativeSize,
+              reduceOnly: false,
+            }))
           : [],
       );
       // each flat once: the tie walks repeat most of them, and a flat walked again finds no new point (round 5)
@@ -1424,9 +1527,10 @@ const walkTrade = (
         ...new Set([
           undefined,
           ...venueStops.filter((stop) => stop.remaining === 0),
-          ...[...steps, ...(tieWalks ?? []).flatMap((walk) => walk.steps)].flatMap((step) =>
-            step.order.role === 'stop' && step.sizeAfter <= EPSILON ? [step.order] : [],
-          ),
+          ...worlds
+            .flatMap((world) => [world, ...(world.tieWalks ?? [])])
+            .flatMap(({ steps }) => steps)
+            .flatMap((step) => (step.order.role === 'stop' && step.sizeAfter <= EPSILON ? [step.order] : [])),
         ]),
       ];
       const points = new Set<number>();
@@ -1469,22 +1573,25 @@ const walkTrade = (
     for (const item of placed) {
       const { walkAt, fillPrice, leg } = item;
       let past = false;
-      if (walkAt !== undefined) {
-        if (after(walkAt, farthest)) past = true;
-        else if (item.own !== undefined) past = after(walkAt, fartherOf(side, item.own, venueFar) as number);
+      // beyond if it is wherever it may fill (TEAL-504): held from the start, it fills before any flat
+      for (const at of item.places) {
+        let pastAt: boolean;
+        if (after(at, farthest)) pastAt = true;
+        else if (item.own !== undefined) pastAt = after(at, fartherOf(side, item.own, venueFar) as number);
         else {
           // with no bracket of its own, another entry's bracket may have closed everything before it fills
           const causes = flattens.filter(
-            (flat) => flat.item !== item && (after(walkAt, flat.point) || (walkAt === flat.point && flat.tieStrands)),
+            (flat) => flat.item !== item && (after(at, flat.point) || (at === flat.point && flat.tieStrands)),
           );
-          past = causes.length > 0;
-          if (past && !item.unreadable) {
+          pastAt = causes.length > 0;
+          if (pastAt && !item.unreadable) {
             if (causes.every((flat) => flat.item?.unreadable)) for (const flat of causes) unreadCauses.add(flat.item!);
             else otherCause = true;
           }
         }
-        if (past && item.unreadable) unreadCauses.add(item);
-        else if (past && (item.own !== undefined || after(walkAt, farthest))) otherCause = true;
+        if (pastAt && item.unreadable) unreadCauses.add(item);
+        else if (pastAt && (item.own !== undefined || after(at, farthest))) otherCause = true;
+        past ||= pastAt;
       }
       if (past) {
         if (item.candidate) candidateBeyond = true;
