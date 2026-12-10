@@ -82,8 +82,11 @@ type Read = {
 };
 
 const malformed = () => new Error('Malformed Derive history page (HTTP 200)');
-// Wire amounts are required: null, blank or absent fails the page, as natively.
+// Wire amounts are required and decimal: null, blank, whitespace, hex or a non-number
+// fails the page as natively, where `Number` would read some of them as a value.
+const DECIMAL = /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/;
 const num = (value: DeriveDecimal) => {
+  if (typeof value !== 'number' && !(typeof value === 'string' && DECIMAL.test(value))) throw malformed();
   const n = deriveNumber(value);
   if (n === undefined) throw malformed();
   return n;
