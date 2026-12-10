@@ -154,7 +154,16 @@ before editing:
   with only the entries that carry no stop of their own) finds it beyond and
   the same view of the old stop did not, or where a view of it on its own
   finds it beyond after the edit and the same view of it on its own before
-  did not, unless it was already left beyond. One found
+  did not, unless it was already left beyond. The whole-position view's
+  reading before the edit never counts: it may over-read an entry as beyond
+  (it assumes a bracket replaced the full stops before any bracketed entry
+  filled), and where the venue's stops stand after a flat while brackets go
+  with the position the edit can strand that entry for real (round 3b: long
+  0.02 @ 60,000, whole stops at 59,100 and 58,300, a sized stop for 0.02 at
+  59,200, a buy for 0.02 at 59,300 stopped at 58,400 and a stopless buy for
+  0.01 at 59,050; 59,100 → 59,800 left the venue unbounded and passed). Such
+  edits now refuse, failing closed; the over-refusals this adds (about 1 run
+  in 170 of the stop-edit property) are accepted and tracked in TEAL-491. One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
   that stranded such an entry for real). Otherwise `'snap'` moves the stop to
@@ -163,9 +172,16 @@ before editing:
   touch, before an entry at its price can fill), and `'refuse'`, or a snap
   with no such price, refuses: `beyondLastStop` where it strands an entry,
   `exceedsMaxLoss` where only the loss is over, each with
-  `unknownBracketEntries` naming the entries to cancel first (the fewest
-  whose cancel clears it, checked as a fresh decision would) and the nearest
-  passing price in the message (and `maxLossPrice`). While the trade cannot
+  `unknownBracketEntries` naming the entries whose cancel clears that reason
+  (the fewest, checked as a fresh decision would). The message offers only
+  what the gate then admits (round 3b, in the style of TEAL-482's
+  `restingNeedsStop` advice): "Cancel it first" only where the cancel lets the
+  edit through outright (a stop-limit's far limit can still be past the max
+  loss once the entry is gone), the nearest passing price where there is one,
+  and otherwise a stop moved past the market. `exceedsMaxLoss` also returns
+  that price as `maxLossPrice`; `beyondLastStop` carries it in the message
+  only, with `maxLossPrice` null (CodeRabbit r4869130265). A property follows
+  every refusal's advice and checks the gate admits each action. While the trade cannot
   be modelled it refuses with the data gap; that and a stop the walk cannot
   price name the way out: cancel the side's entries or move the stop past
   the market. The farther and smaller refusals, `overRisked` included, drop
@@ -193,6 +209,9 @@ before editing:
   carries no new limit, so moved ahead of a sized stop it can exit the whole
   position at a far limit. A closer stop-limit edit is checked against the
   max loss even with no entry resting (a data gap still lets it pass there).
+  An entry row or extra entry with a known zero remainder has nothing left to
+  fill and is no entry here; an unreadable one still is (CodeRabbit
+  r4869130326).
 - **A trigger order fills no earlier than its trigger, at its own limit.** A
   working entry whose type is not `Limit` or `Market` is walked from its
   trigger (`price`); a stop-limit's `extra.conditionalOrderPrice` beyond the
@@ -210,7 +229,13 @@ before editing:
   carry no known stop (a resting candidate with a bracket dropped too, an
   at-once one kept); any entry that walk finds beyond the last stop is beyond,
   named in `beyondUnknownEntries` (openings) or `unknownBracketEntries` (stop
-  edits) to cancel, and the committed loss is unbounded.
+  edits) to cancel, and the committed loss is unbounded. So is every entry it
+  holds where that walk is unbounded with nothing beyond: flat with no venue
+  or planned stop, an unread entry may carry no stop (CodeRabbit r4869130293:
+  a buy at 95 stopped at 85 beside a buy at 93 whose bracket cannot be read
+  admitted a stopped buy at 97). An entry whose stop an amend may have
+  removed (`stop: null`) carries no stop of its own here, whatever
+  `knownStops` it showed before (CodeRabbit r4869130308).
 - **A stop-limit whose limit is on the wrong side of its trigger protects
   nothing** (TEAL-485, Luke's review): a long's sell stop triggered at 95 with
   its limit at 96 rests above the market once it fires and never fills as
@@ -287,8 +312,14 @@ before editing:
   fires on a touch, before an entry at its price can fill (TEAL-485, review
   A B1), so a stop or possible bracket at an entry's price does not cover
   it; an entry's own bracket exists only once it has filled. For loss the
-  print may fill the entry first, so the per-order walk is priced in both
-  orders and keeps the worse, and stops at one trigger fire worst exit first
+  print may fill the entry first, at each tied price on its own, so the
+  per-order walk is priced in every mix of the two orders over those prices
+  and keeps the worst (CodeRabbit r4869130321: long 1 @ 100, a whole
+  stop-limit at 96 with its limit at 80, whole stops at 90 and 70 and
+  stopless buys for 1 at 96 and 90 lose 56 entry first at 96 and stop first
+  at 90, where either order everywhere loses 46 or 36). Past six tied prices
+  the mixes are not walked and the trade reads as unbounded (fail closed).
+  Stops at one trigger fire worst exit first
   (round 3, review A B2: a whole stop-limit at 96 with its limit at 88 beside
   a stopless buy at 96 exits both lots at 88, 20.14 rather than 16.18); stop
   first still decides what is stranded. Worst exit first is the worst of
