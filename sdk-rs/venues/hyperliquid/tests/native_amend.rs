@@ -2213,6 +2213,92 @@ fn a_lost_reply_to_an_admitted_entry_modify_warns_about_its_protection() {
     );
 }
 
+/// An admitted entry modify's single write, answered with `answer`.
+fn answer_admitted_entry_modify(answer: &str) -> (Engine<Hyperliquid>, Vec<Action>) {
+    let (mut e, _) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = fire_timers(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let output = fire_timers(&mut e);
+    let request = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+            _ => None,
+        })
+        .expect("kept-children modify");
+    reply(&mut e, &request, 200, &statuses(json!([{ "error": answer }])));
+    let actions = prepared_now(&mut e);
+    (e, actions)
+}
+
+#[test]
+fn an_admitted_entry_modify_refused_after_its_cancel_names_the_cancel_and_the_reason() {
+    let (e, actions) = answer_admitted_entry_modify(
+        "Error placing new order during modify: Order must have minimum value of $10. asset=0",
+    );
+    let error = failed(&actions).unwrap_or_else(|| panic!("{actions:?}"));
+    assert!(
+        error
+            .message
+            .contains("Your BTC-PERP order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("minimum value of $10"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Attached protection could not be confirmed"),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("may still be open"), "{error:?}");
+    assert!(
+        !error.message.contains("Error placing new order"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .venue_message
+            .as_deref()
+            .is_some_and(|text| text.contains("minimum value of $10")),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            rows(&error).as_slice(),
+            [ElementResult::Applied { effect: safe_cex_engine::write_plan::AppliedEffect::Cancel, target_order_id: Some(id), .. }] if id == "9"
+        ),
+        "{error:?}"
+    );
+    assert!(e.store().order("9").is_none());
+    assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+}
+
+#[test]
+fn an_admitted_entry_modify_refused_before_its_cancel_leaves_the_entry_unchanged() {
+    let (e, actions) =
+        answer_admitted_entry_modify("Price must be divisible by tick size. asset=0");
+    let error = failed(&actions).unwrap_or_else(|| panic!("{actions:?}"));
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert!(
+        error
+            .message
+            .starts_with("Your BTC-PERP order was not changed"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("Price must be divisible by tick size"),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("cancelled"), "{error:?}");
+    assert!(
+        matches!(rows(&error).as_slice(), [ElementResult::NotSent { .. }]),
+        "{error:?}"
+    );
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+    assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+}
+
 #[test]
 fn linked_amends_hl_cannot_carry_are_typed_warning_refusals() {
     // (target, price, amount, sizing left): leg, resize, crossing price, partly filled.
