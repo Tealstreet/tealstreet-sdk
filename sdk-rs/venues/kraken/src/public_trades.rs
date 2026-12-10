@@ -1,5 +1,5 @@
 //! Unsigned public history retains one caller root across physical pages.
-use crate::history::{Atom, iso, side, stall_message, timestamp};
+use crate::history::{Atom, iso, response_failure, side, stall_message, timestamp};
 use crate::sign::form;
 use crate::wire::number;
 use crate::{Kraken, Pending, public_context};
@@ -245,9 +245,16 @@ impl Kraken {
             let _ = cx.finish_http_context(&child);
             return;
         }
+        let parsed = serde_json::from_str::<Envelope<'_>>(response.body);
+        // A non-JSON error page (proxy HTML, an empty 5xx) is classed by its status alone.
+        if parsed.is_err() && !(200..300).contains(&response.status) {
+            let message = format!("Kraken history failed: HTTP {}", response.status);
+            let error = response_failure(response.status, "", message);
+            self.public_trades_failed(cx, request, child, error);
+            return;
+        }
         let checked = (|| {
-            let envelope: Envelope<'_> = serde_json::from_str(response.body)
-                .map_err(|error| format!("invalid envelope: {error}"))?;
+            let envelope = parsed.map_err(|error| format!("invalid envelope: {error}"))?;
             if !(200..300).contains(&response.status)
                 || !envelope.error.is_empty()
                 || !(envelope.result.is_empty() || envelope.result == "success")

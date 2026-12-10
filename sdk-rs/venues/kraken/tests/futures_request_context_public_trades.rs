@@ -952,3 +952,25 @@ fn invalid_host_receipt_is_refused_before_dispatch() {
     );
     assert!(e.drain_actions().next().is_none());
 }
+#[test]
+fn native_non_json_error_pages_classify_by_status() {
+    let html = "<html><head><title>502 Bad Gateway</title></head><body>cloudflare</body></html>";
+    for (status, body, kind) in [
+        (502, html, Some(ErrorKind::VenueUnavailable)),
+        (504, "", Some(ErrorKind::VenueUnavailable)),
+        (429, html, Some(ErrorKind::RateLimited)),
+        (200, html, Some(ErrorKind::Internal)),
+    ] {
+        let (mut e, _) = boot();
+        let a = fetch(&mut e, NOW, 60_000);
+        let r = native_packet(&mut e, a, NOW);
+        response(&mut e, NOW + 1., &r, status, body);
+        let a = e.drain_actions().collect::<Vec<_>>();
+        let error = terminal(&a).unwrap_err();
+        assert_eq!(error.kind, kind, "{status}: {error:?}");
+        no_next(&a);
+        if status != 200 {
+            assert_eq!(error.message, format!("Kraken history failed: HTTP {status}"));
+        }
+    }
+}

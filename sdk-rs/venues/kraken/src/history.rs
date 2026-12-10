@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap};
 
 // Futures error vocabulary: docs.kraken.com/api/docs/futures-api/trading/get-history.
-fn response_failure(status: u16, code: &str, message: String) -> VenueError {
+pub(crate) fn response_failure(status: u16, code: &str, message: String) -> VenueError {
     let code = code.split(':').next().unwrap_or(code).trim();
     let (kind, cause) = match (status, code) {
         (500..=599, _) => (ErrorKind::VenueUnavailable, ErrorCause::HistoryVenueError),
@@ -1220,6 +1220,13 @@ impl Kraken {
                 self.history_finish(cx, request, Err(error));
                 return;
             }
+            // A non-JSON error page (proxy HTML, an empty 5xx) is classed by its status alone.
+            Err(_) if !(200..300).contains(&response.status) => {
+                let message = format!("Kraken history failed: HTTP {}", response.status);
+                let error = response_failure(response.status, "", message);
+                self.history_finish(cx, request, Err(error));
+                return;
+            }
             Err(error) => {
                 self.history_failed(cx, request, &format!("invalid envelope: {error}"));
                 return;
@@ -1387,6 +1394,7 @@ impl Kraken {
             && let Some(cause) = match failure.kind {
                 Some(ErrorKind::Network) => Some(ErrorCause::HistoryNetwork),
                 Some(ErrorKind::Timeout) => Some(ErrorCause::HistoryTimeout),
+                Some(ErrorKind::Internal) => Some(ErrorCause::HistoryDecode),
                 _ => None,
             }
         {

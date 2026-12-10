@@ -1628,3 +1628,30 @@ fn hosted_budget_history_refusal_keeps_typed_not_sent() {
             .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
     );
 }
+
+#[test]
+fn non_json_error_pages_classify_by_status_and_only_a_2xx_stays_a_decode_failure() {
+    let html = "<html><head><title>502 Bad Gateway</title></head><body>cloudflare request-echo-canary</body></html>";
+    for (status, body, kind, cause) in [
+        (502, html, "venueUnavailable", "HISTORY_VENUE_ERROR"),
+        (504, "", "venueUnavailable", "HISTORY_VENUE_ERROR"),
+        (429, html, "rateLimited", "HISTORY_RATE_LIMITED"),
+        (200, html, "internal", "HISTORY_DECODE"),
+    ] {
+        let (mut e, _) = ready();
+        let request = query(&mut e, orders());
+        reply(&mut e, &request, status, body);
+        let actions = owned_actions(&mut e, 91);
+        assert_eq!(actions.len(), 1, "{status}: {actions:?}");
+        let Action::Notice(Notice::CommandFailed { error, .. }) = &actions[0] else {
+            panic!("{status}: expected a failure: {actions:?}");
+        };
+        let detail = serde_json::to_value(error).unwrap();
+        assert_eq!(detail["kind"], kind, "{status}: {detail}");
+        assert_eq!(detail["causeCode"], cause, "{status}: {detail}");
+        assert!(error.venue_code.is_none(), "{status}: {detail}");
+        if status != 200 {
+            assert_eq!(detail["message"], format!("Kraken history failed: HTTP {status}"));
+        }
+    }
+}
