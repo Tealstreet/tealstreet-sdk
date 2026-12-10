@@ -274,8 +274,7 @@ export class DeriveExchange extends BaseExchange {
   placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
   cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
   cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
-  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) =>
-    this.trading.updateOrder(opts);
+  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) => this.trading.updateOrder(opts);
   fetchHistoricalFills = (opts: ExecutionsOptions) => this.history.fetchHistoricalFills(opts);
   fetchHistoricalOrders = (opts?: OrderHistoryOptions) => this.history.fetchHistoricalOrders(opts);
   fetchIncomeHistory = (opts?: IncomeHistoryOptions) => this.history.fetchIncomeHistory(opts);
