@@ -106,7 +106,9 @@ impl Original {
                     == order.trigger_type.and_then(|s| working_type(s).ok()))
     }
     pub(super) fn params(&self) -> Option<Params> {
-        if !self.quantity.is_finite() || self.quantity <= 0.0 {
+        // closePosition carries no quantity; every other order needs a positive one.
+        let full = self.close_position && self.quantity == 0.0;
+        if !full && (!self.quantity.is_finite() || self.quantity <= 0.0) {
             return None;
         }
         let mut p = Params::new()
@@ -114,7 +116,7 @@ impl Original {
             .str("type", &self.native_kind)
             .str("side", &self.side)
             .str("positionSide", &self.position_side)
-            .num("quantity", self.quantity)
+            .opt_num("quantity", (!full).then_some(self.quantity))
             .opt_num("price", self.price)
             .opt_num("stopPrice", self.stop_price)
             .opt_str("workingType", self.working_type.as_deref())

@@ -2320,11 +2320,15 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
     {
         return None;
     }
-    let quantity = native.quantity.filter(|q| q.is_finite() && *q > 0.0)?;
     let stop = matches!(
         native.kind.as_ref(),
         "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
     );
+    // A full-position stop reads quantity 0 and closes whatever the position holds (F51).
+    let full = stop && native.close_position == Some(true);
+    let quantity = native
+        .quantity
+        .filter(|q| q.is_finite() && (*q > 0.0 || (full && *q == 0.0)))?;
     if !stop && !(native.kind == "LIMIT" && native.reduce_only == Some(true)) {
         return None;
     }
