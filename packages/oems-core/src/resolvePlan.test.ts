@@ -5,7 +5,7 @@ import type { OemsIntent, OemsPlan } from './intent.types';
 
 import type { OemsOverride } from './resolvePlan';
 
-import { resolveOemsPlan } from './resolvePlan';
+import { OEMS_OPTION_REFUSAL, resolveOemsPlan } from './resolvePlan';
 
 const NOW = 1_700_000_000_000;
 
@@ -917,4 +917,170 @@ describe('unknown native position quantity', () => {
       expect(result.rejections[0].reason).toMatch(/unknown/i);
     },
   );
+});
+
+describe('options (TEAL-426)', () => {
+  const CALL = 'BTC-27DEC26-100000-C';
+  const base = context();
+  /** The fixture book plus a long call, an order on it and its market, all flagged. */
+  const withOption = (flags: { market?: boolean; position?: boolean; order?: boolean } = {}): Partial<OemsContext> => {
+    const { market = true, position = true, order = true } = flags;
+    return {
+      positions: [
+        ...base.positions,
+        {
+          account: 'binance-main',
+          symbol: CALL,
+          side: 'long',
+          contracts: 2,
+          nativeContracts: 2,
+          entryPrice: 500,
+          markPrice: 600,
+          notional: 1_200,
+          unrealizedPnl: 200,
+          liquidationPrice: null,
+          leverage: 1,
+          positionMode: 'one-way',
+          ...(position ? { isOption: true } : {}),
+        },
+      ],
+      orders: [
+        ...base.orders,
+        {
+          account: 'binance-main',
+          id: 'call-order',
+          symbol: CALL,
+          side: 'sell',
+          type: 'limit',
+          amount: 1,
+          filled: 0,
+          remaining: 1,
+          nativeRemaining: 1,
+          price: 900,
+          reduceOnly: true,
+          ...(order ? { isOption: true } : {}),
+        },
+      ],
+      markets: [
+        ...base.markets,
+        {
+          symbol: CALL,
+          account: 'binance-main',
+          lastPrice: 600,
+          amountStep: 0.01,
+          priceStep: 5,
+          minAmount: 0.01,
+          maxAmount: 1_000,
+          maxLeverage: 1,
+          contractSize: 1,
+          isInverse: false,
+          isSpot: false,
+          ...(market ? { isOption: true } : {}),
+        },
+      ],
+    };
+  };
+  const SKIP = `Option positions are left out of bulk requests: ${CALL} long on binance-main.`;
+
+  it.each([
+    ['reduce_positions', { kind: 'reduce_positions', scope: {}, percent: 30 }],
+    ['close_positions', { kind: 'close_positions', scope: {} }],
+  ] as const)('a bulk %s skips the option in one row and resolves the rest as before', (_, step) => {
+    const result = resolve(plan(step as OemsIntent), withOption());
+    expect(result.commands).toEqual(resolve(plan(step as OemsIntent)).commands);
+    expect(result.rejections).toEqual([{ step: 0, kind: step.kind, reason: SKIP }]);
+  });
+
+  it('a bulk scope narrowed by account still counts as bulk', () => {
+    const result = resolve(plan({ kind: 'close_positions', scope: { accounts: ['binance-main'] } }), withOption());
+    expect(result.commands.map((command) => command.args[0])).toEqual([
+      { id: 'btc-long', symbol: 'BTCUSDT', side: 'long', amount: 1 },
+    ]);
+    expect(result.rejections.map((rejection) => rejection.reason)).toEqual([SKIP]);
+  });
+
+  it('naming an option position refuses it and still resolves the perp named beside it', () => {
+    const result = resolve(plan({ kind: 'close_positions', scope: { symbols: [CALL, 'BTCUSDT'] } }), withOption());
+    expect(result.commands.map((command) => command.args[0])).toEqual([
+      { id: 'btc-long', symbol: 'BTCUSDT', side: 'long', amount: 1 },
+    ]);
+    expect(result.rejections).toEqual([{ step: 0, kind: 'close_positions', reason: OEMS_OPTION_REFUSAL }]);
+    const reduce = resolve(plan({ kind: 'reduce_positions', scope: { symbols: [CALL] }, percent: 50 }), withOption());
+    expect(reduce.commands).toEqual([]);
+    expect(reduce.rejections.map((rejection) => rejection.reason)).toEqual([OEMS_OPTION_REFUSAL]);
+  });
+
+  it.each([
+    [
+      'place_order',
+      {
+        kind: 'place_order',
+        account: 'binance-main',
+        symbol: CALL,
+        side: 'buy',
+        orderType: 'limit',
+        amount: 1,
+        price: 500,
+      },
+    ],
+    [
+      'place_stop_loss',
+      { kind: 'place_stop_loss', account: 'binance-main', symbol: CALL, side: 'sell', amount: 1, price: 400 },
+    ],
+    ['set_leverage', { kind: 'set_leverage', account: 'binance-main', symbol: CALL, leverage: 2 }],
+    ['amend_order', { kind: 'amend_order', account: 'binance-main', orderId: 'call-order', price: 950 }],
+  ] as const)('%s on an option is refused with the one reason', (_, step) => {
+    const result = resolve(plan(step as OemsIntent), withOption());
+    expect(result.commands).toEqual([]);
+    expect(result.rejections).toEqual([{ step: 0, kind: step.kind, reason: OEMS_OPTION_REFUSAL }]);
+  });
+
+  it.each([
+    ['the market ref', { market: true, position: false, order: false }],
+    ['a position ref', { market: false, position: true, order: false }],
+    ['an order ref', { market: false, position: false, order: true }],
+  ])('any ref on the account and symbol marks it an option: %s', (_, flags) => {
+    const result = resolve(
+      plan({ kind: 'place_order', account: 'binance-main', symbol: CALL, side: 'buy', orderType: 'market', amount: 1 }),
+      withOption(flags),
+    );
+    expect(result.commands).toEqual([]);
+    expect(result.rejections.map((rejection) => rejection.reason)).toEqual([OEMS_OPTION_REFUSAL]);
+  });
+
+  it('a bulk cancel leaves option orders out and reports them', () => {
+    const result = resolve(plan({ kind: 'cancel_orders', scope: {} }), withOption());
+    expect(result.commands).toEqual(resolve(plan({ kind: 'cancel_orders', scope: {} })).commands);
+    expect(result.rejections).toEqual([{ step: 0, kind: 'cancel_orders', reason: OEMS_OPTION_REFUSAL }]);
+  });
+
+  it('cancelling an option order by symbol cancels nothing and says why', () => {
+    const result = resolve(plan({ kind: 'cancel_orders', scope: { symbols: [CALL] } }), withOption());
+    expect(result.commands).toEqual([]);
+    expect(result.rejections.map((rejection) => rejection.reason)).toEqual([OEMS_OPTION_REFUSAL]);
+  });
+
+  it('a book flagged isOption: false everywhere resolves exactly as one with no flag', () => {
+    const flaggedFalse: Partial<OemsContext> = {
+      positions: base.positions.map((position) => ({ ...position, isOption: false })),
+      orders: base.orders.map((order) => ({ ...order, isOption: false })),
+      markets: base.markets.map((market) => ({ ...market, isOption: false })),
+    };
+    const steps: OemsIntent[] = [
+      { kind: 'reduce_positions', scope: {}, percent: 30 },
+      { kind: 'close_positions', scope: { symbols: ['BTCUSDT'] } },
+      { kind: 'cancel_orders', scope: {} },
+      {
+        kind: 'place_order',
+        account: 'binance-main',
+        symbol: 'BTCUSDT',
+        side: 'buy',
+        orderType: 'limit',
+        amount: 0.1,
+        price: 61_000,
+      },
+      { kind: 'set_leverage', account: 'binance-main', symbol: 'BTCUSDT', leverage: 3 },
+    ];
+    expect(resolve(plan(...steps), flaggedFalse)).toEqual(resolve(plan(...steps)));
+  });
 });
