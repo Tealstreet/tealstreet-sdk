@@ -4219,6 +4219,7 @@ dependencies = [
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venue-coinbase",
+ "safe-cex-venue-derive",
  "safe-cex-venues",
  "serde",
  "serde_json",
