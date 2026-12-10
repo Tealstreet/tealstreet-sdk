@@ -1343,5 +1343,29 @@ fn a_stop_entry_needs_no_closing_position_to_be_amended() {
         assert_eq!(wire["b"], true, "flat={flat}");
         assert_eq!(wire["r"], false, "flat={flat}");
         assert_eq!(wire["t"]["trigger"]["triggerPx"], "125", "flat={flat}");
+        // A refused replacement loses an entry, not protection.
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order has invalid price."}]}}}"#,
+        );
+        let a = prepared_now(&mut e);
+        let a = advance_packet_timers(&mut e, a, 2668.);
+        let error = a
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("flat={flat}: {a:?}"));
+        assert_eq!(error.protection, None, "flat={flat}: {error:?}");
+        assert!(
+            error
+                .message
+                .contains("order was cancelled and its replacement was declined"),
+            "flat={flat}: {}",
+            error.message
+        );
     }
 }

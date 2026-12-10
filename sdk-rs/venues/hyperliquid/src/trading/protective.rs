@@ -559,6 +559,11 @@ impl Hyperliquid {
         if !job.effective || !definitive || job.amend_filled {
             return Some(error);
         }
+        // A stop entry protects no position: its loss reads as any replaced order's.
+        if !p.before.reduce_only && !closes_position(cx.store, &p.before) {
+            job.replacing_order = job.replacing_stop.take().map(|(symbol, ..)| symbol);
+            return Some(error);
+        }
         if restore_obsolete(cx.store, p) {
             job.stop_note = Some("Original protection was not restored because the position closed or newer protection superseded it".into());
             job.replacing_stop = None;
@@ -606,13 +611,16 @@ pub(super) fn apply_read_mark(cx: &mut Cx<'_, Pending>, symbol: &str, mark: f64,
 /// A reduce-only trigger needs the position it closes; a stop entry opens or adds
 /// to one and needs none (TEALSTREET-NEXT-DZG variant).
 fn has_position(store: &Store, order: &Order) -> bool {
-    !order.reduce_only
-        || store.positions().iter().any(|p| {
-            p.symbol == order.symbol
-                && p.contracts > 0.
-                && ((p.side == PositionSide::Long && order.side == OrderSide::Sell)
-                    || (p.side == PositionSide::Short && order.side == OrderSide::Buy))
-        })
+    !order.reduce_only || closes_position(store, order)
+}
+
+fn closes_position(store: &Store, order: &Order) -> bool {
+    store.positions().iter().any(|p| {
+        p.symbol == order.symbol
+            && p.contracts > 0.
+            && ((p.side == PositionSide::Long && order.side == OrderSide::Sell)
+                || (p.side == PositionSide::Short && order.side == OrderSide::Buy))
+    })
 }
 
 fn restore_obsolete(store: &Store, p: &Amend) -> bool {
