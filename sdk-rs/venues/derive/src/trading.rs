@@ -78,7 +78,8 @@ enum Effect {
     /// The open order a replace cancels.
     Amend(String),
     Cancel(String),
-    CancelSymbol,
+    /// The symbol whose untriggered stops are cancelled after `cancel_by_instrument`.
+    CancelSymbol(String),
 }
 
 pub struct Request {
@@ -155,27 +156,12 @@ impl Derive {
                     .store
                     .market(&symbol)
                     .map(|market| {
-                        // cancel_by_instrument leaves untriggered stops; each is cancelled too,
-                        // since one left behind can still fire.
-                        let mut steps = VecDeque::from([Step {
+                        VecDeque::from([Step {
                             call: Call::CancelInstrument {
                                 instrument_name: market.id.clone(),
                             },
-                            effect: Effect::CancelSymbol,
-                        }]);
-                        steps.extend(
-                            cx.store
-                                .orders()
-                                .iter()
-                                .filter(|o| o.symbol == symbol && is_trigger(o.kind))
-                                .map(|o| Step {
-                                    call: Call::CancelTrigger {
-                                        order_id: o.id.clone(),
-                                    },
-                                    effect: Effect::Cancel(o.id.clone()),
-                                }),
-                        );
-                        steps
+                            effect: Effect::CancelSymbol(symbol.clone()),
+                        }])
                     })
                     .ok_or_else(|| "Unknown Derive market".to_owned());
                 (command, step)
@@ -923,7 +909,25 @@ impl Derive {
                 cx.store.remove_orders(&[id.as_str()]);
                 vec![]
             }
-            Effect::CancelSymbol => vec![],
+            Effect::CancelSymbol(_) => vec![],
+        };
+        // cancel_by_instrument leaves untriggered stops, and one left behind can still fire.
+        // They are read now, not when the command arrived, so a stop placed by a job queued
+        // ahead of this one is cancelled too.
+        let stops: Vec<Step> = match &request.effect {
+            Effect::CancelSymbol(symbol) => cx
+                .store
+                .orders()
+                .iter()
+                .filter(|o| &o.symbol == symbol && is_trigger(o.kind))
+                .map(|o| Step {
+                    call: Call::CancelTrigger {
+                        order_id: o.id.clone(),
+                    },
+                    effect: Effect::Cancel(o.id.clone()),
+                })
+                .collect(),
+            _ => vec![],
         };
         if cx
             .http_write_fact(
@@ -943,6 +947,7 @@ impl Derive {
         };
         job.effective = true;
         job.ids.extend(order_ids);
+        job.steps.extend(stops);
         if let Some(error) = partial {
             self.finish_trade(cx, Err(error));
             return;

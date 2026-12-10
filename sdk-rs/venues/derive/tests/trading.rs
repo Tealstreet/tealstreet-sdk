@@ -397,7 +397,11 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     });
     let error = h.failed(16).unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-    assert!(error.message.contains("market precision"), "{}", error.message);
+    assert!(
+        error.message.contains("market precision"),
+        "{}",
+        error.message
+    );
 
     // A reply with neither a new order nor an error is Unknown and keeps the old row.
     h.command(Command::AmendOrder {
@@ -412,7 +416,10 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
         200,
         r#"{"result":{"cancelled_order":null,"order":null,"trades":null,"create_order_error":null}}"#,
     );
-    assert_eq!(h.failed(17).unwrap().outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        h.failed(17).unwrap().outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
     assert!(h.e.store().order("o-9").is_some());
 
     // A replace that cancels the old order but refuses the new one is not "nothing happened".
@@ -523,4 +530,48 @@ fn stop_loss_is_a_mark_trigger_with_a_band_scaled_limit() {
         }))],
     });
     assert_eq!(h.failed(22).unwrap().outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn cancel_by_symbol_reaches_a_stop_placed_ahead_of_it_in_the_queue() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 30,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true
+        }))],
+    });
+    let place = h.take("/private/order");
+    // Queued while the stop's placement is still in flight, so the store has no row for it yet.
+    h.command(Command::CancelSymbolOrders {
+        command: 31,
+        symbol: "ETHUSDC".into(),
+    });
+    assert!(h.e.store().order("s-1").is_none());
+    h.answer(
+        &place,
+        200,
+        &format!(r#"{{"result":{{"order":{STOP},"trades":[]}}}}"#),
+    );
+    assert_eq!(h.done(30), Some(r#"["s-1"]"#));
+    let request = h.take("/private/cancel_by_instrument");
+    h.answer(&request, 200, r#"{"result":0}"#);
+    let request = h.take("/private/cancel_trigger_order");
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"order_id":"s-1","subaccount_id":9}"#)
+    );
+    h.answer(
+        &request,
+        200,
+        &format!(
+            r#"{{"result":{}}}"#,
+            STOP.replace(
+                r#""order_status":"untriggered""#,
+                r#""order_status":"cancelled""#
+            )
+        ),
+    );
+    assert_eq!(h.done(31), Some("[]"));
+    assert!(h.e.store().order("s-1").is_none());
 }
