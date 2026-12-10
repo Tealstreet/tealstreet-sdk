@@ -6934,6 +6934,49 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 
+  describe("an entry with no stop of its own never relies on another entry's stop: that entry may be cancelled", () => {
+    for (const { side, at, entrySide } of sides) {
+      // long 1 @ 100 stopped at 97, a sized stop for 0.5 at 94; a buy for 0.5 at 96 carries its stop at 85, a buy for
+      // 0.5 at 93 has none: the 96 entry's stop closes the 93 lot only while the 96 entry rests
+      const book = (full = at(97)) =>
+        enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, full, 0, { id: 'stop' }),
+            stopOrder(side, at(94), 0.5, { id: 'sized' }),
+            limitEntry(side, at(96), 0.5, { id: 'bracketed', stopLoss: at(85) }),
+            limitEntry(side, at(93), 0.5, { id: 'bare' }),
+          ],
+          farthestBrackets: record(side, at(85)),
+        });
+      const bare = { orderId: 'bare', side: entrySide, price: at(93), nativeSize: 0.5 };
+
+      it(`${side}: the walk and the gate read it beyond the last stop, naming it`, () => {
+        expect(readEnforcedRiskBudget(book(), side)).toMatchObject({
+          entriesBeyondLastStop: 1,
+          committedLoss: Infinity,
+        });
+        expect(decide(book(), side === LONG ? marketBuy(100, 0.1) : marketSell(100, 0.1))).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          unknownBracketEntries: [bare],
+        });
+        // with the stop beyond it, it is covered whatever is cancelled
+        expect(readEnforcedRiskBudget(book(at(90)), side)?.entriesBeyondLastStop).toBe(0);
+      });
+
+      it(`${side}: a stop moved closer past it refuses, naming it`, () => {
+        expect(editStop(book(at(90)), side, 'stop', at(97), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          unknownBracketEntries: [bare],
+        });
+      });
+    }
+  });
+
   describe('a stop-limit whose limit is on the wrong side of its trigger protects nothing', () => {
     for (const { side, at } of sides) {
       const book = (orders: Order[]) =>
