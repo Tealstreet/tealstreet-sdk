@@ -1651,7 +1651,10 @@ fn non_json_error_pages_classify_by_status_and_only_a_2xx_stays_a_decode_failure
         assert_eq!(detail["causeCode"], cause, "{status}: {detail}");
         assert!(error.venue_code.is_none(), "{status}: {detail}");
         if status != 200 {
-            assert_eq!(detail["message"], format!("Kraken history failed: HTTP {status}"));
+            assert_eq!(
+                detail["message"],
+                format!("Kraken history failed: HTTP {status}")
+            );
         }
     }
 }

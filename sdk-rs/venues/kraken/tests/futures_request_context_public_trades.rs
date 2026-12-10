@@ -970,7 +970,10 @@ fn native_non_json_error_pages_classify_by_status() {
         assert_eq!(error.kind, kind, "{status}: {error:?}");
         no_next(&a);
         if status != 200 {
-            assert_eq!(error.message, format!("Kraken history failed: HTTP {status}"));
+            assert_eq!(
+                error.message,
+                format!("Kraken history failed: HTTP {status}")
+            );
         }
     }
 }
