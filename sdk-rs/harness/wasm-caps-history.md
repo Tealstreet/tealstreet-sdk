@@ -4874,3 +4874,15 @@ TEAL-424's option tickers.
 
 Merging master later brought #4160's combined cap of 19494912 B, above this raise; the merge
 keeps the higher cap.
+
+## 2026-12-10 — #4173 raises the combined cap at 377d6a87
+
+At #4173 head `377d6a87` (a plain merge of master `70806e12`), Rust SDK run 48510355588
+measures combined over master's cap; every family passes. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+Cause: TEAL-425 option listing refresh (engine `option_listing`, Bybit option-only walk) on top
+of master's combined module. This supersedes the two earlier #4173 combined notes above.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19599786 (job 149027605243) | 19595264 | 19610624 |
