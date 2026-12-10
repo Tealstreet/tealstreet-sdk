@@ -388,6 +388,33 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     assert!(h.e.store().order("o-7").is_none());
     assert_eq!(h.e.store().order("o-9").unwrap().price, 2910.);
 
+    // An off-step size is refused before anything is signed, as placement refuses it.
+    h.command(Command::AmendOrder {
+        command: 16,
+        id: "o-9".into(),
+        price: None,
+        amount: Some(0.5006),
+    });
+    let error = h.failed(16).unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.message.contains("market precision"), "{}", error.message);
+
+    // A reply with neither a new order nor an error is Unknown and keeps the old row.
+    h.command(Command::AmendOrder {
+        command: 17,
+        id: "o-9".into(),
+        price: Some(2915.),
+        amount: None,
+    });
+    let request = h.take("/private/replace");
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"cancelled_order":null,"order":null,"trades":null,"create_order_error":null}}"#,
+    );
+    assert_eq!(h.failed(17).unwrap().outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(h.e.store().order("o-9").is_some());
+
     // A replace that cancels the old order but refuses the new one is not "nothing happened".
     h.command(Command::AmendOrder {
         command: 15,

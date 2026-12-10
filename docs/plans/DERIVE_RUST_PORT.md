@@ -201,7 +201,8 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - A `result` at HTTP 200 is accepted. An order reply's `order_id` completes the
     command, and the row updates the store.
   - A JSON-RPC error envelope below HTTP 500 is Rejected, except -32603
-    (internal error).
+    (internal error) and 9000/9001 (order and engine confirmation timeouts, which
+    Derive documents as "accepted; query order state before resubmitting").
   - Anything else is Unknown and is never resent.
   - Every write is followed by a subaccount snapshot.
 - **Cancel.** `private/cancel {order_id, subaccount_id, instrument_name}` and

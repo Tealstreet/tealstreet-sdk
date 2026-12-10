@@ -22,9 +22,8 @@ enum CommandIn {
         query: crate::model::OptionChainQuery,
     },
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries {
+    FetchOptionChains {
         command: u32,
-        underlying: String,
     },
     #[cfg(feature = "command-options")]
     FetchAccountGreeks {
@@ -226,7 +225,7 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchOptionChain,
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries,
+    FetchOptionChains,
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
@@ -294,10 +293,9 @@ struct FetchOptionChainIn {
 
 #[cfg(feature = "command-options")]
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::FetchOptionExpiries with 2 elements")]
-struct FetchOptionExpiriesIn {
+#[serde(expecting = "struct variant CommandIn::FetchOptionChains with 1 element")]
+struct FetchOptionChainsIn {
     command: u32,
-    underlying: String,
 }
 
 #[cfg(feature = "command-options")]
@@ -672,15 +670,9 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::FetchOptionChain { command, query }
         }
         #[cfg(feature = "command-options")]
-        Op::FetchOptionExpiries => {
-            let FetchOptionExpiriesIn {
-                command,
-                underlying,
-            } = payload(json)?;
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            }
+        Op::FetchOptionChains => {
+            let FetchOptionChainsIn { command } = payload(json)?;
+            CommandIn::FetchOptionChains { command }
         }
         #[cfg(feature = "command-options")]
         Op::FetchAccountGreeks => {
@@ -1010,13 +1002,7 @@ impl From<CommandIn> for Command {
                 Self::FetchOptionChain { command, query }
             }
             #[cfg(feature = "command-options")]
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            } => Self::FetchOptionExpiries {
-                command,
-                underlying,
-            },
+            CommandIn::FetchOptionChains { command } => Self::FetchOptionChains { command },
             #[cfg(feature = "command-options")]
             CommandIn::FetchAccountGreeks { command } => Self::FetchAccountGreeks { command },
             CommandIn::FindOrderByClientOrderId {
@@ -1887,7 +1873,7 @@ mod tests {
     fn option_json_queries_are_absent_from_unrelated_venue_parsers() {
         for json in [
             r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC"}}"#,
-            r#"{"op":"fetchOptionExpiries","command":2,"underlying":"BTC"}"#,
+            r#"{"op":"fetchOptionChains","command":2}"#,
             r#"{"op":"fetchAccountGreeks","command":3}"#,
         ] {
             assert!(
@@ -1900,17 +1886,18 @@ mod tests {
     #[test]
     #[cfg(feature = "command-options")]
     fn option_json_queries_preserve_ids_and_all_native_filters_when_enabled() {
-        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
+        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
             Command::FetchOptionChain { command: 1, query: crate::model::OptionChainQuery {
-                underlying: "BTC".into(), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
+                underlying: "BTC".into(), chain: Some("BTCUSDT".into()), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
             }});
         assert_eq!(
+            decode_command(r#"{"op":"fetchOptionChains","command":2}"#).unwrap(),
+            Command::FetchOptionChains { command: 2 }
+        );
+        // The retired read is refused at the boundary rather than routed anywhere.
+        assert!(
             decode_command(r#"{"op":"fetchOptionExpiries","command":2,"underlying":"ETH"}"#)
-                .unwrap(),
-            Command::FetchOptionExpiries {
-                command: 2,
-                underlying: "ETH".into()
-            }
+                .is_err()
         );
         assert_eq!(
             decode_command(r#"{"op":"fetchAccountGreeks","command":3}"#).unwrap(),

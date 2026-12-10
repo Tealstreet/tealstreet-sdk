@@ -77,6 +77,9 @@ fn main() {
         ]
         .into_iter()
         .map(|(market, kind, expiry, strike)| DerivativeProduct {
+            chain: (kind != ProductKind::Future).then(|| "BTCUSDT".into()),
+            index: (kind != ProductKind::Future).then(|| "BTCUSDT".into()),
+            settlement_price: (kind == ProductKind::Call).then_some(0.),
             market,
             kind,
             underlying: "BTC".into(),
