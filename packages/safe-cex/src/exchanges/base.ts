@@ -323,7 +323,7 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 /**
  * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
  * position (TEAL-486). Unknown is false: no record yet, an older engine, or an unverified venue.
- * It describes derivative markets; for spot symbols on mixed engines read each order's `reduceOnly`.
+ * It describes derivative markets; for spot symbols on `hyperliquid` read each order's `reduceOnly`.
  */
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;

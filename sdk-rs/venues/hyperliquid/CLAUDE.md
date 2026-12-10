@@ -40,3 +40,6 @@ reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites o
 of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
+
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.

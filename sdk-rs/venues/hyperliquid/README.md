@@ -10,6 +10,9 @@ Stop-after-UNKNOWN is a recorded parity exception (Sean/daxx, 2026-11-08;
 doc #3355). A genuine Unknown halts further physical writes for that action,
 including replacement after an uncertain cancellation. The engine duplicate-write
 fence remains authoritative. Unknown never triggers a retry or protective put-back.
+
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
