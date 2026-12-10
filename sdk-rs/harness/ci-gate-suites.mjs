@@ -55,8 +55,7 @@ const suiteCases = (suite) => {
   const cases = [suite === 'binanceoptions'
     ? { venue: suite, tape: 'sdk-rs/harness/tapes/binanceoptions.jsonl', books: '' }
     : publicCase(suite, primaryBooks[suite], suite === 'binancepm' ? 'binance' : suite)];
-  // Derive is public-only until its private account read lands (TEAL-229).
-  if (!['okx', 'orderly', 'coinbase', 'derive'].includes(suite)) cases.push(privateCase(suite));
+  if (!['okx', 'orderly', 'coinbase'].includes(suite)) cases.push(privateCase(suite));
   if (suite === 'binance') {
     // Lever 9 partitions the eleven-case Binance registry from c6b31e45c5ee.
     // The four product rows retain its variants on isolated runners.

@@ -23,7 +23,7 @@ const formatRoundedNumber = (val: number | string, precision: number): string =>
   });
 };
 
-const isFullStop = (order: Order): boolean =>
+const isFullStop = (order: LossWalkOrder): boolean =>
   order.type !== OrderType.Limit && (order.amount === 0 || order.filled + order.remaining === 0);
 
 export const formatPnl = (pnl: number, precision = 2, prefix?: string): string => {
@@ -69,6 +69,59 @@ export const filterAndSortOrdersInLossDirection = (
         (positionSide === PositionSide.Long ? order.price < entryPrice : order.price > entryPrice),
     )
     .sort((a, b) => (positionSide === PositionSide.Short ? a.price - b.price : b.price - a.price));
+};
+
+/** The fields of an order the loss walk reads; sizes come from `sizeOf`. */
+export type LossWalkOrder = Pick<Order, 'type' | 'price' | 'amount' | 'filled' | 'remaining' | 'reduceOnly'>;
+
+export type LossWalkStep<T extends LossWalkOrder> = {
+  order: T;
+  /** A limit adds size; a full or trailing stop closes the rest and ends the walk; any other trigger closes a slice. */
+  kind: 'entry' | 'partialStop' | 'fullStop';
+  /** Size-weighted average entry when price reaches this order. */
+  entryBefore: number;
+  sizeBefore: number;
+  /** Size closed at this order's price; 0 for an entry. */
+  realized: number;
+  sizeAfter: number;
+};
+
+/**
+ * The loss-direction walk: orders taken in the order price reaches them (callers sort,
+ * e.g. `filterAndSortOrdersInLossDirection`). Structure only, no pricing, so the chart's
+ * order risk and the enforced-risk gate share one walk and price its slices their own way.
+ * `sizeOf` defaults to `remaining`; the gate passes native sizes.
+ */
+export const walkLossDirection = <T extends LossWalkOrder>(
+  start: { size: number; entryPrice: number },
+  ordersInLossDirection: readonly T[],
+  sizeOf: (order: T) => number = (order) => order.remaining,
+): LossWalkStep<T>[] => {
+  const steps: LossWalkStep<T>[] = [];
+  let size = start.size;
+  let entry = start.entryPrice;
+  for (const order of ordersInLossDirection) {
+    const orderSize = sizeOf(order);
+    if (isFullStop(order) || order.type === OrderType.TrailingStopLoss) {
+      steps.push({ order, kind: 'fullStop', entryBefore: entry, sizeBefore: size, realized: size, sizeAfter: 0 });
+      break;
+    }
+    if (order.type === OrderType.Limit) {
+      const sizeAfter = size + orderSize;
+      steps.push({ order, kind: 'entry', entryBefore: entry, sizeBefore: size, realized: 0, sizeAfter });
+      entry = (orderSize * order.price + size * entry) / (size + orderSize);
+      size = sizeAfter;
+      if (size < 0) break;
+      continue;
+    }
+    // a non-reduce-only trigger can flip the position, so it takes its whole size
+    const realized = Math.min(size, orderSize);
+    const sizeAfter = size - (order.reduceOnly ? realized : orderSize);
+    steps.push({ order, kind: 'partialStop', entryBefore: entry, sizeBefore: size, realized, sizeAfter });
+    size = sizeAfter;
+    if (size <= 0) break;
+  }
+  return steps;
 };
 
 export type OrdersRiskMaps = {
@@ -320,27 +373,19 @@ const processOrdersRiskForPositions = (
     }
 
     // Process orders in loss direction
-    currentPositionSize = Math.abs(position.contracts);
     totalRealizedPnl = 0;
-    let adjustedEntryPrice = entryPrice;
-    for (const order of ordersInLossDirection) {
-      const distance = Math.abs(order.price - adjustedEntryPrice);
+    for (const step of walkLossDirection({ size: Math.abs(position.contracts), entryPrice }, ordersInLossDirection)) {
+      const { order, entryBefore, sizeBefore, realized, sizeAfter } = step;
+      const distance = Math.abs(order.price - entryBefore);
       const mult =
-        position.side === PositionSide.Long
-          ? order.price < adjustedEntryPrice
-            ? -1
-            : 1
-          : order.price > adjustedEntryPrice
-            ? -1
-            : 1;
+        position.side === PositionSide.Long ? (order.price < entryBefore ? -1 : 1) : order.price > entryBefore ? -1 : 1;
       if (!ordersRisk[order.id]) {
         ordersRisk[order.id] = [];
       }
-      // full stop / trailing stop encountered
-      if (isFullStop(order) || order.type === OrderType.TrailingStopLoss) {
-        const orderPnl = mult * multiply(currentPositionSize, distance);
+      const rollingUnrealizedPnl = mult * multiply(sizeBefore, distance);
+      if (step.kind === 'fullStop') {
+        const orderPnl = mult * multiply(sizeBefore, distance);
         totalRealizedPnl += orderPnl;
-        const rollingUnrealizedPnl = mult * multiply(currentPositionSize, distance);
         ordersRisk[order.id].push({
           isLookingLikeAFullStop: true,
           orderPnl,
@@ -348,40 +393,25 @@ const processOrdersRiskForPositions = (
           rollingUnrealizedPnl,
           orderLinePosSide: position.side,
           orderLineText: `PnL: ${formatPnl(totalRealizedPnl)}`,
-          fee: multiply(currentPositionSize * order.price, takerFee),
+          fee: multiply(sizeBefore * order.price, takerFee),
           positionSize: 0,
         });
-        currentPositionSize -= order.remaining;
-        break;
-      } else if (order.type === OrderType.Limit) {
-        adjustedEntryPrice =
-          (order.remaining * order.price + currentPositionSize * adjustedEntryPrice) /
-          (currentPositionSize + order.remaining);
-        const rollingUnrealizedPnl = mult * multiply(currentPositionSize, distance);
-        const nextPositionSize = currentPositionSize + order.remaining;
+      } else if (step.kind === 'entry') {
         ordersRisk[order.id].push({
           orderPnl: 0,
           totalRealizedPnl,
           rollingUnrealizedPnl,
           orderLinePosSide: position.side,
           orderLineText:
-            currentPositionSize === 0
+            sizeBefore === 0
               ? `Opens ${order.side === OrderSide.Buy ? 'Long' : 'Short'}`
               : `UPnL: ${formatPnl(rollingUnrealizedPnl)}`,
-          positionSize: nextPositionSize,
+          positionSize: sizeAfter,
           fee: multiply(order.remaining * order.price, makerFee),
         });
-        currentPositionSize = nextPositionSize;
-        if (currentPositionSize < 0) {
-          break;
-        }
       } else {
-        // future proof non reduce only trigger orders
-        let sizeOnTrigger = order.reduceOnly ? Math.min(currentPositionSize, order.remaining) : order.remaining;
-        const orderPnl = mult * multiply(Math.min(currentPositionSize, order.remaining), distance);
-        const rollingUnrealizedPnl = mult * multiply(currentPositionSize, distance);
+        const orderPnl = mult * multiply(realized, distance);
         totalRealizedPnl += orderPnl;
-        const nextPositionSize = currentPositionSize - sizeOnTrigger;
         ordersRisk[order.id].push({
           orderPnl,
           totalRealizedPnl,
@@ -391,13 +421,10 @@ const processOrdersRiskForPositions = (
             orderPnl === rollingUnrealizedPnl
               ? `PnL: ${formatPnl(orderPnl)}`
               : `RPnL: ${orderPnl > 0 ? `+${formatPnl(orderPnl)}` : formatPnl(orderPnl)} UPnL: ${formatPnl(rollingUnrealizedPnl)}`,
-          fee: multiply(sizeOnTrigger * order.price, makerFee),
-          positionSize: nextPositionSize,
+          // the pre-walk operand, not `sizeBefore - sizeAfter`: float subtraction would move the fee
+          fee: multiply((order.reduceOnly ? realized : order.remaining) * order.price, makerFee),
+          positionSize: sizeAfter,
         });
-        currentPositionSize = nextPositionSize;
-        if (currentPositionSize <= 0) {
-          break;
-        }
       }
     }
   }

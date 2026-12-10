@@ -1,0 +1,292 @@
+import type { AxiosInstance } from 'axios';
+import type { FrameStore } from '../../../store/frameStore';
+import type { Balance, Market, Order, OrderFillEvent, Position } from '../../../types';
+import type { DeriveDecimal } from './derive.types';
+
+import { ethers } from 'ethers';
+
+import {
+  MarginType,
+  OrderSide,
+  OrderStatus,
+  OrderTimeInForce,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '../../../types';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { deriveCall } from './derive.api';
+import { deriveNumber } from './derive.public';
+
+// Matches the Rust venue: one get_subaccount read carries positions, open
+// orders and margin; a snapshot commits orders only if no streamed row landed
+// while it was in flight. Spec: docs/plans/DERIVE_RUST_PORT.md "Private account".
+export const DERIVE_REFRESH_MS = 10_000;
+
+export type DeriveWireOrder = {
+  order_id: string;
+  instrument_name: string;
+  direction: string;
+  order_type: string;
+  order_status: string;
+  time_in_force: string;
+  amount: DeriveDecimal;
+  filled_amount: DeriveDecimal;
+  limit_price: DeriveDecimal;
+  label?: string | null;
+  trigger_price?: DeriveDecimal;
+  trigger_type?: string | null;
+  last_update_timestamp: number;
+};
+type DeriveWirePosition = {
+  instrument_name: string;
+  instrument_type: string;
+  amount: DeriveDecimal;
+  average_price: DeriveDecimal;
+  mark_value: DeriveDecimal;
+  unrealized_pnl: DeriveDecimal;
+  liquidation_price?: DeriveDecimal;
+  leverage?: DeriveDecimal;
+};
+type DeriveSubaccount = {
+  subaccount_id: number;
+  subaccount_value: DeriveDecimal;
+  initial_margin: DeriveDecimal;
+  positions: DeriveWirePosition[];
+  open_orders: DeriveWireOrder[];
+};
+export type DeriveWireTrade = {
+  trade_id: string;
+  order_id: string;
+  instrument_name: string;
+  direction: string;
+  trade_price: DeriveDecimal;
+  trade_amount: DeriveDecimal;
+  trade_fee: DeriveDecimal;
+  realized_pnl: DeriveDecimal;
+};
+
+type Context = {
+  store: FrameStore;
+  xhr: AxiosInstance;
+  wallet: string;
+  subaccountId?: number;
+  marketById: (id: string) => Market | undefined;
+  emitFill: (fill: OrderFillEvent) => void;
+  reportError: (error: Error) => void;
+  disposed: () => boolean;
+};
+
+const num = (value: DeriveDecimal) => deriveNumber(value) ?? 0;
+const side = (direction: string) =>
+  direction === 'buy' ? OrderSide.Buy : direction === 'sell' ? OrderSide.Sell : undefined;
+
+export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | undefined => {
+  const orderSide = side(row.direction);
+  if (!orderSide) return undefined;
+  const status =
+    row.order_status === 'open' || row.order_status === 'untriggered'
+      ? OrderStatus.Open
+      : row.order_status === 'filled'
+        ? OrderStatus.Closed
+        : ['cancelled', 'rejected', 'expired'].includes(row.order_status)
+          ? OrderStatus.Canceled
+          : undefined;
+  if (!status) return undefined;
+  const trigger = deriveNumber(row.trigger_price);
+  const triggered = trigger !== undefined && trigger > 0 && row.trigger_type ? trigger : undefined;
+  const type =
+    triggered === undefined
+      ? row.order_type === 'market'
+        ? OrderType.Market
+        : OrderType.Limit
+      : row.trigger_type === 'stoploss'
+        ? OrderType.StopLoss
+        : row.trigger_type === 'takeprofit'
+          ? OrderType.TakeProfit
+          : OrderType.Conditional;
+  const timeInForce = {
+    gtc: OrderTimeInForce.GoodTillCancel,
+    post_only: OrderTimeInForce.PostOnly,
+    ioc: OrderTimeInForce.ImmediateOrCancel,
+    fok: OrderTimeInForce.FillOrKill,
+  }[row.time_in_force];
+  const amount = num(row.amount);
+  const filled = num(row.filled_amount);
+  return {
+    id: row.order_id,
+    status,
+    symbol: market.symbol,
+    type,
+    side: orderSide,
+    price: triggered ?? num(row.limit_price),
+    amount,
+    filled,
+    remaining: Math.max(amount - filled, 0),
+    reduceOnly: false,
+    ...(row.label ? { clientOrderId: row.label } : {}),
+    ...(timeInForce ? { timeInForce } : {}),
+    lastUpdate: row.last_update_timestamp,
+  } as Order;
+};
+
+const mapPosition = (row: DeriveWirePosition, market: Market): Position | undefined => {
+  const amount = num(row.amount);
+  if (row.instrument_type !== 'perp' || amount === 0) return undefined;
+  const leverage = deriveNumber(row.leverage);
+  return {
+    id: market.symbol,
+    symbol: market.symbol,
+    side: amount > 0 ? PositionSide.Long : PositionSide.Short,
+    entryPrice: num(row.average_price),
+    notional: Math.abs(num(row.mark_value)),
+    leverage: leverage !== undefined && leverage > 0 ? leverage : 1,
+    marginType: MarginType.Cross,
+    positionMode: PositionMode.OneWay,
+    unrealizedPnl: num(row.unrealized_pnl),
+    contracts: Math.abs(amount),
+    liquidationPrice: Math.max(num(row.liquidation_price), 0),
+  } as Position;
+};
+
+export const signLogin = async (secret: string) => {
+  const timestamp = String(Date.now());
+  return { timestamp, signature: await new ethers.Wallet(secret).signMessage(timestamp) };
+};
+
+export class DeriveAccount {
+  subaccountId?: number;
+  private ordersRevision = 0;
+  private inflight = false;
+  private due = false;
+  private loaded = false;
+  private timer?: ReturnType<typeof setTimeout>;
+  private readonly seen = new Set<string>();
+
+  constructor(private readonly cx: Context) {}
+
+  start = async () => {
+    let id = this.cx.subaccountId;
+    if (id === undefined) {
+      const result = await deriveCall<{ subaccount_ids: number[] }>(this.cx.xhr, 'private/get_subaccounts', {
+        wallet: this.cx.wallet,
+      });
+      if (result.subaccount_ids.length === 0)
+        throw new Error('Derive wallet has no subaccount; deposit on Derive first');
+      if (result.subaccount_ids.length > 1)
+        throw new Error('Derive wallet has several subaccounts; choose one in the account settings');
+      id = result.subaccount_ids[0];
+    }
+    this.subaccountId = id;
+    void this.snapshot();
+    this.schedule();
+  };
+
+  private schedule() {
+    this.timer = setTimeout(() => {
+      if (this.cx.disposed()) return;
+      this.schedule();
+      void this.snapshot();
+    }, DERIVE_REFRESH_MS);
+  }
+
+  snapshot = async (): Promise<void> => {
+    if (this.subaccountId === undefined) return;
+    if (this.inflight) {
+      this.due = true;
+      return;
+    }
+    this.inflight = true;
+    this.due = false;
+    const revision = this.ordersRevision;
+    try {
+      const row = await deriveCall<DeriveSubaccount>(this.cx.xhr, 'private/get_subaccount', {
+        subaccount_id: this.subaccountId,
+      });
+      if (this.cx.disposed() || row.subaccount_id !== this.subaccountId) return;
+      const positions = row.positions.flatMap((p) => {
+        const market = this.cx.marketById(p.instrument_name);
+        const position = market && mapPosition(p, market);
+        return position ? [position] : [];
+      });
+      const total = num(row.subaccount_value);
+      const free = Math.max(num(row.initial_margin), 0);
+      const balance: Balance = {
+        total,
+        free,
+        used: Math.max(total - free, 0),
+        upnl: positions.reduce((sum, p) => sum + p.unrealizedPnl, 0),
+      };
+      const current = revision === this.ordersRevision;
+      if (!current) this.due = true;
+      const orders = current
+        ? row.open_orders.flatMap((o) => {
+            const market = this.cx.marketById(o.instrument_name);
+            const order = market && mapDeriveOrder(o, market);
+            return order && order.status === OrderStatus.Open ? [order] : [];
+          })
+        : undefined;
+      applyReferenceFixture(
+        this.cx.store,
+        {
+          positions,
+          balance,
+          ...(orders && { orders }),
+          loaded: { positions: true, balance: true, ...(orders && { orders: true }) },
+        },
+        this.cx.store.markets.map((m) => m.symbol),
+      );
+      this.loaded = true;
+    } catch (error) {
+      this.cx.reportError(error instanceof Error ? error : new Error('Derive account read failed'));
+    } finally {
+      this.inflight = false;
+      if (this.due && !this.cx.disposed()) void this.snapshot();
+    }
+  };
+
+  get isLoaded() {
+    return this.loaded;
+  }
+
+  onOrders = (rows: DeriveWireOrder[]) => {
+    let orders = [...this.cx.store.orders];
+    for (const row of rows) {
+      const market = this.cx.marketById(row.instrument_name);
+      const order = market && mapDeriveOrder(row, market);
+      if (!order) continue;
+      this.ordersRevision += 1;
+      orders = orders.filter((o) => o.id !== order.id);
+      if (order.status === OrderStatus.Open) orders.push(order);
+    }
+    applyReferenceFixture(
+      this.cx.store,
+      { orders },
+      this.cx.store.markets.map((m) => m.symbol),
+    );
+  };
+
+  onTrades = (rows: DeriveWireTrade[]) => {
+    for (const row of rows) {
+      const market = this.cx.marketById(row.instrument_name);
+      const fillSide = side(row.direction);
+      if (!market || !fillSide || this.seen.has(row.trade_id)) continue;
+      this.seen.add(row.trade_id);
+      this.cx.emitFill({
+        id: row.trade_id,
+        orderId: row.order_id,
+        symbol: market.symbol,
+        side: fillSide,
+        price: num(row.trade_price),
+        amount: num(row.trade_amount),
+        realizedPnl: num(row.realized_pnl),
+        fee: num(row.trade_fee),
+      });
+    }
+    void this.snapshot();
+  };
+
+  dispose() {
+    if (this.timer) clearTimeout(this.timer);
+  }
+}

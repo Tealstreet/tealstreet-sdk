@@ -1,0 +1,889 @@
+//! Derive private account: subaccount selection, the `private/get_subaccount`
+//! snapshot (positions, open orders and margin in one read) and the authenticated
+//! `{subaccount}.orders|trades|balances` stream. A snapshot commits orders only
+//! when no streamed order row landed while it was in flight.
+use crate::venue::{Derive, Pending};
+use safe_cex_engine::credential_selection::{SlotPolicy, Slots};
+use safe_cex_engine::de::Number as N;
+use safe_cex_engine::log::code;
+use safe_cex_engine::model::*;
+use safe_cex_engine::request_context::{RetryPolicy, Scope};
+use safe_cex_engine::selected_read::{
+    AdmittedRead, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
+};
+use safe_cex_engine::socket::Config;
+use safe_cex_engine::socket_lifecycle::{
+    AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, EncodedBatch, FeedId, FeedPolicy,
+    Interest, Invalidation, LifecycleEvent, SocketError, TrafficPolicy,
+};
+use safe_cex_engine::store::MarketSetting;
+use safe_cex_engine::{
+    ControlFrame, Cx, ErrorKind, Fill, FillFinancials, Level, Method, Response, SocketChannel,
+    SocketId, SocketSpec, TimerId, VenueError,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
+
+const REFRESH_MS: f64 = 10_000.;
+const SEEN_TRADES: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct Account {
+    started: bool,
+    pub(crate) subaccount: Option<u64>,
+    pub(crate) feed: Option<FeedId>,
+    socket: Option<SocketId>,
+    authenticated: bool,
+    rpc: Cell<u64>,
+    snapshot_inflight: bool,
+    snapshot_due: bool,
+    loaded: bool,
+    refresh: Option<TimerId>,
+    seen: HashSet<String>,
+    seen_order: VecDeque<String>,
+}
+
+pub enum Request {
+    Subaccounts {
+        read: AdmittedRead,
+    },
+    Snapshot {
+        read: AdmittedRead,
+        orders_revision: u64,
+        startup: bool,
+    },
+}
+
+impl Request {
+    /// Native startup membership, sampled when the read was issued.
+    pub(crate) fn startup(&self) -> bool {
+        match self {
+            Self::Subaccounts { .. } => true,
+            Self::Snapshot { startup, .. } => *startup,
+        }
+    }
+    fn read(&self) -> &AdmittedRead {
+        match self {
+            Self::Subaccounts { read } | Self::Snapshot { read, .. } => read,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    result: Option<T>,
+    error: Option<RpcError>,
+}
+#[derive(Deserialize)]
+pub(crate) struct RpcError {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+}
+#[derive(Deserialize)]
+struct Subaccounts {
+    subaccount_ids: Vec<u64>,
+}
+#[derive(Deserialize)]
+struct Subaccount {
+    subaccount_id: u64,
+    subaccount_value: N,
+    initial_margin: N,
+    positions: Vec<WirePosition>,
+    open_orders: Vec<WireOrder>,
+}
+#[derive(Deserialize)]
+struct WirePosition {
+    instrument_name: String,
+    instrument_type: String,
+    amount: N,
+    average_price: N,
+    mark_value: N,
+    unrealized_pnl: N,
+    #[serde(default)]
+    liquidation_price: Option<N>,
+    #[serde(default)]
+    leverage: Option<N>,
+}
+#[derive(Deserialize)]
+pub(crate) struct WireOrder {
+    pub(crate) order_id: String,
+    instrument_name: String,
+    direction: String,
+    order_type: String,
+    order_status: String,
+    time_in_force: String,
+    amount: N,
+    filled_amount: N,
+    limit_price: N,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    trigger_price: Option<N>,
+    #[serde(default)]
+    trigger_type: Option<String>,
+    last_update_timestamp: N,
+}
+#[derive(Deserialize)]
+struct WireTrade {
+    trade_id: String,
+    order_id: String,
+    instrument_name: String,
+    direction: String,
+    trade_price: N,
+    trade_amount: N,
+    trade_fee: N,
+    realized_pnl: N,
+}
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(default)]
+    method: Option<&'a str>,
+    #[serde(borrow, default)]
+    params: Option<Params<'a>>,
+    #[serde(default)]
+    id: Option<IdRef<'a>>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdRef<'a> {
+    Number(#[allow(dead_code)] u64),
+    Text(&'a str),
+}
+#[derive(Deserialize)]
+struct Params<'a> {
+    channel: &'a str,
+    #[serde(borrow)]
+    data: &'a serde_json::value::RawValue,
+}
+#[derive(Deserialize)]
+struct LoginReply {
+    #[serde(default)]
+    result: Option<Vec<u64>>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+#[derive(Serialize)]
+struct Subscription<'a> {
+    id: u64,
+    method: &'a str,
+    params: Channels<'a>,
+}
+#[derive(Serialize)]
+struct Channels<'a> {
+    channels: &'a [String],
+}
+
+fn private_policy() -> FeedPolicy {
+    FeedPolicy {
+        role: SocketChannel::Private,
+        supervision: Config {
+            connect_timeout_ms: 10_000.,
+            auth_timeout_ms: Some(10_000.),
+            idle_timeout_ms: 60_000.,
+            ping_interval_ms: Some(30_000.),
+            ..Config::default()
+        },
+        auth: AuthMode::Required,
+        recovery: AuthRecovery::Reconnect,
+        permanent_refusal_group: None,
+        traffic: TrafficPolicy::AnyText,
+        controls: ControlPolicy::Native,
+        invalidation: Invalidation::None,
+        subscription_interval_ms: 0.,
+        close_floors: &[],
+        data_silence: None,
+    }
+}
+
+pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
+    // 14xxx are authentication and session-key scope refusals.
+    let kind = if (14_000..15_000).contains(&error.code) {
+        ErrorKind::AuthInvalid
+    } else {
+        ErrorKind::VenueUnavailable
+    };
+    VenueError::new(format!("Derive {what} refused: {}", error.message))
+        .kind(kind)
+        .venue_code(error.code.to_string())
+        .venue_message(error.message.clone())
+}
+
+fn side(direction: &str) -> Option<OrderSide> {
+    match direction {
+        "buy" => Some(OrderSide::Buy),
+        "sell" => Some(OrderSide::Sell),
+        _ => None,
+    }
+}
+
+impl Derive {
+    pub(crate) fn private(&self) -> bool {
+        !self.options.public_data_only
+    }
+    fn slots(&self) -> Slots<safe_cex_engine::signing::Identity> {
+        Slots::new(
+            self.options.credentials.clone(),
+            None,
+            SlotPolicy::default(),
+        )
+    }
+    fn wallet(&self) -> String {
+        self.options.wallet.clone().unwrap_or_default()
+    }
+    fn private_url(&self, method: &str) -> String {
+        format!("{}/private/{method}", self.rest())
+    }
+
+    /// Queue one signed private read; refusal reports through the request path.
+    fn private_read(&mut self, cx: &mut Cx<'_, Pending>, method: &str, body: String, kind: Kind) {
+        let selected = SelectedRead::select(&self.slots(), ReadRole::Read { scope: None });
+        let read = match SelectedRead::scoped(
+            cx,
+            selected,
+            Scope::Background,
+            ReadPolicy {
+                timeout_ms: 20_000,
+                pacing: None,
+                retry: RetryPolicy::Never,
+            },
+        ) {
+            Ok(read) => read,
+            Err(_) => {
+                // Nothing was queued, so no reply will clear the in-flight mark.
+                if matches!(kind, Kind::Snapshot) {
+                    self.account.snapshot_inflight = false;
+                }
+                self.account_read_failed(cx, "Derive private read unavailable", None);
+                return;
+            }
+        };
+        let url = self.private_url(method);
+        let wallet = self.wallet();
+        let orders_revision = cx.store.orders_revision();
+        let startup = !self.account.loaded;
+        let request = ReadRequest {
+            method: Method::Post,
+            url: url.clone(),
+            body: Some(body.clone()),
+            stream: None,
+        };
+        let queued = read.queue(
+            cx,
+            request,
+            |identity| {
+                Box::new(crate::auth::Headers::new(
+                    identity.clone(),
+                    wallet,
+                    url,
+                    Some(body),
+                ))
+            },
+            |read| {
+                Pending::Account(match kind {
+                    Kind::Subaccounts => Request::Subaccounts { read },
+                    Kind::Snapshot => Request::Snapshot {
+                        read,
+                        orders_revision,
+                        startup,
+                    },
+                })
+            },
+        );
+        if let Err((pending, error)) = queued {
+            self.on_account_failed(cx, pending, &error.venue_error().message);
+        }
+    }
+
+    pub(crate) fn account_start(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.started || !self.private() {
+            return;
+        }
+        self.account.started = true;
+        cx.store.set_hedged(false);
+        match self.options.subaccount_id {
+            Some(id) => self.account_subaccount(cx, id),
+            None => {
+                #[derive(Serialize)]
+                struct Body<'a> {
+                    wallet: &'a str,
+                }
+                let wallet = self.wallet();
+                let body = serde_json::to_string(&Body { wallet: &wallet }).expect("wallet body");
+                self.private_read(cx, "get_subaccounts", body, Kind::Subaccounts);
+            }
+        }
+    }
+
+    fn account_subaccount(&mut self, cx: &mut Cx<'_, Pending>, id: u64) {
+        self.account.subaccount = Some(id);
+        if let Err(error) = self.connect_private(cx) {
+            cx.notice(
+                Level::Warn,
+                code::STREAM_UNAVAILABLE,
+                format!("Derive private socket unavailable: {error:?}"),
+            );
+        }
+        self.request_snapshot(cx);
+        self.account.refresh = Some(cx.set_poll_timer(REFRESH_MS));
+    }
+
+    pub(crate) fn request_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(id) = self.account.subaccount else {
+            return;
+        };
+        if self.account.snapshot_inflight {
+            self.account.snapshot_due = true;
+            return;
+        }
+        self.account.snapshot_inflight = true;
+        self.account.snapshot_due = false;
+        self.private_read(
+            cx,
+            "get_subaccount",
+            format!(r#"{{"subaccount_id":{id}}}"#),
+            Kind::Snapshot,
+        );
+    }
+
+    fn connect_private(&mut self, cx: &mut Cx<'_, Pending>) -> Result<(), SocketError> {
+        let feed = match self.account.feed {
+            Some(feed) => feed,
+            None => {
+                let feed = cx.register_socket_feed(private_policy())?;
+                self.account.feed = Some(feed);
+                feed
+            }
+        };
+        if cx.socket_epoch(feed).is_some() {
+            return Ok(());
+        }
+        self.account.authenticated = false;
+        let epoch = cx.connect_socket(feed, SocketSpec::new(self.ws()))?;
+        self.account.socket = Some(epoch.socket());
+        cx.set_socket_interests(feed, self.private_interests())?;
+        Ok(())
+    }
+
+    fn private_interests(&self) -> Vec<Interest> {
+        let Some(id) = self.account.subaccount else {
+            return vec![];
+        };
+        ["orders", "trades", "balances"]
+            .into_iter()
+            .map(|channel| Interest::from_wire_args(format!("{id}.{channel}")))
+            .collect()
+    }
+
+    pub(crate) fn is_private_feed(&self, feed: FeedId) -> bool {
+        self.account.feed == Some(feed)
+    }
+    pub(crate) fn is_private_socket(&self, socket: SocketId) -> bool {
+        self.account.socket == Some(socket)
+    }
+
+    pub(crate) fn private_control(&self, text: &str) -> Control {
+        if text == "pong" {
+            return Control::Pong;
+        }
+        let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            return Control::Other;
+        };
+        if !matches!(message.id, Some(IdRef::Text(crate::auth::LOGIN_ID))) {
+            return Control::Other;
+        }
+        let Ok(reply) = serde_json::from_str::<LoginReply>(text) else {
+            return Control::Auth(AuthEvidence::Malformed);
+        };
+        Control::Auth(match (reply.result, reply.error) {
+            (_, Some(error)) => AuthEvidence::Rejected(rpc_error(&error, "login")),
+            (Some(ids), None)
+                if self
+                    .account
+                    .subaccount
+                    .is_some_and(|id| ids.is_empty() || ids.contains(&id)) =>
+            {
+                AuthEvidence::Accepted
+            }
+            (Some(_), None) => AuthEvidence::Rejected(
+                VenueError::new("Derive session key is not authorized for this subaccount")
+                    .kind(ErrorKind::AuthInvalid),
+            ),
+            (None, None) => AuthEvidence::Malformed,
+        })
+    }
+
+    pub(crate) fn private_socket_event(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        event: LifecycleEvent,
+    ) -> Result<(), SocketError> {
+        match event {
+            LifecycleEvent::Opened(epoch) => {
+                self.account.socket = Some(epoch.socket());
+                self.account.authenticated = false;
+                self.account.rpc.set(0);
+                let Some(identity) = self.options.credentials.clone() else {
+                    cx.close(epoch.socket());
+                    return Ok(());
+                };
+                cx.send_signed(
+                    epoch.socket(),
+                    ControlFrame::authentication(String::new()),
+                    Box::new(crate::auth::WsLogin::new(
+                        identity,
+                        self.wallet(),
+                        self.ws_host(),
+                    )),
+                );
+            }
+            LifecycleEvent::Authenticated { .. } => {
+                self.account.authenticated = true;
+                // The stream may have missed rows while disconnected.
+                self.request_snapshot(cx);
+            }
+            LifecycleEvent::AuthFailure {
+                evidence, terminal, ..
+            } => {
+                let error = match evidence {
+                    AuthEvidence::Rejected(error) => error,
+                    _ => VenueError::new("Derive malformed login acknowledgement"),
+                };
+                cx.notice(
+                    Level::Error,
+                    code::for_startup_error(&error),
+                    &error.message,
+                );
+                if terminal && !self.account.loaded {
+                    cx.startup_failed(error);
+                }
+            }
+            LifecycleEvent::Ping(epoch) => cx.send(epoch.socket(), ControlFrame::heartbeat("ping")),
+            LifecycleEvent::Reconnect(_) => self.connect_private(cx)?,
+            LifecycleEvent::Retired { .. } => {
+                self.account.socket = None;
+                self.account.authenticated = false;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_private_interests(
+        &self,
+        subscribe: bool,
+        interests: &[Interest],
+        emit: &mut dyn FnMut(EncodedBatch) -> Result<(), SocketError>,
+    ) -> Result<(), SocketError> {
+        if interests.is_empty() {
+            return Ok(());
+        }
+        let id = self
+            .account
+            .rpc
+            .get()
+            .checked_add(1)
+            .ok_or(SocketError::Capacity)?;
+        let channels: Vec<String> = interests.iter().map(|i| i.wire_args.to_string()).collect();
+        let text = serde_json::to_string(&Subscription {
+            id,
+            method: if subscribe {
+                "subscribe"
+            } else {
+                "unsubscribe"
+            },
+            params: Channels {
+                channels: &channels,
+            },
+        })
+        .map_err(|_| SocketError::InvalidInterest)?;
+        emit(EncodedBatch {
+            text,
+            covered_keys: interests.iter().map(|i| i.key.clone()).collect(),
+        })?;
+        self.account.rpc.set(id);
+        Ok(())
+    }
+
+    pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        if text == "pong" {
+            return;
+        }
+        let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            return;
+        };
+        if message.id.is_some() {
+            if let Some(error) = message.error {
+                cx.notice(
+                    Level::Warn,
+                    code::SUBSCRIPTION_REJECTED,
+                    format!("Derive private subscription rejected: {}", error.message),
+                );
+            }
+            return;
+        }
+        let (Some("subscription"), Some(params), Some(id)) =
+            (message.method, message.params, self.account.subaccount)
+        else {
+            return;
+        };
+        let Some(channel) = params
+            .channel
+            .strip_prefix(id.to_string().as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+        else {
+            return;
+        };
+        match channel {
+            "orders" => self.stream_orders(cx, params.data.get()),
+            "trades" => self.stream_trades(cx, params.data.get()),
+            "balances" => self.request_snapshot(cx),
+            _ => {}
+        }
+    }
+
+    fn stream_orders(&mut self, cx: &mut Cx<'_, Pending>, data: &str) {
+        let Ok(rows) = serde_json::from_str::<Vec<WireOrder>>(data) else {
+            cx.notice(
+                Level::Warn,
+                code::SNAPSHOT_DISCARDED,
+                "Malformed Derive order update",
+            );
+            self.request_snapshot(cx);
+            return;
+        };
+        for row in rows {
+            let Some(order) = self.order_row(cx, &row) else {
+                continue;
+            };
+            match order.status {
+                OrderStatus::Open => cx.store.upsert_order(order),
+                _ => cx.store.remove_orders(&[order.id.as_str()]),
+            }
+        }
+    }
+
+    fn stream_trades(&mut self, cx: &mut Cx<'_, Pending>, data: &str) {
+        let Ok(rows) = serde_json::from_str::<Vec<WireTrade>>(data) else {
+            cx.notice(
+                Level::Warn,
+                code::SNAPSHOT_DISCARDED,
+                "Malformed Derive trade update",
+            );
+            self.request_snapshot(cx);
+            return;
+        };
+        for row in rows {
+            let (Some(market), Some(side)) = (
+                cx.store.market_by_id(&row.instrument_name),
+                side(&row.direction),
+            ) else {
+                continue;
+            };
+            if !self.account.seen.insert(row.trade_id.clone()) {
+                continue;
+            }
+            self.account.seen_order.push_back(row.trade_id.clone());
+            if self.account.seen_order.len() > SEEN_TRADES
+                && let Some(old) = self.account.seen_order.pop_front()
+            {
+                self.account.seen.remove(&old);
+            }
+            let symbol = market.symbol.clone();
+            cx.fill_with_financials(
+                Fill {
+                    id: Some(row.trade_id),
+                    order_id: row.order_id,
+                    symbol,
+                    side,
+                    price: row.trade_price.0,
+                    amount: row.trade_amount.0,
+                },
+                FillFinancials {
+                    realized_pnl: Some(row.realized_pnl.0),
+                    fee: Some(row.trade_fee.0),
+                },
+            );
+        }
+        self.request_snapshot(cx);
+    }
+
+    pub(crate) fn order_row(&self, cx: &Cx<'_, Pending>, row: &WireOrder) -> Option<Order> {
+        let market = cx.store.market_by_id(&row.instrument_name)?;
+        let side = side(&row.direction)?;
+        let status = match row.order_status.as_str() {
+            "open" | "untriggered" => OrderStatus::Open,
+            "filled" => OrderStatus::Closed,
+            "cancelled" | "rejected" | "expired" => OrderStatus::Canceled,
+            _ => return None,
+        };
+        let trigger = row.trigger_price.map(|n| n.0).filter(|p| *p > 0.);
+        let kind = match (row.trigger_type.as_deref(), trigger) {
+            (Some("stoploss"), Some(_)) => OrderType::StopLoss,
+            (Some("takeprofit"), Some(_)) => OrderType::TakeProfit,
+            (Some(_), Some(_)) => OrderType::Conditional,
+            _ if row.order_type == "market" => OrderType::Market,
+            _ => OrderType::Limit,
+        };
+        let time_in_force = match row.time_in_force.as_str() {
+            "gtc" => Some(TimeInForce::GoodTillCancel),
+            "post_only" => Some(TimeInForce::PostOnly),
+            "ioc" => Some(TimeInForce::ImmediateOrCancel),
+            "fok" => Some(TimeInForce::FillOrKill),
+            _ => None,
+        };
+        Some(Order {
+            id: row.order_id.clone(),
+            parent_id: None,
+            status,
+            symbol: market.symbol.clone(),
+            kind,
+            side,
+            price: trigger.unwrap_or(row.limit_price.0),
+            amount: row.amount.0,
+            filled: row.filled_amount.0,
+            remaining: (row.amount.0 - row.filled_amount.0).max(0.),
+            reduce_only: false,
+            close: None,
+            client_order_id: row.label.clone().filter(|label| !label.is_empty()),
+            time_in_force,
+            last_update: row.last_update_timestamp.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        })
+    }
+
+    fn position_row(&self, cx: &Cx<'_, Pending>, row: &WirePosition) -> Option<Position> {
+        if row.instrument_type != "perp" || row.amount.0 == 0. {
+            return None;
+        }
+        let market = cx.store.market_by_id(&row.instrument_name)?;
+        Some(Position {
+            id: market.symbol.clone(),
+            symbol: market.symbol.clone(),
+            side: if row.amount.0 > 0. {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            },
+            entry_price: row.average_price.0,
+            notional: row.mark_value.0.abs(),
+            leverage: row.leverage.map(|n| n.0).filter(|l| *l > 0.).unwrap_or(1.),
+            margin_type: Some(MarginType::Cross),
+            position_mode: Some(PositionMode::Oneway),
+            unrealized_pnl: row.unrealized_pnl.0,
+            realized_pnl: None,
+            contracts: row.amount.0.abs(),
+            liquidation_price: row.liquidation_price.map_or(0., |n| n.0.max(0.)),
+            margin_size: None,
+            last_update: None,
+        })
+    }
+
+    pub(crate) fn account_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: Request,
+        response: Response<'_>,
+    ) {
+        if cx.validate_http_context(job.read().context()).is_err() {
+            match job {
+                Request::Snapshot { .. } => self.account.snapshot_inflight = false,
+                Request::Subaccounts { .. } => self.retry_selection(cx),
+            }
+            return;
+        }
+        let _ = cx.finish_http_context(job.read().context());
+        match job {
+            Request::Subaccounts { .. } => {
+                let parsed = serde_json::from_str::<Envelope<Subaccounts>>(response.body);
+                let ids = match parsed {
+                    Ok(Envelope {
+                        error: Some(error), ..
+                    }) => {
+                        return self.account_read_failed(
+                            cx,
+                            "Derive subaccount read refused",
+                            Some(rpc_error(&error, "subaccount read")),
+                        );
+                    }
+                    Ok(Envelope {
+                        result: Some(result),
+                        ..
+                    }) if (200..300).contains(&response.status) => result.subaccount_ids,
+                    _ => {
+                        return self.account_read_failed(
+                            cx,
+                            &format!("Derive subaccount read failed (HTTP {})", response.status),
+                            None,
+                        );
+                    }
+                };
+                match ids.as_slice() {
+                    [id] => self.account_subaccount(cx, *id),
+                    [] => cx.startup_failed(
+                        VenueError::new("Derive wallet has no subaccount; deposit on Derive first")
+                            .kind(ErrorKind::InvalidInput),
+                    ),
+                    _ => cx.startup_failed(
+                        VenueError::new(
+                            "Derive wallet has several subaccounts; choose one in the account settings",
+                        )
+                        .kind(ErrorKind::InvalidInput),
+                    ),
+                }
+            }
+            Request::Snapshot {
+                orders_revision, ..
+            } => {
+                self.account.snapshot_inflight = false;
+                let parsed = serde_json::from_str::<Envelope<Subaccount>>(response.body);
+                match parsed {
+                    Ok(Envelope {
+                        result: Some(row), ..
+                    }) if (200..300).contains(&response.status)
+                        && Some(row.subaccount_id) == self.account.subaccount =>
+                    {
+                        self.commit_snapshot(cx, row, orders_revision);
+                    }
+                    Ok(Envelope {
+                        error: Some(error), ..
+                    }) => self.account_read_failed(
+                        cx,
+                        "Derive account read refused",
+                        Some(rpc_error(&error, "account read")),
+                    ),
+                    _ => self.account_read_failed(
+                        cx,
+                        &format!("Derive account read failed (HTTP {})", response.status),
+                        None,
+                    ),
+                }
+                if self.account.snapshot_due {
+                    self.request_snapshot(cx);
+                }
+            }
+        }
+    }
+
+    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>, row: Subaccount, orders_revision: u64) {
+        let positions: Vec<Position> = row
+            .positions
+            .iter()
+            .filter_map(|p| self.position_row(cx, p))
+            .collect();
+        // Leverage is per position on Derive; a closed market keeps its last setting.
+        let settings: Vec<(u32, MarketSetting)> = cx
+            .store
+            .markets()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, market)| {
+                positions
+                    .iter()
+                    .find(|p| p.symbol == market.symbol)
+                    .map(|p| MarketSetting {
+                        leverage: p.leverage,
+                        margin_type: Some(MarginType::Cross),
+                        ..MarketSetting::default()
+                    })
+                    .or_else(|| cx.store.setting(&market.symbol))
+                    .map(|setting| (index as u32, setting))
+            })
+            .collect();
+        if settings.iter().any(|(index, setting)| {
+            cx.store
+                .setting(&cx.store.markets()[*index as usize].symbol)
+                != Some(*setting)
+        }) {
+            cx.store.set_settings(settings);
+        }
+        let upnl = positions.iter().map(|p| p.unrealized_pnl).sum::<f64>();
+        let total = row.subaccount_value.0;
+        let free = row.initial_margin.0.max(0.);
+        cx.store.set_positions(positions);
+        cx.store.set_balance(Balance {
+            used: (total - free).max(0.),
+            free,
+            total,
+            upnl,
+        });
+        if cx.store.orders_revision() == orders_revision {
+            let orders = row
+                .open_orders
+                .iter()
+                .filter_map(|o| self.order_row(cx, o))
+                .filter(|o| o.status == OrderStatus::Open)
+                .collect();
+            cx.store.set_orders(orders);
+        } else {
+            // A streamed row is newer than this read; read again for a clean list.
+            self.account.snapshot_due = true;
+        }
+        self.account.loaded = true;
+    }
+
+    pub(crate) fn on_account_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        error: &str,
+    ) {
+        let Pending::Account(job) = pending else {
+            return;
+        };
+        let _ = cx.finish_http_context(job.read().context());
+        if matches!(job, Request::Snapshot { .. }) {
+            self.account.snapshot_inflight = false;
+        }
+        self.account_read_failed(cx, &format!("Derive account read failed: {error}"), None);
+    }
+
+    fn account_read_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        message: &str,
+        error: Option<VenueError>,
+    ) {
+        let auth = error
+            .as_ref()
+            .is_some_and(|e| e.kind == Some(ErrorKind::AuthInvalid));
+        cx.notice(Level::Warn, code::REQUEST_FAILED, message);
+        if auth && !self.account.loaded {
+            cx.startup_failed(error.expect("auth error"));
+            return;
+        }
+        self.retry_selection(cx);
+    }
+
+    /// Selection ended without a subaccount; the next refresh tick retries it.
+    fn retry_selection(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.subaccount.is_none() {
+            self.account.started = false;
+            self.account.refresh = Some(cx.set_poll_timer(REFRESH_MS));
+        }
+    }
+
+    pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.account.refresh != Some(timer) {
+            return false;
+        }
+        if self.account.subaccount.is_none() {
+            self.account.refresh = None;
+            self.account_start(cx);
+        } else {
+            self.account.refresh = Some(cx.set_poll_timer(REFRESH_MS));
+            self.request_snapshot(cx);
+        }
+        true
+    }
+}
+
+enum Kind {
+    Subaccounts,
+    Snapshot,
+}

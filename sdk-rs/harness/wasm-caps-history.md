@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-09 — Derive private account read
+
+Derive gains session-key login, the subaccount snapshot and the private socket (TEAL-229).
+A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 1927277 B (web and
+Node identical); rule 17 gives ceil((1927277 + 10 KiB) / 1 KiB) KiB = 1938432 B. The combined
+engine measured 19471004 B locally with the same toolchain; rule 17 gives
+ceil((19471004 + 10 KiB) / 1 KiB) KiB = 19481600 B. CI's sealed measurement replaces either if
+it differs. That cap was 73728 B over the public venue's 19407872 B; on master's merged base of
+19421184 B (below) the same increase gives 19494912 B.
+
 ## 2026-12-09 — Derive family (new)
 
 New family for the Derive public-data venue (TEAL-229). The first cap is a decision: a local
@@ -4801,3 +4811,6 @@ TEAL-424's option tickers.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19421996 (job 148858391961) | 19421184 | 19432448 |
+
+Merging master later brought #4160's combined cap of 19494912 B, above this raise; the merge
+keeps the higher cap.
