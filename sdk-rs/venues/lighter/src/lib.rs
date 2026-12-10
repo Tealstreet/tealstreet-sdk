@@ -1190,6 +1190,10 @@ impl Venue for Lighter {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare_native` signs reduce_only, legs included; the venue cancels what remains once the
+            // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
+            // runs on Lighter's matching engine, so it relies on those same docs.
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

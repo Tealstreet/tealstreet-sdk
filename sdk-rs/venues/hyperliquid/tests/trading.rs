@@ -313,6 +313,25 @@ fn bybit_controls_reject_the_whole_batch_before_any_write() {
 }
 
 #[test]
+fn a_position_stop_is_sent_reduce_only_even_unasked() {
+    // TEAL-486: a positionTpsl order closes the position, so `r` says so on the wire.
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":0}"#,
+            )],
+        }),
+    );
+    let b = body(&write(&mut e));
+    assert_eq!(b["action"]["grouping"], "positionTpsl");
+    assert_eq!(b["action"]["orders"][0]["s"], "0");
+    assert_eq!(b["action"]["orders"][0]["r"], true);
+}
+
+#[test]
 fn full_position_stop_without_oid_is_an_accepted_setting() {
     let (mut e, _) = ready("disabled");
     e.handle(2000.0,Event::Command(Command::PlaceOrders{command:1,orders:vec![opts(&format!(r#"{{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"clientOrderId":"{CLOID}"}}"#))]}));
