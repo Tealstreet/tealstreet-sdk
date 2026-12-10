@@ -1,5 +1,7 @@
 //! Native SCXF UI record codec. Revision one uses Rust strings as UTF-8 bytes.
 //! Serde writes typed native records directly; no intermediate JSON tree.
+//! Revision two ([`delta`]) carries the same values as keyed patches for a
+//! client that negotiated them; revision one stays the full table.
 use serde::{
     Serialize,
     ser::{
@@ -47,6 +49,8 @@ pub fn append(frame: &mut Vec<u8>, section: Section, payload: &[u8]) {
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
 }
+pub mod delta;
+
 struct Encoder {
     bytes: Vec<u8>,
 }

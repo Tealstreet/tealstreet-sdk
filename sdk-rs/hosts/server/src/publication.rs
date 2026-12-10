@@ -108,6 +108,8 @@ impl<'de> Deserialize<'de> for RequestedTickers {
 pub struct Preferences {
     pub interval: u16,
     pub tickers: TickerSelection,
+    /// Native sections as revision-2 patches (TEAL-406); fixed for the connection.
+    pub section_deltas: bool,
 }
 
 fn ticker_section(kind: u16) -> bool {

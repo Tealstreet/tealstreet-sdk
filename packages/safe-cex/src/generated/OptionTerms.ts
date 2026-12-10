@@ -18,4 +18,17 @@ export type OptionTerms = {
      */
     readonly premiumAsset: string;
     readonly settleAsset: string;
+    /**
+     * Venue-scoped ID of the option chain: every expiry and strike sharing underlying,
+     * index and settlement. Unrelated to an EIP-712 chain ID.
+     */
+    readonly chain: string;
+    /**
+     * The price index the option settles against.
+     */
+    readonly index: string;
+    /**
+     * Published after settlement, null before.
+     */
+    readonly settlementPrice: number | null;
 };

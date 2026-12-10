@@ -12,6 +12,25 @@ use safe_cex_engine::{Cx, ErrorKind, Level, Response, TimerId, VenueError};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+/// Binance European Options orders, from `POST /eapi/v1/order`
+/// (developers.binance.com/docs/derivatives/option/trade/New-Order): `type` LIMIT
+/// only, with a price; `timeInForce` GTC, IOC or FOK plus the `postOnly` flag;
+/// `reduceOnly` with no time-in-force condition; no trigger, take-profit,
+/// stop-loss or implied-volatility parameter. eapi has no modify endpoint, so
+/// an amend cancels and places. Account greeks come from `/eapi/v1/marginAccount`.
+pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
+    safe_cex_engine::OptionCapabilities {
+        chain: true,
+        account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+        iv_orders: false,
+        market_orders: false,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: false,
+        time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+        rfq: safe_cex_engine::OptionRfq::None,
+    };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Markets,
@@ -180,6 +199,11 @@ fn option_market(
         premium_asset: Some(row.quote_asset.clone()),
         style: Some("european".into()),
         settlement: Some("cash".into()),
+        // Binance names a chain, and the index it settles against, by its underlying (`BTCUSDT`).
+        chain: Some(contract.underlying.clone()),
+        index: Some(contract.underlying.clone()),
+        // The catalogue lists trading options only; none has settled.
+        settlement_price: None,
     };
     let market = Market {
         id: row.symbol.clone(),
@@ -207,7 +231,7 @@ fn option_market(
         },
         contract_size: Some(1.),
         is_expiring: Some(true),
-        is_inverse: None,
+        is_inverse: Some(false),
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
