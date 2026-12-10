@@ -1,10 +1,23 @@
-import type { EngineCapabilities } from '@tealstreet/safe-cex-wasm/host';
+import type { EngineCapabilities, OptionCapabilities } from '@tealstreet/safe-cex-wasm/host';
 
 import { QUANTITY_UNITS } from '@tealstreet/safe-cex-wasm/wire';
 import type { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 
 const ORDERLY = ['kodiakfi', 'mode', 'what', 'woofi'];
 const OKX = ['okx', 'okxeu', 'okxdemo', 'okxeudemo'];
+
+/** Bybit's option record with options on (`sdk-rs/venues/bybit/src/options.rs`). */
+export const BYBIT_OPTION_CAPABILITIES: OptionCapabilities = {
+  chain: true,
+  accountGreeks: 'venue',
+  ivOrders: true,
+  marketOrders: true,
+  triggerOrders: false,
+  restingReduceOnly: true,
+  nativeAmend: true,
+  timeInForce: ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'],
+  rfq: 'none',
+};
 
 /**
  * The record each real engine reports, for fake engines in bridge tests.
@@ -115,7 +128,8 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     ),
     ...overrides,
   };
-  return JSON.stringify(record);
+  // The engine reports a record exactly when `options` is on; an override may name its own.
+  return JSON.stringify({ optionCapabilities: record.options ? BYBIT_OPTION_CAPABILITIES : null, ...record });
 };
 
 /** Adopts the exchange's record as engine creation would, for tests that inject their own host. */

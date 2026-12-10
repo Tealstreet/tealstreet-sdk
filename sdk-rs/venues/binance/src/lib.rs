@@ -1632,7 +1632,7 @@ impl Venue for BinanceFutures {
             },
             Variant::Spot => safe_cex_engine::Capabilities::NO_HISTORY,
             Variant::Options => safe_cex_engine::Capabilities {
-                options: true,
+                options: Some(options::OPTION_CAPABILITIES),
                 fill_history: true,
                 order_history: true,
                 income_history: false,

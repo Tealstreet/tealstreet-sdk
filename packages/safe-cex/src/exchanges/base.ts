@@ -58,6 +58,7 @@ import {
   OHLCVSOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderHistoryOptions,
@@ -235,7 +236,7 @@ export type BaseCapabilityMethod =
   | 'fetchPositions'
   | 'start'
   | 'fetchOptionChain'
-  | 'fetchOptionExpiries'
+  | 'fetchOptionChains'
   | 'fetchAccountGreeks';
 
 type BrandedCapabilityFallback = {
@@ -312,7 +313,7 @@ export const CAPABILITY_METHODS = {
   incomeRange: 'fetchIncomeHistoryRange',
   closedPnl: 'fetchClosedPnl',
   optionChain: 'fetchOptionChain',
-  optionExpiries: 'fetchOptionExpiries',
+  optionChains: 'fetchOptionChains',
   accountGreeks: 'fetchAccountGreeks',
 } as const satisfies Record<string, BaseCapabilityMethod>;
 
@@ -353,7 +354,7 @@ export const WORKER_FORWARDED_METHODS = [
   'changePositionMode',
   'updateSymbolMetadata',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'fetchAccountGreeks',
 ] as const;
 
@@ -418,7 +419,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'updateSymbolMetadata',
   'fetchOrderBook',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'fetchAccountGreeks',
 ]);
 
@@ -551,7 +552,7 @@ export interface Exchange {
   fetchIncomeHistory: (opts?: IncomeHistoryOptions) => Promise<IncomeRecord[]>;
   fetchHistoricalOrders: (opts?: OrderHistoryOptions) => Promise<HistoricalOrder[]>;
   fetchOptionChain: (query: OptionChainQuery) => Promise<OptionChainRow[]>;
-  fetchOptionExpiries: (underlying: string) => Promise<number[]>;
+  fetchOptionChains: () => Promise<OptionChainSummary[]>;
   fetchAccountGreeks: () => Promise<AccountGreeks[]>;
   fetchIncomeHistoryRange: (startTime: number, endTime: number, incomeType?: string) => Promise<IncomeRecord[]>;
   fetchPublicTrades: (symbol: string, limit?: number) => Promise<PublicTrade[]>;
@@ -1418,12 +1419,9 @@ export class BaseExchange implements Exchange {
     },
   );
 
-  fetchOptionExpiries = markBaseCapabilityFallback(
-    'fetchOptionExpiries',
-    async (_underlying: string): Promise<number[]> => {
-      throw new Error(`Option expiries are not supported on ${this._exchangeName}`);
-    },
-  );
+  fetchOptionChains = markBaseCapabilityFallback('fetchOptionChains', async (): Promise<OptionChainSummary[]> => {
+    throw new Error(`Option chains are not supported on ${this._exchangeName}`);
+  });
 
   fetchAccountGreeks = markBaseCapabilityFallback('fetchAccountGreeks', async (): Promise<AccountGreeks[]> => {
     throw new Error(`Account greeks are not supported on ${this._exchangeName}`);

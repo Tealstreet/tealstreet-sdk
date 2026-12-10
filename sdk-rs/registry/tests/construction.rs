@@ -881,7 +881,7 @@ fn binance_options_raw_and_explicit_setups_start_eapi_with_the_binance_provider_
     impl Visit for Inspect {
         type Output = Vec<String>;
         fn visit<V: Venue + 'static>(self, mut engine: Engine<V>) -> Self::Output {
-            assert!(engine.venue().capabilities().options);
+            assert!(engine.venue().capabilities().options.is_some());
             engine.start(1000.);
             safe_cex_engine::test_support::prepared_actions(&mut engine, 1000.)
                 .into_iter()

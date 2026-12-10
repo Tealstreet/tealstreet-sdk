@@ -31,7 +31,7 @@ function record(extra = {}) {
     fillHistory: false, orderHistory: false, incomeHistory: false, fillsByOrderId: false,
     cancelAll: 'eachOpenSymbol', leverageQuery: 'settings', maxLeverage: 'market',
     accountLeverage: false, accountMarginType: false, cancelWithSymbols: false,
-    amendWithSymbol: false, orderBookQuery: false, options: false, quantityUnits: 'base',
+    amendWithSymbol: false, orderBookQuery: false, options: false, optionCapabilities: null, quantityUnits: 'base',
     accountTier: false, closedPositions: false, balanceInfo: false, marketRefresh: false,
     positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'asProvided',
     stpControls: false, bybitExecutionControls: false, rejectClientSlippage: false,
@@ -45,11 +45,11 @@ function record(extra = {}) {
 test('only runtime-advertised commands are selected; policy fields add no ops', () => {
   assert.deepEqual(advertisedCommands(record()).map((probe) => probe.command.op), ['cancelSymbolOrders']);
   const probes = advertisedCommands(record({
-    orderBookQuery: true, scheduleCancel: true, options: true,
+    orderBookQuery: true, scheduleCancel: true, options: true, optionCapabilities: {},
     bybitExecutionControls: true, quantityUnits: 'contractCount', orderReadCovers: true,
   }));
   assert.deepEqual(probes.map((probe) => probe.command.op), [
-    'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionExpiries', 'fetchAccountGreeks',
+    'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionChains', 'fetchAccountGreeks',
     'scheduleCancel', 'scheduleCancel',
   ]);
   assert.equal(new Set(probes.map((probe) => probe.command.command)).size, probes.length);
@@ -64,7 +64,8 @@ test('freshPositions advertises the readPositions op', () => {
 
 test('unknown, missing, mistyped and unknown-enum capabilities fail closed', () => {
   for (const bad of [record({ futureFlag: false }), record({ options: 1 }),
-    record({ account: 'maybe' }), record({ maxLeverage: null })]) {
+    record({ account: 'maybe' }), record({ maxLeverage: null }),
+    record({ options: true }), record({ optionCapabilities: {} }), record({ options: true, optionCapabilities: [] })]) {
     assert.throws(() => advertisedCommands(bad));
   }
   const missing = record();

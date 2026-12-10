@@ -3,6 +3,7 @@ import type { DeriveInstrument } from '../reference/derive/derive.types';
 import { describe, expect, it } from 'vitest';
 
 import {
+  deriveCandleWindow,
   emptyDeriveTicker,
   mapDeriveCandle,
   mapDeriveMarket,
@@ -109,5 +110,19 @@ describe('Derive public payload mapping', () => {
         volume_contracts: '0.384',
       }),
     ).toEqual({ timestamp: 1796214780, open: 1682.05, high: 1683, low: 1681, close: 1682.5, volume: 0.384 });
+  });
+
+  // The Rust venue's `candle_window_period_and_seconds` vector: same window, same body.
+  it('reads candle ranges in milliseconds and sends Derive seconds', () => {
+    expect(deriveCandleWindow(60, 0, { to: 1_796_220_000_000, limit: 2 })).toEqual({
+      start_timestamp: 1_796_219_880,
+      end_timestamp: 1_796_220_000,
+    });
+    expect(deriveCandleWindow(60, 1_796_220_000_500, { from: 1_796_219_880_999 })).toEqual({
+      start_timestamp: 1_796_219_880,
+      end_timestamp: 1_796_220_000,
+    });
+    expect(deriveCandleWindow(60, 1_796_220_000_000, {})?.start_timestamp).toBe(1_796_220_000 - 500 * 60);
+    expect(deriveCandleWindow(60, 0, { from: 2, to: 1 })).toBeUndefined();
   });
 });

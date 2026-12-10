@@ -39,7 +39,7 @@ const conditional = {
   orderBookQuery: () => [{ op: 'fetchOrderBook', symbol, limit: 1 }],
   options: () => [
     { op: 'fetchOptionChain', query: { underlying: 'BTC' } },
-    { op: 'fetchOptionExpiries', underlying: 'BTC' },
+    { op: 'fetchOptionChains' },
     { op: 'fetchAccountGreeks' },
   ],
   accountTier: () => [{ op: 'fetchAccountTier' }, { op: 'setAccountTier', tier: 'standard' }],
@@ -51,7 +51,9 @@ const conditional = {
   freshPositions: () => [{ op: 'readPositions' }],
   nukeAccountCancel: () => [{ op: 'cancelAccountOrders' }],
 };
-const fields = [...new Set([...Object.keys(enums), ...Object.keys(conditional), ...policies])];
+// Option order detail: an object exactly when `options` is true, null otherwise; adds no op.
+const records = new Set(['optionCapabilities']);
+const fields = [...new Set([...Object.keys(enums), ...Object.keys(conditional), ...policies, ...records])];
 
 export function advertisedCommands(record) {
   assert.ok(record && typeof record === 'object' && !Array.isArray(record), 'capability record must be an object');
@@ -60,7 +62,9 @@ export function advertisedCommands(record) {
   for (const field of fields) {
     const value = record[field];
     if (enums[field]) assert.ok(enums[field].includes(value), `${field}: unknown enum value ${value}`);
-    else assert.equal(typeof value, 'boolean', `${field}: expected boolean`);
+    else if (records.has(field)) {
+      assert.ok(record.options === true ? object(value) : value === null, `${field}: must be a record exactly when options is true`);
+    } else assert.equal(typeof value, 'boolean', `${field}: expected boolean`);
     if (!policies.has(field) && conditional[field] && value !== false) {
       for (const command of conditional[field](value)) {
         probes.push({ field, command: { ...command, command: probes.length + 1 } });
@@ -226,7 +230,7 @@ export function checkAdvertisedCommands(create, label) {
 // Construction data only; this does not say which capabilities any venue has.
 export function constructionProfiles(venue) {
   const base = { publicDataOnly: true, testnet: true };
-  // TxFlow classifies public-only trading as Unsupported. Reach private
+  // TxFlow and Derive classify public-only trading as Unsupported. Reach private
   // command ingress with a valid testnet setup, never a refusal exemption.
   // A 0x01-prefixed scalar is nonzero and below the secp256k1 order. This key
   // exists only in this short-lived test process; it is never stored or logged.
@@ -234,6 +238,12 @@ export function constructionProfiles(venue) {
     publicDataOnly: false,
     secret: `0x01${randomBytes(31).toString('hex')}`,
     applicationId: `0x${randomBytes(20).toString('hex')}`,
+  });
+  // Derive's owner wallet is `key`; the secret is its session key.
+  if (venue === 'derive') Object.assign(base, {
+    publicDataOnly: false,
+    secret: `0x01${randomBytes(31).toString('hex')}`,
+    key: `0x${randomBytes(20).toString('hex')}`,
   });
   if (venue === 'hyrotrader') base.endpoints = {
     rest: 'https://hyro.test', publicWs: 'wss://hyro.test/public', privateWs: 'wss://hyro.test/private',

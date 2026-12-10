@@ -17,6 +17,9 @@ u32 byte length and ends with zero padding to eight bytes. Tags 1–7 are null,
 false, true, number, string, array and record; collection counts are u32. Record
 keys are length-prefixed strings. The pure-JS reader also accepts the previous
 revision zero during client upgrades. Generated TypeScript types are unchanged.
+A hosted connection may negotiate revision two (keyed patches of these payloads,
+`store_frame_wire::delta`); its pump writes them, so this crate's output and its
+unchanged-section omission are the same for every holder.
 
 Only opaque balance info and existing algorithm metadata use host JSON values;
 position, market, ticker, balance and risk calculations use engine records.

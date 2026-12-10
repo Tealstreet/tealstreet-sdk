@@ -3,7 +3,7 @@ import type { ManipulateType } from 'dayjs';
 import type { BybitPlaceOrderOpts } from '../../../exchanges/bybit/bybit.order-params';
 import type { ClientOrderIdRule } from '../../../exchanges/clientOrderId';
 import type { StoreData } from '../../../generated/StoreData';
-import type { AccountGreeks, ExchangeName, OptionChainQuery, OptionChainRow } from '../../../types';
+import type { AccountGreeks, ExchangeName, OptionChainQuery, OptionChainRow, OptionChainSummary } from '../../../types';
 import type { BybitIncomeContext } from './bybit.income';
 
 import rateLimit from 'axios-rate-limit';
@@ -102,13 +102,14 @@ import { bybitFeeOverlay } from './bybit.fee-overlay';
 import { fetchBybitIncomeHistory, fetchBybitIncomeHistoryRange } from './bybit.income';
 import { isBybitInverseSymbol, positionUpnlInQuote } from './bybit.inverse';
 import {
+  ambiguousChainError,
   buildOptionChain,
   isBybitOptionSymbol,
   mapBybitCoinGreeks,
-  mapBybitOptionGreeks,
+  mapBybitPositionGreeks,
   mapBybitOptionInstrument,
   mapBybitOptionTicker,
-  optionExpiries,
+  optionChains,
 } from './bybit.options';
 import { BYBIT_TERMINAL_ORDER_STATUSES, mapBybitHistoricalOrder } from './bybit.order-history';
 import { BYBIT_RATE_LIMIT_TABLE, BybitAccountType, BybitProductType, BybitVipLevel } from './bybit.rateLimits';
@@ -1811,6 +1812,8 @@ export class BybitExchange extends BaseExchange {
 
   fetchOptionChain = async (query: OptionChainQuery): Promise<OptionChainRow[]> => {
     this.assertOptionsEnabled();
+    const ambiguous = ambiguousChainError(this.store.markets, query);
+    if (ambiguous) throw ambiguous;
     const { data } = await this.xhr.get(ENDPOINTS.TICKERS, {
       params: { category: 'option', baseCoin: query.underlying },
     });
@@ -1819,9 +1822,9 @@ export class BybitExchange extends BaseExchange {
     return buildOptionChain(this.store.markets, quotes, query);
   };
 
-  fetchOptionExpiries = async (underlying: string): Promise<number[]> => {
+  fetchOptionChains = async (): Promise<OptionChainSummary[]> => {
     this.assertOptionsEnabled();
-    return optionExpiries(this.store.markets, underlying);
+    return optionChains(this.store.markets);
   };
 
   fetchAccountGreeks = async (): Promise<AccountGreeks[]> => {
@@ -3814,7 +3817,7 @@ export class BybitExchange extends BaseExchange {
       lastUpdate: virtualClock.getCurrentTimeMs(),
     };
     if (isBybitOptionSymbol(p.symbol)) {
-      const greeks = mapBybitOptionGreeks(p);
+      const greeks = mapBybitPositionGreeks(p);
       // Options carry no leverage; 1 (not 0) keeps notional / leverage finite for margin math.
       return { ...position, leverage: 1, liquidationPrice: null, option: greeks ? { greeks } : {} };
     }

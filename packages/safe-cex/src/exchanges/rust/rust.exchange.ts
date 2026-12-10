@@ -36,6 +36,7 @@ import type {
   OHLCVOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderHistoryOptions,
@@ -518,7 +519,7 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
   'fetchBalanceInfo',
   'fetchAccountGreeks',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'refreshMarkets',
 ]);
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
@@ -930,11 +931,13 @@ export class RustEngineExchange extends BaseExchange {
 
   override get capabilities() {
     const answers = super.capabilities;
-    if (!this.capabilityRecord?.options) {
+    // An engine without the option record (one that predates it) answers no option read.
+    const options = this.capabilityRecord?.optionCapabilities;
+    if (!options?.chain) {
       answers.optionChain = false;
-      answers.optionExpiries = false;
-      answers.accountGreeks = false;
+      answers.optionChains = false;
     }
+    if (options?.accountGreeks !== 'venue') answers.accountGreeks = false;
     return { ...this.capabilityRecord, ...answers };
   }
 
@@ -4101,9 +4104,9 @@ export class RustEngineExchange extends BaseExchange {
     return this.command({ op: 'fetchOptionChain', query });
   };
 
-  fetchOptionExpiries = (underlying: string): Promise<number[]> => {
+  fetchOptionChains = (): Promise<OptionChainSummary[]> => {
     this.assertOptionQueries();
-    return this.command({ op: 'fetchOptionExpiries', underlying });
+    return this.command({ op: 'fetchOptionChains' });
   };
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
