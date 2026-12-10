@@ -51,9 +51,11 @@ A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends
 `reduceOnly`. Sending it as opening would open a second position, and BingX
 refuses that for its margin (`101204`). Stops with `close` keep `closePosition`. A
-full-position stop read over REST (quantity 0, `closePosition`) records exact native
+full-position `STOP_MARKET`/`TAKE_PROFIT_MARKET` read over REST (quantity 0, `closePosition`) records exact native
 provenance like any other stop, so its trigger moves; the replacement resends
-`closePosition` and its native flags without a quantity (TEALSTREET-NEXT-F51).
+`closePosition` and its native flags with the held opposite position's size as
+`quantity`, which swap requires beside `closePosition` as placement sends it.
+Without that position it is refused before the cancel (TEALSTREET-NEXT-F51).
 
 Hosts connect directly to REST `open-api.bingx.com`, internal public WebSocket
 `ws-market-swap.qq-os.com`, and private WebSocket `open-api-swap.bingx.com`.

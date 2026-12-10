@@ -2406,7 +2406,18 @@ impl Trading {
                 .as_ref()
                 .filter(|v| v.matches(o, &meta.native_kind, &meta.position_side))
             {
-                let params = original.params().ok_or(
+                let opposite = if o.side == OrderSide::Sell {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                };
+                let held = cx
+                    .store
+                    .positions()
+                    .iter()
+                    .find(|p| p.symbol == o.symbol && p.side == opposite)
+                    .map(|p| p.contracts);
+                let params = original.params(held).ok_or(
                     "Exact native protection parameters are unavailable; stop not changed",
                 )?;
                 if replacement.len() != 1 {

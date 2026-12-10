@@ -769,7 +769,8 @@ fn a_rest_read_full_position_stop_can_move() {
         sent.contains("closePosition=true") || sent.contains("\"closePosition\":\"true\""),
         "{sent}"
     );
-    assert!(!sent.contains("quantity"), "{sent}");
+    // BingX swap requires quantity beside closePosition: the held LONG 0.1.
+    assert!(sent.contains("\"quantity\":0.1"), "{sent}");
     assert!(
         sent.contains("stopPrice") && sent.contains("56000"),
         "{sent}"
