@@ -27,6 +27,18 @@ server enable, so every family cap is unchanged and blofin builds the master clo
 The combined module ships both option families and so carries that code. Building the algo
 crates at opt-level "z" in the combined profile would remove ~367 KB but is a speed-policy
 change and is not part of this raise. Both independent order-path CLEARs must cover it.
+On master's merged base of 19494912 B (the Derive raise below) the same +16384 B gives
+19511296 B; CI's measurement on the merge replaces it if it differs.
+
+## 2026-12-09 — Derive private account read
+
+Derive gains session-key login, the subaccount snapshot and the private socket (TEAL-229).
+A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 1927277 B (web and
+Node identical); rule 17 gives ceil((1927277 + 10 KiB) / 1 KiB) KiB = 1938432 B. The combined
+engine measured 19471004 B locally with the same toolchain; rule 17 gives
+ceil((19471004 + 10 KiB) / 1 KiB) KiB = 19481600 B. CI's sealed measurement replaces either if
+it differs. That cap was 73728 B over the public venue's 19407872 B; on master's merged base of
+19421184 B (below) the same increase gives 19494912 B.
 
 ## 2026-12-09 — Derive family (new)
 

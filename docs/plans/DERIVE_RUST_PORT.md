@@ -145,6 +145,36 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
   after open and after each heartbeat. The server replies with the text `pong`, which is ignored.
 - A connection may hold at most 10,000 channels, and an IP at most 4 connections.
 
+## Private account (PR 3)
+
+Credentials: `key` is the owner wallet (a public address the venue reads) and
+`secret` is the session key, the only custody. Local signer setup takes `secret`
+and leaves `key` alone. `deriveSubaccountId` picks a subaccount.
+
+- **Login.** Every private REST call carries `X-DeriveWallet`, `X-DeriveTimestamp`
+  and `X-DeriveSignature` (EIP-191 over the millisecond stamp), signed fresh at
+  dispatch. The private socket sends `public/login` with the same fields and id
+  `"login"`. That reply is the only auth evidence; interests wait for it.
+- **Subaccount.** `private/get_subaccounts {wallet}` when none is configured:
+  one id is used; none refuses startup ("deposit on Derive first"); several refuse
+  startup ("choose one in the account settings"). Error codes 14xxx are
+  authentication refusals and fail startup before the first snapshot.
+- **Snapshot.** `private/get_subaccount {subaccount_id}` at startup, on a
+  `balances` or `trades` frame, and every 10 s. It carries positions, open orders
+  and margin:
+  - balance total = `subaccount_value`, free = `max(initial_margin, 0)`,
+    used = `max(total − free, 0)`, upnl = sum of position PnL;
+  - positions are perps only, id = symbol, cross margin, one-way, leverage from the
+    row (1 when absent). Each position's leverage is that market's setting; a
+    market with no position keeps its last setting;
+  - open orders commit only if no streamed order row landed while the read was in
+    flight. Otherwise another read follows.
+- **Streams.** `{id}.balances`, `{id}.orders` and `{id}.trades` in one subscribe
+  frame. An open or untriggered order row upserts; filled, cancelled, rejected and
+  expired rows remove it. A trade is one fill keyed by `trade_id` (a replayed frame
+  is not a second fill), with its fee and realized PnL. `label` is the client
+  order id.
+
 ## Attribution
 
 The `referral_code` on every order-writing call is the single crate constant

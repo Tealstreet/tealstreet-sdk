@@ -8,10 +8,10 @@ import { venueFamily } from '../hosts/wasm/js/venues.mjs';
 const copy = (suite) => structuredClone(expectedGateCases(suite));
 
 test('suite registry preserves every primary, alias, profile and network replay', () => {
-  const exceptional = { binance: 3, bybit: 11, okx: 9, orderly: 11, coinbase: 9, derive: 1, asterdex: 3, lighter: 3, 'lighter-robinhood': 3, bitget: 3, hyperliquid: 3, bingx: 4 };
+  const exceptional = { binance: 3, bybit: 11, okx: 9, orderly: 11, coinbase: 9, asterdex: 3, lighter: 3, 'lighter-robinhood': 3, bitget: 3, hyperliquid: 3, bingx: 4 };
   assert.equal(GATE_SUITES.length, 36);
   // Retired venues remove only their own replay cases.
-  assert.equal(GATE_SUITES.reduce((total, suite) => total + expectedGateCases(suite).length, 0), 111);
+  assert.equal(GATE_SUITES.reduce((total, suite) => total + expectedGateCases(suite).length, 0), 112);
   for (const suite of GATE_SUITES) {
     const cases = expectedGateCases(suite);
     assert.equal(cases.length, exceptional[suite] ?? 2, suite);
@@ -56,8 +56,6 @@ test('coverage rejects missing, duplicate and substituted identities even when t
   for (const suite of GATE_SUITES) {
     const cases = copy(suite);
     assert(validateGateCoverage(suite, cases.slice(1)).some((error) => error.startsWith('missing gate case:')), suite);
-    // A public-only suite (Derive until its private read lands) has no second case to duplicate.
-    if (cases.length < 2) continue;
     cases[1] = cases[0];
     const errors = validateGateCoverage(suite, cases);
     assert(errors.some((error) => error.startsWith('duplicate gate case')), suite);
