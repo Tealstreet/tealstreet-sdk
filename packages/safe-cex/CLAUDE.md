@@ -96,6 +96,11 @@ emits only allowlisted `error_command` values. This is caller-operation evidence
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
 
+A failed amend may carry closed `amendTarget: { orderType, reduceOnly, market }`
+(engine `AmendTarget`; market is `perp`, `builderPerp` or `spot`, never a symbol).
+Host, worker clone and `classifiedError` keep it; `exchangeErrorTags` emits
+`amend_order_type`, `amend_reduce_only` and `amend_market`. Hyperliquid sets it.
+
 `classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
 caller warning presentation. Its NotSent/no-effects contract is documented in
 `sdk-rs/README.md`; all-NotSent element reports are not an applied partial.

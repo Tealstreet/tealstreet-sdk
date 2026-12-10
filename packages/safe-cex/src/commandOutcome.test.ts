@@ -13,6 +13,21 @@ import {
 
 // The worker and normal CLI share this exact allowlist at their clone boundary.
 describe('command outcome serialization', () => {
+  it('carries an amend target across the worker clone into closed diagnostic tags', () => {
+    const amendTarget = { orderType: 'stop_market', reduceOnly: false, market: 'builderPerp' };
+    const restored = deserializeCommandError(
+      structuredClone(serializeCommandError({ message: 'not sent', outcome: 'notSent', amendTarget: { ...amendTarget, symbol: 'X' } })),
+    );
+    expect(restored.amendTarget).toEqual(amendTarget);
+    expect(classifiedError(restored)?.amendTarget).toEqual(amendTarget);
+    expect(exchangeErrorTags(restored)).toMatchObject({
+      amend_order_type: 'stop_market',
+      amend_reduce_only: 'false',
+      amend_market: 'builderPerp',
+    });
+    expect(exchangeErrorTags({ amendTarget: { ...amendTarget, market: 'BTC-PERP' } })).not.toHaveProperty('amend_market');
+  });
+
   it('preserves the terminal route cause through worker cloning and diagnostic tags', () => {
     const detail = { kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' };
     const restored = deserializeCommandError(structuredClone(serializeCommandError({ message: 'route refused', ...detail })));

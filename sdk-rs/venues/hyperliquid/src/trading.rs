@@ -121,6 +121,8 @@ struct Job {
     journal: write_plan::Journal,
     replacement: Option<String>,
     amend_source: Option<String>,
+    /// Closed diagnostics for the amended order, attached to the amend's failure.
+    amend_target: Option<safe_cex_engine::error::AmendTarget>,
     amend_filled: bool,
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
@@ -499,6 +501,7 @@ impl Hyperliquid {
         }
         let mut replacement = None;
         let mut amend_source = None;
+        let mut amend_target = None;
         let mut replacing_stop = None;
         let mut replacing_order = None;
         let mut amend_size = None;
@@ -615,17 +618,21 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
                     return;
                 };
+                let target = self.amend_target(cx, &old);
                 let linked = self.account.native_linked_orders.contains(&id);
                 let linked_refusal =
                     |text: &str| safe_cex_engine::protective_amend::refused(Some(text.to_owned()));
                 if linked && !self.account.native_linked_parents.contains(&id) {
-                    cx.refuse_command(Operation::Mutation, linked_refusal(protective::LINKED_LEG));
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        linked_refusal(protective::LINKED_LEG).amend_target(target),
+                    );
                     return;
                 }
                 if linked && (old.filled > 0. || amount.is_some_and(|total| total != old.amount)) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        linked_refusal(protective::LINKED_ENTRY),
+                        linked_refusal(protective::LINKED_ENTRY).amend_target(target),
                     );
                     return;
                 }
@@ -637,7 +644,8 @@ impl Hyperliquid {
                 if !matches!(old.status, OrderStatus::Open | OrderStatus::Creating) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent("Hyperliquid order is not available for amendment"),
+                        not_sent("Hyperliquid order is not available for amendment")
+                            .amend_target(target),
                     );
                     return;
                 }
@@ -696,7 +704,7 @@ impl Hyperliquid {
                 if linked && !native {
                     cx.refuse_command(
                         Operation::Mutation,
-                        linked_refusal(protective::LINKED_ENTRY),
+                        linked_refusal(protective::LINKED_ENTRY).amend_target(target),
                     );
                     return;
                 }
@@ -707,7 +715,7 @@ impl Hyperliquid {
                 {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, detail)),
+                        not_sent(modify::unchanged(&old.symbol, detail)).amend_target(target),
                     );
                     return;
                 }
@@ -715,7 +723,8 @@ impl Hyperliquid {
                 if !native && limit_amend(&old, &opts) && post_only(&opts) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES)),
+                        not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES))
+                            .amend_target(target),
                     );
                     return;
                 }
@@ -727,17 +736,18 @@ impl Hyperliquid {
                 let cloid = match cloid {
                     Ok(c) => c,
                     Err(e) => {
-                        cx.refuse_command(Operation::Mutation, not_sent(e));
+                        cx.refuse_command(Operation::Mutation, not_sent(e).amend_target(target));
                         return;
                     }
                 };
                 opts.client_order_id = cloid.clone();
                 replacement = cloid;
                 if let Err(error) = self.preflight(cx, std::slice::from_ref(&opts)) {
-                    cx.refuse_command(Operation::Mutation, not_sent(error));
+                    cx.refuse_command(Operation::Mutation, not_sent(error).amend_target(target));
                     return;
                 }
                 amend_source = Some(id);
+                amend_target = Some(target);
                 let steps = if native {
                     replacing_order = None;
                     VecDeque::from([Step::Modify {
@@ -799,6 +809,7 @@ impl Hyperliquid {
                 replacement,
                 amend_deadline: None,
                 amend_source,
+                amend_target,
                 amend_total: amend_size,
                 amend_read: false,
                 amend_quote_read: false,
@@ -817,6 +828,28 @@ impl Hyperliquid {
                 batch: None,
             },
         );
+    }
+    fn amend_target(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+    ) -> safe_cex_engine::error::AmendTarget {
+        use safe_cex_engine::error::MarketClass;
+        let market = if self.spot_market(cx, &order.symbol) {
+            MarketClass::Spot
+        } else if self
+            .coin(cx, &order.symbol)
+            .is_some_and(|coin| coin.contains(':'))
+        {
+            MarketClass::BuilderPerp
+        } else {
+            MarketClass::Perp
+        };
+        safe_cex_engine::error::AmendTarget {
+            order_type: order.kind,
+            reduce_only: order.reduce_only,
+            market,
+        }
     }
     /// Known linkage fences this job's writes unless the sizing read admitted it.
     fn linkage_fenced(&self, job: &Job) -> bool {
@@ -2100,6 +2133,9 @@ impl Hyperliquid {
             };
             if let Err(mut error) = result {
                 error = error.partial_ids(&job.ids);
+                if error.amend_target.is_none() {
+                    error.amend_target = job.amend_target;
+                }
                 let unknown = error.outcome != Some(Outcome::Rejected)
                     || error.kind == Some(ErrorKind::RateLimited);
                 if job.effective

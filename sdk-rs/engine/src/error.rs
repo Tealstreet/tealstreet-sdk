@@ -673,6 +673,9 @@ pub struct VenueError {
     /// A stop or take-profit edit whose replacement was refused after its cancel landed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protection: Option<Protection>,
+    /// The closed shape of the order a failed amend targeted, for diagnostics only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amend_target: Option<AmendTarget>,
     /// A command's fallback whose words describe its outcome better than its first
     /// failed leg, without claiming `protection` (a put-back of unknown outcome).
     #[serde(skip)]
@@ -683,6 +686,26 @@ impl std::fmt::Debug for VenueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("VenueError { .. }")
     }
+}
+
+/// Closed facts about an amended order: no symbol, price or size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct AmendTarget {
+    pub order_type: crate::model::OrderType,
+    pub reduce_only: bool,
+    pub market: MarketClass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub enum MarketClass {
+    Perp,
+    /// A perp listed by a builder-deployed DEX (Hyperliquid HIP-3).
+    BuilderPerp,
+    Spot,
 }
 
 /// What a refused protective replacement left the position with.
@@ -772,6 +795,11 @@ impl VenueError {
 
     pub fn cause_code(mut self, code: ErrorCause) -> Self {
         self.cause_code = Some(code);
+        self
+    }
+
+    pub fn amend_target(mut self, target: AmendTarget) -> Self {
+        self.amend_target = Some(target);
         self
     }
 

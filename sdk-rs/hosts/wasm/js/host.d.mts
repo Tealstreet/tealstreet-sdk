@@ -33,6 +33,13 @@ export type HistoryDecodeDetail = {
   };
 };
 export function historyDecodeOf(value: unknown): HistoryDecodeDetail | undefined;
+/** Closed facts of the order a failed amend targeted (`engine/src/error.rs` `AmendTarget`). */
+export interface AmendTargetDetail {
+  orderType: 'market' | 'limit' | 'conditional' | 'stop_market' | 'take_profit_market' | 'trailing_stop_market';
+  reduceOnly: boolean;
+  market: 'perp' | 'builderPerp' | 'spot';
+}
+export function amendTargetOf(value: unknown): AmendTargetDetail | undefined;
 
 export interface BingxWriteShapeDetail {
   endpointFamily: 'order' | 'amend' | 'cancelReplace' | 'cancelAll';
@@ -181,6 +188,7 @@ export interface VenueErrorDetail {
   causeCode?: string;
   historyDecode?: HistoryDecodeDetail;
   bingxWriteShape?: BingxWriteShapeDetail;
+  amendTarget?: AmendTargetDetail;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
@@ -301,6 +309,7 @@ export class ExchangeError extends Error {
   readonly causeCode?: string;
   readonly historyDecode?: HistoryDecodeDetail;
   readonly bingxWriteShape?: BingxWriteShapeDetail;
+  readonly amendTarget?: AmendTargetDetail;
   readonly venueCode?: string;
   readonly venueMessage?: string;
   readonly retryAfterMs?: number;

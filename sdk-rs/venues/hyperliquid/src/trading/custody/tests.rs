@@ -37,6 +37,7 @@ impl Venue for RetirementProbe {
             journal: Default::default(),
             replacement: None,
             amend_source: None,
+            amend_target: None,
             amend_filled: false,
             cancel_missed: false,
             amend_total: None,
