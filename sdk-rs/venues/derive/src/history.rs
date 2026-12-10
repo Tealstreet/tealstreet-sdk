@@ -43,6 +43,8 @@ pub struct Request {
     from: Option<u64>,
     to: u64,
     limit: usize,
+    /// Rows the earlier stages kept; each stage's limit counts only its own rows.
+    stage_start: usize,
     page: u32,
     rows: usize,
     fresh: usize,
@@ -363,6 +365,7 @@ impl Derive {
                 None if from.is_some() => usize::MAX,
                 None => DEFAULT_LIMIT,
             },
+            stage_start: 0,
             page: 1,
             rows: 0,
             fresh: 0,
@@ -625,7 +628,7 @@ impl Derive {
             next: more.then(|| (r.page + 1).to_string()),
             rows: r.rows,
             fresh: r.fresh,
-            want_more: staged < r.limit,
+            want_more: staged - r.stage_start < r.limit,
         });
         r.retire_leg(cx);
         match step {
@@ -648,6 +651,7 @@ impl Derive {
         }
         if r.kind == Kind::IncomeTrades && r.include("FUNDING_FEE") {
             r.kind = Kind::Funding;
+            r.stage_start = r.history.accepted_len();
             if !r.history.restart_stage() {
                 self.history_reject(cx, r, VenueError::new("Derive history stage failed"));
                 return;
