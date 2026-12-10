@@ -478,6 +478,10 @@ response; no claim is made that one schema change explains all historical alerts
 Inspection streams a closed set of fields and types instead of constructing a JSON
 tree. Optional diagnostic storage keeps the engine's original two-byte footprint;
 ordinary errors and socket-auth queues retain their existing allocation budgets.
+An income page whose successful envelope carries `"data": null` is an empty page
+(TEALSTREET-NEXT-F5N: BingX's answer for an income window with no rows). Only an
+explicit `null` on income qualifies; a missing or non-array `data`, and any
+orders page, still fail as `dataShape`.
 
 REST order history accepts documented `PARTIALLYFILLED` as open and `FAILED` as
 canceled alongside the existing status spellings. Other unknown states still
