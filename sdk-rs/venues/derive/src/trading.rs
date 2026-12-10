@@ -52,6 +52,8 @@ struct Step {
 enum Call {
     Order {
         params: Box<OrderParams>,
+        /// The size, for the fee cap recomputed when the order is released.
+        amount: f64,
         asset: String,
         sub_id: String,
         lifetime_sec: u64,
@@ -239,18 +241,11 @@ impl Derive {
                     ) {
                         return Err("Derive market orders execute immediately".into());
                     }
-                    let (min, max) = self
-                        .bounds
-                        .get(&opts.symbol)
-                        .copied()
-                        .filter(|(min, max)| *min > 0. && *max > 0.)
-                        .ok_or("Derive market orders need the market's live price band")?;
-                    // The band is the protection a market order gets; align it inward.
-                    let limit = if opts.side == OrderSide::Buy {
-                        floor_to(max, market.precision.price)
-                    } else {
-                        ceil_to(min, market.precision.price)
-                    };
+                    let limit = self.market_limit(
+                        &opts.symbol,
+                        opts.side == OrderSide::Buy,
+                        market.precision.price,
+                    )?;
                     ("market", None, limit)
                 }
                 _ => {
@@ -310,6 +305,7 @@ impl Derive {
                         label: opts.client_order_id.clone(),
                         referral_code: crate::REFERRAL_CODE,
                     }),
+                    amount,
                     asset: identity.base_asset_address.clone(),
                     sub_id: identity.base_asset_sub_id.clone(),
                     lifetime_sec: if immediate {
@@ -325,6 +321,54 @@ impl Derive {
             return Err("Derive order batch is empty".into());
         }
         Ok(steps)
+    }
+
+    /// The band protecting a market order, aligned inward to the tick.
+    fn market_limit(&self, symbol: &str, buy: bool, tick: f64) -> Result<f64, String> {
+        let (min, max) = self
+            .bounds
+            .get(symbol)
+            .copied()
+            .filter(|(min, max)| *min > 0. && *max > 0.)
+            .ok_or("Derive market orders need the market's live price band")?;
+        Ok(if buy {
+            floor_to(max, tick)
+        } else {
+            ceil_to(min, tick)
+        })
+    }
+
+    /// A queued order signs the band and index in force when it is released, as the
+    /// reference does, not those it was admitted under.
+    fn price_at_release(
+        &self,
+        cx: &Cx<'_, Pending>,
+        params: &mut OrderParams,
+        amount: f64,
+    ) -> Result<(), String> {
+        let market = cx
+            .store
+            .market_by_id(&params.instrument_name)
+            .ok_or("Unknown Derive market")?;
+        let identity = self
+            .signing
+            .get(&params.instrument_name)
+            .ok_or("Derive market signing data is missing")?;
+        if params.order_type == "market" {
+            let limit = self.market_limit(
+                &market.symbol,
+                params.direction == "buy",
+                market.precision.price,
+            )?;
+            params.limit_price = decimal(limit)?;
+        }
+        let limit = params
+            .limit_price
+            .parse::<f64>()
+            .map_err(|_| "Invalid Derive order number")?;
+        let index = cx.store.ticker(&market.symbol).map_or(0., |t| t.index);
+        params.max_fee = max_fee(identity, limit, index, amount)?;
+        Ok(())
     }
 
     fn cancel_steps(
@@ -436,11 +480,14 @@ impl Derive {
         let rest = self.rest();
         let (url, body, recipe): Outbound = match step.call {
             Call::Order {
-                params,
+                mut params,
+                amount,
                 asset,
                 sub_id,
                 lifetime_sec,
             } => {
+                self.price_at_release(cx, &mut params, amount)
+                    .map_err(not_sent)?;
                 let (_, identity, claim) = slots
                     .select_with_nonce(CredentialRole::Mutation, &safe_cex_engine::nonce::DERIVE)
                     .map_err(|e| e.sign_error().venue_error())?;
@@ -651,10 +698,10 @@ impl Derive {
             }
         };
         let order_ids = match &request.effect {
-            Effect::Place => match serde_json::from_str::<OrderResult>(result) {
-                Ok(placed) => {
-                    let id = placed.order.order_id.clone();
-                    if let Some(order) = self.order_row(cx, &placed.order) {
+            Effect::Place => match placed_order(result) {
+                Some((id, row)) => {
+                    // A row that does not decode is left to the snapshot that follows.
+                    if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
                         match order.status {
                             OrderStatus::Open => cx.store.upsert_order(order),
                             _ => cx.store.remove_orders(&[order.id.as_str()]),
@@ -662,7 +709,7 @@ impl Derive {
                     }
                     vec![id]
                 }
-                Err(_) => {
+                None => {
                     let error = unknown("Derive order reply has no order id");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
                     self.request_snapshot(cx);
@@ -840,8 +887,24 @@ impl Request {
 }
 
 #[derive(Deserialize)]
-struct OrderResult {
-    order: crate::account::WireOrder,
+struct OrderResult<'a> {
+    #[serde(borrow)]
+    order: &'a serde_json::value::RawValue,
+}
+
+#[derive(Deserialize)]
+struct PlacedId {
+    order_id: String,
+}
+
+/// The placed order's id, which completes the command, and its row if that decodes.
+fn placed_order(result: &str) -> Option<(String, Option<crate::account::WireOrder>)> {
+    let order = serde_json::from_str::<OrderResult<'_>>(result).ok()?.order;
+    let id = serde_json::from_str::<PlacedId>(order.get())
+        .ok()
+        .map(|placed| placed.order_id)
+        .filter(|id| !id.is_empty())?;
+    Some((id, serde_json::from_str(order.get()).ok()))
 }
 
 #[derive(Deserialize)]
