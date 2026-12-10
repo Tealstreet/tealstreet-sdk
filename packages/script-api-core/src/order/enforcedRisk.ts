@@ -397,7 +397,14 @@ type WalkEntry = LossWalkOrder & {
   /** The working entry it walks (never the candidate's legs). */
   resting?: BeyondCause;
 };
-type WalkStop = LossWalkOrder & { role: 'stop'; orderId?: string; exitPrice: number; marketExit: boolean };
+type WalkStop = LossWalkOrder & {
+  role: 'stop';
+  orderId?: string;
+  exitPrice: number;
+  marketExit: boolean;
+  /** An entry's own bracket at or through that entry's price: it exists only once the entry has filled. */
+  atOwnFill?: true;
+};
 type WalkItem = WalkEntry | WalkStop;
 
 interface TradeModel {
@@ -421,6 +428,14 @@ interface TradeModel {
   readonly beyondUnknownEntries?: readonly EnforcedRiskUnknownBracketEntry[];
   /** Every working entry the walk finds beyond the last stop (never the candidate): `entriesToClear` names them. */
   readonly beyondCauses?: readonly BeyondCause[];
+  /** Every working entry the walk holds (never the candidate). */
+  readonly resting?: readonly BeyondCause[];
+  /**
+   * The working entries each of the walk's views finds beyond the last stop: per order, the whole position, flat, and
+   * each of those again with only the entries that carry no stop of their own (`bare.`). An edit strands an entry anew
+   * where a view finds it that did not before (review A B2).
+   */
+  readonly beyondByView?: Readonly<Record<string, readonly BeyondCause[]>>;
   /** A resting entry with no known stop of its own walks beside one (or a resting candidate) that carries a stop. */
   readonly mixedBrackets?: true;
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
@@ -484,7 +499,7 @@ const modelTrade = (
   options: ModelOptions = {},
 ): TradeModel => {
   const model = walkTrade(book, side, policy, position, options);
-  if (!model.mixedBrackets || !coversEveryEntry(model)) return model;
+  if (!model.mixedBrackets) return model;
   const restingCandidate = (options.candidateLegs ?? []).some(
     (leg) => !(leg.marketFilled && leg.trigger === undefined),
   );
@@ -495,11 +510,16 @@ const modelTrade = (
       ? { candidateLegs: undefined, attachedStop: undefined, carryBracket: false }
       : {}),
   });
-  if (bare.unknown || coversEveryEntry(bare)) return model;
+  const beyondByView = {
+    ...model.beyondByView,
+    ...Object.fromEntries(Object.entries(bare.beyondByView ?? {}).map(([view, causes]) => [`bare.${view}`, causes])),
+  };
+  if (bare.unknown || coversEveryEntry(bare) || !coversEveryEntry(model)) return { ...model, beyondByView };
   const stranded = (bare.beyondCauses ?? []).map((cause) => cause.named);
   const { beyondUnknownEntries: _covered, ...rest } = model;
   return {
     ...rest,
+    beyondByView,
     committedLoss: Infinity,
     entriesBeyondLastStop: bare.entriesBeyondLastStop,
     candidateBeyondLastStop: bare.candidateBeyondLastStop,
@@ -863,6 +883,8 @@ const walkTrade = (
       overrideStopPriced,
       ...unknownOutput(),
       ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
+      ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
+      beyondByView: { flat: beyondCauses },
       ...(mixedBrackets ? { mixedBrackets } : {}),
     };
   }
@@ -905,8 +927,9 @@ const walkTrade = (
   for (const leg of ridingLegs) addEntry(leg, true, carriedBracket);
   const stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
 
-  // Ties: an entry fills before a stop at the same price.
-  const tieRank = (item: WalkItem) => (item.role === 'entry' ? 0 : 1);
+  // Ties: a stop fires on a touch, before an entry at its price can fill (TEAL-485), but an entry's own bracket at its
+  // price exists only once that entry has filled.
+  const tieRank = (item: WalkItem) => (item.role === 'entry' ? 1 : item.atOwnFill ? 2 : 0);
   const walkOrder = (a: WalkItem, b: WalkItem) =>
     a.price === b.price ? tieRank(a) - tieRank(b) : isLong ? b.price - a.price : a.price - b.price;
   walkItems.sort(walkOrder);
@@ -928,6 +951,7 @@ const walkTrade = (
             filled: 0,
             remaining: item.remaining,
             reduceOnly: true,
+            ...(at === item.price ? { atOwnFill: true as const } : {}),
           },
         ];
       }),
@@ -1014,6 +1038,18 @@ const walkTrade = (
   const perOrderCauses = (unbracketed.length > 0 ? unbracketed : strandedRows).flatMap((item) =>
     item.resting ? [item.resting] : [],
   );
+  // never flat, the trade ends open: every entry it fills opens into a position nothing closes
+  const openRows =
+    laterPhase.length === 0 && remaining > EPSILON
+      ? steps.flatMap((step) => (step.order.role === 'entry' && !step.order.candidate ? [step.order] : []))
+      : [];
+  const openUnbracketed = openRows.filter((item) => item.bracket === undefined);
+  const perOrderView =
+    openRows.length > 0
+      ? (openUnbracketed.length > 0 ? openUnbracketed : openRows).flatMap((item) =>
+          item.resting ? [item.resting] : [],
+        )
+      : perOrderCauses;
 
   /**
    * Open, a venue may apply an attached stop to the whole position, replacing its stop (Bybit's default Full
@@ -1087,23 +1123,44 @@ const walkTrade = (
       return [{ ...item, ...at }];
     });
     // where each entry's nearest possible bracket may flatten the trade: once price reaches it, or at its fill when
-    // the fill is already past it
-    const flattens: { item?: (typeof placed)[number]; point: number; atFill: boolean }[] = placed.flatMap((item) => {
+    // the fill is already past it. `tieStrands`: an entry filling at that very price may fill after it (a stop fires on
+    // a touch, TEAL-485)
+    type Flatten = { item?: (typeof placed)[number]; point: number; tieStrands: boolean };
+    const flattens: Flatten[] = placed.flatMap((item): Flatten[] => {
       if (item.known.length === 0) return [];
       const fill = item.walkAt ?? reference;
       // an unread bracket may sit just past the fill; venues refuse a stop at or through a limit entry's price, so an
       // entry filling at the same price fills first (review B F3: pricing that as beyond would lock same-price ladders)
-      if (item.unreadable) return [{ item, point: fill, atFill: false }];
+      if (item.unreadable) return [{ item, point: fill, tieStrands: false }];
       const nearest = item.known.reduce((near, stop) => (after(near, stop) ? stop : near));
-      return [after(nearest, fill) ? { item, point: nearest, atFill: false } : { item, point: fill, atFill: true }];
+      return [{ item, point: after(nearest, fill) ? nearest : fill, tieStrands: true }];
     });
-    // a bracket may have replaced every full stop: the sized ones alone may then flatten the trade
+    // once a bracket has replaced every full stop (its entry has filled), the sized ones alone may flatten the trade; a
+    // flatten before any bracket can fill is the per-order walk's, whose stops still stand (a full stop reached first
+    // still fires, at that fill included: a stop fires on a touch)
     if (venueStops.some((stop) => stop.remaining === 0)) {
-      const sized = walkItems.filter((item) => item.role !== 'stop' || item.remaining > 0);
+      const firstBracket = placed
+        .filter((item) => item.known.length > 0)
+        .map((item) => item.walkAt ?? reference)
+        .reduce<number | undefined>(
+          (first, fill) => (first === undefined || after(first, fill) ? fill : first),
+          undefined,
+        );
+      const sized = walkItems.filter(
+        (item) =>
+          item.role !== 'stop' ||
+          item.remaining > 0 ||
+          (firstBracket !== undefined && !after(item.price, firstBracket)),
+      );
       const phase = walkLossDirection<WalkItem>({ size: startSize, entryPrice: reference }, sized, (i) => i.remaining);
       const end = phase[phase.length - 1];
-      if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop') {
-        flattens.push({ point: end.order.price, atFill: false });
+      if (
+        end &&
+        end.sizeAfter <= EPSILON &&
+        end.order.role === 'stop' &&
+        (firstBracket === undefined || after(end.order.price, firstBracket))
+      ) {
+        flattens.push({ point: end.order.price, tieStrands: true });
       }
     }
     let total = 0;
@@ -1126,7 +1183,7 @@ const walkTrade = (
         else {
           // with no bracket of its own, another entry's bracket may have closed everything before it fills
           const causes = flattens.filter(
-            (flat) => flat.item !== item && (after(walkAt, flat.point) || (walkAt === flat.point && flat.atFill)),
+            (flat) => flat.item !== item && (after(walkAt, flat.point) || (walkAt === flat.point && flat.tieStrands)),
           );
           past = causes.length > 0;
           if (past && !item.unreadable) {
@@ -1184,6 +1241,8 @@ const walkTrade = (
       : {}),
     ...(ridingBracket === undefined ? {} : { ridingBracket }),
     ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
+    ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
+    beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
   };
 };
@@ -1820,7 +1879,8 @@ export type EnforcedRiskStopEditDecision =
       readonly message: string;
       /**
        * With `unknownBracket`: the entries whose stop loss cannot be read. With `beyondLastStop`: the entries that
-       * would fill after the stops close the trade, to cancel first.
+       * would fill after the stops close the trade, to cancel first. With `exceedsMaxLoss` from a stop moved closer: the
+       * entries that fill after it closes the trade, whose cancel brings it within the max loss.
        */
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     };
@@ -1861,14 +1921,19 @@ const refuseSmaller = (
     : `Stop not made smaller. ${why}`,
 });
 
-/** A stop edit that lowers the position's loss (closer, or larger and not farther), refused. */
+/** With entries resting, a lowering edit is modelled; cancelling them, or a stop past the market, needs no model. */
+const LOWERING_WAY_OUT = "Cancel this side's resting entries first, or move the stop past the market.";
+
+/** A stop edit closer, or larger and not farther, refused. */
 const refuseLowering =
   (larger: boolean) =>
   (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
     kind: 'refuse',
     reason,
     maxLossPrice: null,
-    message: `${larger ? 'Stop not made larger.' : 'Stop not moved.'} ${why}`,
+    message: `${larger ? 'Stop not made larger.' : 'Stop not moved.'} ${why}${
+      reason === 'invalidFeeOrBuffer' || reason === 'stopNotFound' ? ` ${LOWERING_WAY_OUT}` : ''
+    }`,
   });
 
 /** Any working or reserved entry on the side: what a closer stop may leave filling after the trade has closed. */
@@ -1880,26 +1945,74 @@ const hasWorkingEntries = (book: EnforcedRiskBook, side: PositionSide) => {
   );
 };
 
+type EntrySource = Order | EnforcedRiskWorkingEntry;
+
+/** `found` less every entry whose cancel the others make unnecessary: each one left is needed for `ok`. */
+const minimalCancel = (
+  found: readonly BeyondCause[],
+  already: ReadonlySet<EntrySource>,
+  ok: (excluded: ReadonlySet<EntrySource>) => boolean,
+): BeyondCause[] => {
+  const kept = [...found];
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const others = kept.filter((_, j) => j !== i).map((cause) => cause.source);
+    if (ok(new Set([...already, ...others]))) kept.splice(i, 1);
+  }
+  return kept;
+};
+
 /**
- * The entries to cancel so nothing fills past the last stop: every entry the walk finds beyond, then any it finds
- * beyond without those, until none is. Undefined when the walk cannot say (an unknown, or a cause it cannot name).
+ * The entries to cancel, beside `already`, so nothing fills past the last stop: every entry the walk finds beyond, then
+ * any it finds beyond without those, until none is, less any the others make unnecessary. Undefined when the walk
+ * cannot say (an unknown, or a cause it cannot name).
  */
 const entriesToClear = (
-  walk: (excluded: ReadonlySet<Order | EnforcedRiskWorkingEntry>) => TradeModel,
-): EnforcedRiskUnknownBracketEntry[] | undefined => {
-  const excluded = new Set<Order | EnforcedRiskWorkingEntry>();
-  const named: EnforcedRiskUnknownBracketEntry[] = [];
+  walk: (excluded: ReadonlySet<EntrySource>) => TradeModel,
+  already: ReadonlySet<EntrySource> = new Set(),
+): BeyondCause[] | undefined => {
+  const excluded = new Set(already);
+  const found: BeyondCause[] = [];
   for (;;) {
     const model = walk(excluded);
     if (model.unknown) return undefined;
-    if (coversEveryEntry(model)) return named;
+    if (coversEveryEntry(model)) break;
     const fresh = (model.beyondCauses ?? []).filter((cause) => !excluded.has(cause.source));
     if (fresh.length === 0) return undefined;
     for (const cause of fresh) {
       excluded.add(cause.source);
-      named.push(cause.named);
+      found.push(cause);
     }
   }
+  return minimalCancel(found, already, (excluded) => {
+    const model = walk(excluded);
+    return !model.unknown && coversEveryEntry(model);
+  });
+};
+
+/** The same working entry in another read of the book: by order id, or by what it is where it has none. */
+const sameEntry = (a: EnforcedRiskUnknownBracketEntry, b: EnforcedRiskUnknownBracketEntry) =>
+  a.orderId !== undefined || b.orderId !== undefined
+    ? a.orderId === b.orderId
+    : a.side === b.side && a.price === b.price && a.nativeSize === b.nativeSize && a.filled === b.filled;
+
+/** The text of a lowering edit past the max loss: the entries that fill after it closes the trade, to cancel. */
+const lateEntriesText = (entries: readonly EnforcedRiskUnknownBracketEntry[], nearest: number | null) => {
+  const pronoun = (count: number) => (count === 1 ? 'it' : 'them');
+  const resting = entries.filter((entry) => !entry.filled).map(describeEntry);
+  const fills = entries.filter((entry) => entry.filled).map(describeEntry);
+  return [
+    ...(resting.length === 0
+      ? []
+      : [
+          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting)} would fill after this stop closes the trade, and only a farther stop closes ${pronoun(resting.length)}. Cancel ${pronoun(resting.length)} first.`,
+        ]),
+    ...(fills.length === 0
+      ? []
+      : [
+          `The ${fills.length === 1 ? 'fill' : 'fills'} ${listed(fills)}, not in the position yet, may open after this stop closes the trade. Retry when the position updates.`,
+        ]),
+    ...(nearest === null ? [] : [`The nearest stop within the max loss is ${nearest}.`]),
+  ].join(' ');
 };
 
 /** The `beyondLastStop` text of a stop edit or entry stop amend, naming each entry to cancel first. */
@@ -1926,8 +2039,9 @@ const strandedEntriesText = (entries: readonly EnforcedRiskUnknownBracketEntry[]
 };
 
 /**
- * A lowering stop edit that leaves an entry past the last stop: the price nearest the requested one, on the tick and
- * between it and the old price, at which the walk covers every entry. Null when none is closer than the old price.
+ * A closer stop edit refused at the requested price: the price nearest it, on the tick and between it and the old
+ * price, that `coveredAt` passes (a bisection, so the nearest wherever those prices are contiguous; the one returned
+ * always passes). Null when none is closer than the old price.
  */
 const coveringStopPrice = (
   edit: EnforcedRiskStopEdit,
@@ -2030,16 +2144,146 @@ const smallestStopSize = (
 };
 
 /**
- * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, lowers what the position loses, once a
- * larger stop is reduce-only or a close (`notReduceOnly` otherwise: its extra size could open a position). It still asks
- * the model (TEAL-485, Luke's review): a stop that now closes the trade before a resting entry fills leaves that entry
- * with nothing to close it. With no working or reserved entry on the side it passes whatever the data; with one, it
- * passes only where the walk covers every entry. Otherwise UI edits snap to the nearest price that does (between the old
- * and new price, on the tick) and programmatic edits refuse `beyondLastStop`, naming the entries to cancel first; while
- * the trade cannot be modelled, it refuses. A stop moved to the far side of the market (at its size or larger) fires at
- * once and closes the trade, as a close path does, so it passes (R3). Larger and farther is priced like farther. Farther
- * must also leave every entry covered, and passes while committed loss stays within `max(maxLoss, committed loss
- * before)`; past that, UI edits snap to the max-loss price (where it covers every entry) and programmatic amends refuse.
+ * The entries `model` surely leaves beyond the last stop: found by a view that assumes no bracket it cannot read and
+ * none replacing the position's stops (per order or flat, with or without the entries carrying a stop). The whole-
+ * position view may find an entry beyond only through another entry's unread bracket, which may not exist.
+ */
+const surelyBeyond = (model: TradeModel): BeyondCause[] =>
+  Object.entries(model.beyondByView ?? {}).flatMap(([view, causes]) => (view.endsWith('wholePosition') ? [] : causes));
+
+/**
+ * The entries a view of `now` finds beyond the last stop that the same view of `was` did not, and that `was` did not
+ * surely leave there (review A B2).
+ */
+const newlyBeyond = (
+  was: TradeModel,
+  now: TradeModel,
+  same: (a: BeyondCause, b: BeyondCause) => boolean = (a, b) => a.source === b.source,
+): BeyondCause[] => {
+  const already = surelyBeyond(was);
+  const found: BeyondCause[] = [];
+  for (const [view, causes] of Object.entries(now.beyondByView ?? {})) {
+    const before = [...already, ...(was.beyondByView?.[view] ?? [])];
+    for (const cause of causes) {
+      if (!before.some((old) => same(old, cause)) && !found.some((seen) => seen.source === cause.source))
+        found.push(cause);
+    }
+  }
+  return found;
+};
+
+/**
+ * A stop edit closer, or larger and not farther, with entries resting on the side. It strands an entry anew where one of
+ * the walk's views finds that entry beyond the last stop, the same view of the old stop did not, and no view of the old
+ * stop surely left it there, or where,
+ * with those already stranded set aside (as if cancelled), the walk finds any beyond (review A B2: an entry already
+ * stranded never refuses the edit by itself; one found beyond only through a bracket that may not exist is judged).
+ * With them set aside, committed loss must also stay within `max(maxLoss, committed loss before)` (review B B1: a
+ * nearer stop can close the trade before an entry fills, leaving only a farther stop to close it). Otherwise UI edits
+ * snap to the nearest tick between the old and new price that does neither, and programmatic edits refuse, naming the
+ * entries to cancel first.
+ */
+const decideLoweringStopEdit = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  position: SidePosition,
+  before: TradeModel,
+  edit: EnforcedRiskStopEdit,
+  mode: 'snap' | 'refuse',
+  walkAt: (price: number, excludeEntries?: ReadonlySet<EntrySource>) => TradeModel,
+): EnforcedRiskStopEditDecision => {
+  const larger = stopSizeChange(edit) === 'larger';
+  const walkFrom = (excludeEntries: ReadonlySet<EntrySource>) =>
+    excludeEntries.size === 0
+      ? before
+      : modelTrade(book, side, policy, position, {
+          stopOverride: { orderId: edit.orderId, price: edit.fromPrice, nativeSize: edit.fromNativeSize },
+          excludeEntries,
+        });
+  const strandedBy = (model: TradeModel) => new Set(surelyBeyond(model).map((cause) => cause.source));
+  const stranded = strandedBy(before);
+  /** The edit at `price`, with `cancelled` cancelled first; `fits` when it strands nothing anew within the loss bound. */
+  const judge = (price: number, cancelled: ReadonlySet<EntrySource> = new Set()) => {
+    const was = walkFrom(cancelled);
+    const all = walkAt(price, cancelled);
+    const setAside = new Set([...(cancelled.size > 0 ? strandedBy(was) : stranded), ...cancelled]);
+    const rest = walkAt(price, setAside);
+    const restWas = walkFrom(setAside);
+    const known = !all.unknown && !rest.unknown && rest.overrideStopPriced;
+    const fresh = known ? [...newlyBeyond(was, all), ...newlyBeyond(restWas, rest)] : [];
+    // with those set aside, the old stop left every entry covered and the new one does not, naming none
+    const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
+    const strands = !known || fresh.length > 0 || unnamed;
+    const withinLoss = rest.committedLoss <= Math.max(rest.maxLoss, restWas.committedLoss) + EPSILON;
+    return { rest, fresh, strands, fits: !strands && withinLoss };
+  };
+  const after = judge(edit.toPrice);
+  if (after.rest.unknown) {
+    const entries = after.rest.unknownBracketEntries;
+    return withEntries(refuseLowering(larger)(after.rest.unknown, refusalText(after.rest.unknown, entries)), entries);
+  }
+  if (after.fits) return { kind: 'allow' };
+  const nearest = coveringStopPrice(edit, side, book.ctx.market.precision.price, (price) => judge(price).fits);
+  if (mode === 'snap' && nearest !== null) return { kind: 'snap', price: nearest };
+  const prefix = larger ? 'Stop not made larger' : 'Stop not moved';
+  if (after.strands) {
+    // what each cancel leaves stranded anew, until cancelling them all clears it, less any the others make unnecessary
+    const found: BeyondCause[] = [];
+    for (let round = 0; round < 8; round++) {
+      const cancelled = new Set(found.map((cause) => cause.source));
+      const at = judge(edit.toPrice, cancelled);
+      if (!at.strands) break;
+      const setAside = new Set([...(cancelled.size > 0 ? strandedBy(walkFrom(cancelled)) : stranded), ...cancelled]);
+      const fresh = [
+        ...at.fresh,
+        ...(entriesToClear((excluded) => walkAt(edit.toPrice, excluded), setAside) ?? []),
+      ].filter(
+        (cause, k, all) => !cancelled.has(cause.source) && all.findIndex((c) => c.source === cause.source) === k,
+      );
+      if (fresh.length === 0) break;
+      found.push(...fresh);
+    }
+    const clears = (cancelled: ReadonlySet<EntrySource>) => !judge(edit.toPrice, cancelled).strands;
+    const entries = (
+      clears(new Set(found.map((cause) => cause.source))) ? minimalCancel(found, new Set(), clears) : found
+    ).map((cause) => cause.named);
+    return {
+      kind: 'refuse',
+      reason: 'beyondLastStop',
+      maxLossPrice: null,
+      message: `${prefix}. ${strandedEntriesText(entries, nearest ?? undefined)}`,
+      ...(entries.length > 0 ? { unknownBracketEntries: entries } : {}),
+    };
+  }
+  // the entries that fill once this stop has closed the trade: cancelling them brings it back within the max loss
+  const fitsWithout = (cancelled: ReadonlySet<EntrySource>) => judge(edit.toPrice, cancelled).fits;
+  const others = (after.rest.resting ?? []).filter((cause) => !stranded.has(cause.source));
+  const late = fitsWithout(new Set(others.map((cause) => cause.source)))
+    ? minimalCancel(others, new Set(), fitsWithout).map((cause) => cause.named)
+    : [];
+  return {
+    kind: 'refuse',
+    reason: 'exceedsMaxLoss',
+    maxLossPrice: nearest,
+    message: `${prefix}: that price risks more than the max loss.${
+      late.length > 0 || nearest !== null ? ` ${lateEntriesText(late, nearest)}` : ''
+    }`,
+    ...(late.length > 0 ? { unknownBracketEntries: late } : {}),
+  };
+};
+
+/**
+ * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, once a larger stop is reduce-only or a
+ * close (`notReduceOnly` otherwise: its extra size could open a position), still asks the model (TEAL-485, Luke's
+ * review): a stop that now closes the trade before a resting entry fills leaves that entry with nothing to close it, or
+ * only a farther stop. With no working or reserved entry on the side it passes whatever the data (a stop-limit, whose
+ * limit the edit keeps, is checked against the max loss where the data allow); with one, `decideLoweringStopEdit`
+ * decides it. A stop moved to the far side of the market (at its size or larger) fires at once and closes the trade, as
+ * a close path does, so it passes (R3). Larger and farther is priced like farther. Farther must also leave every entry
+ * covered, and passes while committed loss stays within `max(maxLoss, committed loss before)` (a fully stopped trade
+ * left partly unstopped never does); past that, UI edits snap to the max-loss price (where it covers every entry and
+ * keeps the trade stopped) and programmatic amends refuse.
  * A smaller stop can leave part of the position unstopped, so the whole committed loss decides it against the same
  * bound; past it, UI edits snap to the smallest size within it at the new price (rounded up to the lot) and
  * programmatic amends refuse. Over-risked, a farther or smaller edit is refused. While the trade cannot be modelled
@@ -2101,8 +2345,12 @@ export const decideStopEdit = (
   const closer = isLong ? toPrice > fromPrice : toPrice < fromPrice;
   const lowers = sizeChange === 'larger' ? !farther : sizeChange === 'same' && closer;
   const entriesOnSide = hasWorkingEntries(book, side);
+  // A stop-limit exits at its limit, which the edit leaves where it was: moved closer, it can close more there (review A
+  // N2). With nothing resting only that is checked, and a gap in the data lets it pass as before.
+  const limitExit = validPrice(book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice);
   // nothing can fill after a lowering stop closes the trade
-  if (lowers && !entriesOnSide) return { kind: 'allow' };
+  if (lowers && !entriesOnSide && !limitExit) return { kind: 'allow' };
+  const limitOnly = lowers && !entriesOnSide;
   const refuse = lowers
     ? refuseLowering(sizeChange === 'larger')
     : (reason: EnforcedRiskStopEditRefusal, why: string) =>
@@ -2117,42 +2365,35 @@ export const decideStopEdit = (
     };
   }
   const gap = stopEditDataGap(book, side, policy, edit);
-  if ('reason' in gap) return withEntries(refuse(gap.reason, refusalText(gap.reason, gap.entries)), gap.entries);
+  if ('reason' in gap) {
+    if (limitOnly) return { kind: 'allow' };
+    return withEntries(refuse(gap.reason, refusalText(gap.reason, gap.entries)), gap.entries);
+  }
   const { position, before } = gap;
-  const walkAt = (price: number, excludeEntries?: ReadonlySet<Order | EnforcedRiskWorkingEntry>) =>
+  const walkAt = (price: number, excludeEntries?: ReadonlySet<EntrySource>) =>
     modelTrade(book, side, policy, position, {
       stopOverride: { orderId: edit.orderId, price, nativeSize: edit.toNativeSize },
       ...(excludeEntries ? { excludeEntries } : {}),
     });
   const after = walkAt(toPrice);
   // a stop the walk does not hold would read as adding no loss wherever it moves
+  if (limitOnly && (!after.overrideStopPriced || after.unknown)) return { kind: 'allow' };
   if (!after.overrideStopPriced) return refuse('stopNotFound', STOP_NOT_FOUND_TEXT);
+  if (after.unknown && sizeChange !== 'smaller') {
+    const entries = after.unknownBracketEntries;
+    return withEntries(refuse(after.unknown, refusalText(after.unknown, entries)), entries);
+  }
+  if (lowers) return decideLoweringStopEdit(book, side, policy, position, before, edit, mode, walkAt);
   if (sizeChange !== 'smaller' && !coversEveryEntry(after)) {
-    if (after.unknown) {
-      const entries = after.unknownBracketEntries;
-      return withEntries(refuse(after.unknown, refusalText(after.unknown, entries)), entries);
-    }
-    const entries = entriesToClear((excluded) => walkAt(toPrice, excluded));
-    const coveredAt = (price: number) => {
-      const model = walkAt(price);
-      return model.overrideStopPriced && coversEveryEntry(model);
-    };
-    const covering = lowers ? coveringStopPrice(edit, side, book.ctx.market.precision.price, coveredAt) : null;
-    if (mode === 'snap' && covering !== null) return { kind: 'snap', price: covering };
-    const prefix = lowers
-      ? sizeChange === 'larger'
-        ? 'Stop not made larger.'
-        : 'Stop not moved.'
-      : 'Stop not moved farther.';
+    const entries = entriesToClear((excluded) => walkAt(toPrice, excluded))?.map((cause) => cause.named);
     return {
       kind: 'refuse',
       reason: 'beyondLastStop',
       maxLossPrice: null,
-      message: `${prefix} ${strandedEntriesText(entries, covering ?? undefined)}`,
+      message: `Stop not moved farther. ${strandedEntriesText(entries)}`,
       ...(entries?.length ? { unknownBracketEntries: entries } : {}),
     };
   }
-  if (lowers) return { kind: 'allow' };
   if (sizeChange === 'smaller') {
     // partially stopped before, the trade's loss is already unbounded: a smaller stop can only add to it
     const beforeLoss = before.committedLoss;
@@ -2161,7 +2402,7 @@ export const decideStopEdit = (
       model.overrideStopPriced &&
       model.committedLoss <= Math.max(model.maxLoss, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity) + EPSILON;
     if (fits(after)) return { kind: 'allow' };
-    if (!(beforeLoss <= before.maxLoss + EPSILON)) return refuseSmaller('overRisked', REFUSAL_TEXT.overRisked);
+    if (!(beforeLoss <= before.maxLoss + EPSILON)) return refuse('overRisked', REFUSAL_TEXT.overRisked);
     const nativeSize = smallestStopSize(book, side, policy, position, edit, fits);
     if (mode === 'snap' && nativeSize !== null) return { kind: 'snap', price: toPrice, nativeSize };
     return {
@@ -2175,12 +2416,18 @@ export const decideStopEdit = (
     };
   }
   const beforeLoss = stoppedLoss(before);
+  // stopped in full before, a stop that leaves part of the trade unstopped is not priced by its stopped part alone
+  const keepsBound = (model: TradeModel) =>
+    !Number.isFinite(before.committedLoss) || Number.isFinite(model.committedLoss);
   // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
-  if (stoppedLoss(after) <= Math.max(after.maxLoss, beforeLoss) + EPSILON) return { kind: 'allow' };
-  if (beforeLoss > before.maxLoss + EPSILON) return refuseFarther('overRisked', REFUSAL_TEXT.overRisked);
+  if (keepsBound(after) && stoppedLoss(after) <= Math.max(after.maxLoss, beforeLoss) + EPSILON) {
+    return { kind: 'allow' };
+  }
+  if (beforeLoss > before.maxLoss + EPSILON) return refuse('overRisked', REFUSAL_TEXT.overRisked);
   const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   // the max-loss search prices the loss alone: a price that leaves an entry past the last stop is no answer
-  const maxLossPrice = fitting !== null && coversEveryEntry(walkAt(fitting)) ? fitting : null;
+  const atFitting = fitting === null ? null : walkAt(fitting);
+  const maxLossPrice = atFitting && coversEveryEntry(atFitting) && keepsBound(atFitting) ? fitting : null;
   if (mode === 'snap' && maxLossPrice !== null) return { kind: 'snap', price: maxLossPrice };
   return {
     kind: 'refuse',
@@ -2226,8 +2473,9 @@ const refuseEntryStopMove = (reason: EnforcedRiskStopEditRefusal, why: string): 
  * stop folded into the side's readable `farthestBrackets` too, so the gate does not depend on whether the host has
  * folded it yet; the host still folds it into its durable record when it sends the amend, as for opening parts. Closer
  * lowers what its entry loses, but its bracket may replace the position's stop and close the trade before another entry
- * fills (TEAL-485): it passes only where the walk of `after` covers every entry, and otherwise refuses `beyondLastStop`,
- * naming the entries to cancel first, or the data gap that stops either book being modelled. A removal
+ * fills (TEAL-485): it passes unless it strands an entry anew (`newlyBeyond`, entries the old book surely left beyond set
+ * aside), and otherwise refuses `beyondLastStop`, naming the entries to cancel first, or the data gap that stops either
+ * book being modelled. A removal
  * always refuses (`removesEntryStop`, round 16): a take profit or close can flatten the position first, and the entry
  * would then fill with no stop. Farther, or added where none was read, passes only while committed loss stays within
  * the max loss (an over-risked book may count more than the venue holds, so it bounds nothing); otherwise, or while
@@ -2280,13 +2528,28 @@ export const decideEntryStopAmend = (
   const [was, now] = models;
   if (closer) {
     if (coversEveryEntry(now)) return { kind: 'allow' };
-    const position = sidePosition(afterFolded, side) as SidePosition;
-    const entries = entriesToClear((excluded) =>
-      modelTrade(afterFolded, side, policy, position, { excludeEntries: excluded }),
+    // entries the old stop surely left beyond are set aside, found again in `after` (review A B2)
+    const already = surelyBeyond(was);
+    const stranded = new Set(
+      (now.resting ?? [])
+        .filter((cause) => already.some((old) => sameEntry(old.named, cause.named)))
+        .map((cause) => cause.source),
     );
+    const position = sidePosition(afterFolded, side) as SidePosition;
+    const walkNow = (excluded: ReadonlySet<EntrySource>) =>
+      modelTrade(afterFolded, side, policy, position, { excludeEntries: excluded });
+    const fresh = newlyBeyond(was, now, (a, b) => sameEntry(a.named, b.named));
+    const rest = walkNow(stranded);
+    if (fresh.length === 0 && !rest.unknown && coversEveryEntry(rest)) return { kind: 'allow' };
+    const entries = [
+      ...fresh,
+      ...(entriesToClear(walkNow, stranded) ?? []).filter(
+        (cause) => !fresh.some((seen) => seen.source === cause.source),
+      ),
+    ].map((cause) => cause.named);
     return {
       ...refuseEntryStopMove('beyondLastStop', strandedEntriesText(entries)),
-      ...(entries?.length ? { unknownBracketEntries: entries } : {}),
+      ...(entries.length > 0 ? { unknownBracketEntries: entries } : {}),
     };
   }
   // the book may count more than the venue holds (an unknown bracket at the record): only the max loss bounds it
