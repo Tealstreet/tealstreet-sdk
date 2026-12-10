@@ -42,7 +42,7 @@ every brand; `brand.flags` only decides which spelling help shows.
   stopped-with-remaining gets `failAction`, stopped-and-filled is a
   no-op. `terminate()` cancels pending slice timers.
 
-- **Options** — `scale`, `chase` and `twap` refuse an option market
+- **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
   (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
   CALL/PUT, never symbol text) with the same words as the Rust algos'
   `option_refusal` (TEAL-426). The standalone CLI still runs the TS chaser and
