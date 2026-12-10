@@ -145,7 +145,12 @@ before editing:
   anew and keeps committed loss within `max(maxLoss, committed loss before)`,
   both judged with the entries the old stop already left beyond set aside as
   if cancelled (review A B2: long 1 @ 100 stopped at 90 with a stopless buy at
-  85, 90 → 97 passes). Already left beyond means on its own: walked with every
+  85, 90 → 97 passes). An unbounded reading after the edit never keeps that
+  bound: only a trade partly stopped before and after passes, its stopped
+  part held to it. One read unbounded through tied prices the walk does not
+  price (below) bounds nothing, before or after, for farther and smaller edits
+  too (review B B2, round 4: past six tied stop and buy pairs a closer edit
+  passed as Infinity ≤ Infinity). Already left beyond means on its own: walked with every
   other entry cancelled, a view that assumes no unread or replacing bracket
   (per order or flat) finds it beyond (round 3, review A B1: beside a deeper
   bracketed buy, or a second stopless one, a walk blamed entries the edit then
@@ -227,7 +232,10 @@ before editing:
   the entry carrying the stop may be cancelled first. Wherever the walk covers
   every entry, `modelTrade` walks again with only the resting entries that
   carry no known stop (a resting candidate with a bracket dropped too, an
-  at-once one kept); any entry that walk finds beyond the last stop is beyond,
+  at-once one kept, except flat with no venue or planned stop: its own stop
+  then closes only its own lot, so it goes too; review A B1, round 4: a market
+  buy for 1 stopped at 85 beside a buy at 95 whose bracket cannot be read
+  fitted at 25); any entry that walk finds beyond the last stop is beyond,
   named in `beyondUnknownEntries` (openings) or `unknownBracketEntries` (stop
   edits) to cancel, and the committed loss is unbounded. So is every entry it
   holds where that walk is unbounded with nothing beyond: flat with no venue
@@ -311,20 +319,36 @@ before editing:
   it). A flattened trade keeps no stop. Ties: a stop
   fires on a touch, before an entry at its price can fill (TEAL-485, review
   A B1), so a stop or possible bracket at an entry's price does not cover
-  it; an entry's own bracket exists only once it has filled. For loss the
-  print may fill the entry first, at each tied price on its own, so the
-  per-order walk is priced in every mix of the two orders over those prices
-  and keeps the worst (CodeRabbit r4869130321: long 1 @ 100, a whole
-  stop-limit at 96 with its limit at 80, whole stops at 90 and 70 and
+  it; an entry's own bracket exists only once it has filled. For loss,
+  venues promise no order at one trigger: a stop may fire, an entry fill and
+  another stop fire there. So the per-order walk is priced in every order of
+  the events at each tied price, chosen at each price on its own, and keeps
+  the worst: each order of the entries there, each stop before or after each
+  of them (an entry's own bracket only after it), the stops between two
+  entries worst exit first (round 4, review B B1: long 1 @ 60,000, a whole
+  stop at 59,800, a sized stop for 1 and a sized stop-limit for 0.5 with its
+  limit at 55,000 at 59,000, a whole stop at 58,000 and a stopless buy for 1
+  at 59,000 read 2,332.53; the sized stop spent on the flat trade, the buy,
+  then the stop-limit lose 2,832.03. CodeRabbit r4869130321: long 1 @ 100, a
+  whole stop-limit at 96 with its limit at 80, whole stops at 90 and 70 and
   stopless buys for 1 at 96 and 90 lose 56 entry first at 96 and stop first
-  at 90, where either order everywhere loses 46 or 36). Past six tied prices
-  the mixes are not walked and the trade reads as unbounded (fail closed).
-  Stops at one trigger fire worst exit first
+  at 90, where either order everywhere loses 46 or 36). Past six tied prices,
+  eight events at one price or 256 orders in all, the orders are not walked
+  and the trade reads as unbounded (fail closed, and no edit's bound: above).
+  The whole-position walk's sized flatten from a flat also walks the stops at
+  that flat's own trigger after it, once a bracketed entry there has filled
+  (round 4, review A B2: long 1 @ 100, whole stops at 95 and 70, a sized
+  stop-limit for 0.9 at 95, a buy for 0.1 at 95 stopped at 60 and a stopless
+  buy for 1 at 80; the whole stop at 95 closes the trade, the buy fills and
+  its bracket replaces the stop at 70, the stop-limit closes it and the
+  bracket goes with the position, so the buy at 80 is beyond).
+  Stops at one trigger with no entry between them fire worst exit first
   (round 3, review A B2: a whole stop-limit at 96 with its limit at 88 beside
   a stopless buy at 96 exits both lots at 88, 20.14 rather than 16.18); stop
   first still decides what is stranded. Worst exit first is the worst of
-  every order of those stops: what they close together does not depend on the
-  order, so closing it at the worst exits first costs most (review B N4). The
+  every order of such a run of stops: what they close together does not
+  depend on the order, so closing it at the worst exits first costs most
+  (review B N4). The
   shared walk stops only at exactly zero, so the gate ends each walk at the
   first stop that leaves the trade within `EPSILON` of flat (review B: 0.001 +
   0.017 against a stop for 0.018 leaves 3.5e-18). Hedge legs price on their own. `decideEntryStopAmend` and stop
