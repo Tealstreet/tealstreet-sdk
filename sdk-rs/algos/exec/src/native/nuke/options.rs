@@ -30,10 +30,11 @@ impl Adapter {
         mut uncancelled: Vec<String>,
     ) -> Result<OptionRound, Vec<Value>> {
         let mut round = OptionRound::default();
-        let option_positions = self.without_non_options(open_positions(&self.snapshot()));
+        let mut option_positions = self.without_non_options(open_positions(&self.snapshot()));
         // A close-all cancels nothing else, but every option order still goes first.
         if matches!(mode, "positions" | "pos") {
-            for symbol in self.option_order_symbols(&option_positions) {
+            let swept = self.option_order_symbols(&option_positions);
+            for symbol in swept.iter().cloned() {
                 if self.cx.scope.is_disposed() {
                     return Err(round.ids);
                 }
@@ -51,6 +52,15 @@ impl Adapter {
                         round.failures.push(named(error, "cancel", &symbol));
                         uncancelled.push(symbol);
                     }
+                }
+            }
+            // A buy that filled during the cancels grew or opened a position: size
+            // from the store now, and never close a symbol the round didn't cancel.
+            option_positions = self.without_non_options(open_positions(&self.snapshot()));
+            for position in &option_positions {
+                let symbol = position["symbol"].as_str().unwrap_or("unknown");
+                if !swept.iter().any(|cancelled| cancelled == symbol) {
+                    uncancelled.push(symbol.to_owned());
                 }
             }
         }

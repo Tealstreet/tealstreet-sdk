@@ -415,6 +415,83 @@ async fn close_all_cancels_every_option_order_first_and_only_those() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_all_sizes_the_option_close_from_the_position_after_its_cancels() {
+    LocalSet::new()
+        .run_until(async {
+            let port = port(vec![position(CALL, PositionSide::Long, 0.5)], Some(5.));
+            port.store.borrow_mut().orders = vec![resting(CALL)];
+            // The resting buy fills while its cancel is in flight: 0.5 grows to 1.0.
+            *port.responder.borrow_mut() = Box::new(|command, port| match command {
+                Command::CancelSymbolOrders { .. } => {
+                    let mut store = port.store.borrow_mut();
+                    store.orders.clear();
+                    store.positions = vec![position(CALL, PositionSide::Long, 1.)];
+                    Ok("null".into())
+                }
+                Command::PlaceOrders { orders, .. } => {
+                    let symbol = orders[0].symbol.clone();
+                    port.store
+                        .borrow_mut()
+                        .positions
+                        .retain(|p| p.symbol != symbol);
+                    Ok(r#"["placed"]"#.into())
+                }
+                _ => Ok("null".into()),
+            });
+            nuke(&port, "pos").await.unwrap();
+            let placed = placements(&port);
+            assert_eq!(placed.len(), 1, "{placed:?}");
+            assert_eq!(placed[0].amount, 1., "sized after the cancel, not before");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_all_never_closes_an_option_that_appeared_on_a_symbol_it_did_not_cancel() {
+    LocalSet::new()
+        .run_until(async {
+            const LATE: &str = "BTC-27DEC26-110000-C";
+            let port = port(vec![position(CALL, PositionSide::Long, 0.5)], Some(5.));
+            {
+                let mut store = port.store.borrow_mut();
+                store
+                    .markets
+                    .insert(LATE.into(), market(LATE, 5., Some(5.)));
+                store.option_symbols.insert(LATE.into());
+            }
+            *port.responder.borrow_mut() = Box::new(|command, port| match command {
+                Command::CancelSymbolOrders { .. } => {
+                    port.store
+                        .borrow_mut()
+                        .positions
+                        .push(position(LATE, PositionSide::Long, 0.2));
+                    Ok("null".into())
+                }
+                Command::PlaceOrders { orders, .. } => {
+                    let symbol = orders[0].symbol.clone();
+                    port.store
+                        .borrow_mut()
+                        .positions
+                        .retain(|p| p.symbol != symbol);
+                    Ok(r#"["placed"]"#.into())
+                }
+                _ => Ok("null".into()),
+            });
+            let error = nuke(&port, "pos").await.unwrap_err();
+            let placed = placements(&port);
+            assert_eq!(placed.len(), 1, "{placed:?}");
+            assert_eq!(placed[0].symbol, CALL);
+            let text = message(&error);
+            assert!(
+                text.contains(&format!("{LATE} long option position of 0.2 was left open"))
+                    && text.contains("weren’t confirmed cancelled"),
+                "{text}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_option_whose_cancel_failed_is_not_closed() {
     LocalSet::new()
         .run_until(async {
