@@ -2711,6 +2711,9 @@ export class BaseExchange implements Exchange {
       case 'orderly-ed25519':
       case 'grvt-order':
       case 'grvt-address':
+      case 'derive-address':
+      case 'derive-login':
+      case 'derive-order':
       case 'kucoin-batch':
       case 'hyperliquid-l1':
       case 'hyperliquid-address':

@@ -1,5 +1,8 @@
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide};
-use safe_cex_engine::signing::{Identities, Provider};
+use safe_cex_engine::signing::{
+    Capability, Identities, KeyRef, Operation, Provider, SignError, SignFuture, SignRequest,
+    SignResult, Signer,
+};
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId};
 use safe_cex_venue_derive::sign::login_digest;
 use safe_cex_venue_derive::{Derive, Options};
@@ -34,7 +37,16 @@ impl Harness {
     }
     /// With a claimed session key address, which startup checks against the verified key.
     fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
+        Self::signed_by(subaccount_id, session_key, |provider| provider)
+    }
+    /// With the session key's provider wrapped, as a remote signer stands in for it.
+    fn signed_by(
+        subaccount_id: Option<u64>,
+        session_key: Option<&str>,
+        wrap: fn(Provider) -> Provider,
+    ) -> Self {
         let (provider, identities) = signer();
+        let provider = wrap(provider);
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
@@ -314,5 +326,56 @@ fn login_frame_then_stream_orders_and_fills() {
         h.requests
             .iter()
             .any(|r| r.url.ends_with("/private/get_subaccount"))
+    );
+}
+
+/// Signs with the session key but answers each statement with `edit` applied to its
+/// hash, as a remote signer that hashed some other statement would.
+struct StatementHash(Provider, fn(&mut Vec<u8>));
+
+impl StatementHash {
+    fn answer(&self, request: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        let mut result = self.0.sign_ready(request)?;
+        if let (Ok(result), Some(Operation::Sha256 { .. })) =
+            (&mut result, request.operations.first())
+        {
+            (self.1)(&mut result.values[0]);
+        }
+        Some(result)
+    }
+}
+
+impl Signer for StatementHash {
+    fn sign(&self, request: SignRequest) -> SignFuture {
+        let answer = self.answer(&request).unwrap_or(Err(SignError::Unavailable));
+        Box::pin(async move { answer })
+    }
+    fn immediate(&self) -> bool {
+        self.0.immediate()
+    }
+    fn sign_ready(&self, request: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        self.answer(request)
+    }
+    fn can_sign(&self, key: &KeyRef, algorithm: safe_cex_engine::signing::Algorithm) -> Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+
+#[test]
+fn a_login_signed_over_another_statement_is_never_sent() {
+    // The control keeps the hash: the wrapper alone changes nothing.
+    let honest = |p: Provider| -> Provider { std::sync::Arc::new(StatementHash(p, |_| {})) };
+    let mut h = Harness::signed_by(Some(9), None, honest);
+    h.seed_public();
+    assert_login_headers(&h.reply("/private/get_subaccount", &snapshot("", "")));
+
+    let other =
+        |p: Provider| -> Provider { std::sync::Arc::new(StatementHash(p, |hash| hash[0] ^= 1)) };
+    let mut h = Harness::signed_by(Some(9), None, other);
+    h.seed_public();
+    assert!(
+        h.requests.iter().all(|r| !r.url.contains("/private/")),
+        "a signed read went out: {:?}",
+        h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
 }

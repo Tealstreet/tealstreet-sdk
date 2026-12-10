@@ -32,7 +32,7 @@ const paradex = (name: ExchangeName) => name === 'paradex';
 /** Everything this provider signs for a venue; the engine's capability admission
  * reads it. A double-SHA256 family is never advertised an HMAC, nor the reverse. */
 export const remoteSignerAlgorithms = (name: ExchangeName): readonly SignAlgorithm[] =>
-  name === 'asterdex' ? ASTER_ALGORITHMS : name === 'apexomni' ? APEXOMNI_ALGORITHMS : (name === 'coinbase' || name === 'coinbasespot') ? COINBASE_ALGORITHMS : name === 'kraken' ? KRAKEN_ALGORITHMS : name === 'backpack' ? ED25519_ALGORITHMS : doubleSha256(name) ? DOUBLE_SHA256_ALGORITHMS : (hyperliquid(name) || name === 'txflow' || name === 'grvt') ? WALLET_ALGORITHMS
+  name === 'asterdex' ? ASTER_ALGORITHMS : name === 'apexomni' ? APEXOMNI_ALGORITHMS : (name === 'coinbase' || name === 'coinbasespot') ? COINBASE_ALGORITHMS : name === 'kraken' ? KRAKEN_ALGORITHMS : name === 'backpack' ? ED25519_ALGORITHMS : doubleSha256(name) ? DOUBLE_SHA256_ALGORITHMS : (hyperliquid(name) || name === 'txflow' || name === 'grvt' || name === 'derive') ? WALLET_ALGORITHMS
     : lighter(name) ? SCHNORR_ALGORITHMS : paradex(name) ? STARK_ALGORITHMS : HMAC_ALGORITHMS;
 
 export interface RemoteSignerIdentity {
@@ -247,6 +247,7 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
   if (apexomni && !remoteSigner) throw refused();
   if (exchangeName === 'kraken' && !remoteSigner) throw refused();
   if (exchangeName === 'grvt' && !remoteSigner) throw refused();
+  if (exchangeName === 'derive' && !remoteSigner) throw refused();
   const kucoin = exchangeName === 'kucoin' || exchangeName === 'kucoinspot';
   const declaration = deriveRemoteSigningPolicy(exchangeName)?.wire;
   const wire = declaration && { ...declaration,
@@ -608,7 +609,7 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
     return Array.from({ length }, (_, i) => Number.parseInt(value.slice(2 + i * 2, 4 + i * 2), 16));
   };
   const askDevice = async (toSign: string,
-    outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'hyperliquid-l1' | 'hyperliquid-address' | 'paradex-stark' | 'paradex-public' | 'grvt-order' | 'grvt-address', signal: AbortSignal) => {
+    outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'hyperliquid-l1' | 'hyperliquid-address' | 'paradex-stark' | 'paradex-public' | 'grvt-order' | 'grvt-address' | 'derive-address' | 'derive-login' | 'derive-order', signal: AbortSignal) => {
     const id = nanoid();
     const response = await guarded(signal, remoteSigner, () => remoteSigner!.sign({
       id,
@@ -722,6 +723,45 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
     return { values: [Array.from(sha256(preimage)), joined.slice(0, 20), joined.slice(20)], receipt };
   };
 
+  /** Derive binds the session key's address at setup (`[publicAddress]`). A login
+   * (`[sha256(statement), publicAddress, sign]`) or an order (two signs: action, then
+   * login) sends only its statement; the device rebuilds every digest from it and
+   * answers the address and each signature. The engine checks the hash, address and
+   * recovery of each. */
+  let boundSession: number[] | undefined;
+  const bindSession = (address: number[]) => {
+    // One provider binds one session key; a different device key is never adopted.
+    if (boundSession && boundSession.some((byte, index) => byte !== address[index])) throw refused();
+    boundSession = address;
+  };
+  const signDerive = async (operations: SignRequest['operations'], receipt: SignReceipt, signal: AbortSignal): Promise<RemoteSignerResult> => {
+    if (!remoteSigner) throw refused();
+    const keyOf = (operation: unknown) => (record(operation) ? operation.key : undefined);
+    const entry = owned.get(keyOf(operations.at(-1)) as string);
+    if (!entry || !entry.primary || operations.some((operation) => !record(operation)
+      || ('key' in operation && operation.key !== entry.identity.signing))) throw refused();
+    if (operations.length === 1 && operations[0].kind === 'publicAddress') {
+      const address = hexBytes(await askDevice(entry.identity.publicCredential, 'derive-address', signal), 20);
+      bindSession(address);
+      return { values: [address.slice()], receipt };
+    }
+    const [statement, address, ...signs] = operations;
+    const bytes = (parts: unknown, max: number) => {
+      const part = Array.isArray(parts) && parts.length === 1 ? parts[0] : undefined;
+      if (!record(part) || part.kind !== 'bytes' || !Array.isArray(part.bytes) || part.bytes.length > max
+        || part.bytes.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)) throw refused();
+      return Uint8Array.from(part.bytes as number[]);
+    };
+    if (statement?.kind !== 'sha256' || address?.kind !== 'publicAddress' || (signs.length !== 1 && signs.length !== 2)
+      || signs.some((sign) => sign.kind !== 'sign' || sign.algorithm !== 'secp256k1Digest' || bytes(sign.payload, 32).length !== 32)) throw refused();
+    const preimage = bytes(statement.payload, MAX_PAYLOAD);
+    const joined = hexBytes(await askDevice(decodeUtf8(preimage), signs.length === 1 ? 'derive-login' : 'derive-order', signal), 20 + 65 * signs.length);
+    const session = joined.slice(0, 20);
+    bindSession(session);
+    const signatures = signs.map((_, index) => joined.slice(20 + index * 65, 85 + index * 65));
+    return { values: [Array.from(sha256(preimage)), session, ...signatures], receipt };
+  };
+
   /** Lighter never sends bare words: `[sha256(statement), sign schnorrDigest x n]`,
    * one device round trip per request. The device re-derives every signed word
    * from the statement and answers the n signatures concatenated in order.
@@ -799,7 +839,7 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
       if (!record(request.receipt) || Object.entries(receipt).some(([key, value]) =>
         exchangeName === 'asterdex' && key === 'nonce' ? typeof value !== 'string'
           || !/^[1-9][0-9]{0,19}$/.test(value) || BigInt(value) > 18446744073709551615n :
-        exchangeName === 'txflow' && key === 'nonce' ? typeof value !== 'string'
+        (exchangeName === 'txflow' || exchangeName === 'derive') && key === 'nonce' ? typeof value !== 'string'
           || !/^(0|[1-9][0-9]{0,19})$/.test(value) || BigInt(value) > 18446744073709551615n :
         exchangeName === 'kraken' && key === 'nonce' ? false :
         !['stampMs', 'expiryMs'].includes(key) || (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER
@@ -813,6 +853,7 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
       if (exchangeName === 'asterdex' && remoteSigner) return await signAster(operations, receipt, signal);
       if (exchangeName === 'backpack') return await signBackpack(operations, receipt, signal);
       if (exchangeName === 'grvt') return await signGrvt(operations, receipt, signal);
+      if (exchangeName === 'derive') return await signDerive(operations, receipt, signal);
       if (kucoin) return await signKucoin(operations, receipt, signal);
       if (hyperliquid(exchangeName) || exchangeName === 'txflow') return await signWallet(operations, receipt, signal);
       if (lighter(exchangeName)) return await signLighter(operations, receipt, signal);

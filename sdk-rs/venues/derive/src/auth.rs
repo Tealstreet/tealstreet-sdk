@@ -20,10 +20,11 @@ const PROTECTED_HEADERS: &[&str] = &[
 /// The JSON-RPC id of the socket login; its reply is the only auth evidence.
 pub const LOGIN_ID: &str = "login";
 
-/// The stamp a login signature commits to, and its digest.
+/// The stamp a login signature commits to, its digest and its statement's hash.
 struct Prepared {
     stamp_ms: u64,
     digest: [u8; 32],
+    statement: [u8; 32],
 }
 
 fn signing(identity: &Identity) -> Result<KeyRef, SignError> {
@@ -42,6 +43,7 @@ fn login_work(
 ) -> Result<(SignRequest, Prepared), SignError> {
     let digest = login_digest(stamp_ms);
     let statement = crate::statement::login(owner, stamp_ms);
+    let statement_hash = safe_cex_crypto::sha256(statement.as_bytes());
     let work = SignRequest {
         receipt: SignReceipt {
             stamp_ms: Some(stamp_ms as f64),
@@ -71,7 +73,27 @@ fn login_work(
         ],
     };
     work.validate()?;
-    Ok((work, Prepared { stamp_ms, digest }))
+    Ok((
+        work,
+        Prepared {
+            stamp_ms,
+            digest,
+            statement: statement_hash,
+        },
+    ))
+}
+
+/// The login signature, from a result whose statement hash is the one we sent.
+fn login_signature(
+    work: &SignRequest,
+    prepared: &Prepared,
+    result: &SignResult,
+) -> Result<String, SignError> {
+    work.validate_result(result)?;
+    if result.values[0] != prepared.statement {
+        return Err(SignError::InvalidResult);
+    }
+    signature(&result.values, 2, &prepared.digest)
 }
 
 /// `0x` + r || s || v (27/28) by the provider's own public address (value 1),
@@ -186,8 +208,7 @@ impl SignStep for Headers {
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         self.attest(outbound)?;
-        work.validate_result(result)?;
-        let signature = signature(&result.values, 2, &prepared.digest)?;
+        let signature = login_signature(&work, &prepared, result)?;
         let Action::Http(http) = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -260,8 +281,7 @@ impl SignStep for WsLogin {
 
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
-        work.validate_result(result)?;
-        let signature = signature(&result.values, 2, &prepared.digest)?;
+        let signature = login_signature(&work, &prepared, result)?;
         let Action::WsSend { text, .. } = outbound else {
             return Err(SignError::InvalidRequest);
         };

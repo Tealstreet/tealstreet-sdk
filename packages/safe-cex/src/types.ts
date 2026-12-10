@@ -468,6 +468,11 @@ export interface RemoteSignerRequest {
       // the digest from; `hyperliquid-address` binds the agent address.
       | 'grvt-order'
       | 'grvt-address'
+      // Derive: `toSign` is a `derive-login/1` or `derive-order/1` statement the
+      // device rebuilds the digests from; `derive-address` binds the session key.
+      | 'derive-address'
+      | 'derive-login'
+      | 'derive-order'
       | 'hyperliquid-l1'
       | 'hyperliquid-address'
       | 'txflow-agent'

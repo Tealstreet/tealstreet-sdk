@@ -154,6 +154,10 @@ fn device_refuses_statements_it_could_not_have_produced() {
                 .replace(r#""isBid":true"#, r#""isBid":true,"module":"0x01""#),
             "an unknown field",
         ),
+        (
+            statement::order(&order()).replace(r#""isBid":true"#, r#""isBid":true,"isBid":false"#),
+            "a duplicate field",
+        ),
         (format!("0x{}", "ab".repeat(32)), "a bare digest"),
     ];
     for (text, why) in refused {
@@ -167,6 +171,16 @@ fn device_refuses_statements_it_could_not_have_produced() {
             "foreign login",
         ),
         (statement::order(&order()), NOW, "an order as a login"),
+        (
+            statement::login(WALLET, NOW).replace('}', &format!(r#","timestamp":{}}}"#, NOW + 1)),
+            NOW,
+            "a duplicate stamp",
+        ),
+        (
+            statement::login(WALLET, NOW).replace('}', r#","nonce":1}"#),
+            NOW,
+            "an unknown login field",
+        ),
     ] {
         assert!(sign(&own, &text, "derive-login", now).is_err(), "{why}");
     }
