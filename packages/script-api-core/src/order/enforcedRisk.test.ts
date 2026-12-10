@@ -9389,7 +9389,8 @@ describe("Luke's review (TEAL-485)", () => {
         // Long 0.1 @ 100, a whole stop at 90.5, a sized stop for 0.1 at 70, a stopless buy for 0.1 at 80, and a reserved
         // buy amended from 75 (bracket 70) to 94.5 (bracket 80), unanswered. Where the amend landed, the buy at 94.5
         // fills, its bracket replaces the stops, fires first at 80 and leaves the buy there unstopped. The gate placed it
-        // at 75 only and fitted a 0.1 opening at 6.48 (short 6.50); with the amend answered it refuses
+        // at 75 only and fitted a 0.1 opening at 9.50 (short 9.52; re-verdict A's rebuild, with or without a record), and
+        // with the amend landed it refused
         const reserved: EnforcedRiskWorkingEntry = {
           side: entrySide,
           price: at(94.5),
@@ -9399,7 +9400,7 @@ describe("Luke's review (TEAL-485)", () => {
           knownStops: [at(70), at(80)],
           latestRest: at(75),
         };
-        const book = (entry: EnforcedRiskWorkingEntry) => ({
+        const book = (entry: EnforcedRiskWorkingEntry, farthestBrackets: EnforcedRiskBook['farthestBrackets']) => ({
           ...enforcedRiskBook({
             market,
             referencePrice: 100,
@@ -9411,7 +9412,7 @@ describe("Luke's review (TEAL-485)", () => {
               limitEntry(side, at(80), 0.1, { id: 'bare' }),
             ],
             extraEntries: [entry],
-            farthestBrackets: record(side, at(70)),
+            farthestBrackets,
           }),
           bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
         });
@@ -9431,7 +9432,12 @@ describe("Luke's review (TEAL-485)", () => {
         ).toBe(Infinity);
         const { latestRest: _pending, ...landed } = reserved;
         for (const entry of [reserved, landed]) {
-          expect(decide(book(entry), marketOpening(0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+          for (const farthest of [record(side, at(70)), {}]) {
+            expect(decide(book(entry, farthest), marketOpening(0.1))).toMatchObject({
+              kind: 'refuse',
+              reason: 'beyondLastStop',
+            });
+          }
         }
       });
 
@@ -9654,6 +9660,295 @@ describe("Luke's review (TEAL-485)", () => {
         expect(decide(book, marketOpening(0.01)).kind).toBe('refuse');
       });
     }
+
+    describe('re-verdict B: round-6 books the count read finite beside an unbounded venue, each entry read at one set of terms', () => {
+      // `R6_FLOOR`-shaped books (no position, about a market of 100) at seeds 8,100,001 and 1,000,001, as generated, and
+      // each mirrored to the other side. The venue is unbounded in each; the count must read it so, and after any stop
+      // edit it admits must still read the venue after it (TEAL-504)
+      type Stop6 = {
+        readonly id: string;
+        readonly price: number;
+        readonly size: number | 'whole';
+        readonly limit?: number;
+      };
+      type Entry6 = {
+        readonly id: string;
+        readonly price: number;
+        readonly size: number;
+        readonly bracket: number | 'none' | 'unread';
+        readonly worst?: number;
+        readonly rest?: number;
+      };
+      type Book6 = {
+        readonly name: string;
+        readonly isLong: boolean;
+        readonly maxLoss: number;
+        readonly stops: readonly Stop6[];
+        readonly entries: readonly Entry6[];
+      };
+      const generated: Book6[] = [
+        {
+          name: 'seed 8100001 run 1575',
+          isLong: true,
+          maxLoss: 1,
+          stops: [
+            { id: 'full2', price: 94, size: 'whole' },
+            { id: 'full1', price: 87, size: 'whole' },
+            { id: 'sized2', price: 93.5, size: 1, limit: 86.5 },
+            { id: 'sized1', price: 98, size: 1 },
+          ],
+          entries: [
+            { id: 'e3', price: 91.5, size: 1, bracket: 'unread' },
+            { id: 'e2', price: 93.5, size: 1, bracket: 79.75 },
+            { id: 'e1', price: 97.5, size: 0.1, bracket: 'none' },
+          ],
+        },
+        {
+          name: 'seed 8100001 run 4213',
+          isLong: false,
+          maxLoss: 5,
+          stops: [
+            { id: 'full2', price: 116, size: 'whole' },
+            { id: 'full1', price: 109, size: 'whole' },
+            { id: 'sized1', price: 112, size: 1 },
+          ],
+          entries: [
+            { id: 'e2', price: 112.5, size: 0.1, bracket: 'unread' },
+            { id: 'e1', price: 109, size: 0.5, bracket: 'unread' },
+          ],
+        },
+        {
+          name: 'seed 1000001 run 210',
+          isLong: false,
+          maxLoss: 5,
+          stops: [
+            { id: 'full2', price: 116, size: 'whole' },
+            { id: 'full1', price: 109, size: 'whole' },
+            { id: 'sized1', price: 110.5, size: 1 },
+          ],
+          entries: [
+            { id: 'e3', price: 110.5, size: 0.1, bracket: 135.25 },
+            { id: 'e2', price: 114.5, size: 1, bracket: 'none' },
+            { id: 'e1', price: 105.5, size: 0.5, bracket: 130.25 },
+          ],
+        },
+        {
+          name: 'seed 1000001 run 14977',
+          isLong: false,
+          maxLoss: 20,
+          stops: [
+            { id: 'full2', price: 115, size: 'whole', limit: 119 },
+            { id: 'full1', price: 112, size: 'whole' },
+            { id: 'sized2', price: 110.5, size: 1, limit: 118.5 },
+            { id: 'sized1', price: 110.5, size: 1, limit: 111.5 },
+          ],
+          entries: [
+            { id: 'e2', price: 110.5, size: 0.1, bracket: 'unread', rest: 113 },
+            { id: 'e1', price: 110.5, size: 0.5, bracket: 'none' },
+          ],
+        },
+        {
+          name: 'seed 1000001 run 18213',
+          isLong: false,
+          maxLoss: 5,
+          stops: [
+            { id: 'full2', price: 105, size: 'whole', limit: 111 },
+            { id: 'full1', price: 111, size: 'whole' },
+            { id: 'sized2', price: 104.5, size: 1, limit: 109.5 },
+            { id: 'sized1', price: 103.5, size: 2 },
+          ],
+          entries: [
+            { id: 'e2', price: 104.5, size: 0.1, bracket: 117.25, rest: 105 },
+            { id: 'e1', price: 105, size: 0.1, bracket: 'unread' },
+          ],
+        },
+        {
+          name: 'seed 1000001 run 27479',
+          isLong: true,
+          maxLoss: 50,
+          stops: [
+            { id: 'full2', price: 95, size: 'whole' },
+            { id: 'full1', price: 85, size: 'whole' },
+            { id: 'sized1', price: 96, size: 1, limit: 89 },
+          ],
+          entries: [
+            { id: 'e2', price: 98.5, size: 0.1, bracket: 60.75, rest: 95 },
+            { id: 'e1', price: 87.5, size: 0.1, bracket: 'none' },
+          ],
+        },
+        {
+          name: 'seed 1000001 run 31071',
+          isLong: false,
+          maxLoss: 1,
+          stops: [
+            { id: 'full2', price: 115, size: 'whole' },
+            { id: 'full1', price: 115, size: 'whole' },
+            { id: 'sized1', price: 102, size: 2, limit: 108 },
+          ],
+          entries: [
+            { id: 'e3', price: 102, size: 0.5, bracket: 137.25 },
+            { id: 'e2', price: 109.5, size: 0.5, bracket: 'unread' },
+            { id: 'e1', price: 119.5, size: 0.1, bracket: 'unread', rest: 123 },
+          ],
+        },
+      ];
+      const flip = (price: number) => 200 - price;
+      const mirrored = (b: Book6): Book6 => ({
+        ...b,
+        isLong: !b.isLong,
+        stops: b.stops.map((s) => ({
+          ...s,
+          price: flip(s.price),
+          ...(s.limit === undefined ? {} : { limit: flip(s.limit) }),
+        })),
+        entries: b.entries.map((e) => ({
+          ...e,
+          price: flip(e.price),
+          ...(typeof e.bracket === 'number' ? { bracket: flip(e.bracket) } : {}),
+          ...(e.worst === undefined ? {} : { worst: flip(e.worst) }),
+          ...(e.rest === undefined ? {} : { rest: flip(e.rest) }),
+        })),
+      });
+      const sideOf = (b: Book6) => (b.isLong ? LONG : SHORT);
+      const recordOf = (b: Book6) => (b.isLong ? 60 : 140);
+      const bookOf = (b: Book6) => {
+        const extras = b.entries.filter((e) => e.worst !== undefined || e.rest !== undefined);
+        const rows = b.entries.filter((e) => !extras.includes(e));
+        return {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: b.maxLoss },
+            orders: [
+              ...b.stops.map((s) =>
+                stopOrder(sideOf(b), s.price, s.size === 'whole' ? 0 : s.size, {
+                  id: s.id,
+                  ...(s.limit === undefined ? {} : { extra: { conditionalOrderPrice: s.limit } }),
+                }),
+              ),
+              ...rows.map((e) =>
+                limitEntry(sideOf(b), e.price, e.size, {
+                  id: e.id,
+                  ...(typeof e.bracket === 'number' ? { stopLoss: e.bracket } : {}),
+                }),
+              ),
+            ],
+            extraEntries: extras.map((e): EnforcedRiskWorkingEntry => ({
+              id: e.id,
+              side: b.isLong ? OrderSide.Buy : OrderSide.Sell,
+              price: e.price,
+              nativeSize: e.size,
+              marketFilled: false,
+              ...(typeof e.bracket === 'number'
+                ? { stop: e.bracket }
+                : e.bracket === 'none'
+                  ? { stop: null }
+                  : { bracketUnread: true as const }),
+              ...(e.worst === undefined ? {} : { worstFill: { price: e.worst, marketFilled: false } }),
+              ...(e.rest === undefined ? {} : { latestRest: e.rest }),
+            })),
+            farthestBrackets: record(sideOf(b), recordOf(b)),
+          }),
+          bracketStopOf: (order: Order) =>
+            rows.some((e) => e.id === order.id && e.bracket === 'none') ? null : undefined,
+        };
+      };
+      /** The round-6 venue truth, each entry also split half and half between two of its sets of terms. */
+      const truthOf = (b: Book6) => {
+        const after = (x: number, y: number) => (b.isLong ? x < y : x > y);
+        const exitAt = (price: number) => price * (b.isLong ? 1 - 0.0005 : 1 + 0.0005);
+        const live = b.stops
+          .filter((s) => !(s.limit !== undefined && after(s.price, s.limit)))
+          .map((s) => ({
+            price: s.price,
+            size: s.size,
+            exit: s.limit !== undefined && after(s.limit, exitAt(s.price)) ? s.limit : exitAt(s.price),
+          }));
+        const options = b.entries.map((e) =>
+          reservationWorlds({
+            id: e.id,
+            shape: 'older',
+            price: e.price,
+            size: e.size,
+            ...(e.worst === undefined ? {} : { worst: e.worst }),
+            ...(e.rest === undefined ? {} : { rest: e.rest }),
+          }).flatMap((part) =>
+            (e.bracket === 'unread'
+              ? [undefined, recordOf(b)]
+              : [typeof e.bracket === 'number' ? e.bracket : undefined]
+            ).map((bracket): VenuePart => ({
+              entries: part.entries.map((entry) => (bracket === undefined ? entry : { ...entry, bracket })),
+              lots: part.lots,
+              brackets: bracket === undefined ? [] : part.lots.map((lot) => ({ price: bracket, size: lot.size })),
+            })),
+          ),
+        );
+        let combos: VenuePart[][] = [[]];
+        for (const option of options) combos = combos.flatMap((chosen) => option.map((part) => [...chosen, part]));
+        let worst = 0;
+        for (const chosen of combos) {
+          const lots = chosen.flatMap((part) => part.lots);
+          for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
+            for (const dropOnFlat of [false, 'brackets'] as const) {
+              const walked = walkVenue({
+                isLong: b.isLong,
+                fee: 0.0005,
+                buffer: 0.0005,
+                held: lots,
+                closed: lots.reduce((total, lot) => total + 0.0005 * lot.size * lot.price, 0),
+                stops: live,
+                brackets: chosen.flatMap((part) => part.brackets),
+                entries: chosen.flatMap((part) => part.entries),
+                mode,
+                dropOnFlat,
+              });
+              worst = Math.max(worst, walked.loss);
+              if (worst === Infinity) return worst;
+            }
+          }
+        }
+        return worst;
+      };
+      for (const book of generated.flatMap((b) => [b, mirrored(b)])) {
+        it(`${book.name}, ${sideOf(book)}`, () => {
+          const side = sideOf(book);
+          expect(truthOf(book)).toBe(Infinity);
+          expect(readEnforcedRiskBudget(bookOf(book), side)?.committedLoss).toBe(Infinity);
+          const away = (price: number, by: number) => price + (book.isLong ? by : -by);
+          for (const stop of book.stops) {
+            for (const by of [-3, -2, -1, -0.5, 0.5, 1, 2, 3]) {
+              const toPrice = away(stop.price, by);
+              if (!(book.isLong ? toPrice < 99.5 : toPrice > 100.5)) continue;
+              for (const mode of ['refuse', 'snap'] as const) {
+                const edit = {
+                  orderId: stop.id,
+                  fromPrice: stop.price,
+                  toPrice,
+                  fromNativeSize: stop.size,
+                  toNativeSize: stop.size,
+                  reduceOnly: true,
+                };
+                const decision = decideStopEdit(bookOf(book), side, edit, mode);
+                if (decision.kind === 'refuse') continue;
+                const moved = {
+                  ...book,
+                  stops: book.stops.map((s) =>
+                    s === stop ? { ...s, price: decision.kind === 'snap' ? decision.price : toPrice } : s,
+                  ),
+                };
+                const counted = readEnforcedRiskBudget(bookOf(moved), side)?.committedLoss as number;
+                const truth = truthOf(moved);
+                if (truth === Infinity ? counted !== Infinity : counted < truth - 1e-6) {
+                  throw new Error(
+                    `${JSON.stringify(edit)} (${decision.kind}): the gate counts ${counted}, true ${truth}`,
+                  );
+                }
+              }
+            }
+          }
+        });
+      }
+    });
   });
 
   it('property: on simple books every stop edit refused is a true refusal and names a price that passes (round 5)', () => {
