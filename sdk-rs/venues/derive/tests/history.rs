@@ -139,8 +139,12 @@ fn trade(id: &str, t: f64, fee: &str, pnl: &str, role: &str) -> Value {
     })
 }
 fn page(field: &str, rows: Vec<Value>, num_pages: u32) -> String {
-    json!({"result": {"subaccount_id": 9, field: rows, "pagination": {"count": 0, "num_pages": num_pages}}})
-        .to_string()
+    let mut result = json!({field: rows, "pagination": {"count": 0, "num_pages": num_pages}});
+    // Funding pages name the subaccount on each event, never on the page.
+    if field != "events" {
+        result["subaccount_id"] = json!(9);
+    }
+    json!({ "result": result }).to_string()
 }
 
 #[test]
@@ -234,6 +238,12 @@ fn income_reads_pnl_and_fees_from_trades_then_funding() {
                     "subaccount_id": 9, "timestamp": NOW as u64 - 500, "batch_status": "Settled"}),
                 json!({"batch_uuid": "b-0", "instrument_name": "ETH-PERP", "funding": "0", "pnl": "0",
                     "subaccount_id": 9, "timestamp": NOW as u64 - 3_600_000, "batch_status": "Settled"}),
+                // Funding still settling, or whose batch failed, has not reached the account.
+                json!({"batch_uuid": "b-2", "instrument_name": "ETH-PERP", "funding": "-0.2", "pnl": "0",
+                    "subaccount_id": 9, "timestamp": NOW as u64 - 400, "batch_status": "Settling",
+                    "tx_hash": null}),
+                json!({"batch_uuid": "b-3", "instrument_name": "ETH-PERP", "funding": "-0.1", "pnl": "0",
+                    "subaccount_id": 9, "timestamp": NOW as u64 - 300, "batch_status": "SettlingError"}),
             ],
             1,
         ),
@@ -287,6 +297,35 @@ fn income_reads_pnl_and_fees_from_trades_then_funding() {
     assert_eq!(only["instrument_name"], "ETH-PERP");
     assert!(only.get("start_timestamp").is_none());
     assert_eq!(h.done(9), json!([]));
+
+    // An event for another subaccount means the page is not this account's.
+    h.query(
+        10,
+        Query::Income {
+            symbol: None,
+            kind: Some("FUNDING_FEE".into()),
+            from_ms: None,
+            to_ms: Some(NOW),
+            limit: None,
+        },
+    );
+    h.reply(
+        "/private/get_funding_history",
+        &page(
+            "events",
+            vec![
+                json!({"batch_uuid": "b-9", "instrument_name": "ETH-PERP", "funding": "-0.3",
+                "pnl": "0", "subaccount_id": 10, "timestamp": NOW as u64 - 500,
+                "batch_status": "Settled"}),
+            ],
+            1,
+        ),
+    );
+    assert!(
+        h.failed(10)
+            .message
+            .contains("Malformed Derive history page")
+    );
 }
 
 #[test]

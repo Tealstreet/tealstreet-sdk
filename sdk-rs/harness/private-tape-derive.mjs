@@ -174,10 +174,14 @@ write(4200, 'private/cancel_trigger_order', { order_id: 's-1', subaccount_id: SU
 triggers([], { effectiveAt: 4200 });
 
 // History reads walk numbered pages under the command time as the window end.
+// Funding pages name the subaccount on each event, never on the page.
 const page = (method, body, field, rows, numPages, t) => records.push({
   type: 'http', t: 0, method: 'POST', url: `${REST}/${method}`,
   requestBody: JSON.stringify({ subaccount_id: SUBACCOUNT, ...body, page_size: 1000 }), status: 200,
-  body: JSON.stringify({ result: { subaccount_id: SUBACCOUNT, [field]: rows, pagination: { count: rows.length, num_pages: numPages } } }),
+  body: JSON.stringify({ result: {
+    ...(field === 'events' ? {} : { subaccount_id: SUBACCOUNT }), [field]: rows,
+    pagination: { count: rows.length, num_pages: numPages },
+  } }),
   effectiveAt: t,
 });
 const filled = { ...trade, trade_id: 't-2', order_id: 'o-8', direction: 'sell', trade_price: '2940', trade_amount: '0.25',
@@ -197,6 +201,9 @@ command(5000, 'fetchIncome', { ...range });
 page('private/get_trade_history', { from_timestamp: EPOCH, to_timestamp: EPOCH + 5000, page: 1 }, 'trades', [filled, trade], 1, 5000);
 page('private/get_funding_history', { start_timestamp: EPOCH, end_timestamp: EPOCH + 5000, page: 1 }, 'events', [
   { batch_uuid: 'b-7', instrument_name: 'BTC-PERP', funding: '0.04', pnl: '-2', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3600, batch_status: 'Settled', tx_hash: null },
+  // Only a settled batch has reached the account; a failed or unfinished one is not income.
+  { batch_uuid: 'b-8', instrument_name: 'BTC-PERP', funding: '0.04', pnl: '-2', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3700, batch_status: 'SettlingError', tx_hash: null },
+  { batch_uuid: 'b-9', instrument_name: 'BTC-PERP', funding: '0.02', pnl: '0', subaccount_id: SUBACCOUNT, timestamp: EPOCH + 3800, batch_status: 'Proving' },
 ], 1, 5000);
 
 mkdirSync(dirname(values.out), { recursive: true });

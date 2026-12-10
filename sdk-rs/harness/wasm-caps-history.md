@@ -7,13 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-10 — Derive history
+## 2026-12-10 — Derive history and beta admission
 
-Derive gains fills, order history and income reads (TEAL-229), merged onto the trigger-order
-branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
-2139829 B (web and Node identical); rule 17 gives ceil((2139829 + 10 KiB) / 1 KiB) KiB = 2150400
-B, 44032 B over the trigger-order cap. The combined cap rises by the same 44032 B to 19652608 B;
-it was not built locally. CI's sealed measurement replaces either if it differs.
+Derive gains fills, order history and income reads, settled-only funding, and Rust beta
+admission (TEAL-229), merged onto the trigger-order branch's caps. A local
+`rust:build-wasm --venue derive` with pinned binaryen 132 measured 2143111 B (web and Node
+identical); rule 17 gives ceil((2143111 + 10 KiB) / 1 KiB) KiB = 2153472 B, 47104 B over the
+trigger-order cap. The combined engine was not built locally: CI measured it at 19656961 B
+before the last 3082 B of Derive growth, and rule 17 over 19656961 + 3082 B gives 19671040 B.
+The combined artifact carries no seal, and the `WASM caps` workflow only raises caps, so a
+higher CI measurement raises the combined cap; a lower one leaves it.
 
 ## 2026-12-10 — Derive trigger orders
 

@@ -20,7 +20,8 @@ const DEFAULT_LIMIT = 1000;
 
 type Kind = 'fills' | 'orders' | 'incomeTrades' | 'funding';
 type Row = { time: number; id: string; value: object };
-type Page = { subaccount_id: number; pagination: { num_pages: number } } & Record<string, unknown>;
+// Trade and order pages name their subaccount; funding pages carry it on each event instead.
+type Page = { subaccount_id?: number; pagination: { num_pages: number } } & Record<string, unknown>;
 type WireTrade = {
   trade_id: string;
   order_id: string;
@@ -38,12 +39,35 @@ type WireHistoryOrder = DeriveWireOrder & {
   creation_timestamp: number;
   order_fee: DeriveDecimal;
 };
-type WireFunding = { batch_uuid: string; instrument_name: string; funding: DeriveDecimal; timestamp: number };
+type WireFunding = {
+  batch_uuid: string;
+  batch_status: string;
+  instrument_name: string;
+  funding: DeriveDecimal;
+  subaccount_id: number;
+  timestamp: number;
+};
+/** A funding event's batch lifecycle; only a `Settled` batch has paid or charged the account. */
+const BATCH_STATUSES = new Set([
+  'Batching',
+  'Executing',
+  'Da',
+  'Proving',
+  'Settling',
+  'Settled',
+  'BatchingError',
+  'ExecutingError',
+  'DaError',
+  'ProvingError',
+  'SettlingError',
+  'SettledError',
+]);
 
 type Context = {
   store: FrameStore;
   xhr: AxiosInstance;
   subaccountId: () => number | undefined;
+  disposed: () => boolean;
 };
 
 type Read = {
@@ -57,8 +81,14 @@ type Read = {
   limit: number;
 };
 
-const num = (value: DeriveDecimal) => deriveNumber(value) ?? 0;
 const malformed = () => new Error('Malformed Derive history page (HTTP 200)');
+// Wire amounts are required: null, blank or absent fails the page, as natively.
+const num = (value: DeriveDecimal) => {
+  const n = deriveNumber(value);
+  if (n === undefined) throw malformed();
+  return n;
+};
+const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 export class DeriveHistory {
   constructor(private readonly cx: Context) {}
@@ -145,8 +175,10 @@ export class DeriveHistory {
       body.page = page;
       body.page_size = PAGE_SIZE;
       const result = await deriveCall<Page>(this.cx.xhr, `private/${method}`, body);
+      if (this.cx.disposed()) throw new Error('Derive history read stopped: exchange disposed');
       const list = result?.[field];
-      if (!Array.isArray(list) || result.subaccount_id !== r.subaccount || !result.pagination) throw malformed();
+      const owner = result?.subaccount_id === r.subaccount || (funding && result?.subaccount_id === undefined);
+      if (!Array.isArray(list) || !owner || !count(result.pagination?.num_pages)) throw malformed();
       let fresh = 0;
       const within = (time: number) => (r.from === undefined || time >= r.from) && time <= r.to;
       for (const item of list) {
@@ -159,7 +191,8 @@ export class DeriveHistory {
       const more = page < result.pagination.num_pages;
       const wantMore = rows.length - stageStart < r.limit;
       if (!more || !wantMore) return;
-      if (fresh === 0 || page >= PAGE_CAP)
+      // Only a page that repeats every row it holds has stopped moving; an empty one has not.
+      if ((list.length > 0 && fresh === 0) || page >= PAGE_CAP)
         throw new Error('INCOMPLETE: Derive history stalled or reached its page cap');
     }
   }
@@ -173,13 +206,16 @@ export class DeriveHistory {
   ): [string, Row[]] {
     if (r.kind === 'orders') {
       const row = item as WireHistoryOrder;
+      // The whole row decodes before the instrument is looked at, as natively.
+      const average = num(row.average_price);
+      const fees = num(row.order_fee);
+      if (!count(row.creation_timestamp)) throw malformed();
       const market = this.market(row.instrument_name);
       const order = market && mapDeriveOrder(row, market);
       if (market && !order) throw malformed();
       const wanted =
         within(row.creation_timestamp) && (r.instrument === undefined || r.instrument === row.instrument_name);
       if (!order || !wanted) return [row.order_id, []];
-      const average = num(row.average_price);
       return [
         row.order_id,
         [
@@ -198,7 +234,7 @@ export class DeriveHistory {
               filled: order.filled,
               createdTime: row.creation_timestamp,
               updatedTime: order.lastUpdate,
-              fees: num(row.order_fee),
+              fees,
               feeAsset: 'USDC',
             },
           },
@@ -207,10 +243,12 @@ export class DeriveHistory {
     }
     if (r.kind === 'funding') {
       const row = item as WireFunding;
+      if (row.subaccount_id !== r.subaccount || !BATCH_STATUSES.has(row.batch_status) || !count(row.timestamp))
+        throw malformed();
       const tranId = `${row.batch_uuid}:${row.instrument_name}:${row.timestamp}`;
       const market = this.market(row.instrument_name);
       const funding = num(row.funding);
-      if (!market || !within(row.timestamp) || funding === 0) return [tranId, []];
+      if (!market || row.batch_status !== 'Settled' || !within(row.timestamp) || funding === 0) return [tranId, []];
       return [
         tranId,
         [
@@ -232,7 +270,8 @@ export class DeriveHistory {
     }
     const t = item as WireTrade;
     const side = t.direction === 'buy' ? OrderSide.Buy : t.direction === 'sell' ? OrderSide.Sell : undefined;
-    if (!side || typeof t.trade_id !== 'string') throw malformed();
+    if (!side || typeof t.trade_id !== 'string' || !count(t.timestamp)) throw malformed();
+    const [price, qty, fee, pnl] = [t.trade_price, t.trade_amount, t.trade_fee, t.realized_pnl_excl_fees].map(num);
     const market = this.market(t.instrument_name);
     // A trade on an instrument this venue does not list (options, spot) is not a perp fill.
     if (!market || !within(t.timestamp)) return [t.trade_id, []];
@@ -248,20 +287,19 @@ export class DeriveHistory {
               timestamp: Math.floor(t.timestamp / 1000),
               symbol: market.symbol,
               orderId: t.order_id,
-              price: num(t.trade_price),
-              qty: num(t.trade_amount),
+              price,
+              qty,
               side,
-              commission: num(t.trade_fee),
+              commission: fee,
               commissionAsset: 'USDC',
-              realizedPnl: num(t.realized_pnl_excl_fees),
+              realizedPnl: pnl,
               maker: t.liquidity_role === 'maker',
             },
           },
         ],
       ];
-    const fee = num(t.trade_fee);
     const entries: [string, number, string, string][] = [
-      ['REALIZED_PNL', num(t.realized_pnl_excl_fees), 'realized_pnl', 'pnl'],
+      ['REALIZED_PNL', pnl, 'realized_pnl', 'pnl'],
       [fee < 0 ? 'REBATE' : 'COMMISSION', -fee, fee < 0 ? 'rebate' : 'commission', 'fee'],
     ];
     return [
