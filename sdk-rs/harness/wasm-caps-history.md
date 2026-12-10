@@ -11,9 +11,9 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 Derive gains fills, order history and income reads (TEAL-229), merged onto the trigger-order
 branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
-2134819 B (web and Node identical); rule 17 gives ceil((2134819 + 10 KiB) / 1 KiB) KiB =
-2145280 B, 43008 B over the trigger-order cap. The combined cap rises by the same 43008 B to
-19621888 B; it was not built locally. CI's sealed measurement replaces either if it differs.
+2135307 B (web and Node identical); rule 17 gives ceil((2135307 + 10 KiB) / 1 KiB) KiB =
+2146304 B, 44032 B over the trigger-order cap. The combined cap rises by the same 44032 B to
+19622912 B; it was not built locally. CI's sealed measurement replaces either if it differs.
 
 ## 2026-12-10 — Derive trigger orders
 
