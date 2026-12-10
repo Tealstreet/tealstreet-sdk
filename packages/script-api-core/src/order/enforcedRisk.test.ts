@@ -8622,6 +8622,137 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 
+  it('property: on simple books every stop edit refused is a true refusal and names a price that passes (round 5)', () => {
+    // An open position (long or short) with one whole stop, a stop-market or a stop-limit with its limit at most 20
+    // past its trigger, and up to three resting entries, each with its own bracket; no two events share a price. Only
+    // books the gate counts within the max loss, as every one it let grow is. The trader moves the stop closer or
+    // farther, or makes it smaller. A refusal is true only where the venue, over every world `walkVenue` walks (every
+    // cancel set, bracket mode and order), would go past the larger of the max loss and its own loss before, or leave
+    // an entry with nothing to close it; and every refusal names a price, or for a smaller stop a size, the gate admits.
+    const RUNS = Number(process.env.R5_SIMPLE_RUNS ?? 2_000);
+    const SEED = Number(process.env.R5_SIMPLE_SEED ?? 5_100_001);
+    const BUFFER = 0.0005;
+    const FEE = 0.0005;
+    const stats = { books: 0, skipped: 0, closer: 0, farther: 0, smaller: 0, allowed: 0, refused: 0, named: 0 };
+    for (let run = 0; run < RUNS; run++) {
+      const random = seededRandom(run + SEED);
+      const pick = (n: number) => Math.floor(random() * n);
+      const isLong = random() < 0.5;
+      const side = isLong ? LONG : SHORT;
+      const MAX = [20, 50, 100][pick(3)];
+      // long-space prices: the stop on integers, entries on halves, brackets on three quarters
+      const at = (x: number) => (isLong ? x : 120_000 - x);
+      const after = (a: number, b: number) => (isLong ? a < b : a > b);
+      const exitAt = (price: number) => price * (isLong ? 1 - BUFFER : 1 + BUFFER);
+      const heldSize = (5 + pick(60)) * 0.001;
+      const trigger = 59_000 + pick(950);
+      const limit = random() < 0.3 ? trigger - 1 - pick(20) : undefined;
+      const entries: { id: string; price: number; size: number; bracket: number }[] = [];
+      const taken = new Set<number>();
+      for (let i = pick(4); i > 0; i--) {
+        const price = 57_000 + pick(2_950) + 0.5;
+        if (taken.has(price)) continue;
+        taken.add(price);
+        const bracket = 55_500 + pick(Math.floor(price) - 55_500) + 0.75;
+        entries.push({ id: `e${i}`, price: at(price), size: (1 + pick(30)) * 0.001, bracket: at(bracket) });
+      }
+      const book = (price: number, size: number | 'whole') =>
+        enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } },
+          maxLoss: { kind: 'amount', value: MAX },
+          positions: [
+            openPosition(side, heldSize, 60_000, { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } }),
+          ],
+          orders: [
+            stopOrder(side, price, size === 'whole' ? 0 : size, {
+              id: 'stop',
+              ...(limit === undefined ? {} : { extra: { conditionalOrderPrice: at(limit) } }),
+            }),
+            ...entries.map((e) => limitEntry(side, e.price, e.size, { id: e.id, stopLoss: e.bracket })),
+          ],
+          farthestBrackets: isLong
+            ? { long: Math.min(...entries.map((e) => e.bracket), at(trigger)) }
+            : { short: Math.max(...entries.map((e) => e.bracket), at(trigger)) },
+        });
+      const venue = (price: number, size: number | 'whole') => {
+        const fill = exitAt(after(price, at(60_000)) ? price : at(60_000));
+        const exit = limit !== undefined && after(at(limit), fill) ? at(limit) : fill;
+        let worst = 0;
+        for (let mask = 0; mask < 1 << entries.length; mask++) {
+          for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
+            for (const dropOnFlat of [false, 'brackets'] as const) {
+              const walked = walkVenue({
+                isLong,
+                fee: FEE,
+                buffer: BUFFER,
+                held: [{ size: heldSize, price: 60_000, id: 'held' }],
+                // a stop-limit left with its limit past its trigger never fills
+                stops: limit !== undefined && after(price, at(limit)) ? [] : [{ price, size, exit }],
+                entries: entries.filter((_, i) => mask & (1 << i)),
+                mode,
+                dropOnFlat,
+              });
+              worst = Math.max(worst, walked.loss);
+            }
+          }
+        }
+        return worst;
+      };
+      const from = at(trigger);
+      if ((readEnforcedRiskBudget(book(from, 'whole'), side)?.committedLoss ?? Infinity) > MAX + 1e-9) {
+        stats.skipped++;
+        continue;
+      }
+      stats.books++;
+      const fail = (what: string) =>
+        new Error(`run ${run}: ${what}: ${JSON.stringify({ isLong, MAX, heldSize, trigger, limit, entries })}`);
+      const before = venue(from, 'whole');
+      const roll = random();
+      const kind = roll < 0.4 ? 'closer' : roll < 0.8 ? 'farther' : 'smaller';
+      stats[kind]++;
+      const toPrice =
+        kind === 'closer'
+          ? at(Math.min(59_990, trigger + 1 + pick(1_000)))
+          : kind === 'farther'
+            ? at(Math.max(55_000, trigger - 1 - pick(1_500)))
+            : from;
+      const toSize = kind === 'smaller' ? Math.max(1, Math.floor(heldSize * 1_000 * random())) * 0.001 : 'whole';
+      const edit = {
+        orderId: 'stop',
+        fromPrice: from,
+        toPrice,
+        fromNativeSize: 'whole' as const,
+        toNativeSize: toSize,
+        reduceOnly: true,
+      };
+      const decision = decideStopEdit(book(from, 'whole'), side, edit, 'refuse');
+      if (decision.kind === 'allow') {
+        stats.allowed++;
+        continue;
+      }
+      stats.refused++;
+      const asked = venue(toPrice, toSize);
+      if (!(asked > Math.max(MAX, before) + 1e-5 * (1 + entries.length))) {
+        throw fail(
+          `${JSON.stringify(edit)} refused (${JSON.stringify(decision)}) though the venue goes ${before} → ${asked}`,
+        );
+      }
+      if (decision.kind !== 'refuse') throw fail(`${JSON.stringify(edit)} snapped in refuse mode`);
+      const admits = (price: number, size: number | 'whole') =>
+        decideStopEdit(book(from, 'whole'), side, { ...edit, toPrice: price, toNativeSize: size }, 'refuse').kind ===
+        'allow';
+      const price = decision.message.match(/(?:is|stop within it is) (\d+(?:\.\d+)?)\./);
+      const offered = price ? Number(price[1]) : null;
+      const passes = offered !== null && (kind === 'smaller' ? admits(toPrice, offered) : admits(offered, toSize));
+      if (!passes) throw fail(`${JSON.stringify(edit)} refused naming nothing that passes: ${decision.message}`);
+      stats.named++;
+    }
+    expect(stats.books).toBeGreaterThan(RUNS / 5);
+    expect(stats.refused).toBeGreaterThan(RUNS / 50);
+    expect(stats.allowed).toBeGreaterThan(RUNS / 10);
+    expect(stats.named).toBe(stats.refused);
+  }, 900_000);
+
   it('property: a refused stop edit closer offers only what the gate admits (round 3b, long and short)', () => {
     // As TEAL-482 does for `restingNeedsStop`: long or short 1 @ 100 with a whole stop (a stop-limit on some runs, its
     // limit far below), on some runs a farther whole stop and a sized one, and up to three resting entries with their
