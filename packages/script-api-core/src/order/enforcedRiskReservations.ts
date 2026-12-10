@@ -19,6 +19,10 @@ import { isWorkingOpeningOrder } from './enforcedRisk';
  *    positions read issued after it already in the store (`applyVenueRead`);
  * 5. the trader's Clear (`clearReservation`).
  *
+ * A market rider (`bracketStop: null`) whose fill the position does not hold blocks a flat side; rule 3, 4 or 5
+ * releases it (round 17), and an ack or timeout only sets `readAfter`. The Clear's confirm, generation bump and
+ * refusal while this device has an order working or in flight on the side are the host's (TEAL-469).
+ *
  * Every resting opening order no send holds reserves too (`reserveRestingEntries`), and every amend
  * of one reserves on top of its order's reservation (`reserveAmend`). Pure state: the host keeps it in
  * memory, so a reload drops it; the first gate after load reserves the resting orders again.

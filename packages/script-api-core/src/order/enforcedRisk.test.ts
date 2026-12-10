@@ -46,6 +46,7 @@ import {
   withReservations,
   type EnforcedRiskReservations,
   type NewReservation,
+  type ReservationAck,
   type ReservationAmend,
   type ReservationLeg,
   type ReservationVenueRead,
@@ -4696,6 +4697,274 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(readEnforcedRiskBudget(book(state), LONG)?.committedLoss).toBeCloseTo(whole, 4);
         expect(decide(book(state), marketBuy(60_000, 0.001)).kind).not.toBe('refuse');
       });
+    });
+
+    describe("round 17: a market rider's unabsorbed fill never wedges a flat side", () => {
+      // A market rider: an at-once opening admitted riding an open position's stops, reserved with `bracketStop: null`.
+      // Its fill blocks the side once the position is flat and no frame has absorbed it: it has no stop of its own.
+      // Only evidence releases it: (a) a position frame that absorbs the fill, (b) a venue read issued no earlier than
+      // its `readAfter` proving the order gone, (c) the trader's Clear. Elapsed time alone releases nothing.
+      const sides = [
+        { side: LONG, buy: OrderSide.Buy, close: OrderSide.Sell, stop: 59_800, sign: 1 },
+        { side: SHORT, buy: OrderSide.Sell, close: OrderSide.Buy, stop: 60_200, sign: -1 },
+      ] as const;
+      type Case = (typeof sides)[number];
+      const plan = (c: Case) => (c.side === LONG ? { long: c.stop } : { short: c.stop });
+      const openBook = (c: Case) =>
+        enforcedRiskBook({
+          positions: [openPosition(c.side, 0.05, 60_000)],
+          orders: [stopOrder(c.side, c.stop, 0, { id: 'stop' })],
+          plannedStops: plan(c),
+        });
+      const flatBook = (c: Case, extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
+        enforcedRiskBook({ plannedStops: plan(c), ...extra });
+      const rider = (c: Case, size: number) => (c.side === LONG ? marketBuy(60_000, size) : marketSell(60_000, size));
+      const outcome = (c: Case, state: EnforcedRiskReservations, extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
+        enforceOpeningRisk(withReservations(flatBook(c, extra), state, ACCOUNT, SYMBOL), rider(c, 0.001), 'refuse');
+      /** The host's own Clear guard (TEAL-469): nothing of this device's working or in flight on the side. */
+      const hostMayClear = (c: Case, state: EnforcedRiskReservations, book: ReturnType<typeof flatBook>) =>
+        !book.orders.some((o) => isWorkingOpeningOrder(o, c.buy)) &&
+        state.sends.every((r) => r.side !== c.buy || r.readAfter !== undefined);
+      /**
+       * Long (or short) 0.05 @ 60,000 stopped at the planned stop; the rider (0.01) is admitted with `bracketStop:
+       * null`, `heard` of its fill reaches `recordFill` at 5, the take profit closes everything at 6 and the store
+       * reads flat with no frame absorbing yet. Acked at the answer unless `ack` is false.
+       */
+      const flattened = (
+        c: Case,
+        heard: number,
+        ack: ReservationAck | false = { venueOrderIds: ['v1'], readAfter: 10 },
+      ) => {
+        expect(enforceOpeningRisk(openBook(c), rider(c, 0.01), 'refuse')).toMatchObject({
+          send: true,
+          sends: [{ nativeSize: 0.01, bracketStop: null }],
+        });
+        let state = reserveSend(NO_RESERVATIONS, send('r1', 0.01, { side: c.buy, bracketStop: null }));
+        if (ack) state = acknowledgeSend(state, 'r1', ack);
+        if (heard > 0) state = recordFill(state, fill('r1', heard, 5, 60_030, c.buy), c.sign * 0.05);
+        state = recordFill(
+          state,
+          { ...fill('tp', 0.06, 6, c.side === LONG ? 61_000 : 59_000, c.close), clientOrderId: undefined },
+          // the store may already show the rider's lot, heard or not
+          c.sign * 0.06,
+        );
+        // blocked: the fill (or the unheard rest of the rider) has no stop of its own once the position's is gone
+        expect(outcome(c, state)).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        return state;
+      };
+
+      it('(a) a position frame that absorbs the fill releases it', () => {
+        for (const c of sides) {
+          const state = absorbFills(flattened(c, 0.01), ACCOUNT, SYMBOL, { net: 0 });
+          expect(state).toEqual(NO_RESERVATIONS);
+          expect(outcome(c, state)).toMatchObject({ send: true });
+          // a frame older than both fills proves nothing yet: the side waits for the next one
+          const stale = absorbFills(flattened(c, 0.01), ACCOUNT, SYMBOL, { net: c.sign * 0.05 });
+          expect(outcome(c, stale)).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+          expect(outcome(c, absorbFills(stale, ACCOUNT, SYMBOL, { net: 0 }))).toMatchObject({ send: true });
+        }
+      });
+
+      it('(b) a venue read issued no earlier than readAfter that proves the order gone releases it, fill heard or not', () => {
+        for (const c of sides) {
+          // its fill event was lost: no frame can credit it, and a read before readAfter proves nothing
+          let state = absorbFills(flattened(c, 0), ACCOUNT, SYMBOL, { net: 0 });
+          expect(held(state)).toEqual(['r1']);
+          expect(outcome(c, state)).toMatchObject({ send: false });
+          state = applyVenueRead(state, ACCOUNT, SYMBOL, read(9, 0));
+          expect(outcome(c, state)).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+          // a read at readAfter that still lists the order live releases nothing either
+          const live = applyVenueRead(
+            state,
+            ACCOUNT,
+            SYMBOL,
+            read(10, 0, [{ id: 'v1', status: OrderStatus.Open, side: c.buy }]),
+          );
+          expect(outcome(c, live)).toMatchObject({ send: false });
+          for (const orders of [[], [{ id: 'v1', status: OrderStatus.Closed, side: c.buy }]]) {
+            const released = applyVenueRead(state, ACCOUNT, SYMBOL, read(10, 0, orders));
+            expect(released).toEqual(NO_RESERVATIONS);
+            expect(outcome(c, released)).toMatchObject({ send: true });
+          }
+          // a send that timed out with no venue id: released once no opening order is open on its side at all
+          const timedOut = flattened(c, 0, { readAfter: 10 });
+          expect(outcome(c, applyVenueRead(timedOut, ACCOUNT, SYMBOL, read(10, 0)))).toMatchObject({ send: true });
+          // while any opening order rests on its side the read cannot tell it from the rider: the trader's cancel
+          // (never gated) is what lets the next read release it, and until then the host's Clear guard refuses too
+          const entry = { id: 'e1', clientOrderId: 'e1', status: OrderStatus.Open, side: c.buy };
+          const besideEntry = applyVenueRead(timedOut, ACCOUNT, SYMBOL, read(10, 0, [entry]));
+          expect(held(besideEntry)).toEqual(['r1']);
+          const cancelled = applyVenueRead(
+            besideEntry,
+            ACCOUNT,
+            SYMBOL,
+            read(11, 0, [{ ...entry, status: OrderStatus.Canceled }]),
+          );
+          expect(outcome(c, cancelled)).toMatchObject({ send: true });
+          // never answered: no read releases it until the ack or timeout sets readAfter, which itself releases nothing
+          const unanswered = flattened(c, 0, false);
+          expect(outcome(c, applyVenueRead(unanswered, ACCOUNT, SYMBOL, read(100, 0)))).toMatchObject({ send: false });
+          const answered = acknowledgeSend(unanswered, 'r1', { readAfter: 10 });
+          expect(outcome(c, answered)).toMatchObject({ send: false });
+          expect(outcome(c, applyVenueRead(answered, ACCOUNT, SYMBOL, read(10, 0)))).toMatchObject({ send: true });
+        }
+      });
+
+      it("(c) the trader's Clear releases it once the host's guards allow it, pricing what the position may not hold at the record", () => {
+        for (const c of sides) {
+          for (const heard of [0.01, 0.004, 0]) {
+            // the host's guards: confirmed, the generation bumped, and nothing of this device working or in flight
+            const inFlight = flattened(c, heard, false);
+            expect(hostMayClear(c, inFlight, flatBook(c))).toBe(false);
+            const state = acknowledgeSend(inFlight, 'r1', { venueOrderIds: ['v1'], readAfter: 10 });
+            expect(hostMayClear(c, state, flatBook(c))).toBe(true);
+            const cleared = clearReservation(state, 'r1', 20);
+            expect(held(cleared)).toEqual([]);
+            // what the position may not hold yet still counts, now at the record rather than unbounded
+            expect(outcome(c, cleared)).toMatchObject({ send: true });
+            // with the record unreadable it fails closed until a frame or read shows the position
+            expect(outcome(c, cleared, { farthestBrackets: {} })).toMatchObject({
+              send: false,
+              decision: { reason: 'unknownBracket' },
+            });
+            const shown =
+              heard === 0.01
+                ? absorbFills(cleared, ACCOUNT, SYMBOL, { net: 0 })
+                : applyVenueRead(cleared, ACCOUNT, SYMBOL, read(20, 0));
+            expect(outcome(c, shown, { farthestBrackets: {} })).toMatchObject({ send: true });
+          }
+          // a resting order of this device's on the side keeps the Clear refused: the trader cancels it first
+          const resting = flatBook(c, { orders: [limitEntry(c.side, 60_000 - c.sign * 100, 0.01, { id: 'e1' })] });
+          expect(hostMayClear(c, flattened(c, 0.01), resting)).toBe(false);
+        }
+      });
+
+      it('property: every run that ends flat with a market rider unabsorbed is released by any of the three paths, never wedged', () => {
+        // Long or short, open beside a full stop; 1-3 market riders are admitted riding it (`bracketStop: null`) and
+        // reserved; each is answered with a venue id, times out without one, or is still unanswered. Each fills at the
+        // venue; its fill events are heard whole, in two parts, in part, or lost, and the store's frames absorb when
+        // they come. A take profit (always heard: no reservation holds it) flattens the position, with or without a
+        // frame after it. Every run left blocked is then released by one evidence path: (a) the flat frame, only where
+        // every fill was heard; (b) a venue read issued at the latest readAfter; (c) the trader's Clear of every held
+        // rider, once nothing of this device's is in flight. Each must leave an opening that fits admitted.
+        const RUNS = 2_000;
+        const stats = { blocked: 0, wedged: 0, absorbed: 0, read: 0, cleared: 0, lost: 0, timedOut: 0, unanswered: 0 };
+        for (let run = 0; run < RUNS; run++) {
+          const random = seededRandom(run + 1_700_001);
+          const pick = (n: number) => Math.floor(random() * n);
+          const c = sides[pick(2)];
+          const sign = c.sign;
+          const stop = c.side === LONG ? 59_400 + pick(500) : 60_600 - pick(500);
+          const planned = c.side === LONG ? { long: stop } : { short: stop };
+          const farther = random() < 0.5 ? stop - sign * pick(600) : stop;
+          const farthestBrackets = c.side === LONG ? { long: farther } : { short: farther };
+          const heldSize = (10 + pick(40)) * 0.001;
+          const open = enforcedRiskBook({
+            positions: [openPosition(c.side, heldSize, 60_000)],
+            orders: [stopOrder(c.side, stop, 0, { id: 'stop' })],
+            plannedStops: planned,
+            farthestBrackets,
+          });
+          const flat = (extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
+            enforcedRiskBook({ plannedStops: planned, farthestBrackets, ...extra });
+          const fits = (state: EnforcedRiskReservations) =>
+            enforceOpeningRisk(withReservations(flat(), state, ACCOUNT, SYMBOL), rider(c, 0.001), 'refuse').send;
+          let state = NO_RESERVATIONS;
+          const riders: { id: string; size: number; ack: 'venue' | 'timeout' | 'none' }[] = [];
+          for (let i = 1 + pick(3); i > 0; i--) {
+            const outcome = enforceOpeningRisk(
+              withReservations(open, state, ACCOUNT, SYMBOL),
+              rider(c, (1 + pick(10)) * 0.001),
+              'cap',
+            );
+            if (!outcome.send) continue;
+            const [part] = outcome.sends;
+            expect(part.bracketStop).toBeNull();
+            const id = `r${riders.length}`;
+            state = reserveSend(state, send(id, part.nativeSize, { side: c.buy, bracketStop: null }));
+            const roll = random();
+            const ack = roll < 0.6 ? 'venue' : roll < 0.8 ? 'timeout' : 'none';
+            if (ack === 'venue')
+              state = acknowledgeSend(state, id, { venueOrderIds: [`v-${id}`], readAfter: 50 + pick(50) });
+            if (ack === 'timeout') state = acknowledgeSend(state, id, { readAfter: 50 + pick(50) });
+            riders.push({ id, size: part.nativeSize, ack });
+          }
+          if (riders.length === 0) continue;
+          let t = 1;
+          let position = sign * heldSize;
+          let allHeard = true;
+          for (const r of riders) {
+            const roll = random();
+            const parts =
+              roll < 0.4 ? [r.size] : roll < 0.65 ? [r.size / 3, (2 * r.size) / 3] : roll < 0.85 ? [r.size / 2] : [];
+            if (roll >= 0.65) allHeard = false;
+            let filled = 0;
+            for (const size of parts) {
+              state = recordFill(
+                state,
+                fill(r.id, size, t++, 60_000 + sign * pick(60), c.buy),
+                position + sign * filled,
+              );
+              filled += size;
+            }
+            position += sign * r.size;
+            if (random() < 0.5) state = absorbFills(state, ACCOUNT, SYMBOL, { net: position });
+          }
+          if (!allHeard) stats.lost++;
+          const total = Math.abs(position);
+          state = recordFill(
+            state,
+            { ...fill('tp', total, t++, c.side === LONG ? 61_000 : 59_000, c.close), clientOrderId: undefined },
+            position,
+          );
+          position = 0;
+          if (random() < 0.5) state = absorbFills(state, ACCOUNT, SYMBOL, { net: 0 });
+          // under the premise every fill is heard before its frame, so once flat a frame always absorbs them
+          if (allHeard && fits(absorbFills(state, ACCOUNT, SYMBOL, { net: 0 })) !== true) {
+            throw new Error(`run ${run}: the flat frame did not release ${JSON.stringify(state)}`);
+          }
+          if (fits(state)) continue;
+          stats.blocked++;
+          // the host answers every send by its answer or timeout: that sets readAfter and releases nothing
+          for (const r of riders.filter((o) => o.ack === 'none')) {
+            stats.unanswered++;
+            state = acknowledgeSend(state, r.id, { readAfter: 50 + pick(50) });
+            if (fits(state)) throw new Error(`run ${run}: an ack released ${r.id}`);
+          }
+          if (riders.some((r) => r.ack === 'timeout')) stats.timedOut++;
+          const paths = allHeard ? ['absorb', 'absorb', 'read', 'clear'] : ['read', 'clear'];
+          const path = paths[pick(paths.length)];
+          let released: EnforcedRiskReservations;
+          if (path === 'absorb') {
+            stats.absorbed++;
+            released = absorbFills(state, ACCOUNT, SYMBOL, { net: 0 });
+          } else if (path === 'read') {
+            stats.read++;
+            const issuedAt = Math.max(t, ...state.sends.map((r) => r.readAfter ?? 0));
+            // a terminal row for a filled market order may come back too; it is not live
+            const orders = riders
+              .filter((r) => r.ack === 'venue' && random() < 0.5)
+              .map((r) => ({ id: `v-${r.id}`, status: OrderStatus.Closed, side: c.buy }));
+            released = applyVenueRead(state, ACCOUNT, SYMBOL, read(issuedAt, 0, orders));
+          } else {
+            stats.cleared++;
+            if (!hostMayClear(c, state, flat())) throw new Error(`run ${run}: the host's guard refuses the Clear`);
+            released = state.sends.reduce((at, r) => clearReservation(at, r.sendId, t + 1), state);
+          }
+          if (!fits(released)) {
+            stats.wedged++;
+            throw new Error(`run ${run}: ${path} left the side wedged: ${JSON.stringify(released)}`);
+          }
+        }
+        expect(stats.wedged).toBe(0);
+        expect(stats.blocked).toBeGreaterThan(RUNS / 3);
+        expect(stats.absorbed).toBeGreaterThan(RUNS / 20);
+        expect(stats.read).toBeGreaterThan(RUNS / 10);
+        expect(stats.cleared).toBeGreaterThan(RUNS / 10);
+        expect(stats.lost).toBeGreaterThan(RUNS / 5);
+        expect(stats.timedOut).toBeGreaterThan(RUNS / 20);
+        expect(stats.unanswered).toBeGreaterThan(RUNS / 20);
+      }, 300_000);
     });
 
     it("an amend that removes a resting entry's bracket keeps the open position priced at the old one", () => {
