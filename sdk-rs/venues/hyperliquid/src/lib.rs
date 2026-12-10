@@ -1460,6 +1460,9 @@ impl Venue for Hyperliquid {
                 fresh_positions: true,
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                // `wires` sends `r` on perp orders and legs; statuses reduceOnlyRejected and
+                // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
+                enforces_reduce_only: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }

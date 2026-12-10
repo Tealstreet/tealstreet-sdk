@@ -731,6 +731,9 @@ impl Venue for Kraken {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             fresh_positions: true,
+            // `prepare_order` sends reduceOnly on every shape; "Any order which increases an existing
+            // position will be rejected" (docs.kraken.com futures send-order, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
