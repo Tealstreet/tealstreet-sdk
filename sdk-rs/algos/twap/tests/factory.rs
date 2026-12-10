@@ -3144,3 +3144,87 @@ async fn typed_start_after_a_nuke_keeps_its_cancels_bounded_by_their_own_8s() {
             .await;
     }
 }
+
+#[cfg(feature = "options")]
+#[tokio::test(start_paused = true)]
+async fn an_option_twap_start_is_refused_as_the_ops_error() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.store
+                .borrow_mut()
+                .option_symbols
+                .insert("BTCUSDT".into());
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+            let refused = factory
+                .handle("twap:start", &twap_options(json!({})), &cx)
+                .unwrap_err();
+            assert_eq!(refused, safe_cex_algos::option_refusal("TWAP", "BTCUSDT"));
+            let options: safe_cex_algo_twap::TwapOptions =
+                serde_json::from_str(&twap_options(json!({ "origin": "cli" }))).unwrap();
+            let typed = factory.start(options).unwrap_err();
+            assert_eq!(typed.message, refused);
+            assert_eq!(
+                typed.outcome,
+                Some(safe_cex_engine::error::Outcome::NotSent)
+            );
+            settle().await;
+            assert!(placed_amounts(&port).is_empty());
+            assert!(factory.active_twaps("a").is_empty());
+        })
+        .await;
+}
+
+#[cfg(feature = "options")]
+#[tokio::test(start_paused = true)]
+async fn a_slice_on_a_symbol_marked_option_after_start_is_refused_unsent() {
+    LocalSet::new()
+        .run_until(async {
+            let owner = Owner::new(Rc::new(Chasers::default()));
+            owner.start(json!({}));
+            settle().await;
+            assert_eq!(placed_amounts(&owner.port), [0.5]);
+            // The option list arrived after the start (or a restore) admitted it.
+            owner
+                .port
+                .store
+                .borrow_mut()
+                .option_symbols
+                .insert("BTCUSDT".into());
+            tokio::time::advance(Duration::from_secs(31)).await;
+            settle().await;
+            assert_eq!(
+                placed_amounts(&owner.port),
+                [0.5],
+                "no option slice goes out"
+            );
+            let refusal = safe_cex_algos::option_refusal("TWAP", "BTCUSDT");
+            assert!(
+                owner
+                    .port
+                    .emits
+                    .borrow()
+                    .iter()
+                    .any(|(_, data)| data.to_string().contains(&refusal)),
+                "{:?}",
+                owner.port.emits.borrow()
+            );
+            // The refused final slice settles synchronously inside the wake's batch;
+            // that batch's running snapshot must not follow the settled empty state.
+            let emits = owner.port.emits.borrow();
+            let complete = emits
+                .iter()
+                .position(|(op, _)| op == "twap:complete")
+                .expect("the TWAP completes");
+            let last = emits
+                .iter()
+                .rev()
+                .find(|(op, _)| op == "twap:stateUpdate")
+                .unwrap();
+            assert_eq!(last.1, json!({}), "{:?}", &emits[complete..]);
+            drop(emits);
+            owner.cx.scope.dispose();
+        })
+        .await;
+}
