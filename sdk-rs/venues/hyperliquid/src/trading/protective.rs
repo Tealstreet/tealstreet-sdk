@@ -603,13 +603,16 @@ pub(super) fn apply_read_mark(cx: &mut Cx<'_, Pending>, symbol: &str, mark: f64,
     cx.store.observe_ticker_fields(symbol, 1 << 3);
 }
 
+/// A reduce-only trigger needs the position it closes; a stop entry opens or adds
+/// to one and needs none (TEALSTREET-NEXT-DZG variant).
 fn has_position(store: &Store, order: &Order) -> bool {
-    store.positions().iter().any(|p| {
-        p.symbol == order.symbol
-            && p.contracts > 0.
-            && ((p.side == PositionSide::Long && order.side == OrderSide::Sell)
-                || (p.side == PositionSide::Short && order.side == OrderSide::Buy))
-    })
+    !order.reduce_only
+        || store.positions().iter().any(|p| {
+            p.symbol == order.symbol
+                && p.contracts > 0.
+                && ((p.side == PositionSide::Long && order.side == OrderSide::Sell)
+                    || (p.side == PositionSide::Short && order.side == OrderSide::Buy))
+        })
 }
 
 fn restore_obsolete(store: &Store, p: &Amend) -> bool {

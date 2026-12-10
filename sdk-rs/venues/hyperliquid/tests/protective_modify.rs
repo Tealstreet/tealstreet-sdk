@@ -1323,3 +1323,25 @@ fn late_linkage_warning_survives_a_successful_protective_put_back() {
         |action| matches!(action, Action::Http(request) if request.url.ends_with("/exchange"))
     ));
 }
+
+#[test]
+fn a_stop_entry_needs_no_closing_position_to_be_amended() {
+    // A buy stop that opens or adds to a position, not reduce-only: neither flat nor an
+    // existing long makes it "already closed" (TEALSTREET-NEXT-DZG variant).
+    for flat in [false, true] {
+        let mut row = order("Stop Market", "120", "1");
+        row["side"] = "B".into();
+        row["limitPx"] = "130".into();
+        row["reduceOnly"] = false.into();
+        let (mut e, _) = setup(&row);
+        if flat {
+            e.store_mut().set_positions(vec![]);
+        }
+        let read = amend(&mut e, 125., None);
+        let replacement = replace_after_read(&mut e, &read, &row);
+        let wire = &action(&replacement)["orders"][0];
+        assert_eq!(wire["b"], true, "flat={flat}");
+        assert_eq!(wire["r"], false, "flat={flat}");
+        assert_eq!(wire["t"]["trigger"]["triggerPx"], "125", "flat={flat}");
+    }
+}
