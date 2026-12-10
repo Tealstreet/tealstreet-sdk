@@ -143,8 +143,9 @@ change, a partly filled entry (checked again by the sizing read), a leg, and a p
 that needs cancel-then-replace still refuse. Those refusals and the frame-fed
 unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
 warning with the way forward in the text (DZG, F1W). Linkage first seen after the
-sizing read still vetoes the write, and an admitted modify that does not end applied
-keeps the unconfirmed-protection outcome.
+sizing read still vetoes the write, and an admitted modify whose reply is lost or
+unproven keeps the unconfirmed-protection outcome; a definite refusal keeps its native
+reason.
 
 ## Native limit amends
 
