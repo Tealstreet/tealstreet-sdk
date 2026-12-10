@@ -17,7 +17,7 @@ import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { DeriveAccount } from './derive.account';
-import { createPrivateAPI, createPublicAPI, deriveCall } from './derive.api';
+import { createPrivateAPI, createPublicAPI, deriveCall, ownerWallet } from './derive.api';
 import { DeriveHistory } from './derive.history';
 import {
   deriveCandleWindow,
@@ -75,7 +75,7 @@ export class DeriveExchange extends BaseExchange {
     this.account = new DeriveAccount({
       store,
       xhr: this.privateXhr,
-      wallet: opts.key ?? '',
+      wallet: ownerWallet(opts.key),
       subaccountId,
       marketById: (id) => this.store.markets.find((m) => m.id === id),
       emitFill: (fill) => this.emitter.emit('fill', fill),
@@ -85,7 +85,7 @@ export class DeriveExchange extends BaseExchange {
     this.trading = new DeriveTrading({
       store,
       xhr: this.privateXhr,
-      wallet: opts.key ?? '',
+      wallet: ownerWallet(opts.key),
       secret: opts.secret ?? '',
       testnet: Boolean(opts.testnet),
       subaccountId: () => this.account.subaccountId,
@@ -274,8 +274,7 @@ export class DeriveExchange extends BaseExchange {
   placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
   cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
   cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
-  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) =>
-    this.trading.updateOrder(opts);
+  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) => this.trading.updateOrder(opts);
   fetchHistoricalFills = (opts: ExecutionsOptions) => this.history.fetchHistoricalFills(opts);
   fetchHistoricalOrders = (opts?: OrderHistoryOptions) => this.history.fetchHistoricalOrders(opts);
   fetchIncomeHistory = (opts?: IncomeHistoryOptions) => this.history.fetchIncomeHistory(opts);
