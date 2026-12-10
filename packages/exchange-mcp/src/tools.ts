@@ -225,7 +225,7 @@ export const tools: Tool[] = [
   tool({
     name: 'get_option_chain',
     description:
-      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. units says how the greeks are scaled. Filter by expiry or a strike range: one underlying can have hundreds of options.',
+      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. In the IV, size, price-band, underlying, forward and greek fields, null means the venue did not publish a value; it is never zero. A bid or ask of 0 is no quote and reads null; mark is the ordinary ticker mark, which a venue may report as 0 when it publishes none. convention and units say how the greeks are scaled: bsQuote is Black-Scholes in the quote currency, paPremium is price-adjusted in the premium coin, unmeasured is unknown. Never add greeks of different conventions. Filter by expiry or a strike range: one underlying can have hundreds of options.',
     method: 'fetchOptionChain',
     requiresOptions: true,
     input: {
@@ -241,37 +241,49 @@ export const tools: Tool[] = [
     },
     run: async (exchange, query) => {
       const rows = await exchange.fetchOptionChain(query);
+      const conventions = new Set(rows.map((r) => r.ticker.option?.greeks?.convention).filter(Boolean));
+      const units = new Set(rows.map((r) => r.ticker.option?.greeks?.units).filter(Boolean));
       return {
-        units: rows.find((r) => r.quote.greeks)?.quote.greeks?.units,
-        rows: rows.map(({ market, quote }) => ({
-          symbol: market.symbol,
-          chain: market.option!.chain,
-          strike: market.option!.strike,
-          right: market.option!.right,
-          expiry: market.option!.expiry,
-          date: isoDate(market.option!.expiry),
-          bid: quote.bid,
-          ask: quote.ask,
-          mark: quote.mark,
-          markIv: quote.markIv,
-          bidIv: quote.bidIv,
-          askIv: quote.askIv,
-          underlyingPrice: quote.underlyingPrice,
-          ...(quote.greeks
-            ? {
-                delta: quote.greeks.delta,
-                gamma: quote.greeks.gamma,
-                vega: quote.greeks.vega,
-                theta: quote.greeks.theta,
-              }
-            : {}),
-        })),
+        // Stated once only when every row with greeks shares it; each row always names its own.
+        units: units.size === 1 ? [...units][0] : undefined,
+        convention: conventions.size === 1 ? [...conventions][0] : undefined,
+        rows: rows.map(({ market, ticker }) => {
+          const option = ticker.option;
+          return {
+            symbol: market.symbol,
+            chain: market.option!.chain,
+            strike: market.option!.strike,
+            right: market.option!.right,
+            expiry: market.option!.expiry,
+            date: isoDate(market.option!.expiry),
+            // On an option a bid or ask of 0 is no quote.
+            bid: ticker.bid || null,
+            ask: ticker.ask || null,
+            mark: ticker.mark,
+            markIv: option?.markIv ?? null,
+            bidIv: option?.bidIv ?? null,
+            askIv: option?.askIv ?? null,
+            bidSize: option?.bidSize ?? null,
+            askSize: option?.askSize ?? null,
+            underlyingPrice: option?.underlyingPrice ?? null,
+            forwardPrice: option?.forwardPrice ?? null,
+            minPrice: option?.minPrice ?? null,
+            maxPrice: option?.maxPrice ?? null,
+            delta: option?.greeks?.delta ?? null,
+            gamma: option?.greeks?.gamma ?? null,
+            vega: option?.greeks?.vega ?? null,
+            theta: option?.greeks?.theta ?? null,
+            rho: option?.greeks?.rho ?? null,
+            convention: option?.greeks?.convention ?? null,
+          };
+        }),
       };
     },
   }),
   tool({
     name: 'get_account_greeks',
-    description: 'Option greeks summed across the account, per underlying. units says how they are scaled.',
+    description:
+      'Option greeks summed across the account, per underlying. null means the venue did not publish a value. convention and units say how they are scaled; unmeasured means the scale is unknown.',
     method: 'fetchAccountGreeks',
     requiresOptions: true,
     input: {},

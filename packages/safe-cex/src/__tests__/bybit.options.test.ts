@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ambiguousChainError,
   buildOptionChain,
+  BYBIT_ACCOUNT_GREEK_UNITS,
   BYBIT_GREEK_UNITS,
+  BYBIT_POSITION_GREEK_UNITS,
   mapBybitCoinGreeks,
+  mapBybitPositionGreeks,
   mapBybitOptionInstrument,
   mapBybitOptionTicker,
   optionChains,
@@ -78,28 +81,69 @@ describe('mapBybitOptionInstrument', () => {
 });
 
 describe('mapBybitOptionTicker', () => {
-  it('keeps prices, IVs and greeks with their measured units', () => {
+  it('is an ordinary ticker carrying IVs and greeks with their measured convention', () => {
     expect(mapBybitOptionTicker(CALL_TICKER)).toEqual({
+      id: CALL_TICKER.symbol,
       symbol: CALL_TICKER.symbol,
       bid: 2865,
       ask: 2895,
+      last: 0,
       mark: 2896.98093401,
-      markIv: 0.3498,
-      bidIv: 0.3464,
-      askIv: 0.3499,
-      underlyingPrice: 83893.59726138,
-      greeks: {
-        delta: 0.51221163,
-        gamma: 0.00005401,
-        vega: 84.16776555,
-        theta: -63.71913125,
-        units: BYBIT_GREEK_UNITS,
+      index: 83535.24461644,
+      percentage: 0,
+      openInterest: 0,
+      fundingRate: 0,
+      fundingTime: 0,
+      volume: 0,
+      quoteVolume: 0,
+      option: {
+        markIv: 0.3498,
+        bidIv: 0.3464,
+        askIv: 0.3499,
+        bidSize: null,
+        askSize: null,
+        underlyingPrice: 83893.59726138,
+        forwardPrice: null,
+        greeks: {
+          delta: 0.51221163,
+          gamma: 0.00005401,
+          vega: 84.16776555,
+          theta: -63.71913125,
+          rho: null,
+          convention: 'bsQuote',
+          units: BYBIT_GREEK_UNITS,
+        },
+        minPrice: null,
+        maxPrice: null,
       },
     });
   });
 
-  it('omits greeks when Bybit sends none', () => {
-    expect(mapBybitOptionTicker({ ...CALL_TICKER, delta: '' }).greeks).toBeUndefined();
+  it('reads an unpublished value as null, never zero', () => {
+    const ticker = mapBybitOptionTicker({ ...CALL_TICKER, delta: '', gamma: '', vega: '', theta: '' });
+    expect(ticker.option!.greeks).toBeNull();
+    const partial = mapBybitOptionTicker({ ...CALL_TICKER, gamma: '' }).option!.greeks!;
+    expect(partial.gamma).toBeNull();
+    expect(partial.delta).toBe(0.51221163);
+    // Bybit sends "0" for the IV of an empty side.
+    expect(mapBybitOptionTicker({ ...CALL_TICKER, bid1Iv: '0', bid1Size: '0' }).option).toMatchObject({
+      bidIv: null,
+      bidSize: 0,
+    });
+  });
+});
+
+describe('mapBybitPositionGreeks', () => {
+  it('keeps whole-position totals unmeasured', () => {
+    expect(mapBybitPositionGreeks({ delta: '0.4', gamma: '', vega: '12', theta: '-8' })).toEqual({
+      delta: 0.4,
+      gamma: null,
+      vega: 12,
+      theta: -8,
+      rho: null,
+      convention: 'unmeasured',
+      units: BYBIT_POSITION_GREEK_UNITS,
+    });
   });
 });
 
@@ -169,6 +213,15 @@ describe('mapBybitCoinGreeks', () => {
         totalVega: '12',
         totalTheta: '-3',
       }),
-    ).toEqual({ underlying: 'BTC', delta: -0.1, gamma: 0.0001, vega: 12, theta: -3, units: BYBIT_GREEK_UNITS });
+    ).toEqual({
+      underlying: 'BTC',
+      delta: -0.1,
+      gamma: 0.0001,
+      vega: 12,
+      theta: -3,
+      rho: null,
+      convention: 'unmeasured',
+      units: BYBIT_ACCOUNT_GREEK_UNITS,
+    });
   });
 });

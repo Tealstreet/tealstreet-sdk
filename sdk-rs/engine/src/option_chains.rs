@@ -1,6 +1,8 @@
 //! Option chains read from the catalogue: the chain listing, query resolution and
 //! the option terms a chain row carries. Shared by every venue that lists options.
-use crate::model::{DerivativeProduct, Market, OptionChainQuery, OptionRight, ProductKind};
+use crate::model::{
+    DerivativeProduct, Market, OptionChainQuery, OptionGreeks, OptionRight, ProductKind, Ticker,
+};
 use crate::{ErrorKind, Outcome, VenueError};
 use serde::Serialize;
 
@@ -31,6 +33,65 @@ pub struct OptionTerms<'a> {
     pub chain: &'a str,
     pub index: &'a str,
     pub settlement_price: Option<f64>,
+}
+
+/// One option's quote beyond the ordinary ticker fields, as `Ticker.option` declares
+/// it. `None` is unpublished and serializes as null, never as zero.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TickerOption {
+    pub mark_iv: Option<f64>,
+    pub bid_iv: Option<f64>,
+    pub ask_iv: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask_size: Option<f64>,
+    pub underlying_price: Option<f64>,
+    pub forward_price: Option<f64>,
+    pub greeks: Option<OptionGreeks>,
+    pub min_price: Option<f64>,
+    pub max_price: Option<f64>,
+}
+
+/// A chain row's ticker: an ordinary `Ticker` carrying `option`. On an option a bid
+/// or ask of 0 is no quote.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OptionTicker {
+    #[serde(flatten)]
+    pub ticker: Ticker,
+    pub option: TickerOption,
+}
+
+/// An option market with its terms, as `Market.option` declares them.
+#[derive(Serialize)]
+pub struct OptionMarket<'a> {
+    #[serde(flatten)]
+    pub market: &'a Market,
+    pub option: OptionTerms<'a>,
+}
+
+/// `{ market, ticker }`, as `OptionChainRow` declares it.
+#[derive(Serialize)]
+pub struct ChainRow<'a, T: Serialize> {
+    pub market: OptionMarket<'a>,
+    pub ticker: T,
+}
+
+/// Chain order: expiry, then strike, then right.
+pub fn sort_rows<T: Serialize>(rows: &mut [ChainRow<'_, T>]) {
+    rows.sort_by(|left, right| {
+        let (left, right) = (&left.market.option, &right.market.option);
+        left.expiry
+            .total_cmp(&right.expiry)
+            .then_with(|| left.strike.total_cmp(&right.strike))
+            .then_with(|| left.right.cmp(right.right))
+    });
+}
+
+/// A published implied volatility, as a fraction. Venues send 0 or a negative value
+/// when they cannot quote one, and no option trades at zero volatility, so those
+/// are unknown rather than a measurement.
+pub fn implied_volatility(value: f64) -> Option<f64> {
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 fn is_option(product: &DerivativeProduct) -> bool {
@@ -176,6 +237,45 @@ pub fn matches(product: &DerivativeProduct, query: &OptionChainQuery) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unquoted_volatility_is_unknown_and_an_option_ticker_spells_unknown_as_null() {
+        use super::{OptionTicker, TickerOption, implied_volatility};
+        assert_eq!(
+            [0.0, -1.0, f64::NAN, 0.62].map(implied_volatility),
+            [None, None, None, Some(0.62)]
+        );
+        let row = OptionTicker {
+            ticker: crate::model::Ticker {
+                symbol: "BTC-C".into(),
+                ..Default::default()
+            },
+            option: TickerOption {
+                mark_iv: Some(0.5),
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_value(&row).unwrap();
+        let mut expected = serde_json::to_value(&row.ticker).unwrap();
+        expected["option"] = serde_json::to_value(&row.option).unwrap();
+        assert_eq!(json, expected, "the ordinary ticker fields, then option");
+        assert_eq!(json["symbol"], "BTC-C");
+        assert_eq!(json["option"]["markIv"], 0.5);
+        for field in [
+            "bidIv",
+            "askIv",
+            "bidSize",
+            "askSize",
+            "underlyingPrice",
+            "forwardPrice",
+            "greeks",
+            "minPrice",
+            "maxPrice",
+        ] {
+            assert!(json["option"][field].is_null(), "{field}");
+            assert!(json["option"].get(field).is_some(), "{field} is present");
+        }
+    }
+
     use super::*;
 
     fn option(

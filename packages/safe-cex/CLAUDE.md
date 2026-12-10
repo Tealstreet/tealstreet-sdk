@@ -2358,6 +2358,15 @@ options account gets its own exchange name instead. Option markets carry
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
 perp ticker path is unchanged when options are on.
 
+**A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
+IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.
+Every one is `number | null`, and null is unpublished, never zero; on an option a bid or
+ask of 0 is no quote. **Greeks name a closed `convention`** (`bsQuote`, `paPremium`,
+`unmeasured`), claimed only from a measurement or the venue's docs; never sum greeks
+across conventions or count `unmeasured` ones. Position greeks cross SCXF section 18
+with NaN for unpublished and trailing rho and convention columns; an older frame reads
+`unmeasured`. Contract and venue assignments: `docs/plans/callers/option-tickers.md`.
+
 **`Market.option.chain` is how one underlying carries several chains** (different
 settlement, index or Derive risk universe). A `fetchOptionChain` query that names no
 `chain` takes its underlying's only listed chain; when the underlying lists more than
