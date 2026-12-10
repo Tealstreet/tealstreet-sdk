@@ -7,6 +7,14 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-10 — Derive amend by replace
+
+Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A
+local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 2087074 B (web and Node
+identical); rule 17 gives ceil((2087074 + 10 KiB) / 1 KiB) KiB = 2098176 B, 5120 B over the
+trading cap. The combined cap rises by the same 5120 B to 19600384 B; it was not built locally.
+CI's sealed measurement replaces either if it differs.
+
 ## 2026-12-10 — Derive trading on master's option safety
 
 Derive trading merged with master's option safety (TEAL-229, TEAL-426). A local `rust:build-wasm
