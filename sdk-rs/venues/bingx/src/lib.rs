@@ -19,7 +19,7 @@ use safe_cex_engine::credential_selection::{SlotPolicy, Slots};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Candle, Interval, Limits, Market, MinMax, OrderStatus, Precision, StopTriggerType, Ticker,
+    Candle, Interval, Limits, Market, MinMax, Precision, StopTriggerType, Ticker,
 };
 use safe_cex_engine::selected_read::ReadRole;
 use safe_cex_engine::socket_lifecycle::FeedId;
@@ -241,14 +241,12 @@ impl Bingx {
     }
 
     fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
-        let mut unproven = false;
         for (id, attached) in self.account.drain_protection_evidence() {
-            let open = cx
-                .store
-                .order(&id)
-                .is_some_and(|order| order.status == OrderStatus::Open);
-            unproven |= self.trading.observe_protection_evidence(id, attached) && open;
+            self.trading.observe_protection_evidence(id, attached);
         }
+        // Only a complete row REST can answer earns a read: sparse or zero-quantity
+        // evidence stays fenced for the poll, and malformed events already re-read.
+        let mut unproven = false;
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {

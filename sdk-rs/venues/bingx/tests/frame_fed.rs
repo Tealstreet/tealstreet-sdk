@@ -697,3 +697,20 @@ fn an_order_rest_cannot_prove_is_read_once() {
     );
     assert_eq!(pump_source(&mut source, 1002., unprovable), 0);
 }
+
+/// A full-position stop streams with quantity 0, which REST cannot prove free of
+/// TP/SL either, so it waits for the poll instead of costing a read (the private
+/// tape's final stop 2001).
+#[test]
+fn a_streamed_full_position_stop_costs_no_read() {
+    let (mut source, private) = loaded_source(1000.);
+    source.handle(
+        1001.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":"2001","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0","p":"0","sp":"55000","cp":true,"z":"0","ps":"LONG","wt":"MARK_PRICE"}}"#,
+        },
+    );
+    assert_eq!(pump_source(&mut source, 1001., SOURCE_REPLIES[7].1), 0);
+    assert!(source.store().order("2001").is_some());
+}
