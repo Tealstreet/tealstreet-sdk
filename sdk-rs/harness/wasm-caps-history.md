@@ -11,17 +11,26 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 Derive gains stop and take-profit trigger orders and the trigger-order read (TEAL-229), merged
 onto the amend branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132
-measured 2091040 B (web and Node identical); rule 17 gives ceil((2091040 + 10 KiB) / 1 KiB) KiB
-= 2102272 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to
-19578880 B; it was not built locally. CI's sealed measurement replaces either if it differs.
+measured 2095838 B (web and Node identical); rule 17 gives ceil((2095838 + 10 KiB) / 1 KiB) KiB
+= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19582976 B;
+it was not built locally. CI's sealed measurement replaces either if it differs.
 
 ## 2026-12-10 — Derive amend by replace
 
-Derive gains amend by `private/replace` (TEAL-229). A local `rust:build-wasm --venue derive`
-with pinned binaryen 132 measured 2082868 B (web and Node identical); rule 17 gives
-ceil((2082868 + 10 KiB) / 1 KiB) KiB = 2094080 B, 8192 B over the trading cap. The combined
-cap rises by the same 8192 B to 19570688 B; it was not built locally. CI's sealed measurement
-replaces either if it differs.
+Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A
+local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 2086934 B (web and Node
+identical); rule 17 gives ceil((2086934 + 10 KiB) / 1 KiB) KiB = 2098176 B, 6144 B over the
+trading cap. The combined cap rises by the same 6144 B to 19574784 B; it was not built locally.
+CI's sealed measurement replaces either if it differs.
+
+## 2026-12-10 — Derive trading: release-time pricing
+
+Derive prices a queued order when it is released, decodes a placement reply's id apart from
+its row, keeps live price bands over the startup ticker read and normalizes the owner wallet
+(TEAL-229). A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2081325 B (web and Node identical); rule 17 gives ceil((2081325 + 10 KiB) / 1 KiB) KiB =
+2092032 B, 6144 B over the trading cap. The combined cap rises by the same 6144 B to
+19568640 B; it was not built locally. CI's sealed measurement replaces either if it differs.
 
 ## 2026-12-09 — Derive perpetual trading
 
