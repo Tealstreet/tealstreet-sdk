@@ -17,7 +17,7 @@ import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { DeriveAccount } from './derive.account';
-import { createPrivateAPI, createPublicAPI, deriveCall } from './derive.api';
+import { createPrivateAPI, createPublicAPI, deriveCall, ownerWallet } from './derive.api';
 import { DeriveHistory } from './derive.history';
 import {
   deriveCandleWindow,
@@ -75,7 +75,7 @@ export class DeriveExchange extends BaseExchange {
     this.account = new DeriveAccount({
       store,
       xhr: this.privateXhr,
-      wallet: opts.key ?? '',
+      wallet: ownerWallet(opts.key),
       subaccountId,
       marketById: (id) => this.store.markets.find((m) => m.id === id),
       emitFill: (fill) => this.emitter.emit('fill', fill),
@@ -85,7 +85,7 @@ export class DeriveExchange extends BaseExchange {
     this.trading = new DeriveTrading({
       store,
       xhr: this.privateXhr,
-      wallet: opts.key ?? '',
+      wallet: ownerWallet(opts.key),
       secret: opts.secret ?? '',
       testnet: Boolean(opts.testnet),
       subaccountId: () => this.account.subaccountId,
