@@ -4789,3 +4789,15 @@ options kept inactive, refresh schedule).
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bybit | 2906091 (job 148303618710) | 2905088 | 2916352 |
+
+## 2026-12-10 — #4173 raises the combined cap at 2a254f02
+
+After merging master (#4172, TEAL-424) into #4173, Rust SDK run 48460013174 at head `2a254f02`
+measures combined over its cap; every family passes, bybit included under its #4173 cap.
+Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+Cause: TEAL-425 option listing refresh (engine `option_listing`, Bybit option-only walk) on top of
+TEAL-424's option tickers.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19421996 (job 148858391961) | 19421184 | 19432448 |
