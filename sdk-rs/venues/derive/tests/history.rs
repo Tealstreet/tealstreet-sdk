@@ -361,3 +361,45 @@ fn order_history_keeps_the_symbol_locally_and_a_refusal_fails_the_read() {
     let error = h.failed(11);
     assert_eq!(error.venue_code.as_deref(), Some("14014"));
 }
+
+#[test]
+fn income_counts_each_stage_against_the_limit_on_its_own() {
+    let mut h = Harness::new();
+    h.query(
+        10,
+        Query::Income {
+            symbol: None,
+            kind: None,
+            from_ms: None,
+            to_ms: Some(NOW),
+            limit: Some(2),
+        },
+    );
+    // The trade stage alone already holds more rows than the limit.
+    h.reply(
+        "/private/get_trade_history",
+        &page(
+            "trades",
+            vec![
+                trade("t-2", NOW - 1_000., "0.45", "12.5", "taker"),
+                trade("t-1", NOW - 2_000., "0.05", "3", "taker"),
+            ],
+            1,
+        ),
+    );
+    let event = |id: &str, t: u64| {
+        json!({"batch_uuid": id, "instrument_name": "ETH-PERP", "funding": "-0.3", "pnl": "0",
+            "subaccount_id": 9, "timestamp": t, "batch_status": "Settled"})
+    };
+    h.reply(
+        "/private/get_funding_history",
+        &page("events", vec![event("b-2", NOW as u64 - 500)], 2),
+    );
+    // Funding has one row of its own, under the limit, so its walk continues.
+    let second = h.reply(
+        "/private/get_funding_history",
+        &page("events", vec![event("b-1", NOW as u64 - 700)], 2),
+    );
+    assert_eq!(second["page"], 2);
+    assert_eq!(h.done(10).as_array().unwrap().len(), 2);
+}

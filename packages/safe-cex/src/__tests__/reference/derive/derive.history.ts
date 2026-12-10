@@ -126,6 +126,8 @@ export class DeriveHistory {
 
   private async walk(r: Read, rows: Row[], include: (type: string) => boolean) {
     const seen = new Set<string>();
+    // Each stage's limit counts only its own rows, not those an earlier stage kept.
+    const stageStart = rows.length;
     const funding = r.kind === 'funding';
     const method = r.kind === 'orders' ? 'get_order_history' : funding ? 'get_funding_history' : 'get_trade_history';
     const field = r.kind === 'orders' ? 'orders' : funding ? 'events' : 'trades';
@@ -155,7 +157,7 @@ export class DeriveHistory {
         rows.push(...staged);
       }
       const more = page < result.pagination.num_pages;
-      const wantMore = rows.length < r.limit;
+      const wantMore = rows.length - stageStart < r.limit;
       if (!more || !wantMore) return;
       if (fresh === 0 || page >= PAGE_CAP)
         throw new Error('INCOMPLETE: Derive history stalled or reached its page cap');
