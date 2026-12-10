@@ -139,6 +139,14 @@ fn device_refuses_statements_it_could_not_have_produced() {
         ),
         (with(|o| o.expiry = o.timestamp / 1000), "expired"),
         (
+            with(|o| {
+                o.timestamp -= 59_000;
+                o.nonce = o.timestamp * 1_000_000;
+                o.expiry = o.timestamp / 1000 + 1;
+            }),
+            "expired on the device clock within a fresh stamp",
+        ),
+        (
             with(|o| o.nonce = (o.timestamp - 3_600_000) * 1_000_000),
             "nonce off the stamp",
         ),

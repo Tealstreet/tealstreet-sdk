@@ -187,8 +187,9 @@ impl SignStep for Order {
             max_fee: self.params.max_fee.clone(),
             is_bid: self.data.is_bid,
         });
-        // The same derivation the device runs, so a hosted signature matches.
-        let (digest, login) = statement::order_digests(
+        // The device's derivation, so a hosted signature matches, without its
+        // nonce bound: the engine's nonce and stamp come from different clocks.
+        let (digest, login) = statement::engine_order_digests(
             &text,
             &statement::Signer {
                 owner: &self.terms.owner,
