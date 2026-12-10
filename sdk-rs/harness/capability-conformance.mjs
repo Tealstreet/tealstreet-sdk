@@ -20,7 +20,7 @@ const policies = new Set([
   'bybitExecutionControls', 'rejectClientSlippage', 'finiteCommandNumbers',
   'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'orderHistoryNeedsSymbol',
-  'symbolCancelMissesUnseen', 'orderReadCovers',
+  'symbolCancelMissesUnseen', 'orderReadCovers', 'enforcesReduceOnly',
 ]);
 const conditional = {
   account: (v) => v !== 'unsupported' ? [{ op: 'fetchAccount' }] : [],

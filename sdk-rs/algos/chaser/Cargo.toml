@@ -8,6 +8,11 @@ description = "Server-side chaser orders on the shared algo runtime, ported from
 [lints]
 workspace = true
 
+[features]
+# TEAL-426 option refusals. Only the option families (Binance, Bybit) and the
+# server enable it, so every other venue's wasm links none of it.
+options = ["safe-cex-algos/product-semantics"]
+
 [dependencies]
 safe-cex-algos = { path = "../runtime", default-features = false }
 safe-cex-engine.workspace = true

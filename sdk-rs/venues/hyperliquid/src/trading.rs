@@ -999,7 +999,8 @@ impl Hyperliquid {
             b: opts.side == OrderSide::Buy,
             p: price,
             s: float_wire(if positional { 0.0 } else { size })?,
-            r: !spot && opts.reduce_only.unwrap_or(false),
+            // A position TP/SL always closes, so it says so (TEAL-486); spot has no flag.
+            r: !spot && (positional || opts.reduce_only.unwrap_or(false)),
             t,
             c: cloid,
         };
