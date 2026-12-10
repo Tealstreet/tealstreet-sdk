@@ -83,6 +83,8 @@ pub struct Derive {
     pub(crate) signing: HashMap<String, SigningIdentity>,
     /// Each symbol's `(minp, maxp)` order price band from the latest ticker.
     pub(crate) bounds: HashMap<String, (f64, f64)>,
+    /// Which band sides the live feed set since the startup ticker read began.
+    live_bounds: HashMap<String, (bool, bool)>,
     pub(crate) trading: crate::trading::Trading,
     retry: safe_cex_engine::startup::Backoff<bool>,
     live_tickers: safe_cex_engine::startup::LiveTickers,
@@ -193,7 +195,13 @@ const fn policy() -> Policy {
     }
 }
 impl Derive {
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        // `validate` accepts the wallet with or without `0x`; signing and headers use one form.
+        if let Some(wallet) = &mut options.wallet
+            && let Ok(normalized) = safe_cex_crypto::ethereum::get_address(wallet)
+        {
+            *wallet = normalized;
+        }
         Self {
             options,
             account: Default::default(),
@@ -208,6 +216,7 @@ impl Derive {
             generation: 0,
             signing: HashMap::new(),
             bounds: HashMap::new(),
+            live_bounds: HashMap::new(),
             trading: Default::default(),
             retry: Default::default(),
             live_tickers: Default::default(),
@@ -300,6 +309,7 @@ impl Derive {
     }
     fn tickers(&mut self, cx: &mut Cx<'_, Pending>) {
         self.live_tickers.begin();
+        self.live_bounds.clear();
         let Ok(context) = cx.http_live_context(Scope::Background, policy()) else {
             self.retry.failed(cx, false);
             return;
@@ -876,6 +886,9 @@ impl Venue for Derive {
                 | (u16::from(t.stats.as_ref().is_some_and(|s| s.v.is_some())) << 10);
             cx.store.update_ticker(&symbol, |ticker| t.apply(ticker));
             t.bounds(self.bounds.entry(symbol.clone()).or_default());
+            let live = self.live_bounds.entry(symbol.clone()).or_default();
+            live.0 |= t.minp.is_some_and(|n| n.0.is_finite() && n.0 > 0.);
+            live.1 |= t.maxp.is_some_and(|n| n.0.is_finite() && n.0 > 0.);
             self.live_tickers.record(cx.store, &symbol, mask);
         } else if let Some(id) = params
             .channel
@@ -1061,11 +1074,26 @@ impl Venue for Derive {
                     };
                     if let Some(row) = result.tickers.get(&market.id) {
                         row.apply(&mut ticker);
-                        row.bounds(self.bounds.entry(market.symbol.clone()).or_default());
+                        // A side the live feed already set is newer than this read.
+                        let band = self.bounds.entry(market.symbol.clone()).or_default();
+                        let live = self
+                            .live_bounds
+                            .get(&market.symbol)
+                            .copied()
+                            .unwrap_or_default();
+                        let mut read = *band;
+                        row.bounds(&mut read);
+                        if !live.0 {
+                            band.0 = read.0;
+                        }
+                        if !live.1 {
+                            band.1 = read.1;
+                        }
                     }
                     rows.push(ticker);
                 }
                 self.live_tickers.finish(cx.store, &mut rows);
+                self.live_bounds.clear();
                 cx.store.set_tickers(rows);
                 self.retry.succeeded(cx, &false);
                 if self.private() {

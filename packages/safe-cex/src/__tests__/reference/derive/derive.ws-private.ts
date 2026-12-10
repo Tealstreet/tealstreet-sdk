@@ -3,6 +3,7 @@ import type { DeriveExchange } from './derive.exchange';
 
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { signLogin } from './derive.account';
+import { ownerWallet } from './derive.api';
 import { DERIVE_MAINNET_WS_URL, DERIVE_TESTNET_WS_URL } from './derive.types';
 
 const HEARTBEAT_MS = 30_000;
@@ -40,7 +41,7 @@ export class DerivePrivateWebSocket extends BaseWebSocket<DeriveExchange> {
       JSON.stringify({
         id: 'login',
         method: 'public/login',
-        params: { wallet: this.parent.options.applicationId, timestamp, signature },
+        params: { wallet: ownerWallet(this.parent.options.applicationId), timestamp, signature },
       }),
     );
     this.startHeartbeat();
