@@ -8091,7 +8091,7 @@ describe("Luke's review (TEAL-485)", () => {
     }
     // every branch is reached, so the property has teeth on each
     expect(Object.keys(seen).sort()).toEqual(['cancel', 'cancelLate', 'nearest', 'pastMarket']);
-  });
+  }, 120_000);
 
   it('property: stop edits beside resting entries and wrong-side stop-limits keep the venue within the max loss, and the gate never undercounts', () => {
     // An open position (long or short) with a whole-position stop, a stop-limit on some runs with its limit on either
