@@ -86,3 +86,18 @@ export const mapDeriveCandle = (row: DeriveCandle): Candle => ({
   close: deriveNumber(row.close_price) ?? 0,
   volume: deriveNumber(row.volume_contracts) ?? 0,
 });
+
+export type DeriveCandleWindow = { start_timestamp: number; end_timestamp: number };
+
+/** The candle request window: OHLCVOptions ranges are milliseconds, Derive takes seconds.
+ * Without `from`, it reaches back `limit` periods (500 by default, at most 1000) from `to`. */
+export const deriveCandleWindow = (
+  period: number,
+  now: number,
+  opts: { from?: number; to?: number; limit?: number },
+): DeriveCandleWindow | undefined => {
+  const to = opts.to ?? now;
+  const from = opts.from ?? to - period * 1000 * Math.min(opts.limit ?? 500, 1000);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || from > to) return undefined;
+  return { start_timestamp: Math.floor(from / 1000), end_timestamp: Math.floor(to / 1000) };
+};

@@ -1689,7 +1689,7 @@ impl Venue for Grvt {
             | Command::FetchLeverage { .. }
             | Command::Query { .. }
             | Command::FetchOptionChain { .. }
-            | Command::FetchOptionExpiries { .. }
+            | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => Self::unsupported_command(cx, Operation::Read),
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
             // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.

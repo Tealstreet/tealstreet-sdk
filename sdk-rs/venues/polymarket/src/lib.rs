@@ -1415,7 +1415,7 @@ impl Venue for Polymarket {
             // The engine repairs subscriptions itself; it never forwards this.
             Command::RepairSubscription(_) => {}
             Command::FetchOptionChain { .. }
-            | Command::FetchOptionExpiries { .. }
+            | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => {
                 public_read::local(
                     cx,

@@ -115,8 +115,26 @@ function malformed() {
   });
   const bad = frameOf([{ kind: 26, revision: 1, bytes: nativeValue(1) }]);
   frames.push({ name: 'frame: trailing byte', bytes: Uint8Array.of(...bad, 0) });
-  frames.push({ name: 'frame: revision two', bytes: frameOf([{ kind: 27, revision: 2, bytes: nativeValue(1) }]) });
+  frames.push({ name: 'frame: revision three', bytes: frameOf([{ kind: 27, revision: 3, bytes: nativeValue(1) }]) });
   return frames;
+}
+
+/** Revision-2 sections a fresh decoder can read alone: whole ones decode, patches refuse. */
+function deltaFrames() {
+  const header = (base, version, value) => {
+    const body = nativeValue(value);
+    const length = new DataView(body.buffer).getUint32(0, true);
+    return rawPayload([...u32(base), ...u32(version), ...body.subarray(4, 4 + length)]);
+  };
+  const raw = (base, version, body) => rawPayload([...u32(base), ...u32(version), ...body]);
+  const load = { orders: 6, positions: 3, algos: 2 };
+  return [
+    { name: 'whole revision two', bytes: frameOf(derivedSections(0, load).map(([kind, value]) => ({ kind, revision: 2, bytes: header(0, 1, value) }))) },
+    { name: 'revision two patch without its base', bytes: frameOf([{ kind: 29, revision: 2, bytes: raw(1, 2, [8, 0, 0, 0, 0]) }]) },
+    { name: 'revision two version zero', bytes: frameOf([{ kind: 29, revision: 2, bytes: header(0, 0, 1) }]) },
+    { name: 'revision two under twelve bytes', bytes: frameOf([{ kind: 29, revision: 2, bytes: rawPayload([0, 0, 0, 0]) }]) },
+    { name: 'revision two patch tag in a whole value', bytes: frameOf([{ kind: 29, revision: 2, bytes: raw(0, 1, [8, 0, 0, 0, 0]) }]) },
+  ];
 }
 
 export function corpusFrames() {
@@ -128,6 +146,7 @@ export function corpusFrames() {
     ...edgeFrames(0),
     ...edgeFrames(1),
     ...malformed(),
+    ...deltaFrames(),
   ];
 }
 

@@ -19,7 +19,9 @@ const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
 const RESTING_LIFETIME_SEC = 100 * 86_400;
 const IMMEDIATE_LIFETIME_SEC = 300;
 const TRIGGER_LIFETIME_SEC = 60 * 86_400;
-const INTERNAL_ERROR = -32603;
+// Codes after which the venue may have acted: JSON-RPC internal error and the
+// order/engine confirmation timeouts, which Derive documents as accepted.
+const MAY_HAVE_ACTED = [-32603, 9000, 9001];
 const ACTION_TYPES = {
   Action: [
     { name: 'subaccountId', type: 'uint256' },
@@ -63,25 +65,25 @@ type OrderParams = {
   expected_filled_amount?: string;
 };
 
-const decimalsOf = (step: number) => {
-  const text = String(step);
-  const exponent = text.match(/e-(\d+)$/);
-  if (exponent) return Number(exponent[1]);
-  return text.includes('.') ? text.split('.')[1].length : 0;
-};
-/** A plain decimal with at most twelve fractional digits, as Derive signs it. */
+/** A plain decimal with at most twelve fractional digits, as Derive signs it. Rounded
+ * to twelve digits, then printed shortest, as the Rust venue does: toFixed(12) alone
+ * prints binary noise past about 8192 (90000.1 as 90000.100000000006). */
 const decimal = (value: number) => {
-  if (!Number.isFinite(value) || value <= 0) throw new Error('Invalid Derive order number');
-  return value.toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
+  const rounded = Number.isFinite(value) ? Number(value.toFixed(12)) : 0;
+  if (!(rounded > 0)) throw new Error('Invalid Derive order number');
+  const text = String(rounded);
+  return text.includes('e') ? rounded.toFixed(12).replace(/0+$/, '') : text;
 };
 const floorTo = (value: number, step: number) => Number(adjust(Math.floor(value / step + 1e-9) * step, step));
 const ceilTo = (value: number, step: number) => Number(adjust(Math.ceil(value / step - 1e-9) * step, step));
 const isTrigger = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
+/** The value snapped to its step, refusing one more than a rounding error off it. */
 const checked = (value: number, step: number) => {
   if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(step) || step <= 0)
     throw new Error('Invalid Derive order number');
-  if (Math.abs(Number(adjust(value, step)) - value) > step * 1e-7)
-    throw new Error('Derive order number does not match market precision');
+  const snapped = Number(adjust(value, step));
+  if (Math.abs(snapped - value) > step * 1e-7) throw new Error('Derive order number does not match market precision');
+  return snapped;
 };
 /** `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to a micro-dollar. */
 const maxFee = (instrument: DeriveInstrument, limit: number, index: number, amount: number) => {
@@ -126,7 +128,10 @@ export class DeriveTrading {
           opts.slTriggerType !== undefined))
     )
       throw new Error('Derive conditional limit and attached protective orders are not supported yet');
-    const watch = opts.type === OrderType.StopLoss ? (opts.slTriggerType ?? opts.triggerType) : (opts.tpTriggerType ?? opts.triggerType);
+    const watch =
+      opts.type === OrderType.StopLoss
+        ? (opts.slTriggerType ?? opts.triggerType)
+        : (opts.tpTriggerType ?? opts.triggerType);
     if (trigger && watch !== undefined && watch !== OrderStopTriggerType.MarkPrice)
       throw new Error('Derive triggers watch the mark price');
     const instrument = this.cx.instrument(market.id);
@@ -138,9 +143,9 @@ export class DeriveTrading {
     if (trigger) {
       if (opts.timeInForce !== undefined && opts.timeInForce !== OrderTimeInForce.ImmediateOrCancel)
         throw new Error('Derive trigger orders execute as market orders');
-      const at = opts.triggerPrice ?? opts.price;
-      if (at === undefined) throw new Error('Derive trigger orders require a trigger price');
-      checked(at, market.precision.price);
+      const requested = opts.triggerPrice ?? opts.price;
+      if (requested === undefined) throw new Error('Derive trigger orders require a trigger price');
+      const at = checked(requested, market.precision.price);
       const mark = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.mark ?? 0;
       const band = this.cx.bounds(market.symbol);
       if (!band || !(band[0] > 0) || !(band[1] > 0) || !(mark > 0))
@@ -173,18 +178,14 @@ export class DeriveTrading {
               ? 'fok'
               : 'gtc';
       if (opts.price === undefined) throw new Error('Derive limit orders require a price');
-      checked(opts.price, market.precision.price);
-      limit = opts.price;
+      limit = checked(opts.price, market.precision.price);
       orderType = 'limit';
     }
     const immediate = orderType === 'market' || tif === 'ioc' || tif === 'fok';
-    const reduceOnly = opts.reduceOnly === true;
+    const reduceOnly = opts.reduceOnly === true || opts.close === true;
     if (reduceOnly && !immediate) throw new Error('Derive accepts reduce-only only on market, IOC and FOK orders');
-    checked(opts.amount, market.precision.amount);
-    if (
-      opts.amount < market.limits.amount.min ||
-      (market.limits.amount.max > 0 && opts.amount > market.limits.amount.max)
-    )
+    const amount = checked(opts.amount, market.precision.amount);
+    if (amount < market.limits.amount.min || (market.limits.amount.max > 0 && amount > market.limits.amount.max))
       throw new Error("Derive order size is outside the market's limits");
     const label = opts.clientOrderId;
     if (label !== undefined) {
@@ -201,9 +202,9 @@ export class DeriveTrading {
       direction: opts.side === OrderSide.Buy ? 'buy' : 'sell',
       order_type: orderType,
       ...(tif ? { time_in_force: tif } : {}),
-      amount: decimal(opts.amount),
-      limit_price: decimal(Number(limit.toFixed(decimalsOf(market.precision.price)))),
-      max_fee: maxFee(instrument, limit, index, opts.amount),
+      amount: decimal(amount),
+      limit_price: decimal(limit),
+      max_fee: maxFee(instrument, limit, index, amount),
       ...(reduceOnly ? { reduce_only: true as const } : {}),
       ...(label !== undefined ? { label } : {}),
       referral_code: DERIVE_REFERRAL_CODE,
@@ -269,7 +270,7 @@ export class DeriveTrading {
       throw new Error(`Derive didn’t confirm this change: ${String(error)}`);
     }
     const reply = response.data as { result?: T; error?: { code: number; message: string; data?: unknown } };
-    if (reply?.error && response.status < 500 && reply.error.code !== INTERNAL_ERROR) {
+    if (reply?.error && response.status < 500 && !MAY_HAVE_ACTED.includes(reply.error.code)) {
       const detail = typeof reply.error.data === 'string' && reply.error.data ? `: ${reply.error.data}` : '';
       throw new Error(`Derive refused the request (${reply.error.code}): ${reply.error.message}${detail}`);
     }
@@ -341,13 +342,15 @@ export class DeriveTrading {
       if (!market) throw new Error('Unknown Derive market');
       const instrument = this.cx.instrument(market.id);
       if (!instrument) throw new Error('Derive market signing data is missing');
-      const price = update.price ?? current.price;
-      checked(price, market.precision.price);
-      const total = update.amount ?? current.amount;
+      if (!market.active) throw new Error('Derive market is not active');
+      // Held to placement's rules: an off-step size is refused, not rounded.
+      const price = checked(update.price ?? current.price, market.precision.price);
+      const total = checked(update.amount ?? current.amount, market.precision.amount);
+      if (market.limits.amount.max > 0 && total > market.limits.amount.max)
+        throw new Error("Derive order size is outside the market's limits");
       const open = Number(adjust(total - current.filled, market.precision.amount));
       if (!(open > 0) || open < market.limits.amount.min)
         throw new Error("Derive amend leaves less than the market's minimum open");
-      checked(open, market.precision.amount);
       const index = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.index ?? 0;
       const params: OrderParams = {
         instrument_name: market.id,
@@ -370,15 +373,18 @@ export class DeriveTrading {
           body,
         ),
       );
-      this.removeOrder(current.id);
       if (replaced?.order?.order_id) {
+        this.removeOrder(current.id);
         this.applyOrder(replaced.order);
         return [replaced.order.order_id];
       }
-      if (replaced?.create_order_error)
+      if (replaced?.create_order_error) {
+        this.removeOrder(current.id);
         throw new Error(
           `Derive cancelled order ${current.id} but refused its replacement (${replaced.create_order_error.code}): ${replaced.create_order_error.message}`,
         );
+      }
+      // Neither field: the outcome is unknown, so the old row stays until a snapshot.
       throw new Error('Derive replace reply has no new order');
     });
 

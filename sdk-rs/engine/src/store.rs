@@ -349,6 +349,23 @@ impl Store {
         self.derivative_products.as_deref()
     }
 
+    /// The symbol's derivative terms name a call or a put.
+    #[cfg(any(test, feature = "product-semantics"))]
+    pub fn is_option_market(&self, symbol: &str) -> bool {
+        let Some(&market) = self.market_by_symbol.get(symbol) else {
+            return false;
+        };
+        self.derivative_products.as_ref().is_some_and(|products| {
+            products.iter().any(|product| {
+                product.market == market
+                    && matches!(
+                        product.kind,
+                        crate::model::ProductKind::Call | crate::model::ProductKind::Put
+                    )
+            })
+        })
+    }
+
     #[cfg(any(test, feature = "product-semantics"))]
     pub fn set_derivative_products(&mut self, products: Vec<DerivativeProduct>) {
         if self.derivative_products.as_ref() != Some(&products) {
@@ -1998,6 +2015,18 @@ impl Store {
             rows.iter()
                 .map(|row| crate::market_output::optional(row.strike)),
         );
+        // Appended after the original columns, so older readers ignore them.
+        w.f64s(
+            rows.iter()
+                .map(|row| crate::market_output::optional(row.settlement_price)),
+        );
+        for row in rows {
+            let refs = [
+                w.optional_string(row.chain.as_deref()),
+                w.optional_string(row.index.as_deref()),
+            ];
+            w.u32s(refs);
+        }
         w.end();
     }
 
@@ -2013,14 +2042,26 @@ impl Store {
             w.u32s(refs);
         }
         w.pad();
-        for value in [0, 1, 2, 3] {
-            w.f64s(rows.iter().map(|row| match value {
-                0 => row.greeks.delta,
-                1 => row.greeks.gamma,
-                2 => row.greeks.vega,
-                _ => row.greeks.theta,
+        // Unpublished is NaN. Rho and the convention codes trail the original four
+        // columns, so a reader that predates them still finds its layout.
+        for value in [0, 1, 2, 3, 4] {
+            w.f64s(rows.iter().map(|row| {
+                match value {
+                    0 => row.greeks.delta,
+                    1 => row.greeks.gamma,
+                    2 => row.greeks.vega,
+                    3 => row.greeks.theta,
+                    _ => row.greeks.rho,
+                }
+                .unwrap_or(f64::NAN)
             }));
         }
+        w.u32s(rows.iter().map(|row| match row.greeks.convention {
+            crate::model::GreekConvention::Unmeasured => 0,
+            crate::model::GreekConvention::BsQuote => 1,
+            crate::model::GreekConvention::PaPremium => 2,
+        }));
+        w.pad();
         w.end();
     }
 
@@ -4153,21 +4194,34 @@ mod tests {
             premium_asset: None,
             style: None,
             settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
         }]);
         let metadata = PositionGreeks {
             position_id: store.positions[0].id.clone(),
             greeks: crate::model::OptionGreeks {
-                delta: 0.5,
-                gamma: 0.01,
-                vega: 2.0,
-                theta: -3.0,
+                delta: Some(0.5),
+                gamma: Some(0.01),
+                vega: Some(2.0),
+                theta: Some(-3.0),
+                rho: None,
+                convention: crate::model::GreekConvention::BsQuote,
                 units: "native".into(),
             },
         };
         store.set_position_greeks(vec![metadata.clone()]);
         let frame = balance_frame(&mut store);
         assert!(wire::sections(&frame).any(|(k, _)| k == section::DERIVATIVE_PRODUCTS));
-        assert!(wire::sections(&frame).any(|(k, _)| k == section::POSITION_GREEKS));
+        let (_, greeks) = wire::sections(&frame)
+            .find(|(k, _)| *k == section::POSITION_GREEKS)
+            .unwrap();
+        // count, two refs, pad; five f64 columns; one convention code, pad.
+        assert_eq!(greeks.len(), 64);
+        let column = |at: usize| f64::from_le_bytes(greeks[at..at + 8].try_into().unwrap());
+        assert_eq!(column(16), 0.5);
+        assert!(column(48).is_nan(), "unpublished rho is NaN, never zero");
+        assert_eq!(word(greeks, 56), 1, "bsQuote");
         let position = store.positions[0].clone();
         store.set_positions(vec![]);
         assert_eq!(store.position_greeks(), Some([].as_slice()));
@@ -4207,10 +4261,12 @@ mod tests {
             store.set_position_greeks(vec![PositionGreeks {
                 position_id: position.id.clone(),
                 greeks: crate::model::OptionGreeks {
-                    delta: 0.5,
-                    gamma: 0.01,
-                    vega: 2.0,
-                    theta: -3.0,
+                    delta: Some(0.5),
+                    gamma: Some(0.01),
+                    vega: Some(2.0),
+                    theta: Some(-3.0),
+                    rho: None,
+                    convention: crate::model::GreekConvention::BsQuote,
                     units: "native".into(),
                 },
             }]);

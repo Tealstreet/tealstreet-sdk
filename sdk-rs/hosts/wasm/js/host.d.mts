@@ -9,9 +9,9 @@ export type HistoryFailureDetail = {
 export function historyFailureOf(value: unknown): HistoryFailureDetail | undefined;
 
 /** Runs a WasmEngine against a transport. See host.mjs. */
-import type { EngineCapabilities } from './capabilities.mjs';
+import type { EngineCapabilities, OptionCapabilities } from './capabilities.mjs';
 
-export type { EngineCapabilities };
+export type { EngineCapabilities, OptionCapabilities };
 export type HistoryDecodeDetail = {
   schema: 'bitgetClassicFills' | 'bitgetUtaFills' | 'bitgetClassicOrders' | 'bitgetUtaOrders'
     | 'bitgetClassicIncome' | 'bitgetUtaIncome' | 'bitgetPublicTrades' | 'krakenFills' | 'krakenOrders' | 'krakenIncome'
