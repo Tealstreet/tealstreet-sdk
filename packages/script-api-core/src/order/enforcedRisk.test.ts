@@ -5585,7 +5585,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(stats.marketAdmitted).toBeGreaterThan(RUNS / 2);
       expect(stats.marketFarther).toBeGreaterThan(RUNS / 10);
       expect(stats.tightened).toBeGreaterThan(RUNS / 2);
-      expect(stats.tighteningRefused).toBeGreaterThan(RUNS / 50);
+      // only a tightening that strands an entry anew refuses (review A B2)
+      expect(stats.tighteningRefused).toBeGreaterThan(RUNS / 100);
       expect(stats.elsewhere).toBeGreaterThan(RUNS / 4);
       expect(stats.unreportedReloads).toBeGreaterThan(RUNS / 10);
       expect(stats.unknownPriced).toBeGreaterThan(RUNS);
@@ -7077,6 +7078,159 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 
+  describe("a stop-limit's trigger moved closer keeps its limit: it may close more there", () => {
+    for (const { side, at } of sides) {
+      // long 1 @ 100: a sized stop for 0.5 at 95, and a whole stop-limit triggered at 90 with its limit at 80; moved to
+      // 97 it fires first and the whole position exits at 80, with no entry resting
+      const book = (trigger: number) =>
+        enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 15 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(95), 0.5, { id: 'sized' }),
+            stopOrder(side, at(trigger), 0, { id: 'whole', extra: { conditionalOrderPrice: at(80) } }),
+          ],
+        });
+      const lossAt = (trigger: number) => readEnforcedRiskBudget(book(trigger), side)?.committedLoss as number;
+
+      it(`${side}: refuses past the max loss, and snaps where the sized stop still fires first`, () => {
+        expect(lossAt(90)).toBeLessThan(15);
+        expect(lossAt(97)).toBeGreaterThan(15);
+        expect(lossAt(95)).toBeLessThan(15);
+        expect(editStop(book(90), side, 'whole', at(97), 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          maxLossPrice: at(95),
+          message: `Stop not moved: that price risks more than the max loss. The nearest stop within the max loss is ${at(95)}.`,
+        });
+        expect(editStop(book(90), side, 'whole', at(97), 'snap')).toEqual({ kind: 'snap', price: at(95) });
+        expect(editStop(book(90), side, 'whole', at(93), 'refuse')).toEqual({ kind: 'allow' });
+      });
+    }
+  });
+
+  describe('the whole-position walk lets sized stops alone flatten the trade only once a bracket may have replaced the full stops', () => {
+    for (const { side, at } of sides) {
+      // long 1 @ 100: a sized stop for 2 at 97 and a full stop at 93; a buy for 1 at `bracketed` carries its stop at 80,
+      // and a buy for 1 at 96 carries none
+      const book = (bracketed: number) => ({
+        ...enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(97), 2, { id: 'sized' }),
+            stopOrder(side, at(93), 0, { id: 'full' }),
+            limitEntry(side, at(bracketed), 1, { id: 'bracketed', stopLoss: at(80) }),
+            limitEntry(side, at(96), 1, { id: 'bare' }),
+          ],
+          farthestBrackets: record(side, at(80)),
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+      });
+
+      it(`${side}: a sized flatten before any bracketed entry fills leaves the full stop to close a later entry`, () => {
+        // the sized stop closes the trade at 97 before the bracketed buy at 94 fills: the full stop at 93 still stands
+        expect(readEnforcedRiskBudget(book(94), side)?.entriesBeyondLastStop).toBe(0);
+        // with the bracketed buy at 98 filling first, its stop may have replaced the full one
+        expect(readEnforcedRiskBudget(book(98), side)?.entriesBeyondLastStop).toBe(1);
+      });
+    }
+  });
+
+  describe('refusals of a stop moved closer name a way out', () => {
+    for (const { side, at } of sides) {
+      const book = (orders: Order[], bufferBps?: number) =>
+        enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          ...(bufferBps === undefined ? {} : { bufferBps }),
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [...orders, limitEntry(side, at(95), 1, { id: 'entry' })],
+          farthestBrackets: record(side, at(90)),
+        });
+
+      it(`${side}: an invalid buffer, or a stop the walk cannot price, says to cancel the entries or close`, () => {
+        const way = "Cancel this side's resting entries first, or move the stop past the market.";
+        expect(
+          editStop(book([stopOrder(side, at(90), 0, { id: 'stop' })], -1), side, 'stop', at(93), 'refuse'),
+        ).toEqual({
+          kind: 'refuse',
+          reason: 'invalidFeeOrBuffer',
+          maxLossPrice: null,
+          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. ${way}`,
+        });
+        const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
+        expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'stopNotFound',
+          maxLossPrice: null,
+          message: `Stop not moved. That stop is not a working stop loss on this trade, so its risk cannot be measured. ${way}`,
+        });
+      });
+
+      it(`${side}: over-risked, a farther edit drops the closer hint while entries rest`, () => {
+        const deep = enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 5 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(90), 0, { id: 'stop' }),
+            limitEntry(side, at(95), 1, { id: 'entry', stopLoss: at(85) }),
+          ],
+          farthestBrackets: record(side, at(85)),
+        });
+        // past the entry's stop at 85, the whole position exits farther
+        expect(editStop(deep, side, 'stop', at(84), 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'overRisked',
+          maxLossPrice: null,
+          message: 'Stop not moved farther. The trade already risks more than the max loss.',
+        });
+      });
+    }
+  });
+
+  describe('a stop moved farther never leaves part of a fully stopped trade unstopped', () => {
+    for (const { side } of sides) {
+      // long 0.032 @ 60000 with only a sized stop for 0.033 at 59044.25; a buy for 0.006 at 58702.5 carries its stop at
+      // 58234.75: past the buy, the sized stop no longer closes all it opens, and only the stopped part was compared
+      const at = (x: number) => (side === LONG ? x : 120_000 - x);
+      const book = (sized: number) =>
+        enforcedRiskBook({
+          market,
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 0.032, 60_000, market)],
+          orders: [
+            stopOrder(side, at(sized), 0.033, { id: 'sized' }),
+            limitEntry(side, at(58_702.5), 0.006, { id: 'entry', stopLoss: at(58_234.75) }),
+          ],
+          farthestBrackets: record(side, at(58_234.75)),
+        });
+      const edit = (to: number) => ({
+        orderId: 'sized',
+        fromPrice: at(59_044.25),
+        toPrice: at(to),
+        fromNativeSize: 0.033,
+        toNativeSize: 0.033,
+        reduceOnly: true,
+      });
+
+      it(`${side}: past the entry it refuses; short of it, it passes`, () => {
+        expect(Number.isFinite(readEnforcedRiskBudget(book(59_044.25), side)?.committedLoss)).toBe(true);
+        expect(readEnforcedRiskBudget(book(58_220.25), side)?.committedLoss).toBe(Infinity);
+        expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+        });
+        expect(decideStopEdit(book(59_044.25), side, edit(58_800), 'refuse')).toEqual({ kind: 'allow' });
+      });
+    }
+  });
+
   describe("an entry with no stop of its own never relies on another entry's stop: that entry may be cancelled", () => {
     for (const { side, at, entrySide } of sides) {
       // long 1 @ 100 stopped at 97, a sized stop for 0.5 at 94; a buy for 0.5 at 96 carries its stop at 85, a buy for
@@ -7199,32 +7353,42 @@ describe("Luke's review (TEAL-485)", () => {
 
   it('property: stop edits beside resting entries and wrong-side stop-limits keep the venue within the max loss, and the gate never undercounts', () => {
     // An open position (long or short) with a whole-position stop, a stop-limit on some runs with its limit on either
-    // side of its trigger; on some runs a sized reduce-only stop, and a sized or whole stop-limit with its limit on the
-    // wrong side. Up to three resting entries carry their own stop on their row, or none this app can read (priced at
-    // the record). The trader moves the whole or the sized stop closer or farther, or resizes the sized one, in snap or
-    // refuse mode. The venue truth walks price toward the stops, per order (each entry's stop closes its own size) and
-    // whole position (each filled entry's stop replaces the position's whole stops, or every stop); a fired stop is
-    // gone and a wrong-side stop-limit never fills, over every set of entries the trader may cancel. A take profit
+    // side of its trigger; on some runs a farther whole stop (a ladder), a sized reduce-only stop, and a sized or whole
+    // stop-limit with its limit on the wrong side. Up to three resting entries carry their own stop on their row, none
+    // this app can read (priced at the record), or none at all (known). Some entries rest at a stop's own price, past
+    // every stop, or both. The trader moves a whole or the sized stop closer (sometimes to an entry's own price) or
+    // farther, or resizes the sized one, in snap or refuse mode. The venue truth walks price toward the stops, per order
+    // (each entry's stop closes its own size) and whole position (each filled entry's stop replaces the position's
+    // whole stops, or every stop); a stop fires on a touch, before an entry at its price fills; a fired stop is gone
+    // and a wrong-side stop-limit never fills, over every set of entries the trader may cancel. A take profit
     // flattening first is not walked: an entry with no stop of its own is then unbounded whatever the stops (round 16).
     // Before and after every edit the gate counts at least the truth; an admitted edit leaves a bounded truth bounded,
-    // and within the larger of the max loss and what the gate counted before it.
+    // and within the larger of the max loss and what the gate counted before it. Where every entry's stop is known,
+    // the gate never refuses (or snaps) an edit closer, or larger and not farther, that in every venue world strands
+    // nothing that was not stranded already and keeps what closes within the larger of the max loss and its loss before.
     const RUNS = 2_000;
     const SEED = 2_100_001;
     const BUFFER = 0.0005;
     const FEE = 0.0005;
-    const MAX = 100;
     const tickMarket = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
     const stats = {
       closer: 0,
       closerRefusedBeyond: 0,
+      closerRefusedLoss: 0,
       closerSnapped: 0,
       closerPastEntry: 0,
+      closerAtEntry: 0,
+      closerAllowedStranded: 0,
+      ladder: 0,
       farther: 0,
       fartherAdmitted: 0,
       resized: 0,
       wrongSide: 0,
       wrongSideCloser: 0,
       unread: 0,
+      knownNone: 0,
+      ties: 0,
+      reducingJudged: 0,
       checks: 0,
     };
     for (let run = 0; run < RUNS; run++) {
@@ -7232,8 +7396,9 @@ describe("Luke's review (TEAL-485)", () => {
       const pick = (n: number) => Math.floor(random() * n);
       const isLong = random() < 0.5;
       const side = isLong ? LONG : SHORT;
-      // long-space prices map to the side: whole stops on integers, sized on quarters, entries on halves, brackets on
-      // three quarters, so nothing ties
+      const MAX = [20, 50, 100][pick(3)];
+      // long-space prices map to the side: whole stops on integers, sized on quarters, entries on halves (or at a
+      // stop's own price), brackets on three quarters
       const at = (x: number) => (isLong ? x : 120_000 - x);
       const ls = at;
       /** `a` is reached after `b` as price walks toward the stops. */
@@ -7246,6 +7411,10 @@ describe("Luke's review (TEAL-485)", () => {
       // its limit in long space: below the trigger is the right side, above it the wrong one
       if (random() < 0.3) full.limit = at(ls(full.price) + pick(80) - 60);
       const stops: Stop[] = [full];
+      if (random() < 0.35) {
+        stops.push({ id: 'far', price: at(57_000 + pick(1_800)), size: 'whole' });
+        stats.ladder++;
+      }
       if (random() < 0.5)
         stops.push({ id: 'sized', price: at(58_800 + pick(1_150) + 0.25), size: (1 + pick(40)) * 0.001 });
       if (random() < 0.3) {
@@ -7259,24 +7428,34 @@ describe("Luke's review (TEAL-485)", () => {
       }
       const wrongSide = (s: Stop) => s.limit !== undefined && after(s.price, s.limit);
       if (stops.some(wrongSide)) stats.wrongSide++;
-      type Entry = { id: string; price: number; size: number; bracket: number | null };
+      type Entry = { id: string; price: number; size: number; bracket: number | 'unread' | 'none' };
       const entries: Entry[] = [];
       for (let i = pick(4); i > 0; i--) {
-        const price = 58_500 + pick(1_499) + 0.5;
+        const tie = random() < 0.2;
+        const price = tie ? ls(stops[pick(stops.length)].price) : 56_500 + pick(3_499) + 0.5;
+        if (tie) stats.ties++;
+        const roll = random();
         entries.push({
           id: `e${i}`,
           price: at(price),
           size: (1 + pick(30)) * 0.001,
-          bracket: random() < 0.5 ? at(57_500 + pick(Math.floor(price) - 57_500) + 0.75) : null,
+          bracket:
+            roll < 0.45
+              ? at(55_500 + pick(Math.max(1, Math.floor(price) - 55_500)) + 0.75)
+              : roll < 0.75
+                ? 'none'
+                : 'unread',
         });
       }
-      if (entries.some((e) => e.bracket === null)) stats.unread++;
-      const record = [full.price, ...entries.flatMap((e) => (e.bracket === null ? [] : [e.bracket]))].reduce(
+      if (entries.some((e) => e.bracket === 'unread')) stats.unread++;
+      if (entries.some((e) => e.bracket === 'none')) stats.knownNone++;
+      const record = [full.price, ...entries.flatMap((e) => (typeof e.bracket === 'number' ? [e.bracket] : []))].reduce(
         (far, p) => (after(p, far) ? p : far),
       );
-      const book = () =>
-        enforcedRiskBook({
+      const book = () => ({
+        ...enforcedRiskBook({
           market: tickMarket,
+          maxLoss: { kind: 'amount', value: MAX },
           positions: [openPosition(side, heldSize, 60_000, tickMarket)],
           orders: [
             ...stops.map((s) =>
@@ -7286,23 +7465,33 @@ describe("Luke's review (TEAL-485)", () => {
               }),
             ),
             ...entries.map((e) =>
-              limitEntry(side, e.price, e.size, { id: e.id, ...(e.bracket === null ? {} : { stopLoss: e.bracket }) }),
+              limitEntry(side, e.price, e.size, {
+                id: e.id,
+                ...(typeof e.bracket === 'number' ? { stopLoss: e.bracket } : {}),
+              }),
             ),
           ],
           farthestBrackets: isLong ? { long: record } : { short: record },
-        });
+        }),
+        bracketStopOf: (order: Order) =>
+          entries.some((e) => e.id === order.id && e.bracket === 'none') ? null : undefined,
+      });
       const exitOf = (s: Stop) =>
         s.limit !== undefined && after(s.limit, exitAt(s.price)) ? s.limit : exitAt(s.price);
-      const venue = (kept: Entry[], mode: 'perOrder' | 'wholeStops' | 'everyStop') => {
-        let total = 0;
-        const held = [{ size: heldSize, price: 60_000 }];
+      /**
+       * One venue world: what closes, and the lots nothing closes (by entry, `held` for the position). `dropOnFlat`: a
+       * flattened trade keeps no stop, the gate's premise wherever a bracket may govern the position (round 16).
+       */
+      const venue = (kept: Entry[], mode: 'perOrder' | 'wholeStops' | 'everyStop', dropOnFlat = false) => {
+        let closed = 0;
+        const held = [{ size: heldSize, price: 60_000, id: 'held' }];
         const heldTotal = () => held.reduce((t, lot) => t + lot.size, 0);
         const close = (size: number, exit: number) => {
           let left = Math.min(size, heldTotal());
-          total += FEE * left * exit;
+          closed += FEE * left * exit;
           while (left > 1e-12 && held.length > 0) {
             const take = Math.min(held[0].size, left);
-            total += lotLoss(take, held[0].price, exit);
+            closed += lotLoss(take, held[0].price, exit);
             held[0].size -= take;
             left -= take;
             if (held[0].size <= 1e-12) held.shift();
@@ -7313,12 +7502,12 @@ describe("Luke's review (TEAL-485)", () => {
         for (;;) {
           const next = queue[0];
           const nearest = live.length > 0 ? live.reduce((n, s) => (after(n.price, s.price) ? s : n)) : undefined;
-          // an entry fills before a stop at its price
-          if (next && (!nearest || !after(next.price, nearest.price))) {
+          // a stop fires on a touch, before an entry at its price fills
+          if (next && (!nearest || after(nearest.price, next.price))) {
             queue.shift();
-            held.push({ size: next.size, price: next.price });
-            total += FEE * next.size * next.price;
-            if (next.bracket !== null) {
+            held.push({ size: next.size, price: next.price, id: next.id });
+            closed += FEE * next.size * next.price;
+            if (typeof next.bracket === 'number') {
               const bracket = { price: next.bracket, exit: exitAt(next.bracket) };
               if (mode === 'perOrder') live.push({ ...bracket, size: next.size });
               else {
@@ -7331,20 +7520,26 @@ describe("Luke's review (TEAL-485)", () => {
           if (!nearest) break;
           live.splice(live.indexOf(nearest), 1);
           close(nearest.size === 'whole' ? Infinity : nearest.size, nearest.exit);
+          if (dropOnFlat && heldTotal() <= 1e-9) live = [];
         }
-        return heldTotal() > 1e-9 ? Infinity : total;
+        const stranded = new Set(held.filter((lot) => lot.size > 1e-9).map((lot) => lot.id));
+        return { loss: heldTotal() > 1e-9 ? Infinity : closed, closed, stranded };
       };
-      const truth = () => {
-        let worst = 0;
-        for (let mask = 0; mask < 1 << entries.length && worst !== Infinity; mask++) {
+      const worlds = (dropOnFlat = false) => {
+        const all: ReturnType<typeof venue>[] = [];
+        for (let mask = 0; mask < 1 << entries.length; mask++) {
           const kept = entries.filter((_, i) => mask & (1 << i));
-          for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
-            worst = Math.max(worst, venue(kept, mode));
+          for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
+            all.push(venue(kept, mode));
+            if (dropOnFlat) all.push(venue(kept, mode, true));
+          }
         }
-        return worst;
+        return all;
       };
+      const bracketed = entries.some((e) => typeof e.bracket === 'number');
+      const truth = () => worlds().reduce((worst, w) => Math.max(worst, w.loss), 0);
       const fail = (what: string) =>
-        new Error(`run ${run}: ${what}: ${JSON.stringify({ isLong, heldSize, stops, entries, record })}`);
+        new Error(`run ${run}: ${what}: ${JSON.stringify({ isLong, MAX, heldSize, stops, entries, record })}`);
       const counted = () => {
         const budget = readEnforcedRiskBudget(book(), side);
         if (budget === null) throw fail('no budget');
@@ -7360,14 +7555,15 @@ describe("Luke's review (TEAL-485)", () => {
       };
       check();
       for (let step = 0; step < 6; step++) {
-        const sized = stops.find((s) => s.id === 'sized');
-        const target = sized && random() < 0.4 ? sized : full;
+        const movable = stops.filter((s) => s.id !== 'wrong');
+        const target = movable[pick(movable.length)];
         const frac = ls(target.price) % 1;
         const roll = random();
         let toPrice = target.price;
         let toSize = target.size;
-        if (roll < 0.45) toPrice = at(Math.min(59_990 + frac, ls(target.price) + 1 + pick(600)));
-        else if (roll < 0.8) toPrice = at(Math.max(57_000 + frac, ls(target.price) - 1 - pick(1_200)));
+        if (roll < 0.1 && entries.length > 0) toPrice = entries[pick(entries.length)].price;
+        else if (roll < 0.5) toPrice = at(Math.min(59_990 + frac, ls(target.price) + 1 + pick(1_200)));
+        else if (roll < 0.8) toPrice = at(Math.max(55_000 + frac, ls(target.price) - 1 - pick(1_200)));
         else if (target.size !== 'whole') {
           toSize = random() < 0.3 ? 'whole' : (1 + pick(60)) * 0.001;
           if (random() < 0.3) toPrice = at(ls(target.price) + pick(400) - 200);
@@ -7375,6 +7571,9 @@ describe("Luke's review (TEAL-485)", () => {
         }
         if (toPrice === target.price && toSize === target.size) continue;
         const closer = after(target.price, toPrice);
+        const farther = after(toPrice, target.price);
+        const larger = toSize === 'whole' ? target.size !== 'whole' : target.size !== 'whole' && toSize > target.size;
+        const lowers = (closer && toSize === target.size) || (larger && !farther);
         const mode = random() < 0.5 ? ('snap' as const) : ('refuse' as const);
         const edit = {
           orderId: target.id,
@@ -7385,17 +7584,45 @@ describe("Luke's review (TEAL-485)", () => {
           reduceOnly: true,
         };
         const before = check();
+        const worldsBefore = worlds(bracketed);
         const decision = decideStopEdit(book(), side, edit, mode);
         if (closer) {
           stats.closer++;
           if (target.limit !== undefined && wrongSide(target)) stats.wrongSideCloser++;
           if (entries.some((e) => after(e.price, toPrice) && !after(e.price, target.price))) stats.closerPastEntry++;
+          if (entries.some((e) => e.price === toPrice)) stats.closerAtEntry++;
         } else if (toSize === target.size) stats.farther++;
+        // a stop-limit left with its limit on the wrong side is not priced: the edit carries no new limit
+        const leftWrongSide = target.limit !== undefined && after(toPrice, target.limit);
+        if (lowers && decision.kind !== 'allow' && !leftWrongSide && entries.every((e) => e.bracket !== 'unread')) {
+          // the venue worlds with the edit as asked: risk-reducing where none strands anything new or closes more loss
+          const [price, size] = [target.price, target.size];
+          target.price = toPrice;
+          target.size = toSize;
+          const worldsAfter = worlds(bracketed);
+          target.price = price;
+          target.size = size;
+          stats.reducingJudged++;
+          const reducing = worldsAfter.every((w, i) => {
+            const was = worldsBefore[i];
+            return (
+              [...w.stranded].every((id) => was.stranded.has(id)) &&
+              w.closed <= Math.max(MAX, was.closed) + 1e-5 * (1 + entries.length)
+            );
+          });
+          if (reducing)
+            throw fail(
+              `${mode} ${JSON.stringify(edit)} cuts risk and strands nothing new, yet gave ${JSON.stringify(decision)}`,
+            );
+        }
         if (decision.kind === 'refuse') {
-          if (decision.reason === 'beyondLastStop') {
-            if (closer) stats.closerRefusedBeyond++;
-            const named = new Set((decision.unknownBracketEntries ?? []).map((e) => e.orderId));
-            if (named.size === 0) throw fail(`refused ${JSON.stringify(edit)} naming no entry`);
+          const named = new Set((decision.unknownBracketEntries ?? []).map((e) => e.orderId));
+          if (decision.reason === 'beyondLastStop' && named.size === 0) {
+            throw fail(`refused ${JSON.stringify(edit)} naming no entry`);
+          }
+          if (closer && decision.reason === 'beyondLastStop') stats.closerRefusedBeyond++;
+          if (lowers && decision.reason === 'exceedsMaxLoss') stats.closerRefusedLoss++;
+          if (named.size > 0 && (decision.reason === 'beyondLastStop' || decision.reason === 'exceedsMaxLoss')) {
             // cancelling what it names clears it
             const cleared = book();
             const again = decideStopEdit(
@@ -7404,7 +7631,7 @@ describe("Luke's review (TEAL-485)", () => {
               edit,
               'refuse',
             );
-            if (again.kind === 'refuse' && again.reason === 'beyondLastStop') {
+            if (again.kind === 'refuse' && again.reason === decision.reason) {
               throw fail(`cancelling ${[...named]} leaves ${JSON.stringify(edit)} refused`);
             }
           }
@@ -7412,6 +7639,7 @@ describe("Luke's review (TEAL-485)", () => {
         }
         if (decision.kind === 'snap' && closer) stats.closerSnapped++;
         if (!closer && toSize === target.size) stats.fartherAdmitted++;
+        if (decision.kind === 'allow' && lowers && before.t === Infinity) stats.closerAllowedStranded++;
         target.price = decision.kind === 'snap' ? decision.price : toPrice;
         target.size = decision.kind === 'snap' && decision.nativeSize !== undefined ? decision.nativeSize : toSize;
         const now = check();
@@ -7425,13 +7653,20 @@ describe("Luke's review (TEAL-485)", () => {
     }
     expect(stats.closer).toBeGreaterThan(RUNS);
     expect(stats.closerPastEntry).toBeGreaterThan(RUNS / 10);
+    expect(stats.closerAtEntry).toBeGreaterThan(RUNS / 20);
     expect(stats.closerRefusedBeyond).toBeGreaterThan(RUNS / 20);
+    expect(stats.closerRefusedLoss).toBeGreaterThan(RUNS / 400);
     expect(stats.closerSnapped).toBeGreaterThan(RUNS / 40);
+    expect(stats.closerAllowedStranded).toBeGreaterThan(RUNS / 40);
+    expect(stats.ladder).toBeGreaterThan(RUNS / 5);
     expect(stats.farther).toBeGreaterThan(RUNS);
     expect(stats.fartherAdmitted).toBeGreaterThan(RUNS / 5);
     expect(stats.resized).toBeGreaterThan(RUNS / 5);
     expect(stats.wrongSide).toBeGreaterThan(RUNS / 5);
     expect(stats.wrongSideCloser).toBeGreaterThan(RUNS / 50);
-    expect(stats.unread).toBeGreaterThan(RUNS / 3);
+    expect(stats.unread).toBeGreaterThan(RUNS / 5);
+    expect(stats.knownNone).toBeGreaterThan(RUNS / 5);
+    expect(stats.ties).toBeGreaterThan(RUNS / 5);
+    expect(stats.reducingJudged).toBeGreaterThan(RUNS / 20);
   }, 900_000);
 });
