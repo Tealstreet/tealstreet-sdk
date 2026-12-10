@@ -30,9 +30,25 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        let mut h = Self::booted(WALLET);
+        h.reply(
+            "/public/get_tickers",
+            r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
+        );
+        h.subaccount();
+        h
+    }
+    fn subaccount(&mut self) {
+        self.reply(
+            "/private/get_subaccount",
+            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
+        );
+    }
+    /// Markets loaded, the startup ticker read still in flight.
+    fn booted(wallet: &str) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
-            wallet: Some(WALLET.into()),
+            wallet: Some(wallet.into()),
             credentials: identities.primary.clone(),
             subaccount_id: Some(9),
             ..Default::default()
@@ -48,15 +64,30 @@ impl Harness {
         };
         h.collect();
         h.reply("/public/get_all_instruments", &format!(r#"{{"result":{{"instruments":[{MARKET}],"pagination":{{"count":1,"num_pages":1}}}}}}"#));
-        h.reply(
-            "/public/get_tickers",
-            r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
-        );
-        h.reply(
-            "/private/get_subaccount",
-            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
-        );
         h
+    }
+    /// Opens the public socket and delivers one ticker notification on it.
+    fn ticker(&mut self, data: &str) {
+        let socket = self
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if !url.contains("private") => Some(*socket),
+                _ => None,
+            })
+            .expect("public socket");
+        self.e.handle(NOW, Event::WsOpened { socket });
+        let text = format!(
+            r#"{{"method":"subscription","params":{{"channel":"ticker_slim.ETH-PERP.1000","data":{{"instrument_ticker":{data}}}}}}}"#
+        );
+        self.e.handle(
+            NOW,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        self.collect();
     }
     fn collect(&mut self) {
         for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
@@ -341,6 +372,129 @@ fn cancel_names_the_order_and_its_instrument() {
 }
 
 #[test]
+fn a_queued_market_order_signs_the_band_in_force_when_released() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 40,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+        }))],
+    });
+    let first = h.take("/private/order");
+    h.command(Command::PlaceOrders {
+        command: 41,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"market","side":"buy","amount":0.5
+        }))],
+    });
+    // The band narrows and the index moves while the market buy waits behind the limit order.
+    h.ticker(r#"{"t":1796221963878,"I":"3010","maxp":"3049.996"}"#);
+    h.answer(
+        &first,
+        200,
+        r#"{"result":{"order":{"order_id":"o-1","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","order_type":"limit","order_status":"open","time_in_force":"gtc","amount":"0.5","filled_amount":"0","limit_price":"2900","label":null,"last_update_timestamp":1796221963877},"trades":[]}}"#,
+    );
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["limit_price"], "3049.99");
+    // 2 × 0.0003 × 3049.99 + 0.01 / 0.5, rounded up to 1e-6.
+    assert_eq!(body["max_fee"], "1.849994");
+}
+
+#[test]
+fn a_placement_reply_with_only_an_id_completes_the_command() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 42,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+        }))],
+    });
+    let request = h.take("/private/order");
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"order":{"order_id":"o-7"},"trades":[]}}"#,
+    );
+    assert_eq!(h.done(42), Some(r#"["o-7"]"#));
+    // The row did not decode, so the follow-up snapshot settles it.
+    assert!(h.e.store().order("o-7").is_none());
+    h.take("/private/get_subaccount");
+
+    h.command(Command::PlaceOrders {
+        command: 43,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+        }))],
+    });
+    let request = h.take("/private/order");
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"order":{"order_id":""},"trades":[]}}"#,
+    );
+    assert_eq!(h.failed(43).unwrap().outcome, Some(Outcome::Unknown));
+}
+
+#[test]
+fn an_owner_wallet_without_its_prefix_signs_and_logs_in() {
+    let mut h = Harness::booted(&WALLET[2..]);
+    h.reply(
+        "/public/get_tickers",
+        r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
+    );
+    let request = h.reply(
+        "/private/get_subaccount",
+        r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
+    );
+    assert_eq!(header(&request, "X-DeriveWallet"), WALLET);
+    h.command(Command::PlaceOrders {
+        command: 44,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+        }))],
+    });
+    let request = h.take("/private/order");
+    assert_eq!(header(&request, "X-DeriveWallet"), WALLET);
+}
+
+#[test]
+fn a_live_band_outranks_the_startup_ticker_read_it_overtook() {
+    let mut h = Harness::booted(WALLET);
+    h.ticker(r#"{"t":1796221963878,"maxp":"3049.996"}"#);
+    // The startup read, older than that notification, still carries the wider ceiling.
+    h.reply(
+        "/public/get_tickers",
+        r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
+    );
+    h.subaccount();
+    h.command(Command::PlaceOrders {
+        command: 45,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"market","side":"buy","amount":0.5
+        }))],
+    });
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    // The live ceiling stands; the read filled only the floor.
+    assert_eq!(body["limit_price"], "3049.99");
+    h.command(Command::PlaceOrders {
+        command: 46,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"market","side":"sell","amount":0.5
+        }))],
+    });
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"order":{"order_id":"o-8"},"trades":[]}}"#,
+    );
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["limit_price"], "2940.01");
+}
+
+#[test]
 fn amend_replaces_the_open_size_guarded_by_its_fill() {
     let mut h = Harness::new();
     h.command(Command::PlaceOrders {
@@ -393,7 +547,11 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     });
     let error = h.failed(16).unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-    assert!(error.message.contains("market precision"), "{}", error.message);
+    assert!(
+        error.message.contains("market precision"),
+        "{}",
+        error.message
+    );
 
     // A reply with neither a new order nor an error is Unknown and keeps the old row.
     h.command(Command::AmendOrder {
@@ -408,7 +566,10 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
         200,
         r#"{"result":{"cancelled_order":null,"order":null,"trades":null,"create_order_error":null}}"#,
     );
-    assert_eq!(h.failed(17).unwrap().outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        h.failed(17).unwrap().outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
     assert!(h.e.store().order("o-9").is_some());
 
     // A replace that cancels the old order but refuses the new one is not "nothing happened".
