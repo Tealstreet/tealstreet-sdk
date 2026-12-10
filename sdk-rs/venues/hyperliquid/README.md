@@ -13,6 +13,9 @@ fence remains authoritative. Unknown never triggers a retry or protective put-ba
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
 (post-only would match, margin, minimum value, …) settle the replacement as
