@@ -308,12 +308,20 @@ before editing:
   atomically with it, as it would the order's own `attachedStop`. False or
   unreadable (fail closed), a resting order with no `attachedStop` refuses
   `restingNeedsStop` ("This venue can't attach a stop loss to a resting
-  order of this type. Send it as a market order instead."), flat as well as
+  order of this type.", then what the gate admits instead), flat as well as
   open, since a flat resting order's planned-stop bracket could not be
   attached either; a market order still goes. Round 17 (NX): the message no
-  longer says to add a stop loss, since the host passes no `attachedStop` on
-  a resting order where it cannot attach one, so a stop can never clear it
-  (flat with no planned stop the refusal is `noStop`, which advises nothing). A
+  longer says to add a stop loss to the order, since the host passes no
+  `attachedStop` on a resting order where it cannot attach one, so a stop on
+  it can never clear it (flat with no planned stop the refusal is `noStop`,
+  which advises nothing). TEAL-482: the same size at the market is refused in
+  about a third of these, so `restingNeedsStopAdvice` checks every offer
+  against the gate on the same book (message only, the decision is
+  unchanged): the market order when it is admitted; the size that fits when
+  only part is; beside sized stops, where new size at the market rides no
+  stop, a whole-position stop at the farthest stop already priced, then the
+  market order or the size that fits beside it; otherwise "A market order
+  would not be sent either." and that refusal's own text. A
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
@@ -435,8 +443,9 @@ before editing:
   entries whose unread stop may close the trade before another fills, or
   that may fill after, named so cancelling them clears it ("cancel it";
   `beyondUnknownMessage`). With any other cause it carries none and keeps
-  the generic text. `restingNeedsStop` says only to send it as a market
-  order (round 17: adding a stop cannot clear it).
+  the generic text. `restingNeedsStop` offers only an alternative the gate
+  admits now (round 17: adding a stop to the order cannot clear it; TEAL-482,
+  above).
   A refused one-way flip sends nothing; its message says a reduce-only close
   goes through.
 - **Every admitted opening send reserves** (design §4.4): market, limit,

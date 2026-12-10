@@ -42,6 +42,12 @@ every brand; `brand.flags` only decides which spelling help shows.
   stopped-with-remaining gets `failAction`, stopped-and-filled is a
   no-op. `terminate()` cancels pending slice timers.
 
+- **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
+  (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
+  CALL/PUT, never symbol text) with the same words as the Rust algos'
+  `option_refusal` (TEAL-426). The standalone CLI still runs the TS chaser and
+  TWAP, so this is its only guard; hosted and LOCAL also refuse in Rust.
+
 ## Preprocess pipeline (`src/preprocess/`)
 
 Native exchanges expose an optional `syncAccountState()` read seam. Connected
