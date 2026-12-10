@@ -308,6 +308,14 @@ impl AlgoFactory for TwapFactory {
         }
         Inner::refresh_owner(&self.inner, cx);
         let data: Value = serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))?;
+        // Refused as the op's error, not a logged effect, so a receipt reads notSent.
+        #[cfg(feature = "options")]
+        if op == "twap:start"
+            && let Some(symbol) = data["activeMarket"]["symbol"].as_str()
+            && cx.port.store().is_option(symbol)
+        {
+            return Err(safe_cex_algos::option_refusal("TWAP", symbol));
+        }
         if op == "twap:amend" {
             let amendment = crate::TwapAmendment::parse(&data)?;
             let mut env = self.inner.env.borrow_mut();
@@ -481,6 +489,7 @@ impl Inner {
         let mut dispatched = false;
         // Compared, not only refreshed: a nested run may have seen and reported the change.
         let owner = inner.owner_snapshot();
+        let mut refused = Vec::new();
         let mut effects = effects.into_iter();
         while let Some(effect) = effects.next() {
             if Self::refresh_owner(inner, cx) | (inner.owner_snapshot() != owner) {
@@ -502,6 +511,7 @@ impl Inner {
                         );
                     }
                 }
+                Self::settle_refused(inner, cx, refused);
                 return dispatched;
             }
             match effect {
@@ -533,8 +543,15 @@ impl Inner {
                     element_index,
                     request,
                 } => {
-                    dispatched |=
-                        Self::place(inner, cx, twap_id, settle_token, element_index, &request);
+                    dispatched |= Self::place(
+                        inner,
+                        cx,
+                        twap_id,
+                        settle_token,
+                        element_index,
+                        &request,
+                        &mut refused,
+                    );
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
                 TwapEffect::CancelSlices {
@@ -565,7 +582,26 @@ impl Inner {
                 ),
             }
         }
+        Self::settle_refused(inner, cx, refused);
         dispatched
+    }
+
+    /// Settled once the batch has emitted everything: a settlement inside it would be
+    /// followed by the batch's older running snapshot, republishing a finished TWAP.
+    fn settle_refused(inner: &Rc<Self>, cx: &AlgoCx, refused: Vec<RefusedPlacement>) {
+        for refusal in refused {
+            let failure = VenueError::new(refusal.message).outcome(Outcome::NotSent);
+            match refusal.settle_token {
+                Some(token) => Self::settled(inner, cx, &refusal.twap_id, token, Err(failure)),
+                None => Self::remainder_settled(
+                    inner,
+                    cx,
+                    &refusal.twap_id,
+                    refusal.element_index,
+                    Err(failure),
+                ),
+            }
+        }
     }
 
     fn place(
@@ -575,17 +611,17 @@ impl Inner {
         settle_token: Option<u64>,
         element_index: usize,
         request: &TwapOrderRequest,
+        refused: &mut Vec<RefusedPlacement>,
     ) -> bool {
         let command = match place_command(cx, request) {
             Ok(command) => command,
             Err(message) => {
-                let failure = VenueError::new(message).outcome(Outcome::NotSent);
-                match settle_token {
-                    Some(token) => Self::settled(inner, cx, &twap_id, token, Err(failure)),
-                    None => {
-                        Self::remainder_settled(inner, cx, &twap_id, element_index, Err(failure))
-                    }
-                }
+                refused.push(RefusedPlacement {
+                    twap_id,
+                    settle_token,
+                    element_index,
+                    message,
+                });
                 return false;
             }
         };
@@ -760,6 +796,14 @@ impl Inner {
     }
 }
 
+/// A placement refused before sending, settled notSent after its effect batch.
+struct RefusedPlacement {
+    twap_id: String,
+    settle_token: Option<u64>,
+    element_index: usize,
+    message: String,
+}
+
 /// Preserve fully known refusals and their native partial-placement facts.
 /// Unreadable identities or unresolved outcomes remain execution uncertainty.
 pub fn placement_outcome(result: Result<String, VenueError>) -> Result<Vec<String>, SliceFailure> {
@@ -772,6 +816,12 @@ pub fn placement_outcome(result: Result<String, VenueError>) -> Result<Vec<Strin
 }
 
 fn place_command(cx: &AlgoCx, request: &TwapOrderRequest) -> Result<Command, String> {
+    // Every slice and remainder: an option list loaded after start or restore
+    // still stops a market or limit slice from going out (a notSent refusal).
+    #[cfg(feature = "options")]
+    if cx.port.store().is_option(&request.symbol) {
+        return Err(safe_cex_algos::option_refusal("TWAP", &request.symbol));
+    }
     let mut opts = json!({
         "symbol": request.symbol,
         "type": match request.kind {
@@ -823,6 +873,11 @@ impl TwapMarketView for CxView<'_> {
         self.chasers.start_with_id(self.cx, request)?;
         self.chaser_dispatched.set(true);
         Ok(())
+    }
+
+    #[cfg(feature = "options")]
+    fn is_option(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_option(symbol)
     }
 
     fn amount_rules(&self, symbol: &str, kind: OrderKind) -> Option<(f64, f64)> {

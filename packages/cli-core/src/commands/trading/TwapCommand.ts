@@ -6,6 +6,7 @@ import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import type { TwapTaskParams } from '../../types';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
 
@@ -415,6 +416,9 @@ export class TwapCommand extends TradingBaseCommand {
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) {
       return this.error(`Market not found for symbol ${symbol}`);
+    }
+    if (isOptionMarket(market)) {
+      return this.error(optionRefusal('TWAP', symbol));
     }
 
     // Health gate — don't start an exposure-increasing TWAP into a

@@ -7,6 +7,38 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-09 — Option safety in the option families (TEAL-426)
+
+PR #4174 source `4196cfe65791351d1d34bbe1e360f4dc9bfd918d`, measured by
+[Rust SDK run 48314696556](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48314696556)
+on the PR test merge `2a680af28bce9c8627f6145ed48f16d5fd521f1d`. Both combined consumer
+jobs passed 53 capability tests before failing the prior byte ceiling. These are CI
+measurements, not a combined artifact seal.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19426333 | 19421184 | 19437568 | **19437568** (+16384) | 11235 |
+
+- Combined web/Node SHA256: `d00121aa77536771dc247d48678658a4990671b6b76397f93ec0803c1b98549d`.
+
+The option refusals in chaser, TWAP and exec and the option close in nuke are behind the
+algo crates' `options` feature, which only the binance and bybit wasm features and the
+server enable, so every family cap is unchanged and blofin builds the master close path.
+The combined module ships both option families and so carries that code. Building the algo
+crates at opt-level "z" in the combined profile would remove ~367 KB but is a speed-policy
+change and is not part of this raise. Both independent order-path CLEARs must cover it.
+On master's merged base of 19494912 B (the Derive raise below) the same +16384 B gave
+19511296 B, which CI's measurement on the merge replaces:
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19509703 | 19511296 | 19520512 | **19520512** (+9216) | 10809 |
+
+Measured by [Rust SDK run 48477875239](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48477875239)
+(job 148918667165) on the PR test merge of `f7782425692cfe1a2723424144ca9d10f9624377` into
+master `bac044c316e7ba7cbdfb247c861342041340e36f`; the merged PR adds 26096 B over that
+master's 19483607 B.
+
 ## 2026-12-09 — Derive private account read
 
 Derive gains session-key login, the subaccount snapshot and the private socket (TEAL-229).
