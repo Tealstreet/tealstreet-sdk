@@ -553,9 +553,11 @@ impl Hyperliquid {
             .as_ref()
             .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
             .filter(|job| {
-                job.amend_source
-                    .as_ref()
-                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+                (!job.linked_entry || job.journal.pending())
+                    && job
+                        .amend_source
+                        .as_ref()
+                        .is_some_and(|id| self.account.native_linked_orders.contains(id))
             })
             && let Some(plan) = job
                 .custody

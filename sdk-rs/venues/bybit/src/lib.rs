@@ -3349,6 +3349,10 @@ impl Venue for BybitLinear {
             // Every orders read commits its covers and answers a refresh ask;
             // HyroTrader's own snapshot path does neither yet.
             order_read_covers: !self.variant.is_hyro(),
+            // `format_lots` sends reduceOnly on every derivative order, and position TP/SL are
+            // cancelled with the position (help-center Reduce-Only-Order; docs/v5/position/trading-stop).
+            // Spot has no positions; HyroTrader's own simulator documents nothing (TEAL-486).
+            enforces_reduce_only: !self.variant.is_spot() && !self.variant.is_hyro(),
             // Hyro's snapshot replaces every setting, so a flat read would not last.
             leverage_query: if self.variant.is_spot() || self.variant.is_hyro() {
                 safe_cex_engine::LeverageQuery::Settings

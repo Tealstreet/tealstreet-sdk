@@ -1148,6 +1148,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     nukeAccountCancel: false,
     symbolCancelMissesUnseen: false,
     orderReadCovers: false,
+    enforcesReduceOnly: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1167,6 +1168,10 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   // only Rust ingest acts on it.
   assert.equal(capabilities(1 << 30, 0).orderReadCovers, true);
   assert.equal(capabilities(0, 0).orderReadCovers, false);
+  // Bit 31, the flag word's last: unknown or unverified venues read false.
+  assert.equal(capabilities(2 ** 31, 0).enforcesReduceOnly, true);
+  assert.equal(capabilities(0, 0).enforcesReduceOnly, false);
+  assert.equal(capabilities(2 ** 31, 0).orderReadCovers, false);
   assert.equal(capabilities(1 << 27, 0).freshPositions, true);
   assert.equal(capabilities(0, 0).freshPositions, false);
   assert.equal(capabilities(1 << 28, 0).nukeAccountCancel, true);
