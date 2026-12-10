@@ -940,7 +940,8 @@ export class ExchangeWorker {
   /** Makes the exchange's chain views exactly the map: closes the ones it no longer has, too. */
   private _replayOptionInterest() {
     const exchange = this._exchange;
-    if (!(exchange instanceof RustEngineExchange)) return;
+    // Both are instance fields, so an engine faked from the prototype alone lacks them.
+    if (!(exchange instanceof RustEngineExchange) || typeof exchange.getOptionInterest !== 'function') return;
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);

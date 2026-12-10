@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { consumerFrame } from '../__tests__/cutover/consumerFrame';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
 import { engineCapabilities } from '../__tests__/fixtures/engineCapabilities';
+import { exchangeRegistry } from '../exchanges/registry';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { OrderSide, OrderType } from '../types';
 import { virtualClock } from '../utils/virtualClock';
@@ -1339,6 +1340,31 @@ describe('Rust worker engine ownership', () => {
     expect(startup?.data[1].sendToSentry).toBe(true);
     expect(startup?.data[1].classified).toMatchObject({ kind: 'authInvalid' });
     await worker.dispose();
+  });
+
+  it('starts an engine built from the prototype alone, which has no chain-view fields', async () => {
+    // Hosts fake engines this way (NX's stuck-start test); chain-view replay must not throw on one.
+    const registry = exchangeRegistry as Record<string, unknown>;
+    const loader = registry.binance;
+    registry.binance = async () =>
+      function (this: unknown, _name: unknown, _options: unknown, store: unknown) {
+        return Object.defineProperties(Object.create(RustEngineExchange.prototype), {
+          store: { value: store },
+          isDisposed: { value: false },
+          start: { value: async () => undefined },
+          on: { value: () => undefined },
+          startAlgos: { value: () => undefined },
+          dispose: { value: () => undefined },
+        });
+      };
+    try {
+      const { worker, messages } = createWorker();
+      await start(worker);
+      const errors = messages.filter((m) => m.op === 'error').map((m) => `${m.data[0]}`);
+      expect(errors.filter((text) => text.includes('OptionInterest'))).toEqual([]);
+    } finally {
+      registry.binance = loader;
+    }
   });
 
   it('sends startup logs as serialized emitter arguments, not an opaque object', async () => {
