@@ -175,7 +175,8 @@ before editing:
   stop for 1 at 94.5 and a reserved stopless buy for 1 at 95 that may have
   filled unheard at 97, max loss 1: the floor read 3.05 against a venue of
   1.55, and 96 → 94.8 took the venue to 2.87). The committed loss keeps that
-  pricing: there it is an upper bound (below). A property checks the floor
+  pricing: there it is one world, and the all-terms rule (below) counts the
+  others. A property checks the floor
   against the venue over generated books with unheard fills, older terms,
   stop-limits, ties, riders and review B's world. Where that world never
   closes the trade the venue is surely
@@ -770,10 +771,9 @@ before editing:
   settles), buffered where that fill was a market one, but it is still walked
   at its own terms, trigger included (round 12, review A B2): the order may
   still rest there, and a trigger past the last stop stays `beyondLastStop`.
-  Later on the walk and at a worse price, it never prices less loss than any
-  of the terms it stands for: an upper bound for the committed loss, in no
-  single world. The venue floor instead walks each entry at its own terms
-  and fill (above). The walk entry carries it as `worstFill`. Heard
+  The walk entry carries it as `worstFill`, and the committed loss also
+  counts it held from the start (the all-terms rule, below). The venue floor
+  instead walks each entry at its own terms and fill (above). Heard
   fills count at their own price. A stale row's remaining can hold such lots
   too (round 11, review B's residual), so a row whose order has rested at
   worse terms than it shows (`priorFill`, or a layer) pays the worst of them
@@ -791,8 +791,49 @@ before editing:
   keeps where the walk reaches those older terms, so the settled terms are
   walked no earlier (the walk entry's `latestRest`). A later accepted amend
   clears both. Older terms that fill at once sit infinitely early on either
-  side (a buy's `+Infinity`, a sell's `-Infinity`) and move nothing (round 13,
-  review B N1: a sell's used to refuse `noPrice`).
+  side (a buy's `+Infinity`, a sell's `-Infinity`; round 13, review B N1: a
+  sell's used to refuse `noPrice`): they place nothing later, and count as
+  held from the start (below).
+- **Every entry counts at the worst of all its terms** (TEAL-504). The count
+  charges each entry at the worst of every set of terms it may stand at: its
+  own price, `worstFill`, `latestRest`, and for a pending amend both the old
+  and the new terms (each layer is its own entry, `withReservations`). One
+  set of terms is a world, never a bound over the others: walked later at a
+  worse price, an entry can price LESS loss, because a nearer stop-limit with
+  a far limit closes what is held before it fills (review A F1, at #4183:
+  long 0.01 @ 100, a stop-limit for 0.5 at 99 with its limit at 50, a whole
+  stop at 80 and a stopless buy for 1 at 85 that may have filled unheard at
+  100.5 counted 21.13 against a venue of 35.80), and its own bracket, placed
+  only at older terms, never flattens the trade before a stopless entry
+  (review A F2: a buy amended from 75 with bracket 70 to 94.5 with bracket 80,
+  answer pending, admitted an opening into an unbounded venue while the same
+  amend landed refused). So:
+  - **Where it may rest.** An entry whose own terms and older ones both rest
+    on the walk at different places is walked at each, in every combination
+    with the others (`termChoices`), and the worst kept; the first world is the
+    old one (each at its latest), which gives the slices and stop state. Past
+    `MAX_TERM_CHOICES` (4) such entries the worlds are not walked and the
+    trade reads unbounded (`tiesUnpriced`: fail closed, no edit's bound). The
+    worlds share `MAX_TIE_WORK`, so ties beside many such entries read
+    unbounded sooner. The whole-position walk takes each such place, and the
+    start where it may be held, as a fill: each one's nearest bracket is a
+    flatten point, a sized flatten may start from each, and an entry with no
+    bracket of its own is beyond if any of its places is.
+  - **What may be held.** Size that may already be held at the start
+    (`termsOf`'s `mayHold`: a `worstFill`, older terms that fill at once, or
+    own terms that do) is priced by `heldBound`, not by enumeration: it is a
+    continuum (a part can cost more than all of it, when a sized stop-limit
+    absorbs exactly what it has left). Held, a lot pays no more than walked,
+    so only where the stops close it changes. With C(j) the extra the first j
+    stops of a walk close, the walk's monotone 1-Lipschitz size recursion
+    keeps C(j) in [0, min(held, what those stops had left)], and the extra
+    loss is sum C(j) (u(j) - u(j + 1)) for u the unit loss at each exit. So it
+    costs only where a stop exits worse than the next one, and nothing where
+    exits worsen along the walk. Each walk (each world and tie order) adds its
+    own bound, over every stop in walk order, those passed while flat
+    included.
+  - `calculateOrdersRisk` and the chart's walk are untouched; the venue floor
+    stays the one world it was.
 - **Resting orders nobody reserved.** `reserveRestingEntries(state, book,
 account, symbol, { at, hedged })` reserves each working opening row no
   reservation holds (placed with the mode off, before a reload, or from
@@ -870,7 +911,14 @@ account, symbol, { at, hedged })` reserves each working opening row no
   before deciding or only once it sends it. A second send inside
   an amend's gap (6,000 runs), the amend pending, accepted or timed out and a
   venue read maybe issued after its answer, never takes the venue past the
-  max loss under any terms the order may still hold.
+  max loss under any terms the order may still hold. The round-6 floor property
+  (TEAL-504) also holds the committed loss to never read below the venue and
+  an admitted market opening to never take it past the max loss, over half or
+  all of an unheard fill and older terms with their older bracket; its book
+  draws stay round 6's (TEAL-504's come from their own stream), so a round-6
+  seed and run still name the same book. At 40,000 runs on each of seeds
+  1,000,001 and 8,100,001 the core before TEAL-504 read 25 and 28 books low,
+  admitted 1 and 2 raising edits and 4 and 2 openings past the max loss.
 - **Premises the host must keep** (accepted v1 limits). These are not
   sufficient alone; they hold only together with the journal and blinding
   rules above. A fill of an order no reservation holds reaches `recordFill`
