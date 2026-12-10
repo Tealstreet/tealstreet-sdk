@@ -7263,8 +7263,8 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 
-  describe('the whole-position walk lets sized stops alone flatten the trade only once a bracket may have replaced the full stops', () => {
-    for (const { side, at } of sides) {
+  describe('the whole-position walk lets sized stops alone flatten the trade wherever a bracket may replace the full stops', () => {
+    for (const { side, at, entrySide } of sides) {
       // long 1 @ 100: a sized stop for 2 at 97 and a full stop at 93; a buy for 1 at `bracketed` carries its stop at 80,
       // and a buy for 1 at 96 carries none
       const book = (bracketed: number) => ({
@@ -7282,12 +7282,64 @@ describe("Luke's review (TEAL-485)", () => {
         }),
         bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
       });
+      const add = (size: number) => (side === LONG ? marketBuy(100, size) : marketSell(100, size));
 
-      it(`${side}: a sized flatten before any bracketed entry fills leaves the full stop to close a later entry`, () => {
-        // the sized stop closes the trade at 97 before the bracketed buy at 94 fills: the full stop at 93 still stands
-        expect(readEnforcedRiskBudget(book(94), side)?.entriesBeyondLastStop).toBe(0);
-        // with the bracketed buy at 98 filling first, its stop may have replaced the full one
+      it(`${side}: the sized stops flatten the trade before the entry with none fills, whenever the bracketed one fills`, () => {
+        // stricter than waiting for the bracketed fill (review A, round 3): a full stop may close the trade first and a
+        // bracket replace the rest before the sized stops close it again, so the full stop at 93 is not relied on
+        expect(readEnforcedRiskBudget(book(94), side)?.entriesBeyondLastStop).toBe(1);
         expect(readEnforcedRiskBudget(book(98), side)?.entriesBeyondLastStop).toBe(1);
+      });
+
+      it(`${side}: review A: a full stop's flatten, then a bracket replacing the far stop, leaves the stopless buy unbounded`, () => {
+        // long 1 @ 100, full stops at 95 and 70; a buy for 1 at 93 carries its stop at 80; a sized stop for 2 at 92; a
+        // buy for 1 at 90 carries none. 95 closes the trade, 93 fills and its bracket replaces 70, 92 closes that lot
+        // and the bracket goes with the position, then 90 fills with no stop
+        const loose = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(95), 0, { id: 'F' }),
+              stopOrder(side, at(70), 0, { id: 'G' }),
+              limitEntry(side, at(93), 1, { id: 'B', stopLoss: at(80) }),
+              stopOrder(side, at(92), 2, { id: 'S1' }),
+              limitEntry(side, at(90), 1, { id: 'C' }),
+            ],
+            farthestBrackets: record(side, at(80)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'C' ? null : undefined),
+        };
+        expect(readEnforcedRiskBudget(loose, side)).toMatchObject({ committedLoss: Infinity });
+        expect(decide(loose, add(0.5))).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          unknownBracketEntries: [{ orderId: 'C', side: entrySide, price: at(90), nativeSize: 1 }],
+        });
+      });
+
+      it(`${side}: review A: at the bracketed fill's own price, the entry fills first and the sized stop then flattens`, () => {
+        // long 0.5 @ 100, a sized stop for 2 at 98, full stops at 80 and 75; a buy for 1 at 98 carries its stop at 78, a
+        // buy for 0.5 at 95 carries none
+        const tie = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            positions: [openPosition(side, 0.5, 100, market)],
+            orders: [
+              stopOrder(side, at(98), 2, { id: 'sized' }),
+              stopOrder(side, at(80), 0, { id: 'full' }),
+              stopOrder(side, at(75), 0, { id: 'far' }),
+              limitEntry(side, at(98), 1, { id: 'bracketed', stopLoss: at(78) }),
+              limitEntry(side, at(95), 0.5, { id: 'bare' }),
+            ],
+            farthestBrackets: record(side, at(78)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+        };
+        expect(readEnforcedRiskBudget(tie, side)).toMatchObject({ committedLoss: Infinity });
+        expect(decide(tie, add(0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
       });
     }
   });
@@ -7443,6 +7495,142 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'beyondLastStop',
           unknownBracketEntries: [bare],
         });
+      });
+    }
+  });
+
+  describe('an entry is already stranded only where the old stop leaves it beyond on its own', () => {
+    for (const { side, at, entrySide } of sides) {
+      const C = { orderId: 'C', side: entrySide, price: at(95), nativeSize: 1 };
+
+      it(`${side}: review A B1: a deeper bracketed entry never sets aside the stopless one the edit strands`, () => {
+        // long 1 @ 100, a sized stop for 2 at 88; a buy for 1 at 95 carries no stop, a buy for 1 at 90 carries its stop
+        // at 80. Before, whatever is cancelled, the sized stop or the 90 buy's own stop closes every lot; at 95 the
+        // sized stop closes the 1 held and the 95 buy then fills with no stop
+        const book = (orders: Order[]) => ({
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 300 },
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [stopOrder(side, at(88), 2, { id: 'S' }), limitEntry(side, at(95), 1, { id: 'C' }), ...orders],
+            farthestBrackets: record(side, at(80)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'C' ? null : undefined),
+        });
+        const edit = {
+          orderId: 'S',
+          fromPrice: at(88),
+          toPrice: at(95),
+          fromNativeSize: 2,
+          toNativeSize: 2,
+          reduceOnly: true,
+        };
+        const withB = book([limitEntry(side, at(90), 1, { id: 'B', stopLoss: at(80) })]);
+        expect(decideStopEdit(book([]), side, edit, 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          unknownBracketEntries: [C],
+        });
+        expect(decideStopEdit(withB, side, edit, 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          unknownBracketEntries: [C],
+        });
+      });
+
+      it(`${side}: review A B1: a later phase that strands part of two stopless entries sets aside neither`, () => {
+        // long 0.5 @ 100 stopped at 97, a sized stop for 0.5 at 80; buys for 0.5 at 85 (e0) and 94 (e1) carry no stop.
+        // Before, either one alone is closed by the sized stop; moved to 89 for 1.5, the sized stop closes e1's lot and
+        // e0 then fills with no stop, which with e1 cancelled it did not
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 300 },
+            positions: [openPosition(side, 0.5, 100, market)],
+            orders: [
+              stopOrder(side, at(97), 0, { id: 'stop' }),
+              stopOrder(side, at(80), 0.5, { id: 'sized' }),
+              limitEntry(side, at(85), 0.5, { id: 'e0' }),
+              limitEntry(side, at(94), 0.5, { id: 'e1' }),
+            ],
+            farthestBrackets: record(side, at(97)),
+          }),
+          bracketStopOf: () => null,
+        };
+        expect(
+          decideStopEdit(
+            book,
+            side,
+            {
+              orderId: 'sized',
+              fromPrice: at(80),
+              toPrice: at(89),
+              fromNativeSize: 0.5,
+              toNativeSize: 1.5,
+              reduceOnly: true,
+            },
+            'refuse',
+          ),
+        ).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+      });
+    }
+  });
+
+  describe('a stop and an entry at the same price are walked in both orders, keeping the worse', () => {
+    for (const { side, at } of sides) {
+      const add = (size: number) => (side === LONG ? marketBuy(100, size) : marketSell(100, size));
+
+      it(`${side}: review A B2: the entry may fill first, and a far-limit stop-limit at its price then closes both`, () => {
+        // long 1 @ 100, a whole stop-limit triggered at 96 with its limit at 88, a whole stop at 92, a buy for 1 at 96
+        // with no stop: stop first, 1 exits at 88 and 1 at 92; entry first, both exit at 88
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(96), 0, { id: 'stopLimit', extra: { conditionalOrderPrice: at(88) } }),
+              stopOrder(side, at(92), 0, { id: 'stop' }),
+              limitEntry(side, at(96), 1, { id: 'bare' }),
+            ],
+          }),
+          bracketStopOf: () => null,
+        };
+        // 12 + 8 at the limit, the entry's fee and both exits' fees
+        expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeCloseTo(20 + 0.0005 * (at(96) + 2 * at(88)), 6);
+        expect(decide(book, add(0.1))).toMatchObject({ kind: 'refuse' });
+        // the tie still covers nothing: the stop may fire first, so the buy is beyond the stop-limit at its price
+        expect(readEnforcedRiskBudget(book, side)?.entriesBeyondLastStop).toBe(0);
+      });
+
+      it(`${side}: review A B2: two stops at one trigger fire worst exit first, in any book order`, () => {
+        // long 2 @ 100, max loss 25: a stop-limit for the whole position at 95 with its limit at 85, beside a sized
+        // market stop for 1 or a whole market stop at 95. Either may fire first; the stop-limit first closes both at 85
+        const stopLimit = stopOrder(side, at(95), 0, { id: 'stopLimit', extra: { conditionalOrderPrice: at(85) } });
+        const book = (orders: Order[]) =>
+          enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 25 },
+            positions: [openPosition(side, 2, 100, market)],
+            orders,
+          });
+        const worst = 30 + 0.0005 * 2 * at(85);
+        for (const other of [
+          stopOrder(side, at(95), 1, { id: 'sized' }),
+          stopOrder(side, at(95), 0, { id: 'whole' }),
+        ]) {
+          for (const orders of [
+            [other, stopLimit],
+            [stopLimit, other],
+          ]) {
+            expect(readEnforcedRiskBudget(book(orders), side)?.committedLoss).toBeCloseTo(worst, 6);
+            expect(decide(book(orders), add(0.1))).toMatchObject({ kind: 'refuse' });
+          }
+        }
       });
     }
   });
