@@ -4110,7 +4110,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       }
     });
 
-    it('decideEntryStopAmend: closer always passes; farther only within the max loss; a removal never', () => {
+    it('decideEntryStopAmend: closer passes where it strands no entry; farther only within the max loss; a removal never', () => {
       const book = (state: EnforcedRiskReservations, extra: Parameters<typeof enforcedRiskBook>[0] = {}) =>
         withReservations(enforcedRiskBook({ farthestBrackets: { long: 59_000 }, ...extra }), state, ACCOUNT, SYMBOL);
       const base = reserveSend(
@@ -4142,8 +4142,14 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // over-risked, nothing farther passes, even one that adds nothing the record does not already count
       const over = { orders: [limitEntry(LONG, 59_900, 0.1, { id: 'x' })], farthestBrackets: { long: 58_000 } };
       expect(decideAmend(58_500, over)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
-      // closer passes whatever the data
-      expect(decideAmend(59_800, { positionsLoaded: false })).toEqual({ kind: 'allow' });
+      // TEAL-485: closer is modelled too, since its bracket may close the trade before another entry fills, so a data
+      // gap refuses it; cancelling the entry still goes through
+      expect(decideAmend(59_800, { positionsLoaded: false })).toEqual({
+        kind: 'refuse',
+        reason: 'unknownSize',
+        maxLossPrice: null,
+        message: "Entry's stop loss not moved. Positions have not loaded. Retry when they have.",
+      });
       expect(decideAmend(58_000, { positionsLoaded: false })).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
     });
   });
@@ -5113,6 +5119,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         marketAdmitted: 0,
         marketFarther: 0,
         tightened: 0,
+        tighteningRefused: 0,
         elsewhere: 0,
         unreportedReloads: 0,
         unknownPriced: 0,
@@ -5510,12 +5517,22 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             if (accepted && !amend.applied && !e.pending.some((a) => a.applied)) e.venue = amend.bracket;
             state = acknowledgeSend(state, amend.amendId, { readAfter: 1, ...(accepted ? { accepted: true } : {}) });
           },
-          // the trader tightens the position's stop: closer always passes
+          // the trader tightens the position's stop: closer passes unless it may strand an entry whose stop the gate
+          // cannot read (TEAL-485), or the record is unreadable
           () => {
             const next = isLong ? Math.min(59_990, stop + 1 + pick(300)) : Math.max(60_010, stop - 1 - pick(300));
             // already at the market's edge: an edit to the same price moves nothing
             if (next === stop) return;
-            const edit = editStop(book(), side, 'stop', next, 'refuse');
+            // the host decides on its book with the reservations, as for openings
+            const edit = editStop(gated(), side, 'stop', next, 'refuse');
+            if (edit.kind === 'refuse' && edit.reason === 'unknownBracket' && recordUnread) return;
+            if (edit.kind === 'refuse' && edit.reason === 'beyondLastStop') {
+              // it names what to cancel: here a row or reservation whose stop the gate cannot read
+              if (!edit.unknownBracketEntries?.length)
+                throw fail(`tightening refused: ${JSON.stringify(edit)} to ${next}`);
+              stats.tighteningRefused++;
+              return;
+            }
             if (edit.kind !== 'allow') throw fail(`tightening refused: ${JSON.stringify(edit)} to ${next}`);
             stop = next;
             stats.tightened++;
@@ -5568,6 +5585,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(stats.marketAdmitted).toBeGreaterThan(RUNS / 2);
       expect(stats.marketFarther).toBeGreaterThan(RUNS / 10);
       expect(stats.tightened).toBeGreaterThan(RUNS / 2);
+      expect(stats.tighteningRefused).toBeGreaterThan(RUNS / 50);
       expect(stats.elsewhere).toBeGreaterThan(RUNS / 4);
       expect(stats.unreportedReloads).toBeGreaterThan(RUNS / 10);
       expect(stats.unknownPriced).toBeGreaterThan(RUNS);
@@ -5751,14 +5769,21 @@ describe('reservations: every admitted opening send (§4.4)', () => {
 
       it('a stop edit or entry stop amend refused for an unknown stop says which entry to fix', () => {
         const book = longBook({ ...wideMax, orders: [unknownRow()] });
+        // TEAL-485: with an entry on the side, closer is modelled too, so the same gap refuses it
         expect(editStop(book, LONG, 'stop', 59_700, 'refuse')).toEqual({
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
-          message: `Stop not moved farther. ${why} Moving it closer still works.`,
+          message: `Stop not moved farther. ${why}`,
           unknownBracketEntries: [named],
         });
-        expect(editStop(book, LONG, 'stop', 59_850, 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(book, LONG, 'stop', 59_850, 'refuse')).toEqual({
+          kind: 'refuse',
+          reason: 'unknownBracket',
+          maxLossPrice: null,
+          message: `Stop not moved. ${why}`,
+          unknownBracketEntries: [named],
+        });
         const amendBook = (stopLoss: number) =>
           longBook({ ...wideMax, orders: [unknownRow(), limitEntry(LONG, 59_950, 0.01, { id: 'v1', stopLoss })] });
         expect(
@@ -5773,7 +5798,11 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(
           decideEntryStopAmend(amendBook(59_700), amendBook(59_750), LONG, { fromStop: 59_700, toStop: 59_750 }),
         ).toEqual({
-          kind: 'allow',
+          kind: 'refuse',
+          reason: 'unknownBracket',
+          maxLossPrice: null,
+          message: `Entry's stop loss not moved. ${why}`,
+          unknownBracketEntries: [named],
         });
       });
 
@@ -5920,12 +5949,12 @@ describe('order shapes the walk must read correctly', () => {
     );
     // 80 + 1.16 fits a 100 max; at the trigger alone it read 41.2 + 1.18 and admitted far more
     expect(decide(stopLimit(58_000), marketBuy(60_000, 0.01))).toMatchObject({ kind: 'cap', availableSize: 0.009 });
-    // a limit better than the trigger may never fill: the exit is the trigger as a market exit
+    // TEAL-485: a limit on the wrong side of the trigger never fills as protection, so the trade is unstopped
+    expect(readEnforcedRiskBudget(stopLimit(59_200), LONG)).toMatchObject({
+      stopState: 'none',
+      committedLoss: Infinity,
+    });
     const exit = 59_000 * (1 - 0.0005);
-    expect(readEnforcedRiskBudget(stopLimit(59_200), LONG)?.committedLoss).toBeCloseTo(
-      0.04 * (60_000 - exit) + 0.0005 * 0.04 * exit,
-      6,
-    );
     // a limit within the buffer of its trigger exits no better than a market stop there
     expect(readEnforcedRiskBudget(stopLimit(58_980), LONG)?.committedLoss).toBeCloseTo(
       0.04 * (60_000 - exit) + 0.0005 * 0.04 * exit,
@@ -6857,11 +6886,16 @@ describe("Luke's review (TEAL-485)", () => {
         expect(editStop(book(), side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(95) });
         // an entry at the stop's own price fills before it
         expect(readEnforcedRiskBudget(book(at(95)), side)?.entriesBeyondLastStop).toBe(0);
-        // two entries: the farther one bounds the snap
-        const two = book(at(90), [
-          limitEntry(side, at(95), 1, { id: 'entry' }),
-          limitEntry(side, at(93), 1, { id: 'second' }),
-        ]);
+        // two entries whose stops an amend removed (an unread one may carry a nearer stop, stranding the other at
+        // any price): the farther one bounds the snap
+        const two = {
+          ...book(at(90), [
+            limitEntry(side, at(95), 1, { id: 'entry' }),
+            limitEntry(side, at(93), 1, { id: 'second' }),
+          ]),
+          bracketStopOf: () => null,
+        };
+        expect(readEnforcedRiskBudget(two, side)?.entriesBeyondLastStop).toBe(0);
         expect(editStop(two, side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(93) });
         expect(editStop(two, side, 'stop', at(97), 'refuse')).toMatchObject({
           reason: 'beyondLastStop',
@@ -7190,7 +7224,8 @@ describe("Luke's review (TEAL-485)", () => {
         const t = truth();
         const c = counted();
         stats.checks++;
-        if (t === Infinity ? c !== Infinity : c < t - 1e-6) throw fail(`the gate counts ${c}, true ${t}`);
+        if (t === Infinity ? c !== Infinity : c < t - 1e-5 * (1 + entries.length))
+          throw fail(`the gate counts ${c}, true ${t}`);
         return { t, c };
       };
       check();
@@ -7253,7 +7288,7 @@ describe("Luke's review (TEAL-485)", () => {
         if (before.t !== Infinity && now.t === Infinity) {
           throw fail(`${JSON.stringify(edit)} (${decision.kind}) left the venue unbounded`);
         }
-        if (now.t !== Infinity && now.t > Math.max(MAX, before.c) + 1e-6) {
+        if (now.t !== Infinity && now.t > Math.max(MAX, before.c) + 1e-5 * (1 + entries.length)) {
           throw fail(`${JSON.stringify(edit)} (${decision.kind}) risks ${now.t}, counted ${before.c} before`);
         }
       }

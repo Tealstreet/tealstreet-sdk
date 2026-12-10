@@ -117,7 +117,8 @@ before editing:
   never does (the walk does not hold it, so it would read `stopNotFound`).
 - **A stop's size edits follow R5 too.** `decideStopEdit` takes
   `fromNativeSize`/`toNativeSize` (native or `'whole'`) from the host's record.
-  Larger and not farther, or closer at the same size, always passes; a larger
+  Larger and not farther, or closer at the same size, lowers the position's
+  loss and follows the closer rule below; a larger
   stop passes only with `reduceOnly: true` from the same record (or `'whole'`,
   a close): one that is not could open a position with its extra size, so it
   refuses with `notReduceOnly`. Larger and farther is priced like farther. A smaller stop is judged
@@ -131,7 +132,28 @@ before editing:
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
   takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
   record of the stop, never a book row that may already hold the edit, and the
-  book's copy of that stop's price is ignored. Closer always passes. Farther is
+  book's copy of that stop's price is ignored.
+- **Every stop edit asks the model, closer included** (TEAL-485, Luke's
+  review). A closer stop lowers what the position loses, but it can close the
+  trade before a resting entry fills, and that entry then fills with nothing to
+  close it (long 1 @ 100, a buy resting at 95 with no stop of its own, the stop
+  moved from 90 to 97). Fail-closed rule: with no working or reserved entry on
+  the side, a closer (or larger, not farther) stop passes whatever the data;
+  with one, it passes only where the walk at the new price covers every entry.
+  Otherwise `'snap'` moves it to the nearest tick between the old and new
+  price that does (verified by the walk; an entry at the stop's own price
+  fills first), and `'refuse'`, or a snap with no such price, refuses
+  `beyondLastStop` with `unknownBracketEntries` naming the entries to cancel
+  first (found by walking again without them until nothing is beyond, so
+  cancelling exactly those clears it) and the covering price in the message.
+  While the trade cannot be modelled it refuses with the data gap, and the
+  farther and smaller refusals then drop their "moving it closer still works"
+  hint. A stop moved past the market at its size or larger still passes: it
+  fires at once and closes the trade, as a close does (R3). Farther must also
+  cover every entry, and a max-loss snap that would strand one is no answer.
+  `decideEntryStopAmend` holds a closer entry stop to the same rule on its
+  `after` book: its bracket may replace the position's stop and close the trade
+  before another entry fills. Farther is
   priced when it can be; with positions unloaded, a size unreadable, no price
   (a quanto BTC price included), or a stop the walk cannot price (missing, not
   reduce-only, being cancelled, nothing left), it refuses (`unknownSize`,
@@ -149,9 +171,26 @@ before editing:
   activates first and is an ordinary leg. A candidate leg says the same with
   `trigger`. A protective stop of any type exits at the worse of its limit and
   a market exit at its trigger, buffer included (Bybit's protective stop-limit
-  is `StopLoss`): a limit within the buffer of the trigger never prices less
-  loss than a market stop there, and a limit better than the trigger may never
-  fill, so it exits at the trigger as a market exit.
+  is `StopLoss`): a limit within the buffer of the trigger, or at the trigger,
+  never prices less loss than a market stop there.
+- **An entry with no stop of its own never relies on another entry's stop**
+  (TEAL-485, found by its property test). Cancels never reach the gate, so
+  the entry carrying the stop may be cancelled first. Wherever the walk covers
+  every entry, `modelTrade` walks again with only the resting entries that
+  carry no known stop (a resting candidate with a bracket dropped too, an
+  at-once one kept); any entry that walk finds beyond the last stop is beyond,
+  named in `beyondUnknownEntries` (openings) or `unknownBracketEntries` (stop
+  edits) to cancel, and the committed loss is unbounded.
+- **A stop-limit whose limit is on the wrong side of its trigger protects
+  nothing** (TEAL-485, Luke's review): a long's sell stop triggered at 95 with
+  its limit at 96 rests above the market once it fires and never fills as
+  protection. The gate walks without it, so what it would have closed prices as
+  unstopped (a whole one leaves the trade `none`, a sized one is as if absent),
+  rather than refusing it as a bracket: dropping it can only add loss, so it
+  fails closed, and reduce-only stops never reach the gate to be refused. An
+  edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
+  or smaller). This is the gate's walk only: the chart's `calculateOrdersRisk`
+  (safe-cex) is unchanged and still prices it at its trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
   side's resting entries, running chases and TWAPs, and reserved sends
   each count as fully opening here, whatever opposite position is open. That
@@ -336,7 +375,9 @@ before editing:
   may have no stop: flat, the side has no bound and every opening refuses
   (`beyondLastStop`). Removing a stop nobody read keeps that stop possible
   (`bracketUnread`): open, the entry still prices at the record. Before sending, the host passes the book read without
-  and with the reserved amend to `decideEntryStopAmend`: closer always passes;
+  and with the reserved amend to `decideEntryStopAmend`: closer passes where
+  the walk of `after` covers every entry (TEAL-485, above), and otherwise
+  refuses `beyondLastStop` naming the entries to cancel;
   a removal always refuses (`removesEntryStop`, round 16: a resting entry
   needs a stop of its own); farther, or added where no stop was read, passes
   only within the max loss (an over-risked book may count more than the venue
