@@ -1218,9 +1218,11 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
         );
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed {command:90,error})
-                if error.outcome==Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("linkage")
-                    && error.cause_code==Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
-        )), "{native_type}: unknown linkage must refuse visibly as a typed warning (F1W): {actions:?}");
+                if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
+                    // NX groups this exact untyped text as its own expected refusal (F1W).
+                    && error.message=="Hyperliquid amendment not sent: Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid."
+                    && error.cause_code.is_none()
+        )), "{native_type}: unknown linkage must refuse visibly (F1W): {actions:?}");
         assert_eq!(
             page.store().order("10").unwrap().status,
             safe_cex_engine::model::OrderStatus::Open

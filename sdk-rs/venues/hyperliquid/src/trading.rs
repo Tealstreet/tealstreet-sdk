@@ -2295,12 +2295,7 @@ impl Hyperliquid {
                 self.release_trade_builder(cx);
             }
             Err(error)
-                if [
-                    protective::LINKED_LEG,
-                    protective::LINKED_ENTRY,
-                    protective::UNVERIFIED_ENTRY_LINK,
-                ]
-                .contains(&error.as_str()) =>
+                if [protective::LINKED_LEG, protective::LINKED_ENTRY].contains(&error.as_str()) =>
             {
                 let error = safe_cex_engine::protective_amend::refused(Some(error));
                 self.finish_trade(cx, Err(error));
