@@ -692,6 +692,14 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                // Cancel-then-replace would drop the entry's attached children.
+                if linked && !native {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        linked_refusal(protective::LINKED_ENTRY),
+                    );
+                    return;
+                }
                 if limit_amend(&old, &opts)
                     && (native || post_only(&opts))
                     && let Err(detail) = self.amend_quote_check(cx, &opts)
@@ -708,16 +716,6 @@ impl Hyperliquid {
                     cx.refuse_command(
                         Operation::Mutation,
                         not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES)),
-                    );
-                    return;
-                }
-                // Cancel-then-replace would drop the entry's attached children.
-                if linked && !native {
-                    cx.refuse_command(
-                        Operation::Mutation,
-                        safe_cex_engine::protective_amend::refused(Some(
-                            protective::LINKED_ENTRY.into(),
-                        )),
                     );
                     return;
                 }

@@ -329,9 +329,26 @@ impl Hyperliquid {
                 &record.order.symbol,
                 record.order.side,
                 record.order.price,
-                release.time.protocol_ms,
+                (release.time.protocol_ms, 0.),
             )
             .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+            // HL keeps an admitted entry's children but never resizes them: a fill
+            // seen after the sizing read withdraws the admission.
+            let admitted = self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            if admitted
+                && store.order(&source.id).is_none_or(|live| {
+                    live.filled > 0.
+                        || (live.remaining - record.order.amount).abs() > record.order.amount * 1e-9
+                })
+            {
+                return Err(safe_cex_engine::protective_amend::refused(Some(
+                    LINKED_ENTRY.into(),
+                )));
+            }
         }
         let Some(job) = self
             .trading

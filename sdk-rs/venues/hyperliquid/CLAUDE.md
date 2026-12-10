@@ -33,7 +33,8 @@ release (F3N).
 A price-only native modify of an unfilled `normalTpsl` entry keeps its children
 (live 2026-12-09), so the sizing read admits it (`Job::linked_entry`). Other linked
 amends (DZG) and frame-fed unverified entry linkage (F1W) refuse as
-`PROTECTIVE_AMEND_REFUSED` NotSent warnings. HL does not resize children on modify.
+`PROTECTIVE_AMEND_REFUSED` NotSent warnings. HL does not resize children on modify,
+so the final release claim withdraws an admission once a fill is seen.
 
 Protective source capture distinguishes positions still loading (NotSent, try again)
 from a loaded account with no matching position (the existing closed-position refusal).

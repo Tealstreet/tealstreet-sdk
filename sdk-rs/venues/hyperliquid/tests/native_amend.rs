@@ -2316,3 +2316,88 @@ fn a_failed_headroom_read_still_uses_a_streamed_quote_that_is_fresh() {
     assert!(failed(&output).is_none(), "{output:?}");
     assert_eq!(exchange_writes(&output), 1, "{output:?}");
 }
+
+#[test]
+fn a_post_only_linked_entry_moved_through_the_market_is_a_typed_warning() {
+    let (mut e, socket) = ready("disabled");
+    let mut parent = limit("B", "90", "1", "1", "Alo");
+    parent["children"] = json!([{"oid":10,"orderType":"Stop Market","triggerPx":"80"}]);
+    resting(&mut e, socket, parent);
+    amend_linked(&mut e, "9", 102.0, None);
+    let output = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&output), 0);
+    assert_linked_warning(&failed(&output).unwrap_or_else(|| panic!("{output:?}")));
+}
+
+#[test]
+fn a_future_dated_quote_still_gets_the_on_demand_read() {
+    let (mut e, socket) = ready("disabled");
+    let frame = json!({"channel":"orderUpdates","data":[{"order":limit("B", "90", "1", "1", "Gtc"),"status":"open"}]});
+    message(&mut e, socket, 1900.0, &frame.to_string());
+    prepared_now(&mut e);
+    // 1.5 s ahead of venue time: never fresh, however much headroom sizing asks for.
+    quote(&mut e, socket, "BTC", 2001. + 1_500., 99., 101.);
+    amend(&mut e, 85.0, None);
+    let issued = fire_timers(&mut e);
+    let read = order_status_read(&issued).expect("sizing read");
+    answer_order_status(&mut e, &read);
+    let output = fire_timers(&mut e);
+    assert!(
+        output
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if kind(r) == "l2Book")),
+        "{output:?}"
+    );
+    assert_eq!(exchange_writes(&output), 0);
+}
+
+#[test]
+fn a_fill_seen_after_admission_withdraws_the_linked_entry_modify_at_final_claim() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    let (mut e, socket) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = prepared_now(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let (preparation, request) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("admitted modify prepared");
+    e.http_prepared(
+        2001.0,
+        preparation,
+        Prepared {
+            id: request.id.0,
+            expires_at: None,
+        },
+    );
+    let permit = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind { permit, .. } => Some(permit),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("bound");
+    let partly = limit("B", "90", "1", "0.5", "Gtc");
+    let frame = json!({"channel":"orderUpdates","data":[{"order":partly,"status":"open"}]});
+    message(&mut e, socket, 2001.0, &frame.to_string());
+    assert!(
+        e.claim_http(2001.0, permit).is_err(),
+        "a partly filled entry's children would no longer match"
+    );
+    let actions = prepared_now(&mut e);
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert_linked_warning(&failed(&actions).unwrap_or_else(|| panic!("{actions:?}")));
+}

@@ -142,7 +142,9 @@ same child oids and triggers under it. HL does not resize the children, so a siz
 change, a partly filled entry (checked again by the sizing read), a leg, and a price
 that needs cancel-then-replace still refuse. Those refusals and the frame-fed
 unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
-warning with the way forward in the text (DZG, F1W). Linkage first seen after the
+warning with the way forward in the text (DZG, F1W), ahead of the generic post-only
+and quote refusals. A fill or size change seen after the sizing read withdraws the
+admission at the final release claim with the same warning. Linkage first seen after the
 sizing read still vetoes the write, and an admitted modify whose reply is lost or
 unproven keeps the unconfirmed-protection outcome; a definite refusal keeps its native
 reason.
@@ -255,7 +257,8 @@ second ahead of calibrated venue time;
 missing or stale quotes trigger the bounded on-demand read above. HL pushes bbo only
 when it changes, so at sizing a quote that would not stay fresh for one more second
 counts as stale too: otherwise a quiet book's quote passes sizing and expires before
-the final release claim (F3N). If the read cannot
+the final release claim (F3N). The headroom only ages the quote; future skew is still
+judged at the current venue time. If the read cannot
 provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
 the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
