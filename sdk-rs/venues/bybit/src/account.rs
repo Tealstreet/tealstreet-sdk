@@ -1060,7 +1060,13 @@ pub fn map_position(
     }
     MappedPosition {
         greeks: option
-            .then(|| crate::options::greeks(&p.delta, &p.gamma, &p.vega, &p.theta))
+            .then(|| {
+                crate::options::greeks(
+                    [&p.delta, &p.gamma, &p.vega, &p.theta],
+                    safe_cex_engine::model::GreekConvention::Unmeasured,
+                    crate::options::POSITION_UNITS,
+                )
+            })
             .flatten(),
         position: Position {
             id: position_id(&p.symbol, side, mode),

@@ -131,7 +131,9 @@ export function consumerFrame(
         [
           products.map(({ market }) => market.option?.expiry ?? market.info?.expiry ?? NaN),
           products.map(({ market }) => market.option?.strike ?? market.info?.strike ?? NaN),
+          products.map(({ market }) => market.option?.settlementPrice ?? NaN),
         ],
+        products.flatMap(({ market }) => [ref(market.option?.chain), ref(market.option?.index)]),
       );
   }
   if (data.tickers)

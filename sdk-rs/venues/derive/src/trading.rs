@@ -295,7 +295,7 @@ impl Derive {
                         .trigger_price
                         .or(opts.price)
                         .ok_or("Derive trigger orders require a trigger price")?;
-                    checked(at, market.precision.price)?;
+                    let at = checked(at, market.precision.price)?;
                     let mark = cx.store.ticker(&opts.symbol).map_or(0., |t| t.mark);
                     let (min, max) = self
                         .bounds
@@ -345,8 +345,7 @@ impl Derive {
                         Some(TimeInForce::FillOrKill) => "fok",
                     };
                     let price = opts.price.ok_or("Derive limit orders require a price")?;
-                    checked(price, market.precision.price)?;
-                    ("limit", Some(tif), price)
+                    ("limit", Some(tif), checked(price, market.precision.price)?)
                 }
             };
             let immediate = order_type == "market" || matches!(time_in_force, Some("ioc" | "fok"));
@@ -354,9 +353,9 @@ impl Derive {
             if reduce_only && !immediate {
                 return Err("Derive accepts reduce-only only on market, IOC and FOK orders".into());
             }
-            checked(opts.amount, market.precision.amount)?;
-            if opts.amount < market.limits.amount.min
-                || (market.limits.amount.max > 0. && opts.amount > market.limits.amount.max)
+            let amount = checked(opts.amount, market.precision.amount)?;
+            if amount < market.limits.amount.min
+                || (market.limits.amount.max > 0. && amount > market.limits.amount.max)
             {
                 return Err("Derive order size is outside the market's limits".into());
             }
@@ -375,7 +374,7 @@ impl Derive {
                 }
             }
             let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
-            let max_fee = max_fee(identity, limit, index, opts.amount)?;
+            let max_fee = max_fee(identity, limit, index, amount)?;
             steps.push_back(Step {
                 call: Call::Order {
                     params: Box::new(OrderParams {
@@ -388,7 +387,7 @@ impl Derive {
                         },
                         order_type,
                         time_in_force,
-                        amount: decimal(opts.amount)?,
+                        amount: decimal(amount)?,
                         limit_price: decimal(limit)?,
                         max_fee,
                         reduce_only: reduce_only.then_some(true),
@@ -451,14 +450,19 @@ impl Derive {
             .signing
             .get(&market.id)
             .ok_or("Derive market signing data is missing")?;
-        let price = price.unwrap_or(order.price);
-        checked(price, market.precision.price)?;
-        let total = amount.unwrap_or(order.amount);
+        if !market.active {
+            return Err("Derive market is not active".into());
+        }
+        // Held to placement's rules: an off-step size is refused, not rounded.
+        let price = checked(price.unwrap_or(order.price), market.precision.price)?;
+        let total = checked(amount.unwrap_or(order.amount), market.precision.amount)?;
+        if market.limits.amount.max > 0. && total > market.limits.amount.max {
+            return Err("Derive order size is outside the market's limits".into());
+        }
         let open = safe_cex_engine::num::adjust(total - order.filled, market.precision.amount);
         if open.is_nan() || open <= 0. || open < market.limits.amount.min {
             return Err("Derive amend leaves less than the market's minimum open".into());
         }
-        checked(open, market.precision.amount)?;
         let time_in_force = match order.time_in_force {
             Some(TimeInForce::PostOnly) => "post_only",
             _ => "gtc",
@@ -563,7 +567,8 @@ impl Derive {
             })
             .ok()?;
         let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
-        if !ready && cx.park_preflight_for(&preflight, None).is_err() {
+        if !ready && let Err(reason) = cx.park_preflight_for(&preflight, None) {
+            let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
             return None;
         }
         Some(Custody {
@@ -875,9 +880,9 @@ impl Derive {
             },
             Effect::Amend(old) => match serde_json::from_str::<ReplaceResult>(result) {
                 Ok(replaced) => {
-                    cx.store.remove_orders(&[old.as_str()]);
                     match (replaced.order, replaced.create_order_error) {
                         (Some(placed), _) => {
+                            cx.store.remove_orders(&[old.as_str()]);
                             let id = placed.order_id.clone();
                             if let Some(order) = self.order_row(cx, &placed) {
                                 match order.status {
@@ -889,6 +894,7 @@ impl Derive {
                         }
                         (None, Some(refused)) => {
                             // The old order is gone; the command must not read as untouched.
+                            cx.store.remove_orders(&[old.as_str()]);
                             partial = Some(VenueError::new(format!(
                                 "Derive cancelled order {old} but refused its replacement ({}): {}",
                                 refused.code, refused.message
@@ -896,6 +902,7 @@ impl Derive {
                             vec![]
                         }
                         (None, None) => {
+                            // Unknown: the old row stays until a snapshot settles it.
                             let error = unknown("Derive replace reply has no new order");
                             let _ = cx.http_write_unproven(&request.context, &error.message);
                             self.request_snapshot(cx);
@@ -1122,8 +1129,10 @@ enum Detail {
     Other(serde::de::IgnoredAny),
 }
 
-/// JSON-RPC internal error: the server may have acted before failing.
-const INTERNAL_ERROR: i64 = -32603;
+/// Error codes after which the venue may have acted: JSON-RPC internal error, and
+/// Derive's order and engine confirmation timeouts (9000, 9001), whose docs say the
+/// order was accepted and its state must be queried before resubmitting.
+const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
 
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.
@@ -1132,7 +1141,7 @@ fn parse_reply(response: Response<'_>) -> Result<&str, Box<(VenueError, Option<i
     match reply {
         Some(Reply {
             error: Some(error), ..
-        }) if response.status < 500 && error.code != INTERNAL_ERROR => {
+        }) if response.status < 500 && !MAY_HAVE_ACTED.contains(&error.code) => {
             let detail = match &error.data {
                 Some(Detail::Text(text)) if !text.is_empty() => {
                     format!(": {text}")
@@ -1185,14 +1194,16 @@ fn is_trigger(kind: OrderType) -> bool {
     matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
 
-fn checked(value: f64, step: f64) -> Result<(), String> {
+/// The value snapped to its step, refusing one more than a rounding error off it.
+fn checked(value: f64, step: f64) -> Result<f64, String> {
     if !value.is_finite() || value <= 0. || !step.is_finite() || step <= 0. {
         return Err("Invalid Derive order number".into());
     }
-    if (safe_cex_engine::num::adjust(value, step) - value).abs() > step * 1e-7 {
+    let snapped = safe_cex_engine::num::adjust(value, step);
+    if (snapped - value).abs() > step * 1e-7 {
         return Err("Derive order number does not match market precision".into());
     }
-    Ok(())
+    Ok(snapped)
 }
 
 fn floor_to(value: f64, step: f64) -> f64 {
@@ -1206,13 +1217,18 @@ fn ceil_to(value: f64, step: f64) -> f64 {
 }
 
 /// A plain decimal with at most twelve fractional digits, as Derive signs it.
+/// Rounded to twelve digits first, then printed shortest: `{:.12}` alone prints
+/// binary noise past about 8192 (90000.1 as 90000.100000000006, off the tick).
 fn decimal(value: f64) -> Result<String, String> {
-    if !value.is_finite() || value <= 0. {
+    let rounded = if value.is_finite() {
+        format!("{value:.12}").parse::<f64>().unwrap_or(0.)
+    } else {
+        0.
+    };
+    if rounded <= 0. {
         return Err("Invalid Derive order number".into());
     }
-    let text = format!("{value:.12}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    crate::sign::E18::parse(text)
+    crate::sign::E18::parse(&rounded.to_string())
         .map(|word| word.wire())
         .map_err(|_| "Derive order number exceeds supported precision".into())
 }
@@ -1259,7 +1275,20 @@ mod tests {
     fn decimals_are_plain_and_bounded() {
         assert_eq!(decimal(0.1 + 0.2).unwrap(), "0.3");
         assert_eq!(decimal(90_000.).unwrap(), "90000");
+        assert_eq!(decimal(90_000.1).unwrap(), "90000.1");
+        assert_eq!(decimal(103_456.7).unwrap(), "103456.7");
+        assert_eq!(decimal(0.000_000_000_001).unwrap(), "0.000000000001");
         assert!(decimal(0.).is_err());
+        assert!(decimal(1e-13).is_err());
+    }
+
+    #[test]
+    fn order_numbers_snap_to_their_step() {
+        let sent = |value, step| decimal(checked(value, step).unwrap()).unwrap();
+        assert_eq!(sent(2900.500000001, 0.01), "2900.5");
+        assert_eq!(sent(90_000.100000001, 0.1), "90000.1");
+        assert_eq!(sent(0.30000000000000004, 0.001), "0.3");
+        assert!(checked(2900.505, 0.01).is_err());
     }
 
     #[test]
@@ -1284,9 +1313,14 @@ mod tests {
             (error.outcome, code),
             (Some(Outcome::Rejected), Some(11000))
         );
-        let (error, _) =
-            *ok(r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#).unwrap_err();
-        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        for body in [
+            r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#,
+            r#"{"id":1,"error":{"code":9000,"message":"Order confirmation timeout"}}"#,
+            r#"{"id":1,"error":{"code":9001,"message":"Engine confirmation timeout"}}"#,
+        ] {
+            let (error, _) = *ok(body).unwrap_err();
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{body}");
+        }
         let (error, _) = *parse_reply(Response {
             status: 502,
             headers: "",

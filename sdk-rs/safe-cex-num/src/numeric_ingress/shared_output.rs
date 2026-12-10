@@ -191,7 +191,19 @@ impl JsNumberOutput for safe_cex_types::MarketLimitsPrice {
 
 impl JsNumberOutput for safe_cex_types::OptionGreeks {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { delta, gamma, vega, theta, units });
+        crate::js_number_output!(self, struct { delta, gamma, vega, theta, rho, convention, units });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::GreekConvention {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { BsQuote, PaPremium, Unmeasured });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::TickerOption {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, struct { mark_iv, bid_iv, ask_iv, bid_size, ask_size, underlying_price, forward_price, greeks, min_price, max_price });
     }
 }
 
@@ -203,7 +215,7 @@ impl JsNumberOutput for safe_cex_types::OptionRight {
 
 impl JsNumberOutput for safe_cex_types::OptionTerms {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { underlying, expiry, strike, right, style, settlement, premium_asset, settle_asset });
+        crate::js_number_output!(self, struct { underlying, expiry, strike, right, style, settlement, premium_asset, settle_asset, chain, index, settlement_price });
     }
 }
 
@@ -386,7 +398,7 @@ impl JsNumberOutput for safe_cex_types::Position {
 
 impl JsNumberOutput for safe_cex_types::Ticker {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { observed_at, id, symbol, bid, ask, last, mark, index, mid_price, percentage, open_interest, funding_rate, funding_time, volume, quote_volume, timestamp } passthrough { info });
+        crate::js_number_output!(self, struct { observed_at, id, symbol, bid, ask, last, mark, index, mid_price, percentage, open_interest, funding_rate, funding_time, volume, quote_volume, timestamp, option } passthrough { info });
     }
 }
 

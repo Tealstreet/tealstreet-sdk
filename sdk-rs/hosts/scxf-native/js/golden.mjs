@@ -4,7 +4,8 @@
 // Layout (little endian): u32 frame count; per frame u32 length and bytes; then
 // per frame u8 1 when `new Frame()` accepts it, then u8 section count and per
 // section u16 kind, u8 status (2 decoded, 3 left to the JS reader: Status), u32 +
-// JSON (UTF-8), u32 + patches. Revision-0 (UTF-16) sections are left to the reader.
+// JSON (UTF-8), u32 + patches. Revision-0 (UTF-16) sections are left to the reader;
+// a revision-2 section is read as a fresh decoder reads it, with nothing held.
 import { corpusFrames, expectations, REFUSED } from './corpus.mjs';
 import { toNativeText } from './reference.mjs';
 
@@ -28,7 +29,7 @@ export function goldenBytes(Frame) {
     u8(sections.length);
     for (const [kind, value, revision] of sections) {
       u16(kind);
-      if (value === REFUSED || revision !== 1) {
+      if (value === REFUSED || (revision !== 1 && revision !== 2)) {
         u8(3);
         blob(new Uint8Array(0));
         blob(new Uint8Array(0));

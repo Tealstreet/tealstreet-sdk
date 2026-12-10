@@ -587,6 +587,9 @@ mod tests {
                     premium_asset: None,
                     style: None,
                     settlement: None,
+                    chain: None,
+                    index: None,
+                    settlement_price: None,
                 })
                 .collect(),
         );

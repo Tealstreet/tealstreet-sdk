@@ -51,6 +51,11 @@ const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 // ORDERS_READ is read leniently, as in the Rust ingest: another revision is absent, not a frame error.
 const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ));
+/** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
+const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
+export const NATIVE_DELTA_REVISION = 2;
+/** POSITION_GREEKS convention codes (`Store::write_position_greeks`); NaN columns are unpublished. */
+export const GREEK_CONVENTIONS = Object.freeze(['unmeasured', 'bsQuote', 'paPremium']);
 
 export const MARKET_COLUMNS = [
   'precisionAmount', 'precisionPrice', 'minAmount', 'maxAmount', 'minLeverage',
@@ -89,6 +94,23 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
+// CAPABILITIES' optional third word: the option record, absent from older engines.
+const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
+const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
+const OPTION_GREEKS = ['none', 'venue', 'derived'];
+const OPTION_RFQ = ['none', 'taker'];
+const optionCapabilities = (word) => {
+  const record = {};
+  OPTION_FLAGS.forEach((name, bit) => {
+    record[name] = ((word >>> bit) & 1) === 1;
+  });
+  record.timeInForce = OPTION_TIME_IN_FORCE.filter((_, bit) => ((word >>> (8 + bit)) & 1) === 1);
+  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf];
+  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf];
+  if (record.accountGreeks === undefined) throw new Error('unknown capability optionCapabilities.accountGreeks');
+  if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
+  return record;
+};
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
 
@@ -290,6 +312,160 @@ class NativeReader {
     }
   }
 }
+
+/** Sets an own enumerable property, as the reader does, even for `__proto__`. */
+const putOwn = (out, key, value) => {
+  if (key in out) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+  else out[key] = value;
+};
+const patchError = () => new Error('invalid native store patch');
+
+/** Revision-2 patches (engine/src/store_frame_wire/delta.rs): unchanged children keep their identity. */
+class NativePatchReader extends NativeReader {
+  /** A plain value, or tag 8: a patch of `old`. */
+  update(old, depth) {
+    return this.bytes[this.at] === 8 ? this.patch(old, depth) : this.value(depth);
+  }
+
+  /** LEB128, at most five bytes, no overlong form. */
+  varint() {
+    let n = 0;
+    for (let i = 0; i < 5; i++) {
+      if (this.at >= this.end) throw new Error('truncated native store value');
+      const byte = this.bytes[this.at++];
+      n += (byte & 127) * 2 ** (7 * i);
+      if (byte < 128) {
+        if ((i > 0 && byte === 0) || n > 0xffffffff) throw patchError();
+        return n;
+      }
+    }
+    throw patchError();
+  }
+
+  /** `count` raw UTF-8 key bytes, as text() reads a key. */
+  key(count) {
+    if (this.at + count > this.end) throw new Error('truncated native store value');
+    const start = this.at;
+    this.at += count;
+    return shortAsciiText(this.bytes, start, this.at) ??
+      (nativeText ??= new TextDecoder('utf-8', { fatal: true })).decode(new Uint8Array(this.buffer, start, count));
+  }
+
+  patch(old, depth) {
+    if (depth > 128) throw new Error('native store nesting limit');
+    if (this.at + 2 > this.end) throw new Error('truncated native store value');
+    const shape = this.bytes[this.at + 1];
+    this.at += 2;
+    if (shape > 2) throw patchError();
+    // Old children by position: JS property order for a record, which is how it is held.
+    const record = shape === 0;
+    let keys;
+    if (record) {
+      if (!old || typeof old !== 'object' || Array.isArray(old)) throw patchError();
+      keys = Object.keys(old);
+    } else if (!Array.isArray(old)) throw patchError();
+    const size = record ? keys.length : old.length;
+    // values[position]: KEEP, DELETED or the child's new value. Hermes pays per
+    // allocation, so there is one array here and the output, nothing per child.
+    const values = new Array(size).fill(KEEP);
+    let added;
+    let addedKeys;
+    let entries = 0;
+    for (let n = this.varint(); n > 0; n--, entries++) {
+      const reference = this.varint();
+      if (reference % 2 === 0) {
+        const position = reference / 2;
+        if (position >= size || values[position] !== KEEP) throw patchError();
+        const child = record ? old[keys[position]] : old[position];
+        const value = this.bytes[this.at] === 8 ? this.patch(child, depth + 1) : this.value(depth + 1);
+        if (shape === 1 && !sameRowId(value, child?.id)) throw patchError();
+        values[position] = value;
+      } else {
+        if (shape === 2 || (shape === 1 && reference !== 1)) throw patchError();
+        const key = record ? this.key((reference - 1) / 2) : undefined;
+        if (this.bytes[this.at] === 8) throw patchError();
+        const value = this.value(depth + 1);
+        const id = record ? key : value?.id;
+        if (shape === 1 && !sameRowId(value, id)) throw patchError();
+        if (!addedKeys) {
+          addedKeys = new Set(record ? keys : undefined);
+          // Keyed rows need distinct string ids, as the native decoder checks.
+          if (!record) {
+            for (const row of old) {
+              if (typeof row?.id !== 'string' || addedKeys.has(row.id)) throw patchError();
+              addedKeys.add(row.id);
+            }
+          }
+        }
+        if (addedKeys.has(id)) throw patchError();
+        addedKeys.add(id);
+        // [entry index, key, value] triples, flat.
+        (added ??= []).push(entries, key, value);
+      }
+    }
+    let deletions = 0;
+    for (let n = this.varint(); n > 0; n--) {
+      const position = this.varint();
+      if (shape === 2 || position >= size || values[position] !== KEEP) throw patchError();
+      values[position] = DELETED;
+      deletions++;
+    }
+    const additions = added ? added.length / 3 : 0;
+    const declared = this.varint();
+    const count = size - deletions + additions;
+    const out = record ? {} : new Array(count);
+    let next = 0;
+    if (declared === 0) {
+      for (let position = 0; position < size; position++) {
+        const value = values[position];
+        if (value === DELETED) continue;
+        if (!record) out[next++] = value === KEEP ? old[position] : value;
+        else {
+          const key = keys[position];
+          if (key === '__proto__') putOwn(out, key, value === KEEP ? old[key] : value);
+          else out[key] = value === KEEP ? old[key] : value;
+        }
+      }
+      for (let i = 0; i < additions; i++) putChild(out, record, next++, added[i * 3 + 1], added[i * 3 + 2]);
+    } else {
+      if (shape === 2 || declared - 1 !== count) throw patchError();
+      const seen = new Uint8Array(size + entries);
+      for (let n = count; n > 0; n--) {
+        const reference = this.varint();
+        if (reference % 2 === 0) {
+          const position = reference / 2;
+          if (position >= size || values[position] === DELETED || seen[position]) throw patchError();
+          seen[position] = 1;
+          const value = values[position];
+          const key = record ? keys[position] : undefined;
+          putChild(out, record, next++, key, value === KEEP ? (record ? old[key] : old[position]) : value);
+        } else {
+          const entry = (reference - 1) / 2;
+          let at = -1;
+          for (let i = 0; i < additions; i++) if (added[i * 3] === entry) at = i;
+          if (at < 0 || seen[size + entry]) throw patchError();
+          seen[size + entry] = 1;
+          putChild(out, record, next++, added[at * 3 + 1], added[at * 3 + 2]);
+        }
+      }
+    }
+    return out;
+  }
+}
+
+const KEEP = Symbol('keep');
+const DELETED = Symbol('deleted');
+/** One output child: a record's key, or an array's next slot. */
+const putChild = (out, record, index, key, value) => {
+  if (!record) out[index] = value;
+  else if (key === '__proto__') putOwn(out, key, value);
+  else out[key] = value;
+};
+
+/** A keyed row is a record whose own `id` is that text. */
+const sameRowId = (row, id) =>
+  typeof id === 'string' && !!row && typeof row === 'object' && !Array.isArray(row) && hasOwn.call(row, 'id') && row.id === id;
+
 const align8 = (n) => Math.ceil(n / 8) * 8;
 const requireEnd = (section, end) => {
   if (!Number.isSafeInteger(end) || end > section.offset + section.length) throw new Error(`truncated section ${section.kind}`);
@@ -385,7 +561,7 @@ export class Frame {
       if (offset + 8 > buffer.byteLength) throw new Error('truncated frame section header');
       const kind = header.getUint16(offset, true);
       const revision = header.getUint16(offset + 2, true);
-      if (KNOWN_SECTIONS.has(kind) && revision > ((kind === SECTION.FILLS || kind === SECTION.POSITIONS) ? 2 : REVISED_SECTIONS.has(kind) ? 1 : 0)) {
+      if (KNOWN_SECTIONS.has(kind) && revision > ((kind === SECTION.FILLS || kind === SECTION.POSITIONS || DELTA_SECTIONS.has(kind)) ? 2 : REVISED_SECTIONS.has(kind) ? 1 : 0)) {
         throw new Error(`unsupported section ${kind} revision ${revision}`);
       }
       const length = header.getUint32(offset + 4, true);
@@ -415,8 +591,18 @@ export class Frame {
     return this.strings.get(index);
   }
 
-  /** Decode one native replacement section without a JSON/wasm round trip. */
-  nativeStoreSection(kind) {
+  /**
+   * Decode one native replacement section without a JSON/wasm round trip. A
+   * revision-2 patch needs the section it applies to: pass the stream's
+   * `NativeSectionState`, which every frame of that stream must go through.
+   */
+  nativeStoreSection(kind, state) {
+    if (state) return state.read(this, kind);
+    return this.nativeSection(kind, undefined)?.value;
+  }
+
+  /** `{ value, version }` of a native section; `held` is what a patch applies to. */
+  nativeSection(kind, held) {
     const section = this.first(kind);
     if (!section) return undefined;
     let sections = 0;
@@ -429,22 +615,46 @@ export class Frame {
     at += 4;
     requireEnd(section, end);
     if (align8(end) !== section.offset + section.length) throw new Error('invalid native store section length');
-    const reader = new NativeReader(this, at, end, section.revision === 1);
-    const value = reader.value(0);
-    if (reader.at !== end) throw new Error('trailing native store value bytes');
+    let value;
+    let version = 0;
+    let whole = true;
+    if (section.revision === NATIVE_DELTA_REVISION && DELTA_SECTIONS.has(kind)) {
+      if (end < at + 8) throw new Error('truncated native store value');
+      const base = this.view.getUint32(at, true);
+      whole = base === 0;
+      version = this.view.getUint32(at + 4, true);
+      if (version === 0) throw patchError();
+      const reader = new NativePatchReader(this, at + 8, end, true);
+      // The same patch read again (one frame, two readers) is what it gave before,
+      // once its framing checks as the native decoder checks it.
+      if (base !== 0 && held?.version === version) {
+        for (let pad = end; pad < section.offset + section.length; pad++) {
+          if (bytes[pad] !== 0) throw new Error('invalid native store padding');
+        }
+        return { value: held.value, version, revision: section.revision, whole: false };
+      }
+      if (base === 0) value = reader.value(0);
+      else if (held?.version !== base) throw new Error('native store patch base mismatch; snapshot required');
+      else value = reader.update(held.value, 0);
+      if (reader.at !== end) throw new Error('trailing native store value bytes');
+    } else {
+      const reader = new NativeReader(this, at, end, section.revision === 1);
+      value = reader.value(0);
+      if (reader.at !== end) throw new Error('trailing native store value bytes');
+    }
     for (at = end; at < section.offset + section.length; at++) {
       if (bytes[at] !== 0) throw new Error('invalid native store padding');
     }
-    return value;
+    return { value, version, revision: section.revision, whole };
   }
 
-  socketHealth() { return this.nativeStoreSection(SECTION.SOCKET_HEALTH); }
-  activeChasers() { return this.nativeStoreSection(SECTION.ACTIVE_CHASERS); }
-  activeTWAPs() { return this.nativeStoreSection(SECTION.ACTIVE_TWAPS); }
-  ordersRisk() { return this.nativeStoreSection(SECTION.ORDERS_RISK); }
-  displayedPositions() { return this.nativeStoreSection(SECTION.DISPLAYED_POSITIONS); }
-  displayedMargin() { return this.nativeStoreSection(SECTION.DISPLAYED_MARGIN); }
-  balanceInfo() { return this.nativeStoreSection(SECTION.BALANCE_INFO); }
+  socketHealth(state) { return this.nativeStoreSection(SECTION.SOCKET_HEALTH, state); }
+  activeChasers(state) { return this.nativeStoreSection(SECTION.ACTIVE_CHASERS, state); }
+  activeTWAPs(state) { return this.nativeStoreSection(SECTION.ACTIVE_TWAPS, state); }
+  ordersRisk(state) { return this.nativeStoreSection(SECTION.ORDERS_RISK, state); }
+  displayedPositions(state) { return this.nativeStoreSection(SECTION.DISPLAYED_POSITIONS, state); }
+  displayedMargin(state) { return this.nativeStoreSection(SECTION.DISPLAYED_MARGIN, state); }
+  balanceInfo(state) { return this.nativeStoreSection(SECTION.BALANCE_INFO, state); }
   requestStats() {
     const section = this.first(SECTION.REQUEST_STATS);
     if (!section) return undefined;
@@ -452,8 +662,8 @@ export class Frame {
     const values = new Uint32Array(this.buffer, section.offset, 5);
     return { ok: values[0], rateLimit: values[1], auth: values[2], network: values[3], other: values[4] };
   }
-  managedOrders() {
-    const rows = this.nativeStoreSection(SECTION.MANAGED_ORDERS);
+  managedOrders(state) {
+    const rows = this.nativeStoreSection(SECTION.MANAGED_ORDERS, state);
     if (rows === undefined) return undefined;
     if (!rows || typeof rows !== 'object' || Array.isArray(rows)) throw new Error('invalid managed orders');
     for (const owner of Object.values(rows)) {
@@ -577,14 +787,21 @@ export class Frame {
     const market = new Uint32Array(this.buffer, section.offset + 4, count);
     const kind = new Uint32Array(this.buffer, section.offset + 4 + count * 4, count);
     const refs = new Uint32Array(this.buffer, section.offset + 4 + count * 8, count * 5);
+    // Option chain columns are appended; an older producer's section ends at strike.
+    const appended = data + count * 32 <= section.offset + section.length;
+    const settlementPrice = appended ? new Float64Array(this.buffer, data + count * 16, count) : undefined;
+    const optionRefs = appended ? new Uint32Array(this.buffer, data + count * 24, count * 2) : undefined;
     return { count, market, kind,
       expiry: new Float64Array(this.buffer, data, count),
       strike: new Float64Array(this.buffer, data + count * 8, count),
+      settlementPrice,
       underlying: (i) => requiredString(this, refs[i * 5]),
       settleAsset: (i) => this.string(refs[i * 5 + 1]),
       premiumAsset: (i) => this.string(refs[i * 5 + 2]),
       style: (i) => this.string(refs[i * 5 + 3]),
       settlement: (i) => this.string(refs[i * 5 + 4]),
+      chain: (i) => (optionRefs ? this.string(optionRefs[i * 2]) : undefined),
+      index: (i) => (optionRefs ? this.string(optionRefs[i * 2 + 1]) : undefined),
     };
   }
 
@@ -595,9 +812,15 @@ export class Frame {
     const data = align8(section.offset + 4 + count * 8);
     if (data + count * 32 > section.offset + section.length) throw new Error('Truncated position Greeks');
     const refs = new Uint32Array(this.buffer, section.offset + 4, count * 2);
-    return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']),
+    // Rho and convention codes trail the original columns; an older frame reads unpublished, unmeasured.
+    const tail = data + count * 32;
+    const extended = tail + count * 12 <= section.offset + section.length;
+    const rho = extended ? new Float64Array(this.buffer, tail, count) : new Float64Array(count).fill(NaN);
+    const codes = extended ? new Uint32Array(this.buffer, tail + count * 8, count) : undefined;
+    return { count, ...columns(this.buffer, data, count, ['delta', 'gamma', 'vega', 'theta']), rho,
       positionId: (i) => requiredString(this, refs[i * 2]),
       units: (i) => requiredString(this, refs[i * 2 + 1]),
+      convention: (i) => GREEK_CONVENTIONS[codes?.[i] ?? 0] ?? 'unmeasured',
     };
   }
 
@@ -895,6 +1118,10 @@ export class Frame {
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });
+    if (section.length >= 12) {
+      const word = this.view.getUint32(section.offset + 8, true);
+      record.optionCapabilities = record.options ? optionCapabilities(word) : null;
+    }
     return record;
   }
 
@@ -961,6 +1188,72 @@ export class Frame {
         fee: new Float64Array(buffer, financialAt + count * 8, count),
       } : {}),
     };
+  }
+}
+
+/** Values equal by `Object.is` at the leaves, with the same own keys in the same order. */
+const sameNative = (a, b) => {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  const other = Object.keys(b);
+  if (keys.length !== other.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] !== other[i] || !sameNative(a[keys[i]], b[keys[i]])) return false;
+  }
+  return true;
+};
+
+/** `next` with each top-level child equal to the old one (by key, row `id`, or index) replaced by the old one. */
+const keepEqualChildren = (old, next) => {
+  if (!old || !next || typeof old !== 'object' || typeof next !== 'object' || Array.isArray(old) !== Array.isArray(next)) return next;
+  if (!Array.isArray(next)) {
+    for (const key of Object.keys(next)) {
+      if (key !== '__proto__' && hasOwn.call(old, key) && sameNative(old[key], next[key])) next[key] = old[key];
+    }
+    return next;
+  }
+  const byId = new Map();
+  for (const row of old) if (typeof row?.id === 'string') byId.set(row.id, row);
+  for (let i = 0; i < next.length; i++) {
+    const before = typeof next[i]?.id === 'string' ? byId.get(next[i].id) : old[i];
+    if (before !== undefined && sameNative(before, next[i])) next[i] = before;
+  }
+  return next;
+};
+
+/**
+ * One stream's native-store sections, for revision-2 patches (TEAL-406). Every
+ * frame of the stream must be read through it, in order. A revision-1 section
+ * replaces what it holds; a patch it cannot apply throws and forgets that kind,
+ * so the caller asks for a snapshot. `reset()` on every snapshot.
+ */
+export class NativeSectionState {
+  constructor() {
+    this.held = new Map();
+  }
+
+  reset() {
+    this.held.clear();
+  }
+
+  read(frame, kind) {
+    try {
+      const section = frame.nativeSection(kind, this.held.get(kind));
+      if (section === undefined) return undefined;
+      if (section.revision !== NATIVE_DELTA_REVISION) {
+        this.held.delete(kind);
+        return section.value;
+      }
+      const previous = this.held.get(kind);
+      // The periodic whole section keeps every equal row's identity, as a patch would.
+      const value = section.whole && previous ? keepEqualChildren(previous.value, section.value) : section.value;
+      this.held.set(kind, { version: section.version, value });
+      return value;
+    } catch (error) {
+      this.held.delete(kind);
+      throw error;
+    }
   }
 }
 

@@ -56,6 +56,10 @@ pub struct InitPayload {
     /// Connection-local, like `publish_interval_ms`; unrelated to `tuning.activeTickerSymbols`.
     #[serde(default, skip_serializing)]
     pub active_ticker_symbols: RequestedTickers,
+    /// TEAL-406: the native-section revision this connection reads; `2` or more
+    /// selects keyed patches. Absent or anything else keeps whole sections.
+    #[serde(default, skip_serializing)]
+    pub scxf_section_deltas: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "key")]
     pub key: String,
     #[serde(default, deserialize_with = "text")]
@@ -185,7 +189,18 @@ impl InitPayload {
             |name, init| active_ticker_symbols_refused(name, "invalid_active_ticker_symbols", init);
         let interval = self.publish_interval_ms.millis().ok_or(interval)?;
         let tickers = self.active_ticker_symbols.selection().ok_or(tickers)?;
-        Ok(crate::publication::Preferences { interval, tickers })
+        let section_deltas = self
+            .scxf_section_deltas
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|revision| {
+                revision >= u64::from(safe_cex_engine::store_frame_wire::delta::REVISION)
+            });
+        Ok(crate::publication::Preferences {
+            interval,
+            tickers,
+            section_deltas,
+        })
     }
 }
 
