@@ -818,13 +818,14 @@ impl Derive {
                     return;
                 }
             },
-            Effect::Amend(old) => match serde_json::from_str::<ReplaceResult>(result) {
+            Effect::Amend(old) => match serde_json::from_str::<ReplaceResult<'_>>(result) {
                 Ok(replaced) => {
-                    match (replaced.order, replaced.create_order_error) {
-                        (Some(placed), _) => {
+                    // The new order's id is read apart from its row, as placement reads it.
+                    let placed = replaced.order.and_then(order_identity);
+                    match (placed, replaced.create_order_error) {
+                        (Some((id, row)), _) => {
                             cx.store.remove_orders(&[old.as_str()]);
-                            let id = placed.order_id.clone();
-                            if let Some(order) = self.order_row(cx, &placed) {
+                            if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
                                 match order.status {
                                     OrderStatus::Open => cx.store.upsert_order(order),
                                     _ => cx.store.remove_orders(&[order.id.as_str()]),
@@ -1045,7 +1046,13 @@ struct PlacedId {
 
 /// The placed order's id, which completes the command, and its row if that decodes.
 fn placed_order(result: &str) -> Option<(String, Option<crate::account::WireOrder>)> {
-    let order = serde_json::from_str::<OrderResult<'_>>(result).ok()?.order;
+    order_identity(serde_json::from_str::<OrderResult<'_>>(result).ok()?.order)
+}
+
+/// A nonempty order id, and the full row if that decodes too.
+fn order_identity(
+    order: &serde_json::value::RawValue,
+) -> Option<(String, Option<crate::account::WireOrder>)> {
     let id = serde_json::from_str::<PlacedId>(order.get())
         .ok()
         .map(|placed| placed.order_id)
@@ -1054,9 +1061,9 @@ fn placed_order(result: &str) -> Option<(String, Option<crate::account::WireOrde
 }
 
 #[derive(Deserialize)]
-struct ReplaceResult {
-    #[serde(default)]
-    order: Option<crate::account::WireOrder>,
+struct ReplaceResult<'a> {
+    #[serde(borrow, default)]
+    order: Option<&'a serde_json::value::RawValue>,
     #[serde(default)]
     create_order_error: Option<ReplyError>,
 }

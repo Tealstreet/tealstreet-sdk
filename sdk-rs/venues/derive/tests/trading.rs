@@ -593,3 +593,55 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     assert!(error.message.contains("refused its replacement"));
     assert!(h.e.store().order("o-9").is_none());
 }
+
+#[test]
+fn a_replace_reply_is_read_by_its_new_order_id() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 60,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+            "timeInForce":"PostOnly","clientOrderId":"caller-7"
+        }))],
+    });
+    let request = h.take("/private/order");
+    h.answer(&request, 200, PLACED);
+
+    // An empty id names no new order: Unknown, and the old row stays.
+    h.command(Command::AmendOrder {
+        command: 61,
+        id: "o-7".into(),
+        price: Some(2910.),
+        amount: None,
+    });
+    let request = h.take("/private/replace");
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"cancelled_order":null,"order":{"order_id":""},"trades":[],"create_order_error":null}}"#,
+    );
+    assert_eq!(h.failed(61).unwrap().outcome, Some(Outcome::Unknown));
+    assert!(h.e.store().order("o-7").is_some());
+    h.reply(
+        "/private/get_subaccount",
+        &PLACED
+            .replace(r#"{"result":{"order":"#, r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":["#)
+            .replace(r#","trades":[]}}"#, "]}}"),
+    );
+
+    // An id whose row does not decode still completes the command; the snapshot settles the row.
+    h.command(Command::AmendOrder {
+        command: 62,
+        id: "o-7".into(),
+        price: Some(2910.),
+        amount: None,
+    });
+    let request = h.take("/private/replace");
+    h.answer(
+        &request,
+        200,
+        r#"{"result":{"cancelled_order":null,"order":{"order_id":"o-9"},"trades":[],"create_order_error":null}}"#,
+    );
+    assert_eq!(h.done(62), Some(r#"["o-9"]"#));
+    assert!(h.e.store().order("o-7").is_none());
+}
