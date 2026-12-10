@@ -70,6 +70,8 @@ export interface EngineCapabilities {
   /**
    * The venue itself refuses or clips a reduce-only order that would open or increase a
    * position (TEAL-486). False for any venue not verified, and absent from older engines.
+   * It describes derivative markets: for a spot symbol on a mixed engine (hyperliquid,
+   * bybit), rely on each order's own recorded `reduceOnly`, which is false there.
    */
   enforcesReduceOnly: boolean;
 }

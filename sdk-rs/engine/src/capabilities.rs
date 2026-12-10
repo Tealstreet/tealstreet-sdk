@@ -76,7 +76,9 @@ pub struct Capabilities {
     /// The venue itself refuses or clips a reduce-only order that would open or
     /// increase a position, so a resting one cannot open a position once flat.
     /// Only where the venue gets reduce-only as a real flag and documents this
-    /// (TEAL-486); unknown venues stay `false`.
+    /// (TEAL-486); unknown venues stay `false`. It describes the venue's derivative
+    /// markets: on a mixed engine (Hyperliquid, Bybit) a spot symbol's orders carry
+    /// no flag, so hosts read each order's own recorded `reduce_only` there.
     pub enforces_reduce_only: bool,
 }
 
