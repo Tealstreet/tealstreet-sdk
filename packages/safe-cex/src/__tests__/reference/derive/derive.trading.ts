@@ -6,7 +6,7 @@ import type { DeriveInstrument } from './derive.types';
 
 import { AbiCoder, getAddress, parseUnits, TypedDataEncoder, Wallet } from 'ethers';
 
-import { OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../../types';
+import { OrderSide, OrderStatus, OrderStopTriggerType, OrderTimeInForce, OrderType } from '../../../types';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { mapDeriveOrder } from './derive.account';
@@ -18,6 +18,7 @@ const MATCHING = '0xeB8d770ec18DB98Db922E9D83260A585b9F0DeAD';
 const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
 const RESTING_LIFETIME_SEC = 100 * 86_400;
 const IMMEDIATE_LIFETIME_SEC = 300;
+const TRIGGER_LIFETIME_SEC = 60 * 86_400;
 // Codes after which the venue may have acted: JSON-RPC internal error and the
 // order/engine confirmation timeouts, which Derive documents as accepted.
 const MAY_HAVE_ACTED = [-32603, 9000, 9001];
@@ -57,6 +58,9 @@ type OrderParams = {
   reduce_only?: true;
   label?: string;
   referral_code: string;
+  trigger_type?: 'stoploss' | 'takeprofit';
+  trigger_price_type?: 'mark';
+  trigger_price?: string;
   order_id_to_cancel?: string;
   expected_filled_amount?: string;
 };
@@ -72,6 +76,7 @@ const decimal = (value: number) => {
 };
 const floorTo = (value: number, step: number) => Number(adjust(Math.floor(value / step + 1e-9) * step, step));
 const ceilTo = (value: number, step: number) => Number(adjust(Math.ceil(value / step - 1e-9) * step, step));
+const isTrigger = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
 /** The value snapped to its step, refusing one more than a rounding error off it. */
 const checked = (value: number, step: number) => {
   if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(step) || step <= 0)
@@ -111,19 +116,47 @@ export class DeriveTrading {
     const subaccount = this.cx.subaccountId();
     if (subaccount === undefined) throw new Error('Derive trading requires a loaded private subaccount');
     if (!market.active) throw new Error('Derive market is not active');
+    const trigger = opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit;
     if (
-      opts.triggerPrice !== undefined ||
       opts.stopLoss !== undefined ||
       opts.takeProfit !== undefined ||
-      ![OrderType.Limit, OrderType.Market].includes(opts.type)
+      ![OrderType.Limit, OrderType.Market, OrderType.StopLoss, OrderType.TakeProfit].includes(opts.type) ||
+      (!trigger &&
+        (opts.triggerPrice !== undefined ||
+          opts.triggerType !== undefined ||
+          opts.tpTriggerType !== undefined ||
+          opts.slTriggerType !== undefined))
     )
-      throw new Error('Derive trigger and protective orders are not supported yet');
+      throw new Error('Derive conditional limit and attached protective orders are not supported yet');
+    const watch =
+      opts.type === OrderType.StopLoss
+        ? (opts.slTriggerType ?? opts.triggerType)
+        : (opts.tpTriggerType ?? opts.triggerType);
+    if (trigger && watch !== undefined && watch !== OrderStopTriggerType.MarkPrice)
+      throw new Error('Derive triggers watch the mark price');
     const instrument = this.cx.instrument(market.id);
     if (!instrument) throw new Error('Derive market signing data is missing');
     let orderType: OrderParams['order_type'];
     let tif: OrderParams['time_in_force'];
     let limit: number;
-    if (opts.type === OrderType.Market) {
+    let triggerPrice: string | undefined;
+    if (trigger) {
+      if (opts.timeInForce !== undefined && opts.timeInForce !== OrderTimeInForce.ImmediateOrCancel)
+        throw new Error('Derive trigger orders execute as market orders');
+      const requested = opts.triggerPrice ?? opts.price;
+      if (requested === undefined) throw new Error('Derive trigger orders require a trigger price');
+      const at = checked(requested, market.precision.price);
+      const mark = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.mark ?? 0;
+      const band = this.cx.bounds(market.symbol);
+      if (!band || !(band[0] > 0) || !(band[1] > 0) || !(mark > 0))
+        throw new Error("Derive trigger orders need the market's live price band");
+      limit =
+        opts.side === OrderSide.Buy
+          ? floorTo((at * band[1]) / mark, market.precision.price)
+          : ceilTo((at * band[0]) / mark, market.precision.price);
+      triggerPrice = decimal(at);
+      orderType = 'market';
+    } else if (opts.type === OrderType.Market) {
       if (opts.price !== undefined) throw new Error('Derive market orders take no limit price');
       if (opts.timeInForce !== undefined && opts.timeInForce !== OrderTimeInForce.ImmediateOrCancel)
         throw new Error('Derive market orders execute immediately');
@@ -175,8 +208,19 @@ export class DeriveTrading {
       ...(reduceOnly ? { reduce_only: true as const } : {}),
       ...(label !== undefined ? { label } : {}),
       referral_code: DERIVE_REFERRAL_CODE,
+      ...(trigger
+        ? {
+            trigger_type: opts.type === OrderType.StopLoss ? ('stoploss' as const) : ('takeprofit' as const),
+            trigger_price_type: 'mark' as const,
+            trigger_price: triggerPrice,
+          }
+        : {}),
     };
-    return { params, instrument, lifetime: immediate ? IMMEDIATE_LIFETIME_SEC : RESTING_LIFETIME_SEC };
+    return {
+      params,
+      instrument,
+      lifetime: trigger ? TRIGGER_LIFETIME_SEC : immediate ? IMMEDIATE_LIFETIME_SEC : RESTING_LIFETIME_SEC,
+    };
   }
 
   private async sign(params: OrderParams, instrument: DeriveInstrument, lifetime: number) {
@@ -350,13 +394,19 @@ export class DeriveTrading {
       for (const order of orders) {
         const market = this.cx.store.marketsBySymbol[order.symbol];
         if (!market) throw new Error('Unknown Derive market');
-        await this.write(() =>
-          this.call('private/cancel', {
-            order_id: order.id,
-            subaccount_id: this.cx.subaccountId(),
-            instrument_name: market.id,
-          }),
-        );
+        const stored = this.cx.store.orders.find((o) => o.id === order.id);
+        if (stored && isTrigger(stored.type))
+          await this.write(() =>
+            this.call('private/cancel_trigger_order', { order_id: order.id, subaccount_id: this.cx.subaccountId() }),
+          );
+        else
+          await this.write(() =>
+            this.call('private/cancel', {
+              order_id: order.id,
+              subaccount_id: this.cx.subaccountId(),
+              instrument_name: market.id,
+            }),
+          );
         this.removeOrder(order.id);
       }
     });
@@ -365,11 +415,19 @@ export class DeriveTrading {
     this.serial(async () => {
       const market = this.cx.store.marketsBySymbol[symbol];
       if (!market) throw new Error('Unknown Derive market');
+      // cancel_by_instrument leaves untriggered stops; one left behind can still fire.
+      const stops = this.cx.store.orders.filter((o) => o.symbol === symbol && isTrigger(o.type));
       await this.write(() =>
         this.call('private/cancel_by_instrument', {
           subaccount_id: this.cx.subaccountId(),
           instrument_name: market.id,
         }),
       );
+      for (const stop of stops) {
+        await this.write(() =>
+          this.call('private/cancel_trigger_order', { order_id: stop.id, subaccount_id: this.cx.subaccountId() }),
+        );
+        this.removeOrder(stop.id);
+      }
     });
 }

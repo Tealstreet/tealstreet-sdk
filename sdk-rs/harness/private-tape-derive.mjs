@@ -77,6 +77,8 @@ let orders = [resting];
 let positions = [position('BTC-PERP', -0.02, 91000, 90000)];
 const snapshot = (extra = {}) => http('private/get_subaccount', { subaccount_id: SUBACCOUNT }, subaccount(orders, positions, 10_000), extra);
 snapshot();
+const triggers = (rows, extra = {}) => http('private/get_trigger_orders', { subaccount_id: SUBACCOUNT }, { subaccount_id: SUBACCOUNT, orders: rows }, extra);
+triggers([]);
 
 // A partial fill streams the order and its trade; the next snapshot carries the new position.
 const partial = { ...resting, filled_amount: '0.5', average_price: '2900', last_update_timestamp: EPOCH + 1200 };
@@ -150,7 +152,17 @@ write(3400, 'private/order', signed(3400, {
 positions = [positions[0], position('ETH-PERP', 0.25, 2900, 3000)];
 snapshot({ effectiveAt: 3400 });
 
-// Cancel by id names the instrument; cancel by symbol clears the rest.
+// A reduce-only stop is a mark trigger; its limit is the band scaled to the trigger price.
+command(3600, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'stop_market', side: 'sell', amount: 0.25, triggerPrice: 2800, reduceOnly: true }] });
+const stop = { ...order('s-1', 'ETH-PERP', 'sell', 2744, 0.25, 0, 'untriggered', '', 3600), order_type: 'market', trigger_type: 'stoploss', trigger_price: '2800' };
+write(3600, 'private/order', signed(3600, {
+  instrument_name: 'ETH-PERP', direction: 'sell', order_type: 'market', amount: '0.25', limit_price: '2744',
+  max_fee: '1.84', reduce_only: true, trigger_type: 'stoploss', trigger_price_type: 'mark', trigger_price: '2800',
+}, 60 * 86_400), { order: stop, trades: [] });
+snapshot({ effectiveAt: 3600 });
+triggers([stop], { effectiveAt: 3600 });
+
+// Cancel by id names the instrument; cancel by symbol clears the rest, stops included.
 command(3800, 'cancelOrders', { ids: ['o-9'] });
 write(3800, 'private/cancel', { order_id: 'o-9', subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' },
   { ...orders[0], order_status: 'cancelled', cancel_reason: 'user_request' });
@@ -158,6 +170,8 @@ orders = [];
 snapshot({ effectiveAt: 3800 });
 command(4200, 'cancelSymbolOrders', { symbol: 'ETHUSDC' });
 write(4200, 'private/cancel_by_instrument', { subaccount_id: SUBACCOUNT, instrument_name: 'ETH-PERP' }, 0);
+write(4200, 'private/cancel_trigger_order', { order_id: 's-1', subaccount_id: SUBACCOUNT }, { ...stop, order_status: 'cancelled', cancel_reason: 'user_request' });
+triggers([], { effectiveAt: 4200 });
 
 mkdirSync(dirname(values.out), { recursive: true });
 writeFileSync(values.out, records.map((record) => JSON.stringify(record)).join('\n') + '\n');

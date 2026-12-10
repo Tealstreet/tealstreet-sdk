@@ -43,6 +43,10 @@ impl Harness {
             "/private/get_subaccount",
             r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
         );
+        self.reply(
+            "/private/get_trigger_orders",
+            r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+        );
     }
     /// Markets loaded, the startup ticker read still in flight.
     fn booted(wallet: &str) -> Self {
@@ -448,6 +452,10 @@ fn an_owner_wallet_without_its_prefix_signs_and_logs_in() {
         r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
     );
     assert_eq!(header(&request, "X-DeriveWallet"), WALLET);
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
     h.command(Command::PlaceOrders {
         command: 44,
         orders: vec![opts(serde_json::json!({
@@ -594,6 +602,168 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     assert!(h.e.store().order("o-9").is_none());
 }
 
+const STOP: &str = r#"{"order_id":"s-1","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"sell","order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"0.5","filled_amount":"0","limit_price":"2744.01","label":null,"trigger_price":"2800","trigger_type":"stoploss","last_update_timestamp":1796221963877}"#;
+
+#[test]
+fn stop_loss_is_a_mark_trigger_with_a_band_scaled_limit() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 20,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true
+        }))],
+    });
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (
+            &body["trigger_type"],
+            &body["trigger_price_type"],
+            &body["trigger_price"]
+        ),
+        (&"stoploss".into(), &"mark".into(), &"2800".into())
+    );
+    assert_eq!(body["order_type"], "market");
+    // minp / mark scaled to the trigger: 2800 × 2940.004 / 3000, rounded up to the tick.
+    assert_eq!(body["limit_price"], "2744.01");
+    assert_eq!(body["reduce_only"], true);
+    let expiry = body["signature_expiry_sec"].as_u64().unwrap();
+    assert_eq!(expiry, NOW as u64 / 1000 + 60 * 86_400);
+    h.answer(
+        &request,
+        200,
+        &format!(r#"{{"result":{{"order":{STOP},"trades":[]}}}}"#),
+    );
+    assert_eq!(h.done(20), Some(r#"["s-1"]"#));
+    let stop =
+        h.e.store()
+            .order("s-1")
+            .expect("untriggered stop is listed");
+    assert_eq!(
+        (stop.kind, stop.price),
+        (safe_cex_engine::model::OrderType::StopLoss, 2800.)
+    );
+
+    // The follow-up snapshot keeps it: open_orders leaves triggers out, get_trigger_orders has it.
+    h.reply(
+        "/private/get_subaccount",
+        r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
+    );
+    h.reply(
+        "/private/get_trigger_orders",
+        &format!(r#"{{"result":{{"subaccount_id":9,"orders":[{STOP}]}}}}"#),
+    );
+    assert!(h.e.store().order("s-1").is_some());
+
+    h.command(Command::CancelSymbolOrders {
+        command: 21,
+        symbol: "ETHUSDC".into(),
+    });
+    let request = h.take("/private/cancel_by_instrument");
+    h.answer(&request, 200, r#"{"result":0}"#);
+    let request = h.take("/private/cancel_trigger_order");
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"order_id":"s-1","subaccount_id":9}"#)
+    );
+    h.answer(
+        &request,
+        200,
+        &format!(
+            r#"{{"result":{}}}"#,
+            STOP.replace(
+                r#""order_status":"untriggered""#,
+                r#""order_status":"cancelled""#
+            )
+        ),
+    );
+    assert_eq!(h.done(21), Some("[]"));
+    assert!(h.e.store().order("s-1").is_none());
+
+    // A non-mark trigger is refused before sending.
+    h.command(Command::PlaceOrders {
+        command: 22,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"take_profit_market","side":"sell","amount":0.5,"triggerPrice":3200,"triggerType":"last_price"
+        }))],
+    });
+    assert_eq!(h.failed(22).unwrap().outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn cancel_by_symbol_reaches_a_stop_placed_ahead_of_it_in_the_queue() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 30,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true
+        }))],
+    });
+    let place = h.take("/private/order");
+    // Queued while the stop's placement is still in flight, so the store has no row for it yet.
+    h.command(Command::CancelSymbolOrders {
+        command: 31,
+        symbol: "ETHUSDC".into(),
+    });
+    assert!(h.e.store().order("s-1").is_none());
+    h.answer(
+        &place,
+        200,
+        &format!(r#"{{"result":{{"order":{STOP},"trades":[]}}}}"#),
+    );
+    assert_eq!(h.done(30), Some(r#"["s-1"]"#));
+    let request = h.take("/private/cancel_by_instrument");
+    h.answer(&request, 200, r#"{"result":0}"#);
+    let request = h.take("/private/cancel_trigger_order");
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"order_id":"s-1","subaccount_id":9}"#)
+    );
+    h.answer(
+        &request,
+        200,
+        &format!(
+            r#"{{"result":{}}}"#,
+            STOP.replace(
+                r#""order_status":"untriggered""#,
+                r#""order_status":"cancelled""#
+            )
+        ),
+    );
+    assert_eq!(h.done(31), Some("[]"));
+    assert!(h.e.store().order("s-1").is_none());
+}
+
+#[test]
+fn a_queued_stop_scales_the_band_in_force_when_released() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 50,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+        }))],
+    });
+    let first = h.take("/private/order");
+    h.command(Command::PlaceOrders {
+        command: 51,
+        orders: vec![opts(serde_json::json!({
+            "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true
+        }))],
+    });
+    // The floor and mark move while the stop waits behind the limit order.
+    h.ticker(r#"{"t":1796221963878,"M":"2950","minp":"2891"}"#);
+    h.answer(
+        &first,
+        200,
+        r#"{"result":{"order":{"order_id":"o-1"},"trades":[]}}"#,
+    );
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["trigger_price"], "2800");
+    // 2891 × 2800 / 2950 = 2744.0, rounded up to the tick: the band and mark at release.
+    assert_eq!(body["limit_price"], "2744");
+}
+
 #[test]
 fn a_replace_reply_is_read_by_its_new_order_id() {
     let mut h = Harness::new();
@@ -627,6 +797,11 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
         &PLACED
             .replace(r#"{"result":{"order":"#, r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":["#)
             .replace(r#","trades":[]}}"#, "]}}"),
+    );
+
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
 
     // An id whose row does not decode still completes the command; the snapshot settles the row.

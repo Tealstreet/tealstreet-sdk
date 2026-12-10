@@ -7,6 +7,14 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-10 — Derive trigger orders
+
+Derive gains stop and take-profit trigger orders and the trigger-order read (TEAL-229), merged
+onto the amend branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132
+measured 2096008 B (web and Node identical); rule 17 gives ceil((2096008 + 10 KiB) / 1 KiB) KiB
+= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19608576 B;
+it was not built locally. CI's sealed measurement replaces either if it differs.
+
 ## 2026-12-10 — Derive amend by replace
 
 Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A

@@ -215,8 +215,22 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - the new `order_id` completes the command.
   - A reply that cancelled the old order but carries `create_order_error` fails
     the command with no outcome, because the old order is gone.
-- **Not yet:** trigger orders, leverage, margin type and position mode. These are
-  refused as unsupported.
+- **Trigger orders** (PR 5): StopLoss and TakeProfit are market orders with
+  `trigger_type` `stoploss`/`takeprofit` and `trigger_price_type` `mark`. The
+  trigger is `triggerPrice`, or else `price`.
+  - Any trigger type other than mark is refused; Derive supports only mark.
+  - The limit is the live band scaled from the mark to the trigger:
+    `trigger × maxp / mark` for a buy and `trigger × minp / mark` for a sell,
+    rounded inward. Derive refuses a trigger whose limit is unfillable (11055).
+  - The signature lasts 60 days; Derive requires 30 to 90.
+  - Untriggered orders are not in `open_orders`, so each snapshot also reads
+    `private/get_trigger_orders`; both lists commit together.
+  - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
+    Cancel-by-symbol also cancels each stored trigger on that symbol after
+    `cancel_by_instrument`, because one left behind can still fire.
+  - Derive refuses replacing a trigger (11054); amend accepts only limit orders.
+- **Not yet:** conditional limit orders, attached TP/SL, leverage, margin type and
+  position mode. These are refused as unsupported.
 
 ## Attribution
 

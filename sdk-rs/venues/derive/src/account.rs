@@ -53,6 +53,14 @@ pub enum Request {
         orders_revision: u64,
         startup: bool,
     },
+    /// The snapshot's second read: untriggered trigger orders, which `open_orders`
+    /// leaves out. The book orders wait here so both commit under one revision check.
+    Triggers {
+        read: AdmittedRead,
+        orders_revision: u64,
+        startup: bool,
+        orders: Vec<Order>,
+    },
 }
 
 impl Request {
@@ -60,12 +68,14 @@ impl Request {
     pub(crate) fn startup(&self) -> bool {
         match self {
             Self::Subaccounts { .. } => true,
-            Self::Snapshot { startup, .. } => *startup,
+            Self::Snapshot { startup, .. } | Self::Triggers { startup, .. } => *startup,
         }
     }
     fn read(&self) -> &AdmittedRead {
         match self {
-            Self::Subaccounts { read } | Self::Snapshot { read, .. } => read,
+            Self::Subaccounts { read }
+            | Self::Snapshot { read, .. }
+            | Self::Triggers { read, .. } => read,
         }
     }
 }
@@ -83,6 +93,11 @@ pub(crate) struct RpcError {
 #[derive(Deserialize)]
 struct Subaccounts {
     subaccount_ids: Vec<u64>,
+}
+#[derive(Deserialize)]
+struct TriggerOrders {
+    subaccount_id: u64,
+    orders: Vec<WireOrder>,
 }
 #[derive(Deserialize)]
 struct Subaccount {
@@ -253,7 +268,7 @@ impl Derive {
             Ok(read) => read,
             Err(_) => {
                 // Nothing was queued, so no reply will clear the in-flight mark.
-                if matches!(kind, Kind::Snapshot) {
+                if matches!(kind, Kind::Snapshot | Kind::Triggers { .. }) {
                     self.account.snapshot_inflight = false;
                 }
                 self.account_read_failed(cx, "Derive private read unavailable", None);
@@ -262,7 +277,7 @@ impl Derive {
         };
         let url = self.private_url(method);
         let wallet = self.wallet();
-        let orders_revision = cx.store.orders_revision();
+        let current_revision = cx.store.orders_revision();
         let startup = !self.account.loaded;
         let request = ReadRequest {
             method: Method::Post,
@@ -286,8 +301,17 @@ impl Derive {
                     Kind::Subaccounts => Request::Subaccounts { read },
                     Kind::Snapshot => Request::Snapshot {
                         read,
+                        orders_revision: current_revision,
+                        startup,
+                    },
+                    Kind::Triggers {
+                        orders,
+                        orders_revision,
+                    } => Request::Triggers {
+                        read,
                         orders_revision,
                         startup,
+                        orders,
                     },
                 })
             },
@@ -692,7 +716,9 @@ impl Derive {
     ) {
         if cx.validate_http_context(job.read().context()).is_err() {
             match job {
-                Request::Snapshot { .. } => self.account.snapshot_inflight = false,
+                Request::Snapshot { .. } | Request::Triggers { .. } => {
+                    self.account.snapshot_inflight = false
+                }
                 Request::Subaccounts { .. } => self.retry_selection(cx),
             }
             return;
@@ -740,7 +766,6 @@ impl Derive {
             Request::Snapshot {
                 orders_revision, ..
             } => {
-                self.account.snapshot_inflight = false;
                 let parsed = serde_json::from_str::<Envelope<Subaccount>>(response.body);
                 match parsed {
                     Ok(Envelope {
@@ -748,7 +773,18 @@ impl Derive {
                     }) if (200..300).contains(&response.status)
                         && Some(row.subaccount_id) == self.account.subaccount =>
                     {
-                        self.commit_snapshot(cx, row, orders_revision);
+                        let orders = self.commit_snapshot(cx, row);
+                        let id = self.account.subaccount.unwrap_or_default();
+                        self.private_read(
+                            cx,
+                            "get_trigger_orders",
+                            format!(r#"{{"subaccount_id":{id}}}"#),
+                            Kind::Triggers {
+                                orders,
+                                orders_revision,
+                            },
+                        );
+                        return;
                     }
                     Ok(Envelope {
                         error: Some(error), ..
@@ -763,6 +799,55 @@ impl Derive {
                         None,
                     ),
                 }
+                self.account.snapshot_inflight = false;
+                if self.account.snapshot_due {
+                    self.request_snapshot(cx);
+                }
+            }
+            Request::Triggers {
+                orders_revision,
+                orders,
+                ..
+            } => {
+                self.account.snapshot_inflight = false;
+                let parsed = serde_json::from_str::<Envelope<TriggerOrders>>(response.body);
+                match parsed {
+                    Ok(Envelope {
+                        result: Some(row), ..
+                    }) if (200..300).contains(&response.status)
+                        && Some(row.subaccount_id) == self.account.subaccount =>
+                    {
+                        if cx.store.orders_revision() == orders_revision {
+                            let mut orders = orders;
+                            orders.extend(
+                                row.orders
+                                    .iter()
+                                    .filter_map(|o| self.order_row(cx, o))
+                                    .filter(|o| o.status == OrderStatus::Open),
+                            );
+                            cx.store.set_orders(orders);
+                        } else {
+                            // A streamed row is newer than this read; read again for a clean list.
+                            self.account.snapshot_due = true;
+                        }
+                        self.account.loaded = true;
+                    }
+                    Ok(Envelope {
+                        error: Some(error), ..
+                    }) => self.account_read_failed(
+                        cx,
+                        "Derive trigger order read refused",
+                        Some(rpc_error(&error, "trigger order read")),
+                    ),
+                    _ => self.account_read_failed(
+                        cx,
+                        &format!(
+                            "Derive trigger order read failed (HTTP {})",
+                            response.status
+                        ),
+                        None,
+                    ),
+                }
                 if self.account.snapshot_due {
                     self.request_snapshot(cx);
                 }
@@ -770,7 +855,9 @@ impl Derive {
         }
     }
 
-    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>, row: Subaccount, orders_revision: u64) {
+    /// Commits positions, balance and settings; returns the book orders for the
+    /// trigger read to complete.
+    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>, row: Subaccount) -> Vec<Order> {
         let positions: Vec<Position> = row
             .positions
             .iter()
@@ -812,19 +899,11 @@ impl Derive {
             total,
             upnl,
         });
-        if cx.store.orders_revision() == orders_revision {
-            let orders = row
-                .open_orders
-                .iter()
-                .filter_map(|o| self.order_row(cx, o))
-                .filter(|o| o.status == OrderStatus::Open)
-                .collect();
-            cx.store.set_orders(orders);
-        } else {
-            // A streamed row is newer than this read; read again for a clean list.
-            self.account.snapshot_due = true;
-        }
-        self.account.loaded = true;
+        row.open_orders
+            .iter()
+            .filter_map(|o| self.order_row(cx, o))
+            .filter(|o| o.status == OrderStatus::Open)
+            .collect()
     }
 
     pub(crate) fn on_account_failed(
@@ -837,7 +916,7 @@ impl Derive {
             return;
         };
         let _ = cx.finish_http_context(job.read().context());
-        if matches!(job, Request::Snapshot { .. }) {
+        if matches!(job, Request::Snapshot { .. } | Request::Triggers { .. }) {
             self.account.snapshot_inflight = false;
         }
         self.account_read_failed(cx, &format!("Derive account read failed: {error}"), None);
@@ -886,4 +965,8 @@ impl Derive {
 enum Kind {
     Subaccounts,
     Snapshot,
+    Triggers {
+        orders: Vec<Order>,
+        orders_revision: u64,
+    },
 }
