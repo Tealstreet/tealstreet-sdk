@@ -238,9 +238,13 @@ before editing:
   `bracketStop` attached to a resting opening order on this market,
   atomically with it, as it would the order's own `attachedStop`. False or
   unreadable (fail closed), a resting order with no `attachedStop` refuses
-  `restingNeedsStop` ("add a stop loss to the order, or send it as a market
-  order"), flat as well as open, since a flat resting order's planned-stop
-  bracket could not be attached either; a market order still goes. A
+  `restingNeedsStop` ("This venue can't attach a stop loss to a resting
+  order of this type. Send it as a market order instead."), flat as well as
+  open, since a flat resting order's planned-stop bracket could not be
+  attached either; a market order still goes. Round 17 (NX): the message no
+  longer says to add a stop loss, since the host passes no `attachedStop` on
+  a resting order where it cannot attach one, so a stop can never clear it
+  (flat with no planned stop the refusal is `noStop`, which advises nothing). A
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
@@ -360,8 +364,8 @@ before editing:
   entries whose unread stop may close the trade before another fills, or
   that may fill after, named so cancelling them clears it ("cancel it";
   `beyondUnknownMessage`). With any other cause it carries none and keeps
-  the generic text. `restingNeedsStop` says to add a stop loss to the order
-  or send it as a market order.
+  the generic text. `restingNeedsStop` says only to send it as a market
+  order (round 17: adding a stop cannot clear it).
   A refused one-way flip sends nothing; its message says a reduce-only close
   goes through.
 - **Every admitted opening send reserves** (design §4.4): market, limit,

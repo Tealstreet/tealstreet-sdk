@@ -4444,7 +4444,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
 
       it('where the host cannot attach a stop to a resting order, only an at-once order rides; a resting one needs its own', () => {
         const message =
-          'Not sent. This market cannot attach a stop loss to a resting order, so it could fill after the position closes, with no stop loss of its own. Add a stop loss to the order, or send it as a market order.';
+          "Not sent. This venue can't attach a stop loss to a resting order of this type. Send it as a market order instead.";
         for (const capability of [false, undefined]) {
           // unreadable fails closed, as false does
           const book = { ...tpLong(), attachedStopOnResting: capability as boolean };
@@ -4476,7 +4476,19 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             ...enforcedRiskBook({ plannedStops: { long: 59_800 } }),
             attachedStopOnResting: capability as boolean,
           };
-          expect(decide(flat, limitBuy(59_900, 0.02))).toMatchObject({ reason: 'restingNeedsStop' });
+          // round 17 (NX): with only a planned stop no stop the trader adds can clear it either, so the message
+          // offers only the market order; with no planned stop it is `noStop`, whose text advises nothing
+          expect(enforceOpeningRisk(flat, limitBuy(59_900, 0.02), 'cap')).toMatchObject({
+            send: false,
+            decision: { reason: 'restingNeedsStop' },
+            message,
+          });
+          const unplanned = { ...enforcedRiskBook(), attachedStopOnResting: capability as boolean };
+          expect(enforceOpeningRisk(unplanned, limitBuy(59_900, 0.02), 'cap')).toMatchObject({
+            send: false,
+            decision: { reason: 'noStop' },
+            message: 'Not sent. The trade has no stop loss.',
+          });
           expect(enforceOpeningRisk(flat, marketBuy(60_000, 0.01), 'refuse')).toMatchObject({
             sends: [{ bracketStop: 59_800 }],
           });

@@ -1336,8 +1336,9 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   overRisked: 'The trade already risks more than the max loss.',
   exceedsMaxLoss: 'Not even one lot fits within the max loss.',
   beyondLastStop: 'This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+  // adding a stop cannot clear it: a host attaches none to a resting order where `attachedStopOnResting` is not true
   restingNeedsStop:
-    'This market cannot attach a stop loss to a resting order, so it could fill after the position closes, with no stop loss of its own. Add a stop loss to the order, or send it as a market order.',
+    "This venue can't attach a stop loss to a resting order of this type. Send it as a market order instead.",
   unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
