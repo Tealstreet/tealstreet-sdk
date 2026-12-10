@@ -2872,7 +2872,29 @@ export const decideStopEdit = (
   const after = walkAt(toPrice);
   // a stop the walk does not hold would read as adding no loss wherever it moves
   if (limitOnly && (!after.overrideStopPriced || after.unknown)) return { kind: 'allow' };
-  if (!after.overrideStopPriced) return refuse('stopNotFound', STOP_NOT_FOUND_TEXT);
+  if (!after.overrideStopPriced) {
+    // A stop-limit moved farther past its own limit would never fill there; the edit keeps the limit. Offer the
+    // farthest price on its side the gate admits (round 5: every refusal on a simple book names a passing price).
+    const limit = book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice;
+    if (!lowers && validPrice(limit) && (isLong ? limit > toPrice : limit < toPrice)) {
+      const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
+      const passes =
+        fitting !== null &&
+        farther &&
+        (isLong ? fitting < fromPrice : fitting > fromPrice) &&
+        decideStopEdit(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
+      if (passes && mode === 'snap') return { kind: 'snap', price: fitting };
+      if (passes) {
+        return {
+          kind: 'refuse',
+          reason: 'stopNotFound',
+          maxLossPrice: fitting,
+          message: `Stop not moved farther: past its limit at ${limit} it would never fill. The farthest stop within the max loss is ${fitting}.`,
+        };
+      }
+    }
+    return refuse('stopNotFound', STOP_NOT_FOUND_TEXT);
+  }
   if (after.unknown && sizeChange !== 'smaller') {
     const entries = after.unknownBracketEntries;
     return withEntries(refuse(after.unknown, refusalText(after.unknown, entries)), entries);
