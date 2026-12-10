@@ -960,6 +960,12 @@ fn native_non_json_error_pages_classify_by_status() {
         (504, "", Some(ErrorKind::VenueUnavailable)),
         (429, html, Some(ErrorKind::RateLimited)),
         (200, html, Some(ErrorKind::Internal)),
+        (503, "{}", Some(ErrorKind::VenueUnavailable)),
+        (
+            429,
+            r#"{"result":"error","error":"apiLimitExceeded"}"#,
+            Some(ErrorKind::RateLimited),
+        ),
     ] {
         let (mut e, _) = boot();
         let a = fetch(&mut e, NOW, 60_000);
@@ -969,11 +975,14 @@ fn native_non_json_error_pages_classify_by_status() {
         let error = terminal(&a).unwrap_err();
         assert_eq!(error.kind, kind, "{status}: {error:?}");
         no_next(&a);
-        if status != 200 {
+        if body == html && status != 200 {
             assert_eq!(
                 error.message,
                 format!("Kraken history failed: HTTP {status}")
             );
+        }
+        if body.contains("apiLimitExceeded") {
+            assert_eq!(error.venue_code.as_deref(), Some("apiLimitExceeded"));
         }
     }
 }

@@ -1394,7 +1394,6 @@ impl Kraken {
             && let Some(cause) = match failure.kind {
                 Some(ErrorKind::Network) => Some(ErrorCause::HistoryNetwork),
                 Some(ErrorKind::Timeout) => Some(ErrorCause::HistoryTimeout),
-                Some(ErrorKind::Internal) => Some(ErrorCause::HistoryDecode),
                 _ => None,
             }
         {

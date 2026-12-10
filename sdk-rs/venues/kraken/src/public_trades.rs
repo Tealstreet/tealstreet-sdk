@@ -245,18 +245,40 @@ impl Kraken {
             let _ = cx.finish_http_context(&child);
             return;
         }
-        let parsed = serde_json::from_str::<Envelope<'_>>(response.body);
-        // A non-JSON error page (proxy HTML, an empty 5xx) is classed by its status alone.
-        if parsed.is_err() && !(200..300).contains(&response.status) {
-            let message = format!("Kraken history failed: HTTP {}", response.status);
-            let error = response_failure(response.status, "", message);
+        // Every non-2xx reply is classed by status; a non-JSON page (proxy HTML, an empty 5xx) by status alone.
+        if !(200..300).contains(&response.status) {
+            let error = match serde_json::from_str::<Envelope<'_>>(response.body) {
+                Ok(envelope) => {
+                    let message = format!(
+                        "Kraken history failed: HTTP {} {} {} {} {}",
+                        response.status,
+                        envelope.result,
+                        envelope.status,
+                        envelope.error,
+                        envelope.reason
+                    );
+                    let code = if !envelope.error.is_empty() {
+                        &envelope.error
+                    } else if !envelope.reason.is_empty() {
+                        &envelope.reason
+                    } else {
+                        &envelope.status
+                    };
+                    response_failure(response.status, code, message)
+                }
+                Err(_) => response_failure(
+                    response.status,
+                    "",
+                    format!("Kraken history failed: HTTP {}", response.status),
+                ),
+            };
             self.public_trades_failed(cx, request, child, error);
             return;
         }
         let checked = (|| {
-            let envelope = parsed.map_err(|error| format!("invalid envelope: {error}"))?;
-            if !(200..300).contains(&response.status)
-                || !envelope.error.is_empty()
+            let envelope: Envelope<'_> = serde_json::from_str(response.body)
+                .map_err(|error| format!("invalid envelope: {error}"))?;
+            if !envelope.error.is_empty()
                 || !(envelope.result.is_empty() || envelope.result == "success")
                 || !(envelope.status.is_empty() || envelope.status == "success")
             {

@@ -1412,11 +1412,16 @@ impl Venue for Kraken {
         } else {
             error.to_owned()
         };
-        self.on_http_failed(
-            cx,
-            pending,
-            safe_cex_engine::VenueError::new(message).kind(safe_cex_engine::ErrorKind::Internal),
-        );
+        let history = match &pending {
+            Pending::Signing(inner, _) => matches!(**inner, Pending::History(_)),
+            pending => matches!(pending, Pending::History(_)),
+        };
+        let mut error =
+            safe_cex_engine::VenueError::new(message).kind(safe_cex_engine::ErrorKind::Internal);
+        if history {
+            error = error.cause_code(safe_cex_engine::ErrorCause::HistoryDecode);
+        }
+        self.on_http_failed(cx, pending, error);
     }
 
     fn on_http_preparation_failed(

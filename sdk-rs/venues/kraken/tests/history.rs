@@ -774,9 +774,7 @@ fn owned_first_actual_failures_are_typed_and_never_empty_success() {
             // History now retains transport/venue classification instead of projecting everything to Internal.
             let expected = match failure {
                 0 => safe_cex_engine::ErrorKind::Network,
-                1 if !matches!(q, Query::PublicTrades { .. }) => {
-                    safe_cex_engine::ErrorKind::VenueUnavailable
-                }
+                1 => safe_cex_engine::ErrorKind::VenueUnavailable,
                 _ => safe_cex_engine::ErrorKind::Internal,
             };
             assert!(
