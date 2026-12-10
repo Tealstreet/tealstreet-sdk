@@ -3210,6 +3210,20 @@ async fn a_slice_on_a_symbol_marked_option_after_start_is_refused_unsent() {
                 "{:?}",
                 owner.port.emits.borrow()
             );
+            // The refused final slice settles synchronously inside the wake's batch;
+            // that batch's running snapshot must not follow the settled empty state.
+            let emits = owner.port.emits.borrow();
+            let complete = emits
+                .iter()
+                .position(|(op, _)| op == "twap:complete")
+                .expect("the TWAP completes");
+            let last = emits
+                .iter()
+                .rev()
+                .find(|(op, _)| op == "twap:stateUpdate")
+                .unwrap();
+            assert_eq!(last.1, json!({}), "{:?}", &emits[complete..]);
+            drop(emits);
             owner.cx.scope.dispose();
         })
         .await;
