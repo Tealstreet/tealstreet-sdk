@@ -984,16 +984,17 @@ describe('reservations: every admitted opening send (§4.4)', () => {
     const restingHeld = reserveRestingEntries(NO_RESERVATIONS, book, ACCOUNT, SYMBOL, { at: 1, hedged: false });
     const fresh = reserveAmend(restingHeld, amend);
     expect(held(fresh)).toEqual([restingId('v1')]);
-    // the row may still rest at its old terms: it counts at those, and the amend's worst case beside it
+    // the row may still rest at its old terms: it counts at those, and the amend's worst case beside it, the terms the
+    // venue floor's world (the row's) does not hold (TEAL-504)
     const before = withReservations(book, fresh, ACCOUNT, SYMBOL);
     expect(before.orders).toBe(book.orders);
     expect(before.extraEntries).toEqual([
-      { side: OrderSide.Buy, price: 59_800, nativeSize: 0.05, marketFilled: false },
+      { side: OrderSide.Buy, price: 59_800, nativeSize: 0.05, marketFilled: false, alternateTerms: true },
     ]);
     // a row at the new terms covers only the amend while it is pending: the venue may still hold the old ones
     const shown = enforcedRiskBook({ orders: [{ ...resting, price: 59_800, remaining: 0.05 }] });
     expect(withReservations(shown, fresh, ACCOUNT, SYMBOL).extraEntries).toEqual([
-      { side: OrderSide.Buy, price: 59_500, nativeSize: 0.02, marketFilled: false },
+      { side: OrderSide.Buy, price: 59_500, nativeSize: 0.02, marketFilled: false, alternateTerms: true },
     ]);
     // once accepted, the row and the reservation count once
     const accepted = acknowledgeSend(fresh, 'a1', { readAfter: 2, accepted: true });
@@ -7280,7 +7281,10 @@ describe("Luke's review (TEAL-485)", () => {
       ...(restBracket ? { restBracket } : {}),
     };
   };
-  /** What the gate reads for it: one entry, or one per layer while an amend is unanswered. */
+  /**
+   * What the gate reads for it: one entry, or one per layer while an amend is unanswered, the newer marked as the
+   * other terms its order may hold (no row shows either).
+   */
   const reservedEntries = (r: Reservation504, side: OrderSide, isLong: boolean): EnforcedRiskWorkingEntry[] => {
     const known = [r.bracket, r.restBracket].filter((stop): stop is number => stop !== undefined);
     const farther =
@@ -7296,7 +7300,9 @@ describe("Luke's review (TEAL-485)", () => {
       ...extra,
     });
     const worstFill = r.worst === undefined ? {} : { worstFill: { price: r.worst, marketFilled: false } };
-    if (r.shape === 'pending') return [entry(r.rest as number, {}), entry(r.price, worstFill)];
+    if (r.shape === 'pending') {
+      return [entry(r.rest as number, {}), entry(r.price, { ...worstFill, alternateTerms: true })];
+    }
     return [entry(r.price, { ...worstFill, ...(r.rest === undefined ? {} : { latestRest: r.rest }) })];
   };
   type VenuePart = { entries: VenueEntry[]; lots: VenueLot[]; brackets: { price: number; size: number }[] };

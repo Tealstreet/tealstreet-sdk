@@ -174,10 +174,17 @@ before editing:
   above the venue (review A B2: long 0.1 @ 100, a whole stop at 96, a sized
   stop for 1 at 94.5 and a reserved stopless buy for 1 at 95 that may have
   filled unheard at 97, max loss 1: the floor read 3.05 against a venue of
-  1.55, and 96 → 94.8 took the venue to 2.87). The committed loss keeps that
-  pricing: there it is an upper bound (below). A property checks the floor
+  1.55, and 96 → 94.8 took the venue to 2.87). The committed loss instead
+  walks every set of terms (below). Two more choices keep the floor's world
+  real (TEAL-504): of an order whose amend is unanswered, which the gate reads
+  as one entry per set of terms, it walks only the terms its row shows (or the
+  first without a row; the rest carry `alternateTerms`), and an entry that has
+  carried more than one bracket (`knownStops`) may hold any of them, so it
+  takes the least over each (past `MAX_FLOOR_BRACKETS`, 16 choices, it prices
+  none: -Infinity). A property checks the floor
   against the venue over generated books with unheard fills, older terms,
-  stop-limits, ties, riders and review B's world. Where that world never
+  half fills, unanswered amends, stop-limits, ties, riders and review B's
+  world. Where that world never
   closes the trade the venue is surely
   unbounded before, and anything passes the venue's bound; the gate still
   holds a farther edit's stopped part to its stopped part before. Farther,
@@ -767,13 +774,13 @@ before editing:
   its row may hold lots the order filled unheard before the amend applied. So
   that remainder pays no better than the worst fill among the terms the order
   has rested at since reserved (`priorFill` keeps the worst once an amend
-  settles), buffered where that fill was a market one, but it is still walked
-  at its own terms, trigger included (round 12, review A B2): the order may
-  still rest there, and a trigger past the last stop stays `beyondLastStop`.
-  Later on the walk and at a worse price, it never prices less loss than any
-  of the terms it stands for: an upper bound for the committed loss, in no
-  single world. The venue floor instead walks each entry at its own terms
-  and fill (above). The walk entry carries it as `worstFill`. Heard
+  settles), buffered where that fill was a market one, and it is walked at
+  every set of terms it may stand at, held from the start included (below):
+  the order may still rest at its own, and a trigger past the last stop stays
+  `beyondLastStop`. A later place at a worse price can price less loss, so no
+  one place bounds the others (TEAL-504). The venue floor instead walks each
+  entry at its own terms and fill (above). The walk entry carries it as
+  `worstFill`. Heard
   fills count at their own price. A stale row's remaining can hold such lots
   too (round 11, review B's residual), so a row whose order has rested at
   worse terms than it shows (`priorFill`, or a layer) pays the worst of them
@@ -791,8 +798,45 @@ before editing:
   keeps where the walk reaches those older terms, so the settled terms are
   walked no earlier (the walk entry's `latestRest`). A later accepted amend
   clears both. Older terms that fill at once sit infinitely early on either
-  side (a buy's `+Infinity`, a sell's `-Infinity`) and move nothing (round 13,
-  review B N1: a sell's used to refuse `noPrice`).
+  side (a buy's `+Infinity`, a sell's `-Infinity`): held from the start, one
+  more place the count walks (TEAL-504, below), never `noPrice` (round 13,
+  review B N1: a sell's used to refuse it).
+- **Every entry counts at the worst of every set of terms it may stand at**
+  (TEAL-504, reviews A F1/F2 and B B1/B2 of TEAL-485 round 6). Two invariants,
+  each a property over generated books:
+  - **The committed loss is an upper bound** on the venue's worst loss over
+    every world the gate models (`walkTrade`'s `searchWorlds`). An entry's
+    places (`placeEntry`) are its own terms; older terms it may still rest at
+    (`latestRest`, and while it may, the level of its worst fill); and held
+    from the start, its bracket with it, where lots may have filled unheard
+    (`worstFill`) or older terms fill at once. Every place pays the worst fill
+    of them all. The per-order walk is walked with each entry at each place
+    and at every split of its size between two places where the walk's shape
+    changes (a sized stop left exactly flat, found from a split just either
+    side of each), and keeps the worst: between those splits the loss is
+    linear in the split. Review A F1: long 0.01 @ 100, a stop-limit for 0.5
+    at 99 limited at 50, a whole stop at 80 and a stopless buy for 1 at 85
+    that may have filled at 100.5 counted 21.13 against a venue of 35.80;
+    walked at 85 only, the held lots never met the stop-limit. A split can
+    lose more than either whole: with whole stops at 95 and 60 beside that
+    stop-limit and buy, held whole loses 28.1, resting whole 25.1, half held
+    37.8 (the stop at 95 fires on a flat trade). The base world, each entry
+    wholly at its latest place, gives the stop state and slices. Past
+    `MAX_TERM_WORLDS` (48) worlds, or `MAX_TIE_WORK` walks over the orders
+    they hold (ties too many to price count as a full group), it walks one
+    world holding each such entry in full at every place instead: more size
+    never prices less loss, so that bounds every split (fail closed). The
+    whole-position walk takes each place as a flatten point for the entry's
+    bracket (review A F2: an amend that landed fills at its own terms, before
+    the older ones, and its bracket may flatten the trade there), starts the
+    sized flatten from each place, with a part of the size as small as it may
+    fill there, and prices the entry at the worst exit over its places; where
+    it is stranded it reads the latest place.
+  - **The venue floor is a lower bound** (above): it prices one world the
+    venue may be in, each entry at one set of its terms (its own, or the one
+    its row shows while an amend is unanswered) with the least of its
+    brackets, so it never exceeds the worst. It may read below the venue; it
+    never takes the count's worst.
 - **Resting orders nobody reserved.** `reserveRestingEntries(state, book,
 account, symbol, { at, hedged })` reserves each working opening row no
   reservation holds (placed with the mode off, before a reload, or from
