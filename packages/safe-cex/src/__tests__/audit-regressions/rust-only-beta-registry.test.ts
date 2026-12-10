@@ -57,6 +57,8 @@ const expected = [
   'apexomni',
   'blofin',
   'cryptocom',
+  // Derive perps joined the beta roster (TEAL-229).
+  'derive',
   'asterdex',
   'mexc',
   'woo',
@@ -90,7 +92,7 @@ describe('Rust-only beta construction', () => {
     expect(getRegisteredExchangeNames()).toEqual(expected);
     // Robinhood now uses the same beta runtime as Lighter.
     // restored by #3502; #3317 dropped a live venue without a product decision.
-    expect(new Set(BETA_VENUES).size).toBe(44);
+    expect(new Set(BETA_VENUES).size).toBe(45);
     // restored by #3502; #3317 dropped a live venue without a product decision.
     expect(out).not.toContain('bitrue');
     expect(out).toContain('polymarket');
@@ -101,7 +103,7 @@ describe('Rust-only beta construction', () => {
       expect(await createExchange(name, { key: '', secret: '', publicDataOnly: true })).toBeInstanceOf(state.Rust);
     }
     // restored by #3502; #3317 dropped a live venue without a product decision.
-    expect(state.calls).toHaveLength(44);
+    expect(state.calls).toHaveLength(45);
     expect(state.calls.every(({ options }) => (options as { engine: string }).engine === 'rust')).toBe(true);
   });
   it('refuses OUT web/native loaders before loading a runtime', async () => {

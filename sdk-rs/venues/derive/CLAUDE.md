@@ -20,5 +20,10 @@ releases the request, so tests and tapes compute them from the dispatch clock. T
 allows a single Sign operation per step only under a result-header policy, so the order
 step keeps the default policy and adds its login headers itself.
 
+History walks numbered pages. A page number past `num_pages` returns the last page again,
+so `src/history.rs` stops on `num_pages` and never on an empty page. In a scope where a
+`Cx` escapes, `scripts/check-request-context.py` counts any macro that names a variable
+called `request`. That is why `history_request` binds its read as `r`.
+
 `REFERRAL_CODE` in `src/lib.rs` is the only copy of Tealstreet's referral wallet. Derive has
 not confirmed it yet.

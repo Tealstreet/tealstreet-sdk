@@ -106,6 +106,7 @@ pub enum Pending {
     },
     Account(crate::account::Request),
     Trade(crate::trading::Request),
+    History(Box<crate::history::Request>),
 }
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -552,6 +553,9 @@ impl Derive {
             }
             pending @ Pending::Account(_) => self.on_account_failed(cx, pending, error),
             Pending::Trade(request) => self.trade_response(cx, request, Err(error)),
+            Pending::History(request) => {
+                self.history_reject(cx, *request, safe_cex_engine::VenueError::new(error))
+            }
         }
     }
 }
@@ -639,6 +643,14 @@ impl Venue for Derive {
     }
     fn managed_sockets() -> bool {
         true
+    }
+    /// `get_order_history` has no order id or status filter, so the engine refuses both
+    /// rather than ignore them.
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            reject_order_history_filters: true,
+            ..safe_cex_engine::Capabilities::BASE
+        }
     }
     fn socket_capabilities() -> safe_cex_engine::socket_lifecycle::SocketCapabilities {
         safe_cex_engine::socket_lifecycle::SocketCapabilities { handoff: false }
@@ -963,6 +975,7 @@ impl Venue for Derive {
                     Err(_) => *invalid = true,
                 }
             }
+            Pending::History(request) => self.history_item(cx, request, item),
             _ => {}
         }
     }
@@ -976,6 +989,10 @@ impl Venue for Derive {
                 self.trade_response(cx, request, Ok(response));
                 return;
             }
+            Pending::History(request) => {
+                self.history_response(cx, *request, response);
+                return;
+            }
             pending => pending,
         };
         if !(200..300).contains(&response.status) {
@@ -983,7 +1000,9 @@ impl Venue for Derive {
             return;
         }
         match pending {
-            Pending::Account(_) | Pending::Trade(_) => unreachable!("routed above"),
+            Pending::Account(_) | Pending::Trade(_) | Pending::History(_) => {
+                unreachable!("routed above")
+            }
             Pending::Markets {
                 context,
                 page,
@@ -1160,6 +1179,24 @@ impl Venue for Derive {
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         self.failed(cx, pending, error);
     }
+    fn on_stream_error(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        response: Response<'_>,
+    ) {
+        match pending {
+            Pending::History(request) => self.history_stream_error(cx, *request, response),
+            pending => self.failed(
+                cx,
+                pending,
+                &format!(
+                    "response did not contain the expected list: {}",
+                    response.body
+                ),
+            ),
+        }
+    }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.account_timer(cx, timer) {
             return;
@@ -1268,6 +1305,7 @@ impl Venue for Derive {
                 }
                 self.candle_request(cx, symbol, interval, (from, to), Some(root), None);
             }
+            Command::Query { command, query } => self.query(cx, command, query),
             other @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithSymbols { .. }

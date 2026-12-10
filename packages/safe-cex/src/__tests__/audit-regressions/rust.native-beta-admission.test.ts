@@ -24,6 +24,6 @@ it('native admission matches the full SDK roster for every supported name', () =
     }
   }
   // restored by #3502; #3317 dropped a live venue without a product decision.
-  // derive: refused until its beta admission (TEAL-229).
-  expect(refused.sort()).toEqual(['derive', 'orderly', 'polymarket', 'txflow', 'weex']);
+  // derive left this list when it joined the beta roster (TEAL-229).
+  expect(refused.sort()).toEqual(['orderly', 'polymarket', 'txflow', 'weex']);
 });
