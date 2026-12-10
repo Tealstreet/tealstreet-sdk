@@ -539,6 +539,8 @@ export interface EngineBridgeConstruction {
   apiKeyIndexRequired: boolean;
   isolatedBookSubscriptions: boolean;
   dispatchSigning:boolean;
+  /** `key` is a public address the engine reads, kept under dispatch signing; absent is false. */
+  publicKey?: boolean;
   /** Declared read-key policy; absent installs the read key as before. */
   readCredentials?: 'validateOnly' | 'publicRead';
   helpers?: EngineHelperCapabilities;

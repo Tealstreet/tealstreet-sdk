@@ -140,6 +140,8 @@ fn queued_time_preserves_the_read_budget_but_cannot_extend_the_caller_deadline()
                 _ => None,
             })
             .expect("queued amend starts sizing");
+        // A fresh quote keeps quote headroom from masking the deadline assertion.
+        amend_quote(&mut e, socket, NOW + 5500. + read_wait);
         // Deliver the response before the due timer to check the absolute bound too.
         e.handle(
             NOW + 5500. + read_wait,

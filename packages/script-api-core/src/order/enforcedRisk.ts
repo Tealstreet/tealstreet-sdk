@@ -1336,9 +1336,9 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   overRisked: 'The trade already risks more than the max loss.',
   exceedsMaxLoss: 'Not even one lot fits within the max loss.',
   beyondLastStop: 'This order or a resting entry would fill past the last stop loss, with no stop to close it.',
-  // adding a stop cannot clear it: a host attaches none to a resting order where `attachedStopOnResting` is not true
-  restingNeedsStop:
-    "This venue can't attach a stop loss to a resting order of this type. Send it as a market order instead.",
+  // adding a stop to it cannot clear it: a host attaches none to a resting order where `attachedStopOnResting` is
+  // not true. `restingNeedsStopAdvice` adds only what the gate admits instead (TEAL-482)
+  restingNeedsStop: "This venue can't attach a stop loss to a resting order of this type.",
   unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
@@ -1397,14 +1397,75 @@ const refusalText = (
 
 type ClosingDenied = 'taken' | 'resting' | 'noReduceOnly';
 
+/** Sizes summed from a position and a lot multiple, without float noise in the text. */
+const sizeText = (size: number) => `${Number(size.toPrecision(12))}`;
+
+/** A whole-position stop at the farthest stop the side already prices at, on the loss side of the market. */
+const coveringWholeStop = (book: EnforcedRiskBook, side: PositionSide): Order | undefined => {
+  const position = sidePosition(book, side);
+  if (book.policy.kind !== 'enforced' || position === null) return undefined;
+  const price = modelTrade(book, side, book.policy, position).ridingBracket;
+  const reference = book.referencePrice as number;
+  if (!validPrice(price) || (side === PositionSide.Long ? price >= reference : price <= reference)) return undefined;
+  return {
+    id: 'enforced-risk:covering-stop',
+    status: OrderStatus.Open,
+    symbol: book.ctx.market.symbol,
+    type: OrderType.StopLoss,
+    side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+    price,
+    amount: 0,
+    filled: 0,
+    remaining: 0,
+    reduceOnly: true,
+    lastUpdate: 0,
+  };
+};
+
+/**
+ * What a `restingNeedsStop` refusal offers instead, each checked against the same gate on the same book (TEAL-482):
+ * the same size as a market order at the reference price, or the part of it that fits; beside sized stops, where new
+ * size at the market rides no stop, a whole-position stop at the farthest stop already priced (a reduce-only stop is
+ * never gated); otherwise the market order's own refusal.
+ */
+const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): string => {
+  const size = sumSizes(candidate.legs);
+  const atMarket = (on: EnforcedRiskBook) =>
+    decideWithBracket(on, {
+      ...candidate,
+      legs: [{ price: book.referencePrice as number, nativeSize: size, marketFilled: true }],
+    }).decision;
+  /** Of an admitted decision: undefined when all of it fits, else the part that does. */
+  const fitting = (decision: Exclude<EnforcedRiskDecision, { kind: 'refuse' }>) =>
+    decision.kind === 'cap' ? sizeText(decision.reducingSize + decision.availableSize) : undefined;
+  const market = atMarket(book);
+  if (market.kind !== 'refuse') {
+    const fits = fitting(market);
+    return fits === undefined
+      ? 'Send it as a market order instead.'
+      : `Only ${fits} fits within the max loss as a market order. Send a market order of ${fits} instead.`;
+  }
+  const stop = market.reason === 'needsAttachedStop' ? coveringWholeStop(book, sideOfOrder(candidate.side)) : undefined;
+  const covered = stop && atMarket({ ...book, orders: [...book.orders, stop] });
+  if (stop && covered && covered.kind !== 'refuse') {
+    const fits = fitting(covered);
+    const send = fits === undefined ? 'it as a market order' : `a market order of ${fits}`;
+    return `A market order needs a stop loss for the whole position: add one at ${stop.price}, then send ${send}.`;
+  }
+  return `A market order would not be sent either. ${refusalText(market.reason, market.unknownBracketEntries)}`;
+};
+
 const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
   closingDenied: ClosingDenied | undefined,
+  restingAdvice?: string,
 ) => {
   const why =
     decision.kind === 'cap'
       ? `Only ${decision.availableSize} fits within the max loss.`
-      : refusalText(decision.reason, decision.unknownBracketEntries);
+      : decision.reason === 'restingNeedsStop' && restingAdvice
+        ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
+        : refusalText(decision.reason, decision.unknownBracketEntries);
   // refuse mode sends no part of a flip; the close on its own is never refused (R3)
   if (decision.reducingSize > 0) {
     return `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`;
@@ -1519,7 +1580,13 @@ export const enforceOpeningRisk = (
   const refused = () => ({
     send: false as const,
     decision,
-    message: openingRefusalMessage(decision, closingDeniedOf(book, candidate, decision.reducingSize)),
+    message: openingRefusalMessage(
+      decision,
+      closingDeniedOf(book, candidate, decision.reducingSize),
+      decision.kind === 'refuse' && decision.reason === 'restingNeedsStop'
+        ? restingNeedsStopAdvice(book, candidate)
+        : undefined,
+    ),
   });
   if (mode === 'refuse') return refused();
   const opening = decision.kind === 'cap' ? decision.availableSize : 0;

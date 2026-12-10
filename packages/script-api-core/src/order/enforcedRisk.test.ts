@@ -562,6 +562,158 @@ const seededRandom = (seed: number) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
 };
 
+describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
+  const NO_ATTACH = "Not sent. This venue can't attach a stop loss to a resting order of this type.";
+  const unattached = (book: EnforcedRiskBook): EnforcedRiskBook => ({ ...book, attachedStopOnResting: false });
+  const ladderLong = () =>
+    unattached(
+      enforcedRiskBook({
+        positions: [openPosition(LONG, 0.05, 60_000)],
+        orders: [stopOrder(LONG, 59_500, 0.03), stopOrder(LONG, 59_300, 0.03)],
+      }),
+    );
+  const withWholeStop = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => ({
+    ...book,
+    orders: [...book.orders, stopOrder(side, price)],
+  });
+
+  it('offers the market order when the same size at the market is admitted', () => {
+    const book = unattached(workedExamples.linearAddMore());
+    expect(enforceOpeningRisk(book, limitBuy(59_900, 0.005), 'refuse')).toMatchObject({
+      send: false,
+      decision: { reason: 'restingNeedsStop' },
+      message: `${NO_ATTACH} Send it as a market order instead.`,
+    });
+    expect(decide(book, marketBuy(60_000, 0.005)).kind).toBe('fits');
+  });
+
+  it('names the size that fits when only part of it fits at the market', () => {
+    const book = unattached(workedExamples.linearAddMore());
+    for (const mode of ['cap', 'refuse'] as const) {
+      expect(enforceOpeningRisk(book, limitBuy(59_900, 0.01), mode)).toMatchObject({
+        send: false,
+        decision: { kind: 'refuse', reason: 'restingNeedsStop' },
+        message: `${NO_ATTACH} Only 0.005 fits within the max loss as a market order. Send a market order of 0.005 instead.`,
+      });
+    }
+    expect(decide(book, marketBuy(60_000, 0.005)).kind).toBe('fits');
+    expect(decide(book, marketBuy(60_000, 0.006)).kind).toBe('cap');
+    // short: the same, mirrored
+    const short = unattached(
+      enforcedRiskBook({
+        positions: [openPosition(SHORT, 0.089, 60_000)],
+        orders: [stopOrder(SHORT, 61_000, 0, { id: 'stop' })],
+      }),
+    );
+    expect(enforceOpeningRisk(short, { ...limitBuy(60_100, 0.01), side: OrderSide.Sell }, 'refuse')).toMatchObject({
+      decision: { reason: 'restingNeedsStop' },
+      message: `${NO_ATTACH} Only 0.004 fits within the max loss as a market order. Send a market order of 0.004 instead.`,
+    });
+    expect(decide(short, marketSell(60_000, 0.004)).kind).toBe('fits');
+  });
+
+  it('says why when not even one lot fits at the market', () => {
+    const book = unattached(workedExamples.linearAddMore(58_940));
+    expect(enforceOpeningRisk(book, limitBuy(59_900, 0.01), 'cap')).toMatchObject({
+      send: false,
+      decision: { reason: 'restingNeedsStop' },
+      message: `${NO_ATTACH} A market order would not be sent either. Not even one lot fits within the max loss.`,
+    });
+    expect(decide(book, marketBuy(60_000, 0.01))).toMatchObject({ reason: 'exceedsMaxLoss' });
+  });
+
+  it('beside sized stops, names the whole-position stop that lets the market order go', () => {
+    const book = ladderLong();
+    // at the market, new size rides no stop: every stop is sized
+    expect(decide(book, marketBuy(60_000, 0.02))).toMatchObject({ reason: 'needsAttachedStop' });
+    expect(enforceOpeningRisk(book, limitBuy(59_900, 0.02), 'refuse')).toMatchObject({
+      decision: { reason: 'restingNeedsStop' },
+      message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send it as a market order.`,
+    });
+    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.02)).kind).toBe('fits');
+    expect(enforceOpeningRisk(book, limitBuy(59_900, 0.1), 'refuse')).toMatchObject({
+      message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send a market order of 0.083.`,
+    });
+    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.083)).kind).toBe('fits');
+    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.084)).kind).toBe('cap');
+  });
+
+  it('never offers an order the gate would refuse (property, long and short)', () => {
+    const seen: Record<string, number> = {};
+    for (let run = 0; run < 4_000; run++) {
+      const random = seededRandom(run + 4_820_001);
+      const side = random() < 0.5 ? LONG : SHORT;
+      // prices are a long's; a short mirrors them about the 60,000 market
+      const at = (price: number) => (side === LONG ? price : 120_000 - price);
+      const open = random() < 0.6;
+      const stop = 58_930 + Math.round(random() * 970);
+      const orders = [];
+      if (open && random() < 0.35) {
+        orders.push(stopOrder(side, at(stop), 0.03), stopOrder(side, at(stop - 200), 0.03));
+      } else if (open) {
+        orders.push(stopOrder(side, at(stop)));
+      }
+      if (random() < 0.3) orders.push(limitEntry(side, at(59_000 + Math.round(random() * 1_000)), 0.01));
+      const book = unattached(
+        enforcedRiskBook({
+          positions: open ? [openPosition(side, 0.01 + Math.round(random() * 80) / 1_000, 60_000)] : [],
+          orders,
+          ...(open ? {} : { plannedStops: { [side]: at(stop) } }),
+          farthestBrackets: { [side]: at(stop - 200) },
+        }),
+      );
+      const orderSide = side === LONG ? OrderSide.Buy : OrderSide.Sell;
+      const size = 0.001 + Math.round(random() * 120) / 1_000;
+      const resting = {
+        side: orderSide,
+        legs: [{ price: at(59_100 + Math.round(random() * 890)), nativeSize: size, marketFilled: false }],
+      };
+      const outcome = enforceOpeningRisk(book, resting, random() < 0.5 ? 'cap' : 'refuse');
+      if (outcome.send || outcome.decision.kind !== 'refuse' || outcome.decision.reason !== 'restingNeedsStop')
+        continue;
+      const market = (nativeSize: number) => ({
+        side: orderSide,
+        legs: [{ price: 60_000, nativeSize, marketFilled: true }],
+      });
+      const admitted = (b: EnforcedRiskBook, nativeSize: number) =>
+        ['fits', 'allow'].includes(decide(b, market(nativeSize)).kind);
+      const fail = (why: string) => new Error(`run ${run}: ${why}: ${outcome.message}`);
+      const advice = outcome.message.slice(NO_ATTACH.length + 1);
+      let match: RegExpMatchArray | null;
+      if (advice === 'Send it as a market order instead.') {
+        if (!admitted(book, size)) throw fail('the same-size market order is not admitted');
+        seen.market = (seen.market ?? 0) + 1;
+      } else if (
+        (match = advice.match(
+          /^Only (\S+) fits within the max loss as a market order\. Send a market order of \1 instead\.$/,
+        ))
+      ) {
+        const fitting = Number(match[1]);
+        if (!(fitting < size) || !admitted(book, fitting)) throw fail('the named size is not admitted');
+        if (admitted(book, fitting + 0.001)) throw fail('a lot more is admitted too');
+        seen.smaller = (seen.smaller ?? 0) + 1;
+      } else if (
+        (match = advice.match(
+          /^A market order needs a stop loss for the whole position: add one at (\S+), then send (it as a market order|a market order of (\S+))\.$/,
+        ))
+      ) {
+        const covered = withWholeStop(book, side, Number(match[1]));
+        const nativeSize = match[3] === undefined ? size : Number(match[3]);
+        if (!admitted(covered, nativeSize)) throw fail('the market order beside the named stop is not admitted');
+        if (decide(book, market(size)).kind !== 'refuse') throw fail('a stop was named where none is needed');
+        seen.wholeStop = (seen.wholeStop ?? 0) + 1;
+      } else if (advice.startsWith('A market order would not be sent either. ')) {
+        if (decide(book, market(size)).kind !== 'refuse') throw fail('the market order is admitted');
+        seen.refused = (seen.refused ?? 0) + 1;
+      } else {
+        throw fail('unrecognised advice');
+      }
+    }
+    // every branch is reached, so the property has teeth on each
+    expect(Object.keys(seen).sort()).toEqual(['market', 'refused', 'smaller', 'wholeStop']);
+  });
+});
+
 describe('reservations: every admitted opening send (§4.4)', () => {
   const ACCOUNT = 'main';
   const SYMBOL = 'BTCUSDT';

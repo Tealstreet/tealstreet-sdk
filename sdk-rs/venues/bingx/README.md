@@ -349,7 +349,12 @@ unknown lineage remains conservative for any later cancellation.
 An order seen only on the stream has no REST absence proof. Incomplete, malformed
 or financially invalid updates (including a zero-price LIMIT, but not MARKET)
 still fence price edits until a fresh open-orders
-read; positive native protection stays sticky. The unsent refusal asks for an
+read; positive native protection stays sticky. A complete stream row that newly fences an open order
+reads open orders at once (or right after a read already in flight) instead of
+waiting for the host-scaled poll, so a replacement or new stop is movable again
+within one read (TEALSTREET-NEXT-F51). It runs once per newly fenced order: a row
+that REST cannot prove either stays fenced without another read, and sparse,
+zero-quantity or malformed evidence waits for the poll or its own re-read. The unsent refusal asks for an
 open-orders refresh and retry, and is an SDK order warning. If protection becomes
 uncertain after a destructive request was sent, its partial-outcome message and
 severity remain unchanged, including the accepted replacement ID.
@@ -478,6 +483,10 @@ response; no claim is made that one schema change explains all historical alerts
 Inspection streams a closed set of fields and types instead of constructing a JSON
 tree. Optional diagnostic storage keeps the engine's original two-byte footprint;
 ordinary errors and socket-auth queues retain their existing allocation budgets.
+An income page whose successful envelope carries `"data": null` is an empty page
+(TEALSTREET-NEXT-F5N: BingX's answer for an income window with no rows). Only an
+explicit `null` on income qualifies; a missing or non-array `data`, and any
+orders page, still fail as `dataShape`.
 
 REST order history accepts documented `PARTIALLYFILLED` as open and `FAILED` as
 canceled alongside the existing status spellings. Other unknown states still

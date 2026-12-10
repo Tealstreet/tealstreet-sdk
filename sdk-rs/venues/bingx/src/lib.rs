@@ -240,14 +240,18 @@ impl Bingx {
         }
     }
 
-    fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+    fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
         for (id, attached) in self.account.drain_protection_evidence() {
             self.trading.observe_protection_evidence(id, attached);
         }
+        // Only a complete row REST can answer earns a read: sparse or zero-quantity
+        // evidence stays fenced for the poll, and malformed events already re-read.
+        let mut unproven = false;
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
-            self.trading
+            unproven |= self
+                .trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
@@ -255,6 +259,12 @@ impl Bingx {
             self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
+        if unproven
+            && !cx.frame_fed()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.read_attachment_proof(cx, credentials);
+        }
     }
 
     /// Market-indexed side tables follow their symbols across a catalogue refresh.

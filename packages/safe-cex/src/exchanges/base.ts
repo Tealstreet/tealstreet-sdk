@@ -320,6 +320,14 @@ export const CAPABILITY_METHODS = {
 /** What this venue can answer. The only supported way to ask; never inspect the methods. */
 export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> & Partial<EngineCapabilities>;
 
+/**
+ * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
+ * position (TEAL-486). Unknown is false: no record yet, an older engine, or an unverified venue.
+ * It describes derivative markets; for spot symbols on `hyperliquid` read each order's `reduceOnly`.
+ */
+export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.enforcesReduceOnly === true;
+
 export type OrderBookFrameRejection = { stream: 'orderBook'; symbol: string; error: unknown };
 export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: string; error: unknown };
 

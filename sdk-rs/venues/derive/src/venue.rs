@@ -644,6 +644,14 @@ impl Venue for Derive {
     fn managed_sockets() -> bool {
         true
     }
+    /// `get_order_history` has no order id or status filter, so the engine refuses both
+    /// rather than ignore them.
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            reject_order_history_filters: true,
+            ..safe_cex_engine::Capabilities::BASE
+        }
+    }
     fn socket_capabilities() -> safe_cex_engine::socket_lifecycle::SocketCapabilities {
         safe_cex_engine::socket_lifecycle::SocketCapabilities { handoff: false }
     }

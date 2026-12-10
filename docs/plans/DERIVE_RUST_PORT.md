@@ -242,14 +242,20 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   caller's `to` or the command time, and every later page sends the same value, so rows
   that land during the walk cannot shift a page.
 - **Stop at `num_pages`.** The venue answers a page past `num_pages` with the last page,
-  so a walk that relied on an empty page would loop. A page of only repeated identities
-  stalls the walk as incomplete.
+  so a walk that relied on an empty page would loop. When another page is still needed, a
+  nonempty page of only repeated identities stalls the walk as incomplete; a repeated final
+  page completes it, and an empty page before the last continues it.
 - **Order history has no instrument filter.** The symbol is applied locally. It holds only
   terminal orders; live trigger orders come from `get_trigger_orders`.
+  Derive sets `rejectOrderHistoryFilters`: the venue has no order id or status filter,
+  so a read asking for either is refused rather than answered unfiltered.
 - **Income.** Each trade gives `REALIZED_PNL` (`realized_pnl_excl_fees`) and `COMMISSION`,
   or `REBATE` when the fee is negative, with ids `<trade_id>:pnl` and `<trade_id>:fee`.
-  Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`. The
-  funding event's `pnl` is the periodic perp settlement. It is not income: it would double
+  Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`, only
+  once their `batch_status` is `Settled`: a batch still in progress or failed at any stage
+  has not reached the account. A funding page names no subaccount; each event does, and one
+  naming another subaccount fails the read. The funding event's `pnl` is the periodic perp
+  settlement. It is not income: it would double
   count the trades' realized PnL. An `incomeType` filter skips any stage it excludes.
 - **Limits.** A window with `from` and no `limit` walks to its start. Otherwise the default
   is 1000 rows. Rows are sorted newest first and truncated.
@@ -262,7 +268,8 @@ Derive joins the Rust beta roster (`BETA_VENUES`, `beta-venues.mjs`), and its
 WASM family joins the generated beta loader. The construction rule sets
 `betaAdmitted: true`. Only local session-key accounts are admitted: remote and
 payload signing stay disabled until hosted signing (PR 8), so beta admission
-refuses an account configured with a signing callback. Production availability
+refuses an account that is not `publicDataOnly` and is configured with a signing callback.
+A `publicDataOnly` account is admitted even with a callback, which it never uses. Production availability
 remains a separate gate, in NX's exchange metadata.
 
 ## Hosted signing (PR 8)

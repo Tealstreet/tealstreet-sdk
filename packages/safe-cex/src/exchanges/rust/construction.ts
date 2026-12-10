@@ -74,6 +74,7 @@ export const deriveBridgeConstruction = (name: ExchangeName, options: ExchangeOp
     isolatedBookSubscriptions: policy?.isolatedBookSubscriptions === true,
     dispatchSigning:policy?.dispatchSigning===true,
     // Omitted when undeclared, matching the native record byte for byte.
+    ...(policy?.publicKey === true ? { publicKey: true } : {}),
     ...(policy?.readCredentials === undefined ? {} : { readCredentials: policy.readCredentials }),
     ...(policy?.helpers === undefined ? {} : { helpers: { ...policy.helpers } }),
   };
