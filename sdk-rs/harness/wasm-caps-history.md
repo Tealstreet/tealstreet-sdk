@@ -27,8 +27,17 @@ server enable, so every family cap is unchanged and blofin builds the master clo
 The combined module ships both option families and so carries that code. Building the algo
 crates at opt-level "z" in the combined profile would remove ~367 KB but is a speed-policy
 change and is not part of this raise. Both independent order-path CLEARs must cover it.
-On master's merged base of 19494912 B (the Derive raise below) the same +16384 B gives
-19511296 B; CI's measurement on the merge replaces it if it differs.
+On master's merged base of 19494912 B (the Derive raise below) the same +16384 B gave
+19511296 B, which CI's measurement on the merge replaces:
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19509703 | 19511296 | 19520512 | **19520512** (+9216) | 10809 |
+
+Measured by [Rust SDK run 48477875239](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48477875239)
+(job 148918667165) on the PR test merge of `f7782425692cfe1a2723424144ca9d10f9624377` into
+master `bac044c316e7ba7cbdfb247c861342041340e36f`; the merged PR adds 26096 B over that
+master's 19483607 B.
 
 ## 2026-12-09 — Derive private account read
 
