@@ -2227,7 +2227,12 @@ fn answer_admitted_entry_modify(answer: &str) -> (Engine<Hyperliquid>, Vec<Actio
             _ => None,
         })
         .expect("kept-children modify");
-    reply(&mut e, &request, 200, &statuses(json!([{ "error": answer }])));
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": answer }])),
+    );
     let actions = prepared_now(&mut e);
     (e, actions)
 }
@@ -2238,6 +2243,7 @@ fn an_admitted_entry_modify_refused_after_its_cancel_names_the_cancel_and_the_re
         "Error placing new order during modify: Order must have minimum value of $10. asset=0",
     );
     let error = failed(&actions).unwrap_or_else(|| panic!("{actions:?}"));
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert!(
         error
             .message
@@ -2287,7 +2293,9 @@ fn an_admitted_entry_modify_refused_before_its_cancel_leaves_the_entry_unchanged
         "{error:?}"
     );
     assert!(
-        error.message.contains("Price must be divisible by tick size"),
+        error
+            .message
+            .contains("Price must be divisible by tick size"),
         "{error:?}"
     );
     assert!(!error.message.contains("cancelled"), "{error:?}");

@@ -146,8 +146,9 @@ warning with the way forward in the text (DZG, F1W), ahead of the generic post-o
 and quote refusals. A fill or size change seen after the sizing read withdraws the
 admission at the final release claim with the same warning. Linkage first seen after the
 sizing read still vetoes the write, and an admitted modify whose reply is lost or
-unproven keeps the unconfirmed-protection outcome; a definite refusal keeps its native
-reason.
+unproven keeps the unconfirmed-protection outcome. A definite refusal keeps its native
+reason: after HL's cancel it also says the original was cancelled and its replacement
+declined; before the cancel it says the order was not changed.
 
 ## Native limit amends
 

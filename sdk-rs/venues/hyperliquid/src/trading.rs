@@ -2051,13 +2051,21 @@ impl Hyperliquid {
                     .as_ref()
                     .is_some_and(|id| self.account.native_linked_orders.contains(id))
             {
+                // A definite refusal after the cancel keeps its reason and its "declined" note.
+                let refused = job.ids.is_empty()
+                    && result.as_ref().is_err_and(|error| {
+                        error.outcome == Some(Outcome::Rejected)
+                            && error.kind != Some(ErrorKind::RateLimited)
+                    });
                 let message = if job.ids.is_empty() {
-                    if job.journal.row_outcomes().last().is_some_and(|row| {
-                        matches!(
-                            row.result,
-                            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
-                        )
-                    }) {
+                    if refused
+                        || job.journal.row_outcomes().last().is_some_and(|row| {
+                            matches!(
+                                row.result,
+                                safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+                            )
+                        })
+                    {
                         format!(
                             "{} Attached protection could not be confirmed. Check open orders and TP/SL.",
                             result
@@ -2079,7 +2087,9 @@ impl Hyperliquid {
                         .into()
                 };
                 let mut error = result.err().unwrap_or_else(|| unproven(&message));
-                error.outcome = Some(Outcome::Unknown);
+                if !refused {
+                    error.outcome = Some(Outcome::Unknown);
+                }
                 error.protection = None;
                 error.presents = true;
                 error.message = message;
