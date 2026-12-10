@@ -361,14 +361,34 @@ pub struct DerivativeProduct {
     pub premium_asset: Option<String>,
     pub style: Option<String>,
     pub settlement: Option<String>,
+    /// Options only: the venue-scoped chain this instrument belongs to (every expiry
+    /// and strike sharing underlying, index and settlement), never the EIP-712 chain.
+    pub chain: Option<String>,
+    /// Options only: the price index the option settles against.
+    pub index: Option<String>,
+    /// Published after settlement; absent before.
+    pub settlement_price: Option<f64>,
 }
 
+/// The scale a venue's greeks are in (TS `GreekConvention`). A venue
+/// claims one only from a measurement or its own documents; nothing sums across them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GreekConvention {
+    BsQuote,
+    PaPremium,
+    Unmeasured,
+}
+
+/// Greeks as the venue publishes them; `None` is unpublished, never zero.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OptionGreeks {
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
+    pub delta: Option<f64>,
+    pub gamma: Option<f64>,
+    pub vega: Option<f64>,
+    pub theta: Option<f64>,
+    pub rho: Option<f64>,
+    pub convention: GreekConvention,
     pub units: String,
 }
 
@@ -383,6 +403,8 @@ pub struct PositionGreeks {
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainQuery {
     pub underlying: String,
+    /// Required when the underlying has more than one chain.
+    pub chain: Option<String>,
     pub expiry: Option<f64>,
     #[serde(default, deserialize_with = "replayed_enum::optional")]
     pub right: Option<OptionRight>,

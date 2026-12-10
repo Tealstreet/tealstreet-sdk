@@ -24,6 +24,9 @@ const option: Market = {
     settlement: 'cash',
     premiumAsset: 'USDT',
     settleAsset: 'USDT',
+    chain: 'BTCUSDT',
+    index: 'BTCUSDT',
+    settlementPrice: null,
   },
 };
 

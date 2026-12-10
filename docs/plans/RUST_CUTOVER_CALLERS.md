@@ -5945,7 +5945,7 @@ Request bodies are unchanged.
 | Refusals before any request | Typed `NotSent`: `invalidInput` for "Options are not enabled" and an invalid chain query; `authInvalid` for Greeks without an API key (was untyped text) | Branch on `kind`; text unchanged. |
 | A native refusal of the option read | The classified kind and `venueCode`, with the message prefixed `Bybit options:` | Branch on `kind`. |
 | Greeks after a signature/timestamp refusal | Re-read once, re-signed, only on a native `10002`/`10004`; a text-only match never re-reads | None. |
-| `fetchOptionExpiries` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
+| `fetchOptionChains` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
 | Option ticker seeds at startup | Managed discovery reads with the same retry, pause and degradation rules | None. |
 
 ## Exact background read delivery

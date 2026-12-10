@@ -6,7 +6,7 @@ import type { FrameCandle } from './candleFrames';
 
 import { dequal } from 'dequal';
 
-import { LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { LOADED_FLAG, NativeSectionState, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import { initialStoreData } from '../generated/StoreData';
 import { readBalanceFrame } from './balanceFrames';
 import { BookFrames } from './bookFrames';
@@ -210,6 +210,8 @@ export class FrameStore {
   private appliedSections = 0;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
+  /** What revision-2 native-section patches apply to (TEAL-406); every snapshot resets it. */
+  private readonly nativeSections = new NativeSectionState();
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
   private ordersRead: OrdersRead | undefined;
   /** (frame stamp - arrival) per frame: transit only delays, so the largest is closest. */
@@ -429,6 +431,7 @@ export class FrameStore {
 
   reset(): void {
     this.ordersRead = undefined;
+    this.nativeSections.reset();
     this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
     this.needsSnapshot = false;
@@ -502,6 +505,7 @@ export class FrameStore {
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
     if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    if (snapshot) this.nativeSections.reset();
     const clockSample = frame.time - Date.now();
     if (frame.time > 0 && Number.isFinite(clockSample)) {
       this.sourceClockSamples[this.sourceClockNext] = clockSample;
@@ -605,13 +609,13 @@ export class FrameStore {
     }, LOADED_FLAG.TICKERS);
 
     attempt(() => {
+      // Read even when markets failed: a skipped patch would break the section's chain.
+      const ownership = frame.managedOrders?.(this.nativeSections);
+      if (ownership !== undefined) this.managedOrders = ownership;
       if (marketsFailed) return;
-      const ownership = frame.managedOrders?.();
       const rows = readOrderFrame(frame, this.data, update.markets);
       if (rows || ownership !== undefined) {
-        const owners = ownership ?? this.managedOrders;
-        update.orders = readManagedOrderFrame(rows ?? this.orders, owners);
-        if (ownership !== undefined) this.managedOrders = ownership;
+        update.orders = readManagedOrderFrame(rows ?? this.orders, this.managedOrders);
         if (rows) {
           accepted |= LOADED_FLAG.ORDERS;
           ordersRead = frame.ordersRead?.();
@@ -652,7 +656,7 @@ export class FrameStore {
     }, LOADED_FLAG.BALANCE);
 
     attempt(() => {
-      const info = frame.balanceInfo?.();
+      const info = frame.balanceInfo?.(this.nativeSections);
       if (info !== undefined) update.balance = { ...(update.balance ?? this.balance), info };
     });
 
@@ -695,6 +699,7 @@ export class FrameStore {
 
     readNativeDerivedSections(
       frame,
+      this.nativeSections,
       (key, value) => {
         update[key] = value;
       },

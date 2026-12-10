@@ -744,6 +744,36 @@ fn enforced_close<V: Venue>(venue: &V, store: &Store, command: &Command) -> bool
             && venue.enforces_reduce_only(store, &order.symbol)))
 }
 
+/// The command and reason when a venue's option record refuses it before I/O.
+fn option_refusal(
+    options: &crate::capabilities::OptionCapabilities,
+    store: &Store,
+    command: &Command,
+) -> Option<(CommandId, &'static str)> {
+    match command {
+        Command::FetchOptionChain { command, .. } | Command::FetchOptionChains { command, .. }
+            if !options.chain =>
+        {
+            Some((*command, "publish no option chain"))
+        }
+        Command::FetchAccountGreeks { command }
+            if options.account_greeks != crate::capabilities::OptionGreeksSource::Venue =>
+        {
+            Some((*command, "report no account greeks"))
+        }
+        #[cfg(any(test, feature = "product-semantics"))]
+        Command::PlaceOrders { command, orders } => orders
+            .iter()
+            .filter(|order| store.is_option_market(&order.symbol))
+            .find_map(|order| options.order_refusal(order))
+            .map(|reason| (*command, reason)),
+        _ => {
+            let _ = store;
+            None
+        }
+    }
+}
+
 pub fn unsupported_venue_action<P>(cx: &mut Cx<'_, P>, command: CommandId) {
     cx.fail(command, UNSUPPORTED_VENUE_ACTION);
 }
@@ -771,9 +801,9 @@ pub enum Command {
         command: CommandId,
         query: crate::model::OptionChainQuery,
     },
-    FetchOptionExpiries {
+    /// Every option chain the catalogue lists, each with its expiries.
+    FetchOptionChains {
         command: CommandId,
-        underlying: String,
     },
     FetchAccountGreeks {
         command: CommandId,
@@ -922,7 +952,7 @@ impl Command {
             | Self::SetStpMode { .. } => Intent::Setting,
             Self::Venue { .. } => Intent::Place,
             Self::FetchOptionChain { .. }
-            | Self::FetchOptionExpiries { .. }
+            | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
             | Self::SubscribeOrderBook { .. }
@@ -961,7 +991,7 @@ impl Command {
             | Self::Query { command, .. }
             | Self::FetchCandles { command, .. }
             | Self::FetchOptionChain { command, .. }
-            | Self::FetchOptionExpiries { command, .. }
+            | Self::FetchOptionChains { command }
             | Self::FetchAccountGreeks { command }
             | Self::Venue { command, .. } => Some(*command),
             _ => None,
@@ -7358,10 +7388,11 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                if !self.venue.capabilities().options {
+                let options = self.venue.capabilities().options;
+                if options.is_none() {
                     let unsupported = match &command {
                         Command::FetchOptionChain { command, .. }
-                        | Command::FetchOptionExpiries { command, .. }
+                        | Command::FetchOptionChains { command }
                         | Command::FetchAccountGreeks { command } => Some(*command),
                         Command::PlaceOrders { command, orders }
                             if orders
@@ -7376,6 +7407,21 @@ impl<V: Venue> Engine<V> {
                         cx.refuse_before_entry(command, "Options are not enabled on this account");
                         return;
                     }
+                }
+                if let Some((command, reason)) =
+                    options.and_then(|options| option_refusal(&options, cx.store, &command))
+                {
+                    let message = match self.venue.display_name() {
+                        Some(venue) => format!("{venue} options {reason}"),
+                        None => format!("Options on this venue {reason}"),
+                    };
+                    cx.refuse_before_entry(
+                        command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::Unsupported)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
                 }
                 cx.io.begin_command_entry(command.completion_id());
                 // The classifier takes intent from the command, never the venue
@@ -11249,7 +11295,7 @@ mod streaming_tests {
         let query = serde_json::from_str(r#"{"underlying":"BTC","right":"call"}"#).unwrap();
         let commands = [
             Command::FetchOptionChain { command: 1, query },
-            Command::FetchOptionExpiries { command: 2, underlying: "BTC".into() },
+            Command::FetchOptionChains { command: 2 },
             Command::FetchAccountGreeks { command: 3 },
             Command::PlaceOrders { command: 4, orders: vec![
                 serde_json::from_str(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#).unwrap(),

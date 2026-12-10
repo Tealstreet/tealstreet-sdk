@@ -1,5 +1,5 @@
-import type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
-export type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
+import type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
+export type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
 import type { StoreData } from '../../../../packages/safe-cex/src/generated/StoreData.js';
 import type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';
 export type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';
@@ -136,11 +136,15 @@ export interface DerivativeProductTable {
   kind: Uint32Array;
   expiry: Float64Array;
   strike: Float64Array;
+  /** NaN until published; absent when the producer predates the option chain columns. */
+  settlementPrice: Float64Array | undefined;
   underlying(i: number): string;
   settleAsset(i: number): string | undefined;
   premiumAsset(i: number): string | undefined;
   style(i: number): string | undefined;
   settlement(i: number): string | undefined;
+  chain(i: number): string | undefined;
+  index(i: number): string | undefined;
 }
 export interface PositionGreekTable {
   count: number;
@@ -148,8 +152,11 @@ export interface PositionGreekTable {
   gamma: Float64Array;
   vega: Float64Array;
   theta: Float64Array;
+  /** NaN is unpublished, in every greek column. */
+  rho: Float64Array;
   positionId(i: number): string;
   units(i: number): string;
+  convention(i: number): 'bsQuote' | 'paPremium' | 'unmeasured';
 }
 export interface PredictionMarketTable {
   count: number;
@@ -291,21 +298,39 @@ export class Frame {
   orders(): OrderTable | undefined;
   positions(): PositionTable | undefined;
   balance(): Balance | undefined;
-  /** Complete replacement of the named section; undefined means absent/unchanged. */
-  socketHealth(): StoreData['socketHealth'] | undefined;
-  activeChasers(): StoreData['activeChasers'] | undefined;
-  activeTWAPs(): StoreData['activeTWAPs'] | undefined;
-  ordersRisk(): StoreData['ordersRisk'] | undefined;
-  displayedPositions(): StoreData['displayedPositions'] | undefined;
-  displayedMargin(): StoreData['displayedMargin'] | undefined;
+  /**
+   * Complete replacement of the named section; undefined means absent/unchanged.
+   * A revision-2 patch applies to what `state` holds; without it only a whole
+   * revision-2 section reads.
+   */
+  socketHealth(state?: NativeSectionState): StoreData['socketHealth'] | undefined;
+  activeChasers(state?: NativeSectionState): StoreData['activeChasers'] | undefined;
+  activeTWAPs(state?: NativeSectionState): StoreData['activeTWAPs'] | undefined;
+  ordersRisk(state?: NativeSectionState): StoreData['ordersRisk'] | undefined;
+  displayedPositions(state?: NativeSectionState): StoreData['displayedPositions'] | undefined;
+  displayedMargin(state?: NativeSectionState): StoreData['displayedMargin'] | undefined;
   /** null explicitly clears info; undefined means the section is absent. */
-  balanceInfo(): Balance['info'] | undefined;
-  managedOrders(): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
+  balanceInfo(state?: NativeSectionState): Balance['info'] | undefined;
+  managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
   capabilities(): EngineCapabilities | undefined;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;
+}
+
+/** POSITION_GREEKS convention codes; NaN greek columns are unpublished. */
+export const GREEK_CONVENTIONS: readonly ['unmeasured', 'bsQuote', 'paPremium'];
+/** The revision native-store sections take as keyed patches (TEAL-406). */
+export const NATIVE_DELTA_REVISION: 2;
+/**
+ * One stream's native-store sections for revision-2 patches. Read every frame
+ * of the stream through it, in order, and `reset()` it on each snapshot. A patch
+ * it cannot apply throws: ask for a snapshot.
+ */
+export class NativeSectionState {
+  reset(): void;
+  read(frame: Frame, kind: number): unknown;
 }
 
 /** Owned ticker columns and identities remain valid after transferring source frames. */

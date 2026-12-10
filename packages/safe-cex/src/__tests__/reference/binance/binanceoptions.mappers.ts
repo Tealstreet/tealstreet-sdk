@@ -6,7 +6,6 @@ import type {
   HistoricalOrder,
   Market,
   OptionGreeks,
-  OptionQuote,
   Order,
   PlaceOrderOpts,
   Position,
@@ -20,9 +19,10 @@ import { adjust } from '../../../utils/safe-math';
 import { TIME_IN_FORCE } from './binanceoptions.types';
 
 /**
- * Measured on 2026-10-20 against Black-Scholes on mainnet: BTC-261225-85000-C gave vega 137.17 and
+ * `bsQuote`. Measured on 2026-10-20 against Black-Scholes on mainnet: BTC-261225-85000-C gave vega 137.17 and
  * delta 0.448 where the formula gives 137.2 and 0.448, and DOGE-261023-0.08-C (1000 DOGE a contract)
- * gave vega 2.84e-5, which is per DOGE, not per contract. Binance's docs do not state them.
+ * gave vega 2.84e-5, which is per DOGE, not per contract. On 2026-12-09, over 658 BTC rows, delta and
+ * vega matched to a median 0.00% and gamma and theta to 1.4%. Binance's docs do not state them.
  */
 export const BINANCE_OPTION_GREEK_UNITS =
   'Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day';
@@ -38,8 +38,18 @@ const num = (value: unknown): number => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-/** Binance sends -1 for an implied volatility it cannot quote. */
-const iv = (value: unknown): number => Math.max(num(value), 0);
+/** A published finite number; absent or empty is unknown, never zero. */
+const known = (value: unknown): number | null => {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = parseFloat(String(value));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+/** Binance sends -1 for an IV it cannot quote, and no option trades at zero volatility. */
+const iv = (value: unknown): number | null => {
+  const parsed = known(value);
+  return parsed !== null && parsed > 0 ? parsed : null;
+};
 
 const filterOf = (raw: Record<string, any>, type: string): Record<string, any> | undefined =>
   (raw.filters as Array<Record<string, any>> | undefined)?.find((f) => f.filterType === type);
@@ -88,42 +98,61 @@ export const mapBinanceOptionMarket = (
       settlement: 'cash',
       premiumAsset: raw.quoteAsset,
       settleAsset: contract.settleAsset,
+      // Binance names a chain, and the index it settles against, by its underlying (`BTCUSDT`).
+      chain: raw.underlying,
+      index: raw.underlying,
+      // Only trading options are listed, and none of those has settled.
+      settlementPrice: null,
     },
     // Prices and quantities are per contract, and a contract is `info.unit` of the underlying.
     contractSize: 1,
     isExpiring: true,
+    isInverse: false,
     info: raw,
   };
 };
 
-export const mapBinanceOptionGreeks = (mark: Record<string, any>): OptionGreeks | undefined =>
-  mark.delta === undefined || mark.delta === ''
-    ? undefined
-    : {
-        delta: num(mark.delta),
-        gamma: num(mark.gamma),
-        vega: num(mark.vega),
-        theta: num(mark.theta),
-        units: BINANCE_OPTION_GREEK_UNITS,
-      };
+/** A finite number the venue must publish; anything else refuses the row, as Rust's `parse::<f64>` does. */
+const required = (value: unknown, message: string): number => {
+  const text = String(value ?? '');
+  const parsed = Number(text);
+  if (text === '' || text.trim() !== text || !Number.isFinite(parsed)) throw new Error(message);
+  return parsed;
+};
 
-/** One `/eapi/v1/mark` row and its `/eapi/v1/ticker` row as a quote. */
-export const mapBinanceOptionQuote = (
+/** All four greeks or none, as the Rust venue requires; Binance publishes no rho. */
+export const mapBinanceOptionGreeks = (mark: Record<string, any>): OptionGreeks | undefined => {
+  const fields = [mark.delta, mark.gamma, mark.vega, mark.theta];
+  if (fields.every((value) => value === undefined || value === null)) return undefined;
+  const [delta, gamma, vega, theta] = fields.map((value) => required(value, 'Incomplete option Greeks'));
+  return { delta, gamma, vega, theta, rho: null, convention: 'bsQuote', units: BINANCE_OPTION_GREEK_UNITS };
+};
+
+/**
+ * One `/eapi/v1/mark` row and its `/eapi/v1/ticker` row as a chain ticker carrying `option`.
+ * The ticker carries no touch sizes and Binance publishes no forward. `highPriceLimit` and
+ * `lowPriceLimit` are the docs' "Current highest buy price" and "Current lowest sell price".
+ */
+export const mapBinanceOptionChainTicker = (
   mark: Record<string, any>,
   ticker: Record<string, any> | undefined,
-): OptionQuote => {
-  const greeks = mapBinanceOptionGreeks(mark);
+): Ticker => {
+  // Binance: the index price, or the estimated settlement price in the hour before expiry.
+  const underlying = num(ticker?.exercisePrice);
   return {
-    symbol: mark.symbol,
-    bid: num(ticker?.bidPrice),
-    ask: num(ticker?.askPrice),
-    mark: num(mark.markPrice),
-    markIv: iv(mark.markIV),
-    bidIv: iv(mark.bidIV),
-    askIv: iv(mark.askIV),
-    // Binance: the index price, or the estimated settlement price in the hour before expiry.
-    underlyingPrice: num(ticker?.exercisePrice),
-    ...(greeks ? { greeks } : {}),
+    ...mapBinanceOptionTicker(ticker ?? { symbol: mark.symbol }, mark),
+    option: {
+      markIv: iv(mark.markIV),
+      bidIv: iv(mark.bidIV),
+      askIv: iv(mark.askIV),
+      bidSize: null,
+      askSize: null,
+      underlyingPrice: underlying > 0 ? underlying : null,
+      forwardPrice: null,
+      greeks: mapBinanceOptionGreeks(mark) ?? null,
+      minPrice: known(mark.lowPriceLimit),
+      maxPrice: known(mark.highPriceLimit),
+    },
   };
 };
 
@@ -177,10 +206,12 @@ export const mapBinanceAccountGreeks = (
 ): AccountGreeks[] =>
   ((account.greek ?? []) as Array<Record<string, any>>).map((g) => ({
     underlying: contracts.get(g.underlying)?.baseAsset ?? g.underlying,
-    delta: num(g.delta),
-    gamma: num(g.gamma),
-    vega: num(g.vega),
-    theta: num(g.theta),
+    delta: required(g.delta, 'Malformed account Greeks'),
+    gamma: required(g.gamma, 'Malformed account Greeks'),
+    vega: required(g.vega, 'Malformed account Greeks'),
+    theta: required(g.theta, 'Malformed account Greeks'),
+    rho: null,
+    convention: 'unmeasured',
     units: BINANCE_ACCOUNT_GREEK_UNITS,
   }));
 
@@ -195,11 +226,14 @@ export const mapBinanceOptionPosition = (
   const contracts = Math.abs(num(raw.quantity));
   const perUnit = mark ? mapBinanceOptionGreeks(mark) : undefined;
   const exposure = (side === PositionSide.Short ? -1 : 1) * contracts * (num(market?.info?.unit) || 1);
-  const greeks = perUnit && {
-    delta: perUnit.delta * exposure,
-    gamma: perUnit.gamma * exposure,
-    vega: perUnit.vega * exposure,
-    theta: perUnit.theta * exposure,
+  const scaled = (value: number | null) => (value === null ? null : value * exposure);
+  const greeks: OptionGreeks | undefined = perUnit && {
+    delta: scaled(perUnit.delta),
+    gamma: scaled(perUnit.gamma),
+    vega: scaled(perUnit.vega),
+    theta: scaled(perUnit.theta),
+    rho: null,
+    convention: perUnit.convention,
     units: BINANCE_POSITION_GREEK_UNITS,
   };
   return {

@@ -20,16 +20,22 @@
 //! Text is the section's validated UTF-8, passed through (one leading byte order
 //! mark dropped per string, as `TextDecoder` does).
 //!
-//! Only revision 1 (UTF-8 text, what `store_frame_wire` writes) is decoded. The
-//! legacy UTF-16 revision 0 comes back as [`Status::Error`], so the JS reader
-//! reads it.
+//! Revision 1 (UTF-8 text, what `store_frame_wire` writes) and revision 2 (its
+//! keyed patches, `store_frame_wire::delta`) are decoded. The legacy UTF-16
+//! revision 0 comes back as [`Status::Error`], so the JS reader reads it.
 //!
-//! There is no cache of earlier payloads: the hosted server appends a derived
-//! section only when it differs from the last one sent (hosts/store-frames), and
-//! a fresh value per frame keeps callers' object identities those of wire.mjs.
+//! A revision-2 section patches the section this session last decoded, so a
+//! session must see every frame of one stream, in order. It holds each kind as a
+//! tree whose nodes keep their JSON text, applies each patch to it in place and
+//! writes the JSON of the whole section, the same text a revision-1 section would
+//! have given, re-formatting only what the patch changed. A patch against a
+//! version it does not hold comes back as [`Status::Error`] and the kind then
+//! needs a whole section: the host asks for a snapshot.
 
 use std::collections::HashSet;
 use std::io::Write;
+
+mod delta;
 
 /// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
 pub const FIRST_KIND: u16 = 26;
@@ -79,12 +85,14 @@ struct Span {
     length: usize,
 }
 
-/// Reusable output buffers. Not thread-safe; its owner serializes calls.
+/// Reusable output buffers and the sections revision-2 patches apply to. Not
+/// thread-safe; its owner serializes calls.
 #[derive(Default)]
 pub struct Session {
     results: Vec<SectionResult>,
     arena: Vec<u8>,
     scratch: Scratch,
+    held: [Option<delta::Held>; (LAST_KIND - FIRST_KIND + 1) as usize],
 }
 
 impl Session {
@@ -124,6 +132,17 @@ impl Session {
         &self.arena
     }
 
+    /// The revision-1 payload a kind's revision-2 patches now apply to.
+    pub fn held(&self, kind: u16) -> Option<Vec<u8>> {
+        let slot = kind.checked_sub(FIRST_KIND)? as usize;
+        self.held.get(slot)?.as_ref().map(delta::Held::payload)
+    }
+
+    /// Forgets every held section, as a client does on a snapshot.
+    pub fn reset(&mut self) {
+        self.held = Default::default();
+    }
+
     fn section(&mut self, frame: &[u8], section: Span) -> SectionResult {
         let error = SectionResult {
             kind: section.kind,
@@ -131,7 +150,19 @@ impl Session {
             ..SectionResult::default()
         };
         let json_offset = self.arena.len();
-        if decode_section(frame, section, &mut self.arena, &mut self.scratch).is_err() {
+        let slot = (section.kind - FIRST_KIND) as usize;
+        let decoded = if section.revision == delta::REVISION {
+            delta::apply(frame, section, self.held[slot].take()).map(|mut held| {
+                held.write_json(&mut self.arena);
+                self.scratch.patches.clear();
+                held.patches(&mut self.scratch.patches);
+                self.held[slot] = Some(held);
+            })
+        } else {
+            self.held[slot] = None;
+            decode_section(frame, section, &mut self.arena, &mut self.scratch)
+        };
+        if decoded.is_err() {
             self.arena.truncate(json_offset);
             return error;
         }
@@ -191,7 +222,7 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
         {
             return Err(FrameError);
         }
-        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > 1 {
+        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > delta::REVISION {
             return Err(FrameError);
         }
         out.push(Span {
@@ -209,7 +240,7 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
 }
 
 #[derive(Debug)]
-struct Refused;
+pub(crate) struct Refused;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -290,18 +321,7 @@ impl Reader<'_> {
     fn text(&mut self) -> Result<(usize, usize), Refused> {
         let n = u64::from(self.count()?);
         let start = self.take(n)?;
-        let bytes = &self.bytes[start..self.at];
-        if bytes.is_ascii() {
-            return Ok((start, self.at));
-        }
-        std::str::from_utf8(bytes).map_err(|_| Refused)?;
-        // TextDecoder drops one leading byte order mark from each decode.
-        let skip = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-            3
-        } else {
-            0
-        };
-        Ok((start + skip, self.at))
+        Ok((start + text_skip(&self.bytes[start..self.at])?, self.at))
     }
 
     fn patch(&mut self, code: u8) {
@@ -428,27 +448,109 @@ impl Reader<'_> {
     }
 
     fn number(&mut self, value: f64) {
-        if value.is_nan() {
-            self.out.extend_from_slice(b"null");
-            self.patch(PATCH_NAN);
-        } else if value.is_infinite() {
-            self.out.extend_from_slice(b"null");
-            self.patch(if value > 0.0 {
-                PATCH_INFINITY
-            } else {
-                PATCH_NEG_INFINITY
-            });
-        } else if value == 0.0 {
-            self.out.extend_from_slice(if value.is_sign_negative() {
+        if let Some(code) = number_json(self.out, value) {
+            self.patch(code);
+        }
+    }
+}
+
+/// How many leading bytes of a text the JS reader's fatal UTF-8 `TextDecoder`
+/// drops: one byte order mark. Rust's UTF-8 validity rules are the WHATWG decoder's.
+fn text_skip(bytes: &[u8]) -> Result<usize, Refused> {
+    if bytes.is_ascii() {
+        return Ok(0);
+    }
+    std::str::from_utf8(bytes).map_err(|_| Refused)?;
+    Ok(if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    })
+}
+
+/// Writes a number's JSON; the patch code when it is written as `null`.
+fn number_json(out: &mut Vec<u8>, value: f64) -> Option<u8> {
+    if value.is_nan() {
+        out.extend_from_slice(b"null");
+        Some(PATCH_NAN)
+    } else if value.is_infinite() {
+        out.extend_from_slice(b"null");
+        Some(if value > 0.0 {
+            PATCH_INFINITY
+        } else {
+            PATCH_NEG_INFINITY
+        })
+    } else {
+        if value == 0.0 {
+            out.extend_from_slice(if value.is_sign_negative() {
                 b"-0"
             } else {
                 b"0"
             });
-        } else {
+        } else if !short_decimal(out, value) {
             // Shortest round-trip digits; JSON.parse reads them back exactly.
-            write!(self.out, "{value:e}").expect("writing to a Vec");
+            write!(out, "{value:e}").expect("writing to a Vec");
+        }
+        None
+    }
+}
+
+/// `n`'s decimal digits, written at the end of `text`.
+fn decimal(text: &mut [u8; 20], mut n: u64) -> &[u8] {
+    let mut start = text.len();
+    loop {
+        start -= 1;
+        text[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &text[start..];
         }
     }
+}
+
+/// Writes `{:e}` of a non-zero finite value with at most 15 decimal places and
+/// under 2^51 as that decimal's integer, the usual price or size; false otherwise.
+/// Below 2^51 a value's round-trip interval holds at most one decimal per place
+/// count and `value * 10^k` rounds to it, so the first `k` whose decimal reads
+/// back as `value` gives the shortest digits, as `{:e}` does.
+fn short_decimal(out: &mut Vec<u8>, value: f64) -> bool {
+    const LIMIT: f64 = (1u64 << 51) as f64;
+    let magnitude = value.abs();
+    let mut scale = 1.0;
+    for places in 0..=15i32 {
+        let scaled = (magnitude * scale).round();
+        if scaled >= LIMIT {
+            return false;
+        }
+        if scaled / scale == magnitude {
+            let mut digits = scaled as u64;
+            let mut exponent = -places;
+            while digits.is_multiple_of(10) {
+                digits /= 10;
+                exponent += 1;
+            }
+            let mut text = [0u8; 20];
+            let text = decimal(&mut text, digits);
+            if value < 0.0 {
+                out.push(b'-');
+            }
+            out.push(text[0]);
+            if text.len() > 1 {
+                out.push(b'.');
+                out.extend_from_slice(&text[1..]);
+            }
+            out.push(b'e');
+            let exponent = exponent + text.len() as i32 - 1;
+            if exponent < 0 {
+                out.push(b'-');
+            }
+            let mut text = [0u8; 20];
+            out.extend_from_slice(decimal(&mut text, u64::from(exponent.unsigned_abs())));
+            return true;
+        }
+        scale *= 10.0;
+    }
+    false
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -456,7 +558,15 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// A JSON string of validated UTF-8, escaping quotes, backslashes and control bytes.
 fn json_string(out: &mut Vec<u8>, text: &[u8]) {
     out.push(b'"');
-    for &byte in text {
+    // Most text needs no escape: copy runs of it whole.
+    let mut rest = text;
+    while let Some(at) = rest
+        .iter()
+        .position(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+    {
+        out.extend_from_slice(&rest[..at]);
+        let byte = rest[at];
+        rest = &rest[at + 1..];
         match byte {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -468,9 +578,10 @@ fn json_string(out: &mut Vec<u8>, text: &[u8]) {
                 HEX[usize::from(byte >> 4)],
                 HEX[usize::from(byte & 0xf)],
             ]),
-            _ => out.push(byte),
+            _ => unreachable!("only escaped bytes stop the scan"),
         }
     }
+    out.extend_from_slice(rest);
     out.push(b'"');
 }
 
@@ -506,6 +617,12 @@ pub unsafe extern "C" fn scxf_session_decode(
         Ok(results) => results.len() as i32,
         Err(FrameError) => -1,
     }
+}
+
+/// Forgets every held section, as a client does on a snapshot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scxf_session_reset(session: *mut Session) {
+    unsafe { &mut *session }.reset();
 }
 
 #[unsafe(no_mangle)]
@@ -619,6 +736,49 @@ mod tests {
     }
 
     #[test]
+    fn short_decimals_write_what_the_formatter_writes() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut values = vec![
+            0.1 + 0.2,
+            1e15,
+            2f64.powi(51),
+            2f64.powi(51) - 1.0,
+            123456.789e-10,
+        ];
+        for _ in 0..200_000 {
+            let places = (next() % 16) as i32;
+            let digits = (next() % (1 << 52)) >> (next() % 52);
+            values.push(digits as f64 / 10f64.powi(places));
+            values.push(f64::from_bits(next() >> 2));
+        }
+        let mut fast_paths = 0;
+        for value in values.into_iter().flat_map(|value| [value, -value]) {
+            if value == 0.0 || !value.is_finite() {
+                continue;
+            }
+            let mut fast = Vec::new();
+            if short_decimal(&mut fast, value) {
+                fast_paths += 1;
+                assert_eq!(
+                    String::from_utf8(fast).unwrap(),
+                    format!("{value:e}"),
+                    "{value:?}"
+                );
+            }
+        }
+        assert!(
+            fast_paths > 300_000,
+            "{fast_paths} values took the fast path"
+        );
+    }
+
+    #[test]
     fn legacy_revision_zero_is_left_to_the_js_reader() {
         let mut session = Session::new();
         let payload = value(&[5, 1, 0, 0, 0, b'a', 0]);
@@ -639,6 +799,140 @@ mod tests {
         let body = [7, 2, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 1, 0, 0, 0, b'a', 1];
         let results = session.decode(&frame(&[(32, 1, value(&body))])).unwrap();
         assert_eq!(results[0].status, Status::Error as u8);
+    }
+
+    fn text_value(text: &str) -> Vec<u8> {
+        let mut out = vec![5];
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    fn number(value: f64) -> Vec<u8> {
+        let mut out = vec![4];
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    fn record(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![7];
+        out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        for (key, value) in fields {
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    fn array(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![6];
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn row(id: &str, value: f64) -> Vec<u8> {
+        record(&[("id", text_value(id)), ("v", number(value))])
+    }
+
+    /// A revision-2 payload: `base`, `version`, then the value or patch.
+    fn revision2(base: u32, version: u32, body: &[u8]) -> Vec<u8> {
+        let mut inner = base.to_le_bytes().to_vec();
+        inner.extend_from_slice(&version.to_le_bytes());
+        inner.extend_from_slice(body);
+        value(&inner)
+    }
+
+    /// Decodes one section of `kind`; its JSON and patch text, or None when refused.
+    fn decode_one(
+        session: &mut Session,
+        revision: u16,
+        payload: Vec<u8>,
+    ) -> Option<(String, String)> {
+        let results = session
+            .decode(&frame(&[(28, revision, payload)]))
+            .unwrap()
+            .to_vec();
+        (results[0].status == Status::Decoded as u8).then(|| text(session, &results[0]))
+    }
+
+    #[test]
+    fn patches_apply_in_place_as_the_whole_section_reads() {
+        let mut session = Session::new();
+        let whole = array(&[row("a", f64::NAN), row("b", 1.0), row("c", 2.0)]);
+        decode_one(&mut session, 2, revision2(0, 1, &whole)).unwrap();
+        // Replace b's v, delete c, add d, then order d, b, a.
+        let mut patch = vec![8, 1, 2, 1 << 1, 8, 0, 1, 1 << 1];
+        patch.extend_from_slice(&number(5.0));
+        patch.extend_from_slice(&[0, 0, 1]);
+        patch.extend_from_slice(&row("d", f64::INFINITY));
+        patch.extend_from_slice(&[1, 2, 4, 1 << 1 | 1, 1 << 1, 0]);
+        let patched = decode_one(&mut session, 2, revision2(1, 2, &patch)).unwrap();
+        let expected = array(&[row("d", f64::INFINITY), row("b", 5.0), row("a", f64::NAN)]);
+        let mut whole_session = Session::new();
+        let expected = decode_one(&mut whole_session, 1, value(&expected)).unwrap();
+        assert_eq!(patched, expected);
+        assert_eq!(patched.1, r#"[[2,0,"v"],[1,2,"v"]]"#);
+    }
+
+    #[test]
+    fn a_repeated_or_changed_row_id_refuses_and_forgets_the_kind() {
+        let whole = array(&[row("a", 1.0), row("b", 2.0)]);
+        // Adds a second row "a".
+        let mut repeated = vec![8, 1, 1, 1];
+        repeated.extend_from_slice(&row("a", 3.0));
+        repeated.extend_from_slice(&[0, 0]);
+        // Replaces row 0 with a row whose id is "z".
+        let mut renamed = vec![8, 1, 1, 0];
+        renamed.extend_from_slice(&row("z", 3.0));
+        renamed.extend_from_slice(&[0, 0]);
+        for patch in [repeated, renamed] {
+            let mut session = Session::new();
+            decode_one(&mut session, 2, revision2(0, 1, &whole)).unwrap();
+            assert!(decode_one(&mut session, 2, revision2(1, 2, &patch)).is_none());
+            assert!(session.held(28).is_none());
+            // The next patch has nothing to apply to.
+            assert!(decode_one(&mut session, 2, revision2(2, 3, &[8, 1, 0, 0, 0])).is_none());
+        }
+    }
+
+    #[test]
+    fn an_index_patch_that_repeats_a_row_id_makes_the_next_addition_refuse() {
+        let mut session = Session::new();
+        let whole = array(&[row("a", 1.0), row("b", 2.0)]);
+        decode_one(&mut session, 2, revision2(0, 1, &whole)).unwrap();
+        // Add c: the rows are now known distinct.
+        let mut add_c = vec![8, 1, 1, 1];
+        add_c.extend_from_slice(&row("c", 3.0));
+        add_c.extend_from_slice(&[0, 0]);
+        decode_one(&mut session, 2, revision2(1, 2, &add_c)).unwrap();
+        // By index, row 1 becomes a second "a".
+        let mut index = vec![8, 2, 1, 1 << 1];
+        index.extend_from_slice(&row("a", 4.0));
+        index.extend_from_slice(&[0, 0]);
+        decode_one(&mut session, 2, revision2(2, 3, &index)).unwrap();
+        // Adding d now meets two rows with one id, which the reader refuses.
+        let mut add_d = vec![8, 1, 1, 1];
+        add_d.extend_from_slice(&row("d", 5.0));
+        add_d.extend_from_slice(&[0, 0]);
+        assert!(decode_one(&mut session, 2, revision2(3, 4, &add_d)).is_none());
+    }
+
+    #[test]
+    fn an_added_key_whose_text_repeats_refuses() {
+        let mut session = Session::new();
+        let whole = record(&[("x", number(1.0))]);
+        decode_one(&mut session, 2, revision2(0, 1, &whole)).unwrap();
+        // "\u{feff}x" reads as "x", which the reader refuses as a repeated key.
+        let key = "\u{feff}x".as_bytes();
+        let mut patch = vec![8, 0, 1, (key.len() << 1 | 1) as u8];
+        patch.extend_from_slice(key);
+        patch.extend_from_slice(&number(2.0));
+        patch.extend_from_slice(&[0, 0]);
+        assert!(decode_one(&mut session, 2, revision2(1, 2, &patch)).is_none());
     }
 
     #[test]

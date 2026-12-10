@@ -15,6 +15,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -45,7 +46,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "asterdex": {
@@ -64,6 +65,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -94,7 +96,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "backpack": {
@@ -113,6 +115,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -143,7 +146,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binance": {
@@ -162,6 +165,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -192,7 +196,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binanceinverse": {
@@ -211,6 +215,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "inverseContractSized",
     "accountTier": false,
     "closedPositions": false,
@@ -241,7 +246,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binanceoptions": {
@@ -260,6 +265,22 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": true,
+    "optionCapabilities": {
+      "chain": true,
+      "accountGreeks": "venue",
+      "ivOrders": false,
+      "marketOrders": false,
+      "triggerOrders": false,
+      "restingReduceOnly": true,
+      "nativeAmend": false,
+      "timeInForce": [
+        "GoodTillCancel",
+        "ImmediateOrCancel",
+        "FillOrKill",
+        "PostOnly"
+      ],
+      "rfq": "none"
+    },
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -290,7 +311,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": true,
-    "optionExpiries": true,
+    "optionChains": true,
     "accountGreeks": true
   },
   "binancepm": {
@@ -309,6 +330,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -339,7 +361,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "binancespot": {
@@ -358,6 +380,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -388,7 +411,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bingx": {
@@ -407,6 +430,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -437,7 +461,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitget": {
@@ -456,6 +480,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -486,7 +511,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitgetinverse": {
@@ -505,6 +530,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "inverseNative",
     "accountTier": false,
     "closedPositions": false,
@@ -535,7 +561,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitgetusdc": {
@@ -554,6 +580,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -584,7 +611,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitrue": {
@@ -603,6 +630,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -633,7 +661,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bitunix": {
@@ -652,6 +680,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": true,
@@ -682,7 +711,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "blofin": {
@@ -701,6 +730,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": true,
@@ -731,7 +761,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybit": {
@@ -750,6 +780,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": true,
@@ -780,7 +811,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitdemo": {
@@ -799,6 +830,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": true,
@@ -829,7 +861,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitinverse": {
@@ -848,6 +880,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": true,
@@ -878,7 +911,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "bybitspot": {
@@ -897,6 +930,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -927,7 +961,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "coinbase": {
@@ -946,6 +980,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": false,
@@ -976,7 +1011,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "coinbasespot": {
@@ -995,6 +1030,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": false,
@@ -1025,7 +1061,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "cryptocom": {
@@ -1044,6 +1080,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1074,7 +1111,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "grvt": {
@@ -1093,6 +1130,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1123,7 +1161,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyperliquid": {
@@ -1142,6 +1180,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1172,7 +1211,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyperliquidspot": {
@@ -1191,6 +1230,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1221,7 +1261,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "hyrotrader": {
@@ -1240,6 +1280,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": true,
@@ -1270,7 +1311,7 @@
     "incomeRange": false,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kodiakfi": {
@@ -1289,6 +1330,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1319,7 +1361,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kraken": {
@@ -1338,6 +1380,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1368,7 +1411,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "krakenspot": {
@@ -1387,6 +1430,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1417,7 +1461,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kucoin": {
@@ -1436,6 +1480,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": false,
@@ -1466,7 +1511,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "kucoinspot": {
@@ -1485,6 +1530,7 @@
     "amendWithSymbol": true,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1515,7 +1561,7 @@
     "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "lighter": {
@@ -1534,6 +1580,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": true,
     "closedPositions": false,
@@ -1564,7 +1611,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "lighter-robinhood": {
@@ -1583,6 +1630,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": true,
     "closedPositions": false,
@@ -1613,7 +1661,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "mexc": {
@@ -1632,6 +1680,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": false,
@@ -1662,7 +1711,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "mode": {
@@ -1681,6 +1730,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1711,7 +1761,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okx": {
@@ -1730,6 +1780,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "contractCount",
     "accountTier": false,
     "closedPositions": true,
@@ -1760,7 +1811,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxdemo": {
@@ -1779,6 +1830,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "contractCount",
     "accountTier": false,
     "closedPositions": true,
@@ -1809,7 +1861,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxeu": {
@@ -1828,6 +1880,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "contractCount",
     "accountTier": false,
     "closedPositions": true,
@@ -1858,7 +1911,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "okxeudemo": {
@@ -1877,6 +1930,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "contractCount",
     "accountTier": false,
     "closedPositions": true,
@@ -1907,7 +1961,7 @@
     "incomeRange": true,
     "closedPnl": true,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "paradex": {
@@ -1926,6 +1980,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": true,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -1956,7 +2011,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "phemex": {
@@ -1975,6 +2030,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -2005,7 +2061,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "what": {
@@ -2024,6 +2080,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -2054,7 +2111,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "woo": {
@@ -2073,6 +2130,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -2103,7 +2161,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   },
   "woofi": {
@@ -2122,6 +2180,7 @@
     "amendWithSymbol": false,
     "orderBookQuery": false,
     "options": false,
+    "optionCapabilities": null,
     "quantityUnits": "base",
     "accountTier": false,
     "closedPositions": false,
@@ -2152,7 +2211,7 @@
     "incomeRange": true,
     "closedPnl": false,
     "optionChain": false,
-    "optionExpiries": false,
+    "optionChains": false,
     "accountGreeks": false
   }
 }
