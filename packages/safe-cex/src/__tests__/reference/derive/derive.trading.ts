@@ -1,0 +1,315 @@
+import type { AxiosInstance } from 'axios';
+import type { FrameStore } from '../../../store/frameStore';
+import type { Market, Order, PlaceOrderOpts } from '../../../types';
+import type { DeriveWireOrder } from './derive.account';
+import type { DeriveInstrument } from './derive.types';
+
+import { AbiCoder, getAddress, parseUnits, TypedDataEncoder, Wallet } from 'ethers';
+
+import { OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../../types';
+import { adjust } from '../../../utils/safe-math';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { mapDeriveOrder } from './derive.account';
+import { deriveNumber } from './derive.public';
+
+// Matches the Rust venue's trading module. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
+export const DERIVE_REFERRAL_CODE = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
+const MATCHING = '0xeB8d770ec18DB98Db922E9D83260A585b9F0DeAD';
+const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
+const RESTING_LIFETIME_SEC = 100 * 86_400;
+const IMMEDIATE_LIFETIME_SEC = 300;
+// Codes after which the venue may have acted: JSON-RPC internal error and the
+// order/engine confirmation timeouts, which Derive documents as accepted.
+const MAY_HAVE_ACTED = [-32603, 9000, 9001];
+const ACTION_TYPES = {
+  Action: [
+    { name: 'subaccountId', type: 'uint256' },
+    { name: 'nonce', type: 'uint256' },
+    { name: 'module', type: 'address' },
+    { name: 'data', type: 'bytes' },
+    { name: 'expiry', type: 'uint256' },
+    { name: 'owner', type: 'address' },
+    { name: 'signer', type: 'address' },
+  ],
+};
+
+type Context = {
+  store: FrameStore;
+  xhr: AxiosInstance;
+  wallet: string;
+  secret: string;
+  testnet: boolean;
+  subaccountId: () => number | undefined;
+  instrument: (id: string) => DeriveInstrument | undefined;
+  bounds: (symbol: string) => [number, number] | undefined;
+  snapshot: () => Promise<void>;
+};
+
+type OrderParams = {
+  instrument_name: string;
+  subaccount_id: number;
+  direction: 'buy' | 'sell';
+  order_type: 'limit' | 'market';
+  time_in_force?: 'gtc' | 'post_only' | 'ioc' | 'fok';
+  amount: string;
+  limit_price: string;
+  max_fee: string;
+  reduce_only?: true;
+  label?: string;
+  referral_code: string;
+};
+
+/** A plain decimal with at most twelve fractional digits, as Derive signs it. Rounded
+ * to twelve digits, then printed shortest, as the Rust venue does: toFixed(12) alone
+ * prints binary noise past about 8192 (90000.1 as 90000.100000000006). */
+const decimal = (value: number) => {
+  const rounded = Number.isFinite(value) ? Number(value.toFixed(12)) : 0;
+  if (!(rounded > 0)) throw new Error('Invalid Derive order number');
+  const text = String(rounded);
+  return text.includes('e') ? rounded.toFixed(12).replace(/0+$/, '') : text;
+};
+const floorTo = (value: number, step: number) => Number(adjust(Math.floor(value / step + 1e-9) * step, step));
+const ceilTo = (value: number, step: number) => Number(adjust(Math.ceil(value / step - 1e-9) * step, step));
+/** The value snapped to its step, refusing one more than a rounding error off it. */
+const checked = (value: number, step: number) => {
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(step) || step <= 0)
+    throw new Error('Invalid Derive order number');
+  const snapped = Number(adjust(value, step));
+  if (Math.abs(snapped - value) > step * 1e-7) throw new Error('Derive order number does not match market precision');
+  return snapped;
+};
+/** `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to a micro-dollar. */
+const maxFee = (instrument: DeriveInstrument, limit: number, index: number, amount: number) => {
+  const rate = Math.max(deriveNumber(instrument.maker_fee_rate) ?? 0, deriveNumber(instrument.taker_fee_rate) ?? 0);
+  const fee = 2 * rate * Math.max(limit, index) + (deriveNumber(instrument.base_fee) ?? 0) / amount;
+  if (!Number.isFinite(fee) || fee < 0) throw new Error('Derive fee rates are missing');
+  return decimal(Math.max(ceilTo(fee, 1e-6), 1e-6));
+};
+
+export class DeriveTrading {
+  private lastNonce = 0n;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly cx: Context) {}
+
+  /** One process-wide sequence per signer: floor(ms) × 10^6, else the last plus one. */
+  private nonce() {
+    const floor = BigInt(Math.floor(Date.now())) * 1_000_000n;
+    this.lastNonce = floor > this.lastNonce ? floor : this.lastNonce + 1n;
+    return this.lastNonce;
+  }
+
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(work, work);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  private build(market: Market, opts: PlaceOrderOpts, labels: Set<string>) {
+    const subaccount = this.cx.subaccountId();
+    if (subaccount === undefined) throw new Error('Derive trading requires a loaded private subaccount');
+    if (!market.active) throw new Error('Derive market is not active');
+    if (
+      opts.triggerPrice !== undefined ||
+      opts.stopLoss !== undefined ||
+      opts.takeProfit !== undefined ||
+      ![OrderType.Limit, OrderType.Market].includes(opts.type)
+    )
+      throw new Error('Derive trigger and protective orders are not supported yet');
+    const instrument = this.cx.instrument(market.id);
+    if (!instrument) throw new Error('Derive market signing data is missing');
+    let orderType: OrderParams['order_type'];
+    let tif: OrderParams['time_in_force'];
+    let limit: number;
+    if (opts.type === OrderType.Market) {
+      if (opts.price !== undefined) throw new Error('Derive market orders take no limit price');
+      if (opts.timeInForce !== undefined && opts.timeInForce !== OrderTimeInForce.ImmediateOrCancel)
+        throw new Error('Derive market orders execute immediately');
+      const band = this.cx.bounds(market.symbol);
+      if (!band || !(band[0] > 0) || !(band[1] > 0))
+        throw new Error("Derive market orders need the market's live price band");
+      limit =
+        opts.side === OrderSide.Buy
+          ? floorTo(band[1], market.precision.price)
+          : ceilTo(band[0], market.precision.price);
+      orderType = 'market';
+    } else {
+      tif =
+        opts.timeInForce === OrderTimeInForce.PostOnly
+          ? 'post_only'
+          : opts.timeInForce === OrderTimeInForce.ImmediateOrCancel
+            ? 'ioc'
+            : opts.timeInForce === OrderTimeInForce.FillOrKill
+              ? 'fok'
+              : 'gtc';
+      if (opts.price === undefined) throw new Error('Derive limit orders require a price');
+      limit = checked(opts.price, market.precision.price);
+      orderType = 'limit';
+    }
+    const immediate = orderType === 'market' || tif === 'ioc' || tif === 'fok';
+    const reduceOnly = opts.reduceOnly === true || opts.close === true;
+    if (reduceOnly && !immediate) throw new Error('Derive accepts reduce-only only on market, IOC and FOK orders');
+    const amount = checked(opts.amount, market.precision.amount);
+    if (amount < market.limits.amount.min || (market.limits.amount.max > 0 && amount > market.limits.amount.max))
+      throw new Error("Derive order size is outside the market's limits");
+    const label = opts.clientOrderId;
+    if (label !== undefined) {
+      if (!label || new TextEncoder().encode(label).length > 64)
+        throw new Error('Derive clientOrderId must be 1 to 64 bytes');
+      if (labels.has(label) || this.cx.store.orders.some((o) => o.clientOrderId === label))
+        throw new Error(`Derive clientOrderId ${label} is already in use`);
+      labels.add(label);
+    }
+    const index = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.index ?? 0;
+    const params: OrderParams = {
+      instrument_name: market.id,
+      subaccount_id: subaccount,
+      direction: opts.side === OrderSide.Buy ? 'buy' : 'sell',
+      order_type: orderType,
+      ...(tif ? { time_in_force: tif } : {}),
+      amount: decimal(amount),
+      limit_price: decimal(limit),
+      max_fee: maxFee(instrument, limit, index, amount),
+      ...(reduceOnly ? { reduce_only: true as const } : {}),
+      ...(label !== undefined ? { label } : {}),
+      referral_code: DERIVE_REFERRAL_CODE,
+    };
+    return { params, instrument, lifetime: immediate ? IMMEDIATE_LIFETIME_SEC : RESTING_LIFETIME_SEC };
+  }
+
+  private async sign(params: OrderParams, instrument: DeriveInstrument, lifetime: number) {
+    const wallet = new Wallet(this.cx.secret);
+    const nonce = this.nonce();
+    const expiry = Math.floor(Math.floor(Date.now()) / 1000) + lifetime;
+    const data = AbiCoder.defaultAbiCoder().encode(
+      ['address', 'uint256', 'int256', 'int256', 'uint256', 'uint256', 'bool'],
+      [
+        instrument.base_asset_address,
+        BigInt(instrument.base_asset_sub_id),
+        parseUnits(params.limit_price, 18),
+        parseUnits(params.amount, 18),
+        parseUnits(params.max_fee, 18),
+        params.subaccount_id,
+        params.direction === 'buy',
+      ],
+    );
+    const digest = TypedDataEncoder.hash(
+      { name: 'Matching', version: '1.0', chainId: this.cx.testnet ? 11_155_111 : 1, verifyingContract: MATCHING },
+      ACTION_TYPES,
+      {
+        subaccountId: params.subaccount_id,
+        nonce,
+        module: TRADE_MODULE,
+        data,
+        expiry,
+        owner: getAddress(this.cx.wallet),
+        signer: wallet.address,
+      },
+    );
+    return {
+      ...params,
+      nonce: nonce.toString(),
+      signature_expiry_sec: expiry,
+      signer: wallet.address,
+      signature: wallet.signingKey.sign(digest).serialized,
+    };
+  }
+
+  /** The JSON-RPC result, or an error naming whether the venue refused it. */
+  private async call<T>(method: string, body: object): Promise<T> {
+    let response;
+    try {
+      response = await this.cx.xhr.post(`/${method}`, body, { validateStatus: () => true });
+    } catch (error) {
+      throw new Error(`Derive didn’t confirm this change: ${String(error)}`);
+    }
+    const reply = response.data as { result?: T; error?: { code: number; message: string; data?: unknown } };
+    if (reply?.error && response.status < 500 && !MAY_HAVE_ACTED.includes(reply.error.code)) {
+      const detail = typeof reply.error.data === 'string' && reply.error.data ? `: ${reply.error.data}` : '';
+      throw new Error(`Derive refused the request (${reply.error.code}): ${reply.error.message}${detail}`);
+    }
+    if (response.status !== 200 || reply?.error || reply?.result === undefined)
+      throw new Error(
+        `Derive didn’t confirm this change (HTTP ${response.status}). Check your open orders before trying again.`,
+      );
+    return reply.result;
+  }
+
+  private applyOrder(row: DeriveWireOrder) {
+    const market = this.cx.store.markets.find((m) => m.id === row.instrument_name);
+    const order = market && mapDeriveOrder(row, market);
+    if (!order) return;
+    const orders: Order[] = this.cx.store.orders.filter((o) => o.id !== order.id);
+    if (order.status === OrderStatus.Open) orders.push(order);
+    applyReferenceFixture(
+      this.cx.store,
+      { orders },
+      this.cx.store.markets.map((m) => m.symbol),
+    );
+  }
+
+  private removeOrder(id: string) {
+    applyReferenceFixture(
+      this.cx.store,
+      { orders: this.cx.store.orders.filter((o) => o.id !== id) },
+      this.cx.store.markets.map((m) => m.symbol),
+    );
+  }
+
+  private async write<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } finally {
+      void this.cx.snapshot();
+    }
+  }
+
+  placeOrders = (orders: PlaceOrderOpts[]) =>
+    this.serial(async () => {
+      const labels = new Set<string>();
+      const built = orders.map((opts) => {
+        const market = this.cx.store.marketsBySymbol[opts.symbol];
+        if (!market) throw new Error('Unknown Derive market');
+        return this.build(market, opts, labels);
+      });
+      if (!built.length) throw new Error('Derive order batch is empty');
+      const ids: string[] = [];
+      for (const { params, instrument, lifetime } of built) {
+        const body = await this.sign(params, instrument, lifetime);
+        const placed = await this.write(() => this.call<{ order: DeriveWireOrder }>('private/order', body));
+        if (!placed?.order?.order_id) throw new Error('Derive order reply has no order id');
+        this.applyOrder(placed.order);
+        ids.push(placed.order.order_id);
+      }
+      return ids;
+    });
+
+  cancelOrders = (orders: Order[]) =>
+    this.serial(async () => {
+      if (!orders.length) throw new Error('Derive cancel batch is empty');
+      for (const order of orders) {
+        const market = this.cx.store.marketsBySymbol[order.symbol];
+        if (!market) throw new Error('Unknown Derive market');
+        await this.write(() =>
+          this.call('private/cancel', {
+            order_id: order.id,
+            subaccount_id: this.cx.subaccountId(),
+            instrument_name: market.id,
+          }),
+        );
+        this.removeOrder(order.id);
+      }
+    });
+
+  cancelSymbolOrders = (symbol: string) =>
+    this.serial(async () => {
+      const market = this.cx.store.marketsBySymbol[symbol];
+      if (!market) throw new Error('Unknown Derive market');
+      await this.write(() =>
+        this.call('private/cancel_by_instrument', {
+          subaccount_id: this.cx.subaccountId(),
+          instrument_name: market.id,
+        }),
+      );
+    });
+}
