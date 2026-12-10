@@ -19,6 +19,8 @@ invalid evidence still requires a fresh open-orders read. Omission carry is only
 LIMIT/MARKET without exact native replacement provenance; zero-price LIMIT fences.
 Imports never evict local links and retain pending placements across omitted frames;
 an empty probe cannot settle pending placement. See the README amendment section.
+A stream row that newly fences an open order's price moves triggers one prompt
+open-orders read on the data source (F51), never per routine update or in a loop.
 Exact native leg IDs still cascade under lost-lineage uncertainty, but never
 override explicit pending legs or the transported pending-overflow bit.
 
