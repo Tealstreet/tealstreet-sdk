@@ -123,7 +123,7 @@ before editing:
   a close): one that is not could open a position with its extra size, so it
   refuses with `notReduceOnly`. Larger and farther is priced like farther. A smaller stop is judged
   on the whole committed loss (it can leave part of the position unstopped)
-  against `max(maxLoss, loss before)`: programmatic edits refuse, UI edits
+  against `max(maxLoss, bound before)` (below): programmatic edits refuse, UI edits
   snap to the smallest lot multiple within it at the new price, rounded up and
   never past the old size. A partially stopped trade refuses any smaller stop;
   an unreadable size refuses; data gaps follow the price-edit rules. A smaller
@@ -141,20 +141,51 @@ before editing:
   stops at 90 and 60 beside that buy, 90 → 97 takes the loss from 15.23 to
   38.20). Fail-closed rule: with no working or reserved entry on the side, a
   closer (or larger, not farther) stop passes whatever the data, unless it is
-  a stop-limit (below). With one, it passes only where it strands no entry
-  anew and keeps committed loss within `max(maxLoss, committed loss before)`,
-  both judged with the entries the old stop already left beyond set aside as
-  if cancelled (review A B2: long 1 @ 100 stopped at 90 with a stopless buy at
-  85, 90 → 97 passes). An unbounded reading after the edit never keeps that
-  bound: only a trade partly stopped before and after passes, its stopped
-  part held to it. One read unbounded through tied prices the walk does not
-  price (below) bounds nothing, before or after, for farther and smaller edits
-  too (review B B2, round 4: past six tied stop and buy pairs a closer edit
-  passed as Infinity ≤ Infinity). Already left beyond means on its own: walked with every
-  other entry cancelled, a view that assumes no unread or replacing bracket
-  (per order or flat) finds it beyond (round 3, review A B1: beside a deeper
-  bracketed buy, or a second stopless one, a walk blamed entries the edit then
-  stranded once the others were cancelled). An entry is stranded anew where
+  a stop-limit (below). At the same size, a stop that exits at the market
+  (no limit worse than its buffered new trigger) moved closer across no price
+  where an entry may fill, from just past the old price through the new one,
+  passes whatever the walk reads (round 5): in every venue world it fires
+  first, at an exit no worse than any stop it now fires before, and nothing
+  fills in between, so past the old price the venue holds the same lots and
+  stops having lost no more. Otherwise, with an entry, it passes only where it
+  strands no entry anew and keeps committed loss within
+  `max(maxLoss, bound before)`, both judged with the entries the old stop
+  already left beyond set aside as if cancelled (review A B2: long 1 @ 100
+  stopped at 90 with a stopless buy at 85, 90 → 97 passes). **The bound before
+  is never the committed loss before** (round 5): that count may read the
+  venue high, and an edit within it may raise the venue (round 4, seed
+  2,100,001 run 4, short: the whole-position walk priced every lot at a
+  bracket that exists only once the trade is flat, about 250; a whole stop
+  moved farther past a farther one took the venue from 20.85 to 98.07 with a
+  max loss of 50). It is the venue floor (`venueFloor`): the loss of one venue
+  world the walk prices exactly, where each entry's own bracket closes its
+  own size from its fill (an at-once entry's too), the venue's stops stand
+  once flat and a stop fires first at a tie, the worse of that and the same
+  world with every entry carrying a stop cancelled, and never more than the
+  committed loss. Where that world never closes the trade the venue is surely
+  unbounded before, and anything passes the venue's bound; the gate still
+  holds a farther edit's stopped part to its stopped part before. Farther,
+  closer and smaller edits all use it. An unbounded reading after the edit
+  never keeps that bound: only a trade partly stopped before and after
+  passes, its stopped part held to it, and only where the venue is surely
+  unbounded before (round 5: long 1 @ 100, stop-limits for 0.5 at 91 and 91.5,
+  the second limited at 10, a buy for 1 at 92 stopped at 60, max loss 60;
+  moving 91.5 to 92.5 took the venue from 81.68 to 97.14, its stopped part
+  unchanged). A farther edit that leaves part of the trade unstopped likewise
+  passes only where the venue is surely unbounded before. One read unbounded
+  through tied prices the walk does not price (below) bounds nothing, before
+  or after, for farther and smaller edits too (review B B2, round 4: past six
+  tied stop and buy pairs a closer edit passed as Infinity ≤ Infinity).
+  Already left beyond means on its own: walked with every other entry
+  cancelled, a view that assumes no unread or replacing bracket (per order or
+  flat) finds it beyond (round 3, review A B1: beside a deeper bracketed buy,
+  or a second stopless one, a walk blamed entries the edit then stranded once
+  the others were cancelled), and the venue floor's world never closes that
+  trade (round 5, review A B1: the per-order walk never walks an entry's own
+  bracket before the trade first goes flat, so it read a buy beyond that its
+  own bracket closes; long 1 @ 100, stop-limits for 0.99 at 91 and for 1 at
+  91.5 limited at 10, a buy for 1 at 92 stopped at 60: 91.5 → 92 was judged
+  without the buy and took the venue from 91.51 to 122.11). An entry is stranded anew where
   one of the walk's views (per order, whole position, flat, or any of those
   with only the entries that carry no stop of their own) finds it beyond and
   the same view of the old stop did not, or where a view of it on its own
@@ -333,8 +364,12 @@ before editing:
   whole stop-limit at 96 with its limit at 80, whole stops at 90 and 70 and
   stopless buys for 1 at 96 and 90 lose 56 entry first at 96 and stop first
   at 90, where either order everywhere loses 46 or 36). Past six tied prices,
-  eight events at one price or 256 orders in all, the orders are not walked
+  eight events at one price or 128 orders in all, the orders are not walked
   and the trade reads as unbounded (fail closed, and no edit's bound: above).
+  128 is 2 ** 7, the orders of one entry beside the seven stops a full group
+  holds, so any single full group is priced; two entries beside six stops, or
+  two tied prices of one entry and four stops each, are not (round 5: each
+  order is a whole walk, and 256 of them took a stop-edit snap past 500 ms).
   The whole-position walk's sized flatten from a flat also walks the stops at
   that flat's own trigger after it, once a bracketed entry there has filled
   (round 4, review A B2: long 1 @ 100, whole stops at 95 and 70, a sized
