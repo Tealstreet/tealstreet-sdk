@@ -360,6 +360,18 @@ impl Capabilities {
     /// `enforces_reduce_only`' bit, the flag word's last.
     pub const ENFORCES_REDUCE_ONLY_BIT: u32 = 31;
 
+    /// The venue itself enforces `order`'s reduce-only flag: the record says so
+    /// and the order is on a known non-spot market. The uncertain-placement fence
+    /// lets an order pass only on this answer, so it never differs from what hosts
+    /// read (TEAL-488). An unknown market, like an unknown venue, reads `false`.
+    pub fn reduce_only_enforced(&self, store: &crate::Store, order: &PlaceOrderOpts) -> bool {
+        self.enforces_reduce_only
+            && order.reduce_only == Some(true)
+            && store
+                .market(&order.symbol)
+                .is_some_and(|market| market.is_spot != Some(true))
+    }
+
     /// Three words: boolean flags, four-bit enum fields, then the option record
     /// (zero without options). Readers ignore words they do not know (layout in wire.mjs).
     pub fn write(&self, w: &mut FrameWriter<'_>) {

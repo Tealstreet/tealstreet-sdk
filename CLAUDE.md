@@ -59,8 +59,10 @@ The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag 
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
 so; each `true` cites both beside it. Unknown, older or unverified records read `false`
-(`enforcesReduceOnly()` in safe-cex). It is separate from `Venue::enforces_reduce_only`, the
-uncertain-placement fence's bypass, which has its own wider values.
+(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
+only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
+what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
+by proving the capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
