@@ -2509,10 +2509,95 @@ fn a_closed_entry_leaves_the_restart_record_with_its_legs() {
     assert_eq!(open["incomplete"], false);
     assert_eq!(open["pending_incomplete"], false);
 
+    // Omitted from a snapshot, mid-cancel or mid-amend is not closed.
+    let row = placed.h.engine.store().order(ENTRY).unwrap().clone();
+    for status in [
+        OrderStatus::Canceling,
+        OrderStatus::Updating,
+        OrderStatus::Creating,
+    ] {
+        placed.h.engine.store_mut().set_orders(vec![Order {
+            status,
+            ..row.clone()
+        }]);
+        let kept = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+        assert_eq!(
+            kept["placed"].as_array().unwrap().len(),
+            3,
+            "{status:?}: {kept}"
+        );
+    }
     placed.h.engine.store_mut().set_orders(vec![]);
+    let omitted = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    assert_eq!(omitted["placed"].as_array().unwrap().len(), 3, "{omitted}");
+
+    placed.h.engine.store_mut().set_orders(vec![Order {
+        status: OrderStatus::Canceled,
+        ..row
+    }]);
     let closed = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
     assert_eq!(closed["placed"], serde_json::json!([]), "{closed}");
     assert_eq!(closed["pending"], serde_json::json!([]), "{closed}");
+}
+
+/// A restored link is still only a pointer: a leg BingX reports cancelled since
+/// (moved in the BingX app, say) is named, never deleted by its old ID.
+#[test]
+fn a_stale_restored_leg_is_never_deleted() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let stem = placed.stem.clone();
+    let mut h = restarted(&stem);
+    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    cancel_restarted_entry(&mut h, &stem);
+    while let Some(request) = h.requests.first() {
+        assert_ne!(
+            request.method,
+            safe_cex_engine::Method::Delete,
+            "{}",
+            request.url
+        );
+        if request.url.contains("/trade/openOrders") {
+            h.reply(&open_orders(&[open_row(799, "TRIGGER_MARKET", "SELL")]));
+        } else {
+            let id = if request.url.contains("orderId=701") {
+                701
+            } else {
+                702
+            };
+            let mark = if id == 701 { 's' } else { 't' };
+            h.reply(&order_reply(&leg_row(mark, id, "SELL", "CANCELLED")));
+        }
+    }
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+}
+
+/// A session that lost pending-placement evidence exports no links, so a
+/// restarted engine cannot delete by an exact ID that evidence would fence.
+#[test]
+fn a_session_that_lost_pending_evidence_keeps_no_restart_links() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let mut links = restart_links(&record);
+    links["pending_incomplete"] = true.into();
+    let mut payload = vec![1];
+    payload.extend(serde_json::to_vec(&links).unwrap());
+    let forged = safe_cex_engine::restart_state::seal(SCOPE, &payload).unwrap();
+    let stem = placed.stem.clone();
+    let mut h = restarted(&stem);
+    assert!(!h.engine.restore_restart_state(SCOPE, &forged));
+    cancel_restarted_entry(&mut h, &stem);
+    assert_open_orders_read(&h);
+
+    // The same holds for a live session: importing overflowed state fences it,
+    // and its export then carries nothing.
+    import_link_change(&mut placed.h, |links| {
+        links["pending_incomplete"] = true.into()
+    });
+    let empty = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    assert_eq!(empty["placed"], serde_json::json!([]), "{empty}");
+    assert_eq!(empty["pending"], serde_json::json!([]), "{empty}");
+    assert_eq!(empty["pending_incomplete"], false, "{empty}");
 }
 
 /// An entry this engine has not yet seen open (its row not in the store yet) is
@@ -2555,10 +2640,10 @@ fn a_pending_leg_survives_a_restart_and_is_named() {
     let mut h = restarted(stem);
     assert!(h.engine.restore_restart_state(SCOPE, &record));
     cancel_restarted_entry(&mut h, stem);
-    if !h.requests.is_empty() {
-        assert_open_orders_read(&h);
-        h.reply(&open_orders(&[]));
-    }
+    // The unsent take-profit has no ID, so the symbol is read; the pending
+    // stop-loss still keeps the warning when that read finds nothing.
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[]));
     assert!(h.requests.is_empty(), "{:?}", h.requests);
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 }

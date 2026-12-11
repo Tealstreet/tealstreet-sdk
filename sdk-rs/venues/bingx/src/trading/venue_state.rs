@@ -172,7 +172,8 @@ impl Trading {
     }
 
     /// Restore [`Trading::export_restart_links`]; `false`, applying nothing,
-    /// for another version, malformed JSON or links outside their bounds.
+    /// for another version, malformed JSON, links outside their bounds or a
+    /// record claiming lost pending evidence.
     pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> bool {
         let Some((&RESTART_VERSION, json)) = bytes.split_first() else {
             return false;
@@ -180,11 +181,7 @@ impl Trading {
         let Ok(links) = serde_json::from_slice::<cascade::LinkState>(json) else {
             return false;
         };
-        if !links.valid() {
-            return false;
-        }
-        self.links.restore(links);
-        true
+        links.valid() && self.links.restore(links)
     }
 
     /// Replace the observations with a data source's; `false` leaves them as

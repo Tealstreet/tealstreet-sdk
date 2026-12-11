@@ -352,20 +352,24 @@ legs are never matched by price, size or order-ID adjacency.
 - **Fail closed.** Another version, malformed JSON, links outside the 768-row
   bounds or an invalid link applies nothing, and the account behaves as before.
 - **Bounded.** Besides those bounds, once the store's orders are loaded an
-  order this engine saw open and the store no longer holds open leaves the
-  record, and a closed linked entry takes its whole bracket (legs, pending
-  placements, scopes, proofs). An entry not yet seen open stays.
+  order this engine saw open and the store now shows closed or cancelled (or no
+  longer holds even a lost copy of) leaves the record, and a closed linked entry
+  takes its whole bracket (legs, pending placements, scopes, proofs). An entry
+  not yet seen open, omitted from a snapshot, or mid-create, -amend or -cancel stays.
 - **Pending legs stay pending.** A leg placement never confirmed still names its
   leg "may still be open" after the restart instead of settling on an empty read.
-- **Session markers do not travel.** The sticky incomplete-lineage and pending
-  overflow markers describe the exporting session, so the new engine starts
-  without them, as every restarted engine did before. Exact IDs still decide.
+- **Lost pending evidence keeps nothing.** A session whose pending-placement
+  evidence overflowed exports no links, and a record claiming that overflow is
+  refused, so the bit that fences exact IDs is never stripped from them.
+  The incomplete-lineage marker describes only the exporting session, so the new
+  engine starts without it, as every restarted engine did before.
 
 Residuals: the tab's sessionStorage does not reach a new tab or another device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
-a closed entry, a pending leg, another account's record and corrupt records.
+a closed entry, a stale restored leg, a pending leg, lost pending evidence,
+another account's record and corrupt records.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 

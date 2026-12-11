@@ -44,12 +44,15 @@ describe('restart state', () => {
   });
 
   it('gives the next engine for the same account what the last one kept', () => {
-    vi.stubGlobal('sessionStorage', storage());
+    const tab = storage();
+    vi.stubGlobal('sessionStorage', tab);
     const scope = restartStateScope('bingx', 'api-key-a')!;
     const saved = saveRestartState(engine(), scope);
     expect(saved).toBeDefined();
     // Unchanged state is not rewritten.
+    const setItem = vi.spyOn(tab, 'setItem');
     expect(saveRestartState(engine(), scope, saved)).toBe(saved);
+    expect(setItem).not.toHaveBeenCalled();
     const next = engine();
     expect(restoreRestartState(next, scope)).toBe(true);
     expect(next.restored).toHaveLength(1);

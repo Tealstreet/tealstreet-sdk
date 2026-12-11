@@ -552,7 +552,8 @@ impl Links {
     /// engine saw open and the store no longer holds open is dropped, and a
     /// closed linked entry takes its whole bracket (legs, pending placements,
     /// scopes and proofs) with it, since only cancelling an open entry cascades.
-    /// The session's sticky overflow markers stay with this session.
+    /// The incomplete-lineage marker stays with this session; a session that
+    /// lost pending evidence exports no links at all.
     pub(super) fn restart_snapshot(
         &mut self,
         jobs: &HashMap<CommandId, Run>,
@@ -570,13 +571,34 @@ impl Links {
         }
         let placed: HashSet<&str> = self.placed.iter().map(|(id, _)| id.as_str()).collect();
         self.seen_open.retain(|id| placed.contains(id.as_str()));
+        // Lost pending evidence must keep fencing exact IDs; with no way to carry
+        // that without fencing every later session, this session keeps no links.
+        if self.pending_incomplete {
+            return LinkState {
+                pending_incomplete: false,
+                ..LinkState::default()
+            };
+        }
         let mut state = self.snapshot(jobs);
         state.incomplete = false;
-        state.pending_incomplete = false;
+        if state.pending_incomplete {
+            return LinkState {
+                pending_incomplete: false,
+                ..LinkState::default()
+            };
+        }
         if !store.loaded().orders {
             return state;
         }
-        let closed = |id: &str| self.seen_open.contains(id) && !open(id);
+        // Closed only when the store says so, or no longer holds even a lost copy:
+        // an omitted row, or one mid-create, -amend or -cancel, is not proof.
+        let closed = |id: &str| {
+            self.seen_open.contains(id)
+                && store.order(id).map_or_else(
+                    || store.lost_order(id).is_none(),
+                    |order| matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled),
+                )
+        };
         let closed_stems: HashSet<String> = state
             .placed
             .iter()
@@ -604,11 +626,15 @@ impl Links {
         state
     }
     /// A restarted engine restores the links its predecessor for this same
-    /// account exported, through the same merge a handoff uses.
-    pub(super) fn restore(&mut self, mut state: LinkState) {
+    /// account exported, through the same merge a handoff uses. A record
+    /// claiming lost pending evidence is never exported, so it is refused.
+    pub(super) fn restore(&mut self, mut state: LinkState) -> bool {
+        if state.pending_incomplete {
+            return false;
+        }
         state.incomplete = false;
-        state.pending_incomplete = false;
         self.import(state);
+        true
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
