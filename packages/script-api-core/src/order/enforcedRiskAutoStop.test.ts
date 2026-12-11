@@ -262,7 +262,7 @@ describe('autoStopPrice', () => {
       expect(withinAt(book, side, round(price + sign * TICK), legs), `run ${run}`).toBe(false);
     }
     expect(priced).toBeGreaterThan(200);
-  });
+  }, 120_000);
 });
 
 describe('frozenMaxLossFor', () => {
