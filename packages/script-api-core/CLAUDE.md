@@ -143,6 +143,25 @@ before editing:
   an unreadable size refuses; data gaps follow the price-edit rules. A smaller
   stop moved past the market refuses with `pastMarket`: it fires at once, and
   what it leaves unstopped is not priced.
+- **A stop at or past the market fires at once, and the walk prices it there**
+  (TEAL-495). Ignored, as it was, the gate missed the flat it leaves: brackets
+  go with the position and later entries fill with nothing to close them
+  (stop-edit property, seed 22,100,001 run 38,971: counted 213.52 beside an
+  unbounded venue), and an edit moving it back to the loss side was judged
+  against a trade without it (run 36,906: 196.68 → 197.01 past a max loss of
+  50, admitted). `walkTrade` walks it at the reference, before anything on
+  the walk; a stop-limit then exits at the market where its limit is short of
+  it, and protects nothing where its limit is beyond it. A stop exactly at the
+  market is one of these (seed 55,100,001 run 6,872, short: priced at its far
+  limit there, a move back to the loss side passed and took the venue from
+  3.18 to 33.35 past a max loss of 20). What fills at once
+  (a market or profit-side entry, a heard fill, a candidate's at-once legs, a
+  place held from the start) may fill before that stop, closed with the
+  position, or after it with the stop gone: a new order is sent after it.
+  The walk prices only the first, so beside any of them the model is unknown
+  (`pastMarket`): the budget reads null, openings refuse `pastMarket`, and stop
+  edits follow the data-gap rules. Every other edit beside such a stop, or
+  moving it back, is modelled as usual against that trade.
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
   takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
   record of the stop, never a book row that may already hold the edit, and the
@@ -268,8 +287,18 @@ before editing:
   price name the way out: cancel the side's entries or move the stop past
   the market. The farther and smaller refusals, `overRisked` included, drop
   their "moving it closer still works" hint while entries rest. A stop moved
-  past the market at its size or larger still passes: it fires at once and
-  closes the trade, as a close does (R3). Farther must also cover every
+  past the market at its size or larger still passes, whatever the model
+  reads (`closeByStop`): it fires at once and closes the trade, or its size of
+  it, as a close does (R3). **A close by stop with entries resting passes too,
+  with a warning** (TEAL-495, decided): `{ kind: 'allow', warning: { message,
+entries } }` names every entry the trader can cancel (working rows and
+  reserved entries, never a heard fill or a market send in flight), since any
+  may fill once the trade has closed, with that stop gone; the host shows the
+  message with the edit. It is never refused: a market close and a cancel of
+  the stop, neither ever refused, leave the same book, so a refusal would
+  block only the close. The stop-edit property checks that only those entries
+  can raise the venue: where a close by stop does, the same edit with every
+  entry and reservation cancelled in both books raises nothing. Farther must also cover every
   entry, and a max-loss snap that would strand one is no answer. Fully
   stopped before, a farther (or larger and farther) edit that leaves part of
   the trade unstopped refuses, rather than being priced by its stopped part
@@ -859,7 +888,17 @@ before editing:
     gain: a lot held from the start pays no better than the market, one filled
     on the walk no better than its place, and every stop exits no better than
     the market at its trigger, nor than the reference. Every world's size is no more
-    than that world's at each step, so it bounds every split (fail closed).
+    than the bound world's at each step, so it bounds every split (fail closed).
+    Own brackets are the exception the size argument does not cover: a place
+    one world does not use brings its bracket into the bound world, and once
+    the bound world has gone flat a sized stop may take that place's extra
+    fill first, leaving the bracket to close a lot that world keeps. The count
+    stays fail-closed there only because each entry's bracket is also priced
+    apart, flat and open (at the record, or the farthest bracket), and that
+    dominates: review A of #4195 built such a book (long, flat, stops at 94,
+    92, 87.95 limited at 30 and a whole one at 79; entries at 95, at 93 with a
+    bracket at 88 resting at 87.9, and at 90 resting at 80), which counts
+    188.18 against a venue of 62.34 with brackets on the other entries.
     Review A B1: priced at the worst fill, a lot held from the start below the
     market gained at the stops that closed it; long, flat, whole stops at 77
     and 78, sized 0.35 at 92.125 limited at 73.5, 1.05 at 98.125 and 0.3 at
