@@ -109,6 +109,31 @@ describe('autoStopOpening', () => {
     }
   });
 
+  it('sizes down a ladder whose small rung would round to zero lots, keeping it at one lot (review of #4219)', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const legs = [
+      { price: 59_900, nativeSize: 0.003, marketFilled: false },
+      { price: 59_900, nativeSize: 2.332, marketFilled: false },
+    ];
+    expect(autoStopPrice(book, Long, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+    const result = autoStopOpening(book, Long, legs);
+    if (result.kind !== 'price') throw new Error('expected a size-down');
+    expect(result.legs[0].nativeSize).toBeGreaterThanOrEqual(book.lotStep ?? 1);
+    expect(result.sentSize).toBeLessThan(result.requestedSize);
+    expect(withinAt(book, Long, result.price, result.legs)).toBe(true);
+  });
+
+  it('tries the lot floor of an order that is not a whole number of lots', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const single = autoStopOpening(book, Long, [{ price: 60_000, nativeSize: 1_000, marketFilled: true }]);
+    if (single.kind !== 'price') throw new Error('expected a size-down');
+    // half a lot over the largest fit: never less than that fit (the old search stopped one lot short)
+    const offLot = single.sentSize + (book.lotStep ?? 1) / 2;
+    const result = autoStopOpening(book, Long, [{ price: 60_000, nativeSize: offLot, marketFilled: true }]);
+    if (result.kind !== 'price') throw new Error('expected a size-down');
+    expect(result.sentSize).toBeGreaterThanOrEqual(single.sentSize - 1e-12);
+  });
+
   it('scales every leg of a ladder by the same factor, each a whole number of lots', () => {
     const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
     const legs = [

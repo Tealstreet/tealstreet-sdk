@@ -2897,7 +2897,7 @@ export type EnforcedRiskAutoStopOpening =
 
 /**
  * The most `autoStopOpening` probes: whole-lot bisection over a size up to a billion lots takes 30, and each probe is
- * one `autoStopPrice` search. Past it the order is refused rather than searched further.
+ * one `autoStopPrice` search. Past it the largest size found so far is sent, which fits but may not be the largest.
  */
 const MAX_AUTO_STOP_CAP_PROBES = 32;
 
@@ -2923,20 +2923,27 @@ export const autoStopOpening = (
   const lotStep = book.lotStep;
   if (!validPrice(lotStep) || !(requestedSize > 0)) return whole;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
+  // every leg keeps at least one lot (never more than it asked for): a leg rounding to zero would make a smaller
+  // try fail where a larger one fit, and the search needs a fit that only grows with size (review of #4219)
   const scaled = (lots: number): readonly EnforcedRiskLeg[] => {
     const factor = sizeOf(lots) / requestedSize;
     return legs.map((leg) => ({
       ...leg,
-      nativeSize: roundToNearestMultipleDown(leg.nativeSize * factor, lotStep),
+      nativeSize: Math.min(
+        leg.nativeSize,
+        Math.max(lotStep, roundToNearestMultipleDown(leg.nativeSize * factor, lotStep)),
+      ),
     }));
   };
-  // lo: the most lots known to fit (0 for none); hi: the most that might
+  // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
+  // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
+  const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
   let lo = 0;
-  let hi = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep) - 1;
+  let hi = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
   let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
   let bestLegs: readonly EnforcedRiskLeg[] = [];
-  for (let probes = 0; lo < hi; probes++) {
-    if (probes >= MAX_AUTO_STOP_CAP_PROBES) return whole;
+  // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
+  for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
     const mid = Math.ceil((lo + hi) / 2);
     const tried = scaled(mid);
     const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried) : undefined;
