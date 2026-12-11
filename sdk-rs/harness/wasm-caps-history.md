@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — #4200 raises caps at 11e7d57b
+
+BingX bracket links across an engine restart (TEAL-501). At #4200 head `11e7d57b`, Rust SDK
+run 48700989439 measures the modules below over their caps; every other family passes. Rule 17
+gives ceil((measured + 10 KiB) / 1 KiB) KiB for each. The raise is the commit that adds this entry.
+
+Cause: the engine's scoped restart record (`safe_cex_engine::restart_state`), BingX's restart
+link export/restore and pruning (serde of `LinkState` from bytes), and the wasm
+`exportRestartState`/`restoreRestartState` bindings.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19699496 (job 149701145525) | 19687424 | 19709952 |
+| bingx | 2574874 (job 149701146004) | 2563072 | 2585600 |
+
 ## 2026-12-10 — Derive hosted statement signing
 
 Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
