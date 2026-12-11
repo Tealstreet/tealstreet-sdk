@@ -76,7 +76,8 @@ export function requestFailureFields(packet) {
 // Credential-shaped values: long opaque runs (hex signatures, base64 keys, tokens),
 // long digit runs (nonces, account and key indices) and named secret assignments.
 const SECRET_ASSIGNMENT = /\b(authorization|auth|signature|sign|api[-_]?key|key|secret|token|nonce|passphrase|password)\b(\s*[:=]\s*)(?:bearer\s+)?[^\s,;&)]+/gi;
-const OPAQUE_RUN = /[A-Za-z0-9+/_-]{24,}={0,2}/g;
+// A run needs a digit unless very long, so API words and paths survive; `/` splits runs.
+const OPAQUE_RUN = /(?=[A-Za-z+_-]*\d)[A-Za-z0-9+_-]{24,}={0,2}|[A-Za-z0-9+_-]{40,}={0,2}/g;
 const DIGIT_RUN = /\d{5,}/g;
 const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
 

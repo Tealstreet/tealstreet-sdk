@@ -33,6 +33,8 @@ test('preparation detail keeps the class and plain words, never credential-shape
     [`token: short-one, api_key=XYZ`, 'token: :redacted, api_key=:redacted'],
     [`POST https://h.test/x?sig=${secret} failed`, 'POST https://h.test/x?:query failed'],
     ['nonce 123456789 too low', 'nonce :n too low'],
+    ['refused (/api/v1/accountInactiveOrders) orders-tpsl-pending-algorithmic', 'refused (/api/v1/accountInactiveOrders) orders-tpsl-pending-algorithmic'],
+    [`key run x${'Ab'.repeat(25)}`, 'key run :redacted'],
     ['line\nbreak\u0000and\u2028more', 'line break and more'],
   ]) assert.equal(preparationDetail(Object.assign(new Error(message), { name: 'ProviderError' })), `ProviderError: ${words}`);
   assert.equal(preparationDetail(new RangeError('word '.repeat(100))).length, 'RangeError: '.length + 160);
