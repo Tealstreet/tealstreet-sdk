@@ -2004,6 +2004,7 @@ fn assert_dispatched_unknown(
     request: &safe_cex_engine::HttpRequest,
     status: u16,
     body: &str,
+    setting: bool,
 ) {
     use safe_cex_engine::{Method, Outcome};
     assert_ne!(
@@ -2033,14 +2034,14 @@ fn assert_dispatched_unknown(
         "{status} {body}: {error:?}"
     );
     let text = error.legacy_text().to_ascii_lowercase();
-    assert!(
-        text.contains("confirm")
-            && text
-                .to_ascii_lowercase()
-                .replace("check your open orders", "check open orders")
-                .contains("check open orders"),
-        "{text}"
-    );
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let guidance = if setting {
+        text.contains("check the setting before trying again") && !text.contains("open orders")
+    } else {
+        text.replace("check your open orders", "check open orders")
+            .contains("check open orders")
+    };
+    assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
         !text.contains("refused") && !text.contains("no stop"),
         "{text}"
@@ -2064,7 +2065,8 @@ fn dispatched_ambiguous_ordinary_writes_are_unknown_without_resend() {
             e.handle(2000., Event::Command(command));
             let writes = requests(&mut e);
             assert_eq!(writes.len(), 1, "{operation}: {writes:?}");
-            assert_dispatched_unknown(&mut e, &writes[0], status, body);
+            let setting = matches!(operation, "leverage" | "margin");
+            assert_dispatched_unknown(&mut e, &writes[0], status, body, setting);
         }
     }
 }
@@ -2114,7 +2116,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
                     .collect();
                 assert_eq!(writes.len(), 1);
             }
-            assert_dispatched_unknown(&mut e, &writes[0], status, body);
+            assert_dispatched_unknown(&mut e, &writes[0], status, body, false);
         }
     }
 }

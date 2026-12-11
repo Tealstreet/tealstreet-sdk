@@ -77,7 +77,8 @@ ends Unknown ends with `SETTING_GUIDANCE` ("Check the setting before trying agai
 of the order guidance. The engine records these commands in `IoCore::setting_commands` at
 dispatch, not in the request registry, because a venue may issue its request after the
 dispatch window. `finish_sealed_command` rewrites the error, its write-plan element errors and
-its reports; telemetry keeps the engine wording. Finishing the command or rejecting it at
+its reports, and `command_error` rewrites a venue's interim warning; telemetry keeps the engine
+wording. Finishing the command or rejecting it at
 entry clears the record, and any later dispatch reusing the id resets it. A stale completion
 (`Seal::Stale`) is not the command's end and leaves it in place.
 

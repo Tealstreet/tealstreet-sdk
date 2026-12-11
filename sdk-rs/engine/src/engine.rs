@@ -4170,7 +4170,11 @@ impl crate::engine::CoreCx<'_> {
     }
 
     pub fn command_error(&mut self, command: CommandId, message: impl Into<String>) {
-        let message = message.into();
+        let mut message = message.into();
+        // A setting's interim warning names the setting, like its terminal (TEALSTREET-NEXT-ESS).
+        if self.io.core.setting_commands.contains(&command) {
+            message = unknown_outcome::setting_guidance(&message);
+        }
         if command == 0 {
             self.notice(Level::Error, log_code::COMMAND_FAILED, message);
         } else {
