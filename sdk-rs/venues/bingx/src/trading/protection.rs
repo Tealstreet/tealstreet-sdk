@@ -400,6 +400,11 @@ pub(super) const LATER_WRITE_AUTH: safe_cex_engine::classify::CodeTable =
                 verdict: Verdict::Refused(ErrorKind::InvalidInput),
                 only: None,
             },
+            safe_cex_engine::classify::Row {
+                key: safe_cex_engine::classify::Key::Int(100421),
+                verdict: Verdict::Refused(ErrorKind::InvalidInput),
+                only: None,
+            },
         ],
         success: &[],
         unlisted: Verdict::Unknown(None),

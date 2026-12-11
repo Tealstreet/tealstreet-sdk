@@ -1,4 +1,4 @@
-//! After a 109400 timestamp refusal (`sign::timestamp`), one unsigned
+//! After a 109400 or 100421 timestamp refusal (`sign::timestamp`), one unsigned
 //! server-time read recalibrates this engine's protocol clock for every later
 //! stamp. The refused request itself was already re-signed on a fresh stamp and
 //! resent once at its own site: an engine retry cannot outlive its callback.
@@ -76,11 +76,11 @@ impl Bingx {
 fn clock_settled(cx: &mut Cx<'_, Pending>, measured: Result<(), String>) {
     let offset = cx.protocol_now() - cx.now;
     let message = match measured {
-        Ok(()) => format!(
-            "BingX server clock read after a timestamp refusal (109400): offset now {offset:+.0} ms"
-        ),
+        Ok(()) => {
+            format!("BingX server clock read after a timestamp refusal: offset now {offset:+.0} ms")
+        }
         Err(reason) => format!(
-            "BingX server clock read after a timestamp refusal (109400) failed ({reason}); keeping offset {offset:+.0} ms"
+            "BingX server clock read after a timestamp refusal failed ({reason}); keeping offset {offset:+.0} ms"
         ),
     };
     cx.notice(Level::Warn, code::REQUEST_FAILED, message);

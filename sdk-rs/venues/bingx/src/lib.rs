@@ -68,7 +68,7 @@ pub enum Pending {
         valid: bool,
     },
     Signed(Box<Signed>),
-    /// The unsigned server-time read after a 109400 timestamp refusal.
+    /// The unsigned server-time read after a timestamp refusal (109400 or 100421).
     Clock(clock::Probe),
     /// One FetchLeverage read under its engine-admitted metadata Plan.
     Metadata(Box<account::MetadataLeg>),
