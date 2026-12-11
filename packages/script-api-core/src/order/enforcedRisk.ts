@@ -2352,7 +2352,14 @@ export const autoStopPrice = (
     order.type !== OrderType.Market &&
     (order.reduceOnly || order.close === true || order.amount === 0) &&
     !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference));
-  const kept = book.orders.filter((order) => order.id !== options.stopOrderId && !ownedStop(order));
+  const owned = (order: Order) => order.id === options.stopOrderId || ownedStop(order);
+  // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
+  // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
+  // the host replaces it with a market stop.
+  if (book.orders.some((order) => owned(order) && validPrice(order.extra?.conditionalOrderPrice))) {
+    return none('unknown');
+  }
+  const kept = book.orders.filter((order) => !owned(order));
   const open = position.nativeSize > 0;
   const sideKey = isLong ? 'long' : 'short';
   const worldAt = (price: number): EnforcedRiskBook => ({

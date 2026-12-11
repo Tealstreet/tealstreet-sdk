@@ -96,6 +96,26 @@ describe('autoStopPrice', () => {
     expect(withinAt(withCloser, Long, result.price)).toBe(true);
   });
 
+  it('is unknown while the side holds a stop-limit, which a trigger move would leave at its own limit', () => {
+    for (const [side, trigger, limit] of [
+      [Long, 59_500, 59_400],
+      [Long, 59_800, 58_000],
+      [Short, 60_200, 62_000],
+    ] as const) {
+      const book = enforcedRiskBook({
+        positions: [openPosition(side, 0.1, 60_000)],
+        orders: [
+          {
+            ...stopOrder(side, trigger, 0, { id: 'whole', extra: { conditionalOrderPrice: limit } }),
+            symbol: 'BTCUSDT',
+          },
+        ],
+      });
+      expect(autoStopPrice(book, side, { stopOrderId: 'whole' })).toEqual({ kind: 'none', reason: 'unknown' });
+      expect(autoStopPrice(book, side)).toEqual({ kind: 'none', reason: 'unknown' });
+    }
+  });
+
   it('walks a manual whole stop at the price when no stop is named', () => {
     const position = openPosition(Long, 0.1, 60_000);
     const alone = autoStopPrice(enforcedRiskBook({ positions: [position] }), Long);
