@@ -538,6 +538,9 @@ impl Venue for Cryptocom {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             fresh_positions: true,
+            // `plan_place` sends exec_inst REDUCE_ONLY; it "can only reduce an existing position, not
+            // increase or open a new position" (exchange-developer.crypto.com trading.md, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -591,9 +594,6 @@ impl Venue for Cryptocom {
     }
     // reconcile_uncertain starts a fresh Orders+AdvancedOrders read at once.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh

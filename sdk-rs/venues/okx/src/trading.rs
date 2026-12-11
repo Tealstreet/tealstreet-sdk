@@ -3793,10 +3793,10 @@ impl Okx {
         }
         if uncertain && let Some(step) = job.steps.front().filter(|step| step.query.is_none()) {
             cx.command_error(command, unknown_text);
-            let unknown = format!("{unknown_text}; unconfirmed request {}", step.body);
+            // The request itself is in the Requests Log, never the user's text.
             note = Some(match note {
-                Some(note) => format!("{note}; {unknown}"),
-                None => unknown,
+                Some(note) => format!("{note}; {unknown_text}"),
+                None => unknown_text.to_owned(),
             });
             // Replyless failures are reported once by the engine's #3359 hook.
             // Native decoded replies keep their existing companion event.

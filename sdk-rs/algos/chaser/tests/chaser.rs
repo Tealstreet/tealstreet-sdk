@@ -317,6 +317,7 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }
@@ -3785,6 +3786,40 @@ async fn review_a_an_okx_fill_of_its_lot_rounded_size_refused_at_once_says_settl
             warnings(&port),
             port.errors()
         );
+    })
+    .await;
+}
+
+#[cfg(feature = "options")]
+#[tokio::test(start_paused = true)]
+async fn an_option_symbol_is_refused_at_start_and_a_perp_still_chases() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        port.store
+            .borrow_mut()
+            .option_symbols
+            .insert("BTCUSDT".into());
+        let cx = AlgoCx::new(port.clone(), Scope::new());
+        let factory = ChaserFactory::new(cx.clone());
+        let refused = factory.handle("chaser:start", BUY_ONE, &cx).unwrap_err();
+        assert_eq!(
+            refused,
+            "Chase isn’t available for options: BTCUSDT is an option market. Place a limit order instead."
+        );
+        assert_eq!(refused, safe_cex_algos::option_refusal("Chase", "BTCUSDT"));
+        // TWAP slices start through start_with_id: refused the same way.
+        let options = serde_json::from_str(BUY_ONE).unwrap();
+        let slice = factory.book().start_with_id("twap-1".into(), options);
+        assert_eq!(slice.unwrap_err(), refused);
+        settle(100).await;
+        assert!(port.placements().is_empty());
+        assert!(factory.book().active_chasers().is_empty());
+
+        port.store.borrow_mut().option_symbols.clear();
+        factory.handle("chaser:start", BUY_ONE, &cx).unwrap();
+        settle(100).await;
+        assert_eq!(port.placements().len(), 1, "a perp chase is unchanged");
     })
     .await;
 }

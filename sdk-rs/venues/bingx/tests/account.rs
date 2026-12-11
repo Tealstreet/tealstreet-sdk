@@ -1857,9 +1857,11 @@ fn signature_rejection_is_re_signed_and_resent_exactly_once() {
 const SERVER_TIME: &str = "/openApi/swap/v2/server/time";
 const TIMESTAMP_REFUSED: &str = r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#;
 const PLACE: &str = "/openApi/swap/v2/trade/order";
-const RESENT: &str = "BingX refused a request timestamp (109400); re-signing and resending it once at clock offset +0 ms";
-const RESYNCED: &str =
-    "BingX server clock read after a timestamp refusal (109400): offset now +3005 ms";
+/// BingX's own text for 100421 (TEALSTREET-NEXT-ENE/F6H), whose code also marks cancel-only markets.
+const TIMESTAMP_MISMATCH: &str = r#"{"code":100421,"msg":"Null timestamp or timestamp mismatch, try to  run our sample code  from the link https://bingx-api.github.io/docs/","data":{}}"#;
+const RESENT: &str =
+    "BingX refused a request timestamp; re-signing and resending it once at clock offset +0 ms";
+const RESYNCED: &str = "BingX server clock read after a timestamp refusal: offset now +3005 ms";
 
 fn place_one(h: &mut Harness, command: u32) -> HttpRequest {
     h.now += 1.0;
@@ -2052,6 +2054,58 @@ fn a_timestamp_refused_metadata_read_resends_once() {
     assert_eq!(sends(&h, "/trade/leverage"), 0);
     answer_server_time(&mut h);
     assert_eq!(sends(&h, SERVER_TIME), 0);
+}
+
+#[test]
+fn a_timestamp_mismatch_refused_read_resends_once_and_resyncs_the_clock() {
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let mode = h.take(MODE);
+    assert_eq!(stamp(&mode), h.now, "re-signed on a fresh stamp");
+    assert_eq!(count(&h, RESENT), 1);
+    answer_server_time(&mut h);
+    assert_eq!(count(&h, RESYNCED), 1);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    assert_eq!(sends(&h, MODE), 0, "no third send");
+    assert!(h.logs.iter().any(|l| l.contains("private request failed")));
+}
+
+#[test]
+fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps() {
+    let mut h = Harness::ready_with_orders(r#"{"code":0,"data":[]}"#);
+    let first = place_one(&mut h, 804);
+    h.now += 6_000.0;
+    h.reply(first.id, 200, TIMESTAMP_MISMATCH);
+    let second = h.take(PLACE);
+    assert_eq!(stamp(&second), h.now, "re-signed on a fresh stamp");
+    answer_server_time(&mut h);
+    h.reply(second.id, 200, TIMESTAMP_MISMATCH);
+    let (_, error) = h
+        .failures
+        .iter()
+        .find(|(id, _)| *id == 804)
+        .expect("surfaced");
+    // Refused at BingX's gateway before any processing: definitely not placed.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(sends(&h, PLACE), 0, "exactly one resend");
+
+    // Later requests stamp on BingX's clock, so recurring refusals stop.
+    let next = place_one(&mut h, 805);
+    assert_eq!(stamp(&next), h.now + 3_005.0);
+}
+
+#[test]
+fn a_100421_without_timestamp_text_is_not_a_clock_refusal() {
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    h.reply(
+        mode.id,
+        200,
+        r#"{"code":100421,"msg":"This pair is currently restricted from API trading","data":{}}"#,
+    );
+    assert_eq!(sends(&h, MODE) + sends(&h, SERVER_TIME), 0);
 }
 
 #[test]

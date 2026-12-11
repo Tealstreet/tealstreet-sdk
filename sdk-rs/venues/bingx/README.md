@@ -50,7 +50,12 @@ independent data source retires the original row; omission is not absence proof.
 A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
 names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends
 `reduceOnly`. Sending it as opening would open a second position, and BingX
-refuses that for its margin (`101204`). Stops with `close` keep `closePosition`.
+refuses that for its margin (`101204`). Stops with `close` keep `closePosition`. A
+full-position `STOP_MARKET`/`TAKE_PROFIT_MARKET` read over REST (quantity 0, `closePosition`) records exact native
+provenance like any other stop, so its trigger moves; the replacement resends
+`closePosition` and its native flags with the held opposite position's size as
+`quantity`, which swap requires beside `closePosition` as placement sends it.
+Without that position it is refused before the cancel (TEALSTREET-NEXT-F51).
 
 Hosts connect directly to REST `open-api.bingx.com`, internal public WebSocket
 `ws-market-swap.qq-os.com`, and private WebSocket `open-api-swap.bingx.com`.
@@ -76,7 +81,7 @@ and calibrated `protocol_now()` and caller-supplied bounds can both carry one.
 
 Writes are sequenced and never retried after transport failures. A refusal
 BingX makes before processing, a bad signature (100001) or a stale timestamp
-(109400 naming it), is re-signed and resent once on the initial write; later
+(109400 or 100421 naming it), is re-signed and resent once on the initial write; later
 ordered writes never resend after an accepted prefix. A timestamp resend reads
 BingX server time and recalibrates this account's signing clock. Batch inputs
 are formatted before the first write, retaining the existing input rules. Caller IDs are honored verbatim on
@@ -332,6 +337,47 @@ missing scope or generation capacity falls back to global uncertainty. Versions
 without supersession or market authority. Versions 1–4 still imply pending overflow
 uncertainty. No transport Unknown is resent.
 
+## Bracket links across an engine restart (TEAL-501)
+
+VENUE_STATE carries the links only between live engines. A sleep-wake rebuild,
+a re-registration or a reload starts a new engine with none, so cancelling an
+entry placed before it could only name its legs (TEALSTREET-NEXT-F5X).
+The engine now also exports its links as restart state
+(`Engine::export_restart_state`, `safe_cex_engine::restart_state`) sealed for an
+account scope the host chooses. The web page engine keeps it in the tab's
+sessionStorage under `bingx:` and a SHA-256 of the environment and API key (never the key) and
+gives it to the next page engine for that account
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
+every order write and every source frame the page engine applies, since a
+reload runs no dispose, and an engine that exports nothing removes it. Restored links go
+through the handoff import above, so a leg is still cancelled only by the exact
+order ID it was placed with, after the checks of step 3. The ruling stands:
+legs are never matched by price, size or order-ID adjacency.
+
+- **One account.** A record sealed for another scope is refused before any of
+  it is read; the host drops a record the engine refuses.
+- **Fail closed.** Another version, malformed JSON, links outside the 768-row
+  bounds or an invalid link applies nothing, and the account behaves as before.
+- **Bounded.** Besides those bounds, once the store's orders are loaded an
+  order this engine saw open and the store now shows closed or cancelled (or no
+  longer holds even a lost copy of) leaves the record, and a closed linked entry
+  takes its whole bracket (legs, pending placements, scopes, proofs). An entry
+  not yet seen open, omitted from a snapshot, or mid-create, -amend or -cancel stays.
+- **Pending legs stay pending.** A leg placement never confirmed still names its
+  leg "may still be open" after the restart instead of settling on an empty read.
+- **Lost pending evidence keeps nothing.** A session whose pending-placement
+  evidence overflowed exports no links, and a record claiming that overflow is
+  refused, so the bit that fences exact IDs is never stripped from them.
+  The incomplete-lineage marker describes only the exporting session, so the new
+  engine starts without it, as every restarted engine did before.
+
+Residuals: the tab's sessionStorage does not reach a new tab or another device,
+which still name their legs; a hosted (DELEGATED) engine keeps its own links in
+memory and is unaffected. Live check: not yet run, for want of a team BingX key;
+`tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
+a closed entry, a stale restored leg, a pending leg, lost pending evidence,
+another account's record and corrupt records.
+
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 
 A complete LIMIT/MARKET WebSocket update with no optional native attachment fields
@@ -349,7 +395,12 @@ unknown lineage remains conservative for any later cancellation.
 An order seen only on the stream has no REST absence proof. Incomplete, malformed
 or financially invalid updates (including a zero-price LIMIT, but not MARKET)
 still fence price edits until a fresh open-orders
-read; positive native protection stays sticky. The unsent refusal asks for an
+read; positive native protection stays sticky. A complete stream row that newly fences an open order
+reads open orders at once (or right after a read already in flight) instead of
+waiting for the host-scaled poll, so a replacement or new stop is movable again
+within one read (TEALSTREET-NEXT-F51). It runs once per newly fenced order: a row
+that REST cannot prove either stays fenced without another read, and sparse,
+zero-quantity or malformed evidence waits for the poll or its own re-read. The unsent refusal asks for an
 open-orders refresh and retry, and is an SDK order warning. If protection becomes
 uncertain after a destructive request was sent, its partial-outcome message and
 severity remain unchanged, including the accepted replacement ID.
@@ -478,6 +529,10 @@ response; no claim is made that one schema change explains all historical alerts
 Inspection streams a closed set of fields and types instead of constructing a JSON
 tree. Optional diagnostic storage keeps the engine's original two-byte footprint;
 ordinary errors and socket-auth queues retain their existing allocation budgets.
+An income page whose successful envelope carries `"data": null` is an empty page
+(TEALSTREET-NEXT-F5N: BingX's answer for an income window with no rows). Only an
+explicit `null` on income qualifies; a missing or non-array `data`, and any
+orders page, still fail as `dataShape`.
 
 REST order history accepts documented `PARTIALLYFILLED` as open and `FAILED` as
 canceled alongside the existing status spellings. Other unknown states still

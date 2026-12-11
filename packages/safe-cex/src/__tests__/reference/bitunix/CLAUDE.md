@@ -172,7 +172,7 @@ All three WS classes share the same fallback policy:
 
 - If `tealstreetWsRoute` option is set, starts with fallback URL
 - Otherwise, after **2 failed connection attempts** (MAX_ATTEMPTS) where **0 messages** were received on both the current and previous connection, switches to Tealstreet proxy URLs
-- Fallback URLs route through `bitunix-fapi-proxy-ja.tealstreet.io` or `bitunix-api-proxy-ja.tealstreet.io`
+- Public and futures fallbacks route through `bitunix-fapi-proxy-ja.tealstreet.io` / `bitunix-api-proxy-ja.tealstreet.io`; the private fallback is the trade tunnel relay (`routingTable.ts`), which authenticates the session and egresses from the proxy fleet
 - Emits `grafana-info` event when switching to fallback
 
 ### Reconnection

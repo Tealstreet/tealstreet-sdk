@@ -1,28 +1,45 @@
 import type { AxiosInstance } from 'axios';
-import type { Candle, ExchangeName, ExchangeOptions, OHLCVOptions, OrderBook } from '../../../types';
+import type {
+  Candle,
+  ExchangeName,
+  ExchangeOptions,
+  ExecutionsOptions,
+  IncomeHistoryOptions,
+  OHLCVOptions,
+  Order,
+  OrderBook,
+  OrderHistoryOptions,
+  PlaceOrderOpts,
+} from '../../../types';
 import type { DeriveCandleWindow } from './derive.public';
 
 import { BaseExchange } from '../../../exchanges/base';
 import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { createPublicAPI, deriveCall } from './derive.api';
+import { DeriveAccount } from './derive.account';
+import { createPrivateAPI, createPublicAPI, deriveCall, ownerWallet } from './derive.api';
+import { DeriveHistory } from './derive.history';
 import {
   deriveCandleWindow,
+  deriveNumber,
   emptyDeriveTicker,
   mapDeriveCandle,
   mapDeriveMarket,
   mapDeriveTicker,
 } from './derive.public';
+import { DeriveTrading } from './derive.trading';
 import {
   DERIVE_CANDLE_PERIODS,
   DERIVE_CANDLE_POLL_MS,
   DeriveCandle,
+  DeriveInstrument,
   DeriveInstrumentPage,
   DeriveSlimTicker,
 } from './derive.types';
+import { DerivePrivateWebSocket } from './derive.ws-private';
 import { DeriveWebSocket } from './derive.ws-public';
 
-const PRIVATE_UNAVAILABLE = 'Derive private accounts are not available yet';
+const UNSUPPORTED = 'Derive does not support this operation yet';
 
 type CandlePoll = { listeners: Set<(candle: Candle) => void>; last?: Candle; timer?: ReturnType<typeof setTimeout> };
 
@@ -36,7 +53,15 @@ const sameCandle = (a: Candle, b: Candle) =>
 
 export class DeriveExchange extends BaseExchange {
   publicXhr: AxiosInstance;
+  privateXhr: AxiosInstance;
   socket: DeriveWebSocket;
+  privateSocket: DerivePrivateWebSocket;
+  account: DeriveAccount;
+  trading: DeriveTrading;
+  history: DeriveHistory;
+  /** Signing data by instrument name, and each symbol's `(minp, maxp)` order price band. */
+  readonly instruments = new Map<string, DeriveInstrument>();
+  readonly bounds = new Map<string, [number, number]>();
   private readonly candlePolls = new Map<string, CandlePoll>();
 
   constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
@@ -44,10 +69,49 @@ export class DeriveExchange extends BaseExchange {
     this.publicXhr = createPublicAPI(opts, this);
     this.socket = new DeriveWebSocket(this);
     this.publicWebsocket = this.socket;
+    this.privateSocket = new DerivePrivateWebSocket(this);
+    this.privateXhr = createPrivateAPI(opts, this);
+    const subaccountId = (opts as { deriveSubaccountId?: number }).deriveSubaccountId;
+    this.account = new DeriveAccount({
+      store,
+      xhr: this.privateXhr,
+      wallet: ownerWallet(opts.key),
+      subaccountId,
+      marketById: (id) => this.store.markets.find((m) => m.id === id),
+      emitFill: (fill) => this.emitter.emit('fill', fill),
+      reportError: (error) => this.emitAndLogError(error),
+      disposed: () => this.isDisposed,
+    });
+    this.trading = new DeriveTrading({
+      store,
+      xhr: this.privateXhr,
+      wallet: ownerWallet(opts.key),
+      secret: opts.secret ?? '',
+      testnet: Boolean(opts.testnet),
+      subaccountId: () => this.account.subaccountId,
+      instrument: (id) => this.instruments.get(id),
+      bounds: (symbol) => this.bounds.get(symbol),
+      snapshot: () => this.account.snapshot(),
+    });
+    this.history = new DeriveHistory({
+      store,
+      xhr: this.privateXhr,
+      subaccountId: () => this.account.subaccountId,
+      disposed: () => this.isDisposed,
+    });
   }
 
+  /** Updates a symbol's held band from whichever bound the ticker row carries. */
+  recordBounds = (symbol: string, row: DeriveSlimTicker) => {
+    const band = this.bounds.get(symbol) ?? [0, 0];
+    const min = deriveNumber(row.minp);
+    const max = deriveNumber(row.maxp);
+    if (min !== undefined && min > 0) band[0] = min;
+    if (max !== undefined && max > 0) band[1] = max;
+    this.bounds.set(symbol, band);
+  };
+
   start = async (): Promise<void> => {
-    if (!this.options.publicDataOnly) this.rejectPreflight(PRIVATE_UNAVAILABLE);
     const external = await this.initExternalPublicData();
     if (!external) {
       const markets = await this.fetchMarkets();
@@ -65,6 +129,11 @@ export class DeriveExchange extends BaseExchange {
         this.store.markets.map((row) => row.symbol),
       );
       this.socket.connectAndSubscribe();
+    }
+    if (!this.options.publicDataOnly) {
+      await this.account.start();
+      if (!this.isDisposed) this.privateSocket.connectAndSubscribe();
+      return;
     }
     applyReferenceFixture(
       this.store,
@@ -93,6 +162,7 @@ export class DeriveExchange extends BaseExchange {
     }
     const markets = rows.flatMap((row) => {
       const market = mapDeriveMarket(row);
+      if (market) this.instruments.set(market.id, row);
       return market ? [market] : [];
     });
     if (
@@ -112,6 +182,7 @@ export class DeriveExchange extends BaseExchange {
     );
     return this.store.markets.map((market) => {
       const row = result.tickers?.[market.id];
+      if (row) this.recordBounds(market.symbol, row);
       return row ? mapDeriveTicker(emptyDeriveTicker(market), row) : emptyDeriveTicker(market);
     });
   };
@@ -188,19 +259,33 @@ export class DeriveExchange extends BaseExchange {
     };
   };
 
-  fetchOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  fetchPositions = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  fetchBalance = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  placeOrder = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  placeOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  cancelOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  cancelSymbolOrders = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  updateOrder = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  setLeverage = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  changeMarginType = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
-  changePositionMode = () => this.rejectPreflight(PRIVATE_UNAVAILABLE);
+  fetchOrders = async () => {
+    await this.account.snapshot();
+    return this.store.orders;
+  };
+  fetchPositions = async () => {
+    await this.account.snapshot();
+    return this.store.positions;
+  };
+  fetchBalance = async () => {
+    await this.account.snapshot();
+    return this.store.balance;
+  };
+  placeOrder = (opts: PlaceOrderOpts) => this.trading.placeOrders([opts]);
+  placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
+  cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
+  cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
+  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) => this.trading.updateOrder(opts);
+  fetchHistoricalFills = (opts: ExecutionsOptions) => this.history.fetchHistoricalFills(opts);
+  fetchHistoricalOrders = (opts?: OrderHistoryOptions) => this.history.fetchHistoricalOrders(opts);
+  fetchIncomeHistory = (opts?: IncomeHistoryOptions) => this.history.fetchIncomeHistory(opts);
+  setLeverage = () => this.rejectPreflight(UNSUPPORTED);
+  changeMarginType = () => this.rejectPreflight(UNSUPPORTED);
+  changePositionMode = () => this.rejectPreflight(UNSUPPORTED);
 
   dispose() {
+    this.account.dispose();
+    this.privateSocket.dispose();
     for (const poll of this.candlePolls.values()) if (poll.timer) clearTimeout(poll.timer);
     this.candlePolls.clear();
     super.dispose();

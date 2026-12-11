@@ -1321,10 +1321,8 @@ mod tests {
         ] {
             let text = format!("We couldn’t confirm this {what} change. {action}");
             assert_eq!(
-                join_note(&text, &format!("{text}; unconfirmed request {{}}")),
-                format!(
-                    "We couldn’t confirm this {what} change; unconfirmed request {{}}. {action}"
-                )
+                join_note(&text, &format!("{text}; 2 orders were placed")),
+                format!("We couldn’t confirm this {what} change; 2 orders were placed. {action}")
             );
         }
     }

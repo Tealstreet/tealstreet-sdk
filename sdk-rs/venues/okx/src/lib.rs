@@ -1014,9 +1014,6 @@ impl Venue for Okx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn capture_http_reconciliation(
         &self,
@@ -1441,6 +1438,7 @@ impl Venue for Okx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     });

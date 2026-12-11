@@ -6,11 +6,12 @@ publish.workspace = true
 
 [dependencies]
 safe-cex-crypto.workspace = true
-safe-cex-engine = { workspace = true, features = ["managed-sockets"] }
+safe-cex-engine = { workspace = true, features = ["managed-sockets", "address-nonce", "condition-waits"] }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+safe-cex-crypto = { workspace = true, features = ["secp256k1", "address-nonce"] }
 safe-cex-engine = { workspace = true, features = ["test-support"] }
 alloy-dyn-abi.workspace = true
 alloy-primitives.workspace = true

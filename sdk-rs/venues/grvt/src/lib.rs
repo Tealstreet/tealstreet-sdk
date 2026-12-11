@@ -953,6 +953,9 @@ impl Venue for Grvt {
             cancel_all: safe_cex_engine::CancelAll::Native,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
             account: safe_cex_engine::AccountLookup::Query,
+            // `placement_with_maximum_check` signs `ro`, legs included; "Order must reduce the position
+            // size, or be cancelled" (gravity-technologies/api-spec schemas/order.md, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1150,6 +1153,7 @@ impl Venue for Grvt {
                     is_spot: Some(false),
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
                     taker_fee: None,
                     maker_fee: None,
                 });

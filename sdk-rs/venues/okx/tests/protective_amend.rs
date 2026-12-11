@@ -492,7 +492,8 @@ fn unknown_exception_protective_cancel_replace() {
             .collect();
         assert_eq!(failures.len(), 1);
         assert_unknown_message(failures[0], ENGINE_UNKNOWN_TEXT);
-        assert!(failures[0].message.contains("91"));
+        // The request stays out of the user's text; the event names it (TEAL-481).
+        assert!(!failures[0].message.contains("91") && !failures[0].message.contains('{'));
         assert!(failures[0].partial.is_none());
         assert!(failures[0].protection.is_none());
         let events: Vec<_> = out

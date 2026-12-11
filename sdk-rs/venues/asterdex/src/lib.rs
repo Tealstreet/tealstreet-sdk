@@ -953,6 +953,7 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     };
@@ -991,9 +992,6 @@ impl Venue for AsterDex {
 
     // reconcile_uncertain starts a fresh open-orders read at once.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
 

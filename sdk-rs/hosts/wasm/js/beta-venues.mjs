@@ -30,6 +30,7 @@ const betaVenues = Object.freeze({
   coinbase: { family: 'coinbase' },
   coinbasespot: { family: 'coinbase' },
   cryptocom: { family: 'cryptocom' },
+  derive: { family: 'derive' },
   grvt: { family: 'grvt' },
   hyperliquid: { family: 'hyperliquid' },
   hyperliquidspot: { family: 'hyperliquid' },

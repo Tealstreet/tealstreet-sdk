@@ -40,6 +40,7 @@ export function readMarketFrame(frame: Frame, markets = frame.markets()): Market
       isPerpetual: flag(MARKET_FLAG.PERPETUAL),
       isExpiring: flag(MARKET_FLAG.EXPIRING),
       isReadOnly: flag(MARKET_FLAG.READ_ONLY),
+      isolatedOnly: flag(MARKET_FLAG.ISOLATED_ONLY),
       takerFee: readOptionalNumber(markets.takerFee[i]),
       makerFee: readOptionalNumber(markets.makerFee[i]),
     });

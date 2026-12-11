@@ -3,7 +3,8 @@
 Protective-amend guards that end before a mutation carry the closed cause
 `PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
 missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
-EQQ, EYP, EZN). The cause survives worker command classification and diagnostic
+EQQ, EYP, EZN), and Hyperliquid's refusal of linked TP/SL edits it cannot carry
+(DZG). The cause survives worker command classification and diagnostic
 tags; a typed `order.rejected` notice is a warning. Command completion and journal
 projection drop it for any other outcome, protection loss/restoration, partial
 counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.

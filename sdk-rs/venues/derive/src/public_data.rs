@@ -100,6 +100,7 @@ impl Instrument<'_> {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: self.taker_fee_rate.map(|n| n.0),
             maker_fee: self.maker_fee_rate.map(|n| n.0),
         };
@@ -129,6 +130,11 @@ pub struct SlimTicker {
     pub f: Option<Option<Number>>,
     #[serde(default)]
     pub stats: Option<Stats>,
+    /// The lowest and highest price an order may carry now; a market order's limit.
+    #[serde(default)]
+    pub minp: Option<Number>,
+    #[serde(default)]
+    pub maxp: Option<Number>,
 }
 #[derive(Debug, Default, Deserialize)]
 pub struct Stats {
@@ -147,6 +153,15 @@ fn present_number<'de, D: serde::Deserializer<'de>>(
     Option::<Number>::deserialize(deserializer).map(Some)
 }
 impl SlimTicker {
+    /// Updates the held `(minp, maxp)` band from whichever bound the row carries.
+    pub fn bounds(&self, band: &mut (f64, f64)) {
+        if let Some(n) = self.minp.filter(|n| n.0.is_finite() && n.0 > 0.) {
+            band.0 = n.0;
+        }
+        if let Some(n) = self.maxp.filter(|n| n.0.is_finite() && n.0 > 0.) {
+            band.1 = n.0;
+        }
+    }
     pub fn apply(&self, ticker: &mut Ticker) {
         if let Some(n) = self.b {
             ticker.bid = n.0;

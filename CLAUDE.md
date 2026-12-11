@@ -55,6 +55,15 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
+the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
+`true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
+so; each `true` cites both beside it. Unknown, older or unverified records read `false`
+(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
+only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
+what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
+by proving the capability.
+
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
 GRVT, Backpack limit entries, Hyperliquid and WOO, whose one positional algo holding both

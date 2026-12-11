@@ -539,6 +539,8 @@ export interface EngineBridgeConstruction {
   apiKeyIndexRequired: boolean;
   isolatedBookSubscriptions: boolean;
   dispatchSigning:boolean;
+  /** `key` is a public address the engine reads, kept under dispatch signing; absent is false. */
+  publicKey?: boolean;
   /** Declared read-key policy; absent installs the read key as before. */
   readCredentials?: 'validateOnly' | 'publicRead';
   helpers?: EngineHelperCapabilities;
@@ -584,6 +586,10 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Venue state kept across an engine restart for one account scope. */
+  exportRestartState?(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): boolean;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -616,7 +622,7 @@ export interface WasmEngineLike {
   httpCommandOwner?(request: number): number | undefined;
   httpPreparationPending?(preparation: string): boolean;
   httpPrepared?(preparation: string, resource: string, expiresAt: number | undefined, now: number): string;
-  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number): string;
+  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number, detail?: string): string;
   /** Scalar status only: never drain work before the synchronous handoff. */
   httpClaim?(permit: string, now: number): string;
   httpGroupPending?(permit: string): boolean;
@@ -664,6 +670,10 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Venue state to keep for `scope` (the account) across an engine restart. */
+  exportRestartState(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

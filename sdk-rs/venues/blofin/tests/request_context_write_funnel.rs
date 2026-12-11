@@ -1299,8 +1299,11 @@ fn a_malformed_row_with_a_stored_copy_does_not_hold_the_uncertain_fence() {
     assert_eq!(count(&h, "batch-orders"), 1, "the row predates the write");
 }
 
+// TEAL-488: these two pinned "closes are never fenced". The fence now admits a
+// reduce-only close only where `enforcesReduceOnly` is proven, and BloFin's is not,
+// so the close waits for the reconcile read like any order.
 #[test]
-fn a_new_malformed_row_keeps_openings_fenced_but_a_reduce_only_close_is_sent() {
+fn a_new_malformed_row_keeps_openings_and_unproven_closes_fenced() {
     let mut h = seeded();
     command(&mut h, place(810, 1.0));
     reply(&mut h, "batch-orders", 503, "Service Unavailable");
@@ -1314,17 +1317,26 @@ fn a_new_malformed_row_keeps_openings_fenced_but_a_reduce_only_close_is_sent() {
     );
     assert_eq!(failure(&h, 811).outcome, Some(Outcome::NotSent));
     command(&mut h, reduce_only_close(812));
-    assert_eq!(count(&h, "batch-orders"), 1, "closes are never fenced");
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 812).outcome, Some(Outcome::NotSent));
 }
 
 #[test]
-fn a_reduce_only_close_is_sent_while_the_reconcile_read_is_still_out() {
+fn a_reduce_only_close_waits_for_the_reconcile_read() {
     let mut h = seeded();
     command(&mut h, place(820, 1.0));
     reply(&mut h, "batch-orders", 503, "Service Unavailable");
     assert_eq!(failure(&h, 820).outcome, Some(Outcome::Unknown));
     command(&mut h, reduce_only_close(821));
-    assert_eq!(count(&h, "batch-orders"), 1);
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 821).outcome, Some(Outcome::NotSent));
+    answer_census(&mut h, "");
+    command(&mut h, reduce_only_close(822));
+    assert_eq!(
+        count(&h, "batch-orders"),
+        1,
+        "the clean read lifts the fence"
+    );
 }
 
 #[test]

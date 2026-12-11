@@ -101,9 +101,9 @@ settings. Native amendments send a fresh `newClientOid`; cancellation retains
 the original native `loss_plan` or `pos_loss` identity. Ambiguous writes halt the remaining writes of that action and are
 never retried. This is the recorded stop-after-UNKNOWN parity exception
 (Sean/daxx, 2026-11-08): legacy TS can continue after an unproven acknowledgement.
-Venue-authored terminal write failures retain acknowledged IDs and name the
-unconfirmed request with
-`We couldn’t confirm this change. Check your open orders before trying again.`; the companion
+Venue-authored terminal write failures retain acknowledged IDs and say
+`We couldn’t confirm this change. Check your open orders before trying again.`.
+The request itself stays out of that text (TEAL-481); the Requests Log records it. The companion
 `order.outcome_unknown` event emits once for native uncertainty or an engine-sealed
 Unknown, including frame-fed HTTP and transport failures. Its fields match NX
 #9262: `command` is `command-<ID>`, `outcome` is `unknown`, `request` is the opaque

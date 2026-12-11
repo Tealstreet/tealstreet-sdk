@@ -2,7 +2,10 @@ import type { AxiosInstance } from 'axios';
 import type { BaseExchange } from '../../../exchanges/base';
 import type { ExchangeOptions } from '../../../types';
 
+import { getAddress } from 'ethers';
+
 import { installTransportAdapter, safeCexAxiosCreate } from '../../../safeCexAxiosCreate';
+import { signLogin } from './derive.account';
 import { DERIVE_MAINNET_REST_URL, DERIVE_TESTNET_REST_URL } from './derive.types';
 
 export const createPublicAPI = (options: ExchangeOptions, exchange: BaseExchange): AxiosInstance => {
@@ -15,6 +18,28 @@ export const createPublicAPI = (options: ExchangeOptions, exchange: BaseExchange
     exchange,
   );
   installTransportAdapter(xhr, options, exchange.name);
+  return xhr;
+};
+
+/** The owner wallet in checksum form, accepted with or without `0x`; anything else unchanged. */
+export const ownerWallet = (key: string | undefined): string => {
+  try {
+    return getAddress(key ?? '');
+  } catch {
+    return key ?? '';
+  }
+};
+
+/** Private calls carry fresh `X-Derive*` login headers signed by the session key. */
+export const createPrivateAPI = (options: ExchangeOptions, exchange: BaseExchange): AxiosInstance => {
+  const xhr = createPublicAPI(options, exchange);
+  xhr.interceptors.request.use(async (config) => {
+    const { timestamp, signature } = await signLogin(options.secret ?? '');
+    config.headers.set('X-DeriveWallet', ownerWallet(options.key));
+    config.headers.set('X-DeriveTimestamp', timestamp);
+    config.headers.set('X-DeriveSignature', signature);
+    return config;
+  });
   return xhr;
 };
 

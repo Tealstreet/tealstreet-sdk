@@ -144,6 +144,8 @@ pub struct Account {
     balance_revision: u64,
     orders_in_flight: Option<u64>,
     source_orders_owed: bool,
+    /// A streamed open order lacked attachment proof while a read older than it was in flight.
+    attachment_proof_owed: bool,
     positions_in_flight: Option<u64>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
@@ -726,6 +728,19 @@ impl Account {
             .then_some(PrimaryReason::PostUnknownOrderRead);
         self.start_order_read(cx, credentials, primary);
     }
+    /// A streamed open order has no REST proof of absent TP/SL, which fences its
+    /// price moves; read now rather than at the host-scaled poll (TEALSTREET-NEXT-F51).
+    pub(crate) fn read_attachment_proof(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+    ) {
+        if self.orders_in_flight.is_some() {
+            self.attachment_proof_owed = true;
+        } else {
+            self.fetch_orders(cx, credentials);
+        }
+    }
     /// The snapshot that clears an uncertain-write fence is Primary-signed, so a
     /// read key can never be the read that proves the trading account's orders.
     pub(crate) fn reconcile_orders(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -750,6 +765,7 @@ impl Account {
         credentials: &Credentials,
         primary: Option<PrimaryReason>,
     ) {
+        self.attachment_proof_owed = false;
         let Some(owner) = self.orders_read_sequence.checked_add(1) else {
             cx.notice(
                 Level::Warn,
@@ -1609,7 +1625,9 @@ impl Account {
                 }
             }
         }
-        if self.source_orders_owed && self.orders_in_flight.is_none() {
+        if (self.source_orders_owed || self.attachment_proof_owed)
+            && self.orders_in_flight.is_none()
+        {
             self.fetch_orders(cx, credentials);
         }
     }
@@ -2302,11 +2320,16 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
     {
         return None;
     }
-    let quantity = native.quantity.filter(|q| q.is_finite() && *q > 0.0)?;
     let stop = matches!(
         native.kind.as_ref(),
         "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
     );
+    // A full-position stop reads quantity 0 and closes whatever the position holds (F51).
+    let full = matches!(native.kind.as_ref(), "STOP_MARKET" | "TAKE_PROFIT_MARKET")
+        && native.close_position == Some(true);
+    let quantity = native
+        .quantity
+        .filter(|q| q.is_finite() && (*q > 0.0 || (full && *q == 0.0)))?;
     if !stop && !(native.kind == "LIMIT" && native.reduce_only == Some(true)) {
         return None;
     }

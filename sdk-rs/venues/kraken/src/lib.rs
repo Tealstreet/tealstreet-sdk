@@ -658,9 +658,6 @@ impl Venue for Kraken {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
     }
@@ -731,6 +728,10 @@ impl Venue for Kraken {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             fresh_positions: true,
+            // `prepare_order` sends reduceOnly on every shape; "Any order which increases an existing
+            // position will be rejected" (futures send-order) and "it cannot increase or open new
+            // positions" (futures websocket open_orders), docs.kraken.com (TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1016,6 +1017,7 @@ impl Venue for Kraken {
                         is_spot: Some(false),
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     });

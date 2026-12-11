@@ -32,6 +32,9 @@ const LIGHTER_READ_AUTH_PATHS = new Set([
   '/api/v1/accountLimits',
   // AGT-45: placement proof and the guarded-edit cancel/put-back proofs read orders by client index.
   '/api/v1/accountOrders',
+  // TEAL-514: a guarded stop/TP edit signs its nonce and builder-approval reads (trading.rs `trade_read`).
+  '/api/v1/nextNonce',
+  '/api/v1/account',
 ]);
 const LIGHTER_TIER_AUTH_PATH = '/api/v1/changeAccountTier';
 // sign.rs AuthRecipe: deadline:account:key-index:hex(80-byte Schnorr signature).

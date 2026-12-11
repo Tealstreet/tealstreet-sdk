@@ -68,7 +68,7 @@ pub enum Pending {
         valid: bool,
     },
     Signed(Box<Signed>),
-    /// The unsigned server-time read after a 109400 timestamp refusal.
+    /// The unsigned server-time read after a timestamp refusal (109400 or 100421).
     Clock(clock::Probe),
     /// One FetchLeverage read under its engine-admitted metadata Plan.
     Metadata(Box<account::MetadataLeg>),
@@ -240,14 +240,18 @@ impl Bingx {
         }
     }
 
-    fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+    fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
         for (id, attached) in self.account.drain_protection_evidence() {
             self.trading.observe_protection_evidence(id, attached);
         }
+        // Only a complete row REST can answer earns a read: sparse or zero-quantity
+        // evidence stays fenced for the poll, and malformed events already re-read.
+        let mut unproven = false;
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
-            self.trading
+            unproven |= self
+                .trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
@@ -255,6 +259,12 @@ impl Bingx {
             self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
+        if unproven
+            && !cx.frame_fed()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.read_attachment_proof(cx, credentials);
+        }
     }
 
     /// Market-indexed side tables follow their symbols across a catalogue refresh.
@@ -953,9 +963,6 @@ impl Venue for Bingx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
@@ -1051,6 +1058,12 @@ impl Venue for Bingx {
         if !self.trading.apply_venue_state(state, cx.store) {
             cx.venue_state_unreadable("Unreadable BingX venue state from the data source");
         }
+    }
+    fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        Some(self.trading.export_restart_links(store))
+    }
+    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+        self.trading.restore_restart_links(state)
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.refresh_observed(cx.store);
@@ -1159,6 +1172,7 @@ impl Venue for Bingx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     }

@@ -553,9 +553,11 @@ impl Hyperliquid {
             .as_ref()
             .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
             .filter(|job| {
-                job.amend_source
-                    .as_ref()
-                    .is_some_and(|id| self.account.native_linked_orders.contains(id))
+                (!job.linked_entry || job.journal.pending())
+                    && job
+                        .amend_source
+                        .as_ref()
+                        .is_some_and(|id| self.account.native_linked_orders.contains(id))
             })
             && let Some(plan) = job
                 .custody
@@ -735,7 +737,7 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 };
 const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
-const POST_ONLY: &str = "Post only order would have immediately matched";
+pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
@@ -792,34 +794,53 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
     };
 // Official Error responses / PerpMargin is a definite per-row rejection.
 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
+    place_refusal("Insufficient margin to place order."),
+    // BadAloPx: the normalized native row message proves post-only would match.
+    // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+    safe_cex_engine::classify::Row {
+        key: safe_cex_engine::classify::Key::Message(POST_ONLY),
+        verdict: safe_cex_engine::classify::Verdict::RefusedCause(
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ),
+        only: Some(safe_cex_engine::classify::Intent::Place),
+    },
+    place_refusal(REDUCE_ONLY),
+    place_refusal("Order must have minimum value of $10."),
+    place_refusal("Order could not immediately match against any resting orders."),
+    place_refusal("Order has invalid price."),
+    place_refusal("Order has invalid size."),
+    place_refusal("Order has zero size."),
+    place_refusal("Builder fee has not been approved."),
+    place_refusal("Reduce-only is invalid for spot trading."),
+    // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
+    // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
+    place_refusal("Placing trigger orders is not enabled on spot trading yet."),
+];
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
-    rows: &[
-        place_refusal("Insufficient margin to place order."),
-        // BadAloPx: the normalized native row message proves post-only would match.
-        // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
-        safe_cex_engine::classify::Row {
-            key: safe_cex_engine::classify::Key::Message(POST_ONLY),
-            verdict: safe_cex_engine::classify::Verdict::RefusedCause(
-                safe_cex_engine::ErrorCause::PostOnlyWouldTake,
-            ),
-            only: Some(safe_cex_engine::classify::Intent::Place),
-        },
-        place_refusal(REDUCE_ONLY),
-        place_refusal("Order must have minimum value of $10."),
-        place_refusal("Order could not immediately match against any resting orders."),
-        place_refusal("Order has invalid price."),
-        place_refusal("Order has invalid size."),
-        place_refusal("Order has zero size."),
-        place_refusal("Builder fee has not been approved."),
-        place_refusal("Reduce-only is invalid for spot trading."),
-        // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
-        // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
-        place_refusal("Placing trigger orders is not enabled on spot trading yet."),
-    ],
+    rows: &PLACE_REFUSALS,
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
     status: &[],
 };
+/// "Error placing new order during modify: …" carries the new order's own placement
+/// refusal, after HL's cancel ran: the same rows, read under the modify's Amend intent.
+pub(super) const MODIFY_PLACEMENT: safe_cex_engine::classify::CodeTable =
+    safe_cex_engine::classify::CodeTable {
+        rows: &scoped(PLACE_REFUSALS, safe_cex_engine::classify::Intent::Amend),
+        ..BATCH
+    };
+const fn scoped<const N: usize>(
+    mut rows: [safe_cex_engine::classify::Row; N],
+    intent: safe_cex_engine::classify::Intent,
+) -> [safe_cex_engine::classify::Row; N] {
+    let mut index = 0;
+    while index < N {
+        rows[index].only = Some(intent);
+        index += 1;
+    }
+    rows
+}
 impl Request {
     pub(crate) fn reconciliation(
         &self,

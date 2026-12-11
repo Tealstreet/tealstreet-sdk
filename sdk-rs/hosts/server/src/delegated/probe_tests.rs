@@ -1757,7 +1757,8 @@ fn generated_readiness_matches_every_per_venue_record() {
         );
         count += 1;
     }
-    assert_eq!(count, 41);
+    // 42 since derive.json (excluded until its live Hosted test) joined the catalog.
+    assert_eq!(count, 42);
     assert!(!cosigned_ready(&crate::envelope::InitPayload {
         exchange_name: "future-unproved-venue".into(),
         ..Default::default()

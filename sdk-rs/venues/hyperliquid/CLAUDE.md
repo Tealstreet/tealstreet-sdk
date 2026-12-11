@@ -7,7 +7,9 @@ missing or explicitly excluded rows refuse. See `sdk-rs/venues/hyperliquid/READM
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its
-captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+captured validation refusals leave the order unchanged. HL rests every modified order as ALO
+even when sent GTC, so a crossed book loses it as post-only; a documented place refusal
+after the cancel is a known partial, unfenced (F23). A GTC price that may execute keeps
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
@@ -26,6 +28,15 @@ wire price. Mid/mark eligibility alone does not establish passivity. Missing/sta
 quotes get one bounded on-demand depth read after sizing; unavailable or crossing
 evidence refuses NotSent before release, including HIP-3. A later venue refusal can
 still report a cancelled original. Socket retirement clears retained BBO evidence.
+At sizing, a quote with less than one second of freshness left counts as missing,
+because HL pushes bbo only on change and a quiet book's quote can expire before
+release (F3N).
+
+A price-only native modify of an unfilled `normalTpsl` entry keeps its children
+(live 2026-12-09), so the sizing read admits it (`Job::linked_entry`). Other linked
+amends (DZG) refuse as `PROTECTIVE_AMEND_REFUSED` NotSent warnings. Frame-fed
+unverified entry linkage (F1W) keeps its untyped prefixed text: NX groups it by that. HL does not resize children on modify,
+so the final release claim withdraws an admission once a fill is seen.
 
 Protective source capture distinguishes positions still loading (NotSent, try again)
 from a loaded account with no matching position (the existing closed-position refusal).
@@ -40,3 +51,10 @@ reply proving `children: []` and `reduceOnly: false`. Keep those prerequisites o
 of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
+
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
+
+`onlyIsolated` or `marginMode: strictIsolated | noCross` meta (`Instrument::isolated_only`)
+fills both the private `isolated_only` set behind the cross refusal and the public
+`Market.isolated_only` (TEAL-505); other markets leave it unset. The refusal stays as the backstop.
