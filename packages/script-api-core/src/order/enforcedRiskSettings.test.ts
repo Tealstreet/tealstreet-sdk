@@ -40,7 +40,7 @@ describe('enforced risk settings', () => {
       maxLossByKind: { percentOfAdjustedBalance: 1 },
       bufferBps: 12,
       accountOverrides: {
-        main: { maxLoss: { kind: 'amount', value: 250 }, maxLossByKind: { amount: 250 } },
+        main: { maxLoss: { kind: 'amount', value: 250 } },
         scalps: { exempt: true },
       },
     });

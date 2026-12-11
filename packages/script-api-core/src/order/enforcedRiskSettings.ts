@@ -125,7 +125,10 @@ const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined =>
     return Object.keys(maxLossByKind).length > 0 ? { exempt: true, maxLossByKind } : { exempt: true };
   }
   const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss);
-  return maxLoss ? { maxLoss, maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind) } : undefined;
+  if (!maxLoss) return undefined;
+  // Only when it remembers the other kind too, so an override that never switched keeps its old shape
+  const maxLossByKind = withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind);
+  return Object.keys(maxLossByKind).length > 1 ? { maxLoss, maxLossByKind } : { maxLoss };
 };
 
 /** Stored settings with defaults applied field by field; an invalid field falls back alone. */
