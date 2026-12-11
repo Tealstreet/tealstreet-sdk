@@ -227,8 +227,13 @@ frames. This includes the documented `psl`, `ptp`, `sl` and `tp`
 normalized to their position-level or sized TPSL kind. Native TPSL amendments
 send `executePrice="0"`, the documented market
 form, while preserving the order identity, quantity and trigger reference.
-Unknown or malformed execution evidence stays refused; it never borrows a live
-price. Version-1 frames still lack this evidence and require re-placing the stop.
+A Classic TP/SL amend with no recorded execution price first reads that stop's
+own `profit_loss` plan row by `orderId` and records its evidence. Classic's
+steady poll reads only normal orders, so a stream update that superseded the
+census's evidence (TEALSTREET-NEXT-F6M) or a version-1 frame would otherwise
+leave the stop unmovable. If the row is unlisted, ambiguous or malformed, the
+amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
+live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
 ## Planned maintenance reconnect

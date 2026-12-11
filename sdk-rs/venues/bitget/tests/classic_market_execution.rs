@@ -145,10 +145,17 @@ fn ambiguous_execution_never_borrows_market_mode_or_a_live_price() {
             (Some(json!({})), Some("market")),
             (Some(json!("NaN")), Some("market")),
         ] {
-            let mut h = source(&row("loss_plan", execution, order_type), rest);
+            let ambiguous = row("loss_plan", execution, order_type);
+            let mut h = source(&ambiguous, rest);
             amend(&mut h);
+            // Its own plan row is read once; when that cannot say either, nothing is sent.
+            h.respond("orderId=stop", 200, &listed(&ambiguous));
             let error = h.failures.last().unwrap();
             assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::error::ErrorCause::ProtectiveAmendRefused)
+            );
             assert!(
                 error.message.contains("execution price is unavailable"),
                 "{error:?}"
@@ -232,4 +239,70 @@ fn ordinary_limit_execution_payload_is_unchanged() {
             r#"{"symbol":"BTCUSDT","productType":"usdt-futures","marginCoin":"USDT","orderId":"stop","size":"0.5","triggerPrice":"85","executePrice":"79","triggerType":"mark_price"}"#
         );
     }
+}
+
+fn listed(row: &Value) -> String {
+    json!({"code":"00000","data":{"entrustedList":[row],"endId":""}}).to_string()
+}
+
+// TEALSTREET-NEXT-F6M: a stream update during the startup census drops the read's execution
+// evidence, and Classic's steady poll never reads plans again, so the stop could not be moved.
+#[test]
+fn stream_row_during_the_census_no_longer_blocks_moving_the_stop() {
+    let mut h = Harness::private_started();
+    h.respond(
+        "/account/settings",
+        200,
+        r#"{"code":"40084","msg":"Classic Account mode","data":null}"#,
+    );
+    h.respond("/all-position", 200, POSITION);
+    h.respond("/account/accounts", 200, ACCOUNT);
+    h.login();
+    h.respond("/orders-pending", 200, OPEN_ORDER);
+    h.private_message(
+        &json!({"arg":{"channel":"orders-algo"},"data":[row("pos_loss", None, None)]}).to_string(),
+    );
+    let mut market = row("pos_loss", Some(json!("")), Some("market"));
+    market["size"] = json!("0");
+    h.respond("planType=profit_loss", 200, &listed(&market));
+    h.respond("planType=track_plan", 200, r#"{"code":"00000","data":[]}"#);
+    assert_eq!(
+        h.engine.store().order("stop").unwrap().status,
+        OrderStatus::Open
+    );
+
+    amend(&mut h);
+    let read = h.take("orderId=stop");
+    assert_eq!(read.method, Method::Get);
+    assert!(read.url.contains("planType=profit_loss"), "{}", read.url);
+    h.reply(read.id, 200, &listed(&market));
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(
+        h.take("/modify-tpsl-order").body.as_deref().unwrap(),
+        r#"{"symbol":"BTCUSDT","productType":"usdt-futures","marginCoin":"USDT","orderId":"stop","size":"","triggerPrice":"85","executePrice":"0","triggerType":"mark_price"}"#
+    );
+}
+
+#[test]
+fn a_limit_stop_read_back_keeps_its_own_execution_price() {
+    let mut h = source(&row("loss_plan", None, None), false);
+    amend(&mut h);
+    h.respond(
+        "orderId=stop",
+        200,
+        &listed(&row("loss_plan", Some(json!("79")), Some("limit"))),
+    );
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(
+        h.take("/modify-tpsl-order").body.as_deref().unwrap(),
+        r#"{"symbol":"BTCUSDT","productType":"usdt-futures","marginCoin":"USDT","orderId":"stop","size":"0.5","triggerPrice":"85","executePrice":"79","triggerType":"mark_price"}"#
+    );
+}
+
+#[test]
+fn a_recorded_execution_price_needs_no_read() {
+    let mut h = source(&row("loss_plan", Some(json!("79")), Some("limit")), false);
+    amend(&mut h);
+    assert!(!h.requests.iter().any(|r| r.url.contains("orderId=stop")));
+    h.take("/modify-tpsl-order");
 }
