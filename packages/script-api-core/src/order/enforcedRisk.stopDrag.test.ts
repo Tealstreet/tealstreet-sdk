@@ -4,7 +4,7 @@ import type { EnforcedRiskBook } from './enforcedRisk';
 import { describe, expect, it } from 'vitest';
 
 import { PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { decideStopEdit, maxLossStopPrice, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideStopEdit, maxLossStopPrice, readEnforcedRiskBudget, readEnforcedRiskVenueFloor } from './enforcedRisk';
 import { enforcedRiskBook, LINEAR_BTCUSDT, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
 
 /**
@@ -48,6 +48,9 @@ const overRisked = (book: EnforcedRiskBook, side: PositionSide) => lossOf(book, 
 /** Rule A: within the max loss before, past it at the dragged price; the drag snaps to the farthest passing tick. */
 const expectSnapsToMaxLoss = (book: EnforcedRiskBook, side: PositionSide, orderId: string, toPrice: number) => {
   expect(overRisked(book, side)).toBe(false);
+  // the venue floor too, unless surely unbounded: the slices alone miss lots that entries' own brackets close
+  const floor = readEnforcedRiskVenueFloor(book, side);
+  if (floor !== Infinity) expect(floor).toBeLessThanOrEqual(budget(book, side).maxLoss);
   expect(overRisked(moved(book, orderId, toPrice), side)).toBe(true);
   const decision = drag(book, side, orderId, toPrice, 'snap');
   expect(decision).toEqual({ kind: 'snap', price: maxLossStopPrice(book, side, orderId) });
@@ -150,7 +153,7 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
 
       // known gap, see GAP_A
       it.fails('a sized ladder beside scaled entries', () => {
-        const ladder = book([sized(59_500, 0.05, 'near'), sized(59_000, 0.05, 'far'), ...scaled(59_100)]);
+        const ladder = book([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
         expectSnapsToMaxLoss(ladder, side, 'far', at(57_000));
       });
 
@@ -162,7 +165,7 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
 
       // known gap, see GAP_A
       it.fails('hedge mode with a sized ladder and entries', () => {
-        const hedge = hedgeBook([sized(59_500, 0.05, 'near'), sized(59_000, 0.05, 'far'), ...scaled(59_100)]);
+        const hedge = hedgeBook([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
         expectSnapsToMaxLoss(hedge, side, 'far', at(57_000));
       });
     });
@@ -218,7 +221,7 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
   }
 });
 
-describe('a closer drag that strands a resting entry anew (#4183, pending a lead ruling against rule B)', () => {
+describe('a closer drag that strands a resting entry anew (#4183, kept as is pending a lead ruling)', () => {
   const market = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
   for (const { side, at } of [
     { side: LONG, at: (x: number) => x },
