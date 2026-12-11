@@ -845,11 +845,7 @@ impl Hyperliquid {
         } else {
             MarketClass::Perp
         };
-        safe_cex_engine::error::AmendTarget {
-            order_type: order.kind,
-            reduce_only: order.reduce_only,
-            market,
-        }
+        safe_cex_engine::error::AmendTarget::new(order.kind, order.reduce_only, market)
     }
     /// Known linkage fences this job's writes unless the sizing read admitted it.
     fn linkage_fenced(&self, job: &Job) -> bool {

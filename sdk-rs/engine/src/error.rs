@@ -689,13 +689,86 @@ impl std::fmt::Debug for VenueError {
 }
 
 /// Closed facts about an amended order: no symbol, price or size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
-#[serde(rename_all = "camelCase")]
-pub struct AmendTarget {
-    pub order_type: crate::model::OrderType,
-    pub reduce_only: bool,
-    pub market: MarketClass,
+// Packed into one byte so the option fits VenueError's spare padding byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AmendTarget(std::num::NonZeroU8);
+
+impl AmendTarget {
+    const ORDER_TYPES: [crate::model::OrderType; 6] = {
+        use crate::model::OrderType as T;
+        [
+            T::Market,
+            T::Limit,
+            T::Conditional,
+            T::StopLoss,
+            T::TakeProfit,
+            T::TrailingStopLoss,
+        ]
+    };
+    const MARKETS: [MarketClass; 3] = [
+        MarketClass::Perp,
+        MarketClass::BuilderPerp,
+        MarketClass::Spot,
+    ];
+
+    pub fn new(
+        order_type: crate::model::OrderType,
+        reduce_only: bool,
+        market: MarketClass,
+    ) -> Self {
+        let order_type = Self::ORDER_TYPES
+            .iter()
+            .position(|t| *t == order_type)
+            .expect("closed order type") as u8;
+        let market = Self::MARKETS
+            .iter()
+            .position(|m| *m == market)
+            .expect("closed market") as u8;
+        Self(
+            std::num::NonZeroU8::new(0x80 | market << 4 | u8::from(reduce_only) << 3 | order_type)
+                .expect("fixed presence bit"),
+        )
+    }
+
+    pub fn order_type(self) -> crate::model::OrderType {
+        Self::ORDER_TYPES[usize::from(self.0.get() & 0x07)]
+    }
+
+    pub fn reduce_only(self) -> bool {
+        self.0.get() & 0x08 != 0
+    }
+
+    pub fn market(self) -> MarketClass {
+        Self::MARKETS[usize::from(self.0.get() >> 4 & 0x03)]
+    }
+}
+
+impl std::fmt::Debug for AmendTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmendTarget")
+            .field("order_type", &self.order_type())
+            .field("reduce_only", &self.reduce_only())
+            .field("market", &self.market())
+            .finish()
+    }
+}
+
+impl Serialize for AmendTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            order_type: crate::model::OrderType,
+            reduce_only: bool,
+            market: MarketClass,
+        }
+        Fields {
+            order_type: self.order_type(),
+            reduce_only: self.reduce_only(),
+            market: self.market(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1336,6 +1409,31 @@ fn stop_ended_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amend_target_packs_every_closed_fact_and_serializes_them_by_name() {
+        for order_type in AmendTarget::ORDER_TYPES {
+            for reduce_only in [false, true] {
+                for market in AmendTarget::MARKETS {
+                    let target = AmendTarget::new(order_type, reduce_only, market);
+                    assert_eq!(
+                        (target.order_type(), target.reduce_only(), target.market()),
+                        (order_type, reduce_only, market)
+                    );
+                }
+            }
+        }
+        let error = VenueError::new("x").amend_target(AmendTarget::new(
+            crate::model::OrderType::StopLoss,
+            true,
+            MarketClass::BuilderPerp,
+        ));
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["amendTarget"],
+            serde_json::json!({"orderType": "stop_market", "reduceOnly": true, "market": "builderPerp"})
+        );
+        assert_eq!(std::mem::size_of::<Option<AmendTarget>>(), 1);
+    }
 
     /// A settings write's detail goes before its one action, as for orders (ECJ).
     #[test]

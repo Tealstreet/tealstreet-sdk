@@ -1342,11 +1342,11 @@ fn an_amend_refusal_carries_the_closed_shape_of_its_order() {
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
         error.amend_target,
-        Some(AmendTarget {
-            order_type: OrderType::StopLoss,
-            reduce_only: true,
-            market: MarketClass::Perp,
-        })
+        Some(AmendTarget::new(
+            OrderType::StopLoss,
+            true,
+            MarketClass::Perp
+        ))
     );
     let wire = serde_json::to_value(error).unwrap();
     assert_eq!(

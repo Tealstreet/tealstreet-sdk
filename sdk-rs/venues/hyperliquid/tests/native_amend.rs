@@ -1871,11 +1871,11 @@ fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
         // Dispatch and post-read refusals alike name a builder-DEX perp limit.
         assert_eq!(
             error.amend_target,
-            Some(safe_cex_engine::error::AmendTarget {
-                order_type: safe_cex_engine::model::OrderType::Limit,
-                reduce_only: false,
-                market: safe_cex_engine::error::MarketClass::BuilderPerp,
-            }),
+            Some(safe_cex_engine::error::AmendTarget::new(
+                safe_cex_engine::model::OrderType::Limit,
+                false,
+                safe_cex_engine::error::MarketClass::BuilderPerp,
+            )),
             "{side}/{price}/{quote_at:?}"
         );
         assert!(
@@ -2509,11 +2509,11 @@ fn a_fill_seen_after_admission_withdraws_the_linked_entry_modify_at_final_claim(
 #[test]
 fn a_released_amend_failure_keeps_the_closed_shape_of_its_order() {
     use safe_cex_engine::error::{AmendTarget, MarketClass};
-    let expected = Some(AmendTarget {
-        order_type: safe_cex_engine::model::OrderType::Limit,
-        reduce_only: false,
-        market: MarketClass::Perp,
-    });
+    let expected = Some(AmendTarget::new(
+        safe_cex_engine::model::OrderType::Limit,
+        false,
+        MarketClass::Perp,
+    ));
     // A definite venue refusal of the released modify, then a lost reply.
     let (mut e, request) = boot_and_modify();
     reply(
