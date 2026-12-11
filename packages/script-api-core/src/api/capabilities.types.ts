@@ -46,7 +46,10 @@ export type ReadMethodName =
   | 'getBalance'
   | 'getCombinedBalance'
   | 'getOrderbook'
-  | 'getCandles';
+  | 'getCandles'
+  | 'getOptionChains'
+  | 'getOptionChain'
+  | 'getAccountGreeks';
 
 export interface RunCommandCapability {
   readonly enabled: boolean;

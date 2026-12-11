@@ -45,6 +45,7 @@ import {
   MarginModeCommand,
   MaxCommand,
   SwarmCommand,
+  OptionsCommand,
 } from './trading';
 import {
   SetCommand,
@@ -120,6 +121,7 @@ export function ensureCommandsRegistered(): void {
     new MarginModeCommand(),
     new MaxCommand(),
     new SwarmCommand(),
+    new OptionsCommand(),
 
     // Price commands
     new LastPriceCommand(),

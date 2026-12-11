@@ -390,7 +390,15 @@ and `getTickers` are all `rows`, but only the last two take a symbol, and a
 model told "there is no way to page past this" will not go on to ask about a
 symbol it can already see in the snapshot. `getOrderbook` is the opposite trap
 — it takes a `depth` that looks narrowing, and the 20-level cap is applied
-after the venue answers.
+after the venue answers. `getOptionChain` takes neither a window nor a symbol,
+so `expiry`/`strikeMin`/`strikeMax` give it its own `strikes` advice: a
+thousand-row chain cut to sixty is reached by an expiry or a strike range.
+
+**The option reads are read-only, like every read.** `getOptionChains`,
+`getOptionChain` and `getAccountGreeks` reach the Agent through the manifest
+with no edit here beyond that advice. Option ORDERS stay refused (TEAL-426);
+these reads exist so the Agent can answer questions about a chain, not act on
+one.
 
 ## Where the slice actually runs
 

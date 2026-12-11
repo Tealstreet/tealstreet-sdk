@@ -197,6 +197,7 @@ THIS IS YOUR LAST TURN FOR THIS REQUEST. No further reads will be run. Answer wi
 const NARROWING_ADVICE: Readonly<Record<ReadNarrowing, string>> = Object.freeze({
   window: 'this is the most recent window — ask again with from, to or limit for a different one',
   symbol: 'ask again naming a symbol to see one that is not here',
+  strikes: 'ask again with an expiry or a strike range to see rows that are not here',
   none: 'there is no way to page past this',
 });
 

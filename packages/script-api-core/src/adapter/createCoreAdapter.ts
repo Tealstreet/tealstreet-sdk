@@ -44,6 +44,7 @@ import {
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
 import { ScriptValidationError } from '../order/ScriptValidationError';
+import { readAccountGreeks, readOptionChain, readOptionChains } from '../options/optionReads';
 import { bySymbol } from './HostBindings';
 import { ScriptBatchOrderError } from './ScriptBatchOrderError';
 
@@ -305,6 +306,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       });
       return candles ?? EMPTY;
     },
+    getOptionChains: async (account) => readOptionChains(requireExchange(account), account),
+    getOptionChain: async (query, account) => readOptionChain(requireExchange(account), query, account),
+    getAccountGreeks: async (account) => readAccountGreeks(requireExchange(account), account),
 
     // ── Writes ───────────────────────────────────────────────────────────
     placeOrder: async (opts, account) => {

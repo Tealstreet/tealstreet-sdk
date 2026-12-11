@@ -21,6 +21,26 @@ import type { ReadManifestEntry } from './readBindings';
 
 export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
   {
+    "method": "getAccountGreeks",
+    "path": "api.getAccountGreeks",
+    "summary": "Account option greeks per underlying, with their convention and units. A null greek is unpublished, never zero.",
+    "params": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "Account name, exactly as it appears in the account list."
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "additionalProperties": false
+    },
+    "costClass": "network",
+    "resultShape": "rows"
+  },
+  {
     "method": "getAccounts",
     "path": "api.getAccounts",
     "summary": "Configured accounts: name, exchange, and whether each is streaming. Never credentials.",
@@ -253,6 +273,96 @@ export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
     "method": "getMarkets",
     "path": "api.getMarkets",
     "summary": "Every tradeable market on one account, with its precision and limits.",
+    "params": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "Account name, exactly as it appears in the account list."
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "additionalProperties": false
+    },
+    "costClass": "store",
+    "resultShape": "rows"
+  },
+  {
+    "method": "getOptionChain",
+    "path": "api.getOptionChain",
+    "summary": "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price.",
+    "params": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "Account name, exactly as it appears in the account list."
+        },
+        "underlying": {
+          "type": "string",
+          "description": "Underlying asset, e.g. BTC."
+        },
+        "chain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Chain id from getOptionChains. Required when the underlying has more than one chain."
+        },
+        "expiry": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "One expiry, epoch milliseconds, from getOptionChains. Null means every expiry."
+        },
+        "right": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "call",
+            "put",
+            null
+          ],
+          "description": "Calls or puts only. Null means both."
+        },
+        "strikeMin": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lowest strike to include. Null means no lower bound."
+        },
+        "strikeMax": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Highest strike to include. Null means no upper bound."
+        }
+      },
+      "required": [
+        "account",
+        "underlying",
+        "chain",
+        "expiry",
+        "right",
+        "strikeMin",
+        "strikeMax"
+      ],
+      "additionalProperties": false
+    },
+    "costClass": "network",
+    "resultShape": "rows"
+  },
+  {
+    "method": "getOptionChains",
+    "path": "api.getOptionChains",
+    "summary": "Option chains one account lists: chain id, underlying, index, premium and settle assets, and expiries (epoch ms). Accounts without option markets refuse.",
     "params": {
       "type": "object",
       "properties": {

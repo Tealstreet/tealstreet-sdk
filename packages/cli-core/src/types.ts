@@ -16,6 +16,7 @@ import type {
   NukeResult,
   FetchedLeverage,
 } from '@tealstreet/safe-cex/src/types';
+import type { OptionReadExchange } from '@tealstreet/script-api-core/src/options/optionReads';
 
 // Re-export types from safe-cex
 export type { ExchangeName, UpdateOrderOpts, ExchangeAccountConfig, PlaceOrderOpts, Candle, OHLCVOptions, OrderBook };
@@ -42,9 +43,10 @@ export interface WebSocketLike {
 
 /**
  * Minimal exchange interface - used to allow both web and standalone exchanges
- * to work with the same code. This is a subset of BaseExchange.
+ * to work with the same code. This is a subset of BaseExchange. The option
+ * reads are optional: a venue without options keeps the base fallback, which rejects.
  */
-export interface ExchangeLike {
+export interface ExchangeLike extends OptionReadExchange {
   name: string;
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;

@@ -110,6 +110,9 @@ const buildStubAdapter = (
     }),
     getOrderbook: () => undefined,
     getCandles: () => [],
+    getOptionChains: () => [],
+    getOptionChain: () => [],
+    getAccountGreeks: () => [],
     placeOrder: async (opts: unknown) => {
       placeOrderCalls.push(opts);
       return { orderIds: ['ord-1'] };

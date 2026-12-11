@@ -16,6 +16,7 @@ import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
 import type { ClosePositionResult, HistoricalPosition, PrintKind, RunCommandResult } from '../api/CoreApi.types';
+import type { OptionReadExchange } from '../options/optionReads';
 import type { MaybePromise } from './AdapterContext';
 
 /**
@@ -52,7 +53,7 @@ import type { MaybePromise } from './AdapterContext';
  * `ExchangeManager` and mobile through a bridge; none of them hands over the
  * same class, and the body only ever calls these members.
  */
-export interface HostExchange {
+export interface HostExchange extends OptionReadExchange {
   readonly name?: ExchangeName;
   readonly store?: StoreData;
   readonly fetchOHLCV?: (opts: {

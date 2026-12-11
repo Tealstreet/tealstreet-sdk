@@ -105,6 +105,18 @@ export function firstDashToken(input: string): string | undefined {
 }
 
 const BUMP_SIDE_FLAGS = new Set(['--buys', '-b', '--sells', '-s']);
+const IV_COMMANDS = new Set(['buy', 'sell']);
+
+/** `--iv VALUE` / `--iv=VALUE` on buy/sell: parseArgs keeps both as the `iv`
+ *  option, so nothing is dropped. A dash-led value (`--iv -1`) is still refused.
+ *  The Rust exec router does not accept it, and refuses it there. */
+const isIvFlag = (commandName: string, tokens: readonly string[], index: number): boolean => {
+  if (!IV_COMMANDS.has(commandName)) return false;
+  const token = tokens[index];
+  if (token.startsWith('--iv=')) return token.length > '--iv='.length;
+  const next = tokens[index + 1];
+  return token === '--iv' && next !== undefined && !next.startsWith('-');
+};
 
 /**
  * parseArgs drops a dash token and the token after it, so a command that can
@@ -118,7 +130,8 @@ export function refusedOrderToken(commandName: string, input: string): string | 
     (token, index) =>
       token.length > 1 &&
       token.startsWith('-') &&
-      !(commandName === 'bump' && index === tokens.length - 1 && BUMP_SIDE_FLAGS.has(token)),
+      !(commandName === 'bump' && index === tokens.length - 1 && BUMP_SIDE_FLAGS.has(token)) &&
+      !isIvFlag(commandName, tokens, index),
   );
   return refused === undefined
     ? undefined

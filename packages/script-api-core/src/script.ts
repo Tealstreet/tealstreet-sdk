@@ -35,6 +35,7 @@ export { CORE_API_VERSION } from './version';
 
 // Type contract — every interface/opts a user script needs.
 export type {
+  AccountGreeks,
   AccountInfo,
   AccountOpts,
   Balance,
@@ -60,6 +61,9 @@ export type {
   HistoricalPositionQuery,
   InvokedFrom,
   Market,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderQueryOpts,

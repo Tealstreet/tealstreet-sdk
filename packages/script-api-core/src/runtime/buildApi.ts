@@ -20,6 +20,7 @@
 import { CORE_CONSTANTS } from '../constants';
 import { CORE_UTILS } from '../utils';
 import { CORE_API_VERSION } from '../version';
+import { toOptionChainQuery } from '../options/optionReads';
 import type {
   AccountOpts,
   CombinedBalanceOpts,
@@ -402,6 +403,20 @@ export const buildApi = (inputs: BuildApiInputs): CoreApi => {
         timeframe,
         { account: resolve(opts), from: opts?.from, to: opts?.to, limit: opts?.limit },
       ]);
+    },
+
+    getOptionChains: (opts) => {
+      validateReadCapability('getOptionChains', capabilities);
+      return proxy.call('getOptionChains', [{ account: resolve(opts) }]);
+    },
+    getOptionChain: (query, opts) => {
+      validateReadCapability('getOptionChain', capabilities);
+      // Copied once before dispatch, for the same getter reason as `getHistoricalPosition`.
+      return proxy.call('getOptionChain', [toOptionChainQuery(query), { account: resolve(opts) }]);
+    },
+    getAccountGreeks: (opts) => {
+      validateReadCapability('getAccountGreeks', capabilities);
+      return proxy.call('getAccountGreeks', [{ account: resolve(opts) }]);
     },
 
     exchange: buildExchange(

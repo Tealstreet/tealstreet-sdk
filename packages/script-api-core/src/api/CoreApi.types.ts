@@ -12,12 +12,16 @@
  * survive structuredClone() per SPEC §3.
  */
 import type {
+  AccountGreeks,
   Balance,
   Candle,
   ExchangeName,
   Market,
   MarginType,
   Order,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
   OrderBook,
   OrderSide,
   OrderStatus,
@@ -38,10 +42,14 @@ import type { Capabilities, TargetName } from './capabilities.types';
 // ───────────────────────────────────────────────────────────────────────────
 
 export type {
+  AccountGreeks,
   Balance,
   Candle,
   ExchangeName,
   Market,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   Position,
@@ -429,6 +437,14 @@ export interface CoreApi {
 
   getOrderbook(symbol: string, opts?: OrderbookOpts): Promise<OrderBook | undefined>;
   getCandles(symbol: string, timeframe: Timeframe, opts?: CandleOpts): Promise<readonly Candle[]>;
+
+  // ── Options (only on accounts with option markets; others reject) ──────
+  /** Every option chain the account lists, with its expiries, from the catalogue. */
+  getOptionChains(opts?: AccountOpts): Promise<readonly OptionChainSummary[]>;
+  /** One chain's markets, each with its ticker (`ticker.option` carries IV and greeks). */
+  getOptionChain(query: OptionChainQuery, opts?: AccountOpts): Promise<readonly OptionChainRow[]>;
+  /** Account greeks per underlying, as the venue reports them. */
+  getAccountGreeks(opts?: AccountOpts): Promise<readonly AccountGreeks[]>;
 
   // ── Action surface (types only in Phase 1; impls Phase 2) ──────────────
   readonly exchange: CoreExchange;

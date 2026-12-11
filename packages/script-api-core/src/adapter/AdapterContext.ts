@@ -21,11 +21,15 @@
  * SPEC §8.3.
  */
 import type {
+  AccountGreeks,
   Balance,
   Candle,
   ExchangeName,
   MarginType,
   Market,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   Position,
@@ -86,6 +90,10 @@ export interface CoreAdapter {
     timeframe: Timeframe,
     opts: { account: string; from?: number; to?: number; limit?: number },
   ): MaybePromise<readonly Candle[]>;
+
+  getOptionChains(account: string): MaybePromise<readonly OptionChainSummary[]>;
+  getOptionChain(query: OptionChainQuery, account: string): MaybePromise<readonly OptionChainRow[]>;
+  getAccountGreeks(account: string): MaybePromise<readonly AccountGreeks[]>;
 
   // ── Write surface (account is already-resolved) ────────────────────────
   /**

@@ -38,6 +38,7 @@ optional reduce-only / post-only / bracket stop-loss and take-profit.
 | `buy $100 stop 49500`        | Bracketed entry with attached stop loss   |
 | `buy $100 at 50000 stop 49500 tp 51000` | Entry with both attached brackets |
 | `sell $100 at 50000 stop 50500 tp 49000` | Short entry with both brackets |
+| `buy BTC-26DEC26-100000-C-USDT $120 at 1200 --iv 0.62` | Option limit priced by implied volatility |
 
 **Unknown order arguments refuse the entire command before any order is sent.**
 Symbol overrides must be complete market names, base symbols, or supported
@@ -70,6 +71,14 @@ stray number. Any leftover bare number is rejected with "did you mean
 `at <price>`?" regardless of size. This used to apply only to numbers ≥ 100,
 which meant a coin quoted in cents silently market-filled instead.
 [fatfinger](./safety.md#fatfinger) checks fire per-order.
+
+**Options use the same commands with the option's symbol** (list them with
+[`options chain`](#options)). `--iv 0.62` or `--iv 62%` prices the order by
+implied volatility, as a fraction, and needs a limit (`at PRICE` or `best`).
+A bare value above 5 (`--iv 62`) is refused as a likely percent: write `62%`.
+Bybit documents that the volatility wins over the price sent beside it. `--iv`
+on a symbol that is not an option, or on a market order, is refused before
+anything is sent.
 
 Source: `packages/cli-core/src/commands/trading/BuyCommand.ts`, `SellCommand.ts`.
 
@@ -486,6 +495,30 @@ Source: `PositionCommand.ts`.
 | `bal --all`      | Multi-account view       |
 
 Source: `MarginCommand.ts`.
+
+---
+
+### `options` {#options}
+
+Read option chains and account greeks on the focused account. Read-only: option
+orders go through [`buy` / `sell`](#buy-sell) with `--iv`.
+
+| Form | Result |
+| ---- | ------ |
+| `options chains` | Every option chain the account lists, with its expiries and the next one |
+| `options chain BTC` | The nearest expiry's markets: strike, right, bid, ask, mark, mark IV, delta |
+| `options chain BTC --expiry 2026-12-26` | One expiry, as a UTC date (or epoch milliseconds) |
+| `options chain BTC --right put --min 90000 --max 110000` | Puts only, within a strike range |
+| `options chain ETH --chain ETH-USD` | One chain, when an underlying has more than one |
+| `options greeks` | Account greeks per underlying, with their convention and units |
+
+A `—` is a value the venue did not publish, never zero. A greek convention of
+`unmeasured` means its scale is not established, so do not compare it with
+another venue's. An account without option markets refuses with the venue's own
+message. Scripts get the same three reads as `api.getOptionChains`,
+`api.getOptionChain` and `api.getAccountGreeks`.
+
+Source: `packages/cli-core/src/commands/trading/OptionsCommand.ts`.
 
 ---
 
@@ -942,7 +975,7 @@ REPL. With a subcommand, it runs one-shot.
 | ------------------------------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------ |
 | `interactive` _(default)_                                                             | `i`                   | Launch REPL. `-a <name>`, `--simple`, `--disable-all` accepted                       |
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
-| `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
+| `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` / `options` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`; `buy` / `sell` also take `--iv`, and `options` its `--chain` / `--expiry` / `--right` / `--min` / `--max` |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
 | `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
