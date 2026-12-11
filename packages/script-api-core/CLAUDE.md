@@ -455,11 +455,11 @@ before editing:
   blocked until the trader cancels that entry; the next read then releases it.
   A market rider is an at-once opening admitted riding an
   open position's stops, reserved with `bracketStop: null`
-  (`src/order/enforcedRisk.ts:1137`). Until released, its heard fills and its
+  (`src/order/enforcedRisk.ts`). Until released, its heard fills and its
   unheard remainder are entries with `stop: null`
   (`src/order/enforcedRiskReservations.ts:1152`, `:1175`), so once the
   position is flat they read as filling past the last stop and every opening
-  on the side refuses `beyondLastStop` (`src/order/enforcedRisk.ts:734`).
+  on the side refuses `beyondLastStop` (`src/order/enforcedRisk.ts`).
   Three evidence paths release it, each tested on its own, long and short:
   - (a) A position frame that absorbs the fill: `absorbFills`
     (`src/order/enforcedRiskReservations.ts:889`) credits fills in every
@@ -476,8 +476,8 @@ before editing:
     send. What the position may not hold yet keeps counting as filled lots
     with no bracket of their own (`clearedSide`, `:1095`), which are
     bracket-unknown and price at `farthestBrackets`
-    (`src/order/enforcedRisk.ts:705`), so an opening that fits is admitted.
-    With the record unreadable they refuse `unknownBracket` (`:696`) until
+    (`src/order/enforcedRisk.ts`), so an opening that fits is admitted.
+    With the record unreadable they refuse `unknownBracket` until
     path (a) or (b) shows the position: fail-closed, not a wedge.
   - Nothing releases on time. `acknowledgeSend` at the answer or timeout
     only sets `readAfter` (`src/order/enforcedRiskReservations.ts:494`), and
