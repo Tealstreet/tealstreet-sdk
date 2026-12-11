@@ -937,6 +937,43 @@ account, symbol, { at, hedged })` reserves each working opening row no
   add opens a position whose stop is gone), and closers sent from other tabs
   or devices (this gate never sees their credit).
 
+**Auto stop loss (TEAL-517) is the max-loss stop price, not new math.**
+`autoStopPrice(book, side)` asks the existing forward walk which stop price
+keeps the trade within its max loss in the world where Tealstreet holds it:
+one whole-position stop on the side at price `p`, and every resting entry
+(and every candidate leg) carrying `p` as its own attached stop
+(`ModelOptions.entryBracketsAt`). It searches ticks with `maxLossStopPrice`'s
+own search (`searchStopTick`), from the first tick past the deepest entry
+outward. Rules worth knowing:
+
+- **A resting entry must carry the same price as its own stop.** A take
+  profit or close that flattens the position drops venue position stops, and
+  an entry filling after that opens unprotected (round 16). Because every stop
+  sits at one price, a position-scoped attached stop (Phemex, HyroTrader) is
+  equivalent to an order-scoped one for this feature.
+- **Every loss-side stop on the side is walked at `p`, never its own trigger.**
+  The host moves them all there (attached children such as Bybit's
+  `__stop_loss` rows, sized and manual stops), so `autoStopPrice` drops them
+  and walks the one whole stop. Walking a closer one at its own trigger let
+  the search run outward and land past the max loss once the host moved it.
+  **An owned stop-limit makes the price `unknown`**: the walk prices one
+  market stop, while a host move changes only the trigger and keeps the limit.
+- **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
+  stored by the host as `trade.enforcedRiskAutoStopFrozen` through
+  `frozenMaxLossFor`). A frozen value applies only while its recorded
+  `from` setting still matches, so changing the setting re-freezes. Without
+  this a percentage max loss would chase the balance as the trade moves.
+- **The liquidation clamp keeps the stop a buffer inside liquidation**
+  (`DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS`, 50). It returns
+  `{kind: 'none', reason: 'liquidation'}` when that bound is already past the
+  deepest entry; the host warns that the max loss cannot be expressed.
+- **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
+  `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
+  cannot hold a replacement beside the old stop, everything else keeps a
+  sized reduce-only stop. Binance and AsterDEX are refused by name: one whole
+  stop per side that cannot be moved in place. Add a venue to `NO_GAPLESS_REPLACE` only
+  with the reason it cannot move a stop without a gap.
+
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle
 (`script-api-core` -> `oems-core` -> `script-api-core`), which turbo fails the
