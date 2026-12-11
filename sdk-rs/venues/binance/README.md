@@ -349,7 +349,10 @@ did in Sentry TEALSTREET-NEXT-ENF.
   post-only, …`), and so is a quote that cannot be read. The order keeps resting.
   If the book moves between that read and the modify, a 200 `CANCELED` or -5022
   says `Your <symbol> post-only order was cancelled: its new price would have
-  filled immediately`. The modify is never resent.
+  filled immediately`, kind `rejected`, with `venueCode` `-5022` only when Binance
+  sent that code (TEAL-502). The outcome stays the engine's: the modify is journaled
+  as accepted with the cancel as its effect, so it is neither `rejected` nor
+  `unknown`. The modify is never resent.
 - A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
   minimum as it does at placement. COIN-M documents no such parameter, and hedge
   mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends
