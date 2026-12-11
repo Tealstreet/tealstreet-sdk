@@ -178,6 +178,11 @@ export interface EnforcedRiskBook {
    */
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
+  /**
+   * Per side, a max loss in the risk currency that replaces the policy's: auto stop loss freezes it when the side
+   * opens (TEAL-517), so the stop does not chase the balance's unrealized PnL. Not positive and finite: the policy's.
+   */
+  readonly frozenMaxLoss?: { readonly long?: number; readonly short?: number };
 }
 
 export type EnforcedRiskRefusal =
@@ -570,9 +575,21 @@ interface ModelOptions {
     readonly price: number;
     readonly nativeSize?: EnforcedRiskStopSize;
   };
+  /**
+   * Every working entry on the side carries this as its own stop, whatever its row or reservation shows: the world auto
+   * stop loss sends and amends toward, where each entry's attached stop sits at the side's one stop price (TEAL-517).
+   */
+  readonly entryBracketsAt?: number;
 }
 
-const resolveMaxLoss = (book: EnforcedRiskBook, maxLoss: EnforcedRiskMaxLoss, conversionPrice: number): number => {
+const resolveMaxLoss = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  maxLoss: EnforcedRiskMaxLoss,
+  conversionPrice: number,
+): number => {
+  const frozen = side === PositionSide.Long ? book.frozenMaxLoss?.long : book.frozenMaxLoss?.short;
+  if (isPositiveFinite(frozen)) return frozen;
   if (maxLoss.kind === 'percentOfAdjustedBalance') {
     return Number.isFinite(book.adjustedBalance) && book.adjustedBalance > 0
       ? (maxLoss.value / 100) * book.adjustedBalance
@@ -819,14 +836,19 @@ const walkTrade = (
             : knownStops.reduce((far, known) => fartherOf(side, known, far) as number, shown);
       const worstFill = book.worstFillOf?.(order);
       const nativeSize = book.nativeRemaining(order);
+      const { entryBracketsAt } = options;
       restingEntries.push({
         price: validPrice(limit) ? limit : order.price,
         marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
         ...(triggered ? { trigger: order.price } : {}),
         nativeSize,
-        ...(stop === null || validPrice(stop) ? { stop } : {}),
-        ...(knownStops.length > 0 ? { knownStops } : {}),
-        ...(book.bracketUnreadOf?.(order) ? { bracketUnread: true as const } : {}),
+        ...(entryBracketsAt !== undefined
+          ? { stop: entryBracketsAt, knownStops: [entryBracketsAt] }
+          : {
+              ...(stop === null || validPrice(stop) ? { stop } : {}),
+              ...(knownStops.length > 0 ? { knownStops } : {}),
+              ...(book.bracketUnreadOf?.(order) ? { bracketUnread: true as const } : {}),
+            }),
         ...(worstFill ? { worstFill } : {}),
         named: { orderId: order.id, side: order.side, price: order.price, nativeSize },
         source: order,
@@ -892,8 +914,10 @@ const walkTrade = (
         nativeSize: entry.nativeSize,
         ...(entry.filled ? { filled: true as const } : {}),
       };
+      const { entryBracketsAt } = options;
+      const { bracketUnread: _unread, ...known } = entry;
       restingEntries.push({
-        ...entry,
+        ...(entryBracketsAt === undefined ? entry : { ...known, stop: entryBracketsAt, knownStops: [entryBracketsAt] }),
         named: entry.id === undefined ? named : { orderId: entry.id, ...named },
         source: entry,
       });
@@ -1020,6 +1044,7 @@ const walkTrade = (
       committedLoss: unbounded ? Infinity : priced.reduce((total, item) => total + item.loss, 0),
       maxLoss: resolveMaxLoss(
         book,
+        side,
         policy.maxLoss,
         plannedSlices.length > 0 && shared !== undefined
           ? exitFill(shared, true)
@@ -1521,7 +1546,7 @@ const walkTrade = (
     side,
     stopState: tradeStopState,
     committedLoss,
-    maxLoss: resolveMaxLoss(book, policy.maxLoss, conversionPrice),
+    maxLoss: resolveMaxLoss(book, side, policy.maxLoss, conversionPrice),
     slices,
     entriesBeyondLastStop: Math.max(perOrderBeyond, wide?.beyondEntries ?? 0),
     candidateBeyondLastStop: perOrderCandidateBeyond || (wide?.candidateBeyond ?? false),
@@ -2191,18 +2216,38 @@ export const maxLossStopPrice = (
     });
     return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + EPSILON;
   };
-  // the first tick strictly on the stop's side of the market, whether or not the reference is on one
-  const nearestLong = roundDownToMultiple(reference, tick);
-  const nearestShort = roundUpToMultiple(reference, tick);
-  let near = isLong
-    ? nearestLong < reference
+  const near = firstTickPast(reference, tick, isLong);
+  // rounded toward the market, so the far bound is itself a tick
+  const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+  return searchStopTick(near, far, tick, isLong, fitsAt);
+};
+
+/** The first tick strictly on the stop's side of `price`, whether or not `price` is on a tick. */
+const firstTickPast = (price: number, tick: number, isLong: boolean) => {
+  const nearestLong = roundDownToMultiple(price, tick);
+  const nearestShort = roundUpToMultiple(price, tick);
+  return isLong
+    ? nearestLong < price
       ? nearestLong
       : roundToNearestMultiple(nearestLong - tick, tick)
-    : nearestShort > reference
+    : nearestShort > price
       ? nearestShort
       : roundToNearestMultiple(nearestShort + tick, tick);
-  // rounded toward the market, so the far bound is itself a tick
-  let far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+};
+
+/**
+ * The farthest tick from `near` toward `far` where `fitsAt` holds, by bisection: exactly that wherever the fit is
+ * monotonic in distance, otherwise a fitting tick, never one that does not fit. Null when `near` does not fit.
+ */
+const searchStopTick = (
+  nearBound: number,
+  farBound: number,
+  tick: number,
+  isLong: boolean,
+  fitsAt: (price: number) => boolean,
+): number | null => {
+  let near = nearBound;
+  let far = farBound;
   if (!(near > 0) || !fitsAt(near)) return null;
   if (fitsAt(far)) return far;
   for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
@@ -2216,6 +2261,141 @@ export const maxLossStopPrice = (
   // rounding toward the market can step past the farthest fitting tick: take it when it fits too
   const farther = roundToNearestMultiple(isLong ? price - tick : price + tick, tick);
   return farther > 0 && fitsAt(farther) ? farther : price;
+};
+
+/** The order id `autoStopPrice` gives the whole-position stop it walks when the side has none of its own yet. */
+export const AUTO_STOP_ORDER_ID = 'enforced-risk-auto-stop';
+
+/** How far short of liquidation the auto stop stays, in basis points of the liquidation price. */
+export const DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS = 50;
+
+export interface EnforcedRiskAutoStopOptions {
+  /** The side's whole-position stop auto stop loss already keeps, walked at each searched price in place of its own. */
+  readonly stopOrderId?: string;
+  /** Opening legs about to be sent, each carrying the auto stop as its own: tighten before adding risk. */
+  readonly candidateLegs?: readonly EnforcedRiskLeg[];
+  /** The side's liquidation price, when the venue reports one: the stop stays short of it. */
+  readonly liquidationPrice?: number;
+  readonly liquidationBufferBps?: number;
+}
+
+export type EnforcedRiskAutoStop =
+  | {
+      readonly kind: 'price';
+      readonly price: number;
+      /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
+      readonly clampedByLiquidation: boolean;
+    }
+  | {
+      readonly kind: 'none';
+      /**
+       * `notEnforced`: the mode does not govern this market. `flat`: no position and no entry, so no stop is needed.
+       * `unknown`: the book cannot be modelled. `noFit`: no stop past every entry keeps the max loss. `liquidation`: only
+       * a stop at or past liquidation would cover every entry.
+       */
+      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'noFit' | 'liquidation';
+    };
+
+/**
+ * Auto stop loss's one stop price for a side (TEAL-517): the farthest tick where the trade loses no more than its max
+ * loss in the world auto stop loss keeps, with the position and every working entry on the side (and `candidateLegs`)
+ * filling, the side's whole-position stop at that price and every entry carrying that price as its own stop. It is
+ * `maxLossStopPrice`'s search over the same forward function, started past the deepest entry (a stop fires on a
+ * touch, before an entry at its price fills) rather than at the market. Flat with entries, the price is the one each
+ * entry carries. The max loss is the book's, so a host passes `frozenMaxLoss` to hold it from trade open.
+ */
+export const autoStopPrice = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: EnforcedRiskAutoStopOptions = {},
+): EnforcedRiskAutoStop => {
+  const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
+    kind: 'none',
+    reason,
+  });
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return none('notEnforced');
+  if (!book.positionsLoaded || !validPrice(book.referencePrice) || !conversionReady(ctx)) return none('unknown');
+  if (!costsReady(ctx, policy)) return none('unknown');
+  const position = sidePosition(book, side);
+  const tick = ctx.market.precision.price;
+  if (position === null || !validPrice(tick)) return none('unknown');
+  const reference = book.referencePrice;
+  const isLong = side === PositionSide.Long;
+  const entrySide = entrySideOf(side);
+  const legs = options.candidateLegs ?? [];
+  // every price an entry on the side may fill or activate at
+  const entryPrices: number[] = [];
+  for (const order of book.orders) {
+    if (!isWorkingOpeningOrder(order, entrySide) || book.nativeRemaining(order) === 0) continue;
+    entryPrices.push(order.price);
+    const limit = order.extra?.conditionalOrderPrice;
+    if (order.type !== OrderType.Limit && order.type !== OrderType.Market && validPrice(limit)) entryPrices.push(limit);
+  }
+  for (const entry of book.extraEntries ?? []) {
+    if (entry.side !== entrySide || entry.closeOnly || entry.nativeSize === 0) continue;
+    entryPrices.push(entry.price, ...(entry.trigger === undefined ? [] : [entry.trigger]));
+  }
+  for (const leg of legs) entryPrices.push(leg.price, ...(leg.trigger === undefined ? [] : [leg.trigger]));
+  if (position.nativeSize <= 0 && entryPrices.length === 0) return none('flat');
+  if (entryPrices.some((price) => !validPrice(price))) return none('unknown');
+  const deepest = entryPrices.reduce(
+    (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
+    reference,
+  );
+  const exitSide = isLong ? OrderSide.Sell : OrderSide.Buy;
+  const kept = book.orders.filter((order) => order.id !== options.stopOrderId);
+  const open = position.nativeSize > 0;
+  const sideKey = isLong ? 'long' : 'short';
+  const worldAt = (price: number): EnforcedRiskBook => ({
+    ...book,
+    // flat, no whole-position stop can rest: each entry's own stop at the price is what the venue holds
+    orders: open
+      ? [
+          ...kept,
+          {
+            id: options.stopOrderId ?? AUTO_STOP_ORDER_ID,
+            status: OrderStatus.Open,
+            symbol: ctx.market.symbol,
+            type: OrderType.StopLoss,
+            side: exitSide,
+            price,
+            amount: 0,
+            filled: 0,
+            remaining: 0,
+            reduceOnly: true,
+            close: true,
+            lastUpdate: 0,
+          },
+        ]
+      : kept,
+    plannedStops: open ? book.plannedStops : { ...book.plannedStops, [sideKey]: price },
+  });
+  let unknown = false;
+  const fitsAt = (price: number) => {
+    const model = modelTrade(worldAt(price), side, policy, position, {
+      entryBracketsAt: price,
+      ...(legs.length > 0 ? { candidateLegs: legs, attachedStop: price } : {}),
+    });
+    if (model.unknown) unknown = true;
+    return coversEveryEntry(model) && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+  };
+  const near = firstTickPast(deepest, tick, isLong);
+  // rounded toward the market, so the far bound is itself a tick
+  const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+  let price = searchStopTick(near, far, tick, isLong, fitsAt);
+  if (price === null) return none(unknown ? 'unknown' : 'noFit');
+  const liquidation = options.liquidationPrice;
+  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
+  const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
+  // the nearest tick that stays the buffer short of liquidation, toward the market
+  const bound = isLong
+    ? roundUpToMultiple(liquidation * (1 + buffer), tick)
+    : roundDownToMultiple(liquidation * (1 - buffer), tick);
+  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
+  if (isLong ? bound > near : bound < near) return none('liquidation');
+  price = bound;
+  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
 };
 
 export type EnforcedRiskStopEditRefusal =

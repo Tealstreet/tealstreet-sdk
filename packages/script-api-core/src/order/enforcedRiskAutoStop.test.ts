@@ -1,0 +1,236 @@
+import type { Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from './enforcedRisk';
+
+import { describe, expect, it } from 'vitest';
+
+import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { autoStopPrice, decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
+import { autoStopUnavailableMessage, autoStopVenueSupport } from './enforcedRiskAutoStopVenues';
+import { frozenMaxLossFor } from './enforcedRiskSettings';
+
+/**
+ * Auto stop loss (TEAL-517). The oracle never uses `autoStopPrice`'s own world: it builds the book a venue would hold
+ * at the returned price (a whole-position stop there, every resting entry's row showing it as its `stopLoss`, a flat
+ * side's planned stop there) and asks the gate's existing readers whether that is within the max loss.
+ */
+
+const TICK = 0.1;
+const Long = PositionSide.Long;
+const Short = PositionSide.Short;
+
+const seededRandom = (seed: number) => () => {
+  let t = (seed += 0x6d2b79f5);
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+};
+
+const round = (price: number) => Math.round(price / TICK) * TICK;
+
+/** The book the venue holds once auto stop loss has placed and moved everything to `price`. */
+const heldAt = (book: EnforcedRiskBook, side: PositionSide, price: number, stopId = 'auto'): EnforcedRiskBook => {
+  const entrySide = side === Long ? OrderSide.Buy : OrderSide.Sell;
+  const open = book.positions.some((p) => p.side === side && (p.extra?.contractsNative ?? 0) > 0);
+  const orders: Order[] = book.orders
+    .filter((o) => o.id !== stopId)
+    .map((o) => (o.side === entrySide && !o.reduceOnly ? { ...o, stopLoss: price } : o));
+  return {
+    ...book,
+    orders: open
+      ? [...orders, { ...stopOrder(side, price, 0, { id: stopId }), symbol: book.ctx.market.symbol }]
+      : orders,
+    plannedStops: open ? book.plannedStops : { ...book.plannedStops, [side === Long ? 'long' : 'short']: price },
+  };
+};
+
+/** Within the max loss at `price` by the gate's own reading: the budget, or with legs the gate's admission. */
+const withinAt = (book: EnforcedRiskBook, side: PositionSide, price: number, legs: readonly EnforcedRiskLeg[] = []) => {
+  const held = heldAt(book, side, price);
+  if (legs.length > 0) {
+    const candidate: EnforcedRiskCandidate = {
+      side: side === Long ? OrderSide.Buy : OrderSide.Sell,
+      legs,
+      attachedStop: price,
+      positionSide: side,
+    };
+    return decideEnforcedRisk(held, candidate).kind === 'fits';
+  }
+  const budget = readEnforcedRiskBudget(held, side);
+  return budget !== null && budget.committedLoss <= budget.maxLoss + 1e-9;
+};
+
+describe('autoStopPrice', () => {
+  it('puts a lone position stop at the farthest tick within the max loss', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const result = autoStopPrice(book, Long);
+    expect(result.kind).toBe('price');
+    if (result.kind !== 'price') return;
+    // $100 on 0.1 BTC: roughly $1,000 below entry, less fees and the 5 bps buffer
+    expect(result.price).toBeGreaterThan(58_900);
+    expect(result.price).toBeLessThan(59_100);
+    expect(withinAt(book, Long, result.price)).toBe(true);
+    expect(withinAt(book, Long, round(result.price - TICK))).toBe(false);
+  });
+
+  it('moves closer as resting entries are added and back as they are cancelled', () => {
+    const position = openPosition(Long, 0.1, 60_000);
+    const alone = autoStopPrice(enforcedRiskBook({ positions: [position] }), Long);
+    const laddered = enforcedRiskBook({
+      positions: [position],
+      orders: [limitEntry(Long, 59_800, 0.05), limitEntry(Long, 59_600, 0.05)],
+    });
+    const withLadder = autoStopPrice(laddered, Long);
+    expect(alone.kind).toBe('price');
+    expect(withLadder.kind).toBe('price');
+    if (alone.kind !== 'price' || withLadder.kind !== 'price') return;
+    expect(withLadder.price).toBeGreaterThan(alone.price);
+    expect(withLadder.price).toBeLessThan(59_600);
+    expect(withinAt(laddered, Long, withLadder.price)).toBe(true);
+    expect(withinAt(laddered, Long, round(withLadder.price - TICK))).toBe(false);
+  });
+
+  it('prices a market add before it is sent, carrying the stop itself (tighten before adding risk)', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const legs = [{ price: 60_000, nativeSize: 0.1, marketFilled: true }];
+    const before = autoStopPrice(book, Long);
+    const after = autoStopPrice(book, Long, { candidateLegs: legs });
+    expect(after.kind).toBe('price');
+    if (before.kind !== 'price' || after.kind !== 'price') return;
+    expect(after.price).toBeGreaterThan(before.price);
+    expect(withinAt(book, Long, after.price, legs)).toBe(true);
+    expect(withinAt(book, Long, round(after.price - TICK), legs)).toBe(false);
+  });
+
+  it('prices a flat side from its entries, each carrying the price as its own stop', () => {
+    const book = enforcedRiskBook({ orders: [limitEntry(Long, 59_900, 0.1)] });
+    const result = autoStopPrice(book, Long);
+    expect(result.kind).toBe('price');
+    if (result.kind !== 'price') return;
+    expect(result.price).toBeLessThan(59_900);
+    expect(withinAt(book, Long, result.price)).toBe(true);
+  });
+
+  it('is flat with nothing to protect, and refuses where no stop past the entries keeps the max loss', () => {
+    expect(autoStopPrice(enforcedRiskBook(), Long)).toEqual({ kind: 'none', reason: 'flat' });
+    const huge = enforcedRiskBook({ positions: [openPosition(Long, 1_000, 60_000)] });
+    expect(autoStopPrice(huge, Long)).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopPrice(enforcedRiskBook({ positionsLoaded: false }), Long)).toEqual({
+      kind: 'none',
+      reason: 'unknown',
+    });
+  });
+
+  it('holds a frozen max loss rather than the balance', () => {
+    const position = openPosition(Long, 0.1, 60_000);
+    const live = autoStopPrice(enforcedRiskBook({ positions: [position] }), Long);
+    const frozenBook = enforcedRiskBook({ positions: [position], adjustedBalance: 1_000_000 });
+    const frozen = autoStopPrice({ ...frozenBook, frozenMaxLoss: { long: 100 } }, Long);
+    expect(frozen).toEqual(live);
+  });
+
+  it('stays short of liquidation, and refuses when the entries lie past it', () => {
+    const position = openPosition(Long, 0.1, 60_000, undefined, { liquidationPrice: 59_500 });
+    const book = enforcedRiskBook({ positions: [position] });
+    const result = autoStopPrice(book, Long, { liquidationPrice: 59_500 });
+    expect(result).toEqual({ kind: 'price', price: 59_797.5, clampedByLiquidation: true });
+    const pastLiquidation = enforcedRiskBook({ positions: [position], orders: [limitEntry(Long, 59_700, 0.01)] });
+    expect(autoStopPrice(pastLiquidation, Long, { liquidationPrice: 59_500 })).toEqual({
+      kind: 'none',
+      reason: 'liquidation',
+    });
+  });
+
+  it('prices each hedge leg on its own', () => {
+    const hedged = (p: Position) => ({ ...p, positionMode: PositionMode.Hedged });
+    const book = enforcedRiskBook({
+      positions: [hedged(openPosition(Long, 0.1, 60_000)), hedged(openPosition(Short, 0.05, 60_000))],
+      orders: [stopOrder(Short, 60_400, 0, { id: 'shortStop' }), limitEntry(Short, 60_200, 0.05)],
+    });
+    const lone = enforcedRiskBook({ positions: [hedged(openPosition(Long, 0.1, 60_000))] });
+    expect(autoStopPrice(book, Long)).toEqual(autoStopPrice(lone, Long));
+    const short = autoStopPrice(book, Short, { stopOrderId: 'shortStop' });
+    expect(short.kind).toBe('price');
+    if (short.kind !== 'price') return;
+    expect(short.price).toBeGreaterThan(60_200);
+    expect(withinAt(book, Short, short.price)).toBe(true);
+    expect(withinAt(book, Short, round(short.price + TICK))).toBe(false);
+  });
+
+  it('property: the stop is exactly at the max loss with the position and every entry filled', () => {
+    let priced = 0;
+    for (let run = 0; run < 400; run++) {
+      const random = seededRandom(run + 5_170_001);
+      const side = random() < 0.5 ? Long : Short;
+      const sign = side === Long ? -1 : 1;
+      const hedge = random() < 0.3;
+      const mode = hedge ? PositionMode.Hedged : PositionMode.OneWay;
+      const positions: Position[] = [];
+      if (random() < 0.8) {
+        const entry = round(60_000 + (random() - 0.5) * 400);
+        positions.push({ ...openPosition(side, Math.round((0.01 + random() * 0.1) * 1_000) / 1_000, entry), positionMode: mode });
+      }
+      if (hedge) {
+        const other = side === Long ? Short : Long;
+        positions.push({ ...openPosition(other, 0.05, 60_000), positionMode: mode });
+      }
+      const orders: Order[] = [];
+      // a ladder of resting entries on the loss side, some partly filled
+      const rungs = Math.floor(random() * 4);
+      for (let i = 0; i < rungs; i++) {
+        const price = round(60_000 + sign * (50 + random() * 600));
+        const size = Math.max(0.001, Math.round(random() * 50) / 1_000);
+        const filled = random() < 0.3 ? Math.floor(size * 500) / 1_000 : 0;
+        orders.push(limitEntry(side, price, size, { filled, remaining: Math.round((size - filled) * 1_000) / 1_000 }));
+      }
+      const book = enforcedRiskBook({ positions, orders });
+      const legs: EnforcedRiskLeg[] =
+        random() < 0.3
+          ? [{ price: 60_000, nativeSize: 0.01 + Math.floor(random() * 20) / 1_000, marketFilled: true }]
+          : [];
+      const result = autoStopPrice(book, side, { candidateLegs: legs });
+      if (result.kind === 'none') {
+        expect(['flat', 'noFit']).toContain(result.reason);
+        if (result.reason === 'flat') expect(positions.some((p) => p.side === side) || orders.length > 0).toBe(false);
+        continue;
+      }
+      priced++;
+      const { price } = result;
+      // past the deepest entry: a stop fires on a touch, before an entry at its price fills
+      for (const order of orders) expect(side === Long ? price < order.price : price > order.price).toBe(true);
+      expect(withinAt(book, side, price, legs), `run ${run}`).toBe(true);
+      expect(withinAt(book, side, round(price + sign * TICK), legs), `run ${run}`).toBe(false);
+    }
+    expect(priced).toBeGreaterThan(200);
+  });
+});
+
+describe('frozenMaxLossFor', () => {
+  const frozen = {
+    main: { BTCUSDT: { long: { value: 80, from: { kind: 'percentOfAdjustedBalance', value: 1 } } } },
+  } as const;
+
+  it('holds while the setting it came from is in force, and lapses once it changes', () => {
+    expect(frozenMaxLossFor(frozen, 'main', 'BTCUSDT', 'long', { kind: 'percentOfAdjustedBalance', value: 1 })).toBe(
+      80,
+    );
+    expect(
+      frozenMaxLossFor(frozen, 'main', 'BTCUSDT', 'long', { kind: 'percentOfAdjustedBalance', value: 2 }),
+    ).toBeUndefined();
+    expect(frozenMaxLossFor(frozen, 'main', 'BTCUSDT', 'long', { kind: 'amount', value: 1 })).toBeUndefined();
+    expect(
+      frozenMaxLossFor(frozen, 'main', 'BTCUSDT', 'short', { kind: 'percentOfAdjustedBalance', value: 1 }),
+    ).toBeUndefined();
+    expect(frozenMaxLossFor(undefined, 'main', 'BTCUSDT', 'long', { kind: 'amount', value: 1 })).toBeUndefined();
+  });
+});
+
+describe('autoStopVenueSupport', () => {
+  it('keeps a whole-position stop where the venue reads one, and refuses where the stop cannot move without a gap', () => {
+    expect(autoStopVenueSupport('bybit')).toEqual({ supported: true, stop: 'whole' });
+    const binance = autoStopVenueSupport('binance');
+    expect(binance.supported).toBe(false);
+    expect(autoStopUnavailableMessage('Binance', binance)).toMatch(/^Auto stop loss isn't available on Binance yet: /);
+    expect(autoStopVenueSupport('nonsense')).toEqual({ supported: false, why: 'it is not a known venue' });
+  });
+});
