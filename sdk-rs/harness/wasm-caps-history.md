@@ -4896,3 +4896,16 @@ Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention,
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | binance | 2700433 (job 148227738883) | 2697216 | 2711552 |
+
+## 2026-12-11 — #4208 raises caps at 6d03d8bf
+
+At #4208 head `6d03d8bf`, Rust SDK run 48734464648 measures the module below over
+its cap; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Cause: TEALSTREET-NEXT-F5Z's frame-fed `frontendOpenOrders` entry-link read
+(`Request::AmendLinks`, `Job::entry_link`) in `sdk-rs/venues/hyperliquid`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2616868 (job 149812052393) | 2615296 | 2627584 |
