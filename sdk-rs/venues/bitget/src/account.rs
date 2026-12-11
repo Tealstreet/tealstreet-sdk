@@ -454,7 +454,7 @@ impl BitgetFutures {
         }
     }
 
-    fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.auth_clock.is_some() {
             return;
         }
@@ -4027,6 +4027,17 @@ fn socket_key_rejection(text: &str) -> Option<f64> {
         "30012" => Some(30012.0),
         _ => None,
     }
+}
+
+/// A REST `40008` "Request timestamp expired": signed on a clock Bitget no longer accepts.
+pub(crate) fn expired_request_clock(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Header<'_>>(response.body)
+        .is_ok_and(|header| matches!(header.code.get(), "40008" | r#""40008""#))
 }
 
 fn expired_login_clock(text: &str) -> bool {

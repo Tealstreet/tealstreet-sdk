@@ -20,6 +20,11 @@ An exact pre-login `30014` samples the unsigned `/api/v2/public/time` clock once
 per in-flight recovery. A reconnect waits at most five seconds for that sample;
 only a live successful reply with a valid integer timestamp calibrates protocol
 time. Failed or invalid samples retain the previous clock and existing backoff.
+A REST `40008` ("Request timestamp expired") on any reply starts the same
+sample when none is in flight, so a drifted clock is corrected before the next
+login rather than failing every signed read until the socket drops
+(TEALSTREET-NEXT-F6P). The refused request itself is not resent here; its
+caller's existing retry or poll signs again on the corrected clock.
 Login is signed at dispatch, including after delayed reconnects; retired sockets
 receive no deferred login. Account refreshes, scheduling time and write retries
 are unchanged.
