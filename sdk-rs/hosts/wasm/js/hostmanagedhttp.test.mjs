@@ -298,7 +298,7 @@ test('a bind refusal reports its class and redacted message, still as an invalid
   const sig = 'ab'.repeat(80);
   const refusal = Object.assign(new Error(`[lighter] refused: signed request to the public proxy (/api/v1/nextNonce?account_index=281474976710655&auth=1700000000:281474976710655:3:${sig}) authorization: 1700000000:12345:3:${sig} nonce=987654321 key=0x${'cd'.repeat(20)}`), { name: 'SignedPublicProxyRefusal', code: 'HTTP_PREPARATION_INVALID' });
   for (const [thrown, expected] of [
-    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query\) authorization: :redacted /],
+    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query authorization: :redacted /],
     [new TypeError("Failed to execute 'fetch': Invalid header value"), /^TypeError: Failed to execute 'fetch': Invalid header value$/],
     [new HttpPreparationError('invalid'), undefined],
   ]) {

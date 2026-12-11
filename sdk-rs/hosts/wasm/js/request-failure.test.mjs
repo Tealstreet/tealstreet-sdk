@@ -33,12 +33,18 @@ test('preparation detail keeps the class and plain words, never credential-shape
     [`token: short-one, api_key=XYZ`, 'token: :redacted, api_key=:redacted'],
     [`POST https://h.test/x?sig=${secret} failed`, 'POST https://h.test/x?:query failed'],
     ['nonce 123456789 too low', 'nonce :n too low'],
+    ['{"passphrase":"MyPass12"} secretKey=Ab12Cd34Ef56', '{"passphrase"::redacted"} secretKey=:redacted'],
+    ['https://user:hunter2pw@proxy.test/x failed', 'https://:redacted@proxy.test/x failed'],
+    ['authorization Bearer abcdef', 'authorization Bearer :redacted'],
+    ['Headers.append: "abcDEF12" is invalid for "X-BAPI-API-KEY"', 'Headers.append: :redacted is invalid for :redacted'],
+    ["Failed to execute 'fetch' on 'Window'", "Failed to execute 'fetch' on 'Window'"],
     ['refused (/api/v1/accountInactiveOrders) orders-tpsl-pending-algorithmic', 'refused (/api/v1/accountInactiveOrders) orders-tpsl-pending-algorithmic'],
     [`key run x${'Ab'.repeat(25)}`, 'key run :redacted'],
     ['line\nbreak\u0000and\u2028more', 'line break and more'],
   ]) assert.equal(preparationDetail(Object.assign(new Error(message), { name: 'ProviderError' })), `ProviderError: ${words}`);
   assert.equal(preparationDetail(new RangeError('word '.repeat(100))).length, 'RangeError: '.length + 160);
   assert.equal(preparationDetail(Object.assign(new Error(''), { name: '<script>' })), 'Error');
+  assert.equal(preparationDetail(Object.assign(new Error(''), { name: 'sk_live_ABC123' })), 'Error');
   assert.equal(preparationDetail('text'), undefined);
   const hostile = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error(`leak ${secret}`); } });
   assert.equal(preparationDetail(hostile), undefined);

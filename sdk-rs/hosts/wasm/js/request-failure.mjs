@@ -74,12 +74,19 @@ export function requestFailureFields(packet) {
 }
 
 // Credential-shaped values: long opaque runs (hex signatures, base64 keys, tokens),
-// long digit runs (nonces, account and key indices) and named secret assignments.
-const SECRET_ASSIGNMENT = /\b(authorization|auth|signature|sign|api[-_]?key|key|secret|token|nonce|passphrase|password)\b(\s*[:=]\s*)(?:bearer\s+)?[^\s,;&)]+/gi;
+// long digit runs (nonces, account and key indices), URL userinfo, bearer values and
+// assignments to any secret-named key (quoted or camelCase) and quoted values.
+const SECRET_KEY = /[\w-]*(?:authori[sz]ation|auth|signature|sign|key|secret|token|nonce|passphrase|password|pwd|credential|session|cookie)[\w-]*/.source;
+const SECRET_ASSIGNMENT = new RegExp(`(["']?${SECRET_KEY}["']?)(\\s*[:=]\\s*)(?:bearer\\s+)?["']?[^\\s,;&)"'}]+`, 'gi');
+// Platforms echo offending values in quotes, e.g. an invalid header value.
+const QUOTED_VALUE = /(["'])(?=[^"'\s]*\d|[^"'\s]{12})[^"'\s]+\1/g;
+const BEARER = /\bbearer\s+[^\s,;&)"'}]+/gi;
+const USERINFO = /\/\/[^\s/@]*@/g;
 // A run needs a digit unless very long, so API words and paths survive; `/` splits runs.
 const OPAQUE_RUN = /(?=[A-Za-z+_-]*\d)[A-Za-z0-9+_-]{24,}={0,2}|[A-Za-z0-9+_-]{40,}={0,2}/g;
 const DIGIT_RUN = /\d{5,}/g;
-const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
+// Our own and platform error classes; any other own `name` is reported as a plain Error.
+const CLASS_NAME = /^[A-Z][A-Za-z]{0,47}(?:Error|Refusal|Exception)$/;
 
 /**
  * The bind/preparation error's class and a redacted, bounded message for the
@@ -99,9 +106,12 @@ export function preparationDetail(error) {
     let message = own('message');
     message = typeof message === 'string' ? message.slice(0, 1_000) : '';
     message = message
-      .replace(/[\u0000-\u001f\u007f-￿]+/g, ' ')
-      .replace(/\?[^\s)]*/g, '?:query')
+      .replace(/[\u0000-\u001f\u007f-\uffff]+/g, ' ')
+      .replace(USERINFO, '//:redacted@')
+      .replace(/\?\S*/g, '?:query')
+      .replace(BEARER, 'Bearer :redacted')
       .replace(SECRET_ASSIGNMENT, '$1$2:redacted')
+      .replace(QUOTED_VALUE, ':redacted')
       .replace(OPAQUE_RUN, ':redacted')
       .replace(DIGIT_RUN, ':n')
       .replace(/\s+/g, ' ')

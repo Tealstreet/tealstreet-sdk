@@ -1,7 +1,7 @@
 import { failureErrorName, preparationDetail, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
 import { bindGroup, observeResponse } from './managed-http-group.mjs';
 
-/** Closed transport preparation errors; arbitrary provider text never crosses the wire. */
+/** Closed transport preparation errors; provider text crosses only as `preparationDetail`'s redacted form. */
 export class HttpPreparationError extends Error {
   constructor(reason, cause) {
     const admission = reason === 'timedOut' && cause === 'info_admission';
