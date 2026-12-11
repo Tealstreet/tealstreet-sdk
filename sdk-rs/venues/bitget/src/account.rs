@@ -3810,7 +3810,7 @@ pub(crate) fn is_algo(kind: OrderType) -> bool {
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
     )
 }
-fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
+pub(crate) fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
     match row.execute_price {
         ExecutionPrice::Value(price) if price.is_finite() && price >= 0.0 => Some(price),
         // Only explicit Classic TPSL market rows prove that blank means market.

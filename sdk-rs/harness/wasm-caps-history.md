@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
+
+Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
+(TEALSTREET-NEXT-F6M). At #4215 head `3ff4f9e7`, Rust SDK run 48781654956 measures the
+combined module over its cap; the bitget family passes its own. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+
+Cause: Bitget's `Effect::ExecutionRead` plan-row read and its parsing of the pending-plan row.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710187 (job 149972558458) | 19709952 | 19721216 |
+
 ## 2026-12-11 — #4200 raises caps at 11e7d57b
 
 BingX bracket links across an engine restart (TEAL-501). At #4200 head `11e7d57b`, Rust SDK
