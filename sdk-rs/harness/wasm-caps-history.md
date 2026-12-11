@@ -14,8 +14,9 @@ Rust SDK run 48816796140), so every SDK PR inherits a red `WASM caps` check. No 
 fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB: 19734528 for master alone.
 
 The cap is set to 19737600, which is Rule 17 for #4221's measured 19726493 B (job 150130687976
-in run 48826710472), so that open PR needs no further raise after merging master. #4221 adds
-+2946 B for the engine's setting-guidance record and rewrite (TEALSTREET-NEXT-ESS).
+in run 48826710472), so that open PR needs no further combined raise after merging master.
+#4221 adds +2946 B for the engine's setting-guidance record and rewrite (TEALSTREET-NEXT-ESS);
+its own family checks, such as `bitgetusdc`, are measured and raised in that PR.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
