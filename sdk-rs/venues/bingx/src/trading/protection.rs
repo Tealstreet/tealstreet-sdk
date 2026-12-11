@@ -328,7 +328,7 @@ impl Trading {
             }
         }
         // A replaced order's confirmation read writes nothing (TEAL-510).
-        if !matches!(request.call, Call::Reprove { .. })
+        if !request.confirms_protection()
             && job
                 .filter(|job| !job.cancelled)
                 .and_then(|job| job.amend_source.as_ref())

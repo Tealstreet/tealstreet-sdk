@@ -106,6 +106,10 @@ impl Request {
     pub fn places_order(&self) -> bool {
         matches!(self.call, Call::Place)
     }
+    /// A replaced order's confirmation read: it writes nothing.
+    pub fn confirms_protection(&self) -> bool {
+        matches!(self.call, Call::Reprove { .. })
+    }
 }
 enum Call {
     Place,
