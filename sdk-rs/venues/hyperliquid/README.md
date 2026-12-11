@@ -439,4 +439,8 @@ resting). `BATCH` classifies it as a refusal, so the command is refused rather t
 Protective source capture refuses unloaded positions with "positions still loading;
 try again" before any write. Loaded positions with no matching closing-side exposure
 keep the existing "position not loaded or already closed; order unchanged" refusal.
+Only a reduce-only trigger needs that exposure: a stop entry (not reduce-only) opens
+or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG). If its
+replacement is refused after the cancel, it reads as a replaced order's loss with no
+protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
