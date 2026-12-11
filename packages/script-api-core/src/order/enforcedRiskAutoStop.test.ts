@@ -4,9 +4,13 @@ import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from '.
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { autoStopPrice, decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { autoStopOpening, autoStopPrice, decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
-import { autoStopUnavailableMessage, autoStopVenueSupport } from './enforcedRiskAutoStopVenues';
+import {
+  autoStopPlacesBeforeCancel,
+  autoStopUnavailableMessage,
+  autoStopVenueSupport,
+} from './enforcedRiskAutoStopVenues';
 import { frozenMaxLossFor } from './enforcedRiskSettings';
 
 /**
@@ -66,6 +70,71 @@ const withinAt = (book: EnforcedRiskBook, side: PositionSide, price: number, leg
   const budget = readEnforcedRiskBudget(held, side);
   return budget !== null && budget.committedLoss <= budget.maxLoss + 1e-9;
 };
+
+describe('autoStopOpening', () => {
+  const lotsOf = (book: EnforcedRiskBook, size: number) => Math.round(size / (book.lotStep ?? 1));
+
+  it('is the auto stop price with the whole order where it fits', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const legs = [{ price: 60_000, nativeSize: 0.05, marketFilled: true }];
+    const result = autoStopOpening(book, Long, legs);
+    expect(result).toEqual({
+      ...autoStopPrice(book, Long, { candidateLegs: legs }),
+      legs,
+      requestedSize: 0.05,
+      sentSize: 0.05,
+    });
+  });
+
+  it('sizes an order no stop fits down to the most whole lots one does, for each side', () => {
+    for (const side of [Long, Short]) {
+      const book = enforcedRiskBook({ positions: [openPosition(side, 0.1, 60_000)] });
+      const legs = [{ price: 60_000, nativeSize: 1_000, marketFilled: true }];
+      expect(autoStopPrice(book, side, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+      const result = autoStopOpening(book, side, legs);
+      if (result.kind !== 'price') throw new Error(`expected a size-down for ${side}`);
+      expect(result.requestedSize).toBe(1_000);
+      expect(result.sentSize).toBeGreaterThan(0);
+      expect(result.sentSize).toBeLessThan(1_000);
+      expect(lotsOf(book, result.sentSize) * (book.lotStep ?? 1)).toBeCloseTo(result.sentSize, 12);
+      // it fits, priced by autoStopPrice itself, and one more lot does not
+      expect(autoStopPrice(book, side, { candidateLegs: result.legs })).toEqual({
+        kind: 'price',
+        price: result.price,
+        clampedByLiquidation: result.clampedByLiquidation,
+      });
+      const more = [{ ...legs[0], nativeSize: result.sentSize + (book.lotStep ?? 1) }];
+      expect(autoStopPrice(book, side, { candidateLegs: more })).toEqual({ kind: 'none', reason: 'noFit' });
+      expect(withinAt(book, side, result.price, result.legs)).toBe(true);
+    }
+  });
+
+  it('scales every leg of a ladder by the same factor, each a whole number of lots', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const legs = [
+      { price: 59_900, nativeSize: 300, marketFilled: false },
+      { price: 59_800, nativeSize: 600, marketFilled: false },
+    ];
+    const result = autoStopOpening(book, Long, legs);
+    if (result.kind !== 'price') throw new Error('expected a size-down');
+    expect(result.legs).toHaveLength(2);
+    const [first, second] = result.legs;
+    expect(second.nativeSize / first.nativeSize).toBeCloseTo(2, 1);
+    for (const leg of result.legs)
+      expect(lotsOf(book, leg.nativeSize) * (book.lotStep ?? 1)).toBeCloseTo(leg.nativeSize, 12);
+    expect(result.legs.map((leg) => leg.price)).toEqual([59_900, 59_800]);
+  });
+
+  it('refuses where nothing fits, and never sizes down a liquidation or unknown refusal', () => {
+    const huge = enforcedRiskBook({ positions: [openPosition(Long, 1_000, 60_000)] });
+    const legs = [{ price: 60_000, nativeSize: 1, marketFilled: true }];
+    expect(autoStopOpening(huge, Long, legs)).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopOpening(enforcedRiskBook({ positionsLoaded: false }), Long, legs)).toEqual({
+      kind: 'none',
+      reason: 'unknown',
+    });
+  });
+});
 
 describe('autoStopPrice', () => {
   it('puts a lone position stop at the farthest tick within the max loss', () => {
@@ -282,6 +351,15 @@ describe('frozenMaxLossFor', () => {
       frozenMaxLossFor(frozen, 'main', 'BTCUSDT', 'short', { kind: 'percentOfAdjustedBalance', value: 1 }),
     ).toBeUndefined();
     expect(frozenMaxLossFor(undefined, 'main', 'BTCUSDT', 'long', { kind: 'amount', value: 1 })).toBeUndefined();
+  });
+});
+
+describe('autoStopPlacesBeforeCancel', () => {
+  it('names the sized-stop venues whose amend is a cancel then a new order', () => {
+    expect(autoStopVenueSupport('bitrue')).toEqual({ supported: true, stop: 'sized' });
+    expect(autoStopPlacesBeforeCancel('bitrue')).toBe(true);
+    expect(autoStopPlacesBeforeCancel('bybit')).toBe(false);
+    expect(autoStopPlacesBeforeCancel('nonsense')).toBe(false);
   });
 });
 

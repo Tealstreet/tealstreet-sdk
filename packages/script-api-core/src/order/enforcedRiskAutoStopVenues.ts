@@ -41,6 +41,20 @@ export const autoStopVenueSupport = (exchangeName: string): AutoStopVenueSupport
   return { supported: true, stop: 'sized' };
 };
 
+/**
+ * Venues whose stop amend is a cancel and then a new order (no modify endpoint), so an amend leaves a moment with no
+ * stop. Auto stop loss moves a stop there by placing the new one first and cancelling the old one after: both are
+ * reduce-only, so two at once cannot open anything. Where the venue refuses the second stop, the host falls back to the
+ * amend and its gap (Bitrue: not yet measured live).
+ */
+const PLACE_BEFORE_CANCEL: Readonly<Partial<Record<ExchangeName, string>>> = {
+  bitrue: 'no modify endpoint: an amend cancels the stop, then places its replacement',
+};
+
+/** Auto stop loss moves this venue's stops by placing the new one before cancelling the old one, not by an amend. */
+export const autoStopPlacesBeforeCancel = (exchangeName: string): boolean =>
+  PLACE_BEFORE_CANCEL[exchangeName as ExchangeName] !== undefined;
+
 /** The message a client shows where auto stop loss cannot run. */
 export const autoStopUnavailableMessage = (venueLabel: string, support: AutoStopVenueSupport): string | undefined =>
   support.supported ? undefined : `Auto stop loss isn't available on ${venueLabel} yet: ${support.why}.`;
