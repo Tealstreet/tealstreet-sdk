@@ -73,6 +73,22 @@ fn an_unconfirmed_margin_type_change_names_the_setting() {
 }
 
 #[test]
+fn an_unconfirmed_position_mode_change_names_the_setting() {
+    let mut h = ready();
+    h.event(Event::Command(Command::SetPositionMode {
+        command: 93,
+        hedged: true,
+        symbol: None,
+    }));
+    let request = h.take("/fapi/v1/positionSide/dual");
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "Request timed out",
+    });
+    assert_setting_guidance(&h, 93);
+}
+
+#[test]
 fn an_order_reusing_a_settings_id_keeps_the_order_guidance() {
     use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts};
     let mut h = ready();

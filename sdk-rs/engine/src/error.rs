@@ -1184,6 +1184,7 @@ const GUIDANCE_ACTIONS: &[&str] = &[
     "Check it before stopping it again",
     "Check your leverage before trying again",
     "Check your position mode before trying again",
+    "Check the setting before trying again",
 ];
 
 fn is_guidance(sentence: &str) -> bool {
