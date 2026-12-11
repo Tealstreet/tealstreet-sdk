@@ -742,13 +742,18 @@ fn assert_dispatched_ambiguity_for<'a>(
                 error.message.to_lowercase().contains("confirm"),
                 "{operation} {failure:?}: {error:?}"
             );
-            assert!(
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(operation, "leverage" | "margin-mode" | "position-mode") {
+                error
+                    .message
+                    .contains("Check the setting before trying again.")
+            } else {
                 error
                     .message
                     .replace("Check your open orders", "Check Open Orders")
-                    .contains("Check Open Orders"),
-                "{operation} {failure:?}: {error:?}"
-            );
+                    .contains("Check Open Orders")
+            };
+            assert!(guidance, "{operation} {failure:?}: {error:?}");
             assert!(
                 !error.message.contains("refused")
                     || (operation == "protective-put-back" && error.message.contains("confirm")),
