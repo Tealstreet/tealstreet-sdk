@@ -150,6 +150,9 @@ struct Job {
     /// The sizing read admitted a price-only native modify of an unfilled linked
     /// entry, whose TP/SL children HL carries to the new oid.
     linked_entry: bool,
+    /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
+    /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
+    entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
 }
@@ -814,6 +817,7 @@ impl Hyperliquid {
                 stop_note: None,
                 protection: None,
                 linked_entry: false,
+                entry_link: None,
                 batch: None,
             },
         );
@@ -2175,6 +2179,27 @@ impl Hyperliquid {
             "Hyperliquid amendment not sent: the order read did not answer".into()
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
+    }
+    /// The frame-fed entry-link proof `id`'s amend still needs: a sized TP/SL, unread.
+    pub(crate) fn amend_entry_link_unread(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        cx.frame_fed()
+            && self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.entry_link.is_none())
+            && cx.store.order(id).is_some_and(|order| {
+                matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && order.amount > 0.
+            })
+    }
+    pub(crate) fn set_amend_entry_link(&mut self, linked: bool) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.entry_link = Some(linked);
+        }
+    }
+    pub(crate) fn amend_entry_link(&self) -> Option<bool> {
+        self.trading.active.as_ref()?.entry_link
     }
     pub(crate) fn amend_read_current(&self, id: &str, amend: AmendRead) -> bool {
         self.trading.active.as_ref().is_some_and(|job| {

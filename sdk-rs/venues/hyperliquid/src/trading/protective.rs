@@ -46,7 +46,7 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
-        if self.account.native_linked_orders.contains(id) {
+        if self.account.native_linked_orders.contains(id) || self.amend_entry_link() == Some(true) {
             self.admit_linked_entry(row)?;
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
@@ -147,8 +147,9 @@ impl Hyperliquid {
             && row.sz == 0.
             && row.reduce_only == Some(true))
         .then_some("positionTpsl");
-        // A child's empty children list does not prove it has no entry parent.
-        if cx.frame_fed() && grouping.is_none() {
+        // A child's empty children list does not prove it has no entry parent; only a
+        // fresh open-orders read that lists no entry holding it does.
+        if cx.frame_fed() && grouping.is_none() && self.amend_entry_link() != Some(false) {
             return Err(UNVERIFIED_ENTRY_LINK.into());
         }
         if !cx.store.loaded().positions {

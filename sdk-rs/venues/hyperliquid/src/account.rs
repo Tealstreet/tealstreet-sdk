@@ -101,6 +101,11 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// Frame-fed: the open orders, read to learn whether an entry holds this TP/SL.
+    AmendLinks {
+        id: String,
+        amend: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -125,12 +130,14 @@ impl Request {
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
+            Self::AmendLinks { .. } => "amendLinks",
             Self::AmendMark { .. } => "amendMark",
         }
     }
     pub(crate) fn amend_read(&self) -> Option<(&str, crate::trading::AmendRead)> {
         match self {
             Self::AmendRole { id, amend }
+            | Self::AmendLinks { id, amend }
             | Self::AmendSource { id, amend }
             | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
@@ -428,6 +435,7 @@ impl Hyperliquid {
                 | Request::AmendSource { .. }
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
+                | Request::AmendLinks { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
             }
@@ -446,6 +454,7 @@ impl Hyperliquid {
                 Request::AmendSource { .. }
                     | Request::AmendQuote { .. }
                     | Request::AmendRole { .. }
+                    | Request::AmendLinks { .. }
                     | Request::AmendMark { .. }
                     | Request::Asset { .. }
             );
@@ -1020,6 +1029,27 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         };
+        if self.amend_entry_link_unread(cx, id) {
+            let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": user});
+            let symbol = cx.store.order(id).map(|order| order.symbol.clone());
+            let dex = symbol
+                .as_deref()
+                .map_or("", |symbol| self.dex_of(cx, symbol));
+            if !dex.is_empty() {
+                body["dex"] = dex.into();
+            }
+            self.account.fence_read = true;
+            self.read_body(
+                cx,
+                body.to_string(),
+                Request::AmendLinks {
+                    id: id.to_owned(),
+                    amend,
+                },
+            );
+            self.account.fence_read = false;
+            return;
+        }
         let body = serde_json::to_string(&Read {
             r#type: "orderStatus",
             user,
@@ -1584,6 +1614,37 @@ impl Hyperliquid {
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, Some(raw));
             }
+            Request::AmendLinks { id, amend } => {
+                if !self.amend_read_pending(cx, &id, amend) {
+                    return;
+                }
+                #[derive(serde::Deserialize)]
+                struct Child {
+                    oid: u64,
+                }
+                #[derive(serde::Deserialize)]
+                struct Row {
+                    #[serde(default)]
+                    children: Option<Vec<Child>>,
+                }
+                let rows = serde_json::from_str::<Vec<Row>>(raw);
+                match (rows, id.parse::<u64>()) {
+                    (Ok(rows), Ok(oid)) => {
+                        let linked = rows
+                            .iter()
+                            .flat_map(|row| row.children.iter().flatten())
+                            .any(|child| child.oid == oid);
+                        self.set_amend_entry_link(linked);
+                        self.read_amend_source(cx, &id, amend);
+                    }
+                    _ => self.amend_source_read(
+                        cx,
+                        &id,
+                        amend,
+                        Err("the open orders read was unreadable".to_owned()),
+                    ),
+                }
+            }
             Request::AmendSource { id, amend } => {
                 if !self.amend_read_pending(cx, &id, amend) {
                     return;
@@ -2055,7 +2116,9 @@ impl Hyperliquid {
                 }
             }
             Request::Builder { .. } => self.account.builder_approved = None,
-            Request::AmendSource { id, amend } | Request::AmendRole { id, amend } => {
+            Request::AmendSource { id, amend }
+            | Request::AmendRole { id, amend }
+            | Request::AmendLinks { id, amend } => {
                 if !self.amend_read_current(&id, amend) {
                     return;
                 }
