@@ -9948,6 +9948,126 @@ describe("Luke's review (TEAL-485)", () => {
           }
         });
       }
+
+      describe('re-verdict A B1: books whose worlds ran past the search, each held below the market', () => {
+        // A reserved entry held from the start below the market fills on the profit side of the stops that close it: the
+        // bound past `MAX_TERM_WORLDS` held it in full at its worst fill, and that gain offset real loss. Repro 1 counted
+        // 15.013 against a venue of 18.854 (wholly at its older terms 85.53, 0.3 closes at 35.5 and 0.5 at 78); repro 2
+        // counted 2.918 against about 5.6, and each of its reservations alone read more than both together
+        const finite: Book6[] = [
+          {
+            name: 'repro 1',
+            isLong: true,
+            maxLoss: 17,
+            stops: [
+              { id: 'full2', price: 77, size: 'whole' },
+              { id: 'full1', price: 78, size: 'whole' },
+              { id: 'sized1', price: 92.125, size: 0.35, limit: 73.5 },
+              { id: 'sized2', price: 98.125, size: 1.05 },
+              { id: 'sized3', price: 83.375, size: 0.3, limit: 35.5 },
+            ],
+            entries: [{ id: 'r1', price: 81.0625, size: 0.8, bracket: 'none', rest: 85.53125, worst: 85.53125 }],
+          },
+          {
+            name: 'repro 2',
+            isLong: true,
+            maxLoss: 5,
+            stops: [
+              { id: 'full2', price: 78, size: 'whole' },
+              { id: 'full1', price: 87, size: 'whole' },
+              { id: 'sized1', price: 89.125, size: 0.95 },
+              { id: 'sized2', price: 96.125, size: 0.1, limit: 59.5 },
+              { id: 'sized3', price: 94.375, size: 0.25 },
+            ],
+            entries: [
+              { id: 'r1', price: 79.5625, size: 1, bracket: 'none', worst: 79.59375 },
+              { id: 'r2', price: 93.625, size: 0.15, bracket: 'none', worst: 97.03125 },
+            ],
+          },
+          {
+            // half filled unheard at 90 and half resting at 87 loses about 20.5; the bound took a gain on the held half
+            // at 98. Five small reservations make 64 whole placements, past the budget before any split is walked
+            name: 'review thread on the bound',
+            isLong: true,
+            maxLoss: 20,
+            stops: [
+              { id: 'sized1', price: 99, size: 0.5, limit: 50 },
+              { id: 'full1', price: 98, size: 'whole' },
+              { id: 'full2', price: 86, size: 'whole' },
+            ],
+            entries: [
+              { id: 'r1', price: 87, size: 1, bracket: 'none', worst: 90 },
+              ...[91, 92, 93, 94, 95].map((price, i): Entry6 => ({
+                id: `s${i + 1}`,
+                price,
+                size: 0.001,
+                bracket: 'none',
+                worst: price + 0.5,
+              })),
+            ],
+          },
+        ];
+        for (const book of finite.flatMap((b) => [b, mirrored(b)])) {
+          it(`${book.name}, ${sideOf(book)}`, () => {
+            const side = sideOf(book);
+            const truth = truthOf(book);
+            expect(truth).toBeGreaterThan(book.maxLoss);
+            expect(truth).toBeLessThan(Infinity);
+            expect(readEnforcedRiskBudget(bookOf(book), side)?.committedLoss).toBeGreaterThanOrEqual(truth - 1e-6);
+            const opening = book.isLong ? marketBuy(100, 0.05) : marketSell(100, 0.05);
+            expect(decide(bookOf(book), opening).kind).toBe('refuse');
+          });
+        }
+
+        it('property: a reservation held below the market beside sized stops and far limits counts no less than the venue', () => {
+          // Repro 1's shape at random: flat, two whole stops, three sized ones (some limited far past their trigger) and
+          // one or two stopless reservations that may have filled unheard below the market or rest at older terms. A
+          // single entry with three places past a few sized stops walks more than `MAX_TERM_WORLDS` worlds, so some
+          // books end in the bound past it
+          const RUNS = Number(process.env.B1_HELD_RUNS ?? 400);
+          const SEED = Number(process.env.B1_HELD_SEED ?? 9_100_001);
+          let checked = 0;
+          for (let run = 0; run < RUNS; run++) {
+            const random = seededRandom(run + SEED);
+            const pick = (n: number) => Math.floor(random() * n);
+            const eighth = (from: number, span: number) => from + pick(span * 8) / 8;
+            const stops: Stop6[] = [
+              { id: 'full2', price: eighth(76, 4), size: 'whole' },
+              { id: 'full1', price: eighth(78, 10), size: 'whole' },
+              ...[1, 2, 3].map((i): Stop6 => ({
+                id: `sized${i}`,
+                price: eighth(82, 17),
+                size: (1 + pick(21)) * 0.05,
+                ...(random() < 0.4 ? { limit: eighth(30, 45) } : {}),
+              })),
+            ];
+            const entries: Entry6[] = Array.from({ length: 1 + pick(2) }, (_, i) => {
+              const price = eighth(79, 18);
+              const worst = random() < 0.8 ? Math.min(99.5, price + pick(40) / 8) : undefined;
+              // older terms worse than its own carry their fill as `worstFill` (`withReservations`); better ones rest later
+              const rest = random() < 0.6 ? (worst ?? Math.max(60, price - pick(40) / 8)) : undefined;
+              return {
+                id: `r${i + 1}`,
+                price,
+                size: (1 + pick(20)) * 0.05,
+                bracket: 'none',
+                ...(worst === undefined ? {} : { worst }),
+                ...(rest === undefined ? {} : { rest }),
+              };
+            });
+            const long: Book6 = { name: `run ${run}`, isLong: true, maxLoss: 50, stops, entries };
+            for (const book of [long, mirrored(long)]) {
+              const truth = truthOf(book);
+              const counted = readEnforcedRiskBudget(bookOf(book), sideOf(book))?.committedLoss as number;
+              if (truth === Infinity ? counted !== Infinity : counted < truth - 1e-6) {
+                throw new Error(`${book.name}, ${sideOf(book)}: the gate counts ${counted}, true ${truth}`);
+              }
+              if (Number.isFinite(truth)) checked++;
+            }
+          }
+          expect(checked).toBeGreaterThan(RUNS / 2);
+        }, 120_000);
+      });
     });
   });
 
@@ -10664,30 +10784,28 @@ describe("Luke's review (TEAL-485)", () => {
           stats.pastMarketAdmitted++;
           continue;
         }
-        // beside a stop past the market, which the gate does not price (TEAL-495; seed 22,100,001 run 36,906 moved one
-        // back to the loss side and raised the venue 196.68 → 197.01 on both cores)
-        if (wasPastMarket) {
-          // a known max-loss hole, not accepted behaviour: moving a stop back from past the market adds risk, and
-          // TEAL-495's fix turns this count back into a failure
-          stats.fromPastMarketAdmitted++;
-          continue;
-        }
-        if (before.t !== Infinity && now.t === Infinity) {
-          throw fail(`${JSON.stringify(edit)} (${decision.kind}) left the venue unbounded`);
-        }
-        if (now.t !== Infinity && now.t > Math.max(MAX, before.c) + 1e-5 * (1 + entries.length)) {
-          throw fail(`${JSON.stringify(edit)} (${decision.kind}) risks ${now.t}, counted ${before.c} before`);
-        }
+        const tolerance = 1e-5 * (1 + entries.length);
         // round 5: the gate's count before may read the venue high, or unbounded where it is not, so the venue bounds it
         const venueAfter = now.t;
         const venueBefore = before.t;
+        const failure =
+          before.t !== Infinity && now.t === Infinity
+            ? `${JSON.stringify(edit)} (${decision.kind}) left the venue unbounded`
+            : now.t !== Infinity && now.t > Math.max(MAX, before.c) + tolerance
+              ? `${JSON.stringify(edit)} (${decision.kind}) risks ${now.t}, counted ${before.c} before`
+              : venueAfter > Math.max(MAX, venueBefore) + tolerance
+                ? `${JSON.stringify(edit)} (${decision.kind}) raises the venue from ${venueBefore} to ${venueAfter}`
+                : undefined;
+        if (failure !== undefined) {
+          // beside a stop past the market, which the gate does not price (TEAL-495; seed 22,100,001 run 36,906 moved one
+          // back to the loss side and raised the venue 196.68 → 197.01 on both cores). A known max-loss hole, not
+          // accepted behaviour: TEAL-495's fix turns this count back into a failure
+          if (!wasPastMarket) throw fail(failure);
+          stats.fromPastMarketAdmitted++;
+          continue;
+        }
         stats.venueChecked++;
         if (venueBefore === Infinity) stats.venueBeforeUnbounded++;
-        if (venueAfter > Math.max(MAX, venueBefore) + 1e-5 * (1 + entries.length)) {
-          throw fail(
-            `${JSON.stringify(edit)} (${decision.kind}) raises the venue from ${venueBefore} to ${venueAfter}`,
-          );
-        }
       }
     }
     expect(stats.closer).toBeGreaterThan(RUNS);
