@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — #4221 raises the combined cap at 9e6bac2d
+
+An unconfirmed setting change names the setting rather than open orders (TEALSTREET-NEXT-ESS).
+At #4221 head `9e6bac2d`, Rust SDK run 48826710472 measures the combined module over its cap;
+no family check fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the
+commit that adds this entry.
+
+Master `439d4f19` was already over this cap (19723547 B, job 150095522819 in run 48816796140),
+so the growth from #4221 is +2946 B. Cause: the engine's `setting_commands` record and the
+setting-guidance rewrite of an error and its write-plan element errors.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19726493 (job 150130687976) | 19721216 | 19737600 |
+
 ## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
 
 Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
