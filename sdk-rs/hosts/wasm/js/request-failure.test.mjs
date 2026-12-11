@@ -33,7 +33,7 @@ test('preparation detail keeps the class and plain words, never credential-shape
     [`token: short-one, api_key=XYZ`, 'token: :redacted, api_key=:redacted'],
     [`POST https://h.test/x?sig=${secret} failed`, 'POST https://h.test/x?:query failed'],
     ['nonce 123456789 too low', 'nonce :n too low'],
-    ['{"passphrase":"MyPass12"} secretKey=Ab12Cd34Ef56', '{"passphrase"::redacted"} secretKey=:redacted'],
+    ['{"passphrase":"MyPass12"} secretKey=fake9', '{"passphrase"::redacted"} secretKey=:redacted'],
     ['https://user:hunter2pw@proxy.test/x failed', 'https://:redacted@proxy.test/x failed'],
     ['authorization Bearer abcdef', 'authorization Bearer :redacted'],
     ['Headers.append: "abcDEF12" is invalid for "X-BAPI-API-KEY"', 'Headers.append: :redacted is invalid for :redacted'],
