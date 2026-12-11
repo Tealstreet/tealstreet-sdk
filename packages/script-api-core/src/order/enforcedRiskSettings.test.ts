@@ -76,18 +76,48 @@ describe('enforced risk settings', () => {
     });
   });
 
+  it('falls back to the remembered percent when the active max loss is unreadable', () => {
+    const stored = withEnforcedRiskDefaults({
+      maxLoss: { kind: 'amount', value: 0 },
+      maxLossByKind: { percentOfAdjustedBalance: 2, amount: 300 },
+    });
+    expect(stored.maxLoss).toEqual({ kind: 'percentOfAdjustedBalance', value: 2 });
+    expect(stored.maxLossByKind).toEqual({ percentOfAdjustedBalance: 2, amount: 300 });
+  });
+
+  it('keeps an exempt account remembered values, and parses its own output unchanged', () => {
+    const raw = {
+      enabled: true,
+      maxLoss: { kind: 'amount', value: 1000 },
+      maxLossByKind: { percentOfAdjustedBalance: 2 },
+      accountOverrides: {
+        scalps: { exempt: true, maxLossByKind: { amount: 75, percentOfAdjustedBalance: 400 } },
+        bare: { exempt: true, maxLossByKind: {} },
+      },
+    };
+    const stored = withEnforcedRiskDefaults(raw);
+    expect(stored.accountOverrides).toEqual({
+      scalps: { exempt: true, maxLossByKind: { amount: 75 } },
+      bare: { exempt: true },
+    });
+    expect(withEnforcedRiskDefaults(JSON.parse(JSON.stringify(stored)) as unknown)).toEqual(stored);
+  });
+
   it('starts a kind from its remembered value, never the other kind number', () => {
     // $1000 -> % -> $: percent was never set, so it starts at 1%, and the amount comes back as 1000
     const byKind = { amount: 1000 };
     expect(enforcedRiskMaxLossValueFor('percentOfAdjustedBalance', byKind, 250_000)).toBe(1);
     expect(enforcedRiskMaxLossValueFor('amount', { ...byKind, percentOfAdjustedBalance: 1 }, 250_000)).toBe(1000);
     expect(enforcedRiskMaxLossValueFor('percentOfAdjustedBalance', { percentOfAdjustedBalance: 2.5 })).toBe(2.5);
+    expect(enforcedRiskMaxLossValueFor('percentOfAdjustedBalance', { percentOfAdjustedBalance: 1000 })).toBe(1);
   });
 
   it('starts a first-time amount at 1% of the adjusted balance, in whole units, or leaves it empty', () => {
     expect(enforcedRiskMaxLossValueFor('amount', { percentOfAdjustedBalance: 1 }, 12_345.67)).toBe(123);
     expect(enforcedRiskMaxLossValueFor('amount', { percentOfAdjustedBalance: 1 }, 99.6)).toBe(1);
     expect(enforcedRiskMaxLossValueFor('amount', { percentOfAdjustedBalance: 1 }, 30)).toBeUndefined();
+    expect(enforcedRiskMaxLossValueFor('amount', { percentOfAdjustedBalance: 1 }, 40)).toBeUndefined();
+    expect(enforcedRiskMaxLossValueFor('amount', { amount: -5 }, 10_000)).toBe(100);
     expect(enforcedRiskMaxLossValueFor('amount', { percentOfAdjustedBalance: 1 }, null)).toBeUndefined();
     expect(enforcedRiskMaxLossValueFor('amount', undefined, undefined)).toBeUndefined();
     expect(enforcedRiskMaxLossValueFor('amount', undefined, -500)).toBeUndefined();

@@ -20,7 +20,8 @@ export type EnforcedRiskMaxLossByKind = Readonly<Partial<Record<EnforcedRiskMaxL
 
 export type EnforcedRiskAccountOverride =
   | { readonly maxLoss: EnforcedRiskMaxLoss; readonly maxLossByKind?: EnforcedRiskMaxLossByKind }
-  | { readonly exempt: true };
+  /** An exempt account keeps its remembered values, so making it governed again restores them. */
+  | { readonly exempt: true; readonly maxLossByKind?: EnforcedRiskMaxLossByKind };
 
 export interface EnforcedRiskModeSettings {
   readonly enabled: boolean;
@@ -83,7 +84,7 @@ export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | un
  * its own kind. Settings stored before the kinds were remembered get just the active one.
  */
 export const withEnforcedRiskMaxLossByKind = (
-  maxLoss: EnforcedRiskMaxLoss,
+  maxLoss: EnforcedRiskMaxLoss | undefined,
   rawByKind?: unknown,
 ): EnforcedRiskMaxLossByKind => {
   const byKind: Partial<Record<EnforcedRiskMaxLossKind, number>> = {};
@@ -93,7 +94,7 @@ export const withEnforcedRiskMaxLossByKind = (
       if (typeof value === 'number' && !enforcedRiskMaxLossValueError(kind, value)) byKind[kind] = value;
     }
   }
-  byKind[maxLoss.kind] = maxLoss.value;
+  if (maxLoss) byKind[maxLoss.kind] = maxLoss.value;
   return byKind;
 };
 
@@ -119,7 +120,10 @@ export const enforcedRiskMaxLossValueFor = (
 
 const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined => {
   if (!isRecord(raw)) return undefined;
-  if (raw.exempt === true) return { exempt: true };
+  if (raw.exempt === true) {
+    const maxLossByKind = withEnforcedRiskMaxLossByKind(undefined, raw.maxLossByKind);
+    return Object.keys(maxLossByKind).length > 0 ? { exempt: true, maxLossByKind } : { exempt: true };
+  }
   const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss);
   return maxLoss ? { maxLoss, maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind) } : undefined;
 };
@@ -141,7 +145,15 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
       return override ? [[account, override]] : [];
     }),
   );
-  const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS;
+  // An unreadable active max loss falls back to percent, at the percent the user last entered
+  const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss) ?? {
+    kind: DEFAULT_ENFORCED_RISK_MAX_LOSS.kind,
+    value:
+      enforcedRiskMaxLossValueFor(
+        DEFAULT_ENFORCED_RISK_MAX_LOSS.kind,
+        withEnforcedRiskMaxLossByKind(undefined, raw.maxLossByKind),
+      ) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS.value,
+  };
   return {
     enabled: raw.enabled === true,
     maxLoss,
