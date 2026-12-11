@@ -185,6 +185,13 @@ export interface EnforcedRiskBook {
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
   /**
+   * A reserved entry's send, and the row it matched (`withReservations` supplies them): what links the layers of one
+   * order with an unanswered amend, which carry no id of their own.
+   */
+  readonly reservationOf?: (
+    entry: EnforcedRiskWorkingEntry,
+  ) => { readonly sendId: string; readonly orderId?: string } | undefined;
+  /**
    * Per side, a max loss in the risk currency that replaces the policy's: auto stop loss freezes it when the side
    * opens (TEAL-517), so the stop does not chase the balance's unrealized PnL. Not positive and finite: the policy's.
    */
@@ -205,6 +212,11 @@ export type EnforcedRiskRefusal =
   | 'invalidFeeOrBuffer'
   /** A resting entry's bracket is unknown and `farthestBrackets` holds nothing readable for its side. */
   | 'unknownBracket'
+  /**
+   * A stop on the side sits at or past the market, so it fires at once, beside something that fills at once (this
+   * order included): which comes first decides what that stop closes (TEAL-495).
+   */
+  | 'pastMarket'
   /**
    * A resting order with no `attachedStop` on a market where the host cannot attach a stop to a resting order
    * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own.
@@ -270,6 +282,8 @@ export const isWorkingOpeningOrder = (order: Order, side: OrderSide) =>
   order.side === side && !order.reduceOnly && !order.close && WORKING_ENTRY.has(order.status);
 // a stop being cancelled protects nothing
 const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+/** Exits that trigger only on an adverse move: past the market they fire at once (TEAL-495). */
+const LOSS_SIDE_STOP = new Set<string>([OrderType.StopLoss, OrderType.TrailingStopLoss]);
 
 const EPSILON = 1e-9;
 
@@ -609,7 +623,8 @@ interface TradeModel {
   readonly entryFills?: readonly (readonly [number, number])[];
 }
 
-type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket';
+/** `pastMarket`: a stop past the market fires at once beside a fill that may land before or after it (TEAL-495). */
+type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket' | 'pastMarket';
 
 /** A working entry the walk found beyond the last stop: `source` is its row or extra entry, which `excludeEntries` takes. */
 interface BeyondCause {
@@ -932,6 +947,8 @@ const walkTrade = (
     Pick<EnforcedRiskWorkingEntry, 'stop' | 'knownStops' | 'bracketUnread'> &
     BeyondCause)[] = [];
   let hasVenueStop = false;
+  /** A stop at or past the market: it fires at once, so the walk takes it at the reference (TEAL-495). */
+  let firesAtOnce = false;
   let overrideStopPriced = false;
   for (const order of book.orders) {
     if (order.side === entrySide) {
@@ -984,22 +1001,29 @@ const walkTrade = (
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
     const overridden = override !== undefined;
-    const trigger = override ? override.price : order.price;
+    const ownTrigger = override ? override.price : order.price;
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
-    if (!validPrice(trigger)) {
+    if (!validPrice(ownTrigger)) {
       unknown ??= 'noPrice';
       continue;
     }
-    if (!onLossSide(trigger)) continue;
+    // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Dropping it
+    // misses the flat it leaves, where brackets go with the position and later entries fill with nothing to close them.
+    // Only a stop by type fires on an adverse move: past the market any other trigger exit may be a take profit.
+    const firesNow = !onLossSide(ownTrigger);
+    if (firesNow && !LOSS_SIDE_STOP.has(order.type)) continue;
+    const trigger = firesNow ? reference : ownTrigger;
     // a stop-limit (Bybit's protective StopLoss included) exits at its limit where that is worse than a
     // market exit at the trigger, buffer included; a limit within the buffer exits no better than that
     const limit = order.extra?.conditionalOrderPrice;
-    // A limit on the wrong side of its trigger (a long's sell above it) rests past the market once it fires and never
-    // fills as protection. It protects nothing: walked without it, what it would close is unstopped (TEAL-485). An
-    // edit leaving it there is not priced, so moving it farther or smaller refuses.
+    // A limit on the wrong side of its trigger (a long's sell above it), or of the market for a stop that fires at
+    // once, rests past the market once it fires and never fills as protection. It protects nothing: walked without it,
+    // what it would close is unstopped (TEAL-485). An edit leaving it there is not priced, so moving it farther or
+    // smaller refuses.
     if (validPrice(limit) && (isLong ? limit > trigger : limit < trigger)) continue;
     const bufferedExit = exitFill(trigger, true);
-    const limitExit = validPrice(limit) && (isLong ? limit < bufferedExit : limit > bufferedExit);
+    // fired at once, a limit short of the market is marketable: it fills there, as a market stop does
+    const limitExit = !firesNow && validPrice(limit) && (isLong ? limit < bufferedExit : limit > bufferedExit);
     const size = full ? 0 : typeof overriddenSize === 'number' ? overriddenSize : book.nativeRemaining(order);
     // a sized stop with nothing left to close protects nothing; an edit to nothing was still priced
     if (!full && size === 0) {
@@ -1012,6 +1036,8 @@ const walkTrade = (
     }
     if (overridden) overrideStopPriced = true;
     hasVenueStop = true;
+    // only one that closes size: a stop dropped above fires and leaves the position as it was
+    if (firesNow) firesAtOnce = true;
     walkItems.push({
       role: 'stop',
       orderId: order.id,
@@ -1224,6 +1250,14 @@ const walkTrade = (
   // position can close first (its own stop, a reduce-only close) and leave the entry opening ungated.
   for (const leg of restingEntries) addEntry(leg, false, validOrUndefined(leg.stop), leg);
   for (const leg of ridingLegs) addEntry(leg, true, carriedBracket);
+  // What fills at once beside a stop that fires at once may fill before it, closed with the position, or after it, with
+  // that stop gone (a new order is sent after it). The walk prices only the first: fail closed (TEAL-495).
+  if (
+    firesAtOnce &&
+    (lots.length > position.lots.length || attachedAtOnce || variants.some(({ places }) => places.includes(undefined)))
+  ) {
+    unknown ??= 'pastMarket';
+  }
   const stopState: EnforcedRiskStopState = hasVenueStop ? 'fully' : 'none';
 
   // Ties: a stop fires on a touch, before an entry at its price can fill (TEAL-485), but an entry's own bracket at its
@@ -2299,6 +2333,7 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
   invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
   unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
+  pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
 };
 
 const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEntry) =>
@@ -2650,7 +2685,8 @@ const stoppedLoss = (model: TradeModel) =>
  * does not price the edited stop.
  */
 const boundBefore = (model: TradeModel, unbounded: number) =>
-  // a stop the walk does not price before (past the market, which fires at once) is no part of the floor's world
+  // a stop the walk does not price before (one it cannot find, or a stop-limit left on the wrong side) is no part of
+  // the floor's world
   model.tiesUnpriced || !model.overrideStopPriced
     ? -Infinity
     : model.venueFloor === Infinity
@@ -3004,7 +3040,14 @@ export interface EnforcedRiskStopEdit {
 }
 
 export type EnforcedRiskStopEditDecision =
-  | { readonly kind: 'allow' }
+  | {
+      readonly kind: 'allow';
+      /**
+       * A close by stop with entries resting (TEAL-495): the stop moved past the market fires at once and closes the
+       * trade, and each entry named may then reopen it, with that stop gone. The host shows `message` with the edit.
+       */
+      readonly warning?: { readonly message: string; readonly entries: readonly EnforcedRiskUnknownBracketEntry[] };
+    }
   /** UI edits: the farthest price, or with a smaller size the smallest size, that keeps the max loss. */
   | { readonly kind: 'snap'; readonly price: number; readonly nativeSize?: number }
   | {
@@ -3071,6 +3114,67 @@ const refuseLowering =
       reason === 'invalidFeeOrBuffer' || reason === 'stopNotFound' ? ` ${LOWERING_WAY_OUT}` : ''
     }`,
   });
+
+/**
+ * Every entry the trader can cancel on the side: its working rows and reserved entries, once each, never a heard fill
+ * or a market send in flight, which fill at once, nor a row whose cancel is already in flight.
+ */
+const cancellableEntries = (book: EnforcedRiskBook, side: PositionSide): EnforcedRiskUnknownBracketEntry[] => {
+  const entrySide = entrySideOf(side);
+  const named: EnforcedRiskUnknownBracketEntry[] = [];
+  const cancelling = new Set<string>();
+  for (const order of book.orders) {
+    if (!isWorkingOpeningOrder(order, entrySide) || order.type === OrderType.Market) continue;
+    // a cancel already in flight needs no asking, for its row or its reservation
+    if (order.status === OrderStatus.Canceling) {
+      cancelling.add(order.id);
+      continue;
+    }
+    const nativeSize = book.nativeRemaining(order);
+    if (nativeSize !== 0) named.push({ orderId: order.id, side: order.side, price: order.price, nativeSize });
+  }
+  const sends = new Set<string>();
+  for (const entry of book.extraEntries ?? []) {
+    if (entry.side !== entrySide || entry.closeOnly || entry.nativeSize === 0 || entry.filled) continue;
+    if (entry.marketFilled && entry.trigger === undefined) continue;
+    // an amend layer is its order's: named once with it, or not at all while its cancel is in flight
+    const reservation = book.reservationOf?.(entry);
+    const orderId = entry.id ?? reservation?.orderId;
+    if (orderId !== undefined && (cancelling.has(orderId) || named.some((other) => other.orderId === orderId))) {
+      continue;
+    }
+    if (reservation !== undefined) {
+      if (sends.has(reservation.sendId)) continue;
+      sends.add(reservation.sendId);
+    }
+    named.push({
+      ...(orderId === undefined ? {} : { orderId }),
+      side: entry.side,
+      price: entry.trigger ?? entry.price,
+      nativeSize: entry.nativeSize,
+    });
+  }
+  return named;
+};
+
+/**
+ * A stop moved past the market at its size or larger (TEAL-495). It fires at once and closes the trade, or its size of
+ * it, as a close does, so it passes (R3): with nothing resting nothing can reopen the trade. With entries resting it
+ * still passes, never refused: a market close and a cancel of the stop, neither ever refused, leave the same book. It
+ * names each entry to cancel, since any may fill once the trade has closed, with that stop gone.
+ */
+const closeByStop = (book: EnforcedRiskBook, side: PositionSide): EnforcedRiskStopEditDecision => {
+  const entries = cancellableEntries(book, side);
+  if (entries.length === 0) return { kind: 'allow' };
+  const plural = entries.length > 1;
+  return {
+    kind: 'allow',
+    warning: {
+      message: `Past the market this stop fires at once. The resting ${plural ? 'entries' : 'entry'} ${listed(entries.map(describeEntry))} may then fill without it. Cancel ${plural ? 'them' : 'it'} if the trade is done.`,
+      entries,
+    },
+  };
+};
 
 /** Any working or reserved entry on the side: what a closer stop may leave filling after the trade has closed. */
 const hasWorkingEntries = (book: EnforcedRiskBook, side: PositionSide) => {
@@ -3612,14 +3716,115 @@ const decideLoweringStopEdit = (
 };
 
 /**
+ * Every price on the side where a working or reserved entry may fill on the walk, as one range per entry: its own
+ * terms, a trigger, older terms it may still rest at and its worst fill's level. What fills at once (a heard fill, a
+ * market send) has none. Null where any such price cannot be read.
+ */
+const entryFillRanges = (book: EnforcedRiskBook, side: PositionSide): (readonly [number, number])[] | null => {
+  const entrySide = entrySideOf(side);
+  type Terms = Pick<EnforcedRiskWorkingEntry, 'price' | 'marketFilled' | 'trigger' | 'worstFill' | 'latestRest'>;
+  const terms: Terms[] = [];
+  for (const order of book.orders) {
+    if (!isWorkingOpeningOrder(order, entrySide) || book.nativeRemaining(order) === 0) continue;
+    const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
+    const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
+    const worstFill = book.worstFillOf?.(order);
+    terms.push({
+      price: validPrice(limit) ? limit : order.price,
+      marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
+      ...(triggered ? { trigger: order.price } : {}),
+      ...(worstFill ? { worstFill } : {}),
+    });
+  }
+  for (const entry of book.extraEntries ?? []) {
+    if (entry.side === entrySide && !entry.closeOnly && !entry.filled && entry.nativeSize !== 0) terms.push(entry);
+  }
+  const ranges: [number, number][] = [];
+  for (const { price, marketFilled, trigger, worstFill, latestRest } of terms) {
+    const places: number[] = [];
+    if (trigger !== undefined) {
+      if (!validPrice(trigger)) return null;
+      places.push(trigger);
+    }
+    // a market leg with no trigger fills at once, at the market
+    if (validPrice(price)) {
+      if (!marketFilled || trigger !== undefined) places.push(price);
+    } else if (!marketFilled) return null;
+    if (worstFill) {
+      if (!validPrice(worstFill.price)) return null;
+      if (!worstFill.marketFilled) places.push(worstFill.price);
+    }
+    if (latestRest !== undefined) {
+      if (Number.isNaN(latestRest) || (Number.isFinite(latestRest) && latestRest <= 0)) return null;
+      if (Number.isFinite(latestRest)) places.push(latestRest);
+    }
+    if (places.length > 0) ranges.push([Math.min(...places), Math.max(...places)]);
+  }
+  return ranges;
+};
+
+/**
+ * A stop moved closer, strictly risk-reducing (Sam's rule B): a working reduce-only (or whole) stop moved toward the
+ * market on its loss side at the same size, exiting at the market there (no limit, or one within the buffer of its new
+ * trigger and on its loss side), across no price where an entry may fill. In every venue world it then fires first, at
+ * an exit no worse than any stop it now fires before, and nothing fills in between (round 5's `crossesNoFill`, read
+ * from the book alone). `decideStopEdit` admits it where the model cannot judge it. A smaller stop, a limit left worse
+ * than the market, or an entry crossed, which that stop may strand past the last stop (review A of #4216), is not.
+ */
+const isStopCloser = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  edit: EnforcedRiskStopEdit,
+): boolean => {
+  const { fromPrice, toPrice } = edit;
+  const isLong = side === PositionSide.Long;
+  if (
+    stopSizeChange(edit) !== 'same' ||
+    !validPrice(fromPrice) ||
+    !validPrice(toPrice) ||
+    !(isLong ? toPrice > fromPrice : toPrice < fromPrice)
+  ) {
+    return false;
+  }
+  const stop = book.orders.find((order) => order.id === edit.orderId);
+  if (
+    stop === undefined ||
+    stop.side === entrySideOf(side) ||
+    stop.type === OrderType.Limit ||
+    stop.type === OrderType.Market ||
+    !WORKING_STOP.has(stop.status) ||
+    !(stop.reduceOnly || stop.close === true || stop.amount === 0)
+  ) {
+    return false;
+  }
+  const reference = book.referencePrice;
+  const limit = stop.extra?.conditionalOrderPrice;
+  if (validPrice(limit)) {
+    // only a known market tells a limit beyond it, which would rest unfilled; an unreadable buffer reads as none
+    if (!validPrice(reference) || !(isLong ? toPrice < reference : toPrice > reference)) return false;
+    const buffer = Number.isFinite(policy.bufferBps) && policy.bufferBps > 0 ? policy.bufferBps / 10_000 : 0;
+    const marketExit = toPrice * (isLong ? 1 - buffer : 1 + buffer);
+    if (isLong ? limit < marketExit || limit > toPrice : limit > marketExit || limit < toPrice) return false;
+  }
+  const fills = entryFillRanges(book, side);
+  return (
+    fills !== null &&
+    // an entry at the old price fills after the stop there in the old book too: only past it to the new one crosses
+    !fills.some(([low, high]) => (isLong ? high > fromPrice && low <= toPrice : low < fromPrice && high >= toPrice))
+  );
+};
+
+/**
  * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, once a larger stop is reduce-only or a
  * close (`notReduceOnly` otherwise: its extra size could open a position), still asks the model (TEAL-485, Luke's
  * review): a stop that now closes the trade before a resting entry fills leaves that entry with nothing to close it, or
  * only a farther stop. With no working or reserved entry on the side it passes whatever the data (a stop-limit, whose
  * limit the edit keeps, is checked against the max loss where the data allow); with one, `decideLoweringStopEdit`
  * decides it. A stop moved to the far side of the market (at its size or larger) fires at once and closes the trade, as
- * a close path does, so it passes (R3). Larger and farther is priced like farther. Farther must also leave every entry
- * covered, and passes while committed loss stays within `max(maxLoss, boundBefore)` (a trade left partly unstopped
+ * a close path does, so it passes (R3, `closeByStop`), naming any entry left resting (TEAL-495). Any other edit beside
+ * a stop past the market, or moving one back, is modelled with that stop firing at once. Larger and farther is priced
+ * like farther. Farther must also leave every entry covered, and passes while committed loss stays within `max(maxLoss, boundBefore)` (a trade left partly unstopped
  * passes only where the venue is surely unbounded before); past that, UI edits snap to the max-loss price (where it
  * covers every entry and keeps the trade stopped) and programmatic amends refuse.
  * A smaller stop can leave part of the position unstopped, so the whole committed loss decides it against the same
@@ -3630,6 +3835,32 @@ const decideLoweringStopEdit = (
  * never reach here.
  */
 export const decideStopEdit = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskStopEditDecision => {
+  const decision = decideStopEditModelled(book, side, edit, mode);
+  // Rule B: where the model cannot judge it (a data gap, or a stop past the market beside an at-once fill), a stop moved
+  // closer that crosses no entry's fill is admitted as-is. A known model's refusals stand (TEAL-485).
+  return decision.kind === 'refuse' &&
+    MODEL_GAP_REFUSALS.has(decision.reason) &&
+    book.policy.kind === 'enforced' &&
+    isStopCloser(book, side, book.policy, edit)
+    ? { kind: 'allow' }
+    : decision;
+};
+
+/** Refusals that say the trade cannot be modelled now, never that an edit adds risk. */
+const MODEL_GAP_REFUSALS = new Set<EnforcedRiskStopEditRefusal>([
+  'unknownSize',
+  'noPrice',
+  'invalidFeeOrBuffer',
+  'unknownBracket',
+  'pastMarket',
+]);
+
+const decideStopEditModelled = (
   book: EnforcedRiskBook,
   side: PositionSide,
   edit: EnforcedRiskStopEdit,
@@ -3667,9 +3898,19 @@ export const decideStopEdit = (
   }
   const isLong = side === PositionSide.Long;
   const reference = book.referencePrice;
-  // A long's stop at or above the market closes the trade: it can only cut risk, unless it closes less.
-  if (sizeChange !== 'smaller' && validPrice(reference) && (isLong ? toPrice >= reference : toPrice <= reference)) {
-    return { kind: 'allow' };
+  // A long's stop at or above the market closes the trade, unless it closes less. The model is no judge of it: it
+  // prices the trade from the market onward, and this stop then is gone (TEAL-495). A stop-limit whose limit is beyond
+  // the market rests there once fired and closes nothing: the model judges that edit (review B of #4216).
+  const limit = book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice;
+  const restsPastMarket =
+    validPrice(limit) && validPrice(reference) && (isLong ? limit > reference : limit < reference);
+  if (
+    sizeChange !== 'smaller' &&
+    !restsPastMarket &&
+    validPrice(reference) &&
+    (isLong ? toPrice >= reference : toPrice <= reference)
+  ) {
+    return closeByStop(book, side);
   }
   if (!validPrice(fromPrice)) {
     return {
@@ -3685,7 +3926,7 @@ export const decideStopEdit = (
   const entriesOnSide = hasWorkingEntries(book, side);
   // A stop-limit exits at its limit, which the edit leaves where it was: moved closer, it can close more there (review A
   // N2). With nothing resting only that is checked, and a gap in the data lets it pass as before.
-  const limitExit = validPrice(book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice);
+  const limitExit = validPrice(limit);
   // nothing can fill after a lowering stop closes the trade
   if (lowers && !entriesOnSide && !limitExit) return { kind: 'allow' };
   const limitOnly = lowers && !entriesOnSide;
@@ -3726,9 +3967,16 @@ export const decideStopEdit = (
   // a stop the walk does not hold would read as adding no loss wherever it moves
   if (limitOnly && (!after.overrideStopPriced || after.unknown)) return { kind: 'allow' };
   if (!after.overrideStopPriced) {
+    if (restsPastMarket) {
+      return {
+        kind: 'refuse',
+        reason: 'stopNotFound',
+        maxLossPrice: null,
+        message: `Stop not moved. Its limit at ${limit} is past the market: fired, it would rest unfilled and close nothing.`,
+      };
+    }
     // A stop-limit moved farther past its own limit would never fill there; the edit keeps the limit. Offer the
     // farthest price on its side the gate admits (round 5: every refusal on a simple book names a passing price).
-    const limit = book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice;
     if (!lowers && validPrice(limit) && (isLong ? limit > toPrice : limit < toPrice)) {
       const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
       const passes =

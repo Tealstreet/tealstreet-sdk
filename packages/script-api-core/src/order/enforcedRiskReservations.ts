@@ -1106,6 +1106,7 @@ export const withReservations = (
   const usedRows = new Set<Order>();
   const usedEntries = new Set<EnforcedRiskWorkingEntry>();
   const entries: EnforcedRiskWorkingEntry[] = [];
+  const reservations = new Map<EnforcedRiskWorkingEntry, { readonly sendId: string; readonly orderId?: string }>();
   for (const r of held) {
     const row = book.orders.find((o) => !usedRows.has(o) && isWorkingOpeningOrder(o, r.side) && isOrderOf(r, o));
     if (row) usedRows.add(row);
@@ -1169,14 +1170,17 @@ export const withReservations = (
       if (pending > noise(layer.nativeSize)) {
         // the settled terms are the first layer: the order may still rest at older ones instead
         const olderRest = i === 0 && r.olderRest !== undefined ? { latestRest: r.olderRest } : {};
-        entries.push({
+        const pendingLayer: EnforcedRiskWorkingEntry = {
           side: r.side,
           nativeSize: pending,
           ...pricedAt(r.side, layer, prior),
           ...olderRest,
           ...bracket,
           ...(r.pendingAmends && i !== shown ? { alternateTerms: true as const } : {}),
-        });
+        };
+        entries.push(pendingLayer);
+        const orderId = row?.id ?? entry?.id;
+        reservations.set(pendingLayer, { sendId: r.sendId, ...(orderId === undefined ? {} : { orderId }) });
       }
       prior = worseFill(r.side, prior, fillOf(r.side, layer));
     }
@@ -1194,6 +1198,7 @@ export const withReservations = (
   const hostKnown = book.knownStopsOf;
   const hostWorst = book.worstFillOf;
   const hostUnread = book.bracketUnreadOf;
+  const hostReservation = book.reservationOf;
   return {
     ...book,
     extraEntries: [...(book.extraEntries ?? []), ...entries],
@@ -1205,5 +1210,10 @@ export const withReservations = (
       ? { bracketUnreadOf: (order: Order) => unread.has(order) || hostUnread?.(order) === true }
       : {}),
     ...(worstFills.size > 0 ? { worstFillOf: (order: Order) => worstFills.get(order) ?? hostWorst?.(order) } : {}),
+    ...(reservations.size > 0
+      ? {
+          reservationOf: (entry: EnforcedRiskWorkingEntry) => reservations.get(entry) ?? hostReservation?.(entry),
+        }
+      : {}),
   };
 };
