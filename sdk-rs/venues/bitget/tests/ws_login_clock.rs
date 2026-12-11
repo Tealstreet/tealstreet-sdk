@@ -338,6 +338,43 @@ fn an_expired_login_after_a_failed_clock_read_is_not_yet_the_refusal() {
     assert_refused_with(&h, "30014");
 }
 
+// A REST 40008 can sample the clock while a login signed on the old clock is in flight
+// (TEALSTREET-NEXT-F6P): that answer must not make the in-flight login count as verified.
+#[test]
+fn a_rest_clock_sample_never_verifies_a_login_already_sent() {
+    let mut h = opening(false);
+    h.private_message(EXPIRED);
+    let request = h.take(TIME);
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "synthetic clock transport failure",
+    });
+    let socket = reconnect(&mut h);
+    assert_eq!(
+        logins(&h, socket).len(),
+        1,
+        "no sample in flight: the login goes out"
+    );
+    let read = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("/all-position"))
+        .map(|i| h.requests.remove(i))
+        .expect("a signed account read in flight");
+    h.reply(
+        read.id,
+        400,
+        r#"{"code":"40008","msg":"Request timestamp expired","data":null}"#,
+    );
+    let sample = h.take(TIME);
+    h.reply(sample.id, 200, &time_reply((h.now + 90_000.).floor()));
+    h.private_message(EXPIRED);
+    assert!(
+        auth_refusals(&h).is_empty(),
+        "the refused login was signed before the sample answered"
+    );
+}
+
 #[test]
 fn any_other_login_refusal_is_reported_at_once_with_its_code() {
     for (frame, code) in [

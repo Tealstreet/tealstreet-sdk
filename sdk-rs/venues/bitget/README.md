@@ -20,6 +20,11 @@ An exact pre-login `30014` samples the unsigned `/api/v2/public/time` clock once
 per in-flight recovery. A reconnect waits at most five seconds for that sample;
 only a live successful reply with a valid integer timestamp calibrates protocol
 time. Failed or invalid samples retain the previous clock and existing backoff.
+A REST `40008` ("Request timestamp expired") on any reply starts the same
+sample when none is in flight, so a drifted clock is corrected before the next
+login rather than failing every signed read until the socket drops
+(TEALSTREET-NEXT-F6P). The refused request itself is not resent here; its
+caller's existing retry or poll signs again on the corrected clock.
 Login is signed at dispatch, including after delayed reconnects; retired sockets
 receive no deferred login. Account refreshes, scheduling time and write retries
 are unchanged.
@@ -27,8 +32,9 @@ are unchanged.
 A `30014` is `stream.unavailable` at warn while that sample and the reconnect
 re-sign the login: one signed before a sleep or a frozen page lapses, and is
 no evidence against the key (TEALSTREET-NEXT-ES0). It becomes `auth.rejected`
-when the sample after the previous `30014` answered with Bitget's time, or on
-the third in a row whatever the samples did, so a private stream never goes
+when that login was sent after a sample answered with Bitget's time (a sample a
+REST `40008` started while the login was in flight does not count), or on the
+third in a row whatever the samples did, so a private stream never goes
 silent; an accepted login resets both. Every other login refusal is
 `auth.rejected` at once and carries its `venueCode`.
 
