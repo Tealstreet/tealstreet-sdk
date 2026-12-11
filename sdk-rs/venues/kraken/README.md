@@ -118,6 +118,13 @@ controls remain strict: one invalid row rejects its whole page. Only earlier
 accepted pages may be returned with `history.incomplete` / `laterPageFailed`;
 rows staged from the failed page are discarded rather than silently skipped.
 
+A non-2xx history or public-trades answer whose body is no JSON envelope (a
+maintenance HTML 503, an empty 502/504) is classified by HTTP status exactly as
+a JSON refusal is: 5xx is `venueUnavailable` / `HISTORY_VENUE_ERROR`, 429 is
+`rateLimited`. The message carries only the status and content type, e.g.
+`Kraken history failed: HTTP 503 (non-JSON body, text/html)`, never the body.
+Only a 2xx body that fails to parse remains an internal decode failure.
+
 An order event's `quantity` is the **unfilled remainder**, not the order size:
 a full fill reports `quantity: "0"` beside its `filled` size (live `full_fill`
 updates and immediately filled IoC placements). A historical order's `amount` is

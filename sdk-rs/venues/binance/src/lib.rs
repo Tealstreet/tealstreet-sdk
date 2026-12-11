@@ -1533,9 +1533,6 @@ impl Venue for BinanceFutures {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        !self.is_spot()
-    }
     // Every open-orders census commits its cover (`settle_orders`); options
     // reads commit none yet.
     fn refreshes_orders(&self) -> bool {

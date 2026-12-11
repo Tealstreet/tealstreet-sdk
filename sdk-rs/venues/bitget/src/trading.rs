@@ -1183,15 +1183,12 @@ impl BitgetFutures {
         if error.outcome == Some(Outcome::Unknown)
             && job.live.as_ref().is_some_and(|call| !call.read())
         {
-            let request = job.live.as_ref().map_or_else(String::new, |call| {
-                serde_json::to_string(&call.payload).expect("native order payload")
-            });
             // A prior refusal may supply the journal's projected message.
             // Keep the uncertainty visible even when that refusal wins selection.
-            let unknown = format!("{UNKNOWN_TEXT}; unconfirmed request {request}");
+            // The request itself is in the Requests Log, never the user's text.
             job.note = Some(match job.note.take() {
-                Some(note) => format!("{note}; {unknown}"),
-                None => unknown,
+                Some(note) => format!("{note}; {UNKNOWN_TEXT}"),
+                None => UNKNOWN_TEXT.to_owned(),
             });
         }
         // A refused call seal is the engine's identity budget: it seals Unknown.
