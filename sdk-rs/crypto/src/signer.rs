@@ -137,7 +137,7 @@ impl Secret {
     }
     /// A Lighter ECDSA API key: 32 bytes as 64 hex digits, `0x` optional.
     /// The standard Schnorr key is 40 bytes (80 hex digits).
-    #[cfg(feature = "secp256k1")]
+    #[cfg(all(feature = "schnorr", feature = "secp256k1"))]
     fn is_lighter_ecdsa_key(&self) -> bool {
         self.0.as_deref().is_some_and(|value| {
             let digits = value.strip_prefix("0x").unwrap_or(value);
@@ -382,7 +382,10 @@ impl LocalSigner {
     /// back through `can_sign` to choose how it signs.
     pub fn from_setup_with_lighter_principal(
         setup: LocalSetup,
-        #[cfg_attr(not(feature = "secp256k1"), allow(unused_mut))]
+        #[cfg_attr(
+            not(all(feature = "schnorr", feature = "secp256k1")),
+            allow(unused_mut)
+        )]
         mut policy: CredentialSetupPolicy,
         public_data_only: bool,
         principal: LighterPrincipal,
