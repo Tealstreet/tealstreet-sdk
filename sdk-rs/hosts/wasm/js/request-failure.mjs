@@ -72,3 +72,40 @@ export function requestFailureFields(packet) {
   } catch { /* Invalid URLs disclose no caller text. */ }
   return { method: METHODS.has(packet.method) ? packet.method : 'OTHER', path };
 }
+
+// Credential-shaped values: long opaque runs (hex signatures, base64 keys, tokens),
+// long digit runs (nonces, account and key indices) and named secret assignments.
+const SECRET_ASSIGNMENT = /\b(authorization|auth|signature|sign|api[-_]?key|key|secret|token|nonce|passphrase|password)\b(\s*[:=]\s*)(?:bearer\s+)?[^\s,;&)]+/gi;
+const OPAQUE_RUN = /[A-Za-z0-9+/_-]{24,}={0,2}/g;
+const DIGIT_RUN = /\d{5,}/g;
+const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
+
+/**
+ * The bind/preparation error's class and a redacted, bounded message for the
+ * reported refusal. Never invokes accessors; anything unreadable yields undefined.
+ */
+export function preparationDetail(error) {
+  try {
+    if (!error || typeof error !== 'object') return undefined;
+    const own = (key) => Object.getOwnPropertyDescriptor(error, key)?.value;
+    let name = own('name');
+    if (typeof name !== 'string') {
+      name = undefined;
+      for (const Class of [SyntaxError, TypeError, RangeError, URIError, ReferenceError, EvalError, Error])
+        if (error instanceof Class) { name = Class.name; break; }
+    }
+    if (!name || !CLASS_NAME.test(name)) name = 'Error';
+    let message = own('message');
+    message = typeof message === 'string' ? message.slice(0, 1_000) : '';
+    message = message
+      .replace(/[\u0000-\u001f\u007f-￿]+/g, ' ')
+      .replace(/\?[^\s)]*/g, '?:query')
+      .replace(SECRET_ASSIGNMENT, '$1$2:redacted')
+      .replace(OPAQUE_RUN, ':redacted')
+      .replace(DIGIT_RUN, ':n')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160);
+    return message ? `${name}: ${message}` : name;
+  } catch { return undefined; }
+}
