@@ -530,11 +530,15 @@ before editing:
   together) and scopes it to the order. Where the venue sends the bracket as
   separate orders after the fill, or where atomicity or scope is not known,
   the host passes no `attachedStop`, and a flat order with no planned stop
-  refuses `noStop`. Bybit's builder sends `stopLoss` with no `tpslMode`
-  (`sdk-rs/venues/bybit/src/trading.rs`), which Bybit documents as defaulting
-  to Full (position-level, replacing the position's stop), so Bybit and
-  Phemex are out of the atomic list until they are measured (TEAL-478 owns the
-  `tpslMode: Partial` builder work).
+  refuses `noStop`. TEAL-478 measured each venue on mainnet: the per-venue
+  matrix (atomic, order-scoped, behaviour after a partial fill and after a
+  take profit flattens the position) is
+  `docs/plans/callers/teal-478-attached-stop-scope.md`. Bybit now sends
+  `tpslMode: Partial`, so its attached stop is the order's own (without it
+  one Full stop covered the position); Phemex and HyroTrader stay
+  position-scoped. The host lists the admitted venues and resting kinds in
+  `attachedStopOnResting` (NX `ATTACHED_STOP_ON_RESTING`), resting limits only:
+  no venue is measured with a stop on a stop entry.
 - **Brackets: the row, its reservation and the record.** A row's bracket is
   the farther of its own `stopLoss` and its reservation's (`withReservations`
   hands a deduplicated row its send's through `bracketStopOf`). An entry with
