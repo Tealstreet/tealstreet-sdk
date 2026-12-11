@@ -27,3 +27,8 @@ the source's frames show it or end the order. However reads fail or are outrun, 
 unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
+
+Every `perp_market24h_pack_p` row carries last, mark and index, so the handler records all three as
+observed (`observe_ticker_fields`) even when unchanged. Without it a flat but live mark aged past
+`FRESH_TICKER_MS` and the protective-edit guard refused the edit as "the mark price reference is stale"
+(TEALSTREET-NEXT-F6S).
