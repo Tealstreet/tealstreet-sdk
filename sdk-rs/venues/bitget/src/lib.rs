@@ -1288,6 +1288,11 @@ impl Venue for BitgetFutures {
         if let Pending::AuthClock(context) = pending {
             return self.settle_auth_clock(cx, context, Some(response));
         }
+        // Only a WS 30014 used to sample Bitget's clock, so REST kept signing on a drifted one
+        // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
+        if account::expired_request_clock(&response) {
+            self.read_auth_clock(cx);
+        }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);
             return;

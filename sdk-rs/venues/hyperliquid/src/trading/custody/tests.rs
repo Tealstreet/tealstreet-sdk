@@ -54,6 +54,7 @@ impl Venue for RetirementProbe {
             stop_note: None,
             protection: None,
             linked_entry: false,
+            entry_link: None,
             batch: None,
         };
         if self.0.trading.active.is_none() {

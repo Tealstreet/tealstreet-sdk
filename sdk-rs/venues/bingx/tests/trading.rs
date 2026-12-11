@@ -168,8 +168,15 @@ impl Venue for TestVenue {
             request.accepts_placement(response),
             request.reconciles_orders(),
         ));
-        self.trading
-            .on_response(cx, Some(&self.credentials), request, response, |_, _| {});
+        self.trading.on_response(
+            cx,
+            Some(&self.credentials),
+            request,
+            response,
+            // This harness has no REST row decoder; tests/account.rs proves rows.
+            |_, _, _| false,
+            |_, _| {},
+        );
     }
     fn unproven_http_evidence(
         &self,

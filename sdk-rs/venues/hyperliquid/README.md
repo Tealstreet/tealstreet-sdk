@@ -127,9 +127,13 @@ attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
 Frame-fed writers cannot infer an absent entry parent from a child's own empty
-`children` list or `isPositionTpsl: false`. They refuse such protective edits
-before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
-consistent position-level `positionTpsl` grouping remains amendable.
+`children` list or `isPositionTpsl: false`, and frames carry no linkage. So a sized
+TP/SL's amend first reads `frontendOpenOrders` (its market's dex) under the amend's
+bound: an entry listing it among `children` refuses as an attached leg, none lets the
+edit proceed, and a failed or unreadable read refuses NotSent before any write
+(TEALSTREET-NEXT-F5Z). The read is per amend, never cached. Without that proof the
+edit still refuses with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping needs no read.
 After a confirmed cancel or supported terminal miss, late linkage cannot veto
 its captured replacement. If a sent cancel's reply is lost, the SDK stops without
 sending a replacement, reports Unknown, and asks the user to check open orders.

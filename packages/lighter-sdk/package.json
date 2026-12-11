@@ -26,6 +26,8 @@
     "typecheck:ts7": "node ../../scripts/tsc-ts7.mjs --project ./tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.3.0",
     "@tealstreet/poseidon-crypto": "*",
     "axios": "^1.17.0"
   },

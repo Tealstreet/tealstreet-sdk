@@ -232,6 +232,32 @@ fn placement_scales_market_metadata_and_returns_native_index() {
 }
 
 #[test]
+fn an_ecdsa_api_key_signs_placements_and_auth_tokens_with_64_byte_signatures() {
+    let mut opts = options();
+    opts.testnet = true;
+    opts.secret = Some(format!("0x{}", "4c".repeat(32)));
+    let (mut e, _) = ready_with(opts);
+    let r = begin(&mut e, vec![limit()]);
+    // base64 of r || s: 64 bytes is 88 characters (the Schnorr key's 80 bytes are 108).
+    assert_eq!(wire(&r)["Sig"].as_str().unwrap().len(), 88);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"code":200,"tx_hash":"transaction-hash"}"#,
+    );
+    // The placement proof is an authenticated read.
+    let proof = http(&mut e, "/api/v1/accountOrders?");
+    let token = proof
+        .url
+        .split_once("auth=")
+        .expect("proof read carries auth")
+        .1;
+    let signature = token.rsplit(':').next().unwrap();
+    assert_eq!(signature.len(), 128, "ECDSA auth token is hex r || s");
+}
+
+#[test]
 fn market_uses_side_bbo_before_mark_and_conditional_is_ioc_with_slippage_override() {
     let (mut e, _) = ready_unattributed();
     e.store_mut().update_ticker("ETH", |t| {
