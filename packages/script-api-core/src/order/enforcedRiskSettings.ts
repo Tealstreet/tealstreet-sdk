@@ -10,11 +10,23 @@ export type EnforcedRiskMaxLoss =
   /** In the market's quote currency (USD, USDT or USDC). */
   | { readonly kind: 'amount'; readonly value: number };
 
-export type EnforcedRiskAccountOverride = { readonly maxLoss: EnforcedRiskMaxLoss } | { readonly exempt: true };
+export type EnforcedRiskMaxLossKind = EnforcedRiskMaxLoss['kind'];
+
+/**
+ * The last value entered for each kind, so switching kinds restores that kind's own number. A
+ * number is never carried across kinds: $1000 switched to percent must not become 1000%.
+ */
+export type EnforcedRiskMaxLossByKind = Readonly<Partial<Record<EnforcedRiskMaxLossKind, number>>>;
+
+export type EnforcedRiskAccountOverride =
+  | { readonly maxLoss: EnforcedRiskMaxLoss; readonly maxLossByKind?: EnforcedRiskMaxLossByKind }
+  | { readonly exempt: true };
 
 export interface EnforcedRiskModeSettings {
   readonly enabled: boolean;
+  /** The active max loss; `maxLossByKind` only remembers values for the kind switch. */
   readonly maxLoss: EnforcedRiskMaxLoss;
+  readonly maxLossByKind?: EnforcedRiskMaxLossByKind;
   /** Slippage assumed on market-filled legs, in basis points. */
   readonly bufferBps: number;
   /** Keyed by account name, like the per-account max-drawdown map. */
@@ -27,6 +39,8 @@ export type EnforcedRiskPlannedStops = Readonly<
 >;
 
 export const DEFAULT_ENFORCED_RISK_MAX_LOSS: EnforcedRiskMaxLoss = { kind: 'percentOfAdjustedBalance', value: 1 };
+/** First-time fixed amount: this percent of the adjusted balance, in whole quote-currency units. */
+export const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT = 1;
 export const DEFAULT_ENFORCED_RISK_BUFFER_BPS = 5;
 /** Generous ceiling: a buffer is a slippage allowance, not a second max loss. */
 export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
@@ -34,6 +48,7 @@ export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
 export const DEFAULT_ENFORCED_RISK_MODE: EnforcedRiskModeSettings = {
   enabled: false,
   maxLoss: DEFAULT_ENFORCED_RISK_MAX_LOSS,
+  maxLossByKind: { [DEFAULT_ENFORCED_RISK_MAX_LOSS.kind]: DEFAULT_ENFORCED_RISK_MAX_LOSS.value },
   bufferBps: DEFAULT_ENFORCED_RISK_BUFFER_BPS,
   accountOverrides: {},
 };
@@ -44,18 +59,69 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveFinite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
-export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | undefined => {
-  if (!isRecord(raw) || !isPositiveFinite(raw.value)) return undefined;
-  if (raw.kind === 'percentOfAdjustedBalance' && raw.value <= 100) return { kind: raw.kind, value: raw.value };
-  if (raw.kind === 'amount') return { kind: raw.kind, value: raw.value };
+export type EnforcedRiskMaxLossValueError = 'required' | 'notPositive' | 'overHundredPercent';
+
+/** Why a value cannot be a max loss of this kind: percent in (0, 100], amount above 0. */
+export const enforcedRiskMaxLossValueError = (
+  kind: EnforcedRiskMaxLossKind,
+  value: number | null | undefined,
+): EnforcedRiskMaxLossValueError | undefined => {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'required';
+  if (!Number.isFinite(value) || value <= 0) return 'notPositive';
+  if (kind === 'percentOfAdjustedBalance' && value > 100) return 'overHundredPercent';
   return undefined;
+};
+
+export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | undefined => {
+  if (!isRecord(raw) || typeof raw.value !== 'number') return undefined;
+  if (raw.kind !== 'percentOfAdjustedBalance' && raw.kind !== 'amount') return undefined;
+  return enforcedRiskMaxLossValueError(raw.kind, raw.value) ? undefined : { kind: raw.kind, value: raw.value };
+};
+
+/**
+ * The remembered value per kind, valid entries only, with the active max loss always winning for
+ * its own kind. Settings stored before the kinds were remembered get just the active one.
+ */
+export const withEnforcedRiskMaxLossByKind = (
+  maxLoss: EnforcedRiskMaxLoss,
+  rawByKind?: unknown,
+): EnforcedRiskMaxLossByKind => {
+  const byKind: Partial<Record<EnforcedRiskMaxLossKind, number>> = {};
+  if (isRecord(rawByKind)) {
+    for (const kind of ['percentOfAdjustedBalance', 'amount'] as const) {
+      const value = rawByKind[kind];
+      if (typeof value === 'number' && !enforcedRiskMaxLossValueError(kind, value)) byKind[kind] = value;
+    }
+  }
+  byKind[maxLoss.kind] = maxLoss.value;
+  return byKind;
+};
+
+/**
+ * The value a kind starts from when the user switches to it: its remembered value, else a
+ * first-time default. Percent defaults to 1%; an amount defaults to 1% of the adjusted balance,
+ * rounded to a whole unit, and stays `undefined` while that balance is unknown (or rounds to
+ * zero), so the UI asks for a number instead of guessing one. Never the other kind's number.
+ */
+export const enforcedRiskMaxLossValueFor = (
+  kind: EnforcedRiskMaxLossKind,
+  byKind: EnforcedRiskMaxLossByKind | undefined,
+  adjustedBalance?: number | null,
+): number | undefined => {
+  const remembered = byKind?.[kind];
+  if (remembered !== undefined && !enforcedRiskMaxLossValueError(kind, remembered)) return remembered;
+  if (kind === 'percentOfAdjustedBalance') return DEFAULT_ENFORCED_RISK_MAX_LOSS.value;
+  if (typeof adjustedBalance !== 'number' || !Number.isFinite(adjustedBalance) || adjustedBalance <= 0)
+    return undefined;
+  const amount = Math.round((adjustedBalance * DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT) / 100);
+  return amount > 0 ? amount : undefined;
 };
 
 const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined => {
   if (!isRecord(raw)) return undefined;
   if (raw.exempt === true) return { exempt: true };
   const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss);
-  return maxLoss ? { maxLoss } : undefined;
+  return maxLoss ? { maxLoss, maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind) } : undefined;
 };
 
 /** Stored settings with defaults applied field by field; an invalid field falls back alone. */
@@ -75,9 +141,11 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
       return override ? [[account, override]] : [];
     }),
   );
+  const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS;
   return {
     enabled: raw.enabled === true,
-    maxLoss: parseEnforcedRiskMaxLoss(raw.maxLoss) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS,
+    maxLoss,
+    maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind),
     bufferBps,
     accountOverrides,
   };
