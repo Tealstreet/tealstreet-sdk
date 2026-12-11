@@ -16,8 +16,9 @@ Enforced-risk host (NX): `ATTACHED_STOP_ON_RESTING` in `apps/web/src/order/enfor
 lists, per venue and resting kind (limit or trigger), where the gate may send its named stop
 attached to a resting entry (the book's `attachedStopOnResting`). A venue is listed only when it is
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
-Admitted for resting LIMIT entries (NX, TEAL-478): bybit and bybitinverse (from the build carrying
-this change), hyperliquid, bitunix, blofin, kucoin, mexc, lighter. No trigger (stop-entry) kind is
+Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
+mexc, lighter. Bybit and bybitinverse join only once this change ships in all three engines that send
+Bybit orders: the NX wasm pin, the hosted box and mobile; until then one Full stop covers the position. No trigger (stop-entry) kind is
 admitted: Bitget, Bitunix, Hyperliquid, Lighter, MEXC and KuCoin refuse a stop on a stop entry
 (`stop_entry_legs_refusal`, KuCoin's own refusal), and no venue was measured with one.
 
@@ -62,11 +63,12 @@ Not live-tested:
 ## A resting entry after a take profit flattens the position (round 16)
 
 The gate needs a resting entry to keep its own stop even when a take profit or close flattens the
-position first and the venue drops the position's stops. Order-scoped attached stops ride the
-order, so the flatten cannot remove them before the entry fills.
+position first and the venue drops the position's stops. On every venue above a resting entry had
+no live stop before it filled, which suggests a flatten cannot remove its stop first; only
+Hyperliquid was measured through a partial fill and a flatten:
 
 Hyperliquid, mainnet 2026-12-11 (MEGA, `normalTpsl`, team account), each run cleaned up to no
-position and no orders:
+position and no orders.
 
 - **Partial fill:** a limit buy of 1323 at the best ask (962 resting there) filled 962 at once and
   rested 361. The SL child went live immediately as a reduce-only Stop Market of **1323** (the
@@ -92,7 +94,7 @@ per-order stop exists to cover resting adds.
 
 | Venue | Attached stop | (a) close-position / full stop | (b) reduce-only stop larger than position | (c) position-level TP/SL endpoint | (d) amend a stop in place | TEAL-517 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Bybit linear/inverse | per order, Partial (L) | yes, `tpslMode: Full` trading-stop (D) | ? | yes, `/v5/position/trading-stop` (D) | yes, `/v5/order/amend` edits a PartialStopLoss (L, TEAL-159) | attached stop per entry |
+| Bybit linear/inverse | per order, Partial (L) | yes, `tpslMode: Full` trading-stop (D) | ? | yes, `/v5/position/trading-stop` (D) | price-only edit of a Market Partial stop on linear: `/v5/order/amend` (L, TEAL-159); other edits cancel and replace (D) | attached stop per entry |
 | Hyperliquid | per order, `normalTpsl` (L) | yes, `positionTpsl` size 0 (D) | yes (L: 1323 against 962) | yes, `positionTpsl` grouping (D) | no for TP/SL: modify needs `always_place`, so cancel-and-place (D) | attached stop per entry |
 | Bitget UTA | per order (L) | yes, `pos_loss` / `tpslMode: full` (D) | ? | yes (D) | yes, modify-tpsl (D) | attached (UTA); classic ? |
 | Bitunix | per order (L) | yes, position TP/SL (D) | ? | yes, one per position (D) | ? | attached stop per entry |
