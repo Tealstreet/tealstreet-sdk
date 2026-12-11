@@ -2038,13 +2038,15 @@ const sendsOf = (
 };
 
 /**
- * What a primitive sends (§5.3). Routing (TEAL-462, TEAL-471): `cap` for UI clicks and hotkeys,
- * where a person pressed something; `refuse` for every programmatic source (custom scripts, custom
- * modules, CoreAdapter hotkey scripts, the Agent executor and the CLI), never a silent cap, since a
- * program that believes it sent more than it did is worse off than one refused. A one-way closer's
- * credited part goes reduce-only, so another close reaching the venue first can never make it open; a
- * capped flip whose opening part does not fit at all still sends that part, which always goes through
- * (R3). A refused flip sends nothing, and its message says a reduce-only close would go through.
+ * What a primitive sends (§5.3). Every opening entry point gates in `cap` (Sam, 2026-12-11, superseding the
+ * per-source routing of TEAL-462/TEAL-471): a UI click, hotkey, module, custom or hotkey script, the Agent
+ * executor (`HostBindings.admitOpeningOrders`). An order too big for the max loss is sized down to the largest
+ * size that fits and refused only when that is zero; the host reports requested size, sent size and why, so a
+ * program is never sized down silently. `refuse` is for re-checks that must not cap twice (a ladder's rounded
+ * rungs, a confirm card's pinned sizes). A one-way closer's credited part goes reduce-only, so another close
+ * reaching the venue first can never make it open; a capped flip whose opening part does not fit at all still
+ * sends that part, which always goes through (R3). A refused flip sends nothing, and its message says a
+ * reduce-only close would go through.
  */
 export const enforceOpeningRisk = (
   book: EnforcedRiskBook,

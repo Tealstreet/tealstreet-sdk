@@ -43,6 +43,8 @@ import type {
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
+  PlaceOrderResult,
+  PlaceOrdersResult,
   PrintKind,
   RunCommandResult,
   UpdateOrderPatch,
@@ -94,11 +96,8 @@ export interface CoreAdapter {
    * dispatcher already normalized it; carrying it would create two sources
    * of truth.
    */
-  placeOrder(opts: Omit<PlaceOrderOptions, 'account'>, account: string): MaybePromise<{ orderIds: readonly string[] }>;
-  placeOrders(
-    opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>,
-    account: string,
-  ): MaybePromise<{ orderIds: readonly string[] }>;
+  placeOrder(opts: Omit<PlaceOrderOptions, 'account'>, account: string): MaybePromise<PlaceOrderResult>;
+  placeOrders(opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>, account: string): MaybePromise<PlaceOrdersResult>;
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
   cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<void>;

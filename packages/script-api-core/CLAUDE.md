@@ -109,12 +109,21 @@ before editing:
   stops beyond, and an entry that opens a position no stop beyond it covers
   makes the loss unbounded (`beyondLastStop`). Sized and laddered stops beyond
   it count. This is gate-only; the chart's walk still ends at the stop.
-- **Opening orders: UI clicks and hotkeys cap, programs refuse** (TEAL-462,
-  TEAL-471). `enforceOpeningRisk`'s mode is `'cap'` for a UI click or hotkey,
-  where a person pressed something, and `'refuse'` for every programmatic
-  source: custom scripts, custom modules, CoreAdapter hotkey scripts, the
-  Agent executor and the CLI. A program is never silently capped: one that
-  believes it sent more than it did is worse off than one refused.
+- **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
+  TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
+  or hotkey script and the Agent executor all gate in `'cap'`: an order too
+  big for the max loss is sized down to the largest size that fits, refused
+  only when that is zero or below the market minimum, and NEVER silently —
+  the host reports requested size, sent size and why (a toast, an Agent
+  outcome, and `sizing` on `placeOrder` / `placeOrders` results,
+  `OpeningOrderSizing`, Core API 2.1.0). Programs reach the gate through
+  `HostBindings.admitOpeningOrders`, which `createCoreAdapter` calls after
+  the reduce-only clamp, with no await before the send, and settles with the
+  send's outcome. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
+  survives only for re-checks that must not cap twice. Chase/TWAP still do
+  not START opening while the mode governs (TEAL-461: no per-child gate),
+  and the web worker's CLI executor still refuses on a governed account;
+  neither is a size refusal.
 - **Stop edits: a person's edit snaps, programmatic edits are refused**
   (TEAL-464): the host passes `'snap'` for a drag, a typed price in the UI or
   a configured custom hotkey, and `'refuse'` for any program's amend. Only
