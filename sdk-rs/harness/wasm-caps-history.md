@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — master `439d4f19` over the combined cap
+
+Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
+Rust SDK run 48816796140), so every SDK PR inherits a red `WASM caps` check. No family check
+fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB: 19734528 for master alone.
+
+The cap is set to 19737600, which is Rule 17 for #4221's measured 19726493 B (job 150130687976
+in run 48826710472), so that open PR needs no further raise after merging master. #4221 adds
++2946 B for the engine's setting-guidance record and rewrite (TEALSTREET-NEXT-ESS).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19723547 (master `439d4f19`) / 19726493 (#4221) | 19721216 | 19737600 |
+
 ## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
 
 Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
