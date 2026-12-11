@@ -3396,6 +3396,7 @@ export class RustEngineExchange extends BaseExchange {
       this.restartStateSaved = saveRestartState(host, scope, this.restartStateSaved);
     } catch (error) {
       // A restarted engine then names this account's bracket legs instead of cancelling them.
+      this.restartStateSaved = undefined;
       diagnosticConsole.warn(`${this.name} bracket links not saved for a restart`, error);
     }
   }

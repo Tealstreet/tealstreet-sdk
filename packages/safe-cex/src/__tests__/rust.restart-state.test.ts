@@ -97,6 +97,18 @@ describe('restart state', () => {
     expect(tab.rows.size).toBe(0);
   });
 
+  it('removes the older record when a newer one cannot be written', () => {
+    const tab = storage();
+    vi.stubGlobal('sessionStorage', tab);
+    const scope = restartStateScope('bingx', 'api-key-a')!;
+    const saved = saveRestartState(engine(), scope);
+    vi.spyOn(tab, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded');
+    });
+    expect(() => saveRestartState(engine(new Uint8Array([9])), scope, saved)).toThrow('quota exceeded');
+    expect(tab.rows.size).toBe(0);
+  });
+
   it('does nothing without storage, as in a worker or the CLI', () => {
     vi.stubGlobal('sessionStorage', undefined);
     const scope = restartStateScope('bingx', 'api-key-a')!;

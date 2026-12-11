@@ -72,7 +72,7 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): bool
 
 /** Keep the engine's current restart state; returns the stored text, so an
  * unchanged export is not rewritten. An engine that exports nothing (failed,
- * disposed) leaves no older record behind. Throws when storage fails. */
+ * disposed) or a failed write leaves no older record behind. Throws when storage fails. */
 export const saveRestartState = (host: RestartStateHost, scope: string, previous?: string): string | undefined => {
   const store = storage();
   if (!store) return previous;
@@ -84,6 +84,13 @@ export const saveRestartState = (host: RestartStateHost, scope: string, previous
   }
   if (!record) return undefined;
   const text = toBase64(record);
-  if (text !== previous) store.setItem(STORAGE_PREFIX + scope, text);
+  if (text === previous) return text;
+  try {
+    store.setItem(STORAGE_PREFIX + scope, text);
+  } catch (error) {
+    // A full store must not leave an older record that lacks a newer fence.
+    store.removeItem(STORAGE_PREFIX + scope);
+    throw error;
+  }
   return text;
 };
