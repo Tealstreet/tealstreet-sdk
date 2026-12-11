@@ -26,10 +26,10 @@ const stripHexPrefix = (value: string): string => (value.startsWith('0x') ? valu
 
 /**
  * The API key type a private key belongs to, by length; undefined when it is neither.
- * Accepts an optional `0x` prefix.
+ * Accepts an optional `0x` prefix and, like lighter-go and the Rust engine, no padding.
  */
 export function lighterApiKeyType(privateKey: string): LighterApiKeyType | undefined {
-  const hex = stripHexPrefix(privateKey.trim());
+  const hex = stripHexPrefix(privateKey);
   if (SCHNORR_KEY_HEX.test(hex)) {
     return 'schnorr';
   }
@@ -62,7 +62,7 @@ function personalSignDigest(message: Uint8Array): Uint8Array {
 }
 
 function ecdsaKeyBytes(privateKey: string): Uint8Array {
-  const hex = stripHexPrefix(privateKey.trim());
+  const hex = stripHexPrefix(privateKey);
   // Never echo the key: the message names only the expected shape.
   if (!ECDSA_KEY_HEX.test(hex)) {
     throw new Error('Lighter ECDSA private key must be 64 hex characters');

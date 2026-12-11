@@ -749,18 +749,21 @@ impl Lighter {
             .filter(|identity| identity.signing_ref().is_ok());
         // Setup declares a 64-hex ECDSA key `Secp256k1Digest`; every other
         // provider (a standard key, remote signer, hosted wallet) signs Schnorr.
-        let ecdsa = Need {
-            key: KeyUse::Signing,
-            algorithm: Algorithm::Secp256k1Digest,
+        // A host declaring both cannot tell the key apart, so it stays Schnorr.
+        let supports = |algorithm| {
+            let need = Need {
+                key: KeyUse::Signing,
+                algorithm,
+            };
+            cx.can_sign(safe_cex_engine::CredentialSlot::Primary, &[need])
+                .is_ok()
         };
-        self.account.key_scheme = if cx
-            .can_sign(safe_cex_engine::CredentialSlot::Primary, &[ecdsa])
-            .is_ok()
-        {
-            sign::KeyScheme::Ecdsa
-        } else {
-            sign::KeyScheme::Schnorr
-        };
+        self.account.key_scheme =
+            if supports(Algorithm::Secp256k1Digest) && !supports(Algorithm::SchnorrDigest) {
+                sign::KeyScheme::Ecdsa
+            } else {
+                sign::KeyScheme::Schnorr
+            };
         self.account.api_key_index = self
             .options
             .api_key_index

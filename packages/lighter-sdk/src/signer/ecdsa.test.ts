@@ -17,7 +17,7 @@ describe('lighterApiKeyType', () => {
     [`0x${'A'.repeat(80)}`, 'schnorr'],
     ['b'.repeat(64), 'ecdsa'],
     [`0x${'b'.repeat(64)}`, 'ecdsa'],
-    [` ${'b'.repeat(64)}\n`, 'ecdsa'],
+    [` ${'b'.repeat(64)}\n`, undefined],
     ['b'.repeat(63), undefined],
     ['b'.repeat(66), undefined],
     ['g'.repeat(64), undefined],
