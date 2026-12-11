@@ -306,6 +306,38 @@ const walkToFlat = <T extends LossWalkOrder>(
   return flat < 0 ? steps : steps.slice(0, flat + 1).map((step, k) => (k === flat ? { ...step, sizeAfter: 0 } : step));
 };
 
+/**
+ * `price` remembered by its arguments: every world and tie walk prices the same slices again, and each price goes
+ * through the market's rounding. A zero is never remembered, so -0 stays apart from 0.
+ */
+const remembered = (price: (a: number, b: number) => number) => {
+  const rows = new Map<number, Map<number, number>>();
+  return (a: number, b: number): number => {
+    if (a === 0 || b === 0) return price(a, b);
+    let row = rows.get(a);
+    if (row === undefined) rows.set(a, (row = new Map()));
+    let value = row.get(b);
+    if (value === undefined) row.set(b, (value = price(a, b)));
+    return value;
+  };
+};
+
+/**
+ * `sorted` (already in `order`) with `more` placed among it, as a stable sort of the two in that order places them: a
+ * merge, since the tie walks join brackets into every walk.
+ */
+const mergeSorted = <T>(sorted: readonly T[], more: T[], order: (a: T, b: T) => number): readonly T[] => {
+  if (more.length === 0) return sorted;
+  more.sort(order);
+  const merged: T[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < sorted.length && j < more.length) merged.push(order(more[j], sorted[i]) < 0 ? more[j++] : sorted[i++]);
+  while (i < sorted.length) merged.push(sorted[i++]);
+  while (j < more.length) merged.push(more[j++]);
+  return merged;
+};
+
 const sideOfOrder = (side: OrderSide) => (side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short);
 /** The stop farther from the market on the loss side: a long's lower, a short's higher; undefined ignored. */
 const fartherOf = (side: PositionSide, a: number | undefined, b: number | undefined) =>
@@ -467,10 +499,18 @@ const ordersAtTie = (
   limit: number,
 ): WalkItem[][] | undefined => {
   if (entries.length + stops.length > MAX_TIE_GROUP) return undefined;
-  const keyOf = (item: WalkItem) =>
-    item.role === 'entry'
-      ? `e${item.fillPrice}:${item.remaining}:${item.bracket ?? ''}:${item.candidate}`
-      : `s${exitOf(item)}:${item.remaining}`;
+  const keys = new Map<WalkItem, string>();
+  const keyOf = (item: WalkItem) => {
+    let key = keys.get(item);
+    if (key === undefined) {
+      key =
+        item.role === 'entry'
+          ? `e${item.fillPrice}:${item.remaining}:${item.bracket ?? ''}:${item.candidate}`
+          : `s${exitOf(item)}:${item.remaining}`;
+      keys.set(item, key);
+    }
+    return key;
+  };
   const orders = new Map<string, WalkItem[]>();
   /** With the entries in `sequence`, each stop's gap: 0 before every entry, k after the k-th. */
   const place = (sequence: readonly WalkItem[]): boolean => {
@@ -682,8 +722,16 @@ const walkTrade = (
   const onLossSide = (price: number) => (isLong ? price < reference : price > reference);
   /** `a` is reached after `b` as price walks toward the stops. */
   const reachedAfter = (a: number, b: number) => (isLong ? a < b : a > b);
-  const fee = (size: number, price: number) => Math.abs(positionValueInRiskCurrency(ctx, size, price)) * feeRate;
-  const loss = (size: number, entry: number, exit: number) => -pnlInRiskCurrency(ctx, size, entry, exit, isLong);
+  const fee = remembered(
+    (size: number, price: number) => Math.abs(positionValueInRiskCurrency(ctx, size, price)) * feeRate,
+  );
+  const lossAt = new Map<number, (entry: number, exit: number) => number>();
+  const loss = (size: number, entry: number, exit: number) => {
+    let at = lossAt.get(size);
+    if (at === undefined)
+      lossAt.set(size, (at = remembered((from, to) => -pnlInRiskCurrency(ctx, size, from, to, isLong))));
+    return at(entry, exit);
+  };
 
   const flat = position.nativeSize <= 0;
   /**
@@ -1195,10 +1243,45 @@ const walkTrade = (
       ),
     );
   const floorStart = floor.lots.reduce((total, lot) => total + lot.size, 0);
+  type FlatWalk = LossWalkStep<WalkItem>[];
+  /** Walks by the orders they took from the start (`walkOnce`): one that ended before its list did, or took it all. */
+  type WalkedPrefix = { readonly next: Map<WalkItem, WalkedPrefix>; ended?: FlatWalk; whole?: FlatWalk };
+  const walkedPrefixes = new Map<number, WalkedPrefix>();
+  /**
+   * `walkToFlat` from `size`, once per prefix: a walk that ends before its list does depends only on the orders it took,
+   * so every list starting with them walks the same (the tie walks differ only past most of their walks' ends).
+   */
+  const walkOnce = (size: number, list: readonly WalkItem[]): FlatWalk => {
+    if (Object.is(size, -0))
+      return walkToFlat<WalkItem>({ size, entryPrice: reference }, list, (item) => item.remaining);
+    let root = walkedPrefixes.get(size);
+    if (root === undefined) walkedPrefixes.set(size, (root = { next: new Map() }));
+    for (let node: WalkedPrefix | undefined = root, i = 0; node !== undefined; node = node.next.get(list[i++])) {
+      if (node.ended) return node.ended;
+      if (i === list.length) {
+        if (node.whole) return node.whole;
+        break;
+      }
+    }
+    const walked = walkToFlat<WalkItem>({ size, entryPrice: reference }, list, (item) => item.remaining);
+    // a walk takes its list's orders in turn, one step each
+    let node = root;
+    for (let i = 0; i < walked.length; i++) {
+      let next = node.next.get(list[i]);
+      if (next === undefined) node.next.set(list[i], (next = { next: new Map() }));
+      node = next;
+    }
+    if (walked.length < list.length) node.ended = walked;
+    else node.whole = walked;
+    return walked;
+  };
+  const phaseIds = new Map<FlatWalk, number>();
+  const walksByPhases = new Map<string, ReturnType<typeof walkPhasesOnce>>();
   /**
    * The chart's walk ends once the stops flatten the trade. Price walks on, so a later entry opens a new position: only
    * the stops still beyond it cover that, and with none its loss is unbounded. `brackets`: each entry's own bracket,
    * which joins once the trade has first gone flat; none where `sorted` holds them already (the venue floor's world).
+   * The same phases make the same walk, so it is one object: what is read off a walk is read once (the tie walks).
    */
   const walkPhases = (
     sorted: readonly WalkItem[],
@@ -1206,7 +1289,29 @@ const walkTrade = (
     order: WalkOrder,
     brackets?: ReadonlyMap<WalkItem, WalkStop>,
   ) => {
-    const firstPhase = walkToFlat<WalkItem>({ size: start, entryPrice: reference }, sorted, (item) => item.remaining);
+    const walk = walkPhasesOnce(sorted, start, order, brackets);
+    const key = [
+      start,
+      ...walk.phases.map((phase) => {
+        let id = phaseIds.get(phase);
+        if (id === undefined) phaseIds.set(phase, (id = phaseIds.size));
+        return id;
+      }),
+    ].join();
+    const known = walksByPhases.get(key);
+    if (known) return known;
+    walksByPhases.set(key, walk);
+    return walk;
+  };
+  /** `walkPhases` without the sharing. */
+  const walkPhasesOnce = (
+    sorted: readonly WalkItem[],
+    start: number,
+    order: WalkOrder,
+    brackets?: ReadonlyMap<WalkItem, WalkStop>,
+  ) => {
+    const firstPhase = walkOnce(start, sorted);
+    const phases = [firstPhase];
     const steps = [...firstPhase];
     let laterPhase: typeof firstPhase = [];
     let pending = sorted;
@@ -1219,15 +1324,20 @@ const walkTrade = (
       pending = pending.slice(nextEntry);
       // an entry filling once the trade is flat opens a new one, which its own bracket closes (review B F1)
       if (!bracketed) {
-        pending = [...pending, ...pending.flatMap((item) => brackets?.get(item) ?? [])].sort(order);
+        pending = mergeSorted(
+          pending,
+          pending.flatMap((item) => brackets?.get(item) ?? []),
+          order,
+        );
         bracketed = true;
       }
-      phase = walkToFlat<WalkItem>({ size: 0, entryPrice: reference }, pending, (item) => item.remaining);
+      phase = walkOnce(0, pending);
+      phases.push(phase);
       steps.push(...phase);
       laterPhase = phase;
     }
     const last = steps[steps.length - 1];
-    return { firstPhase, steps, laterPhase, remaining: last ? last.sizeAfter : start };
+    return { firstPhase, steps, laterPhase, remaining: last ? last.sizeAfter : start, phases };
   };
   /** What the walked steps lose, lot by lot from the position's (and at-once entries') lots. */
   const priceSteps = (walked: readonly LossWalkStep<WalkItem>[], startLots: readonly Lot[], startLoss: number) => {
@@ -1268,7 +1378,8 @@ const walkTrade = (
     const items = [...walkItems, ...entries].sort(walkOrder);
     const ownBrackets = ownBracketsOf(items);
     const startSize = worldLots.reduce((total, lot) => total + lot.size, 0);
-    const phases = (order: WalkOrder) => walkPhases([...items].sort(order), startSize, order, ownBrackets);
+    const phases = (order: WalkOrder, sorted: readonly WalkItem[] = [...items].sort(order)) =>
+      walkPhases(sorted, startSize, order, ownBrackets);
     const { firstPhase, steps, laterPhase, remaining } = phases(walkOrder);
     const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(steps, worldLots, worldCommitted);
     // the prices where an entry ties with a stop or another entry's bracket, and the orders of the events at each; past
@@ -1276,6 +1387,7 @@ const walkTrade = (
     // unbounded (fail closed)
     const tieStops = [...items, ...ownBrackets.values()].filter((item): item is WalkStop => item.role === 'stop');
     const tieOrders: WalkItem[][][] = [];
+    const tiePrices: number[] = [];
     let tiesListed = true;
     // the most orders walked in all: each is a whole walk (round 6)
     const maxOrders = Math.min(MAX_TIE_ORDERS, Math.floor(MAX_TIE_WORK / Math.max(1, items.length)));
@@ -1296,21 +1408,40 @@ const walkTrade = (
       }
       if (orders.length > 1) {
         tieOrders.push(orders);
+        tiePrices.push(price);
         tieCount *= orders.length;
       }
     }
+    // a tie walk's order is the walk order with each tied price's events in its order there: every event at a listed
+    // price is ranked, so that sort moves nothing else and is built in place of sorting
+    const tieBlocks = tiePrices.map((price, k) => {
+      const start = items.findIndex((item) => item.price === price);
+      let end = start;
+      while (end < items.length && items[end].price === price) end++;
+      const block = new Set(items.slice(start, end));
+      const orders = tieOrders[k].map((order) => order.filter((item) => block.has(item)));
+      return { start, orders, ranked: orders[0].length === block.size };
+    });
     const tieWalks =
       !tiesListed || tieCount > maxOrders
         ? undefined
         : Array.from({ length: tieOrders.length === 0 ? 0 : tieCount }, (_, index) => {
             const rank = new Map<WalkItem, number>();
+            const sorted = [...items];
             for (let k = 0, rest = index; k < tieOrders.length; rest = Math.floor(rest / tieOrders[k].length), k++) {
-              tieOrders[k][rest % tieOrders[k].length].forEach((item, at) => rank.set(item, at));
+              const chosen = rest % tieOrders[k].length;
+              tieOrders[k][chosen].forEach((item, at) => rank.set(item, at));
+              tieBlocks[k].orders[chosen].forEach((item, at) => (sorted[tieBlocks[k].start + at] = item));
             }
-            return phases((a, b) => {
-              const [ra, rb] = [rank.get(a), rank.get(b)];
-              return a.price === b.price && ra !== undefined && rb !== undefined ? ra - rb : walkOrder(a, b);
-            });
+            const order: WalkOrder = (a, b) => {
+              if (a.price === b.price) {
+                const ra = rank.get(a);
+                const rb = ra === undefined ? undefined : rank.get(b);
+                if (ra !== undefined && rb !== undefined) return ra - rb;
+              }
+              return walkOrder(a, b);
+            };
+            return tieBlocks.every((block) => block.ranked) ? phases(order, sorted) : phases(order);
           });
     // an order at a tie the walk does not price, or one that leaves the trade open: unbounded, naming no entry
     const tiesUnpriced =
@@ -1318,7 +1449,10 @@ const walkTrade = (
     const walkedLoss =
       tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON)
         ? Infinity
-        : Math.max(stopFirstLoss, ...tieWalks.map((walk) => priceSteps(walk.steps, worldLots, worldCommitted).total));
+        : Math.max(
+            stopFirstLoss,
+            ...[...new Set(tieWalks)].map((walk) => priceSteps(walk.steps, worldLots, worldCommitted).total),
+          );
 
     // The stop state is the trade's own: what its stops do before it first goes flat.
     const visited = new Set(firstPhase.map((step) => step.order));
@@ -1711,16 +1845,13 @@ const walkTrade = (
                   })),
             ),
       );
-      // each flat once: the tie walks repeat most of them, and a flat walked again finds no new point (round 5)
-      const flats: (WalkItem | undefined)[] = [
-        ...new Set([
-          undefined,
-          ...venueStops.filter((stop) => stop.remaining === 0),
-          ...allSteps
-            .flat()
-            .flatMap((step) => (step.order.role === 'stop' && step.sizeAfter <= EPSILON ? [step.order] : [])),
-        ]),
-      ];
+      // each flat once: the tie walks repeat most of them, and a flat walked again finds no new point (round 5); each
+      // shared walk once too
+      const flatSet = new Set<WalkItem | undefined>([undefined, ...venueStops.filter((stop) => stop.remaining === 0)]);
+      for (const walked of new Set(allSteps)) {
+        for (const step of walked) if (step.order.role === 'stop' && step.sizeAfter <= EPSILON) flatSet.add(step.order);
+      }
+      const flats = [...flatSet];
       const points = new Set<number>();
       for (let i = 0; i < flats.length; i++) {
         const flat = flats[i];
