@@ -105,8 +105,15 @@ impl Original {
                 || self.working_type.as_deref()
                     == order.trigger_type.and_then(|s| working_type(s).ok()))
     }
-    pub(super) fn params(&self) -> Option<Params> {
-        if !self.quantity.is_finite() || self.quantity <= 0.0 {
+    /// `held` is the opposite position's size: a full-position stop reads quantity 0,
+    /// and BingX swap still requires `quantity` beside `closePosition`, as placement sends.
+    pub(super) fn params(&self, held: Option<f64>) -> Option<Params> {
+        let quantity = if self.close_position && self.quantity == 0.0 {
+            held?
+        } else {
+            self.quantity
+        };
+        if !quantity.is_finite() || quantity <= 0.0 {
             return None;
         }
         let mut p = Params::new()
@@ -114,7 +121,7 @@ impl Original {
             .str("type", &self.native_kind)
             .str("side", &self.side)
             .str("positionSide", &self.position_side)
-            .num("quantity", self.quantity)
+            .num("quantity", quantity)
             .opt_num("price", self.price)
             .opt_num("stopPrice", self.stop_price)
             .opt_str("workingType", self.working_type.as_deref())

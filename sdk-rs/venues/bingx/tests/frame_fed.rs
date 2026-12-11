@@ -548,8 +548,11 @@ fn answer_rules(h: &mut Harness) {
             RULES
         } else if read.url.contains("/quote/ticker") {
             r#"{"code":0,"data":{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"}}"#
-        } else {
+        } else if read.url.contains("symbol=") {
             r#"{"code":0,"data":{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}}"#
+        } else {
+            // The protective reference omits `symbol` to read BingX's list shape.
+            r#"{"code":0,"data":[{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}]}"#
         };
         h.event(Event::HttpResponse {
             request: read.id,
@@ -713,4 +716,66 @@ fn a_streamed_full_position_stop_costs_no_read() {
     );
     assert_eq!(pump_source(&mut source, 1001., SOURCE_REPLIES[7].1), 0);
     assert!(source.store().order("2001").is_some());
+}
+
+/// TEALSTREET-NEXT-F51 (eed6af88): a full-position stop (`closePosition`, quantity
+/// 0) read over REST with BingX's always-present `positionID`/`stopGuaranteed`
+/// must be movable from the page engine, not fenced as unconfirmed forever.
+#[test]
+fn a_rest_read_full_position_stop_can_move() {
+    let mut h = Harness::frame_fed();
+    h.load();
+    let (mut source, private) = loaded_source(h.now);
+    source.handle(
+        h.now,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":77,"s":"BTC-USDT","o":"LIMIT","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"61000","ps":"SHORT","f":"GTC"}}"#,
+        },
+    );
+    let reads = pump_source(
+        &mut source,
+        h.now,
+        r#"{"code":0,"data":{"orders":[{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"SHORT","timeInForce":"GTC"},{"orderId":901,"symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"STOP_MARKET","origQty":"0","price":"0","executedQty":"0","avgPrice":"0","stopPrice":"55000","status":"NEW","time":1000,"updateTime":1000,"clientOrderId":"","workingType":"MARK_PRICE","closePosition":true,"reduceOnly":false,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}}]}}"#,
+    );
+    let snapshot = source.snapshot_frame(h.now).to_vec();
+    h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+    h.collect();
+    assert!(h.engine.store().order("901").is_some());
+
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 50,
+        id: "901".into(),
+        price: Some(56000.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let cancel = h.take("/trade/order");
+    assert!(cancel.url.contains("901"), "{}", cancel.url);
+    h.event(Event::HttpResponse {
+        request: cancel.id,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":0,"data":{"order":{"orderId":"901","symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"STOP_MARKET","executedQty":"0","status":"CANCELLED"}}}"#,
+        },
+    });
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let place = h.take("/trade/order");
+    let sent = format!("{} {}", place.url, place.body.unwrap_or_default());
+    assert!(
+        sent.contains("closePosition=true") || sent.contains("\"closePosition\":\"true\""),
+        "{sent}"
+    );
+    // BingX swap requires quantity beside closePosition: the held LONG 0.1.
+    assert!(sent.contains("\"quantity\":0.1"), "{sent}");
+    assert!(
+        sent.contains("stopPrice") && sent.contains("56000"),
+        "{sent}"
+    );
+    assert!(sent.contains("stopGuaranteed"), "{sent}");
+    // A provable stop costs no second read on its first REST sighting.
+    assert_eq!(reads, 1);
 }
