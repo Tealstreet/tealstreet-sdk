@@ -180,10 +180,11 @@ before editing:
   stop at 60,059 past the market, `far` moved 57,465 → 57,599 across a
   reservation resting at 57,548.5 takes the venue from 6.87 to unbounded), so
   it keeps the gap's refusal. Refusing every crossing edit over-refuses: with
-  no model, crossing is the only stranding signal provable, and in a 2,000-run
-  sample of seed 2,100,001, 8 of 29 crossing edits beside a stop past the market
-  raised no venue worst case. TEAL-512 narrows this once the model covers these
-  books. A smaller stop, or a stop-limit whose kept limit
+  no model, crossing is the only stranding signal provable. In a 2,000-run
+  sample of seed 2,100,001, 8 of the 10 crossing edits this check refused would
+  have raised no venue worst case (74 to 84 such refusals per 10,000 runs on
+  seeds 2,100,001, 22,100,001 and 55,100,001; review A of #4216). TEAL-512
+  narrows this once the model covers these books. A smaller stop, or a stop-limit whose kept limit
   is worse than a market exit at the new trigger, is not closer. A known
   model's closer refusals (`beyondLastStop`, `exceedsMaxLoss`, TEAL-485) are
   unchanged (TEAL-512). Cancels never reach the gate, so they are always
