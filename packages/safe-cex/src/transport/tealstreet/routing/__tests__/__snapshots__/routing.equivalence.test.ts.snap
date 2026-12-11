@@ -5211,7 +5211,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5227,7 +5227,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5243,7 +5243,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5259,7 +5259,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5275,7 +5275,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5291,7 +5291,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5307,7 +5307,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5323,7 +5323,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5339,7 +5339,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5355,7 +5355,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5371,7 +5371,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5387,7 +5387,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5403,7 +5403,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5419,7 +5419,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5435,7 +5435,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5451,7 +5451,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5467,7 +5467,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5483,7 +5483,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5499,7 +5499,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5515,7 +5515,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5531,7 +5531,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5547,7 +5547,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5563,7 +5563,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
@@ -5579,7 +5579,7 @@ exports[`routing table / resolver (Epic 1 net) > resolved packet-path matrix (go
         "tunnelled": false,
       },
       "wsPrivate": {
-        "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/",
+        "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F",
         "tunnelled": false,
       },
       "wsPublic": {
