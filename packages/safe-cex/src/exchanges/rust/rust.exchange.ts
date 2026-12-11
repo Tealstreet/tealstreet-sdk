@@ -169,6 +169,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -544,6 +545,17 @@ export const PAGE_ORDERS_LOADING =
  * no order, and a nuke sends one per symbol, so it never waits.
  */
 const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders']);
+/** Engine ops that can change a page engine's restart state (BingX bracket links, TEAL-501). */
+const RESTART_STATE_OPS: ReadonlySet<string> = new Set([
+  'placeOrders',
+  'amendOrder',
+  'amendOrderWithSymbol',
+  'cancelOrders',
+  'cancelOrdersWithSymbols',
+  'cancelSymbolOrders',
+  'cancelAccountOrders',
+  'cancelVisibleOrder',
+]);
 export const PAGE_MARKETS_MISSING =
   "Market details did not load, so orders can't be sent. Reconnect the account to try again.";
 /** After a write is refused for them, how long page markets may still arrive before that is an error. */
@@ -854,6 +866,9 @@ export class RustEngineExchange extends BaseExchange {
   private frameFedSettled = false;
   private pageWriteSupported?: boolean;
   private frameFedEngine = false;
+  /** This page engine's account scope for restart state; undefined keeps none. */
+  private restartScope?: string;
+  private restartStateSaved?: string;
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
@@ -2158,6 +2173,9 @@ export class RustEngineExchange extends BaseExchange {
     this.engineNow = () => transport.now();
     if (transportFactory) this.utcNow = () => transport.now();
     this.host = host;
+    // Only the page engine signs this tab's writes, so only it keeps their links.
+    this.restartScope = this.frameFedEngine ? restartStateScope(this.name, this.options.key) : undefined;
+    if (this.restartScope) restoreRestartState(host, this.restartScope);
   };
 
   // Nuke and cancel-all run several engine commands in sequence on the worker.
@@ -3362,8 +3380,23 @@ export class RustEngineExchange extends BaseExchange {
         else this.reportCommandError(error, command.op);
       }
       throw error;
+    } finally {
+      if (RESTART_STATE_OPS.has(command.op)) this.saveRestartState();
     }
   };
+
+  /** Keep this page engine's restart state for the next engine on this account. */
+  private saveRestartState() {
+    const host = this.host;
+    const scope = this.restartScope;
+    if (!host || !scope) return;
+    try {
+      this.restartStateSaved = saveRestartState(host, scope, this.restartStateSaved);
+    } catch (error) {
+      // A restarted engine then names this account's bracket legs instead of cancelling them.
+      diagnosticConsole.warn(`${this.name} bracket links not saved for a restart`, error);
+    }
+  }
 
   /** A write that waited could go out after its caller timed out; failing lets the user retry. */
   private refuseWriteBeforeEngine() {
@@ -4797,6 +4830,7 @@ export class RustEngineExchange extends BaseExchange {
     this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
     this.flushTimers = [];
+    this.saveRestartState();
     const host = this.host;
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).

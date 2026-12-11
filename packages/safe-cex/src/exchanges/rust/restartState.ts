@@ -1,0 +1,83 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+
+/**
+ * Venue state a page engine keeps across its own restart (sleep-wake rebuild,
+ * re-registration, reload) in this tab's sessionStorage, TEAL-501. Only BingX
+ * keeps any: its bracket entry→TP/SL leg order IDs, so cancelling an entry
+ * placed before the restart still cancels its legs by their exact IDs.
+ *
+ * Per tab, so another tab's engine never overwrites this tab's links. The
+ * scope binds the record to one venue account (a hash of its API key, never
+ * the key); the engine refuses a record sealed for any other scope.
+ */
+const RESTART_STATE_VENUES: ReadonlySet<string> = new Set(['bingx']);
+const STORAGE_PREFIX = 'tealstreet.restartState\n';
+
+type RestartStateHost = {
+  exportRestartState(scope: string): Uint8Array | undefined;
+  restoreRestartState(scope: string, record: Uint8Array): boolean;
+};
+
+const storage = (): Storage | undefined => {
+  try {
+    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage;
+  } catch {
+    return undefined;
+  }
+};
+
+const toBase64 = (bytes: Uint8Array): string => {
+  let text = '';
+  for (let start = 0; start < bytes.length; start += 0x8000)
+    text += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
+  return btoa(text);
+};
+
+const fromBase64 = (text: string): Uint8Array => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+
+/** The account scope for `venue`, or undefined when it keeps no restart state or has no key. */
+export const restartStateScope = (venue: string, key: unknown): string | undefined => {
+  if (!RESTART_STATE_VENUES.has(venue) || typeof key !== 'string' || !key.trim()) return undefined;
+  return `${venue}:${bytesToHex(sha256(utf8ToBytes(`tealstreet restart state\0${venue}\0${key.trim()}`)))}`;
+};
+
+/** Give a new engine what this tab's earlier engine for the same account kept.
+ * A record the engine refuses (another account, unreadable, older format) is dropped. */
+export const restoreRestartState = (host: RestartStateHost, scope: string): boolean => {
+  const store = storage();
+  const key = STORAGE_PREFIX + scope;
+  let stored: string | null | undefined;
+  try {
+    stored = store?.getItem(key);
+  } catch {
+    return false;
+  }
+  if (!stored) return false;
+  let restored = false;
+  try {
+    restored = host.restoreRestartState(scope, fromBase64(stored));
+  } catch {
+    restored = false;
+  }
+  if (!restored) {
+    try {
+      store?.removeItem(key);
+    } catch {
+      /* Storage refused; the engine already applied nothing. */
+    }
+  }
+  return restored;
+};
+
+/** Keep the engine's current restart state; returns the stored text, so an
+ * unchanged export is not rewritten. Throws when the engine or storage fails. */
+export const saveRestartState = (host: RestartStateHost, scope: string, previous?: string): string | undefined => {
+  const store = storage();
+  if (!store) return previous;
+  const record = host.exportRestartState(scope);
+  if (!record) return previous;
+  const text = toBase64(record);
+  if (text !== previous) store.setItem(STORAGE_PREFIX + scope, text);
+  return text;
+};

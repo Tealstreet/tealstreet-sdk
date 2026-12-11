@@ -55,6 +55,13 @@ impl Venue for TestVenue {
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(trading::engine_unknown_telemetry)
     }
+    // As `Bingx`: the bracket links outlive an engine restart (TEAL-501).
+    fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        Some(self.trading.export_restart_links(store))
+    }
+    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+        self.trading.restore_restart_links(state)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,

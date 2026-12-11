@@ -5042,6 +5042,17 @@ pub trait Venue {
     }
     /// Frame-fed: apply a data source's VENUE_STATE section.
     fn apply_venue_state(&mut self, _cx: &mut Cx<'_, Self::Pending>, _state: &[u8]) {}
+    /// Venue state the host keeps across an engine restart and gives the next
+    /// engine for the same account (`crate::restart_state`). `None` when the
+    /// venue keeps none.
+    fn export_restart_state(&mut self, _store: &crate::store::Store) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore [`Venue::export_restart_state`]'s payload, already checked to
+    /// belong to this engine's account. `false` when unreadable: nothing applied.
+    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
+        false
+    }
     /// Frame-fed: after each ingested frame, derive or prune venue state from
     /// the store (orders, positions, loaded flags).
     fn on_frame_ingested(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
@@ -6228,6 +6239,20 @@ impl<V: Venue> Engine<V> {
         } else {
             self.venue.books()
         }
+    }
+
+    /// The venue's restart state sealed for the host's account `scope`
+    /// (`crate::restart_state`); `None` when the venue keeps none.
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        let payload = self.venue.export_restart_state(&self.store)?;
+        crate::restart_state::seal(scope, &payload)
+    }
+
+    /// Restore a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`. Any other scope, version or a malformed record applies nothing.
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        crate::restart_state::open(scope, record)
+            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
     }
 
     pub fn store(&self) -> &Store {

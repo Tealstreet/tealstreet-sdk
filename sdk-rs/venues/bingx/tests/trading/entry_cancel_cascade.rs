@@ -2358,3 +2358,207 @@ fn independent_cleanup_survives_a_503_leg_cancel() {
     assert!(error.message.contains("stop-loss"), "{}", error.message);
     assert!(!error.message.contains("take-profit"), "{}", error.message);
 }
+
+/// TEAL-501: the account scope a host seals restart state for.
+const SCOPE: &str = "bingx:account-a";
+
+fn restart_links(record: &[u8]) -> serde_json::Value {
+    let payload = safe_cex_engine::restart_state::open(SCOPE, record).expect("own scope");
+    assert_eq!(payload[0], 1, "restart record version");
+    serde_json::from_slice(&payload[1..]).unwrap()
+}
+/// A fresh engine, as after a sleep-wake or reload, holding the bracket's entry
+/// with its client ID (BingX keeps it on LIMIT) and no links of its own.
+fn restarted(stem: &str) -> Harness {
+    let entry = Order {
+        client_order_id: Some(format!("{stem}eb")),
+        ..order()
+    };
+    Harness::with_trading(
+        Some((entry, "LIMIT")),
+        "NEW",
+        None,
+        None,
+        Trading::default(),
+    )
+}
+fn cancel_restarted_entry(h: &mut Harness, stem: &str) {
+    cancel(h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0", SETTLED).replace(STEM, stem),
+    ));
+}
+
+/// TEALSTREET-NEXT-F5X: links used to live only in engine memory and handoffs,
+/// so after a restart an entry cancel could only name its legs. Restored, the
+/// cascade reads and cancels each leg by the exact order ID it was placed with.
+#[test]
+fn a_bracket_placed_before_an_engine_restart_cascades_after_it() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let stem = placed.stem.clone();
+    drop(placed);
+
+    // Control: without the record the restarted engine can only probe the symbol.
+    let mut control = restarted(&stem);
+    cancel_restarted_entry(&mut control, &stem);
+    assert_open_orders_read(&control);
+
+    let mut h = restarted(&stem);
+    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    cancel_restarted_entry(&mut h, &stem);
+    for (mark, id) in [('s', 701), ('t', 702)] {
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
+        assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
+        h.reply(&order_reply(
+            &leg_row(mark, id, "SELL", "NEW")
+                .replace(&format!(",\"clientOrderId\":\"{STEM}{mark}\""), ""),
+        ));
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+        assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
+        h.reply(&leg_cancelled(id));
+    }
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // The restored engine exports the links again, so a second restart keeps them.
+    let again = h.engine.export_restart_state(SCOPE).unwrap();
+    assert!(restarted(&stem).engine.restore_restart_state(SCOPE, &again));
+}
+
+/// A record from another account is refused before any link is read: the
+/// restarted engine behaves exactly as with no record.
+#[test]
+fn restart_links_never_cross_accounts() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let stem = placed.stem.clone();
+    let mut h = restarted(&stem);
+    assert!(!h.engine.restore_restart_state("bingx:account-b", &record));
+    assert!(!h.engine.restore_restart_state("", &record));
+    cancel_restarted_entry(&mut h, &stem);
+    assert_open_orders_read(&h);
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.url.contains("orderId=701")),
+        "{:?}",
+        h.requests
+    );
+}
+
+/// A corrupt, truncated, other-version or oversized record applies nothing.
+#[test]
+fn a_corrupt_or_old_restart_record_fails_closed() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let stem = placed.stem.clone();
+    let payload = safe_cex_engine::restart_state::open(SCOPE, &record).unwrap();
+    let mut other_version = payload.to_vec();
+    other_version[0] = 2;
+    let mut bad_json = payload.to_vec();
+    bad_json.truncate(payload.len() - 1);
+    let too_many: Vec<_> = (0..769)
+        .map(|id| serde_json::json!([id.to_string(), null]))
+        .collect();
+    let mut oversized = vec![1];
+    oversized.extend(
+        serde_json::to_vec(&serde_json::json!({
+            "placed": too_many, "pending": [], "pending_incomplete": false
+        }))
+        .unwrap(),
+    );
+    let invalid_client = [1]
+        .into_iter()
+        .chain(
+            serde_json::to_vec(&serde_json::json!({
+                "placed": [["701", "not-a-link"]], "pending": [], "pending_incomplete": false
+            }))
+            .unwrap(),
+        )
+        .collect::<Vec<_>>();
+    for (label, bytes) in [
+        ("other version", other_version),
+        ("truncated json", bad_json),
+        ("over the bound", oversized),
+        ("invalid link", invalid_client),
+        ("empty", Vec::new()),
+    ] {
+        let sealed = safe_cex_engine::restart_state::seal(SCOPE, &bytes).unwrap();
+        let mut h = restarted(&stem);
+        assert!(!h.engine.restore_restart_state(SCOPE, &sealed), "{label}");
+        cancel_restarted_entry(&mut h, &stem);
+        assert_open_orders_read(&h);
+    }
+    let mut h = restarted(&stem);
+    assert!(
+        !h.engine
+            .restore_restart_state(SCOPE, &record[..record.len() - 1])
+    );
+}
+
+/// The stored map stays bounded: once the reconciled store shows an entry this
+/// engine saw open has closed, its whole bracket leaves the record. A link
+/// restored for an entry already gone is never followed: only an open entry's
+/// cancel cascades.
+#[test]
+fn a_closed_entry_leaves_the_restart_record_with_its_legs() {
+    let mut placed = Placed::new('b');
+    let open = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    assert_eq!(open["placed"].as_array().unwrap().len(), 3, "{open}");
+    assert_eq!(open["incomplete"], false);
+    assert_eq!(open["pending_incomplete"], false);
+
+    placed.h.engine.store_mut().set_orders(vec![]);
+    let closed = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    assert_eq!(closed["placed"], serde_json::json!([]), "{closed}");
+    assert_eq!(closed["pending"], serde_json::json!([]), "{closed}");
+}
+
+/// An entry this engine has not yet seen open (its row not in the store yet) is
+/// not proven closed by its absence, so its links stay.
+#[test]
+fn an_entry_never_seen_open_keeps_its_restart_links() {
+    let mut placed = Placed::new('b');
+    placed.h.engine.store_mut().set_orders(vec![]);
+    let links = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    assert_eq!(links["placed"].as_array().unwrap().len(), 3, "{links}");
+}
+
+/// A leg placement the old engine never saw confirmed stays pending after the
+/// restart: its entry's cancel names it, never settling it quietly.
+#[test]
+fn a_pending_leg_survives_a_restart_and_is_named() {
+    let mut source = Harness::new(None);
+    source.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(source.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    source.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    source.failed();
+    let record = source.engine.export_restart_state(SCOPE).unwrap();
+    let links = restart_links(&record);
+    assert_eq!(links["pending"].as_array().unwrap().len(), 1, "{links}");
+    let stem = &client[..36];
+    // Control: a fresh engine without the record settles it on an empty probe.
+    let mut control = restarted(stem);
+    cancel_restarted_entry(&mut control, stem);
+    assert_open_orders_read(&control);
+    control.reply(&open_orders(&[]));
+    assert!(control.done[0].is_ok(), "{:?}", control.done);
+
+    let mut h = restarted(stem);
+    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    cancel_restarted_entry(&mut h, stem);
+    if !h.requests.is_empty() {
+        assert_open_orders_read(&h);
+        h.reply(&open_orders(&[]));
+    }
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+}

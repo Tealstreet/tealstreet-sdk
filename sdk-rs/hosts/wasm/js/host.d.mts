@@ -586,6 +586,10 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Venue state kept across an engine restart for one account scope. */
+  exportRestartState?(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): boolean;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -666,6 +670,10 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Venue state to keep for `scope` (the account) across an engine restart. */
+  exportRestartState(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

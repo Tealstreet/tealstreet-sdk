@@ -105,6 +105,9 @@ pub(super) struct Links {
     market_generations: HashMap<String, u64>,
     scopes: HashMap<String, Option<String>>,
     superseded: Vec<(String, String, String)>,
+    /// Placed native IDs this engine has seen open in its store, so a later
+    /// reconciled absence proves the order closed (restart state pruning).
+    seen_open: HashSet<String>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LinkState {
@@ -542,6 +545,70 @@ impl Links {
             incomplete,
             pending_incomplete,
         }
+    }
+    /// The links a restarted engine for this account restores
+    /// (`Engine::export_restart_state`, TEAL-501). Bounded like the handoff
+    /// snapshot, and smaller: once the store's orders are loaded, an order this
+    /// engine saw open and the store no longer holds open is dropped, and a
+    /// closed linked entry takes its whole bracket (legs, pending placements,
+    /// scopes and proofs) with it, since only cancelling an open entry cascades.
+    /// The session's sticky overflow markers stay with this session.
+    pub(super) fn restart_snapshot(
+        &mut self,
+        jobs: &HashMap<CommandId, Run>,
+        store: &safe_cex_engine::Store,
+    ) -> LinkState {
+        let open = |id: &str| {
+            store
+                .order(id)
+                .is_some_and(|order| order.status == OrderStatus::Open)
+        };
+        for (id, _) in &self.placed {
+            if open(id) {
+                self.seen_open.insert(id.clone());
+            }
+        }
+        let placed: HashSet<&str> = self.placed.iter().map(|(id, _)| id.as_str()).collect();
+        self.seen_open.retain(|id| placed.contains(id.as_str()));
+        let mut state = self.snapshot(jobs);
+        state.incomplete = false;
+        state.pending_incomplete = false;
+        if !store.loaded().orders {
+            return state;
+        }
+        let closed = |id: &str| self.seen_open.contains(id) && !open(id);
+        let closed_stems: HashSet<String> = state
+            .placed
+            .iter()
+            .filter(|(id, _)| closed(id))
+            .filter_map(|(_, client)| entry_link(client.as_deref()))
+            .map(|(stem, _)| stem.to_owned())
+            .collect();
+        let live = |client: &str| !closed_stems.contains(&client[..STEM_LEN]);
+        state
+            .placed
+            .retain(|(id, client)| !closed(id) && client.as_deref().is_none_or(live));
+        state.pending.retain(|client| live(client));
+        let active: HashSet<&str> = state
+            .placed
+            .iter()
+            .filter_map(|(_, client)| client.as_deref())
+            .chain(state.pending.iter().map(String::as_str))
+            .collect();
+        state
+            .superseded
+            .retain(|(_, _, client)| active.contains(client.as_str()));
+        state
+            .scopes
+            .retain(|(client, _)| active.contains(client.as_str()));
+        state
+    }
+    /// A restarted engine restores the links its predecessor for this same
+    /// account exported, through the same merge a handoff uses.
+    pub(super) fn restore(&mut self, mut state: LinkState) {
+        state.incomplete = false;
+        state.pending_incomplete = false;
+        self.import(state);
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;

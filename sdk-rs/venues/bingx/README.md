@@ -332,6 +332,41 @@ missing scope or generation capacity falls back to global uncertainty. Versions
 without supersession or market authority. Versions 1–4 still imply pending overflow
 uncertainty. No transport Unknown is resent.
 
+## Bracket links across an engine restart (TEAL-501)
+
+VENUE_STATE carries the links only between live engines. A sleep-wake rebuild,
+a re-registration or a reload starts a new engine with none, so cancelling an
+entry placed before it could only name its legs (TEALSTREET-NEXT-F5X).
+The engine now also exports its links as restart state
+(`Engine::export_restart_state`, `safe_cex_engine::restart_state`) sealed for an
+account scope the host chooses. The web page engine keeps it in the tab's
+sessionStorage under `bingx:` and a SHA-256 of the API key (never the key) and
+gives it to the next page engine for that account
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`). Restored links go
+through the handoff import above, so a leg is still cancelled only by the exact
+order ID it was placed with, after the checks of step 3. The ruling stands:
+legs are never matched by price, size or order-ID adjacency.
+
+- **One account.** A record sealed for another scope is refused before any of
+  it is read; the host drops a record the engine refuses.
+- **Fail closed.** Another version, malformed JSON, links outside the 768-row
+  bounds or an invalid link applies nothing, and the account behaves as before.
+- **Bounded.** Besides those bounds, once the store's orders are loaded an
+  order this engine saw open and the store no longer holds open leaves the
+  record, and a closed linked entry takes its whole bracket (legs, pending
+  placements, scopes, proofs). An entry not yet seen open stays.
+- **Pending legs stay pending.** A leg placement never confirmed still names its
+  leg "may still be open" after the restart instead of settling on an empty read.
+- **Session markers do not travel.** The sticky incomplete-lineage and pending
+  overflow markers describe the exporting session, so the new engine starts
+  without them, as every restarted engine did before. Exact IDs still decide.
+
+Residuals: the tab's sessionStorage does not reach a new tab or another device,
+which still name their legs; a hosted (DELEGATED) engine keeps its own links in
+memory and is unaffected. Live check: not yet run, for want of a team BingX key;
+`tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
+a closed entry, a pending leg, another account's record and corrupt records.
+
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 
 A complete LIMIT/MARKET WebSocket update with no optional native attachment fields
