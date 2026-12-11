@@ -306,3 +306,64 @@ fn a_recorded_execution_price_needs_no_read() {
     assert!(!h.requests.iter().any(|r| r.url.contains("orderId=stop")));
     h.take("/modify-tpsl-order");
 }
+
+#[test]
+fn a_failed_plan_read_refuses_with_the_typed_stop_warning() {
+    let mut h = source(&row("loss_plan", None, None), false);
+    amend(&mut h);
+    let mut reads = 0;
+    while h.failures.is_empty() {
+        if let Some(i) = h
+            .requests
+            .iter()
+            .position(|r| r.url.contains("orderId=stop"))
+        {
+            let read = h.requests.remove(i);
+            reads += 1;
+            h.event(safe_cex_engine::Event::HttpFailed {
+                request: read.id,
+                error: "connection reset",
+            });
+        } else {
+            let (timer, at) = *h
+                .timers
+                .iter()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("a read retry timer");
+            h.timers.retain(|(t, _)| *t != timer);
+            h.now = at;
+            h.event(safe_cex_engine::Event::TimerFired { timer });
+        }
+        assert!(reads <= 8, "the read must stop retrying");
+    }
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::ProtectiveAmendRefused)
+    );
+    assert!(
+        error.message.contains("execution price is unavailable"),
+        "{error:?}"
+    );
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+#[test]
+fn a_read_answer_older_than_a_stream_update_does_not_overwrite_it() {
+    let mut h = source(&row("loss_plan", None, None), false);
+    amend(&mut h);
+    let read = h.take("orderId=stop");
+    h.private_message(
+        &json!({"arg":{"channel":"orders-algo"},"data":[row("loss_plan", Some(json!("78")), Some("limit"))]})
+            .to_string(),
+    );
+    h.reply(
+        read.id,
+        200,
+        &listed(&row("loss_plan", Some(json!("79")), Some("limit"))),
+    );
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    let body = h.take("/modify-tpsl-order").body.unwrap();
+    assert!(body.contains(r#""executePrice":"78""#), "{body}");
+}

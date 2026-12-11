@@ -2996,11 +2996,12 @@ impl BitgetFutures {
                 p.range_rate = Some(num::format(*rate));
             } else {
                 // Even its own plan row did not say: a guess could turn a limit stop into market.
-                let execution = self.account.execution_prices.get(&order.id).copied().ok_or_else(|| {
-                    safe_cex_engine::protective_amend::refused(Some(
-                        "Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it".into(),
-                    ))
-                })?;
+                let execution = self
+                    .account
+                    .execution_prices
+                    .get(&order.id)
+                    .copied()
+                    .ok_or_else(execution_unavailable)?;
                 p.execute_price = Some(num::format(execution));
             }
             p.size = Some(if amount.is_some_and(|a| a > 0.0) {
@@ -3503,6 +3504,7 @@ impl BitgetFutures {
             if response.status == 200
                 && let Some(price) = listed_execution_price(response.body, &native_id(order))
                 && cx.store.order(&order.id).is_some()
+                && self.order_revision(&order.id) <= request.stream_revision
             {
                 self.account
                     .execution_prices
@@ -4776,6 +4778,9 @@ impl BitgetFutures {
                 let (order, unproven) = (order.clone(), unproven.clone());
                 return self.plan_cancel_unproven(cx, job, None, &order, unproven);
             }
+            if matches!(request.call.effect, Effect::ExecutionRead(_)) {
+                return self.end(cx, job, None, execution_unavailable());
+            }
             let resolve = request.call.is_resolve();
             let error = if resolve {
                 error.outcome(Outcome::Unknown)
@@ -5478,9 +5483,13 @@ fn empty_plan_ack(body: &str) -> bool {
     proof::<Lists>(body).is_some_and(|l| l.success_list.is_empty() && l.failure_list.is_empty())
 }
 
-/// Whether a pending-plan page lists `id`: `None` unless the page is a clean,
-/// complete answer (code "00000", an entrustedList of objects, every row
-/// identified, under the limit).
+fn execution_unavailable() -> VenueError {
+    safe_cex_engine::protective_amend::refused(Some(
+        "Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it"
+            .into(),
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecutionPlanPage<'a> {
@@ -5499,6 +5508,9 @@ fn listed_execution_price(body: &str, id: &str) -> Option<f64> {
     crate::account::execution_price(row, true)
 }
 
+/// Whether a pending-plan page lists `id`: `None` unless the page is a clean,
+/// complete answer (code "00000", an entrustedList of objects, every row
+/// identified, under the limit).
 fn pending_plan_listed(body: &str, id: &str) -> Option<bool> {
     const PAGE_LIMIT: usize = 100;
     let page = proof::<PendingPlanPage>(body)?;
