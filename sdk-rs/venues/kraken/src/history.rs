@@ -45,6 +45,33 @@ fn response_failure(status: u16, code: &str, message: String) -> VenueError {
     }
 }
 
+/// A non-2xx answer whose body is no JSON envelope (a maintenance HTML 503, an
+/// empty 504) is classified by status like a JSON refusal; only a 2xx body that
+/// fails to parse is a decode failure. The message never quotes the body.
+pub(crate) fn non_json_refusal(response: &Response<'_>) -> Option<VenueError> {
+    if (200..300).contains(&response.status) {
+        return None;
+    }
+    let body = if response.body.trim().is_empty() {
+        "empty body".to_owned()
+    } else {
+        match response
+            .header("content-type")
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value.bytes().all(|b| b.is_ascii_graphic())
+            }) {
+            Some(content_type) => format!("non-JSON body, {content_type}"),
+            None => "non-JSON body".to_owned(),
+        }
+    };
+    let message = format!("Kraken history failed: HTTP {} ({body})", response.status);
+    Some(response_failure(response.status, "", message))
+}
+
 const FILLS_PAGE: usize = 100;
 const LEDGER_PAGE: usize = 500;
 const ORDERS_PAGE: usize = 1000;
@@ -1221,7 +1248,10 @@ impl Kraken {
                 return;
             }
             Err(error) => {
-                self.history_failed(cx, request, &format!("invalid envelope: {error}"));
+                match non_json_refusal(&response) {
+                    Some(refusal) => self.history_finish(cx, request, Err(refusal)),
+                    None => self.history_failed(cx, request, &format!("invalid envelope: {error}")),
+                }
                 return;
             }
         };
