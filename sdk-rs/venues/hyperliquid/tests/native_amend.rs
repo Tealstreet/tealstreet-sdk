@@ -303,6 +303,49 @@ fn a_modify_lost_to_an_undocumented_placement_refusal_stays_unknown() {
     );
 }
 
+/// TEALSTREET-NEXT-DZG: a cancel the stream reported while the sizing read was in flight
+/// ends the order HL's slightly older read still called open. Nothing is sent, and the
+/// refusal reads as the order having ended, like an unknown oid, so it reports as a warning.
+#[test]
+fn an_order_cancelled_while_its_amend_was_sizing_is_refused_as_ended() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let sizing = fire_timers(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing read");
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":limit("B","90","1","1","Gtc"),"status":"canceled"}]});
+    message(&mut e, socket, 2002.0, &cancelled.to_string());
+    prepared_now(&mut e);
+    assert!(e.store().order("9").is_none());
+    let row = limit("B", "90", "1", "1", "Gtc");
+    reply(
+        &mut e,
+        &sizing,
+        200,
+        &json!({"status":"order","order":{"order":row,"status":"open"}}).to_string(),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: the order is no longer open (it may have filled or been cancelled)",
+        "{error:?}"
+    );
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert!(!unknown_event(&actions), "{actions:?}");
+}
+
 #[test]
 fn a_modify_refused_in_validation_leaves_the_order_unchanged() {
     for refusal in [

@@ -42,6 +42,10 @@ Protective source capture distinguishes positions still loading (NotSent, try ag
 from a loaded account with no matching position (the existing closed-position refusal).
 The frame-fed unknown-entry-link guard runs before either position check.
 
+An amend whose order the stream ended (filled or cancelled) before sizing or its reply
+refuses NotSent, kind Rejected, "the order is no longer open (it may have filled or been
+cancelled)" (`SOURCE_ENDED`), even when HL's slightly older read still said open (DZG).
+
 Standalone spot uses the finest retained depth tier's own timestamp for amend quotes;
 a fresh coarse tier cannot refresh stale finer evidence. Quote-age checks use calibrated
 venue time at planning, preparation and final claim, preserving raw-time deadlines.

@@ -35,10 +35,7 @@ impl Hyperliquid {
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
         self.observe_order_links(row);
-        let old = cx
-            .store
-            .order(id)
-            .ok_or("Hyperliquid amendment source is no longer open")?;
+        let old = cx.store.order(id).ok_or(crate::trading::SOURCE_ENDED)?;
         if row.oid.to_string() != id
             || self.coin(cx, &old.symbol) != Some(row.coin.as_ref())
             || !matches!(row.side.as_ref(), "A" | "B")
