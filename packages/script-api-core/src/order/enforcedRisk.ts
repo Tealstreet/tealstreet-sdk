@@ -286,9 +286,12 @@ const MAX_TIE_ORDERS = 2 ** (MAX_TIE_GROUP - 1);
 const MAX_TIE_WORK = MAX_TIE_ORDERS * 32;
 /**
  * Worlds the count walks for entries with more than one place (TEAL-504) before it bounds them all with one world that
- * holds each such entry in full at every place (fail closed). Each world is a whole walk with its ties.
+ * holds each such entry in full at every place, no lot of it booking a gain (fail closed). Each world is a whole walk
+ * with its ties.
  */
 const MAX_TERM_WORLDS = 48;
+/** The part of an entry's size within which two splits of it are one world. */
+const MASS_GRAIN = 2 ** -36;
 /** Choices of bracket the venue floor walks for entries that have carried more than one, before it prices none. */
 const MAX_FLOOR_BRACKETS = 16;
 
@@ -720,6 +723,8 @@ const walkTrade = (
   const entryFill = (price: number, market: boolean) => (market ? price * (isLong ? 1 + buffer : 1 - buffer) : price);
   const exitFill = (price: number, market: boolean) => (market ? price * (isLong ? 1 - buffer : 1 + buffer) : price);
   const onLossSide = (price: number) => (isLong ? price < reference : price > reference);
+  const worseEntry = (a: number, b: number) => (isLong ? Math.max(a, b) : Math.min(a, b));
+  const worseExit = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
   /** `a` is reached after `b` as price walks toward the stops. */
   const reachedAfter = (a: number, b: number) => (isLong ? a < b : a > b);
   const fee = remembered(
@@ -1339,8 +1344,16 @@ const walkTrade = (
     const last = steps[steps.length - 1];
     return { firstPhase, steps, laterPhase, remaining: last ? last.sizeAfter : start, phases };
   };
-  /** What the walked steps lose, lot by lot from the position's (and at-once entries') lots. */
-  const priceSteps = (walked: readonly LossWalkStep<WalkItem>[], startLots: readonly Lot[], startLoss: number) => {
+  /**
+   * What the walked steps lose, lot by lot from the position's (and at-once entries') lots. `bounding` (the bound past
+   * `MAX_TERM_WORLDS`): each stop's size exits no better than the market at its trigger, nor than the reference.
+   */
+  const priceSteps = (
+    walked: readonly LossWalkStep<WalkItem>[],
+    startLots: readonly Lot[],
+    startLoss: number,
+    bounding = false,
+  ) => {
     const held = startLots.map((lot) => ({ ...lot }));
     let total = startLoss;
     const slices: EnforcedRiskStopSlice[] = [];
@@ -1353,8 +1366,9 @@ const walkTrade = (
         total += fee(added, item.fillPrice);
         continue;
       }
-      const exit = exitFill(item.exitPrice, item.marketExit);
-      lastStopExit = exit;
+      const own = exitFill(item.exitPrice, item.marketExit);
+      const exit = bounding ? worseExit(worseExit(own, exitFill(item.price, true)), reference) : own;
+      lastStopExit = own;
       let toClose = step.realized;
       let sliceLoss = fee(toClose, exit);
       while (toClose > EPSILON && held.length > 0) {
@@ -1374,14 +1388,19 @@ const walkTrade = (
    * The per-order walk of one world: the venue's stops, the entries every world shares, and `entries` and `worldLots`,
    * where this world places the entries with more than one place.
    */
-  const walkWorld = (entries: readonly WalkEntry[], worldLots: readonly Lot[], worldCommitted: number) => {
+  const walkWorld = (
+    entries: readonly WalkEntry[],
+    worldLots: readonly Lot[],
+    worldCommitted: number,
+    bounding = false,
+  ) => {
     const items = [...walkItems, ...entries].sort(walkOrder);
     const ownBrackets = ownBracketsOf(items);
     const startSize = worldLots.reduce((total, lot) => total + lot.size, 0);
     const phases = (order: WalkOrder, sorted: readonly WalkItem[] = [...items].sort(order)) =>
       walkPhases(sorted, startSize, order, ownBrackets);
     const { firstPhase, steps, laterPhase, remaining } = phases(walkOrder);
-    const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(steps, worldLots, worldCommitted);
+    const { slices, lastStopExit, total: stopFirstLoss } = priceSteps(steps, worldLots, worldCommitted, bounding);
     // the prices where an entry ties with a stop or another entry's bracket, and the orders of the events at each; past
     // `MAX_TIE_PRICES` such prices or `MAX_TIE_ORDERS` orders in all they are not walked, and the trade reads as
     // unbounded (fail closed)
@@ -1451,7 +1470,7 @@ const walkTrade = (
         ? Infinity
         : Math.max(
             stopFirstLoss,
-            ...[...new Set(tieWalks)].map((walk) => priceSteps(walk.steps, worldLots, worldCommitted).total),
+            ...[...new Set(tieWalks)].map((walk) => priceSteps(walk.steps, worldLots, worldCommitted, bounding).total),
           );
 
     // The stop state is the trade's own: what its stops do before it first goes flat.
@@ -1508,7 +1527,13 @@ const walkTrade = (
   type World = ReturnType<typeof walkWorld> & {
     readonly portions: readonly (readonly (WalkEntry | 'held' | undefined)[])[];
   };
-  const worldOf = (masses: Masses): World => {
+  /**
+   * `bounding` prices the bound past `MAX_TERM_WORLDS`: a lot held from the start pays no better than the market, one
+   * filled on the walk no better than its place, and every stop exits no better than the market at its trigger
+   * (`priceSteps`). Then no size it holds beyond a world's exits better than that size entered, nor than an earlier
+   * bracket of that world closed it.
+   */
+  const worldOf = (masses: Masses, bounding = false): World => {
     const entries: WalkEntry[] = [];
     const worldLots = [...lots];
     let worldCommitted = committed;
@@ -1517,15 +1542,16 @@ const walkTrade = (
         const size = masses[k][p];
         if (!(size > 0)) return undefined;
         if (at === undefined) {
-          worldLots.push({ size, price: variant.fillPrice });
-          worldCommitted += fee(size, variant.fillPrice);
+          const price = bounding ? worseEntry(variant.fillPrice, reference) : variant.fillPrice;
+          worldLots.push({ size, price });
+          worldCommitted += fee(size, price);
           return 'held' as const;
         }
         const item: WalkEntry = {
           ...walkEntry(
             { ...variant.leg, nativeSize: size },
             variant.candidate,
-            { price: at, fillPrice: variant.fillPrice },
+            { price: at, fillPrice: bounding ? worseEntry(variant.fillPrice, at) : variant.fillPrice },
             variant.bracket,
           ),
           ...(variant.resting ? { resting: variant.resting } : {}),
@@ -1534,7 +1560,7 @@ const walkTrade = (
         return item;
       }),
     );
-    return { ...walkWorld(entries, worldLots, worldCommitted), portions };
+    return { ...walkWorld(entries, worldLots, worldCommitted, bounding), portions };
   };
   /**
    * Where moving `x` of an entry's size between two of its places (`a` holding x, `b` the rest) changes the walk's shape:
@@ -1572,8 +1598,9 @@ const walkTrade = (
    * its size between two of them where the walk's shape changes (`splitsOf`), found from a split just either side of
    * each. Between those the loss is linear in the split, so its worst is at one of them. The first world is the base:
    * each such entry wholly at its latest place. Past `MAX_TERM_WORLDS` worlds, or `MAX_TIE_WORK` walks over the orders
-   * they hold, it walks one world holding each such entry in full at every place instead: more size never prices less
-   * loss, so that bounds every split (fail closed).
+   * they hold, it adds one world holding each such entry in full at every place, priced so no lot books a gain
+   * (`worldOf`'s `bounding`): every world's size is no more than its at each step, so that bounds every split (fail
+   * closed). Unpriced, a lot held from the start below the market gained at the stops that closed it (review A B1).
    */
   const searchWorlds = (): World[] => {
     const whole = (k: number, p: number) =>
@@ -1581,7 +1608,12 @@ const walkTrade = (
     const baseMasses: Masses = variants.map((_, k) => whole(k, 0));
     if (variants.length === 0) return [worldOf(baseMasses)];
     const evaluated = new Map<string, World>();
-    const keyOf = (masses: Masses) => masses.map((row) => row.join(',')).join('|');
+    // masses within float noise of one another are one world: a split read off another split's walk differs from it in
+    // the last bits, and keyed exactly each such copy was walked anew until the budget ran out (review A B1)
+    const keyOf = (masses: Masses) =>
+      masses
+        .map((row, k) => row.map((m) => Math.round(m / (variants[k].leg.nativeSize * MASS_GRAIN))).join(','))
+        .join('|');
     let over = false;
     // the walks over the orders they hold, each world's about the first's; ties too many to price cost their listing
     let work = 0;
@@ -1601,7 +1633,7 @@ const walkTrade = (
       evaluated.set(key, world);
       return world;
     };
-    const base = evaluate(baseMasses) as World;
+    evaluate(baseMasses);
     const march = (masses: Masses, k: number, a: number, b: number, total: number): Masses[] => {
       const at = (x: number): Masses =>
         masses.map((row, i) => (i === k ? row.map((m, p) => (p === a ? x : p === b ? total - x : m)) : row));
@@ -1633,11 +1665,17 @@ const walkTrade = (
       }
       return ends;
     };
-    const frontier: Masses[] = variants.reduce<Masses[]>(
-      (worlds, variant, k) =>
-        worlds.flatMap((masses) => variant.places.map((_, p) => masses.map((row, i) => (i === k ? whole(k, p) : row)))),
-      [baseMasses],
-    );
+    // every whole placement is a world of its own: past the budget, none is listed
+    if (variants.reduce((count, variant) => count * variant.places.length, 1) > MAX_TERM_WORLDS) over = true;
+    const frontier: Masses[] = over
+      ? []
+      : variants.reduce<Masses[]>(
+          (worlds, variant, k) =>
+            worlds.flatMap((masses) =>
+              variant.places.map((_, p) => masses.map((row, i) => (i === k ? whole(k, p) : row))),
+            ),
+          [baseMasses],
+        );
     const marched = new Set<string>();
     while (frontier.length > 0 && !over) {
       const masses = frontier.pop() as Masses;
@@ -1658,8 +1696,15 @@ const walkTrade = (
         }
       });
     }
-    if (!over) return [...evaluated.values()];
-    return [base, worldOf(variants.map((variant) => variant.places.map(() => variant.leg.nativeSize)))];
+    const walked = [...evaluated.values()];
+    if (!over) return walked;
+    return [
+      ...walked,
+      worldOf(
+        variants.map((variant) => variant.places.map(() => variant.leg.nativeSize)),
+        true,
+      ),
+    ];
   };
   const worlds = searchWorlds();
   const [baseWorld] = worlds;

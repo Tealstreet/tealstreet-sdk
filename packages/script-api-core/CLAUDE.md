@@ -178,7 +178,11 @@ before editing:
   walks every set of terms (below). Two more choices keep the floor's world
   real (TEAL-504): of an order whose amend is unanswered, which the gate reads
   as one entry per set of terms, it walks only the terms its row shows (or the
-  first without a row; the rest carry `alternateTerms`), and an entry that has
+  first with neither a row nor a matching host entry; the rest carry
+  `alternateTerms`). With a matching host entry (a chase or TWAP) but no row,
+  or a row whose terms match no layer, every layer carries `alternateTerms`:
+  the floor walks the host entry where there is one and skips every pending
+  layer, which only lowers it. An entry that has
   carried more than one bracket (`knownStops`) may hold any of them, so it
   takes the least over each (past `MAX_FLOOR_BRACKETS`, 16 choices, it prices
   none: -Infinity). A property checks the floor
@@ -823,9 +827,21 @@ before editing:
     37.8 (the stop at 95 fires on a flat trade). The base world, each entry
     wholly at its latest place, gives the stop state and slices. Past
     `MAX_TERM_WORLDS` (48) worlds, or `MAX_TIE_WORK` walks over the orders
-    they hold (ties too many to price count as a full group), it walks one
-    world holding each such entry in full at every place instead: more size
-    never prices less loss, so that bounds every split (fail closed). The
+    they hold (ties too many to price count as a full group), or where the
+    whole placements alone number more than 48, it adds one world holding
+    each such entry in full at every place, priced so no lot it holds books a
+    gain: a lot held from the start pays no better than the market, one filled
+    on the walk no better than its place, and every stop exits no better than
+    the market at its trigger, nor than the reference. Every world's size is no more
+    than that world's at each step, so it bounds every split (fail closed).
+    Review A B1: priced at the worst fill, a lot held from the start below the
+    market gained at the stops that closed it; long, flat, whole stops at 77
+    and 78, sized 0.35 at 92.125 limited at 73.5, 1.05 at 98.125 and 0.3 at
+    83.375 limited at 35.5, and a reserved stopless buy for 0.8 at 81.0625
+    with older terms at 85.53125 counted 15.01 against a venue of 18.85.
+    Splits within 2^-36 of an entry's size are one world: split points read
+    off another split's walk differ in the last bits, and keyed exactly the
+    search walked each copy anew until the budget ran out. The
     whole-position walk takes each place as a flatten point for the entry's
     bracket (review A F2: an amend that landed fills at its own terms, before
     the older ones, and its bracket may flatten the trade there), starts the
