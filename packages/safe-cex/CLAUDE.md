@@ -2239,7 +2239,10 @@ keep payload-signed REST there. The native short-lived token
 or the `auth` query parameter only on that deployment's exact API origin and this
 explicit method/path allowlist:
 GET `/api/v1/trades`, `/api/v1/accountInactiveOrders`, `/api/v1/accountActiveOrders`,
-`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs); POST `/api/v1/changeAccountTier` (the existing user setting).
+`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs),
+`/api/v1/nextNonce` and `/api/v1/account` (a guarded stop/TP edit signs its nonce and builder-approval
+reads; TEAL-514); POST `/api/v1/changeAccountTier` (the existing user setting). A signed Lighter read
+added on the Rust side needs its path here, or every browser user on the public proxy is refused at bind.
 Every other venue credential header and every `signature`/`sign` query parameter
 is refused, including on Lighter. Binding repeats the check on the signer's final
 URL, query tokens and venue headers before raw binding; refusal releases the
