@@ -4909,3 +4909,10 @@ Cause: TEALSTREET-NEXT-F5Z's frame-fed `frontendOpenOrders` entry-link read
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2616868 (job 149812052393) | 2615296 | 2627584 |
+
+At head `5272298d`, Rust SDK run 48763594800 measures the combined module over its cap
+by the same change; it is raised by the same rule.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710414 (job 149910379968) | 19709952 | 19721216 |
