@@ -10515,6 +10515,7 @@ describe("Luke's review (TEAL-485)", () => {
         stats.checks++;
         if (t === Infinity ? c !== Infinity : c < t - 1e-5 * (1 + entries.length)) {
           if (!pastMarket()) throw fail(`the gate counts ${c}, true ${t}`);
+          // a known max-loss hole, not accepted behaviour: TEAL-495's fix turns this count back into a failure
           stats.pastMarketUndercounts++;
         }
         return { t, c };
@@ -10666,6 +10667,8 @@ describe("Luke's review (TEAL-485)", () => {
         // beside a stop past the market, which the gate does not price (TEAL-495; seed 22,100,001 run 36,906 moved one
         // back to the loss side and raised the venue 196.68 → 197.01 on both cores)
         if (wasPastMarket) {
+          // a known max-loss hole, not accepted behaviour: moving a stop back from past the market adds risk, and
+          // TEAL-495's fix turns this count back into a failure
           stats.fromPastMarketAdmitted++;
           continue;
         }
