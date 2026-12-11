@@ -1159,6 +1159,8 @@ export const withReservations = (
     }
     const filled = r.absorbedNative + sumAbs(fills) - unconfirmedFilled(r);
     let prior = r.priorFill;
+    // with an amend unanswered the venue holds one layer's terms: the row's, or without a row the first (TEAL-504)
+    const shown = row ? layersOf(r).findIndex((layer) => covers(layer, row, true)) : entry ? -1 : 0;
     for (const [i, layer] of layersOf(r).entries()) {
       const covered =
         entryRemaining +
@@ -1173,6 +1175,7 @@ export const withReservations = (
           ...pricedAt(r.side, layer, prior),
           ...olderRest,
           ...bracket,
+          ...(r.pendingAmends && i !== shown ? { alternateTerms: true as const } : {}),
         });
       }
       prior = worseFill(r.side, prior, fillOf(r.side, layer));
