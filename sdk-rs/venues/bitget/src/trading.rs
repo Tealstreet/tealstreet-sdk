@@ -257,6 +257,8 @@ struct Job {
     metadata: VecDeque<String>,
     waiting_positions: bool,
     positions_checked: bool,
+    /// A Classic TP/SL amend already read its plan row for the execution price.
+    execution_checked: bool,
     planned: bool,
     calls: VecDeque<Planned>,
     fallback: Option<VecDeque<Planned>>,
@@ -356,6 +358,8 @@ enum Effect {
         orders: Vec<Order>,
         idempotent_missing: bool,
     },
+    /// Before a Classic TP/SL amend with no recorded execution price: its plan row.
+    ExecutionRead(Box<Order>),
     /// After an empty cancel-plan acknowledgement: does Bitget still list the plan?
     ConfirmPlanGone {
         order: Box<Order>,
@@ -845,6 +849,7 @@ impl BitgetFutures {
             metadata,
             waiting_positions: false,
             positions_checked: false,
+            execution_checked: false,
             planned: false,
             calls: VecDeque::new(),
             fallback: None,
@@ -897,8 +902,21 @@ impl BitgetFutures {
                 }
                 job.positions_checked = true;
             }
+            if !job.execution_checked
+                && let Some(order) = self.execution_unproven(cx, &job.intent)
+            {
+                job.execution_checked = true;
+                return self.call_step(
+                    cx,
+                    Planned {
+                        path: paths::PLANS,
+                        payload: Payload::default(),
+                        effect: Effect::ExecutionRead(Box::new(order)),
+                    },
+                );
+            }
             if let Err(error) = self.plan_job(cx, job) {
-                return Step::Fail(not_sent(error));
+                return Step::Fail(error.outcome(Outcome::NotSent));
             }
             self.warn_stop_downgrade(cx, job);
             job.planned = true;
@@ -946,6 +964,13 @@ impl BitgetFutures {
                     )
                 }
             }
+            Effect::ExecutionRead(order) => format!(
+                "{}?symbol={}&productType={}&planType=profit_loss&orderId={}",
+                paths::PLANS,
+                sign::encode(&order.symbol),
+                self.product(),
+                sign::encode(&native_id(order))
+            ),
             Effect::ConfirmPlanGone {
                 order, plan_type, ..
             } => format!(
@@ -1720,7 +1745,26 @@ impl BitgetFutures {
             .map(|_| Some(preset))
     }
 
-    fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
+    /// A Classic TP/SL whose amend would need an execution price nothing has recorded.
+    fn execution_unproven(&self, cx: &Cx<'_, Pending>, intent: &Command) -> Option<Order> {
+        let Command::AmendOrder { id, .. } = intent else {
+            return None;
+        };
+        let order = cx.store.order(id)?;
+        (!self.account.uta
+            && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            && order.parent_id.is_none()
+            && order.status == OrderStatus::Open
+            && self
+                .account
+                .plans
+                .get(id)
+                .is_none_or(|plan| plan != "moving_plan")
+            && !self.account.execution_prices.contains_key(id))
+        .then(|| order.clone())
+    }
+
+    fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), VenueError> {
         match &job.intent {
             Command::PlaceOrders { orders, .. } => {
                 if self.trading.acknowledged.len() >= 4096 {
@@ -2862,7 +2906,7 @@ impl BitgetFutures {
         id: &str,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), VenueError> {
         let order = cx
             .store
             .order(id)
@@ -2951,13 +2995,14 @@ impl BitgetFutures {
                 debug_assert_eq!(kind, "ratio");
                 p.range_rate = Some(num::format(*rate));
             } else {
-                p.execute_price = Some(num::format(
-                    self.account
-                        .execution_prices
-                        .get(&order.id)
-                        .copied()
-                        .ok_or("Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it")?,
-                ));
+                // Even its own plan row did not say: a guess could turn a limit stop into market.
+                let execution = self
+                    .account
+                    .execution_prices
+                    .get(&order.id)
+                    .copied()
+                    .ok_or_else(execution_unavailable)?;
+                p.execute_price = Some(num::format(execution));
             }
             p.size = Some(if amount.is_some_and(|a| a > 0.0) {
                 num::format(next_amount)
@@ -3098,13 +3143,14 @@ impl BitgetFutures {
         if !standalone && replacement_value > 0.0 && replacement_value < min_value {
             return Err(format!(
                 "Bitget amendment would leave {replacement_value} USDT, below the {min_value} USDT minimum; the order is unchanged"
-            ));
+            )
+            .into());
         }
         if !standalone
             && opts.kind == OrderType::Limit
             && let Some(refusal) = self.price_limit_refusal(cx, &opts)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         if !self.account.uta
             && order.kind == OrderType::Limit
@@ -3146,7 +3192,7 @@ impl BitgetFutures {
             vec![]
         } else {
             match self.place_calls(cx, &[opts.clone()])? {
-                (_, Some(below_lot)) => return Err(below_lot.message),
+                (_, Some(below_lot)) => return Err(below_lot.message.into()),
                 (calls, None) => calls,
             }
         };
@@ -3399,6 +3445,7 @@ impl BitgetFutures {
                 job.calls.clear();
                 job.planned = false;
                 job.positions_checked = false;
+                job.execution_checked = false;
                 job.waiting_positions = false;
                 job.metadata = symbols(cx, &job.intent).into();
                 job.fallback = None;
@@ -3452,6 +3499,18 @@ impl BitgetFutures {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.end(cx, job, current, crate::protective::refusal());
+        }
+        if let Effect::ExecutionRead(order) = &request.call.effect {
+            if response.status == 200
+                && let Some(price) = listed_execution_price(response.body, &native_id(order))
+                && cx.store.order(&order.id).is_some()
+                && self.order_revision(&order.id) <= request.stream_revision
+            {
+                self.account
+                    .execution_prices
+                    .insert(order.id.clone(), price);
+            }
+            return self.drive(cx, job, At::Data(&request.slot, &request.context));
         }
         if let Effect::Metadata(symbol) = &request.call.effect {
             let resolved = if self.account.uta {
@@ -4719,6 +4778,9 @@ impl BitgetFutures {
                 let (order, unproven) = (order.clone(), unproven.clone());
                 return self.plan_cancel_unproven(cx, job, None, &order, unproven);
             }
+            if matches!(request.call.effect, Effect::ExecutionRead(_)) {
+                return self.end(cx, job, None, execution_unavailable());
+            }
             let resolve = request.call.is_resolve();
             let error = if resolve {
                 error.outcome(Outcome::Unknown)
@@ -5421,6 +5483,31 @@ fn empty_plan_ack(body: &str) -> bool {
     proof::<Lists>(body).is_some_and(|l| l.success_list.is_empty() && l.failure_list.is_empty())
 }
 
+fn execution_unavailable() -> VenueError {
+    safe_cex_engine::protective_amend::refused(Some(
+        "Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it"
+            .into(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionPlanPage<'a> {
+    #[serde(default, borrow)]
+    entrusted_list: Option<Vec<crate::wire::OrderRow<'a>>>,
+}
+
+/// The execution price of the one listed Classic plan row with this native id.
+fn listed_execution_price(body: &str, id: &str) -> Option<f64> {
+    let rows = proof::<ExecutionPlanPage>(body)?.entrusted_list?;
+    let mut matching = rows.iter().filter(|row| row.order_id.text() == id);
+    let row = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    crate::account::execution_price(row, true)
+}
+
 /// Whether a pending-plan page lists `id`: `None` unless the page is a clean,
 /// complete answer (code "00000", an entrustedList of objects, every row
 /// identified, under the limit).
@@ -5544,6 +5631,7 @@ impl Planned {
             self.effect,
             Effect::Metadata(_)
                 | Effect::ProtectiveQuote(_)
+                | Effect::ExecutionRead(_)
                 | Effect::ResolveAmend { .. }
                 | Effect::ConfirmPlanGone { .. }
         )
@@ -5561,6 +5649,7 @@ impl Planned {
         match self.effect {
             Effect::Metadata(_)
             | Effect::ProtectiveQuote(_)
+            | Effect::ExecutionRead(_)
             | Effect::ResolveAmend { .. }
             | Effect::ConfirmPlanGone { .. } => Intent::Read,
             Effect::Place { .. } => Intent::Place,

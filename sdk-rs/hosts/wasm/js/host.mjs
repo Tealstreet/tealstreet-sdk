@@ -3,6 +3,8 @@ export { historyFailureOf } from './history-failure.mjs';
 import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
+import { amendTargetOf } from './amend-target.mjs';
+export { amendTargetOf } from './amend-target.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
 import { commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
 export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
@@ -268,6 +270,8 @@ function writePlanErrorOf(value, active, depth) {
     if (historyDecode) error.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(value);
     if (bingxWriteShape) error.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(value.amendTarget);
+    if (amendTarget) error.amendTarget = amendTarget;
     const builder = builderAuthorizationOf(value.builderAuthorization);
     if (builder) error.builderAuthorization = builder;
     if (Number.isFinite(value.retryAfterMs) && value.retryAfterMs >= 0) error.retryAfterMs = value.retryAfterMs;
@@ -342,6 +346,8 @@ export class ExchangeError extends Error {
     if (historyDecode) this.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(detail);
     if (bingxWriteShape) this.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(detail.amendTarget);
+    if (amendTarget) this.amendTarget = amendTarget;
     const venueCode = text(detail.venueCode);
     if (venueCode) this.venueCode = venueCode;
     const venueMessage = text(detail.venueMessage);

@@ -303,6 +303,49 @@ fn a_modify_lost_to_an_undocumented_placement_refusal_stays_unknown() {
     );
 }
 
+/// TEALSTREET-NEXT-DZG: a cancel the stream reported while the sizing read was in flight
+/// ends the order HL's slightly older read still called open. Nothing is sent, and the
+/// refusal reads as the order having ended, like an unknown oid, so it reports as a warning.
+#[test]
+fn an_order_cancelled_while_its_amend_was_sizing_is_refused_as_ended() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let sizing = fire_timers(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing read");
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":limit("B","90","1","1","Gtc"),"status":"canceled"}]});
+    message(&mut e, socket, 2002.0, &cancelled.to_string());
+    prepared_now(&mut e);
+    assert!(e.store().order("9").is_none());
+    let row = limit("B", "90", "1", "1", "Gtc");
+    reply(
+        &mut e,
+        &sizing,
+        200,
+        &json!({"status":"order","order":{"order":row,"status":"open"}}).to_string(),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: the order is no longer open (it may have filled or been cancelled)",
+        "{error:?}"
+    );
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert!(!unknown_event(&actions), "{actions:?}");
+}
+
 #[test]
 fn a_modify_refused_in_validation_leaves_the_order_unchanged() {
     for refusal in [
@@ -1942,6 +1985,16 @@ fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
         );
         let error = failed(&actions).expect("preflight refusal");
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        // Dispatch and post-read refusals alike name a builder-DEX perp limit.
+        assert_eq!(
+            error.amend_target,
+            Some(safe_cex_engine::error::AmendTarget::new(
+                safe_cex_engine::model::OrderType::Limit,
+                false,
+                safe_cex_engine::error::MarketClass::BuilderPerp,
+            )),
+            "{side}/{price}/{quote_at:?}"
+        );
         assert!(
             error
                 .message
@@ -2568,4 +2621,35 @@ fn a_fill_seen_after_admission_withdraws_the_linked_entry_modify_at_final_claim(
     let actions = prepared_now(&mut e);
     assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
     assert_linked_warning(&failed(&actions).unwrap_or_else(|| panic!("{actions:?}")));
+}
+
+#[test]
+fn a_released_amend_failure_keeps_the_closed_shape_of_its_order() {
+    use safe_cex_engine::error::{AmendTarget, MarketClass};
+    let expected = Some(AmendTarget::new(
+        safe_cex_engine::model::OrderType::Limit,
+        false,
+        MarketClass::Perp,
+    ));
+    // A definite venue refusal of the released modify, then a lost reply.
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"error":"Order has invalid price."}])),
+    );
+    let error = failed(&prepared_now(&mut e)).expect("refused");
+    assert_eq!(error.amend_target, expected, "{error:?}");
+    let (mut e, request) = boot_and_modify();
+    e.handle(
+        2400.0,
+        Event::HttpFailed {
+            request: request.id,
+            error: "modify reply lost after dispatch",
+        },
+    );
+    let error = failed(&prepared_now(&mut e)).expect("unknown");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.amend_target, expected, "{error:?}");
 }
