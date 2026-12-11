@@ -199,12 +199,14 @@ describe('worked examples (§4.6)', () => {
       kind: 'refuse',
       reason: 'needsAttachedStop',
     });
-    // round 14: its own stop is priced with the whole position at the last sized stop, and the held 0.1 alone risks
-    // about 106 at 59,000, so nothing fits beside it (review round 14 prices one that does)
+    // round 14 priced its own stop with the whole position at the last sized stop, the held 0.1 alone about 106 at
+    // 59,000, and refused it. TEAL-491: in every venue world the stop closes its own lot at 59,500, or, replacing any of
+    // the sized stops, the whole trade there; the sized stops close the rest. The venue's worst is about 81
     expect(decide(workedExamples.sizedLadder(), marketBuy(60_000, 0.001, { attachedStop: 59_500 }))).toMatchObject({
-      kind: 'refuse',
-      reason: 'exceedsMaxLoss',
+      kind: 'fits',
     });
+    const fitted = decide(workedExamples.sizedLadder(), marketBuy(60_000, 0.001, { attachedStop: 59_500 }));
+    expect(fitted.kind === 'fits' && fitted.committedLoss).toBeCloseTo(81.543, 2);
   });
 });
 
@@ -625,18 +627,30 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
 
   it('beside sized stops, names the whole-position stop that lets the market order go', () => {
     const book = ladderLong();
-    // at the market, new size rides no stop: every stop is sized
-    expect(decide(book, marketBuy(60_000, 0.02))).toMatchObject({ reason: 'needsAttachedStop' });
+    // at the market, new size rides only the sized stops' spare 0.01 (TEAL-491: every venue world closes that much)
+    expect(decide(book, marketBuy(60_000, 0.02))).toMatchObject({ kind: 'cap', availableSize: 0.01 });
     expect(enforceOpeningRisk(book, limitBuy(59_900, 0.02), 'refuse')).toMatchObject({
+      decision: { reason: 'restingNeedsStop' },
+      message: `${NO_ATTACH} Only 0.01 fits within the max loss as a market order. Send a market order of 0.01 instead.`,
+    });
+    // with no spare size on the sized stops, new size at the market rides no stop
+    const exact = unattached(
+      enforcedRiskBook({
+        positions: [openPosition(LONG, 0.05, 60_000)],
+        orders: [stopOrder(LONG, 59_500, 0.03), stopOrder(LONG, 59_300, 0.02)],
+      }),
+    );
+    expect(decide(exact, marketBuy(60_000, 0.02))).toMatchObject({ reason: 'needsAttachedStop' });
+    expect(enforceOpeningRisk(exact, limitBuy(59_900, 0.02), 'refuse')).toMatchObject({
       decision: { reason: 'restingNeedsStop' },
       message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send it as a market order.`,
     });
-    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.02)).kind).toBe('fits');
-    expect(enforceOpeningRisk(book, limitBuy(59_900, 0.1), 'refuse')).toMatchObject({
+    expect(decide(withWholeStop(exact, LONG, 59_300), marketBuy(60_000, 0.02)).kind).toBe('fits');
+    expect(enforceOpeningRisk(exact, limitBuy(59_900, 0.1), 'refuse')).toMatchObject({
       message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send a market order of 0.083.`,
     });
-    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.083)).kind).toBe('fits');
-    expect(decide(withWholeStop(book, LONG, 59_300), marketBuy(60_000, 0.084)).kind).toBe('cap');
+    expect(decide(withWholeStop(exact, LONG, 59_300), marketBuy(60_000, 0.083)).kind).toBe('fits');
+    expect(decide(withWholeStop(exact, LONG, 59_300), marketBuy(60_000, 0.084)).kind).toBe('cap');
   });
 
   it('never offers an order the gate would refuse (property, long and short)', () => {
@@ -7868,14 +7882,17 @@ describe("Luke's review (TEAL-485)", () => {
         reduceOnly: true,
       });
 
-      it(`${side}: past the entry it refuses; short of it, it passes`, () => {
+      it(`${side}: past the entry it reads unbounded; short of it, it passes`, () => {
         expect(Number.isFinite(readEnforcedRiskBudget(book(59_044.25), side)?.committedLoss)).toBe(true);
         expect(readEnforcedRiskBudget(book(58_220.25), side)?.committedLoss).toBe(Infinity);
-        expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toMatchObject({
-          kind: 'refuse',
-          reason: 'exceedsMaxLoss',
-        });
         expect(decideStopEdit(book(59_044.25), side, edit(58_800), 'refuse')).toEqual({ kind: 'allow' });
+      });
+
+      it(`${side}: TEAL-491: past a bracketed entry it passes, since that bracket closes what the entry opens`, () => {
+        // the strict walk reads it unbounded: it walks no entry's own bracket before the trade first goes flat. In every
+        // venue world the buy's bracket closes its size (or, replacing the stops, the whole trade) and the sized stop
+        // closes the rest, within the max loss
+        expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toEqual({ kind: 'allow' });
       });
     }
   });
@@ -8839,14 +8856,13 @@ describe("Luke's review (TEAL-485)", () => {
         );
       });
 
-      describe('TEAL-491: expected to change once the whole-position over-read is fixed', () => {
-        it(`${side}: a stop moved farther past a bracketed buy refuses though the venue stays within the max loss`, () => {
-          // The simple-book property's farther over-refusals (5 and 12 per 40,000 runs, as in round 4): long 0.06 @
+      describe("TEAL-491: the venue's listed worlds clear the whole-position over-read", () => {
+        it(`${side}: a stop moved farther past a bracketed buy passes where the venue stays within the max loss`, () => {
+          // The simple-book property's farther over-refusals (5 and 12 per 40,000 runs before TEAL-491): long 0.06 @
           // 60,000 stopped at 59,869, a buy for 0.023 at 59,190.5 stopped at 58,931.75, max loss 100. Moving the stop
-          // to 58,542 takes the venue from 19.44 to 98.98 (short 19.52 to 99.22), within the max loss, but the
-          // whole-position walk prices the buy's lot at the far stop's exit beside the old one, though its own bracket
-          // closes that size first. The refusal names a passing price. The fix for TEAL-491's over-read flips this to
-          // an admit: update it then.
+          // to 58,542 takes the venue from 19.44 to 98.98 (short 19.52 to 99.22), within the max loss. The whole-
+          // position walk prices the buy's lot at the far stop's exit beside the old one, though its own bracket
+          // closes that size first, and refused it naming 58,637.69; every venue world now lists within the max loss.
           const book: Book5 = {
             center: 60_000,
             maxLoss: 100,
@@ -8866,18 +8882,58 @@ describe("Luke's review (TEAL-485)", () => {
             toNativeSize: 'whole' as const,
             reduceOnly: true,
           };
-          const passing = isLong ? 58_637.69 : 61_359.33;
-          expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({
+          // the strict walk still reads it over the max loss
+          expect(readEnforcedRiskBudget(bookOf(moved(book, 'stop', 58_542)), side)?.committedLoss).toBeGreaterThan(100);
+          expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
+          expect(decideStopEdit(bookOf(book), side, edit, 'snap')).toEqual({ kind: 'allow' });
+          // past the venue's own max-loss price it still refuses
+          const past = { ...edit, toPrice: at(58_480) };
+          expect(venueWorst(moved(book, 'stop', 58_480))).toBeGreaterThan(100);
+          expect(decideStopEdit(bookOf(book), side, past, 'refuse')).toMatchObject({
             kind: 'refuse',
             reason: 'exceedsMaxLoss',
-            maxLossPrice: passing,
-            message: `Stop not moved: that price risks more than the max loss. The farthest stop within it is ${passing}.`,
           });
-          expect(decideStopEdit(bookOf(book), side, { ...edit, toPrice: passing }, 'refuse')).toEqual({
-            kind: 'allow',
-          });
-          expect(decideStopEdit(bookOf(book), side, edit, 'snap')).toEqual({ kind: 'snap', price: passing });
         });
+      });
+
+      it(`${side}: TEAL-491: listing the venue's worlds at its bounds decides within a drag frame`, () => {
+        // four cancellable entries and three sized stops, tied at two prices, are the most a decision lists; a stop edit
+        // (both of its listings) and the budget's billion-lot probe (an opening's cap search) each stay within 500 ms
+        const at = mirror(100);
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            maxLoss: { kind: 'amount', value: 10 },
+            referencePrice: 100,
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(95), 0, { id: 'full' }),
+              stopOrder(side, at(94), 0.3, { id: 's1' }),
+              stopOrder(side, at(93), 0.3, { id: 's2', extra: { conditionalOrderPrice: at(90) } }),
+              stopOrder(side, at(93), 0.4, { id: 's3' }),
+              limitEntry(side, at(94), 0.2, { id: 'e1', stopLoss: at(85) }),
+              limitEntry(side, at(93), 0.2, { id: 'e2', stopLoss: at(84) }),
+              limitEntry(side, at(93), 0.1, { id: 'e3' }),
+              limitEntry(side, at(91), 0.2, { id: 'e4' }),
+            ],
+            farthestBrackets: record(side, at(84)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'e3' || order.id === 'e4' ? null : undefined),
+        };
+        const edits = [
+          { orderId: 'full', fromPrice: at(95), toPrice: at(96), reduceOnly: true },
+          { orderId: 'full', fromPrice: at(95), toPrice: at(90), reduceOnly: true },
+          { orderId: 's1', fromPrice: at(94), toPrice: at(97), reduceOnly: true },
+        ];
+        for (const edit of edits)
+          for (const mode of ['snap', 'refuse'] as const) {
+            const started = performance.now();
+            decideStopEdit(book, side, edit, mode);
+            expect(performance.now() - started).toBeLessThan(500);
+          }
+        const started = performance.now();
+        readEnforcedRiskBudget(book, side, { price: 100, marketFilled: true });
+        expect(performance.now() - started).toBeLessThan(500);
       });
 
       it(`${side}: a refused stop edit closer beside ten entries and tied stop-limits decides within a drag frame`, () => {
@@ -10150,7 +10206,8 @@ describe("Luke's review (TEAL-485)", () => {
     // farther, or makes it smaller. A refusal is true only where the venue, over every world `walkVenue` walks (every
     // cancel set, bracket mode and order), would go past the larger of the max loss and its own loss before, or leave
     // an entry with nothing to close it; and every refusal names a price, or for a smaller stop a size, the gate admits.
-    // Closer and smaller refusals are all true; a few farther ones are not (TEAL-491, under a ceiling).
+    // Every refusal is true (TEAL-491: a few farther ones were not), and every edit admitted keeps the venue within the
+    // larger of the max loss and its loss before.
     const RUNS = Number(process.env.R5_SIMPLE_RUNS ?? 2_000);
     const SEED = Number(process.env.R5_SIMPLE_SEED ?? 5_100_001);
     const BUFFER = 0.0005;
@@ -10260,6 +10317,11 @@ describe("Luke's review (TEAL-485)", () => {
       const decision = decideStopEdit(book(from, 'whole'), side, edit, 'refuse');
       if (decision.kind === 'allow') {
         stats.allowed++;
+        // TEAL-491: what it admits keeps the venue within the larger of the max loss and its loss before
+        const admitted = venue(toPrice, toSize);
+        if (admitted > Math.max(MAX, before) + 1e-5 * (1 + entries.length)) {
+          throw fail(`${JSON.stringify(edit)} admitted though the venue goes ${before} → ${admitted}`);
+        }
         continue;
       }
       stats.refused++;
@@ -10287,8 +10349,8 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.refused).toBeGreaterThan(RUNS / 50);
     expect(stats.allowed).toBeGreaterThan(RUNS / 10);
     expect(stats.named).toBe(stats.refused);
-    // measured 5 and 12 per 40,000 runs (seeds 5,100,001 and 55,100,001), as on round 4: about one in 3,300 at worst
-    expect(stats.fartherOverRefused).toBeLessThanOrEqual(Math.max(2, RUNS / 2_000));
+    // measured 5 and 12 per 40,000 runs (seeds 5,100,001 and 55,100,001) before TEAL-491, 0 and 0 since
+    expect(stats.fartherOverRefused).toBe(0);
   }, 900_000);
 
   it('property: a refused stop edit closer offers only what the gate admits (round 3b, long and short)', () => {
@@ -10468,6 +10530,7 @@ describe("Luke's review (TEAL-485)", () => {
       reserved: 0,
       reservedAdmitted: 0,
       overRefusedReserved: 0,
+      family491: 0,
       advice: {} as Record<string, number>,
       checks: 0,
     };
@@ -10476,7 +10539,7 @@ describe("Luke's review (TEAL-485)", () => {
       const pick = (n: number) => Math.floor(random() * n);
       const isLong = random() < 0.5;
       const side = isLong ? LONG : SHORT;
-      const MAX = [20, 50, 100][pick(3)];
+      let MAX = [20, 50, 100][pick(3)];
       // long-space prices map to the side: whole stops on integers, sized on quarters, entries on halves (or at a
       // stop's own price), brackets on three quarters
       const at = (x: number) => (isLong ? x : 120_000 - x);
@@ -10484,7 +10547,7 @@ describe("Luke's review (TEAL-485)", () => {
       /** `a` is reached after `b` as price walks toward the stops. */
       const after = (a: number, b: number) => (isLong ? a < b : a > b);
       const exitAt = (price: number) => price * (isLong ? 1 - BUFFER : 1 + BUFFER);
-      const heldSize = (5 + pick(60)) * 0.001;
+      let heldSize = (5 + pick(60)) * 0.001;
       type Stop = { id: string; price: number; size: number | 'whole'; limit?: number };
       const full: Stop = { id: 'full', price: at(59_000 + pick(900)), size: 'whole' };
       // its limit in long space: below the trigger is the right side, above it the wrong one
@@ -10539,10 +10602,35 @@ describe("Luke's review (TEAL-485)", () => {
       }
       if (entries.some((e) => e.bracket === 'unread')) stats.unread++;
       if (entries.some((e) => e.bracket === 'none')) stats.knownNone++;
+      // TEAL-491, from a stream of its own: the round-3b counterexample (#4183) shifted along the price, its first edit
+      // moving the full stop to 59,800. The full stop then closes the trade, the bracketed buy fills and its stop
+      // replaces both whole stops, the sized stop closes it and the bracket goes with the position, and the stopless buy
+      // fills with nothing to close it: refused `beyondLastStop`, and cancelling the stopless buy lets it through
+      const family = seededRandom((run + SEED) ^ 0x04910491);
+      const teal491 = family() < 0.05;
+      const shift = Math.floor(family() * 400) - 300;
+      if (teal491) {
+        MAX = 100;
+        heldSize = 0.02;
+        full.price = at(59_100 + shift);
+        delete full.limit;
+        stops.length = 0;
+        stops.push(
+          full,
+          { id: 'far', price: at(58_300 + shift), size: 'whole' },
+          { id: 'sized', price: at(59_200 + shift), size: 0.02 },
+        );
+        entries.length = 0;
+        entries.push(
+          { id: 'bracketed', price: at(59_300 + shift), size: 0.02, bracket: at(58_400 + shift) },
+          { id: 'stopless', price: at(59_050 + shift), size: 0.01, bracket: 'none' },
+        );
+        stats.family491++;
+      }
       // round 5, from a stream of its own so the other books stay as they were: no whole stop, only sized stops and
       // stop-limits with far limits, which may never flatten the trade while an entry's bracket closes the rest
       const sizedBook = seededRandom((run + SEED) ^ 0x2545f491);
-      const sizedOnly = sizedBook() < 0.2;
+      const sizedOnly = !teal491 && sizedBook() < 0.2;
       if (sizedOnly) {
         stats.sizedOnly++;
         const sizedPart = () => Math.max(1, Math.round(heldSize * 1_000 * (0.3 + 0.8 * sizedBook()))) * 0.001;
@@ -10564,7 +10652,7 @@ describe("Luke's review (TEAL-485)", () => {
       // round 6, from a stream of its own so the other books stay as they were: no position on the side, its whole and
       // sized stops resting (review A B1)
       const flatBook = seededRandom((run + SEED) ^ 0x68e31da4);
-      const flatSide = !sizedOnly && flatBook() < 0.15;
+      const flatSide = !teal491 && !sizedOnly && flatBook() < 0.15;
       const held = flatSide ? 0 : heldSize;
       if (flatSide) {
         stats.flatSide++;
@@ -10580,13 +10668,14 @@ describe("Luke's review (TEAL-485)", () => {
       }
       // round 6, from a stream of its own: a market rider in flight with no stop of its own, which may never fill (review B)
       const riderBook = seededRandom((run + SEED) ^ 0x3c6ef372);
-      const rider = !sizedOnly && !flatSide && riderBook() < 0.15 ? (1 + Math.floor(riderBook() * 30)) * 0.001 : 0;
+      const rider =
+        !teal491 && !sizedOnly && !flatSide && riderBook() < 0.15 ? (1 + Math.floor(riderBook() * 30)) * 0.001 : 0;
       const riderFill = isLong ? 60_000 * (1 + BUFFER) : 60_000 * (1 - BUFFER);
       if (rider > 0) stats.riders++;
       // TEAL-504, from a stream of its own: reservations at more than one set of terms
       const termsBook = seededRandom((run + SEED) ^ 0x1b873593);
       const reserved: Reservation504[] = [];
-      if (termsBook() < 0.25) {
+      if (!teal491 && termsBook() < 0.25) {
         for (let i = termsBook() < 0.2 ? 2 : 1; i > 0; i--) {
           const own =
             termsBook() < 0.25
@@ -10770,7 +10859,8 @@ describe("Luke's review (TEAL-485)", () => {
       const pastBook = seededRandom((run + SEED) ^ 0x7f4a7c15);
       for (let step = 0; step < 6; step++) {
         const movable = stops.filter((s) => s.id !== 'wrong');
-        const target = movable[pick(movable.length)];
+        const picked = movable[pick(movable.length)];
+        const target = teal491 && step === 0 ? full : picked;
         const frac = ls(target.price) % 1;
         const roll = random();
         let toPrice = target.price;
@@ -10797,12 +10887,17 @@ describe("Luke's review (TEAL-485)", () => {
           toPrice = at(60_000 + Math.floor(pastBook() * 150) + frac);
           stats.movedPastMarket++;
         }
+        if (teal491 && step === 0) {
+          toPrice = at(59_800 + shift);
+          toSize = 'whole';
+        }
         if (toPrice === target.price && toSize === target.size) continue;
         const closer = after(target.price, toPrice);
         const farther = after(toPrice, target.price);
         const larger = toSize === 'whole' ? target.size !== 'whole' : target.size !== 'whole' && toSize > target.size;
         const lowers = (closer && toSize === target.size) || (larger && !farther);
-        const mode = random() < 0.5 ? ('snap' as const) : ('refuse' as const);
+        const mode =
+          teal491 && step === 0 ? ('refuse' as const) : random() < 0.5 ? ('snap' as const) : ('refuse' as const);
         const edit = {
           orderId: target.id,
           fromPrice: target.price,
@@ -10834,6 +10929,9 @@ describe("Luke's review (TEAL-485)", () => {
         if (pastMarket()) stats.pastMarketEdits++;
         const worldsBefore = worlds(bracketed);
         const decision = decideStopEdit(book(), side, edit, mode);
+        if (teal491 && step === 0 && (decision.kind !== 'refuse' || decision.reason !== 'beyondLastStop')) {
+          throw fail(`the round-3b counterexample ${JSON.stringify(edit)} was ${JSON.stringify(decision)}`);
+        }
         const unmodelled = pastMarket() || readEnforcedRiskBudget(book(), side) === null;
         if (strictlyCloser) {
           stats.strictlyCloser++;
@@ -11012,6 +11110,7 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.fartherCancel).toBeGreaterThan(RUNS / 100);
     expect(stats.fartherNamed).toBeGreaterThan(RUNS / 100);
     expect(stats.reserved).toBeGreaterThan(RUNS / 5);
+    expect(stats.family491).toBeGreaterThan(RUNS / 50);
     expect(stats.reservedAdmitted).toBeGreaterThan(RUNS / 10);
     // TEAL-495: measured 365, 381, 305, 22, 698, 852 and 322 per 2,000 runs (seed 2,100,001)
     expect(stats.movedPastMarket).toBeGreaterThan(RUNS / 10);
@@ -11032,10 +11131,13 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.closerCrossingPastMarketRefused).toBeGreaterThan(RUNS / 200);
     // the advice property below reaches the stop past the market too
     expect(Object.keys(stats.advice)).toEqual(expect.arrayContaining(['cancel', 'cancelLate', 'nearest']));
-    // Round 5 holds every edit to the venue floor, not the committed loss before: 6,624 and 6,621 per 40,000 runs on
-    // the original books (seeds 2,100,001 and 22,100,001; round 4: 391 and 351), accepted, most of them the whole-
-    // position walk's over-read after the edit (TEAL-491). The ceiling catches a regression past that
-    expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 4);
+    // Round 5 holds every edit to the venue floor, not the committed loss before; the whole-position walk's over-read
+    // after the edit then refused 4,376 and 4,154 per 40,000 runs on the original books (seeds 2,100,001 and
+    // 22,100,001), and 3,456 and 3,445 on the sized-only ones. TEAL-491's listed venue worlds bring them to 80 and
+    // 54, and 1,400 and 1,415 (those beside reservations at other terms, which it does not list). The ceilings catch a
+    // regression past that
+    expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 100);
+    expect(stats.overRefusedSized).toBeLessThanOrEqual(RUNS / 20);
   }, 900_000);
 
   it('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', () => {
@@ -11077,6 +11179,11 @@ describe("Luke's review (TEAL-485)", () => {
       riderAdmitted: 0,
       reserved: 0,
       reservedAdmitted: 0,
+      teal491: 0,
+      admitted491: 0,
+      overRefused: 0,
+      overRefused491: 0,
+      overCapped: 0,
     };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
@@ -11146,6 +11253,29 @@ describe("Luke's review (TEAL-485)", () => {
       }
       // flat, no stop is left working on the side
       if (flat) stops.length = 0;
+      // TEAL-491, from a stream of its own: review A's opening counterexample (round 2 of #4183) and its kin. A full stop
+      // flattens the trade, a bracketed buy fills and its stop replaces the far one, a sized stop (for 2, or for 1 as in
+      // the variant review A found the stricter walk missing) flattens it again and the bracket goes with the position,
+      // then a stopless buy fills with nothing to close it
+      const family = seededRandom((run + SEED) ^ 0x04910491);
+      const teal491 = !flat && !restingFlat && family() < 0.15;
+      if (teal491) {
+        const full = 94 + Math.floor(family() * 4);
+        const bracketed = full - 1 - Math.floor(family() * 2);
+        const sizedAt = bracketed - 1;
+        stops.length = 0;
+        stops.push(
+          { id: 'F', price: at(full), size: 'whole' },
+          { id: 'G', price: at(60 + Math.floor(family() * 10)), size: 'whole' },
+          { id: 'S', price: at(sizedAt), size: family() < 0.7 ? 2 : 1 },
+        );
+        entries.length = 0;
+        entries.push(
+          { id: 'B', price: at(bracketed), size: 1, bracket: at(75 + Math.floor(family() * 8)) },
+          { id: 'C', price: at(sizedAt - 1 - Math.floor(family() * 3)), size: 1, bracket: 'none' },
+        );
+        stats.teal491++;
+      }
       const attached =
         random() < 0.3 || (flat && shape() < 0.8) || (restingFlat && flatStops() < 0.7) ? at(60 + pick(39)) : undefined;
       const size = [0.1, 0.25, 0.5, 1][pick(4)];
@@ -11235,20 +11365,6 @@ describe("Luke's review (TEAL-485)", () => {
       const decision = decide(book, candidate);
       if (flat) stats.flat++;
       if (restingFlat) stats.restingFlat++;
-      if (decision.kind === 'refuse') {
-        if (decision.reason === 'beyondLastStop') stats.refusedBeyond++;
-        if (decision.reason === 'beyondLastStop' && flat) stats.flatRefusedBeyond++;
-        if (decision.reason === 'beyondLastStop' && restingFlat) stats.restingFlatRefusedBeyond++;
-        if (decision.reason === 'exceedsMaxLoss' || decision.reason === 'overRisked') stats.refusedLoss++;
-        continue;
-      }
-      const admitted = decision.kind === 'cap' ? decision.availableSize : size;
-      if (decision.kind === 'cap') stats.capped++;
-      stats.admitted++;
-      if (flat) stats.flatAdmitted++;
-      if (restingFlat) stats.restingFlatAdmitted++;
-      if (rider > 0) stats.riderAdmitted++;
-      if (reserved.length > 0) stats.reservedAdmitted++;
       const wrongSide = (s: Stop) => s.limit !== undefined && after(s.price, s.limit);
       const exitOf = (s: Stop) =>
         s.limit !== undefined && after(s.limit, exitAt(s.price)) ? s.limit : exitAt(s.price);
@@ -11260,54 +11376,81 @@ describe("Luke's review (TEAL-485)", () => {
           ? [undefined, ...(after(recordAt, e.price) ? [recordAt, (e.price + recordAt) / 2] : [])]
           : [typeof e.bracket === 'number' ? e.bracket : undefined],
       );
-      let truth = 0;
-      const termsWorlds = reservationCombos(reserved);
-      for (let mask = 0; mask < 1 << entries.length; mask++) {
-        let choices: (number | undefined)[][] = [[]];
-        entries.forEach((_, i) => {
-          choices = choices.flatMap((chosen) =>
-            mask & (1 << i) ? brackets[i].map((bracket) => [...chosen, bracket]) : [[...chosen, undefined]],
-          );
-        });
-        for (const chosen of choices) {
-          const kept = entries.flatMap((e, i) =>
-            mask & (1 << i) ? [{ id: e.id, price: e.price, size: e.size, bracket: chosen[i] }] : [],
-          );
-          for (const terms of termsWorlds) {
-            for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-              for (const [dropOnFlat, riderLots] of [false, 'brackets' as const].flatMap((drop) =>
-                (rider > 0 ? [[], [{ size: rider, price: fill, id: 'rider' }]] : [[]]).map(
-                  (lots) => [drop, lots] as const,
-                ),
-              )) {
-                const world = walkVenue({
-                  isLong,
-                  fee: FEE,
-                  buffer: BUFFER,
-                  held: [
-                    { size: heldSize, price: 100, id: 'held' },
-                    ...riderLots,
-                    ...terms.lots,
-                    { size: admitted, price: fill, id: 'opening' },
-                  ],
-                  closed:
-                    FEE * (admitted + (riderLots.length > 0 ? rider : 0)) * fill +
-                    terms.lots.reduce((total, lot) => total + FEE * lot.size * lot.price, 0),
-                  stops: live,
-                  brackets: [
-                    ...terms.brackets,
-                    ...(attached !== undefined && admitted > 0 ? [{ price: attached, size: admitted }] : []),
-                  ],
-                  entries: [...kept, ...terms.entries],
-                  mode,
-                  dropOnFlat,
-                });
-                truth = Math.max(truth, world.loss);
+      const truthAt = (admitted: number) => {
+        let truth = 0;
+        const termsWorlds = reservationCombos(reserved);
+        for (let mask = 0; mask < 1 << entries.length; mask++) {
+          let choices: (number | undefined)[][] = [[]];
+          entries.forEach((_, i) => {
+            choices = choices.flatMap((chosen) =>
+              mask & (1 << i) ? brackets[i].map((bracket) => [...chosen, bracket]) : [[...chosen, undefined]],
+            );
+          });
+          for (const chosen of choices) {
+            const kept = entries.flatMap((e, i) =>
+              mask & (1 << i) ? [{ id: e.id, price: e.price, size: e.size, bracket: chosen[i] }] : [],
+            );
+            for (const terms of termsWorlds) {
+              for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
+                for (const [dropOnFlat, riderLots] of [false, 'brackets' as const].flatMap((drop) =>
+                  (rider > 0 ? [[], [{ size: rider, price: fill, id: 'rider' }]] : [[]]).map(
+                    (lots) => [drop, lots] as const,
+                  ),
+                )) {
+                  const world = walkVenue({
+                    isLong,
+                    fee: FEE,
+                    buffer: BUFFER,
+                    held: [
+                      { size: heldSize, price: 100, id: 'held' },
+                      ...riderLots,
+                      ...terms.lots,
+                      { size: admitted, price: fill, id: 'opening' },
+                    ],
+                    closed:
+                      FEE * (admitted + (riderLots.length > 0 ? rider : 0)) * fill +
+                      terms.lots.reduce((total, lot) => total + FEE * lot.size * lot.price, 0),
+                    stops: live,
+                    brackets: [
+                      ...terms.brackets,
+                      ...(attached !== undefined && admitted > 0 ? [{ price: attached, size: admitted }] : []),
+                    ],
+                    entries: [...kept, ...terms.entries],
+                    mode,
+                    dropOnFlat,
+                  });
+                  truth = Math.max(truth, world.loss);
+                }
               }
             }
           }
         }
+        return truth;
+      };
+      if (decision.kind === 'refuse') {
+        if (decision.reason === 'beyondLastStop') stats.refusedBeyond++;
+        if (decision.reason === 'beyondLastStop' && flat) stats.flatRefusedBeyond++;
+        if (decision.reason === 'beyondLastStop' && restingFlat) stats.restingFlatRefusedBeyond++;
+        if (decision.reason === 'exceedsMaxLoss' || decision.reason === 'overRisked') stats.refusedLoss++;
+        // TEAL-491: a refusal of what every venue world holds within the max loss is an over-refusal, counted
+        if (truthAt(size) <= MAX + 1e-6 * (1 + entries.length)) {
+          stats.overRefused++;
+          if (teal491) stats.overRefused491++;
+        }
+        continue;
       }
+      const admitted = decision.kind === 'cap' ? decision.availableSize : size;
+      if (decision.kind === 'cap') {
+        stats.capped++;
+        if (truthAt(size) <= MAX + 1e-6 * (1 + entries.length)) stats.overCapped++;
+      }
+      stats.admitted++;
+      if (flat) stats.flatAdmitted++;
+      if (restingFlat) stats.restingFlatAdmitted++;
+      if (rider > 0) stats.riderAdmitted++;
+      if (reserved.length > 0) stats.reservedAdmitted++;
+      const truth = truthAt(admitted);
+      if (teal491) stats.admitted491++;
       if (truth > MAX + 1e-6 * (1 + entries.length)) {
         throw new Error(
           `run ${run}: admitted ${admitted} (${decision.kind}) risks ${truth} past ${MAX}: ${JSON.stringify({ isLong, heldSize, stops, entries, reserved, rider, attached, size, farthest })}`,
@@ -11333,6 +11476,13 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.riderAdmitted).toBeGreaterThan(RUNS / 100);
     expect(stats.reserved).toBeGreaterThan(RUNS / 5);
     expect(stats.reservedAdmitted).toBeGreaterThan(RUNS / 50);
+    // TEAL-491: review A's counterexample and its kin are generated and never admitted past the max loss (above)
+    expect(stats.teal491).toBeGreaterThan(RUNS / 20);
+    expect(stats.admitted491).toBe(0);
+    // refusals and caps of what every venue world holds within the max loss: 2,131 and 2,127 refused, 595 and 577
+    // capped, per 40,000 runs before TEAL-491 (seeds 4,850,001 and 48,500,001); 1,507 and 1,512, 224 and 217 since
+    expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 20);
+    expect(stats.overCapped).toBeLessThanOrEqual(RUNS / 100);
   }, 900_000);
 
   it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', () => {

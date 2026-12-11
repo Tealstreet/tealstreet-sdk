@@ -295,8 +295,8 @@ before editing:
   0.02 @ 60,000, whole stops at 59,100 and 58,300, a sized stop for 0.02 at
   59,200, a buy for 0.02 at 59,300 stopped at 58,400 and a stopless buy for
   0.01 at 59,050; 59,100 → 59,800 left the venue unbounded and passed). Such
-  edits now refuse, failing closed; the over-refusals this adds (about 1 run
-  in 170 of the stop-edit property) are accepted and tracked in TEAL-491. One found
+  edits refuse in the strict walk, failing closed; where the venue's worlds
+  can be listed, TEAL-491 admits those no world is worse for (below). One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
   that stranded such an entry for real). Otherwise `'snap'` moves the stop to
@@ -453,7 +453,8 @@ entries } }` names every entry the trader can cancel (working rows and
   whole-position bracket replaces is venue-specific and unmeasured, so every
   lot is priced at the farthest stop of any size (Q6's sized ladder now
   refuses an add with its own nearer stop when the held position at the last
-  sized stop is over the max loss). An entry with no bracket of its own
+  sized stop is over the max loss, unless the venue's listed worlds fit it,
+  TEAL-491 below). An entry with no bracket of its own
   (riding, unknown, or one an amend may have removed) that fills only after
   another entry's nearest possible bracket may have flattened the trade has
   nothing to close it: `beyondLastStop`, also when the candidate's bracket is
@@ -575,6 +576,58 @@ entries } }` names every entry the trader can cancel (working rows and
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
+- **The venue's listed worlds may clear what the strict walk refuses**
+  (TEAL-491). The strict walk is an upper bound: the whole-position view
+  prices every lot at the farthest stop or bracket and lets sized stops
+  flatten the trade wherever a bracket may have replaced the full stops, and
+  the per-order walk walks no entry's own bracket before the trade first goes
+  flat. Where a book is simple enough, `exactVenueWorlds` lists every world
+  the venue may play instead: every set of entries the trader keeps (a send
+  in flight may never fill), each bracket scope (closing its own size, or
+  replacing the whole stops, earlier brackets and any set of the sized stops)
+  and, once brackets are in play, what a flat drops (nothing, its brackets,
+  or every stop), each walked in every order at each tied price, a fired stop
+  gone. Such a book: venue stops (one past the market fires first, at the
+  market, and only where nothing fills at once), resting limit entries on the
+  loss side and market sends in flight, each entry's bracket known or known
+  to be none and strictly beyond its fill; no reservation at other terms, no
+  unanswered amend, unheard fill, unread bracket, trigger or chase entry. At
+  most 4 cancellable entries, 3 sized stops and 60,000 walk steps per decision
+  (`MAX_EXACT_*`); past any of them the strict walk decides alone. Decisions
+  only, never readings: `readEnforcedRiskBudget` and the venue floor stay the
+  strict walk's. A stop edit the strict walk refuses (`beyondLastStop`,
+  `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
+  world, the trade after it is bounded and loses no more than the larger of
+  the max loss and that world's loss before; a stop moved closer at its size
+  (or larger and not farther) may also leave a world unbounded that already
+  was, leaving no lot more open and its stops realizing no more than the
+  larger of the max loss and what they realized before. A stop resized
+  between sized and whole pairs with both of that world's scopes before, held
+  to the less. A farther edit it cannot admit as asked snaps to, or names as
+  `maxLossPrice`, the farthest tick past the strict walk's max-loss price
+  that the listing admits (a bisection, the tick it returns walked).
+  `maxLossStopPrice` stays the strict walk's. An opening that fills at once and the strict walk refuses
+  (`beyondLastStop`, `overRisked`, `exceedsMaxLoss`, `notFullyStopped`,
+  `needsAttachedStop`) or caps fits where every world with it held from the
+  start (its attached stop its bracket) is bounded within the max loss;
+  otherwise it caps by bisection, each size it admits walked (the worst need
+  not grow with size, so the cap may stop short of the most that fits).
+  Soundness: the listed worlds include every world the gate's premises name
+  (and every world of the properties' oracle, `walkVenue`), so a
+  world-by-world bound holds in whichever world is real; nothing is inferred
+  between sizes or prices. Both counterexamples stay refused: review A's opening
+  (long 1 @ 100, full stops at 95 and 70, a buy at 93 stopped at 80, a sized
+  stop for 2 at 92, a stopless buy at 90) and round 3b's stop edit (above);
+  the opening and stop-edit properties generate both families. Measured on
+  the same seeds (40,000 runs each), the stop-edit property's over-refusals
+  of edits that raise no venue world fell from 4,376 and 4,154 to 80 and 54
+  (sized-only books 3,456 and 3,445 to 1,400 and 1,415, those left beside
+  reservations at other terms, which the listing skips), the simple books'
+  from 5 and 12 to 0, and the opening property's from 2,131 and 2,127 refused
+  and 595 and 577 capped to 1,507 and 1,512, and 224 and 217. Known
+  consequence: after an edit or opening admitted this way the strict budget
+  may still read the trade over the max loss, or unbounded, so a later
+  opening or farther edit the listing cannot clear refuses.
 - **Open, an entry whose stop is unknown prices at the record too** (round
   15, lead decision closing round 14's open question, fail-closed). Unknown
   means its row shows no `stopLoss`, no reservation holds a bracket for it
