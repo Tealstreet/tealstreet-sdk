@@ -45,13 +45,24 @@ const lossOf = (book: EnforcedRiskBook, side: PositionSide) => {
 };
 const overRisked = (book: EnforcedRiskBook, side: PositionSide) => lossOf(book, side) > budget(book, side).maxLoss;
 
-/** Rule A: within the max loss before, past it at the dragged price; the drag snaps to the farthest passing tick. */
-const expectSnapsToMaxLoss = (book: EnforcedRiskBook, side: PositionSide, orderId: string, toPrice: number) => {
+/** Rule A's book: within the max loss before (the venue floor too), past it at the dragged price. */
+const expectRuleABook = (book: EnforcedRiskBook, side: PositionSide, orderId: string, toPrice: number) => {
   expect(overRisked(book, side)).toBe(false);
   // the venue floor too, unless surely unbounded: the slices alone miss lots that entries' own brackets close
   const floor = readEnforcedRiskVenueFloor(book, side);
   if (floor !== Infinity) expect(floor).toBeLessThanOrEqual(budget(book, side).maxLoss);
   expect(overRisked(moved(book, orderId, toPrice), side)).toBe(true);
+};
+
+/** Rule A: within the max loss before, past it at the dragged price; the drag snaps to the farthest passing tick. */
+const expectSnapsToMaxLoss = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  orderId: string,
+  toPrice: number,
+  checkBook = true,
+) => {
+  if (checkBook) expectRuleABook(book, side, orderId, toPrice);
   const decision = drag(book, side, orderId, toPrice, 'snap');
   expect(decision).toEqual({ kind: 'snap', price: maxLossStopPrice(book, side, orderId) });
   if (decision.kind !== 'snap') return;
@@ -74,12 +85,23 @@ const expectSnapsToMaxLoss = (book: EnforcedRiskBook, side: PositionSide, orderI
   });
 };
 
-/** Rule B: over-risked before and still over after, a closer drag that adds no loss is admitted unchanged. */
-const expectCloserAdmitted = (book: EnforcedRiskBook, side: PositionSide, orderId: string, toPrice: number) => {
+/** Rule B's book: over-risked before and still over after, adding no loss. */
+const expectRuleBBook = (book: EnforcedRiskBook, side: PositionSide, orderId: string, toPrice: number) => {
   const after = moved(book, orderId, toPrice);
   expect(overRisked(book, side)).toBe(true);
   expect(overRisked(after, side)).toBe(true);
   expect(lossOf(after, side)).toBeLessThanOrEqual(lossOf(book, side));
+};
+
+/** Rule B: over-risked before and still over after, a closer drag that adds no loss is admitted unchanged. */
+const expectCloserAdmitted = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  orderId: string,
+  toPrice: number,
+  checkBook = true,
+) => {
+  if (checkBook) expectRuleBBook(book, side, orderId, toPrice);
   expect(drag(book, side, orderId, toPrice, 'snap')).toEqual({ kind: 'allow' });
   expect(drag(book, side, orderId, toPrice, 'refuse')).toEqual({ kind: 'allow' });
 };
@@ -151,10 +173,14 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectSnapsToMaxLoss(book([sized(59_500, 0.05, 'partial')]), side, 'partial', at(57_000));
       });
 
-      // known gap, see GAP_A
+      // known gap, see GAP_A. The book is checked on its own so a broken fixture can't pass as the gap.
+      const ladderBesideScaled = () =>
+        book([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
+      it('a sized ladder beside scaled entries: the book is within the max loss before and over after', () => {
+        expectRuleABook(ladderBesideScaled(), side, 'far', at(57_000));
+      });
       it.fails('a sized ladder beside scaled entries', () => {
-        const ladder = book([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
-        expectSnapsToMaxLoss(ladder, side, 'far', at(57_000));
+        expectSnapsToMaxLoss(ladderBesideScaled(), side, 'far', at(57_000), false);
       });
 
       it('hedge mode with both legs open: only the dragged leg is priced', () => {
@@ -163,10 +189,13 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expect(budget(hedge, other).overBy).toBe(0);
       });
 
-      // known gap, see GAP_A
+      // known gap, see GAP_A. The book is checked on its own so a broken fixture can't pass as the gap.
+      const hedgeLadder = () => hedgeBook([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
+      it('hedge mode with a sized ladder and entries: the book is within the max loss before and over after', () => {
+        expectRuleABook(hedgeLadder(), side, 'far', at(57_000));
+      });
       it.fails('hedge mode with a sized ladder and entries', () => {
-        const hedge = hedgeBook([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
-        expectSnapsToMaxLoss(hedge, side, 'far', at(57_000));
+        expectSnapsToMaxLoss(hedgeLadder(), side, 'far', at(57_000), false);
       });
     });
 
@@ -179,9 +208,13 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectCloserAdmitted(book([whole(58_500), entry(59_800, 0.02, 59_000, 'entry')]), side, 'stop', at(59_000));
       });
 
-      // known gap, see GAP_B
+      // known gap, see GAP_B. The book is checked on its own so a broken fixture can't pass as the gap.
+      const closerPastBracketed = () => book([whole(58_500), entry(58_800, 0.02, 58_000, 'entry')]);
+      it('a whole stop moved closer past a resting entry that carries its own stop: the book is over before and after', () => {
+        expectRuleBBook(closerPastBracketed(), side, 'stop', at(59_000));
+      });
       it.fails('a whole stop moved closer past a resting entry that carries its own stop', () => {
-        expectCloserAdmitted(book([whole(58_500), entry(58_800, 0.02, 58_000, 'entry')]), side, 'stop', at(59_000));
+        expectCloserAdmitted(closerPastBracketed(), side, 'stop', at(59_000), false);
       });
 
       it('a whole stop beside scaled entries', () => {
