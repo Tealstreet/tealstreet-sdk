@@ -160,8 +160,33 @@ before editing:
   position, or after it with the stop gone: a new order is sent after it.
   The walk prices only the first, so beside any of them the model is unknown
   (`pastMarket`): the budget reads null, openings refuse `pastMarket`, and stop
-  edits follow the data-gap rules. Every other edit beside such a stop, or
-  moving it back, is modelled as usual against that trade.
+  edits follow the data-gap rules, rule B included (below). Every other edit
+  beside such a stop, or moving it back, is modelled as usual against that
+  trade.
+- **Rule B: a stop moved closer is admitted where the model cannot judge it**
+  (Sam's rule, decided on #4216). Where the decision would refuse with a data
+  gap (`unknownSize`, `noPrice`, `invalidFeeOrBuffer`, `unknownBracket`) or
+  `pastMarket`, `decideStopEdit` admits as-is (`{ kind: 'allow' }`, never a
+  snap) a stop moved closer that is strictly risk-reducing: a working
+  reduce-only (or whole) stop, toward the market on its loss side, at the same
+  size, exiting at the market there (no limit, or a limit within the buffer of
+  its new trigger and on its loss side; a stop-limit needs a readable market),
+  across no price where an entry or reservation may fill (`isStopCloser`: each
+  entry's own terms, trigger, older terms and worst fill, as one range per
+  entry; an unreadable one proves nothing). In every venue world it fires
+  first, at an exit no worse than any stop it now fires before, and nothing
+  fills in between. One that crosses such a price may strand that entry past
+  the last stop (review A of #4216, seed 2,100,001 run 2,516, long: a whole
+  stop at 60,059 past the market, `far` moved 57,465 → 57,599 across a
+  reservation resting at 57,548.5 takes the venue from 6.87 to unbounded), so
+  it keeps the gap's refusal. A smaller stop, or a stop-limit whose kept limit
+  is worse than a market exit at the new trigger, is not closer. A known
+  model's closer refusals (`beyondLastStop`, `exceedsMaxLoss`, TEAL-485) are
+  unchanged (TEAL-512). Cancels never reach the gate, so they are always
+  admitted; reduce-only closes pass as `reducing`. Openings beside a stop past
+  the market still refuse `pastMarket`. The stop-edit property fails any such
+  closer edit refused beside a stop past the market, with no budget, or with a
+  gap reason, and holds every admitted edit to the venue.
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
   takes `{ orderId, fromPrice, toPrice }`; `fromPrice` comes from the host's
   record of the stop, never a book row that may already hold the edit, and the
@@ -283,22 +308,27 @@ before editing:
   that price as `maxLossPrice`; `beyondLastStop` carries it in the message
   only, with `maxLossPrice` null (CodeRabbit r4869130265). A property follows
   every refusal's advice and checks the gate admits each action. While the trade cannot
-  be modelled it refuses with the data gap; that and a stop the walk cannot
+  be modelled it refuses with the data gap (rule B above aside); that and a stop the walk cannot
   price name the way out: cancel the side's entries or move the stop past
   the market. The farther and smaller refusals, `overRisked` included, drop
   their "moving it closer still works" hint while entries rest. A stop moved
   past the market at its size or larger still passes, whatever the model
   reads (`closeByStop`): it fires at once and closes the trade, or its size of
-  it, as a close does (R3). **A close by stop with entries resting passes too,
+  it, as a close does (R3). A stop-limit whose limit is beyond the market is
+  no close (review B of #4216): fired, it rests there unfilled and closes
+  nothing, as it did before the edit, so the model judges it (`stopNotFound`
+  with entries resting). **A close by stop with entries resting passes too,
   with a warning** (TEAL-495, decided): `{ kind: 'allow', warning: { message,
 entries } }` names every entry the trader can cancel (working rows and
-  reserved entries, never a heard fill or a market send in flight), since any
+  reserved entries, never a heard fill, a market send in flight or a row whose
+  cancel is already in flight), since any
   may fill once the trade has closed, with that stop gone; the host shows the
   message with the edit. It is never refused: a market close and a cancel of
   the stop, neither ever refused, leave the same book, so a refusal would
   block only the close. The stop-edit property checks that only those entries
   can raise the venue: where a close by stop does, the same edit with every
-  entry and reservation cancelled in both books raises nothing. Farther must also cover every
+  entry and reservation cancelled in both books raises nothing (what may have
+  filled unheard stays: a cancel cannot undo it). Farther must also cover every
   entry, and a max-loss snap that would strand one is no answer. Fully
   stopped before, a farther (or larger and farther) edit that leaves part of
   the trade unstopped refuses, rather than being priced by its stopped part
