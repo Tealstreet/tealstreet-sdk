@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-10 — Derive hosted statement signing
+
+Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
+device-side statement signer (TEAL-229), merged onto master's caps after the history and beta
+admission merge. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2160487 B (web and Node identical); rule 17 gives ceil((2160487 + 10 KiB) / 1 KiB) KiB = 2170880
+B, 16384 B over master's cap. The combined engine was not built locally; its cap rises by the
+same 16384 B to 19687424 B. The combined artifact carries no seal, and the `WASM caps` workflow
+only raises caps, so a higher CI measurement raises a cap; a lower one leaves it.
+
 ## 2026-12-10 — Derive history and beta admission
 
 Derive gains fills, order history and income reads, settled-only funding, refusal of
