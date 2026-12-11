@@ -7,7 +7,9 @@ missing or explicitly excluded rows refuse. See `sdk-rs/venues/hyperliquid/READM
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its
-captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+captured validation refusals leave the order unchanged. HL rests every modified order as ALO
+even when sent GTC, so a crossed book loses it as post-only; a documented place refusal
+after the cancel is a known partial, unfenced (F23). A GTC price that may execute keeps
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 

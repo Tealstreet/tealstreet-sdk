@@ -1424,7 +1424,8 @@ impl Hyperliquid {
                 let mut record = placement_records(cx, &opts.symbol, &wires)
                     .pop()
                     .ok_or("Hyperliquid amendment has no order")?;
-                // HL rests the modified order as ALO (live, TEAL-29).
+                // HL rests the modified order as ALO even when we send GTC (live, TEAL-29: fixture
+                // `hyperliquid-batch-modify.json` case `accepted_new_oid_original_cancelled`).
                 record.order.time_in_force = Some(TimeInForce::PostOnly);
                 let order = wires.pop().ok_or("Hyperliquid amendment has no order")?;
                 Ok((

@@ -22,7 +22,8 @@ legs and journal rows classify as `Place`, so HL's documented place refusals
 declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
 native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
 its journal holds the applied cancel and the `notSent` replacement, and nothing
-is fenced. A native modify's lost order reports Unknown instead.
+is fenced. A native modify's lost order reads the same way when HL's words after
+its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
@@ -191,8 +192,15 @@ show that HL cancels the original first, then places the new order:
   The result names the new oid.
 - **`Error placing new order during modify: …`**: HL cancelled the original before
   the new order failed, so nothing rests. This reports the same lost-order outcome
-  as a refused cancel-then-replace replacement: the outcome is Unknown, the order
-  is noted as cancelled with its replacement declined, and nothing is resent. The
+  as a refused cancel-then-replace replacement: the order is noted as cancelled with
+  its replacement declined, and nothing is resent. A documented place refusal after
+  it (margin, minimum value, post-only would match, …) is a known partial with no
+  top-level outcome and no fence; other words, or an admitted linked entry whose
+  children may have gone with it, stay Unknown. HL rests every modified order as ALO,
+  even one sent as GTC (`accepted_new_oid_original_cancelled`), so a book that
+  crossed the new price in flight refuses it as post-only. That loss reads "Your X
+  order was cancelled but not replaced: Hyperliquid treats amended orders as
+  post-only …", with no `POST_ONLY_REFUSED` suffix (TEALSTREET-NEXT-F23). The
   recorded cancel (a known effect) retires and suppresses the row, so a lagging read
   cannot restore it.
 - **Refused in validation** (`Price must be divisible by tick size.`, `Cannot modify
