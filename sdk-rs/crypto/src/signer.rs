@@ -135,6 +135,15 @@ impl Secret {
     pub fn empty() -> Self {
         Self::new(String::new())
     }
+    /// A Lighter ECDSA API key: 32 bytes as 64 hex digits, `0x` optional.
+    /// The standard Schnorr key is 40 bytes (80 hex digits).
+    #[cfg(all(feature = "schnorr", feature = "secp256k1"))]
+    fn is_lighter_ecdsa_key(&self) -> bool {
+        self.0.as_deref().is_some_and(|value| {
+            let digits = value.strip_prefix("0x").unwrap_or(value);
+            digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    }
     fn into_bytes(mut self) -> Vec<u8> {
         self.0
             .as_mut()
@@ -368,9 +377,16 @@ impl LocalSigner {
         }
         Ok(())
     }
+    /// Lighter's trusted policy declares the standard Schnorr key; a 64-hex
+    /// ECDSA key is declared `Secp256k1Digest` instead, which the venue reads
+    /// back through `can_sign` to choose how it signs.
     pub fn from_setup_with_lighter_principal(
         setup: LocalSetup,
-        policy: CredentialSetupPolicy,
+        #[cfg_attr(
+            not(all(feature = "schnorr", feature = "secp256k1")),
+            allow(unused_mut)
+        )]
+        mut policy: CredentialSetupPolicy,
         public_data_only: bool,
         principal: LighterPrincipal,
     ) -> Result<(Self, Identities, SetupFacts), SignError> {
@@ -381,6 +397,12 @@ impl LocalSigner {
                     != Some(Algorithm::SchnorrDigest)
             {
                 return Err(SignError::InvalidRequest);
+            }
+            #[cfg(feature = "secp256k1")]
+            if let (Some(primary), Some(rule)) = (setup.primary.as_ref(), policy.primary.as_mut())
+                && primary.secret.is_lighter_ecdsa_key()
+            {
+                rule.signing_algorithm = Some(Algorithm::Secp256k1Digest);
             }
             let (mut signer, mut identities, facts) =
                 Self::from_setup_with_facts(setup, policy, public_data_only)?;

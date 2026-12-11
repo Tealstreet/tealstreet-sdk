@@ -67,7 +67,7 @@ Important identifier distinction:
 For write operations (placing/cancelling orders), a `TransactionClient` from `@tealstreet/lighter-sdk` is initialized with:
 
 - **WASM cryptography**: Uses `@tealstreet/poseidon-crypto` (Poseidon hash), initialized via `initWasm()` / `getCryptoApi()` at startup
-- **Private key**: From `options.secret`
+- **Private key**: From `options.secret`. Its length picks the API key type: 80 hex is the standard Schnorr key, 64 hex an ECDSA (secp256k1) key, which `TransactionClient` signs per lighter-go's `ECDSAKeyManager` (`lighter-sdk/src/signer/ecdsa.ts`). Robinhood Chain accepts only the standard key.
 - **Account index**: Fetched from the `/api/v1/account` endpoint and stored as `BigInt`
 - **API key index**: Parsed from `options.apiKeyIndex` (converted to integer via `parseInt`)
 - **Signer domain chain ID**: resolved via `resolveLighterDeploymentProfile()` — `304` (livenet), `300` (testnet), or `466324` (Robinhood Chain Lighter)
