@@ -1044,6 +1044,18 @@ outward. Rules worth knowing:
   sized reduce-only stop. Binance and AsterDEX are refused by name: one whole
   stop per side that cannot be moved in place. Add a venue to `NO_GAPLESS_REPLACE` only
   with the reason it cannot move a stop without a gap.
+  `autoStopPlacesBeforeCancel` names the sized-stop venues whose amend is a
+  cancel then a new order (Bitrue): the host places the new stop first and
+  cancels the old one after, both reduce-only, falling back to the amend's gap
+  only where the venue refuses the second stop.
+- **An opening order no stop fits is sized down, not refused**
+  (`autoStopOpening`, the 2026-12-11 "every entry point caps" rule). Where
+  `autoStopPrice` answers `noFit` for the whole order, a whole-lot bisection
+  asks `autoStopPrice` itself for the largest size that fits, every leg scaled
+  by one factor; the host sends that size with the price as its stop and says
+  it was sized down. `liquidation` and `unknown` are never sized down: the
+  first does not depend on size, the second cannot be priced. The search is
+  bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle

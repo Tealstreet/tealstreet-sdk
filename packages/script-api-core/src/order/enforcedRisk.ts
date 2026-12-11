@@ -2885,6 +2885,79 @@ export const autoStopPrice = (
   return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
 };
 
+export type EnforcedRiskAutoStopOpening =
+  | (Extract<EnforcedRiskAutoStop, { kind: 'price' }> & {
+      /** The candidate's legs as they may be sent: scaled down by the same factor, each a whole number of lots. */
+      readonly legs: readonly EnforcedRiskLeg[];
+      /** The legs' total before and after sizing; equal when the whole order fits. */
+      readonly requestedSize: number;
+      readonly sentSize: number;
+    })
+  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>;
+
+/**
+ * The most `autoStopOpening` probes: whole-lot bisection over a size up to a billion lots takes 30, and each probe is
+ * one `autoStopPrice` search. Past it the largest size found so far is sent, which fits but may not be the largest.
+ */
+const MAX_AUTO_STOP_CAP_PROBES = 32;
+
+/**
+ * Auto stop loss's opening order (TEAL-517): the auto stop price with the candidate's legs included, and where no stop
+ * fits the whole order (`noFit`), the largest whole-lot size that does fit, every leg scaled by the same factor. This
+ * is the gate's "every entry point caps" rule (2026-12-11) for an auto stop side, where the stop moves with the size:
+ * the size-down is asked of `autoStopPrice` itself, never priced by the host. A fit is monotone in size (more size
+ * needs a closer stop), so the search is a bisection over lots. `liquidation` and `unknown` are not sized down: the
+ * first does not depend on the order's size, the second cannot be priced at any size.
+ */
+export const autoStopOpening = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  legs: readonly EnforcedRiskLeg[],
+  options: Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'> = {},
+): EnforcedRiskAutoStopOpening => {
+  const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
+  const at = (candidateLegs: readonly EnforcedRiskLeg[]) => autoStopPrice(book, side, { ...options, candidateLegs });
+  const whole = at(legs);
+  if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
+  if (whole.reason !== 'noFit') return whole;
+  const lotStep = book.lotStep;
+  if (!validPrice(lotStep) || !(requestedSize > 0)) return whole;
+  const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
+  // every leg keeps at least one lot (never more than it asked for): a leg rounding to zero would make a smaller
+  // try fail where a larger one fit, and the search needs a fit that only grows with size (review of #4219)
+  const scaled = (lots: number): readonly EnforcedRiskLeg[] => {
+    const factor = sizeOf(lots) / requestedSize;
+    return legs.map((leg) => ({
+      ...leg,
+      nativeSize: Math.min(
+        leg.nativeSize,
+        Math.max(lotStep, roundToNearestMultipleDown(leg.nativeSize * factor, lotStep)),
+      ),
+    }));
+  };
+  // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
+  // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
+  const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
+  let lo = 0;
+  let hi = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
+  let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
+  let bestLegs: readonly EnforcedRiskLeg[] = [];
+  // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
+  for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const tried = scaled(mid);
+    const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried) : undefined;
+    if (result?.kind === 'price') {
+      lo = mid;
+      best = result;
+      bestLegs = tried;
+    } else hi = mid - 1;
+  }
+  if (!best) return whole;
+  const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
+  return { ...best, legs: bestLegs, requestedSize, sentSize };
+};
+
 export type EnforcedRiskStopEditRefusal =
   | 'overRisked'
   | 'exceedsMaxLoss'
