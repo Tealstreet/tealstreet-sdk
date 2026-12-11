@@ -92,7 +92,10 @@ remain observable through the general account-construction warning.
 
 Settled native write errors retain their captured, closed host `command` name.
 Worker serialization and `classifiedError` preserve it; `exchangeErrorTags`
-emits only allowlisted `error_command` values. This is caller-operation evidence,
+emits only allowlisted `error_command` values. A failed engine READ (a 120 s
+`COMMAND_TIMEOUT` included) keeps its op as `readCommand` and the tag
+`error_read_command`, from a closed read list; `command` stays write-only, so
+`isTransportFailure` is unchanged (TEALSTREET-NEXT-F3T). This is caller-operation evidence,
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
 

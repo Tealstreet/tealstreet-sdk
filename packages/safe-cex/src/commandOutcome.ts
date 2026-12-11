@@ -21,6 +21,19 @@ import {
   writePlanElementsOf,
 } from '@tealstreet/safe-cex-wasm/host';
 
+// Engine reply commands that only read. A read's failure, a 120 s timeout included, names
+// which one through `readCommand` / `error_read_command` (TEALSTREET-NEXT-F3T); `command`
+// stays write-only. Closed like the write set: arbitrary text never becomes a tag.
+const READ_COMMANDS: ReadonlySet<string> = new Set([
+  'fetchAccount', 'fetchAccountGreeks', 'fetchAccountTier', 'fetchBalanceInfo', 'fetchCandles',
+  'fetchClosedPnl', 'fetchClosedPositions', 'fetchFills', 'fetchIncome', 'fetchLeverage', 'fetchMarkets',
+  'fetchMaxLeverage', 'fetchOptionChain', 'fetchOptionChains', 'fetchOrderBook', 'fetchOrderHistory',
+  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'findOrderByClientOrderId', 'readPositions',
+  'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
+]);
+const readCommandOf = (value: unknown): string | undefined =>
+  typeof value === 'string' && READ_COMMANDS.has(value) ? value : undefined;
+
 // Frozen errors must retain their identity and command outcome. Weak membership
 // carries only reporting state and cannot keep completed operations alive.
 const reportedErrors = new WeakSet<object>();
@@ -242,6 +255,8 @@ export type ClassifiedError = {
   outcome?: CommandOutcome;
   venueCode?: string;
   command?: string;
+  /** The read command that failed; `command` names writes only. */
+  readCommand?: string;
   bingxWriteShape?: BingxWriteShapeDetail;
   timeoutEvidence?: CommandTimeoutEvidence;
   amendTarget?: AmendTargetDetail;
@@ -262,6 +277,8 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
     result.causeCode = causeCode;
   const operation = writeCommandOf(command);
   if (operation) result.command = operation;
+  const read = readCommandOf(command) ?? readCommandOf((value as { readCommand?: unknown }).readCommand);
+  if (read) result.readCommand = read;
   if (typeof kind === 'string' && KINDS.includes(kind)) result.kind = kind as ExchangeErrorKind;
   if (typeof outcome === 'string' && OUTCOMES.includes(outcome)) result.outcome = outcome as CommandOutcome;
   if (typeof venueCode === 'string' && venueCode) result.venueCode = venueCode;
@@ -355,6 +372,10 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
   const tags: Record<string, string> = {};
   const operation = writeCommandOf((value as { command?: unknown }).command);
   if (operation) tags.error_command = operation;
+  const read =
+    readCommandOf((value as { command?: unknown }).command) ??
+    readCommandOf((value as { readCommand?: unknown }).readCommand);
+  if (read) tags.error_read_command = read;
   if (typeof kind === 'string' && KINDS.includes(kind)) {
     tags.error_kind = kind;
     tags.error_category = CATEGORIES[kind as ExchangeErrorKind];
