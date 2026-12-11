@@ -2406,6 +2406,7 @@ impl CommandWrites {
         }
         let elements = fallback.elements.take();
         let fallback_cause = fallback.cause_code;
+        let fallback_target = fallback.amend_target;
         // Identity-only fallbacks declare no logical counts. They must neither
         // invent an empty partial result nor erase selected native counts.
         let plan_counts = elements
@@ -2555,6 +2556,10 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
+        // Diagnostics only: the venue's amend facts outlive the selected attempt's error.
+        if error.amend_target.is_none() {
+            error.amend_target = fallback_target;
+        }
         // Expected-refusal presentation is safe only when nothing else happened.
         if error.cause_code.is_none()
             && fallback_cause.is_some_and(crate::ErrorCause::expected_refusal)

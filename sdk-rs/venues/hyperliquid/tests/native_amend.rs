@@ -1942,6 +1942,16 @@ fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
         );
         let error = failed(&actions).expect("preflight refusal");
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        // Dispatch and post-read refusals alike name a builder-DEX perp limit.
+        assert_eq!(
+            error.amend_target,
+            Some(safe_cex_engine::error::AmendTarget::new(
+                safe_cex_engine::model::OrderType::Limit,
+                false,
+                safe_cex_engine::error::MarketClass::BuilderPerp,
+            )),
+            "{side}/{price}/{quote_at:?}"
+        );
         assert!(
             error
                 .message
@@ -2568,4 +2578,35 @@ fn a_fill_seen_after_admission_withdraws_the_linked_entry_modify_at_final_claim(
     let actions = prepared_now(&mut e);
     assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
     assert_linked_warning(&failed(&actions).unwrap_or_else(|| panic!("{actions:?}")));
+}
+
+#[test]
+fn a_released_amend_failure_keeps_the_closed_shape_of_its_order() {
+    use safe_cex_engine::error::{AmendTarget, MarketClass};
+    let expected = Some(AmendTarget::new(
+        safe_cex_engine::model::OrderType::Limit,
+        false,
+        MarketClass::Perp,
+    ));
+    // A definite venue refusal of the released modify, then a lost reply.
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"error":"Order has invalid price."}])),
+    );
+    let error = failed(&prepared_now(&mut e)).expect("refused");
+    assert_eq!(error.amend_target, expected, "{error:?}");
+    let (mut e, request) = boot_and_modify();
+    e.handle(
+        2400.0,
+        Event::HttpFailed {
+            request: request.id,
+            error: "modify reply lost after dispatch",
+        },
+    );
+    let error = failed(&prepared_now(&mut e)).expect("unknown");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.amend_target, expected, "{error:?}");
 }

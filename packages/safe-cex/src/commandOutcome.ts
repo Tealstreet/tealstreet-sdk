@@ -1,4 +1,5 @@
 import type {
+  AmendTargetDetail,
   BingxWriteShapeDetail,
   BuilderAuthorizationDetail,
   CommandTimeoutEvidence,
@@ -10,6 +11,7 @@ import type {
 import type { ErrorCategory } from './health/errorPatterns';
 
 import {
+  amendTargetOf,
   bingxWriteShapeFromError,
   builderAuthorizationOf,
   commandTimeoutEvidenceFromError,
@@ -99,6 +101,8 @@ export type SerializedCommandError = {
   bingxWriteShape?: BingxWriteShapeDetail;
   /** What a timed command had reached at its host deadline; diagnostic only (ES4). */
   timeoutEvidence?: CommandTimeoutEvidence;
+  /** Closed facts of the order a failed amend targeted; diagnostic only. */
+  amendTarget?: AmendTargetDetail;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
@@ -121,6 +125,15 @@ export type SerializedCommandError = {
   errorReported?: boolean;
 };
 
+// Diagnostics must not introduce another failure from a foreign error getter.
+const safeAmendTarget = (value: object): AmendTargetDetail | undefined => {
+  try {
+    return amendTargetOf((value as { amendTarget?: unknown }).amendTarget);
+  } catch {
+    return undefined;
+  }
+};
+
 /** Preserve known command attribution without copying arbitrary error properties. */
 export const serializeCommandError = (value: unknown): SerializedCommandError => {
   const source = (value !== null && typeof value === 'object' ? value : {}) as Record<string, unknown>;
@@ -134,6 +147,8 @@ export const serializeCommandError = (value: unknown): SerializedCommandError =>
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
   const timeoutEvidence = commandTimeoutEvidenceFromError(source);
   if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
+  const amendTarget = safeAmendTarget(source);
+  if (amendTarget) result.amendTarget = amendTarget;
   const elements = writePlanElementsOf(source.elements);
   if (elements) result.elements = elements;
   const errorReported = isErrorReported(value) ? true : source.errorReported;
@@ -229,6 +244,7 @@ export type ClassifiedError = {
   command?: string;
   bingxWriteShape?: BingxWriteShapeDetail;
   timeoutEvidence?: CommandTimeoutEvidence;
+  amendTarget?: AmendTargetDetail;
 };
 
 /** Only the closed-set classification of `value`; undefined when it carries none. */
@@ -253,6 +269,8 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
   const timeoutEvidence = commandTimeoutEvidenceFromError(value);
   if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
+  const amendTarget = safeAmendTarget(value);
+  if (amendTarget) result.amendTarget = amendTarget;
   return Object.keys(result).length ? result : undefined;
 };
 
@@ -370,6 +388,12 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
     tags.timeout_owned_sent = String(timeout.ownedSent);
     tags.timeout_unattributed_send = String(timeout.unattributedSend);
     tags.timeout_socket_send = String(timeout.socketSend);
+  }
+  const amendTarget = safeAmendTarget(value);
+  if (amendTarget) {
+    tags.amend_order_type = amendTarget.orderType;
+    tags.amend_reduce_only = String(amendTarget.reduceOnly);
+    tags.amend_market = amendTarget.market;
   }
   const { causeCode, historyDecode } = historyErrorDiagnostics(value);
   if (causeCode) tags.cause_code = causeCode;
