@@ -1061,6 +1061,8 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions

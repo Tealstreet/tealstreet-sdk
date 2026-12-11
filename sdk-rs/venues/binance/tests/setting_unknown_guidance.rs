@@ -71,3 +71,64 @@ fn an_unconfirmed_margin_type_change_names_the_setting() {
     );
     assert_setting_guidance(&h, 91);
 }
+
+#[test]
+fn an_order_reusing_a_settings_id_keeps_the_order_guidance() {
+    use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts};
+    let mut h = ready();
+    h.event(Event::Command(Command::SetLeverage {
+        command: 92,
+        symbol: "BTCUSDT".into(),
+        leverage: 5.,
+        side: None,
+    }));
+    let request = h.take("/fapi/v1/leverage");
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "Request timed out",
+    });
+    assert_setting_guidance(&h, 92);
+    h.failures.clear();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 92,
+        orders: vec![PlaceOrderOpts {
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            amount: 0.001,
+            price: Some(1000.),
+            trigger_price: None,
+            stop_loss: None,
+            take_profit: None,
+            reduce_only: None,
+            time_in_force: None,
+            trigger_type: None,
+            tp_trigger_type: None,
+            sl_trigger_type: None,
+            client_order_id: None,
+            max_slippage_pct: None,
+            bybit_bbo: None,
+            bybit_slippage_tolerance_ticks: None,
+            implied_volatility: None,
+            close: None,
+            stp_mode: None,
+        }],
+    }));
+    let order = h.take("/fapi/v1/order");
+    h.event(Event::HttpFailed {
+        request: order.id,
+        error: "Request timed out",
+    });
+    let failure = &h.failures.iter().find(|(id, _)| *id == 92).unwrap().1;
+    assert_eq!(failure.outcome, Some(Outcome::Unknown));
+    assert!(
+        !failure.message.contains(SETTING_GUIDANCE),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("open orders"),
+        "{}",
+        failure.message
+    );
+}

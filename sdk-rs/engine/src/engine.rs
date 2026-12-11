@@ -7158,6 +7158,8 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
+                // A venue action is never a setting; a reused id drops an earlier label.
+                cx.io.core.setting_commands.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
