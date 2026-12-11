@@ -14,7 +14,7 @@ const storage = () => {
 };
 
 /** Stands in for the engine: it opens only records sealed for its own scope. */
-const engine = (state: Uint8Array | undefined = new Uint8Array([1, 2, 250])) => {
+const engine = (state: Uint8Array | null = new Uint8Array([1, 2, 250])) => {
   const restored: Array<[string, Uint8Array]> = [];
   return {
     restored,
@@ -76,6 +76,25 @@ describe('restart state', () => {
     tab.setItem(`tealstreet.restartState\n${b}`, '%%not base64');
     expect(restoreRestartState(other, b)).toBe(false);
     expect(tab.getItem(`tealstreet.restartState\n${b}`)).toBeNull();
+  });
+
+  it('leaves no older record behind when the engine exports nothing or fails', () => {
+    const tab = storage();
+    vi.stubGlobal('sessionStorage', tab);
+    const scope = restartStateScope('bingx', 'api-key-a')!;
+    saveRestartState(engine(), scope);
+    expect(tab.rows.size).toBe(1);
+    expect(saveRestartState(engine(null), scope, 'older')).toBeUndefined();
+    expect(tab.rows.size).toBe(0);
+    saveRestartState(engine(), scope);
+    const failing = {
+      ...engine(),
+      exportRestartState: () => {
+        throw new Error('engine failed');
+      },
+    };
+    expect(() => saveRestartState(failing, scope)).toThrow('engine failed');
+    expect(tab.rows.size).toBe(0);
   });
 
   it('does nothing without storage, as in a worker or the CLI', () => {

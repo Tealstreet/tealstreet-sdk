@@ -342,7 +342,9 @@ The engine now also exports its links as restart state
 account scope the host chooses. The web page engine keeps it in the tab's
 sessionStorage under `bingx:` and a SHA-256 of the API key (never the key) and
 gives it to the next page engine for that account
-(`packages/safe-cex/src/exchanges/rust/restartState.ts`). Restored links go
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
+every order write and every source frame the page engine applies, since a
+reload runs no dispose, and an engine that exports nothing removes it. Restored links go
 through the handoff import above, so a leg is still cancelled only by the exact
 order ID it was placed with, after the checks of step 3. The ruling stands:
 legs are never matched by price, size or order-ID adjacency.

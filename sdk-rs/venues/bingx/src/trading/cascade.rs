@@ -590,12 +590,13 @@ impl Links {
         if !store.loaded().orders {
             return state;
         }
-        // Closed only when the store says so, or no longer holds even a lost copy:
-        // an omitted row, or one mid-create, -amend or -cancel, is not proof.
+        // Closed only when the store says so, or no longer holds even a lost copy
+        // (and evicted none): an omitted row, or one mid-create, -amend or
+        // -cancel, is not proof.
         let closed = |id: &str| {
             self.seen_open.contains(id)
                 && store.order(id).map_or_else(
-                    || store.lost_order(id).is_none(),
+                    || store.lost_order(id).is_none() && !store.lost_order_copies_evicted(),
                     |order| matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled),
                 )
         };

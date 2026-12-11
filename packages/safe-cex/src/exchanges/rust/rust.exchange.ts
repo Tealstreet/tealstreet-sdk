@@ -1501,6 +1501,8 @@ export class RustEngineExchange extends BaseExchange {
     // The page write engine reads only account sections, so a display rejection
     // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
     if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
+    // A frame can fence or close links (VENUE_STATE, closed orders); a reload runs no dispose.
+    else if (page) this.saveRestartState();
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
     if (rejected || pageStarved) this.emitter.emit('frameFed:needsSnapshot');
