@@ -154,9 +154,17 @@ export interface PositionGreekTable {
   theta: Float64Array;
   /** NaN is unpublished, in every greek column. */
   rho: Float64Array;
+  /** NaN is unknown, never zero. */
+  markIv: Float64Array;
+  maintenanceMargin: Float64Array;
+  settlementPrice: Float64Array;
   positionId(i: number): string;
   units(i: number): string;
   convention(i: number): 'bsQuote' | 'paPremium' | 'unmeasured';
+  /** False when the venue publishes no greeks for the position. */
+  hasGreeks(i: number): boolean;
+  /** Undefined while the option is live. */
+  settlement(i: number): 'pending' | 'settled' | undefined;
 }
 export interface PredictionMarketTable {
   count: number;
@@ -321,6 +329,8 @@ export class Frame {
 
 /** POSITION_GREEKS convention codes; NaN greek columns are unpublished. */
 export const GREEK_CONVENTIONS: readonly ['unmeasured', 'bsQuote', 'paPremium'];
+/** POSITION_GREEKS flags bits 1-2; undefined is a live option. */
+export const SETTLEMENT_STATUSES: readonly [undefined, 'pending', 'settled', undefined];
 /** The revision native-store sections take as keyed patches (TEAL-406). */
 export const NATIVE_DELTA_REVISION: 2;
 /**

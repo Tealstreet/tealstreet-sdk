@@ -373,7 +373,7 @@ fn malformed_option_stream_greeks_preserve_proven_position_and_frame_values() {
     let message = |row: &str| format!(r#"{{"topic":"position","data":[{row}]}}"#);
     h.message("/private", &message(row));
     let positions = h.engine.store().positions().to_vec();
-    let greeks = h.engine.store().position_greeks().unwrap().to_vec();
+    let greeks = h.engine.store().position_options().unwrap().to_vec();
     assert_eq!(positions.len(), 1);
     assert_eq!(greeks.len(), 1);
     for (field, original) in [
@@ -391,7 +391,7 @@ fn malformed_option_stream_greeks_preserve_proven_position_and_frame_values() {
                 .replace(r#""size":"0.2""#, r#""size":"0.3""#);
             h.message("/private", &message(&malformed));
             assert_eq!(h.engine.store().positions(), positions, "{field}={invalid}");
-            assert_eq!(h.engine.store().position_greeks().unwrap(), greeks);
+            assert_eq!(h.engine.store().position_options().unwrap(), greeks);
             let frame = h.engine.snapshot_frame(h.now);
             let section = safe_cex_engine::wire::sections(frame)
                 .find(|(kind, _)| *kind == safe_cex_engine::wire::section::POSITION_GREEKS)
@@ -418,11 +418,104 @@ fn malformed_option_stream_greeks_preserve_proven_position_and_frame_values() {
         &message(&row.replace(r#""gamma":"0.01""#, r#""gamma":"""#)),
     );
     assert_eq!(
-        h.engine.store().position_greeks().unwrap()[0].greeks.gamma,
+        h.engine.store().position_options().unwrap()[0]
+            .greeks
+            .as_ref()
+            .unwrap()
+            .gamma,
         None
     );
     h.message("/private", &message(row));
-    assert_eq!(h.engine.store().position_greeks().unwrap(), greeks);
+    assert_eq!(h.engine.store().position_options().unwrap(), greeks);
+}
+
+/// Each position's frame notional, in store order; NaN is unknown.
+fn frame_notionals(h: &mut Harness) -> Vec<f64> {
+    let frame = h.engine.snapshot_frame(h.now);
+    let (_, positions) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::POSITIONS)
+        .unwrap();
+    let count = u32::from_le_bytes(positions[..4].try_into().unwrap()) as usize;
+    // Revision 2: count, markets, enums, padding, then entry price and notional columns.
+    let notional = (4 + count * 8).next_multiple_of(8) + count * 8;
+    (0..count)
+        .map(|i| {
+            let at = notional + i * 8;
+            f64::from_le_bytes(positions[at..at + 8].try_into().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn option_positions_carry_premium_value_margin_and_settlement_and_unknown_is_never_zero() {
+    let mut h = ready(true);
+    let message = |row: &str| format!(r#"{{"topic":"position","data":[{row}]}}"#);
+    // A short call: valued at its own premium mark, with venue margin and no liquidation price.
+    let short = r#"{"category":"option","symbol":"BTC-25DEC26-100000-C-USDT","side":"Sell","size":"0.2","avgPrice":"1000","markPrice":"1250","positionValue":"250","positionIM":"","positionMM":"1500","unrealisedPnl":"-50","liqPrice":"","delta":"-0.08","gamma":"-0.002","vega":"-2.4","theta":"1.6"}"#;
+    h.message("/private", &message(short));
+    let position = h.engine.store().positions()[0].clone();
+    assert_eq!(
+        position.notional,
+        0.2 * 1250.0,
+        "premium value, not exposure"
+    );
+    assert_eq!(position.leverage, 1.0);
+    assert_eq!(
+        position.liquidation_price, 0.0,
+        "unpublished, written as null"
+    );
+    let option = h.engine.store().position_options().unwrap()[0].clone();
+    assert_eq!(option.position_id, position.id);
+    assert_eq!(option.maintenance_margin, Some(1500.0));
+    assert_eq!(option.mark_iv, None, "Bybit publishes no position IV");
+    assert_eq!(option.mark, Some(1250.0));
+    assert_eq!(option.settlement, None, "live");
+    assert_eq!(option.greeks.as_ref().unwrap().delta, Some(-0.08));
+    assert_eq!(frame_notionals(&mut h), [250.0]);
+
+    // No mark: the value is unknown, never zero, while a published "0" margin is a real zero.
+    let unmarked = short
+        .replace(r#""markPrice":"1250","#, "")
+        .replace(r#""positionMM":"1500""#, r#""positionMM":"0""#);
+    h.message("/private", &message(&unmarked));
+    let option = h.engine.store().position_options().unwrap()[0].clone();
+    assert_eq!(option.mark, None);
+    assert_eq!(option.maintenance_margin, Some(0.0));
+    let notionals = frame_notionals(&mut h);
+    assert!(
+        notionals[0].is_nan(),
+        "unknown premium value: {notionals:?}"
+    );
+    // An empty margin is unpublished.
+    h.message(
+        "/private",
+        &message(&short.replace(r#""positionMM":"1500""#, r#""positionMM":"""#)),
+    );
+    assert_eq!(
+        h.engine.store().position_options().unwrap()[0].maintenance_margin,
+        None
+    );
+
+    // Past its delivery time the position is awaiting settlement until Bybit removes it.
+    // The listing's delivery time moves to the harness clock rather than the clock years on.
+    let store = h.engine.store_mut();
+    let mut products = store.derivative_products().unwrap().to_vec();
+    let market = store.market_index(OPTION).unwrap();
+    for product in products.iter_mut().filter(|p| p.market == market) {
+        assert_eq!(product.expiry, Some(1_798_185_600_000.0));
+        product.expiry = Some(h.now);
+    }
+    store.set_derivative_products(products);
+    h.message("/private", &message(short));
+    let settlement = h.engine.store().position_options().unwrap()[0]
+        .settlement
+        .clone()
+        .expect("expired");
+    assert_eq!(
+        settlement.status,
+        safe_cex_engine::model::OptionSettlementStatus::Pending
+    );
+    assert_eq!(settlement.price, None);
 }
 
 #[test]
@@ -455,10 +548,10 @@ fn category_snapshots_and_private_rows_preserve_siblings_and_native_inverse_sizi
         .unwrap();
     assert_eq!(inverse.notional, 1000.0);
     assert!((inverse.contracts - 0.01500002).abs() < 0.000001);
-    let greek = &h.engine.store().position_greeks().unwrap()[0];
-    assert_eq!(greek.greeks.delta, Some(0.4));
+    let greek = &h.engine.store().position_options().unwrap()[0];
+    assert_eq!(greek.greeks.as_ref().unwrap().delta, Some(0.4));
     assert_eq!(
-        greek.greeks.convention,
+        greek.greeks.as_ref().unwrap().convention,
         safe_cex_engine::model::GreekConvention::Unmeasured,
         "position totals are not the measured per-unit figures"
     );
@@ -647,7 +740,7 @@ fn failed_inverse_poll_preserves_all_categories_and_stale_option_snapshot_keeps_
     }
     assert_eq!(h.engine.store().positions().len(), 3);
     assert!(h.engine.store().hedged());
-    assert_eq!(h.engine.store().position_greeks().unwrap().len(), 1);
+    assert_eq!(h.engine.store().position_options().unwrap().len(), 1);
 }
 
 #[test]
@@ -856,7 +949,7 @@ fn malformed_successful_private_rows_preserve_category_state_and_siblings() {
         r#"{"retCode":0,"result":{"list":[{"broken":true}]}}"#,
     );
     assert!(h.engine.store().order("existing-option").is_some());
-    assert_eq!(h.engine.store().position_greeks().unwrap().len(), 1);
+    assert_eq!(h.engine.store().position_options().unwrap().len(), 1);
 }
 
 #[test]
@@ -1166,10 +1259,10 @@ fn unidentified_rest_neighbor_preserves_exactly_one_fresh_option_greek_and_remov
             None,
             &format!(r#"{{"retCode":0,"result":{{"list":[{{}},{updated}],"nextPageCursor":""}}}}"#),
         );
-        let greeks = h.engine.store().position_greeks().unwrap();
+        let greeks = h.engine.store().position_options().unwrap();
         assert_eq!(greeks.len(), usize::from(!close));
         if !close {
-            assert_eq!(greeks[0].greeks.delta, Some(0.7));
+            assert_eq!(greeks[0].greeks.as_ref().unwrap().delta, Some(0.7));
         }
     }
 }

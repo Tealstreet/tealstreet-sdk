@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame, GREEK_CONVENTIONS, NONE, SETTLEMENT_STATUSES, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -1608,7 +1608,7 @@ test('native keys shadow inherited setters without invoking them', () => {
   }
 });
 
-// Store::write_position_greeks: rho and convention codes trail the original four columns.
+// Store::write_position_options: rho and convention codes trail the original four columns.
 test('position greeks read trailing rho and convention, and an older section reads unmeasured', () => {
   const greeks = (extended) => ({
     kind: SECTION.POSITION_GREEKS,
@@ -1634,4 +1634,35 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.ok(Number.isNaN(older.rho[0]));
   assert.equal(older.convention(0), 'unmeasured');
   assert.equal(older.units(0), 'units');
+});
+
+// Store::write_position_options: the economics block and flags trail rho and the convention codes.
+test('position options read trailing economics, and an older section reads unknown and live', () => {
+  const options = (priced) => ({
+    kind: SECTION.POSITION_GREEKS,
+    length: priced ? 16 + 40 + 8 + 24 + 8 : 16 + 40 + 8,
+    write(view, offset) {
+      view.setUint32(offset, 1, true);
+      view.setUint32(offset + 4, 0, true);
+      view.setUint32(offset + 8, 1, true);
+      [NaN, NaN, NaN, NaN, NaN].forEach((value, i) => view.setFloat64(offset + 16 + i * 8, value, true));
+      view.setUint32(offset + 56, 0, true);
+      if (priced) {
+        [NaN, 12.5, 97000].forEach((value, i) => view.setFloat64(offset + 64 + i * 8, value, true));
+        view.setUint32(offset + 88, 2 << 1, true);
+      }
+    },
+  });
+  const current = withStrings(numericFrame([options(true)]), ['pos', '']).positionGreeks();
+  assert.ok(Number.isNaN(current.markIv[0]), 'unknown stays NaN, never zero');
+  assert.equal(current.maintenanceMargin[0], 12.5);
+  assert.equal(current.settlementPrice[0], 97000);
+  assert.equal(current.hasGreeks(0), false);
+  assert.equal(current.settlement(0), 'settled');
+  assert.deepEqual(SETTLEMENT_STATUSES, [undefined, 'pending', 'settled', undefined]);
+  const older = withStrings(numericFrame([options(false)]), ['pos', '']).positionGreeks();
+  assert.ok(Number.isNaN(older.markIv[0]));
+  assert.ok(Number.isNaN(older.maintenanceMargin[0]));
+  assert.equal(older.hasGreeks(0), true);
+  assert.equal(older.settlement(0), undefined);
 });

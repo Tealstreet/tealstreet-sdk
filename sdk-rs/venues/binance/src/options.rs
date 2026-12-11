@@ -3,8 +3,9 @@ use crate::{BinanceFutures, Pending, Query, Variant, reads};
 use safe_cex_engine::credential_selection::{CredentialRole, PrimaryReason};
 use safe_cex_engine::history::ReadCompletion;
 use safe_cex_engine::model::{
-    Balance, CurrencyBalance, DerivativeProduct, Limits, Market, MinMax, Order, OrderSide,
-    OrderStatus, OrderType, Position, PositionSide, Precision, ProductKind, Ticker, TimeInForce,
+    Balance, CurrencyBalance, DerivativeProduct, GreekConvention, Limits, Market, MinMax,
+    OptionGreeks, Order, OrderSide, OrderStatus, OrderType, Position, PositionOption, PositionSide,
+    Precision, ProductKind, Ticker, TimeInForce,
 };
 use safe_cex_engine::request_context::{Context, Owner, Scope};
 use safe_cex_engine::store::{MarketSetting, OrderSnapshotToken};
@@ -57,8 +58,22 @@ pub(crate) struct State {
     poll: Option<TimerId>,
     started: bool,
     orders_owed: bool,
-    marks: HashMap<String, f64>,
+    marks: HashMap<String, PolledMark>,
+    /// Underlying units per contract, from each listing's `unit`.
+    units: HashMap<String, f64>,
 }
+
+/// One `/eapi/v1/mark` row as the account poll keeps it.
+struct PolledMark {
+    price: f64,
+    iv: Option<f64>,
+    /// Per one unit of the underlying, `bsQuote` (see `options_products`).
+    greeks: Option<[f64; 4]>,
+}
+
+/// The `/eapi/v1/mark` per-unit greeks, `bsQuote` as measured in `options_products`,
+/// scaled to the position. Matches the TS reference's `BINANCE_POSITION_GREEK_UNITS`.
+const POSITION_GREEK_UNITS: &str = "Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day; multiplied by the signed position size in units of the underlying (quantity × contract unit) from /eapi/v1/mark";
 
 fn error(message: impl Into<String>) -> VenueError {
     VenueError::new(message).kind(ErrorKind::InvalidInput)
@@ -103,6 +118,9 @@ struct Symbol {
     strike_price: String,
     expiry_date: f64,
     filters: Vec<Filter>,
+    /// Underlying units per contract.
+    #[serde(default)]
+    unit: Option<f64>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,11 +138,19 @@ struct Filter {
     min_price: Option<String>,
 }
 
-fn catalogue(body: &str) -> Result<(Vec<Market>, Vec<DerivativeProduct>, usize), VenueError> {
+type Listings = (
+    Vec<Market>,
+    Vec<DerivativeProduct>,
+    HashMap<String, f64>,
+    usize,
+);
+
+fn catalogue(body: &str) -> Result<Listings, VenueError> {
     let raw: Catalogue =
         serde_json::from_str(body).map_err(|_| error("Malformed Binance option catalogue"))?;
     let mut markets = Vec::new();
     let mut products = Vec::new();
+    let mut units = HashMap::new();
     let mut seen = HashSet::new();
     let mut skipped = 0;
     for raw_row in raw.option_symbols {
@@ -135,6 +161,7 @@ fn catalogue(body: &str) -> Result<(Vec<Market>, Vec<DerivativeProduct>, usize),
         if row.status != "TRADING" {
             continue;
         }
+        let unit = row.unit.filter(|unit| unit.is_finite() && *unit > 0.);
         let Ok((market, product)) = option_market(row, &raw.option_contracts, markets.len() as u32)
         else {
             skipped += 1;
@@ -144,10 +171,13 @@ fn catalogue(body: &str) -> Result<(Vec<Market>, Vec<DerivativeProduct>, usize),
             skipped += 1;
             continue;
         }
+        if let Some(unit) = unit {
+            units.insert(market.symbol.clone(), unit);
+        }
         markets.push(market);
         products.push(product);
     }
-    Ok((markets, products, skipped))
+    Ok((markets, products, units, skipped))
 }
 
 fn option_market(
@@ -258,6 +288,38 @@ struct Daily {
 struct Mark {
     symbol: String,
     mark_price: String,
+    #[serde(default, rename = "markIV")]
+    mark_iv: Option<String>,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    gamma: Option<String>,
+    #[serde(default)]
+    vega: Option<String>,
+    #[serde(default)]
+    theta: Option<String>,
+}
+impl Mark {
+    /// The price must parse; IV and greeks a row cannot prove stay unknown,
+    /// so one row's bad greek never stalls every ticker's mark.
+    fn polled(self) -> Result<(String, PolledMark), VenueError> {
+        let known = |text: &Option<String>| {
+            text.as_deref()
+                .and_then(|text| text.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+        };
+        let greeks = [&self.delta, &self.gamma, &self.vega, &self.theta].map(known);
+        let mark = PolledMark {
+            price: finite(&self.mark_price)?,
+            iv: known(&self.mark_iv).and_then(safe_cex_engine::option_chains::implied_volatility),
+            // All four or none, as the chain path requires.
+            greeks: greeks
+                .iter()
+                .all(Option::is_some)
+                .then(|| greeks.map(|value| value.unwrap_or_default())),
+        };
+        Ok((self.symbol, mark))
+    }
 }
 #[derive(Deserialize)]
 struct Margin {
@@ -281,6 +343,8 @@ struct PositionRow {
     quantity: String,
     entry_price: String,
     mark_value: String,
+    #[serde(default)]
+    mark_price: Option<String>,
     #[serde(rename = "unrealizedPNL")]
     upnl: String,
 }
@@ -354,6 +418,53 @@ impl OrderRow {
             stop_loss: None,
             extra: None,
         })
+    }
+}
+
+impl BinanceFutures {
+    /// Binance publishes no per-position greek, IV or margin: greeks and IV come from
+    /// the option's latest `/eapi/v1/mark` row, and the margin stays unknown.
+    fn position_option(
+        &self,
+        cx: &Cx<'_, Pending>,
+        row: &PositionRow,
+        id: &str,
+        side: PositionSide,
+        contracts: f64,
+    ) -> PositionOption {
+        let polled = self.option_state.marks.get(&row.symbol);
+        let mark = row
+            .mark_price
+            .as_deref()
+            .and_then(|text| text.parse::<f64>().ok())
+            .or(polled.map(|mark| mark.price))
+            .filter(|mark| mark.is_finite() && *mark > 0.);
+        let unit = self.option_state.units.get(&row.symbol).copied();
+        let signed = if side == PositionSide::Short { -1. } else { 1. };
+        // An unknown unit leaves the size in the underlying unknown, so no totals.
+        let greeks = polled
+            .and_then(|mark| Some((mark.greeks?, unit?)))
+            .map(|(per_unit, unit)| {
+                let [delta, gamma, vega, theta] =
+                    per_unit.map(|value| Some(value * signed * contracts * unit));
+                OptionGreeks {
+                    delta,
+                    gamma,
+                    vega,
+                    theta,
+                    rho: None,
+                    convention: GreekConvention::BsQuote,
+                    units: POSITION_GREEK_UNITS.into(),
+                }
+            });
+        PositionOption {
+            position_id: id.to_owned(),
+            greeks,
+            mark_iv: polled.and_then(|mark| mark.iv),
+            maintenance_margin: None,
+            settlement: cx.store.option_settlement(&row.symbol, cx.now),
+            mark,
+        }
     }
 }
 
@@ -607,7 +718,8 @@ impl BinanceFutures {
                 return Err(error("History delivered to a Background read"));
             }
             Kind::Markets => {
-                let (markets, products, skipped) = catalogue(body)?;
+                let (markets, products, units, skipped) = catalogue(body)?;
+                self.option_state.units = units;
                 for _ in 0..skipped {
                     safe_cex_engine::startup::skipped_row(cx);
                 }
@@ -637,8 +749,7 @@ impl BinanceFutures {
                                 .option_state
                                 .marks
                                 .get(&r.symbol)
-                                .copied()
-                                .unwrap_or(last),
+                                .map_or(last, |mark| mark.price),
                             index: finite(&r.exercise_price)?,
                             percentage: finite(&r.price_change_percent)? * 100.,
                             volume: finite(&r.volume)?,
@@ -654,10 +765,11 @@ impl BinanceFutures {
                     serde_json::from_str(body).map_err(|_| error("Malformed option marks"))?;
                 let marks = rows
                     .into_iter()
-                    .map(|r| Ok((r.symbol, finite(&r.mark_price)?)))
+                    .map(Mark::polled)
                     .collect::<Result<HashMap<_, _>, VenueError>>()?;
                 for (symbol, mark) in &marks {
-                    cx.store.update_ticker(symbol, |ticker| ticker.mark = *mark);
+                    cx.store
+                        .update_ticker(symbol, |ticker| ticker.mark = mark.price);
                 }
                 self.option_state.marks = marks;
             }
@@ -700,6 +812,7 @@ impl BinanceFutures {
                 let rows: Vec<PositionRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option positions"))?;
                 let mut positions = Vec::new();
+                let mut option_rows = Vec::new();
                 for row in rows {
                     let quantity = finite(&row.quantity)?;
                     if quantity == 0. && finite(&row.mark_value)? == 0. {
@@ -719,16 +832,18 @@ impl BinanceFutures {
                         }
                         _ => return Err(error("Invalid option position side")),
                     };
+                    let id = format!(
+                        "{}-{}",
+                        row.symbol,
+                        if side == PositionSide::Short {
+                            "short"
+                        } else {
+                            "long"
+                        }
+                    );
+                    option_rows.push(self.position_option(cx, &row, &id, side, quantity.abs()));
                     positions.push(Position {
-                        id: format!(
-                            "{}-{}",
-                            row.symbol,
-                            if side == PositionSide::Short {
-                                "short"
-                            } else {
-                                "long"
-                            }
-                        ),
+                        id,
                         symbol: row.symbol,
                         side,
                         entry_price: finite(&row.entry_price)?,
@@ -757,6 +872,7 @@ impl BinanceFutures {
                     })
                     .collect();
                 cx.store.set_positions(positions);
+                cx.store.set_position_options(option_rows);
                 cx.store.reconcile_positions(true);
                 cx.store.set_settings(settings);
             }

@@ -154,6 +154,30 @@ pub enum GreekConvention {
     Unmeasured,
 }
 
+/// Where an option position stands after expiry.
+/// @ts-union
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum OptionSettlementStatus {
+    /// Expired; the venue has not removed the position yet.
+    #[serde(rename = "pending")]
+    Pending,
+    /// The venue published the settlement price; the payout follows.
+    #[serde(rename = "settled")]
+    Settled,
+}
+
+/// An expired option position's settlement; absent while the option is live.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct OptionSettlement {
+    pub status: OptionSettlementStatus,
+    /// Null until the venue publishes it.
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub price: Option<f64>,
+}
+
 /// Greeks as the venue publishes them; null is unpublished, never zero.
 /// `units` records in words what was measured.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -1381,9 +1405,10 @@ mod strict_codecs {
         ExtendedTimeframe, GreekConvention, HistoricalOrder, HistoricalTrade,
         HistoricalTradeOptions, IncomeHistoryOptions, IncomeRecord, MarginType,
         MessageHandlerStatsType, OHLCVOptions, OHLCVSOptions, OptionChainQuery, OptionChainRow,
-        OptionChainSummary, OptionGreeks, OrderBook, OrderHistoryOptions, OrderRiskProfile,
-        PositionMode, PublicExchangeOptions, PublicTrade, RequestOutcome, RequestOutcomeCounts,
-        SecondsTimeframe, TickerOption, ValidateAccountResult,
+        OptionChainSummary, OptionGreeks, OptionSettlement, OptionSettlementStatus, OrderBook,
+        OrderHistoryOptions, OrderRiskProfile, PositionMode, PublicExchangeOptions, PublicTrade,
+        RequestOutcome, RequestOutcomeCounts, SecondsTimeframe, TickerOption,
+        ValidateAccountResult,
     };
     use super::{
         AccountValidationError, AnyTimeframe, Balance, ExchangeOptionsAuth,
@@ -1639,6 +1664,39 @@ mod strict_codecs {
             WireOptionRight::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
                 value,
             ))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OptionSettlementStatus")]
+    enum WireOptionSettlementStatus {
+        #[serde(rename = "pending")]
+        Pending,
+        #[serde(rename = "settled")]
+        Settled,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OptionSettlementStatus {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireOptionSettlementStatus::deserialize(
+                serde::de::value::StringDeserializer::<D::Error>::new(value),
+            )
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OptionSettlement")]
+    #[serde(rename_all = "camelCase")]
+    struct WireOptionSettlement {
+        status: super::OptionSettlementStatus,
+        #[serde(deserialize_with = "required_nullable_number")]
+        price: Option<f64>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OptionSettlement {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            WireOptionSettlement::deserialize(crate::strict_decode::object(deserializer))
         }
     }
 
@@ -2951,6 +3009,31 @@ mod strict_codecs {
                 .collect(),
             );
 
+            crate::strict_decode::tests::string_union::<OptionSettlementStatus>(
+                "OptionSettlementStatus",
+                WireOptionSettlementStatus::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                [
+                    OptionSettlementStatus::Pending,
+                    OptionSettlementStatus::Settled,
+                ]
+                .into_iter()
+                .map(|status| {
+                    serde_json::to_value(status)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect(),
+            );
+
             crate::strict_decode::tests::string_union::<PositionSide>(
                 "PositionSide",
                 WirePositionSide::deserialize(serde::de::value::StringDeserializer::<
@@ -3030,6 +3113,7 @@ mod strict_codecs {
             crate::strict_decode::tests::record::<PublicTrade>("PublicTrade");
             crate::strict_decode::tests::record::<OptionTerms>("OptionTerms");
             crate::strict_decode::tests::record::<OptionGreeks>("OptionGreeks");
+            crate::strict_decode::tests::record::<OptionSettlement>("OptionSettlement");
             crate::strict_decode::tests::record::<TickerOption>("TickerOption");
             crate::strict_decode::tests::record::<OptionChainQuery>("OptionChainQuery");
             crate::strict_decode::tests::record::<OptionChainRow>("OptionChainRow");

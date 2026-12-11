@@ -16,6 +16,7 @@ import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } fro
 import { inverseObj } from '../../../utils/inverseObj';
 import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust } from '../../../utils/safe-math';
+import { optionSettlement } from '../optionSettlement';
 import { TIME_IN_FORCE } from './binanceoptions.types';
 
 /**
@@ -224,8 +225,15 @@ export const mapBinanceOptionPosition = (
 ): Position => {
   const side = raw.side === 'SHORT' || num(raw.quantity) < 0 ? PositionSide.Short : PositionSide.Long;
   const contracts = Math.abs(num(raw.quantity));
-  const perUnit = mark ? mapBinanceOptionGreeks(mark) : undefined;
-  const exposure = (side === PositionSide.Short ? -1 : 1) * contracts * (num(market?.info?.unit) || 1);
+  // An unlisted unit leaves the size in the underlying unknown, so there are no totals.
+  const unit = known(market?.info?.unit);
+  const perUnit = mark && unit !== null && unit > 0 ? mapBinanceOptionGreeks(mark) : undefined;
+  const exposure = (side === PositionSide.Short ? -1 : 1) * contracts * (unit ?? 0);
+  // The row's own mark when it carries one, else the polled `/eapi/v1/mark` row's; 0 is no quote.
+  const markPrice = known(raw.markPrice ?? mark?.markPrice);
+  const priced = markPrice !== null && markPrice > 0;
+  const markIv = known(mark?.markIV);
+  const settlement = optionSettlement(market, now);
   const scaled = (value: number | null) => (value === null ? null : value * exposure);
   const greeks: OptionGreeks | undefined = perUnit && {
     delta: scaled(perUnit.delta),
@@ -241,7 +249,8 @@ export const mapBinanceOptionPosition = (
     symbol: raw.symbol,
     side,
     entryPrice: num(raw.entryPrice),
-    notional: Math.abs(num(raw.markValue)),
+    // `markValue` is the premium value (`markPrice` × quantity), unknown without a mark.
+    notional: priced ? Math.abs(num(raw.markValue)) : null,
     // Options carry no leverage; 1 keeps notional / leverage finite for margin math.
     leverage: 1,
     unrealizedPnl: num(raw.unrealizedPNL),
@@ -250,7 +259,13 @@ export const mapBinanceOptionPosition = (
     extra: { contractsNative: contracts },
     info: raw,
     lastUpdate: now,
-    option: greeks ? { greeks } : {},
+    // Binance publishes no per-position margin.
+    option: {
+      ...(greeks && { greeks }),
+      markIv: markIv !== null && markIv > 0 ? markIv : null,
+      maintenanceMargin: null,
+      ...(settlement && { settlement }),
+    },
   };
 };
 

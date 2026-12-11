@@ -392,11 +392,57 @@ pub struct OptionGreeks {
     pub units: String,
 }
 
-/// Position-specific Greeks keyed by position ID, never only by market.
+/// An option position's economics keyed by exact position ID, never only by
+/// market (TS `Position.option`). `None` is unknown, never zero.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PositionGreeks {
+pub struct PositionOption {
     pub position_id: String,
-    pub greeks: OptionGreeks,
+    /// Position totals; `None` when the venue publishes none.
+    pub greeks: Option<OptionGreeks>,
+    /// A fraction: 0.62 is 62%.
+    pub mark_iv: Option<f64>,
+    /// Quote currency.
+    pub maintenance_margin: Option<f64>,
+    /// `None` while the option is live.
+    pub settlement: Option<OptionSettlement>,
+    /// The premium mark `Position.notional` was valued at. `None` publishes the
+    /// notional as unknown, because the store keeps every notional finite.
+    pub mark: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionSettlementStatus {
+    /// Expired; the venue has not removed the position yet.
+    Pending,
+    /// The venue published the settlement price.
+    Settled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionSettlement {
+    pub status: OptionSettlementStatus,
+    pub price: Option<f64>,
+}
+
+impl OptionSettlement {
+    /// `None` while live or when the expiry is unknown; settled once a price is published.
+    pub fn at(product: &DerivativeProduct, now: f64) -> Option<Self> {
+        let expiry = product.expiry.filter(|expiry| expiry.is_finite())?;
+        if now < expiry {
+            return None;
+        }
+        let price = product
+            .settlement_price
+            .filter(|price| price.is_finite() && *price >= 0.0);
+        Some(Self {
+            status: if price.is_some() {
+                OptionSettlementStatus::Settled
+            } else {
+                OptionSettlementStatus::Pending
+            },
+            price,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

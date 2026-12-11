@@ -922,3 +922,73 @@ fn window_fills_with_no_limit_flag_a_full_page() {
     );
     assert!(h.command_notices.contains(&(83, "incomplete")));
 }
+
+#[test]
+fn positions_scale_mark_greeks_to_the_signed_size_and_keep_unknown_apart_from_zero() {
+    let info = INFO.replace(
+        r#""expiryDate":1798185600000,"#,
+        r#""expiryDate":1798185600000,"unit":1,"#,
+    );
+    let mut h = Harness::started(keyed(Variant::Options, "options-key", "options-secret"));
+    h.respond("/eapi/v1/exchangeInfo", 200, &info);
+    h.respond("/eapi/v1/ticker", 200, DAILY);
+    h.respond(
+        "/eapi/v1/mark",
+        200,
+        r#"[{"symbol":"BTC-261225-85000-C","markPrice":"1050","markIV":"0.36","bidIV":"0.35","askIV":"-1","delta":"0.44767474","gamma":"0.00003129","vega":"137.16680603","theta":"-37.86983988"}]"#,
+    );
+    h.respond("/eapi/v1/marginAccount", 200, ACCOUNT);
+    // `/eapi/v1/position` docs: `markValue` is the premium value, `markPrice` × quantity.
+    h.respond(
+        "/eapi/v1/position",
+        200,
+        r#"[{"symbol":"BTC-261225-85000-C","side":"SHORT","quantity":"-0.1","entryPrice":"1000","markValue":"105.00","markPrice":"1050","unrealizedPNL":"-5.00"}]"#,
+    );
+    let store = h.engine.store();
+    let position = &store.positions()[0];
+    assert_eq!(position.notional, 105.0, "premium value, not exposure");
+    assert_eq!(position.leverage, 1.0);
+    let option = &store.position_options().unwrap()[0];
+    assert_eq!(option.position_id, position.id);
+    assert_eq!(option.mark, Some(1050.0));
+    assert_eq!(option.mark_iv, Some(0.36));
+    assert_eq!(
+        option.maintenance_margin, None,
+        "Binance publishes none per position"
+    );
+    assert_eq!(option.settlement, None, "live");
+    let greeks = option.greeks.as_ref().unwrap();
+    let close = |value: Option<f64>, expected: f64| (value.unwrap() - expected).abs() < 1e-12;
+    // A short 0.1 BTC position: each per-unit greek times -0.1 underlying units.
+    assert!(close(greeks.delta, -0.044767474), "{greeks:?}");
+    assert!(close(greeks.gamma, -0.000003129), "{greeks:?}");
+    assert!(close(greeks.vega, -13.716680603), "{greeks:?}");
+    assert!(close(greeks.theta, 3.786983988), "{greeks:?}");
+    assert_eq!(greeks.rho, None);
+    assert_eq!(
+        greeks.convention,
+        safe_cex_engine::model::GreekConvention::BsQuote
+    );
+}
+
+#[test]
+fn positions_without_a_contract_unit_or_mark_publish_no_greeks_and_no_value() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/marginAccount", 200, ACCOUNT);
+    h.respond(
+        "/eapi/v1/position",
+        200,
+        &POSITIONS.replace(r#""entryPrice""#, r#""markPrice":"0","entryPrice""#),
+    );
+    let option = h.engine.store().position_options().unwrap()[0].clone();
+    assert_eq!(option.greeks, None, "no listed unit, no greeks in it");
+    assert_eq!(option.mark, None, "a mark of 0 is no quote");
+    assert_eq!(option.mark_iv, None);
+    let frame = h.engine.snapshot_frame(h.now);
+    let (_, positions) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::POSITIONS)
+        .unwrap();
+    // Revision 2: count, market, enums, padding, entry price, then notional.
+    let notional = f64::from_le_bytes(positions[24..32].try_into().unwrap());
+    assert!(notional.is_nan(), "unknown premium value, never zero");
+}

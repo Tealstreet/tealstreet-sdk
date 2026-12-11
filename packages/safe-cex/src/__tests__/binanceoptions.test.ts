@@ -322,7 +322,22 @@ describe('binanceoptions mappers', () => {
       1,
     );
     expect(doge.option?.greeks?.delta).toBeCloseTo(2 * 1000 * 0.44114908, 9);
-    expect(mapBinanceOptionPosition(POSITION, btcMarket, undefined, 1).option).toEqual({});
+    // No mark row: no greeks and no IV, while the position's own markPrice still prices it.
+    expect(mapBinanceOptionPosition(POSITION, btcMarket, undefined, 1).option).toEqual({
+      markIv: null,
+      maintenanceMargin: null,
+    });
+    expect(position.option).toMatchObject({ markIv: 0.36, maintenanceMargin: null });
+    // An unlisted contract unit leaves the size in the underlying unknown, so there are no totals.
+    const unitless = mapBinanceOptionPosition(POSITION, { ...btcMarket, info: {} }, BTC_MARK, 1);
+    expect(unitless.option?.greeks).toBeUndefined();
+    // A mark of 0 is no quote: the premium value is unknown, never zero.
+    expect(mapBinanceOptionPosition({ ...POSITION, markPrice: '0' }, btcMarket, BTC_MARK, 1).notional).toBeNull();
+    // Past expiry the position is awaiting settlement.
+    expect(mapBinanceOptionPosition(POSITION, btcMarket, BTC_MARK, 1798185600000).option?.settlement).toEqual({
+      status: 'pending',
+      price: null,
+    });
   });
 
   it('maps an open order, keeping the big order ID as a string', () => {
@@ -581,11 +596,13 @@ describe('BinanceOptionsExchange requests', () => {
     ]);
   });
 
-  it('returns open positions with greeks, leaving out flat rows', async () => {
+  it('returns open positions, leaving out flat rows, with no greeks once the store has no contract unit', async () => {
     const { exchange } = create();
     const positions = await exchange.fetchPositions();
     expect(positions.map((p) => p.symbol)).toEqual([BTC]);
-    expect(positions[0].option?.greeks?.delta).toBeCloseTo(-0.044767474, 12);
+    // The native store does not keep `info.unit`, so the size in the underlying is unknown.
+    expect(positions[0].option?.greeks).toBeUndefined();
+    expect(positions[0].option?.markIv).toBe(0.36);
   });
 
   it('asks for at most the 1000 candles Binance returns, ending at the requested time', async () => {
