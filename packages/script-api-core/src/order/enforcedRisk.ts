@@ -185,6 +185,13 @@ export interface EnforcedRiskBook {
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
   /**
+   * A reserved entry's send, and the row it matched (`withReservations` supplies them): what links the layers of one
+   * order with an unanswered amend, which carry no id of their own.
+   */
+  readonly reservationOf?: (
+    entry: EnforcedRiskWorkingEntry,
+  ) => { readonly sendId: string; readonly orderId?: string } | undefined;
+  /**
    * Per side, a max loss in the risk currency that replaces the policy's: auto stop loss freezes it when the side
    * opens (TEAL-517), so the stop does not chase the balance's unrealized PnL. Not positive and finite: the policy's.
    */
@@ -275,6 +282,8 @@ export const isWorkingOpeningOrder = (order: Order, side: OrderSide) =>
   order.side === side && !order.reduceOnly && !order.close && WORKING_ENTRY.has(order.status);
 // a stop being cancelled protects nothing
 const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+/** Exits that trigger only on an adverse move: past the market they fire at once (TEAL-495). */
+const LOSS_SIDE_STOP = new Set<string>([OrderType.StopLoss, OrderType.TrailingStopLoss]);
 
 const EPSILON = 1e-9;
 
@@ -1000,9 +1009,10 @@ const walkTrade = (
     }
     // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Dropping it
     // misses the flat it leaves, where brackets go with the position and later entries fill with nothing to close them.
+    // Only a stop by type fires on an adverse move: past the market any other trigger exit may be a take profit.
     const firesNow = !onLossSide(ownTrigger);
+    if (firesNow && !LOSS_SIDE_STOP.has(order.type)) continue;
     const trigger = firesNow ? reference : ownTrigger;
-    if (firesNow) firesAtOnce = true;
     // a stop-limit (Bybit's protective StopLoss included) exits at its limit where that is worse than a
     // market exit at the trigger, buffer included; a limit within the buffer exits no better than that
     const limit = order.extra?.conditionalOrderPrice;
@@ -1026,6 +1036,8 @@ const walkTrade = (
     }
     if (overridden) overrideStopPriced = true;
     hasVenueStop = true;
+    // only one that closes size: a stop dropped above fires and leaves the position as it was
+    if (firesNow) firesAtOnce = true;
     walkItems.push({
       role: 'stop',
       orderId: order.id,
@@ -3048,14 +3060,22 @@ const cancellableEntries = (book: EnforcedRiskBook, side: PositionSide): Enforce
     const nativeSize = book.nativeRemaining(order);
     if (nativeSize !== 0) named.push({ orderId: order.id, side: order.side, price: order.price, nativeSize });
   }
+  const sends = new Set<string>();
   for (const entry of book.extraEntries ?? []) {
     if (entry.side !== entrySide || entry.closeOnly || entry.nativeSize === 0 || entry.filled) continue;
     if (entry.marketFilled && entry.trigger === undefined) continue;
-    if (entry.id !== undefined && (cancelling.has(entry.id) || named.some((other) => other.orderId === entry.id))) {
+    // an amend layer is its order's: named once with it, or not at all while its cancel is in flight
+    const reservation = book.reservationOf?.(entry);
+    const orderId = entry.id ?? reservation?.orderId;
+    if (orderId !== undefined && (cancelling.has(orderId) || named.some((other) => other.orderId === orderId))) {
       continue;
     }
+    if (reservation !== undefined) {
+      if (sends.has(reservation.sendId)) continue;
+      sends.add(reservation.sendId);
+    }
     named.push({
-      ...(entry.id === undefined ? {} : { orderId: entry.id }),
+      ...(orderId === undefined ? {} : { orderId }),
       side: entry.side,
       price: entry.trigger ?? entry.price,
       nativeSize: entry.nativeSize,

@@ -1165,6 +1165,50 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(counted(state, enforcedRiskBook({ orders: [stale] }))).toBeCloseTo(0.01, 12);
     });
 
+    for (const side of [LONG, SHORT]) {
+      it(`${side}: a close by stop names an order with an unanswered amend once, and not while its cancel is in flight`, () => {
+        const isLong = side === LONG;
+        const m = (x: number) => (isLong ? x : 120_000 - x);
+        const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+        const placed = reserveAll(send('c1', 0.004, { side: entrySide, price: m(59_500), marketFilled: false }));
+        const acked = acknowledgeSend(placed, 'c1', { venueOrderIds: ['v1'], readAfter: 1 });
+        // the amend's terms differ from the row's: the venue holds one of them, and the reservation reads both
+        const state = reserveAmend(acked, amendOf('a1', m(59_600), 0.004, { side: entrySide }));
+        const row = limitEntry(side, m(59_500), 0.004, { id: 'v1', clientOrderId: 'c1' });
+        const bookWith = (entry: Order) =>
+          withReservations(
+            enforcedRiskBook({
+              maxLoss: { kind: 'amount', value: 100 },
+              positions: [openPosition(side, 0.02, 60_000)],
+              orders: [stopOrder(side, m(59_000), 0, { id: 'sl' }), entry],
+            }),
+            state,
+            ACCOUNT,
+            SYMBOL,
+          );
+        // the amend's layer is an entry of its own in the book, with no id
+        expect(bookWith(row).extraEntries).toEqual([
+          expect.objectContaining({ side: entrySide, price: m(59_600), nativeSize: 0.004 }),
+        ]);
+        expect(bookWith(row).extraEntries?.[0]).not.toHaveProperty('id');
+        const past = {
+          orderId: 'sl',
+          fromPrice: m(59_000),
+          toPrice: m(60_100),
+          fromNativeSize: 'whole' as const,
+          toNativeSize: 'whole' as const,
+          reduceOnly: true,
+        };
+        expect(decideStopEdit(bookWith(row), side, past, 'refuse')).toMatchObject({
+          kind: 'allow',
+          warning: { entries: [{ orderId: 'v1', side: entrySide, price: m(59_500), nativeSize: 0.004 }] },
+        });
+        expect(decideStopEdit(bookWith({ ...row, status: OrderStatus.Canceling }), side, past, 'refuse')).toEqual({
+          kind: 'allow',
+        });
+      });
+    }
+
     it('Claude A P4 and P4b: refusing the second drag never releases the placed send or its heard fill', () => {
       let state = recordFill(resting('c1', 0.04), fill('v1', 0.03, 2, 59_500), 0);
       state = reserveAmend(state, amendOf('a1', 59_600, 0.03));
@@ -7114,7 +7158,14 @@ describe("Luke's review (TEAL-485)", () => {
   };
 
   type VenueStop = { readonly price: number; readonly size: number | 'whole'; readonly exit: number; bracket?: true };
-  type VenueEntry = { readonly id: string; readonly price: number; readonly size: number; readonly bracket?: number };
+  /** `at`: where it fills on the walk, where that is not its fill price (at the market, for what fills at once). */
+  type VenueEntry = {
+    readonly id: string;
+    readonly price: number;
+    readonly size: number;
+    readonly bracket?: number;
+    readonly at?: number;
+  };
   type VenueLot = { size: number; readonly price: number; readonly id: string };
   /**
    * The venue truth of the stop-edit and opening properties: price walks toward the stops, filling each entry (its fee
@@ -7161,7 +7212,7 @@ describe("Luke's review (TEAL-485)", () => {
     const stranded = new Set<string>();
     type State = { lots: VenueLot[]; closed: number; live: VenueStop[]; queue: readonly VenueEntry[] };
     const walk = ({ lots, closed: sum, live, queue }: State): void => {
-      const reached = [...queue, ...live].map((event) => event.price);
+      const reached = [...queue.map((entry) => entry.at ?? entry.price), ...live.map((stop) => stop.price)];
       if (reached.length === 0) {
         const open = lots.filter((lot) => lot.size > 1e-9);
         for (const lot of open) stranded.add(lot.id);
@@ -7171,7 +7222,7 @@ describe("Luke's review (TEAL-485)", () => {
       }
       const price = reached.reduce((first, p) => (after(first, p) ? p : first));
       for (const entry of queue) {
-        if (entry.price !== price) continue;
+        if ((entry.at ?? entry.price) !== price) continue;
         walk({
           lots: [...lots.map((lot) => ({ ...lot })), { size: entry.size, price: entry.price, id: entry.id }],
           closed: sum + fee * entry.size * entry.price,
@@ -10635,7 +10686,26 @@ describe("Luke's review (TEAL-485)", () => {
        */
       const worlds = (dropOnFlat = false, bare = false) => {
         const all: ReturnType<typeof walkVenue>[] = [];
-        const live = stops.filter((s) => !wrongSide(s)).map((s) => ({ price: s.price, size: s.size, exit: exitOf(s) }));
+        // what fills at once, a stop past the market and an entry at or past it, does so at the market, in either order
+        const market = at(60_000);
+        const atOnce = (price: number) => !after(price, market);
+        const live = stops
+          .filter((s) => !wrongSide(s))
+          .map((s) => ({ price: atOnce(s.price) ? market : s.price, size: s.size, exit: exitOf(s) }));
+        const riderLot: VenueLot[] = [{ size: rider, price: riderFill, id: 'rider' }];
+        // the rider never fills, or fills at once; beside a stop past the market, either before or after it (one world
+        // per kind always, so worlds before and after an edit pair up). `bare` leaves out the rider landing after: a send
+        // in flight may land after any close, never refused (R3), as after a close by stop
+        const riderWorlds: { riderLots: VenueLot[]; riderEntry: VenueEntry[] }[] =
+          rider > 0
+            ? [
+                { riderLots: [], riderEntry: [] },
+                { riderLots: riderLot, riderEntry: [] },
+                !bare && stops.some((s) => atOnce(s.price))
+                  ? { riderLots: [], riderEntry: [{ id: 'rider', price: riderFill, size: rider, at: market }] }
+                  : { riderLots: riderLot, riderEntry: [] },
+              ]
+            : [{ riderLots: [], riderEntry: [] }];
         for (let mask = 0; mask < (bare ? 1 : 1 << entries.length); mask++) {
           const kept = entries
             .filter((_, i) => mask & (1 << i))
@@ -10643,8 +10713,7 @@ describe("Luke's review (TEAL-485)", () => {
           for (const terms of bare ? heldTerms : termsWorlds) {
             for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
               for (const drop of [false, 'brackets', ...(dropOnFlat ? ['all' as const] : [])] as const) {
-                // the rider never fills, or fills at once
-                for (const riderLots of rider > 0 ? [[], [{ size: rider, price: riderFill, id: 'rider' }]] : [[]]) {
+                for (const { riderLots, riderEntry } of riderWorlds) {
                   all.push(
                     walkVenue({
                       isLong,
@@ -10656,7 +10725,9 @@ describe("Luke's review (TEAL-485)", () => {
                         terms.lots.reduce((total, lot) => total + FEE * lot.size * lot.price, 0),
                       stops: live,
                       brackets: terms.brackets,
-                      entries: [...kept, ...terms.entries],
+                      entries: [...kept, ...terms.entries, ...riderEntry].map((e) =>
+                        atOnce(e.price) && e.at === undefined ? { ...e, at: market } : e,
+                      ),
                       mode,
                       dropOnFlat: drop,
                     }),
@@ -11651,9 +11722,13 @@ describe("Luke's review (TEAL-485)", () => {
           p.entries.some((e) => e.id === order.id && e.bracket === 'none') ? null : undefined,
       };
     };
-    /** The property's venue truth: every world of `walkVenue` over the entries kept and the reservations' terms. */
-    const venueOf = (p: Pinned, isLong: boolean) => {
+    /**
+     * The property's venue truth: every world of `walkVenue` over the entries kept and the reservations' terms. What
+     * fills at once does so at the market in either order, or with `first`, a stop or an entry first.
+     */
+    const venueOf = (p: Pinned, isLong: boolean, first?: 'stop' | 'entry') => {
       const after = (a: number, b: number) => (isLong ? a < b : a > b);
+      const later = 60_000 + (isLong ? -0.001 : 0.001);
       const exitAt = (price: number) => price * (isLong ? 1 - BUFFER : 1 + BUFFER);
       const exitOf = (s: PinnedStop) => {
         if (!after(s.price, 60_000)) return exitAt(60_000);
@@ -11662,7 +11737,15 @@ describe("Luke's review (TEAL-485)", () => {
       };
       const wrongSide = (s: PinnedStop) =>
         s.limit !== undefined && (after(s.price, s.limit) || (!after(s.price, 60_000) && after(60_000, s.limit)));
-      const live = p.stops.filter((s) => !wrongSide(s)).map((s) => ({ price: s.price, size: s.size, exit: exitOf(s) }));
+      // what fills at once, a stop past the market and an entry at or past it, does so at the market, in either order
+      const atMarket = (price: number) => !after(price, 60_000);
+      const live = p.stops
+        .filter((s) => !wrongSide(s))
+        .map((s) => ({
+          price: atMarket(s.price) ? (first === 'entry' ? later : 60_000) : s.price,
+          size: s.size,
+          exit: exitOf(s),
+        }));
       let worst = 0;
       for (let mask = 0; mask < 1 << p.entries.length; mask++) {
         const kept = p.entries
@@ -11679,7 +11762,9 @@ describe("Luke's review (TEAL-485)", () => {
                 closed: terms.lots.reduce((total, lot) => total + FEE * lot.size * lot.price, 0),
                 stops: live,
                 brackets: terms.brackets,
-                entries: [...kept, ...terms.entries],
+                entries: [...kept, ...terms.entries].map((e) =>
+                  atMarket(e.price) ? { ...e, at: first === 'stop' ? later : 60_000 } : e,
+                ),
                 mode,
                 dropOnFlat: drop,
               });
@@ -12027,6 +12112,14 @@ describe("Luke's review (TEAL-485)", () => {
         const closer = edit(book, 'full', moved.stops[0].price);
         expect(readEnforcedRiskBudget(bookOf(book, isLong), side)).toBeNull();
         expect(decideStopEdit(bookOf(book, isLong), side, closer, 'refuse')).toEqual({ kind: 'allow' });
+        // the venue walks `now` filling before the stop past the market and after it, and either order prices apart
+        for (const p of [book, moved]) {
+          const [stopFirst, entryFirst] = [venueOf(p, isLong, 'stop'), venueOf(p, isLong, 'entry')];
+          expect(stopFirst).toBeCloseTo(isLong ? 18.45 : 18.54, 2);
+          expect(entryFirst).toBeCloseTo(isLong ? 28.42 : 28.54, 2);
+          expect(venueOf(p, isLong)).toBe(Math.max(stopFirst, entryFirst));
+        }
+        expect(venueOf(moved, isLong, 'stop')).toBeLessThanOrEqual(venueOf(book, isLong, 'stop'));
         expect(venueOf(moved, isLong)).toBeLessThanOrEqual(venueOf(book, isLong));
         // across the resting entry it is modelled, and the stop past the market leaves it unpriced
         const across = edit(book, 'full', sideOf(withStop(atOnceBook, 'full', 58_100)).stops[0].price);
@@ -12065,6 +12158,72 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'unknownSize',
         });
+      });
+
+      /** Long 0.02 @ 60,000 stopped whole at 59,000 (a short mirrored), max loss 100, beside `extra`. */
+      const stoppedBook = (...extra: Order[]) => {
+        const m = (x: number) => (isLong ? x : 120_000 - x);
+        return enforcedRiskBook({
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 0.02, 60_000)],
+          orders: [stopOrder(side, m(59_000), 0, { id: 'sl' }), ...extra],
+        });
+      };
+      const at = (x: number) => (isLong ? x : 120_000 - x);
+      const farther = {
+        orderId: 'sl',
+        fromPrice: at(59_000),
+        toPrice: at(50_000),
+        fromNativeSize: 'whole' as const,
+        toNativeSize: 'whole' as const,
+        reduceOnly: true,
+      };
+
+      it(`${side}: a take profit past the market is no stop: it is left out of the walk, as before TEAL-495`, () => {
+        const plain = stoppedBook();
+        for (const type of [OrderType.TakeProfit, OrderType.Conditional]) {
+          const book = stoppedBook(stopOrder(side, at(61_000), 0, { id: 'tp', type, close: true }));
+          // walked as a stop at the market it priced 1.2 and let the stop move 10,000 farther, to a loss of 200
+          const budget = readEnforcedRiskBudget(book, side);
+          expect(budget?.committedLoss).toBeGreaterThan(20);
+          expect(budget).toEqual(readEnforcedRiskBudget(plain, side));
+          for (const mode of ['refuse', 'snap'] as const) {
+            expect(decideStopEdit(book, side, farther, mode)).toEqual(decideStopEdit(plain, side, farther, mode));
+          }
+          expect(decideStopEdit(book, side, farther, 'refuse')).toMatchObject({
+            kind: 'refuse',
+            reason: 'exceedsMaxLoss',
+          });
+          // nor does it mark the side past the market for an opening
+          expect(decideEnforcedRisk(book, opening())).toEqual(decideEnforcedRisk(plain, opening()));
+          expect(decideEnforcedRisk(book, opening())).not.toMatchObject({ reason: 'pastMarket' });
+        }
+        // a stop there fires at once and closes the trade: the stop behind it is moot, and an opening may land either side
+        const stop = stoppedBook(stopOrder(side, at(61_000), 0, { id: 'past' }));
+        expect(readEnforcedRiskBudget(stop, side)?.committedLoss).toBeLessThan(2);
+        expect(decideStopEdit(stop, side, farther, 'refuse')).toEqual({ kind: 'allow' });
+        expect(decideEnforcedRisk(stop, opening())).toMatchObject({ kind: 'refuse', reason: 'pastMarket' });
+        const trailing = stoppedBook(stopOrder(side, at(61_000), 0, { id: 'past', type: OrderType.TrailingStopLoss }));
+        expect(decideEnforcedRisk(trailing, opening())).toMatchObject({ kind: 'refuse', reason: 'pastMarket' });
+      });
+
+      it(`${side}: a stop past the market that closes nothing there marks nothing`, () => {
+        const plain = stoppedBook();
+        const closesNothing = [
+          // sized, with nothing left to close
+          stopOrder(side, at(60_010), 0.01, { id: 'spent', remaining: 0 }),
+          // a stop-limit whose limit is beyond the market: fired, it rests there unfilled
+          stopOrder(side, at(60_010), 0, { id: 'rests', extra: { conditionalOrderPrice: at(60_020) } }),
+        ];
+        for (const order of closesNothing) {
+          const book = stoppedBook(order);
+          expect(readEnforcedRiskBudget(book, side)).toEqual(readEnforcedRiskBudget(plain, side));
+          expect(decideEnforcedRisk(book, opening())).toEqual(decideEnforcedRisk(plain, opening()));
+          expect(decideEnforcedRisk(book, opening())).not.toMatchObject({ kind: 'refuse' });
+        }
+        // one that closes size still does
+        const live = stoppedBook(stopOrder(side, at(60_010), 0.01, { id: 'live' }));
+        expect(decideEnforcedRisk(live, opening())).toMatchObject({ kind: 'refuse', reason: 'pastMarket' });
       });
 
       it(`${side}: a stop-limit moved past the market with its limit beyond it is no close, and is modelled`, () => {

@@ -154,12 +154,18 @@ before editing:
   it, and protects nothing where its limit is beyond it. A stop exactly at the
   market is one of these (seed 55,100,001 run 6,872, short: priced at its far
   limit there, a move back to the loss side passed and took the venue from
-  3.18 to 33.35 past a max loss of 20). What fills at once
+  3.18 to 33.35 past a max loss of 20). Only a stop by type (`StopLoss`,
+  `TrailingStopLoss`) fires at once: past the market any other trigger exit
+  (a take profit, a direction-free conditional) may fill only on a favourable
+  move, and is left out of the walk as before. A stop marks the side only where
+  it closes size there: a sized one with nothing left, or a stop-limit whose
+  limit is beyond the market, fires and leaves the position as it was. What fills at once
   (a market or profit-side entry, a heard fill, a candidate's at-once legs, a
   place held from the start) may fill before that stop, closed with the
   position, or after it with the stop gone: a new order is sent after it.
   The walk prices only the first, so beside any of them the model is unknown
-  (`pastMarket`): the budget reads null, openings refuse `pastMarket`, and stop
+  (`pastMarket`): the budget reads null, an opening that fills at once (a
+  market add, a marketable or profit-side leg) refuses `pastMarket`, and stop
   edits follow the data-gap rules, rule B included (below). Every other edit
   beside such a stop, or moving it back, is modelled as usual against that
   trade.
@@ -187,8 +193,10 @@ before editing:
   is worse than a market exit at the new trigger, is not closer. A known
   model's closer refusals (`beyondLastStop`, `exceedsMaxLoss`, TEAL-485) are
   unchanged (TEAL-512). Cancels never reach the gate, so they are always
-  admitted; reduce-only closes pass as `reducing`. Openings beside a stop past
-  the market still refuse `pastMarket`. The stop-edit property fails any such
+  admitted; reduce-only closes pass as `reducing`. An opening that fills at
+  once beside a stop past the market still refuses `pastMarket`; one that rests
+  on the loss side with its own stop, where nothing else fills at once, fills
+  after that stop and is modelled as usual. The stop-edit property fails any such
   closer edit refused beside a stop past the market, with no budget, or with a
   gap reason, and holds every admitted edit to the venue.
 - **A stop edit is judged from its own old and new price.** `decideStopEdit`
