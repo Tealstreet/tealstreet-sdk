@@ -21,6 +21,8 @@ const NO_GAPLESS_REPLACE: Readonly<Partial<Record<ExchangeName, string>>> = {
   binance: 'it allows one whole-position stop per side and cannot move it in place',
   binanceinverse: 'it allows one whole-position stop per side and cannot move it in place',
   binancepm: 'it allows one whole-position stop per side and cannot move it in place',
+  // a Binance clone: closePosition stops, and an amend is a cancel then a new order (review of #4207)
+  asterdex: 'it allows one whole-position stop per side and cannot move it in place',
 };
 
 export const autoStopVenueSupport = (exchangeName: string): AutoStopVenueSupport => {

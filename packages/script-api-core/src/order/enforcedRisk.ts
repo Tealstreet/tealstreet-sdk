@@ -2344,7 +2344,15 @@ export const autoStopPrice = (
     reference,
   );
   const exitSide = isLong ? OrderSide.Sell : OrderSide.Buy;
-  const kept = book.orders.filter((order) => order.id !== options.stopOrderId);
+  // Every loss-side stop on the side is auto stop loss's and is moved to the price, so none is walked at its own
+  // trigger: a closer one would let the search run past the max loss once the host moves it too (review of #4207).
+  const ownedStop = (order: Order) =>
+    order.side === exitSide &&
+    order.type !== OrderType.Limit &&
+    order.type !== OrderType.Market &&
+    (order.reduceOnly || order.close === true || order.amount === 0) &&
+    !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference));
+  const kept = book.orders.filter((order) => order.id !== options.stopOrderId && !ownedStop(order));
   const open = position.nativeSize > 0;
   const sideKey = isLong ? 'long' : 'short';
   const worldAt = (price: number): EnforcedRiskBook => ({
@@ -2378,7 +2386,9 @@ export const autoStopPrice = (
       ...(legs.length > 0 ? { candidateLegs: legs, attachedStop: price } : {}),
     });
     if (model.unknown) unknown = true;
-    return coversEveryEntry(model) && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+    return (
+      coversEveryEntry(model) && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON
+    );
   };
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick

@@ -32,8 +32,15 @@ const round = (price: number) => Math.round(price / TICK) * TICK;
 const heldAt = (book: EnforcedRiskBook, side: PositionSide, price: number, stopId = 'auto'): EnforcedRiskBook => {
   const entrySide = side === Long ? OrderSide.Buy : OrderSide.Sell;
   const open = book.positions.some((p) => p.side === side && (p.extra?.contractsNative ?? 0) > 0);
+  const exitSide = side === Long ? OrderSide.Sell : OrderSide.Buy;
+  const reference = book.referencePrice;
+  // the host moves every loss-side stop on the side to the price; the whole stop there covers what each closed
+  const lossStop = (o: Order) =>
+    o.side === exitSide &&
+    (o.reduceOnly || o.close === true || o.amount === 0) &&
+    (side === Long ? o.price < reference : o.price > reference);
   const orders: Order[] = book.orders
-    .filter((o) => o.id !== stopId)
+    .filter((o) => o.id !== stopId && !lossStop(o))
     .map((o) => (o.side === entrySide && !o.reduceOnly ? { ...o, stopLoss: price } : o));
   return {
     ...book,
@@ -71,6 +78,36 @@ describe('autoStopPrice', () => {
     expect(result.price).toBeLessThan(59_100);
     expect(withinAt(book, Long, result.price)).toBe(true);
     expect(withinAt(book, Long, round(result.price - TICK))).toBe(false);
+  });
+
+  it('ignores a closer stop on the side, since auto stop loss moves it to the price too', () => {
+    const position = openPosition(Long, 0.1, 60_000);
+    const alone = autoStopPrice(enforcedRiskBook({ positions: [position] }), Long);
+    const withCloser = enforcedRiskBook({
+      positions: [position],
+      orders: [
+        { ...stopOrder(Long, 59_500, 0, { id: 'whole' }), symbol: 'BTCUSDT' },
+        { ...stopOrder(Long, 59_900, 0.05, { id: 'child' }), symbol: 'BTCUSDT' },
+      ],
+    });
+    const result = autoStopPrice(withCloser, Long, { stopOrderId: 'whole' });
+    expect(result).toEqual(alone);
+    if (result.kind !== 'price') throw new Error('expected a price');
+    expect(withinAt(withCloser, Long, result.price)).toBe(true);
+  });
+
+  it('walks a manual whole stop at the price when no stop is named', () => {
+    const position = openPosition(Long, 0.1, 60_000);
+    const alone = autoStopPrice(enforcedRiskBook({ positions: [position] }), Long);
+    const manual = enforcedRiskBook({
+      positions: [position],
+      orders: [{ ...stopOrder(Long, 59_950, 0, { id: 'manual' }), symbol: 'BTCUSDT' }],
+    });
+    const result = autoStopPrice(manual, Long);
+    expect(result).toEqual(alone);
+    if (result.kind !== 'price') throw new Error('expected a price');
+    expect(result.price).toBeGreaterThan(1_000);
+    expect(withinAt(manual, Long, result.price)).toBe(true);
   });
 
   it('moves closer as resting entries are added and back as they are cancelled', () => {
@@ -168,7 +205,10 @@ describe('autoStopPrice', () => {
       const positions: Position[] = [];
       if (random() < 0.8) {
         const entry = round(60_000 + (random() - 0.5) * 400);
-        positions.push({ ...openPosition(side, Math.round((0.01 + random() * 0.1) * 1_000) / 1_000, entry), positionMode: mode });
+        positions.push({
+          ...openPosition(side, Math.round((0.01 + random() * 0.1) * 1_000) / 1_000, entry),
+          positionMode: mode,
+        });
       }
       if (hedge) {
         const other = side === Long ? Short : Long;
@@ -231,6 +271,7 @@ describe('autoStopVenueSupport', () => {
     const binance = autoStopVenueSupport('binance');
     expect(binance.supported).toBe(false);
     expect(autoStopUnavailableMessage('Binance', binance)).toMatch(/^Auto stop loss isn't available on Binance yet: /);
+    expect(autoStopVenueSupport('asterdex').supported).toBe(false);
     expect(autoStopVenueSupport('nonsense')).toEqual({ supported: false, why: 'it is not a known venue' });
   });
 });

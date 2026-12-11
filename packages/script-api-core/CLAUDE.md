@@ -951,6 +951,11 @@ outward. Rules worth knowing:
   an entry filling after that opens unprotected (round 16). Because every stop
   sits at one price, a position-scoped attached stop (Phemex, HyroTrader) is
   equivalent to an order-scoped one for this feature.
+- **Every loss-side stop on the side is walked at `p`, never its own trigger.**
+  The host moves them all there (attached children such as Bybit's
+  `__stop_loss` rows, sized and manual stops), so `autoStopPrice` drops them
+  and walks the one whole stop. Walking a closer one at its own trigger let
+  the search run outward and land past the max loss once the host moved it.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded
@@ -963,8 +968,8 @@ outward. Rules worth knowing:
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
   `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
   cannot hold a replacement beside the old stop, everything else keeps a
-  sized reduce-only stop. Binance is refused by name: one whole stop per side
-  that cannot be moved in place. Add a venue to `NO_GAPLESS_REPLACE` only
+  sized reduce-only stop. Binance and AsterDEX are refused by name: one whole
+  stop per side that cannot be moved in place. Add a venue to `NO_GAPLESS_REPLACE` only
   with the reason it cannot move a stop without a gap.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
