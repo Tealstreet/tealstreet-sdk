@@ -160,15 +160,21 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     send: () => Promise<T>,
     settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
   ): Promise<T> => {
+    let ids: T;
     try {
-      const ids = await send();
-      settle?.({ ids: ids ?? [] });
-      return ids;
+      ids = await send();
     } catch (error) {
       settle?.({ error });
       throw error;
     }
+    // outside the try: a settle that throws must not settle again or report the sent order as failed
+    settle?.({ ids: ids ?? [] });
+    return ids;
   };
+
+  /** The write log names what was sent, not what was asked for. */
+  const sizedSummary = (summary: string, admitted: HostOpeningAdmission | undefined): string =>
+    admitted?.sizing?.length ? `${summary} (${admitted.sizing.map((sizing) => sizing.reason).join(' ')})` : summary;
 
   /** Every write calls this first. A host that declines writes declines ALL
    *  of them, including any added later — which is the failure mode nine
@@ -342,7 +348,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const settle = admitted?.reserve();
         const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrder', account, summary, true, { orderIds });
+        observe('placeOrder', account, sizedSummary(summary, admitted), true, { orderIds });
         const sizing = admitted?.sizing?.[0];
         return { orderIds, ...(sizing ? { sizing } : {}) };
       } catch (error) {
@@ -368,7 +374,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const settle = admitted?.reserve();
         const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrders', account, summary, true, { orderIds });
+        observe('placeOrders', account, sizedSummary(summary, admitted), true, { orderIds });
         return { orderIds, ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}) };
       } catch (error) {
         const partial = ScriptBatchOrderError.from(error);

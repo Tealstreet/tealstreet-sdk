@@ -119,6 +119,16 @@ describe('createCoreAdapter enforced risk admission', () => {
     expect(settle).toHaveBeenCalledWith({ error: failure });
   });
 
+  it('a settle that throws after the send settles exactly once', async () => {
+    const settle = vi.fn(() => {
+      throw new Error('ledger write failed');
+    });
+    const f = fixture((_account, orders) => ({ orders, reserve: () => settle }));
+    await expect(f.adapter.placeOrder(limit(2), 'main')).rejects.toThrow('ledger write failed');
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(f.sent).toHaveLength(1);
+  });
+
   it('refuses an admission that does not answer every order', async () => {
     const f = fixture((_account, orders) => ({ orders: orders.slice(1), reserve: () => () => {} }));
     await expect(f.adapter.placeOrders([limit(1), limit(2)], 'main')).rejects.toThrow('returned 1 orders for 2');
