@@ -388,6 +388,24 @@ it('preserves a closed settled-write command through worker classification and S
   }
 });
 
+// TEALSTREET-NEXT-F3T: a read that hit the host's 120 s command wait reported no action at all.
+it('names a failed read command through worker classification and Sentry tags, apart from writes', () => {
+  const timeout = Object.assign(new Error('This action timed out after 120000 ms'), {
+    name: 'CommandTimeoutError', code: 'COMMAND_TIMEOUT', command: 'fetchOrderHistory', timeoutMs: 120000,
+  });
+  const restored = deserializeCommandError(structuredClone(serializeCommandError(timeout)));
+  const classified = classifiedError(restored);
+  expect(classified).toEqual({ readCommand: 'fetchOrderHistory' });
+  expect(exchangeErrorTags(classified)).toEqual({ error_read_command: 'fetchOrderHistory' });
+  expect(exchangeErrorTags(restored)).toEqual({ error_read_command: 'fetchOrderHistory' });
+  // A write keeps its own tag and never doubles as a read.
+  expect(exchangeErrorTags({ command: 'placeOrders' })).toEqual({ error_command: 'placeOrders' });
+  for (const command of ['fetchOHLCV', 'PRIVATE_COMMAND_CANARY', 'subscribeCandles', {}, 7]) {
+    expect(classifiedError({ command })).toBeUndefined();
+    expect(exchangeErrorTags({ readCommand: command })).not.toHaveProperty('error_read_command');
+  }
+});
+
 it('never copies arbitrary command text into classified error tags', () => {
   for (const command of ['apiKey=PRIVATE_COMMAND_CANARY', 'https://signed?secret=PRIVATE_COMMAND_CANARY',
     'fetchOHLCV', '__proto__', {}, 123]) {
