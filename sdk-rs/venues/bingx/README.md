@@ -81,7 +81,7 @@ and calibrated `protocol_now()` and caller-supplied bounds can both carry one.
 
 Writes are sequenced and never retried after transport failures. A refusal
 BingX makes before processing, a bad signature (100001) or a stale timestamp
-(109400 naming it), is re-signed and resent once on the initial write; later
+(109400 or 100421 naming it), is re-signed and resent once on the initial write; later
 ordered writes never resend after an accepted prefix. A timestamp resend reads
 BingX server time and recalibrates this account's signing clock. Batch inputs
 are formatted before the first write, retaining the existing input rules. Caller IDs are honored verbatim on
@@ -336,6 +336,47 @@ missing scope or generation capacity falls back to global uncertainty. Versions
 1–5 still import: their links and pending evidence retain their prior meaning,
 without supersession or market authority. Versions 1–4 still imply pending overflow
 uncertainty. No transport Unknown is resent.
+
+## Bracket links across an engine restart (TEAL-501)
+
+VENUE_STATE carries the links only between live engines. A sleep-wake rebuild,
+a re-registration or a reload starts a new engine with none, so cancelling an
+entry placed before it could only name its legs (TEALSTREET-NEXT-F5X).
+The engine now also exports its links as restart state
+(`Engine::export_restart_state`, `safe_cex_engine::restart_state`) sealed for an
+account scope the host chooses. The web page engine keeps it in the tab's
+sessionStorage under `bingx:` and a SHA-256 of the environment and API key (never the key) and
+gives it to the next page engine for that account
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
+every order write and every source frame the page engine applies, since a
+reload runs no dispose, and an engine that exports nothing removes it. Restored links go
+through the handoff import above, so a leg is still cancelled only by the exact
+order ID it was placed with, after the checks of step 3. The ruling stands:
+legs are never matched by price, size or order-ID adjacency.
+
+- **One account.** A record sealed for another scope is refused before any of
+  it is read; the host drops a record the engine refuses.
+- **Fail closed.** Another version, malformed JSON, links outside the 768-row
+  bounds or an invalid link applies nothing, and the account behaves as before.
+- **Bounded.** Besides those bounds, once the store's orders are loaded an
+  order this engine saw open and the store now shows closed or cancelled (or no
+  longer holds even a lost copy of) leaves the record, and a closed linked entry
+  takes its whole bracket (legs, pending placements, scopes, proofs). An entry
+  not yet seen open, omitted from a snapshot, or mid-create, -amend or -cancel stays.
+- **Pending legs stay pending.** A leg placement never confirmed still names its
+  leg "may still be open" after the restart instead of settling on an empty read.
+- **Lost pending evidence keeps nothing.** A session whose pending-placement
+  evidence overflowed exports no links, and a record claiming that overflow is
+  refused, so the bit that fences exact IDs is never stripped from them.
+  The incomplete-lineage marker describes only the exporting session, so the new
+  engine starts without it, as every restarted engine did before.
+
+Residuals: the tab's sessionStorage does not reach a new tab or another device,
+which still name their legs; a hosted (DELEGATED) engine keeps its own links in
+memory and is unaffected. Live check: not yet run, for want of a team BingX key;
+`tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
+a closed entry, a stale restored leg, a pending leg, lost pending evidence,
+another account's record and corrupt records.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
 

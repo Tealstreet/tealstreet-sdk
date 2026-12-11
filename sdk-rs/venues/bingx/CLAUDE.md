@@ -24,6 +24,11 @@ open-orders read on the data source (F51), never per routine update or in a loop
 Exact native leg IDs still cascade under lost-lineage uncertainty, but never
 override explicit pending legs or the transported pending-overflow bit.
 
+Placement links also survive an engine restart (TEAL-501): the engine exports them as
+scoped restart state and the web page engine restores them per account from the tab's
+sessionStorage. Other scopes and unreadable records apply nothing; closed brackets are
+pruned. See README "Bracket links across an engine restart".
+
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
 

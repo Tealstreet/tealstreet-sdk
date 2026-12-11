@@ -837,6 +837,23 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** Venue state to keep for `scope` (the host's account key) across an engine
+   * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
+  exportRestartState(scope) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.exportRestartState !== 'function') return undefined;
+    return this.invoke(this.engine.exportRestartState, scope) ?? undefined;
+  }
+
+  /** Restore what an earlier engine for the same `scope` exported. `false`, applying
+   * nothing, for another account's record, an unreadable one, or an older build. */
+  restoreRestartState(scope, record) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.restoreRestartState !== 'function') return false;
+    const bytes = record instanceof Uint8Array ? record : new Uint8Array(record);
+    return this.invoke(this.engine.restoreRestartState, scope, bytes) === true;
+  }
+
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
    * that starts late or skipped frames; later flushes apply on top of it. */
   snapshot() {

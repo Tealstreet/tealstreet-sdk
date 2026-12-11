@@ -68,7 +68,7 @@ pub enum Pending {
         valid: bool,
     },
     Signed(Box<Signed>),
-    /// The unsigned server-time read after a 109400 timestamp refusal.
+    /// The unsigned server-time read after a timestamp refusal (109400 or 100421).
     Clock(clock::Probe),
     /// One FetchLeverage read under its engine-admitted metadata Plan.
     Metadata(Box<account::MetadataLeg>),
@@ -1059,6 +1059,12 @@ impl Venue for Bingx {
             cx.venue_state_unreadable("Unreadable BingX venue state from the data source");
         }
     }
+    fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        Some(self.trading.export_restart_links(store))
+    }
+    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+        self.trading.restore_restart_links(state)
+    }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.refresh_observed(cx.store);
     }
@@ -1166,6 +1172,7 @@ impl Venue for Bingx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     }

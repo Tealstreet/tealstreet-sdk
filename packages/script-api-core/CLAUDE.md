@@ -46,6 +46,11 @@ stays reserved until evidence tied to it releases it, never on a timer) and
 captured account binding; nothing here reads a store. Rules worth knowing
 before editing:
 
+- **A max loss number never crosses kinds.** `maxLossByKind` remembers the
+  last value per kind (exempt overrides keep theirs); switching kinds takes
+  `enforcedRiskMaxLossValueFor`, which returns that kind's own value, 1%, or
+  1% of the adjusted balance in whole units, else `undefined`, never the
+  other kind's number. Carrying it turned 1% into $1 and $1000 into 1000%.
 - **Reducing parts return before any size check** (R3). `classifyExposure`
   runs first; a reduce-only order or close path never reaches the forward
   function.
@@ -589,6 +594,12 @@ before editing:
   deliberate fail-closed behaviour; each host must put the trigger (or a
   trailing stop's current trigger) in `price`, or venues that report trailing
   stops at 0 until activated lock openings on those accounts.
+- **Host contract (TEAL-461, TEAL-469): every TWAP slice and chase re-price is
+  its own candidate.** Every TWAP slice and chase re-price is its own
+  candidate, gated and reserved when sent; a slice that cannot carry a stop
+  refuses `restingNeedsStop`. Why: a TWAP or chase gated once could fire a
+  later slice after a take profit flattens the position, and that slice would
+  open unstopped.
 - **Refusals carry their message.** `enforceOpeningRisk`'s `send: false` and a
   refused stop edit both return `message`, so every client says the same thing.
   An `unknownBracket` refusal also carries `unknownBracketEntries`, so a host
@@ -677,35 +688,38 @@ before editing:
     its worst terms until that read, and the leg's unowned fills on its side
     count too. The trader clears an order the venue shows final; its unheard
     fills are covered either way.
-- **A market rider's unabsorbed fill never wedges a side** (round 17, lead
-  merge requirement). A market rider is an at-once opening admitted riding an
+- **A market rider's unabsorbed fill never wedges a side, with one accepted
+  edge** (round 17, lead merge requirement). The edge (review A N1): a rider
+  that timed out with no venue id, sitting beside a resting entry, stays
+  blocked until the trader cancels that entry; the next read then releases it.
+  A market rider is an at-once opening admitted riding an
   open position's stops, reserved with `bracketStop: null`
-  (`src/order/enforcedRisk.ts:1137`). Until released, its heard fills and its
+  (`src/order/enforcedRisk.ts`). Until released, its heard fills and its
   unheard remainder are entries with `stop: null`
-  (`src/order/enforcedRiskReservations.ts:1121`, `:1148`), so once the
+  (`src/order/enforcedRiskReservations.ts:1152`, `:1175`), so once the
   position is flat they read as filling past the last stop and every opening
-  on the side refuses `beyondLastStop` (`src/order/enforcedRisk.ts:734`).
+  on the side refuses `beyondLastStop` (`src/order/enforcedRisk.ts`).
   Three evidence paths release it, each tested on its own, long and short:
   - (a) A position frame that absorbs the fill: `absorbFills`
-    (`src/order/enforcedRiskReservations.ts:886`) credits fills in every
-    explanation of the move, and `releaseAbsorbed` (`:413`, called at `:919`)
+    (`src/order/enforcedRiskReservations.ts:889`) credits fills in every
+    explanation of the move, and `releaseAbsorbed` (`:416`, called at `:922`)
     drops a send once all of its size is absorbed. Under the premise that
     every fill is heard before its frame, the flat frame always releases it.
   - (b) A venue read issued no earlier than `readAfter`: `applyVenueRead`
-    (`:953`) releases a send whose order the read proves gone (`:961`–`:976`,
-    the `readAfter` gate at `:967`), fill heard or not, and resyncs the
-    journal (`:983`). Without a venue id (a timeout), the rider is gone only
+    (`:956`) releases a send whose order the read proves gone (`:964`–`:980`,
+    the `readAfter` gate at `:969`–`:970`), fill heard or not, and resyncs the
+    journal (`:986`). Without a venue id (a timeout), the rider is gone only
     once no opening order is open on its side, so beside a resting entry the
     trader's cancel (never gated) comes first.
-  - (c) The trader's Clear: `clearReservation` (`:580`, `:587`) drops the
+  - (c) The trader's Clear: `clearReservation` (`:583`, `:590`) drops the
     send. What the position may not hold yet keeps counting as filled lots
-    with no bracket of their own (`clearedSide`, `:1092`), which are
+    with no bracket of their own (`clearedSide`, `:1095`), which are
     bracket-unknown and price at `farthestBrackets`
-    (`src/order/enforcedRisk.ts:705`), so an opening that fits is admitted.
-    With the record unreadable they refuse `unknownBracket` (`:696`) until
+    (`src/order/enforcedRisk.ts`), so an opening that fits is admitted.
+    With the record unreadable they refuse `unknownBracket` until
     path (a) or (b) shows the position: fail-closed, not a wedge.
   - Nothing releases on time. `acknowledgeSend` at the answer or timeout
-    only sets `readAfter` (`src/order/enforcedRiskReservations.ts:491`), and
+    only sets `readAfter` (`src/order/enforcedRiskReservations.ts:494`), and
     a read issued before it proves nothing gone.
   - The core models Clear only as the ledger operation. Its three guards are
     host obligations (TEAL-469): the trader's confirm, the server-side
@@ -716,13 +730,16 @@ before editing:
     resolves nothing: its outcome is unknown and the order may be working, so
     it keeps refusing the Clear until such a read. Answered as resting, it is
     a working order and refuses; answered and no longer working, it does not.
-    That cannot wedge: the read that resolves a timed-out rider is path (b),
-    which releases it. The reservation does not record answer against
+    That cannot wedge, bar the accepted edge above (a timed-out rider with no
+    venue id beside a resting entry waits for the trader's cancel of that
+    entry): the read that resolves a timed-out rider is path (b), which
+    releases it. The reservation does not record answer against
     timeout, so the host tracks resolution (TEAL-469).
   - The round-17 property (2,000 runs, long and short, 1-3 riders answered,
     timed out or unanswered, fills heard whole, split, in part or lost,
     frames at random, a take profit flattening) ends every blocked run with
-    one path and counts 0 wedged runs.
+    one path and counts 0 wedged runs (the accepted edge ends in path (b)
+    once the trader cancels the resting entry).
 - **Journals outlive their sends.** A journal is dropped only when it holds no
   fill, is not blind and its leg holds no send, so the next send's baseline
   never misses a fill heard while nothing was held.

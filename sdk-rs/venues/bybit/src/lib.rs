@@ -2993,6 +2993,7 @@ fn market_from_wire(m: &Instrument<'_>, variant: Variant, category: Category) ->
         is_spot: variant.is_spot().then_some(true),
         is_perpetual: Some(!variant.is_spot() && category != Category::Option && !expiring),
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }

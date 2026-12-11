@@ -22,7 +22,8 @@ legs and journal rows classify as `Place`, so HL's documented place refusals
 declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
 native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
 its journal holds the applied cancel and the `notSent` replacement, and nothing
-is fenced. A native modify's lost order reports Unknown instead.
+is fenced. A native modify's lost order reads the same way when HL's words after
+its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
@@ -143,10 +144,11 @@ with one exception. A price-only native modify of an unfilled entry keeps its
 children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
 same child oids and triggers under it. HL does not resize the children, so a size
 change, a partly filled entry (checked again by the sizing read), a leg, and a price
-that needs cancel-then-replace still refuse. Those refusals and the frame-fed
-unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
-warning with the way forward in the text (DZG, F1W), ahead of the generic post-only
-and quote refusals. A fill or size change seen after the sizing read withdraws the
+that needs cancel-then-replace still refuse. Those refusals carry the typed
+`PROTECTIVE_AMEND_REFUSED` NotSent warning with the way forward in the text (DZG),
+ahead of the generic post-only and quote refusals. The frame-fed unverified
+entry-linkage refusal (F1W) stays an untyped NotSent with its original "Hyperliquid
+amendment not sent: …" text, which NX already reports as its own expected refusal. A fill or size change seen after the sizing read withdraws the
 admission at the final release claim with the same warning. Linkage first seen after the
 sizing read still vetoes the write, and an admitted modify whose reply is lost or
 unproven keeps the unconfirmed-protection outcome. A definite refusal keeps its native
@@ -191,8 +193,15 @@ show that HL cancels the original first, then places the new order:
   The result names the new oid.
 - **`Error placing new order during modify: …`**: HL cancelled the original before
   the new order failed, so nothing rests. This reports the same lost-order outcome
-  as a refused cancel-then-replace replacement: the outcome is Unknown, the order
-  is noted as cancelled with its replacement declined, and nothing is resent. The
+  as a refused cancel-then-replace replacement: the order is noted as cancelled with
+  its replacement declined, and nothing is resent. A documented place refusal after
+  it (margin, minimum value, post-only would match, …) is a known partial with no
+  top-level outcome and no fence; other words, or an admitted linked entry whose
+  children may have gone with it, stay Unknown. HL rests every modified order as ALO,
+  even one sent as GTC (`accepted_new_oid_original_cancelled`), so a book that
+  crossed the new price in flight refuses it as post-only. That loss reads "Your X
+  order was cancelled but not replaced: Hyperliquid treats amended orders as
+  post-only …", with no `POST_ONLY_REFUSED` suffix (TEALSTREET-NEXT-F23). The
   recorded cancel (a known effect) retires and suppresses the row, so a lagging read
   cannot restore it.
 - **Refused in validation** (`Price must be divisible by tick size.`, `Cannot modify
@@ -438,4 +447,8 @@ resting). `BATCH` classifies it as a refusal, so the command is refused rather t
 Protective source capture refuses unloaded positions with "positions still loading;
 try again" before any write. Loaded positions with no matching closing-side exposure
 keep the existing "position not loaded or already closed; order unchanged" refusal.
+Only a reduce-only trigger needs that exposure: a stop entry (not reduce-only) opens
+or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG). If its
+replacement is refused after the cancel, it reads as a replaced order's loss with no
+protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.

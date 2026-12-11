@@ -100,6 +100,7 @@ impl Instrument<'_> {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: self.taker_fee_rate.map(|n| n.0),
             maker_fee: self.maker_fee_rate.map(|n| n.0),
         };

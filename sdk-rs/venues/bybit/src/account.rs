@@ -4301,6 +4301,7 @@ mod tests {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         };

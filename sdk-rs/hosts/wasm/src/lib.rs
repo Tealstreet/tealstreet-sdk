@@ -182,6 +182,14 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::export_restart_state`: venue state kept across a restart.
+    fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// `Engine::restore_restart_state`, for the same account scope only.
+    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
+        false
+    }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
         Err("frame ingest requires a frameFed engine".into())
@@ -369,6 +377,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
+    }
+    fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        Engine::export_restart_state(self, scope)
+    }
+    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        Engine::restore_restart_state(self, scope, record)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -1469,6 +1483,20 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = setSourceClockOffset)]
     pub fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         self.inner.set_source_clock_offset(offset_ms);
+    }
+
+    /// Venue state the host keeps for `scope` (its account) across an engine
+    /// restart, or `undefined` when the venue keeps none. Contains no keys.
+    #[wasm_bindgen(js_name = exportRestartState)]
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        self.inner.export_restart_state(scope)
+    }
+
+    /// Restore a record exported for the same `scope` by an earlier engine;
+    /// `false`, applying nothing, for any other scope or an unreadable record.
+    #[wasm_bindgen(js_name = restoreRestartState)]
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        self.inner.restore_restart_state(scope, record)
     }
 
     #[wasm_bindgen(js_name = applyFrame)]

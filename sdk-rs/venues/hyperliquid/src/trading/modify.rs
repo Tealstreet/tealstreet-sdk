@@ -1,6 +1,6 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
-use super::custody::{MODIFY, NOT_MODIFIABLE, table_message};
+use super::custody::{MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message};
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
@@ -27,6 +27,12 @@ pub(super) struct Quote {
     symbol: String,
     time: f64,
     levels: [Option<crate::wire::Level>; 2],
+}
+
+fn post_only_lost_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} order was cancelled but not replaced: Hyperliquid treats amended orders as post-only and the new price would have filled immediately. Place it again if you still want it."
+    )
 }
 
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
@@ -356,8 +362,24 @@ impl Hyperliquid {
             code: NativeCode::None,
             message: table_message(detail),
         };
+        // HL rests every modified order as ALO, even one sent as GTC (fixture
+        // `accepted_new_oid_original_cancelled`), so a price the book reached in flight lands here.
+        let crossed = native.message == POST_ONLY;
+        let text = match crossed {
+            true => post_only_lost_text(&source.symbol),
+            false => native.message.to_owned(),
+        };
+        // A placement refusal HL documents is a known partial beside the applied cancel,
+        // never Unknown, so nothing is fenced behind it (F23). An admitted linked entry's
+        // children may have gone with it, so its loss stays Unknown.
+        let linked = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.linked_entry);
+        let table = if linked { &MODIFY } else { &MODIFY_PLACEMENT };
         let recorded = cx
-            .classify_write(&request.context, &MODIFY, Some(&native), native.message)
+            .classify_write(&request.context, table, Some(&native), text.as_str())
             .and_then(|fact| {
                 cx.http_write_fact(
                     &request.context,
@@ -382,12 +404,13 @@ impl Hyperliquid {
             }]);
             // `finish_trade` notes the lost order and keeps the outcome Unknown, as cancel-replace does.
             job.effective = true;
-            job.replacing_order = Some(source.symbol.clone());
+            // The crossed text already says the order is gone and not replaced.
+            job.replacing_order = (!crossed).then(|| source.symbol.clone());
         }
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
         self.restore_cancel(cx, &request.effect);
-        let error = VenueError::new(native.message)
+        let error = VenueError::new(text)
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
             .venue_message(native.message);

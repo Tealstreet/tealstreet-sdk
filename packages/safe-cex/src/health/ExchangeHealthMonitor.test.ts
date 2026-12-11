@@ -107,6 +107,14 @@ describe('ExchangeHealthMonitor', () => {
           true,
         ),
       ).not.toBe('order_warning');
+      // The typed form (TEAL-502): kind rejected, the -5022 code where Binance sent one, no outcome.
+      expect(
+        binanceMonitor.processMessage(
+          'Your BTCUSDT post-only order was cancelled: its new price would have filled immediately',
+          true,
+          { kind: 'rejected', venueCode: '-5022' },
+        ),
+      ).not.toBe('order_warning');
       binanceMonitor.dispose();
       const krakenMonitor = new ExchangeHealthMonitor('kraken');
       expect(

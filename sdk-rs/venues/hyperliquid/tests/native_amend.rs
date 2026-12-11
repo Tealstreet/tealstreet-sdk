@@ -193,7 +193,8 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
     );
     let actions = prepared_now(&mut e);
     let error = failed(&actions).expect("reported");
-    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    // HL's words prove the cancel and a documented placement refusal: a known partial (F23).
+    assert_eq!(error.outcome, None, "{error:?}");
     assert!(
         error
             .message
@@ -231,6 +232,75 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
     prepared_now(&mut e);
     assert!(e.store().order("9").is_none(), "{:?}", e.store().order("9"));
     assert!(order_status_read(&actions).is_none(), "{actions:?}");
+}
+
+/// TEALSTREET-NEXT-F23: HL rests a modified order as ALO even when it was GTC, so a book
+/// that crossed in flight refuses the new order after the cancel. HL's words prove both
+/// halves, so it is a known partial like a declined cancel-replace, never Unknown or fenced.
+#[test]
+fn a_modify_whose_alo_placement_crossed_after_its_cancel_is_a_known_loss() {
+    let (mut e, request) = boot_and_modify();
+    let refusal = "Error placing new order during modify: Post only order would have immediately matched, bbo was 84.9@85. asset=0";
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": refusal }])),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("reported");
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert!(
+        error.message
+            == "Your BTC-PERP order was cancelled but not replaced: Hyperliquid treats amended orders as post-only and the new price would have filled immediately. Place it again if you still want it.",
+        "{error:?}"
+    );
+    // A loss, not a post-only refusal that left the order resting.
+    assert!(
+        !error
+            .message
+            .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED),
+        "{error:?}"
+    );
+    assert!(!unknown_event(&actions), "{actions:?}");
+    assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+    // The next order is sent, not held behind "An earlier order hasn’t been confirmed".
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"BTC-PERP","type":"limit","side":"buy","price":80,"amount":1
+    }))
+    .unwrap();
+    e.handle(
+        2002.0,
+        Event::Command(Command::PlaceOrders {
+            command: 8,
+            orders: vec![order],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions).is_none(), "{actions:?}");
+    assert_eq!(exchange_writes(&actions), 1, "{actions:?}");
+}
+
+/// Words HL does not document for a placement prove only the cancel: still Unknown.
+#[test]
+fn a_modify_lost_to_an_undocumented_placement_refusal_stays_unknown() {
+    let (mut e, request) = boot_and_modify();
+    let refusal = "Error placing new order during modify: Something new happened. asset=0";
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": refusal }])),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("reported");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Your BTC-PERP order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -422,13 +492,17 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
     for (name, outcome) in [
         ("accepted_new_oid_original_cancelled", None),
         ("far_below_oracle_accepted", None),
-        ("refused_min_value_cancels_original", Some(Outcome::Unknown)),
-        ("refused_margin_cancels_original", Some(Outcome::Unknown)),
+        // A known partial: the cancel ran and HL named the placement refusal (F23).
+        ("refused_min_value_cancels_original", Some(None)),
+        ("refused_margin_cancels_original", Some(None)),
         ("min_value_uses_limit_price", None),
-        ("refused_tick_size_keeps_original", Some(Outcome::Rejected)),
+        (
+            "refused_tick_size_keeps_original",
+            Some(Some(Outcome::Rejected)),
+        ),
         (
             "refused_unknown_oid_keeps_original",
-            Some(Outcome::Rejected),
+            Some(Some(Outcome::Rejected)),
         ),
     ] {
         let (mut e, request) = boot_and_modify();
@@ -439,7 +513,7 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
             None => assert!(done(&actions).is_some(), "{name}: {actions:?}"),
             Some(outcome) => {
                 let error = failed(&actions).unwrap_or_else(|| panic!("{name}: {actions:?}"));
-                assert_eq!(error.outcome, Some(outcome), "{name}: {error:?}");
+                assert_eq!(error.outcome, outcome, "{name}: {error:?}");
                 // HL said whether the original survived: no unknown telemetry for either.
                 assert!(!unknown_event(&actions), "{name}: {actions:?}");
                 if name == "refused_margin_cancels_original" {

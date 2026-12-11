@@ -466,6 +466,9 @@ pub struct Market {
     pub is_perpetual: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_read_only: Option<bool>,
+    /// The venue refuses cross margin on this market; only isolated is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taker_fee: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

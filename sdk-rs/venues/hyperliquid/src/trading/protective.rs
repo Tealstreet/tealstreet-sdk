@@ -5,10 +5,11 @@ use safe_cex_engine::Store;
 use safe_cex_engine::error::Protection;
 
 /// Native linkage the SDK cannot carry refuses NotSent as a typed protective-amend
-/// warning (DZG, F1W): expected, with a way forward in the text.
+/// warning (DZG): expected, with a way forward in the text.
 pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attached to an entry order; order unchanged. Edit it on Hyperliquid.";
 /// HL's modify keeps an entry's children but not their size (live 2026-12-09).
 pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
+/// Stays an untyped NotSent: NX groups its exact prefixed text as its own expected refusal (F1W).
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
@@ -559,6 +560,11 @@ impl Hyperliquid {
         if !job.effective || !definitive || job.amend_filled {
             return Some(error);
         }
+        // A stop entry protects no position: its loss reads as any replaced order's.
+        if !p.before.reduce_only && !closes_position(cx.store, &p.before) {
+            job.replacing_order = job.replacing_stop.take().map(|(symbol, ..)| symbol);
+            return Some(error);
+        }
         if restore_obsolete(cx.store, p) {
             job.stop_note = Some("Original protection was not restored because the position closed or newer protection superseded it".into());
             job.replacing_stop = None;
@@ -603,7 +609,13 @@ pub(super) fn apply_read_mark(cx: &mut Cx<'_, Pending>, symbol: &str, mark: f64,
     cx.store.observe_ticker_fields(symbol, 1 << 3);
 }
 
+/// A reduce-only trigger needs the position it closes; a stop entry opens or adds
+/// to one and needs none (TEALSTREET-NEXT-DZG variant).
 fn has_position(store: &Store, order: &Order) -> bool {
+    !order.reduce_only || closes_position(store, order)
+}
+
+fn closes_position(store: &Store, order: &Order) -> bool {
     store.positions().iter().any(|p| {
         p.symbol == order.symbol
             && p.contracts > 0.

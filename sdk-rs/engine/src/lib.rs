@@ -54,6 +54,7 @@ pub mod repair;
 pub mod request_budget;
 pub mod request_context;
 pub mod resource_ids;
+pub mod restart_state;
 pub mod selected_read;
 #[cfg(feature = "sign-meta")]
 pub mod sign_meta;
