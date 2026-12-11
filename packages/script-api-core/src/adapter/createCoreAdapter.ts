@@ -28,7 +28,7 @@ import type {
   UpdateOrderPatch,
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
-import type { HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
+import type { HostBindings, HostExchange, HostOpeningAdmission, HostWriteEvent } from './HostBindings';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
@@ -146,6 +146,28 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       restingOrders: host.readRestingOrders?.(account) ?? host.getStore(account)?.orders ?? EMPTY,
       ticker: findTicker(order.symbol, account),
     });
+  };
+
+  const admitOpening = (account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined => {
+    const admitted = host.admitOpeningOrders?.(account, orders);
+    if (admitted && admitted.orders.length !== orders.length)
+      throw new Error(`enforced risk admission returned ${admitted.orders.length} orders for ${orders.length}`);
+    return admitted;
+  };
+
+  /** Settles an admission's reservation with the send's own outcome, success or failure. */
+  const settled = async <T extends readonly string[] | undefined>(
+    send: () => Promise<T>,
+    settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
+  ): Promise<T> => {
+    try {
+      const ids = await send();
+      settle?.({ ids: ids ?? [] });
+      return ids;
+    } catch (error) {
+      settle?.({ error });
+      throw error;
+    }
   };
 
   /** Every write calls this first. A host that declines writes declines ALL
@@ -314,10 +336,15 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const summary = `placeOrder ${opts.symbol} ${opts.side} ${opts.amount}`;
       try {
         const order = toSafeCexPlaceOrder(opts, account);
-        const ids = await placeOrder(clampReduceOnly(order, account, requireMarket(opts.symbol, account)));
+        const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account));
+        // enforced risk (TEAL-462): no await between the admission, its reservation and the send
+        const admitted = admitOpening(account, [clamped]);
+        const settle = admitted?.reserve();
+        const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
         observe('placeOrder', account, summary, true, { orderIds });
-        return { orderIds };
+        const sizing = admitted?.sizing?.[0];
+        return { orderIds, ...(sizing ? { sizing } : {}) };
       } catch (error) {
         observe('placeOrder', account, summary, false, { error: messageOf(error) });
         throw error;
@@ -337,10 +364,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             requireMarket(order.symbol, account, cache),
           ),
         );
-        const ids = await placeOrders(payload);
+        const admitted = admitOpening(account, payload);
+        const settle = admitted?.reserve();
+        const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
         observe('placeOrders', account, summary, true, { orderIds });
-        return { orderIds };
+        return { orderIds, ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}) };
       } catch (error) {
         const partial = ScriptBatchOrderError.from(error);
         observe('placeOrders', account, summary, false, {

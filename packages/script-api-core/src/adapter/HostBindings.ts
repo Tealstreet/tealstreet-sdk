@@ -15,7 +15,13 @@ import type {
 import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
-import type { ClosePositionResult, HistoricalPosition, PrintKind, RunCommandResult } from '../api/CoreApi.types';
+import type {
+  ClosePositionResult,
+  HistoricalPosition,
+  OpeningOrderSizing,
+  PrintKind,
+  RunCommandResult,
+} from '../api/CoreApi.types';
 import type { MaybePromise } from './AdapterContext';
 
 /**
@@ -95,6 +101,18 @@ export interface HostWriteEvent {
   readonly totalOrderCount?: number;
 }
 
+/**
+ * The host's enforced-risk admission of one `placeOrder` / `placeOrders` call (TEAL-462). `orders` is what to
+ * send, one per order asked for and in the same order: an opening order too big for the max loss is sized
+ * down, never silently (`sizing` says what and why). The body reserves in the same synchronous step as the
+ * send, and settles with the send's outcome.
+ */
+export interface HostOpeningAdmission {
+  readonly orders: readonly PlaceOrderOpts[];
+  readonly sizing?: readonly OpeningOrderSizing[];
+  readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
+}
+
 export interface HostBindings {
   // ── Where the host keeps things ────────────────────────────────────────
   /** Stable identity for this account's connection; replacement returns a new object. */
@@ -152,6 +170,15 @@ export interface HostBindings {
   findMarket?(symbol: string, account: string): Market | undefined;
   /** Tickers for the clamp's reference price, when not on the store. */
   findTicker?(symbol: string, account: string): Ticker | undefined;
+  /**
+   * Enforced risk mode's send-time gate for a program's orders (TEAL-462): custom scripts, hotkey scripts, a
+   * module's `api.exchange` and the Agent executor. Called with the prepared, clamped orders, after the last
+   * await and right before the send. Every entry point caps (Sam, 2026-12-11): an opening order too big for
+   * the max loss is sized down to the largest size that fits, and the host throws only when that is zero or
+   * below the market minimum. Undefined when the mode does not govern the orders; reduce-only and closing
+   * orders pass unchanged. A host without the mode omits it (the CLI and mobile keep no risk settings).
+   */
+  admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
 
   /**
    * When set, EVERY write refuses with this message and nothing reaches a
