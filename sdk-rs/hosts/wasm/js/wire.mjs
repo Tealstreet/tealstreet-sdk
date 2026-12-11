@@ -65,7 +65,7 @@ export const MARKET_COLUMNS = [
 // trigger, 8-15 stop-loss trigger, 16 the Rust-only native_algo routing flag. Each field
 // is masked, so a bit this decoder does not know is ignored.
 export const ORDER_TRIGGER_WORD = { TP_SHIFT: 0, SL_SHIFT: 8, TRIGGER_MASK: 0xff, NATIVE_ALGO: 1 << 16 };
-export const MARKET_FLAG = { ACTIVE: 1, INVERSE: 2, SPOT: 4, PERPETUAL: 8, EXPIRING: 16, READ_ONLY: 32 };
+export const MARKET_FLAG = { ACTIVE: 1, INVERSE: 2, SPOT: 4, PERPETUAL: 8, EXPIRING: 16, READ_ONLY: 32, ISOLATED_ONLY: 64 };
 // Bits 8..12 of a market's flags: how its order and position quantities are expressed.
 export const QUANTITY_UNITS = ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'];
 export const marketQuantityUnits = (flags) => {

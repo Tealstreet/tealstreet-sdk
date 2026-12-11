@@ -55,6 +55,7 @@ fn check_lots(variant: Variant, single: bool) {
                         is_spot: Some(variant.is_spot()),
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
                         taker_fee: None,
                         maker_fee: None,
                     }]);

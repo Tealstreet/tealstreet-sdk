@@ -53,7 +53,7 @@ export const MARKET_COLUMNS: readonly [
 ];
 export type MarketColumn = (typeof MARKET_COLUMNS)[number];
 export const ORDER_TRIGGER_WORD: { TP_SHIFT: 0; SL_SHIFT: 8; TRIGGER_MASK: 255; NATIVE_ALGO: 65536 };
-export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32 };
+export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32; ISOLATED_ONLY: 64 };
 export const QUANTITY_UNITS: readonly QuantityUnits[];
 /** A market's quantity convention, from its MARKETS flags. */
 export function marketQuantityUnits(flags: number): QuantityUnits;

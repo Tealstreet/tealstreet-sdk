@@ -1496,6 +1496,11 @@ fn flat_hip3_margin_change_uses_a_leverage_within_the_market_maximum() {
 #[test]
 fn cross_on_an_isolated_only_market_is_rejected_before_signing() {
     let (mut e, _) = ready_with_dex("disabled", true);
+    // The market carries the flag the margin toggle reads to hide cross.
+    assert_eq!(
+        e.store().market("XYZ|FOO-PERP").unwrap().isolated_only,
+        Some(true)
+    );
     e.handle(
         2000.0,
         Event::Command(Command::SetMarginType {
