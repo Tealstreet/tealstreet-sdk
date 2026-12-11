@@ -4896,3 +4896,16 @@ Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention,
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | binance | 2700433 (job 148227738883) | 2697216 | 2711552 |
+
+## 2026-12-11 — #4210 raises caps at 8e8772b8
+
+At #4210 head `8e8772b8`, Rust SDK run 48745001487 measures the module below over
+its cap; every other family's size passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth: lighter 2580379 B against its 2545664 B cap (+34715 B over the cap).
+Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-crypto/secp256k1`, linking the k256 signing arm (`Secp256k1Digest`) that the lighter family did not carry before.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |
