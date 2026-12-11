@@ -46,6 +46,11 @@ stays reserved until evidence tied to it releases it, never on a timer) and
 captured account binding; nothing here reads a store. Rules worth knowing
 before editing:
 
+- **A max loss number never crosses kinds.** `maxLossByKind` remembers the
+  last value per kind (exempt overrides keep theirs); switching kinds takes
+  `enforcedRiskMaxLossValueFor`, which returns that kind's own value, 1%, or
+  1% of the adjusted balance in whole units, else `undefined`, never the
+  other kind's number. Carrying it turned 1% into $1 and $1000 into 1000%.
 - **Reducing parts return before any size check** (R3). `classifyExposure`
   runs first; a reduce-only order or close path never reaches the forward
   function.
