@@ -143,10 +143,11 @@ with one exception. A price-only native modify of an unfilled entry keeps its
 children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
 same child oids and triggers under it. HL does not resize the children, so a size
 change, a partly filled entry (checked again by the sizing read), a leg, and a price
-that needs cancel-then-replace still refuse. Those refusals and the frame-fed
-unverified entry-linkage refusal carry the typed `PROTECTIVE_AMEND_REFUSED` NotSent
-warning with the way forward in the text (DZG, F1W), ahead of the generic post-only
-and quote refusals. A fill or size change seen after the sizing read withdraws the
+that needs cancel-then-replace still refuse. Those refusals carry the typed
+`PROTECTIVE_AMEND_REFUSED` NotSent warning with the way forward in the text (DZG),
+ahead of the generic post-only and quote refusals. The frame-fed unverified
+entry-linkage refusal (F1W) stays an untyped NotSent with its original "Hyperliquid
+amendment not sent: …" text, which NX already reports as its own expected refusal. A fill or size change seen after the sizing read withdraws the
 admission at the final release claim with the same warning. Linkage first seen after the
 sizing read still vetoes the write, and an admitted modify whose reply is lost or
 unproven keeps the unconfirmed-protection outcome. A definite refusal keeps its native
