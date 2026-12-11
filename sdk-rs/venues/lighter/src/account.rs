@@ -119,6 +119,8 @@ pub struct Account {
     pub account_index: Option<u64>,
     pub api_key_index: Option<u8>,
     pub identity: Option<safe_cex_engine::signing::Identity>,
+    /// The identity's API key type, read from what its provider can sign.
+    pub(crate) key_scheme: sign::KeyScheme,
     setting_epochs: HashMap<String, u64>,
     pub records: HashMap<String, Order>,
     lookup_failed: bool,
@@ -705,7 +707,7 @@ impl Lighter {
             // The data source owns the account rows, settings and lookup; the
             // account index arrives in VENUE_STATE. Only the own credential loads.
             if !self.options.public_data_only {
-                self.load_credential();
+                self.load_credential(cx);
             }
             return;
         }
@@ -735,15 +737,30 @@ impl Lighter {
             cx.store.set_balance(Balance::default());
             return;
         }
-        self.load_credential();
+        self.load_credential(cx);
         self.next_lookup(cx, self.lookup_candidates());
     }
-    fn load_credential(&mut self) {
+    fn load_credential(&mut self, cx: &Cx<'_, Pending>) {
+        use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
         self.account.identity = self
             .options
             .identity
             .clone()
             .filter(|identity| identity.signing_ref().is_ok());
+        // Setup declares a 64-hex ECDSA key `Secp256k1Digest`; every other
+        // provider (a standard key, remote signer, hosted wallet) signs Schnorr.
+        let ecdsa = Need {
+            key: KeyUse::Signing,
+            algorithm: Algorithm::Secp256k1Digest,
+        };
+        self.account.key_scheme = if cx
+            .can_sign(safe_cex_engine::CredentialSlot::Primary, &[ecdsa])
+            .is_ok()
+        {
+            sign::KeyScheme::Ecdsa
+        } else {
+            sign::KeyScheme::Schnorr
+        };
         self.account.api_key_index = self
             .options
             .api_key_index
@@ -916,7 +933,8 @@ impl Lighter {
             self.account
                 .api_key_index
                 .ok_or("Invalid Lighter API key index")?,
-        )?;
+        )?
+        .with_scheme(self.account.key_scheme);
         Ok(Box::new(sign::FormRecipe(sign::AuthRecipe::new(
             identity,
             account,
