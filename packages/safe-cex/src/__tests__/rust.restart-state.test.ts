@@ -38,6 +38,7 @@ describe('restart state', () => {
     expect(scope).not.toContain('api-key-a');
     expect(restartStateScope('bingx', ' api-key-a ')).toBe(scope);
     expect(restartStateScope('bingx', 'api-key-b')).not.toBe(scope);
+    expect(restartStateScope('bingx', 'api-key-a', true)).not.toBe(scope);
     expect(restartStateScope('bybit', 'api-key-a')).toBeUndefined();
     expect(restartStateScope('bingx', '')).toBeUndefined();
     expect(restartStateScope('bingx', undefined)).toBeUndefined();

@@ -36,10 +36,12 @@ const toBase64 = (bytes: Uint8Array): string => {
 
 const fromBase64 = (text: string): Uint8Array => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
-/** The account scope for `venue`, or undefined when it keeps no restart state or has no key. */
-export const restartStateScope = (venue: string, key: unknown): string | undefined => {
+/** The account scope for `venue` in its live or test environment, or undefined when it keeps
+ * no restart state or has no key. */
+export const restartStateScope = (venue: string, key: unknown, testnet = false): string | undefined => {
   if (!RESTART_STATE_VENUES.has(venue) || typeof key !== 'string' || !key.trim()) return undefined;
-  return `${venue}:${bytesToHex(sha256(utf8ToBytes(`tealstreet restart state\0${venue}\0${key.trim()}`)))}`;
+  const environment = testnet ? 'testnet' : 'live';
+  return `${venue}:${bytesToHex(sha256(utf8ToBytes(`tealstreet restart state\0${venue}\0${environment}\0${key.trim()}`)))}`;
 };
 
 /** Give a new engine what this tab's earlier engine for the same account kept.

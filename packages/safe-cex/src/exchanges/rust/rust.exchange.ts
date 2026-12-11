@@ -2176,7 +2176,9 @@ export class RustEngineExchange extends BaseExchange {
     if (transportFactory) this.utcNow = () => transport.now();
     this.host = host;
     // Only the page engine signs this tab's writes, so only it keeps their links.
-    this.restartScope = this.frameFedEngine ? restartStateScope(this.name, this.options.key) : undefined;
+    this.restartScope = this.frameFedEngine
+      ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
+      : undefined;
     if (this.restartScope) restoreRestartState(host, this.restartScope);
   };
 
