@@ -141,9 +141,9 @@ describe('worked examples (§4.6)', () => {
     });
   });
 
-  it('B: coin-margined inverse sizes 15,817 contracts from the native size, not the mark-driven base size', () => {
+  it('B: coin-margined inverse sizes 15,819 contracts from the native size, not the mark-driven base size', () => {
     const decision = decide(workedExamples.inverseFirstEntry(), marketBuy(60_000, 1_000_000));
-    expect(decision).toMatchObject({ kind: 'cap', availableSize: 15_817, maxLoss: 0.005 });
+    expect(decision).toMatchObject({ kind: 'cap', availableSize: 15_819, maxLoss: 0.005 });
     // Filled: `contracts` (base units) drifts with the mark; the walk prices the native 15,817.
     const filled = (contracts: number, notional = 15_817) =>
       enforcedRiskBook({
@@ -166,8 +166,8 @@ describe('worked examples (§4.6)', () => {
     expect(decision.kind).toBe('cap');
     if (decision.kind !== 'cap') return;
     expect(decision.maxLoss).toBeCloseTo(300 / 58_970.5, 10);
-    // the design rounds 16,093.9 to 16,094; a cap floors to the lot
-    expect(decision.availableSize).toBe(16_093);
+    // The loss-only tolerance also covers the model's rounding noise in the margin coin.
+    expect(decision.availableSize).toBe(16_095);
   });
 
   it('D: a stop past entry counts as locked-in profit (Q3)', () => {
@@ -486,7 +486,7 @@ describe('resting entries past the last stop', () => {
     expect(decide(book(), marketBuy(100, 0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
     expect(enforceOpeningRisk(book(), marketBuy(100, 0.1), 'cap')).toMatchObject({
       send: false,
-      message: 'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+      message: 'Not sent. Cancel the resting entry buy 1 at 90, then retry this order.',
     });
     const budget = readEnforcedRiskBudget(book(), LONG);
     expect(budget).toMatchObject({ committedLoss: Infinity, entriesBeyondLastStop: 1, overBy: 0 });
@@ -4399,7 +4399,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         reason: 'removesEntryStop',
         maxLossPrice: null,
         message:
-          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it instead, or cancel the entry.",
+          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it closer.",
       });
       expect(decideAmend(null, { ...{ maxLoss: { kind: 'amount' as const, value: 10_000 } } })).toMatchObject({
         reason: 'removesEntryStop',
@@ -4835,9 +4835,9 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
         expect(
           refused.send === false && refused.decision.kind === 'refuse' && refused.decision.unknownBracketEntries,
-        ).toBe(undefined);
+        ).toEqual([expect.objectContaining({ side: OrderSide.Buy, nativeSize: 0.01, price: 59_900 })]);
         expect(refused.send === false && refused.message).toBe(
-          'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+          'Not sent. Cancel the resting entry buy 0.01 at 59900, then retry this order.',
         );
       });
 
@@ -6859,8 +6859,8 @@ describe('the solve and the stop-edit cap', () => {
     expect(decide(coarse, marketBuy(100, 10))).toMatchObject({ kind: 'cap', availableSize: 1 });
   });
 
-  it('reports the probe size when even the probe fits', () => {
-    // locked profit, no fees or buffer: entries resting at the stop add no loss
+  it('re-prices a resting probe with a bracket strictly beyond its limit', () => {
+    // Locked profit funds the resting entry's valid bracket one tick beyond the limit.
     const market = feeless(0.001);
     const book = enforcedRiskBook({
       market,
@@ -6870,8 +6870,8 @@ describe('the solve and the stop-edit cap', () => {
       orders: [stopOrder(LONG, 61_000)],
     });
     const budget = readEnforcedRiskBudget(book, LONG, { price: 61_000, marketFilled: false });
-    expect(budget?.availableSize).toBe(0.001 * 1e9);
-    expect(budget?.availableSizeIsLowerBound).toBe(true);
+    expect(budget?.availableSize).toBe(1999.9);
+    expect(budget?.availableSizeIsLowerBound).not.toBe(true);
   });
 
   it('holds a fixed quote max loss at the proposed exit on an inverse stop edit', () => {

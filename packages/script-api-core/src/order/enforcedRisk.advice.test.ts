@@ -1,0 +1,285 @@
+import { describe, expect, it } from 'vitest';
+
+import { OrderSide, OrderStatus, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { decideEntryStopAmend, decideStopEdit, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import {
+  enforcedRiskBook,
+  limitBuy,
+  limitEntry,
+  LINEAR_BTCUSDT,
+  marketBuy,
+  openPosition,
+  stopOrder,
+} from './enforcedRisk.fixtures';
+import { absorbFills, NO_RESERVATIONS, recordFill, reserveSend } from './enforcedRiskReservations';
+
+describe('actionable risk advice', () => {
+  it('waits for a market rider fill instead of blaming a resting entry', () => {
+    const outcome = enforceOpeningRisk(
+      enforcedRiskBook({
+        plannedStops: { long: 59_000 },
+        extraEntries: [
+          { side: OrderSide.Buy, price: 60_000, nativeSize: 0.01, marketFilled: true, filled: true, stop: null },
+        ],
+      }),
+      marketBuy(60_000, 0.001),
+      'refuse',
+    );
+    expect(outcome).toMatchObject({
+      send: false,
+      message: 'Not sent: a fill is waiting for the position to update; retry once it does.',
+    });
+  });
+
+  it('offers a closer entry stop when removal is refused', () => {
+    const book = enforcedRiskBook({
+      plannedStops: { long: 59_000 },
+      orders: [limitEntry(PositionSide.Long, 59_900, 0.001, { stopLoss: 59_000 })],
+    });
+    expect(decideEntryStopAmend(book, book, PositionSide.Long, { fromStop: 59_000, toStop: null })).toMatchObject({
+      message:
+        "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it closer.",
+    });
+  });
+
+  it('offers cancellation where a closer entry stop cannot be checked', () => {
+    const book = enforcedRiskBook({ positionsLoaded: false });
+    expect(decideEntryStopAmend(book, book, PositionSide.Long, { fromStop: 59_000, toStop: null })).toMatchObject({
+      message:
+        "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Cancel the entry instead.",
+    });
+  });
+
+  it('keeps the accepted unheard take-profit close limitation explicit', () => {
+    // The venue closed and dropped its stop; the host still holds the pre-close position frame.
+    const stale = enforcedRiskBook({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+    });
+    expect(enforceOpeningRisk(stale, marketBuy(60_000, 0.001), 'cap')).toMatchObject({
+      send: true,
+      sends: [{ bracketStop: null }],
+    });
+  });
+
+  it('waits for an unnamed resting send instead of offering an unavailable cancel', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+      extraEntries: [{ side: OrderSide.Buy, price: 59_900, nativeSize: 0.001, marketFilled: false }],
+    });
+    expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'refuse')).toMatchObject({
+      send: false,
+      message:
+        'Not sent. The resting entry buy 0.001 at 59900 has no stop loss this app can read, so its risk cannot be measured. An order update is pending; retry once it arrives.',
+    });
+  });
+
+  it('waits for a cancellation in flight instead of asking for it again', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [
+        stopOrder(PositionSide.Long, 59_000),
+        limitEntry(PositionSide.Long, 59_900, 0.001, { status: OrderStatus.Canceling }),
+      ],
+    });
+    expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'refuse')).toMatchObject({
+      send: false,
+      message:
+        'Not sent. The resting entry buy 0.001 at 59900 has no stop loss this app can read, so its risk cannot be measured. An order update is pending; retry once it arrives.',
+    });
+  });
+
+  it('tolerates loss rounding without treating a real native lot as flat', () => {
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1e-8, price: 1e-8 } };
+    const stop = 90.0000004;
+    const maxLoss = 9.9999997;
+    expect(100 - stop).toBeLessThan(maxLoss);
+    const book = enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      bufferBps: 0,
+      plannedStops: { long: stop },
+      maxLoss: { kind: 'amount', value: maxLoss },
+    });
+    expect(enforceOpeningRisk(book, marketBuy(100, 1), 'refuse').send).toBe(true);
+    expect(
+      readEnforcedRiskBudget(
+        enforcedRiskBook({
+          ...{ market, referencePrice: 100, bufferBps: 0 },
+          positions: [openPosition(PositionSide.Long, 1e-8, 100, market)],
+        }),
+        PositionSide.Long,
+      )?.stopState,
+    ).toBe('none');
+  });
+
+  for (const side of [PositionSide.Long, PositionSide.Short]) {
+    const price = (p: number) => (side === PositionSide.Long ? p : 200 - p);
+    const buy = side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell;
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } };
+    const book = (maxLoss: number) =>
+      enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 1, 100, market)],
+        maxLoss: { kind: 'amount', value: maxLoss },
+        farthestBrackets: side === PositionSide.Long ? { long: 80 } : { short: 120 },
+        orders: [
+          stopOrder(side, price(90)),
+          limitEntry(side, price(98), 1, { id: 'a' }),
+          limitEntry(side, price(95), 1, { id: 'b' }),
+          limitEntry(side, price(95), 1, { id: 'c' }),
+        ],
+      });
+    it(`${side}: names every cancellation needed to admit the requested order`, () => {
+      const candidate = {
+        side: buy,
+        attachedStop: price(85),
+        legs: [{ price: price(95), nativeSize: 1, marketFilled: false }],
+      };
+      const outcome = enforceOpeningRisk(book(50), candidate, 'refuse');
+      expect(outcome).toMatchObject({
+        send: false,
+        message: `Not sent. Cancel the resting entries ${buy} 1 at ${price(98)} and ${buy} 1 at ${price(95)}, then retry this order.`,
+      });
+      if (outcome.send || outcome.decision.kind !== 'refuse') throw new Error('expected refusal');
+      const ids = new Set(outcome.decision.unknownBracketEntries?.map((entry) => entry.orderId));
+      expect(ids).toEqual(new Set(['a', 'b']));
+      expect(
+        enforceOpeningRisk(
+          { ...book(50), orders: book(50).orders.filter((order) => !ids.has(order.id)) },
+          candidate,
+          'refuse',
+        ).send,
+      ).toBe(true);
+    });
+    it(`${side}: gives the order's own refusal before the unread-entry cause`, () => {
+      const candidate = {
+        side: buy,
+        attachedStop: price(85),
+        legs: [{ price: price(75), nativeSize: 1, marketFilled: false }],
+      };
+      const at = { ...book(10), positions: [] };
+      expect(enforceOpeningRisk(at, candidate, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`,
+      });
+    });
+  }
+
+  it('places a resting rider bracket strictly beyond its limit', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+    });
+    const outcome = enforceOpeningRisk(book, limitBuy(59_000, 0.001), 'refuse');
+    expect(outcome.send).toBe(true);
+    if (outcome.send) expect(outcome.sends[0].bracketStop).toBeLessThan(59_000);
+  });
+
+  it.each([
+    { seed: 483001, run: 198, size: 2 },
+    { seed: 20483001, run: 1433, size: 1 },
+  ])('seed $seed/run $run: a valid rider bracket must fit even when an equal-price bracket used to fit', ({ size }) => {
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+    for (const side of [PositionSide.Long, PositionSide.Short]) {
+      const stop = side === PositionSide.Long ? 90 : 110;
+      const bracket = side === PositionSide.Long ? 89 : 111;
+      const book = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, size, 100, market)],
+        orders: [stopOrder(side, stop)],
+        maxLoss: { kind: 'amount', value: size * 10 },
+      });
+      const candidate = {
+        side: side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell,
+        legs: [{ price: stop, nativeSize: 1, marketFilled: false }],
+      };
+      expect(enforceOpeningRisk(book, candidate, 'cap')).toMatchObject({
+        send: false,
+        decision: { reason: 'exceedsMaxLoss' },
+        message:
+          'Not sent. A resting entry needs a stop loss strictly past its limit. Close the existing position first.',
+      });
+      expect(
+        enforceOpeningRisk({ ...book, positions: [], orders: [] }, { ...candidate, attachedStop: bracket }, 'cap').send,
+      ).toBe(true);
+    }
+  });
+});
+
+describe('nearest passing stop tick', () => {
+  for (const side of [PositionSide.Long, PositionSide.Short]) {
+    const price = (p: number) => (side === PositionSide.Long ? p : 200 - p);
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+    it(`${side}: searches past an old unpriced stop-limit trigger`, () => {
+      const book = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        maxLoss: { kind: 'amount', value: 8 },
+        positions: [openPosition(side, 1, 100, market)],
+        orders: [
+          stopOrder(side, price(95)),
+          stopOrder(side, price(85), 0, { id: 'edit', extra: { conditionalOrderPrice: price(88) } }),
+        ],
+      });
+      const edit = { orderId: 'edit', fromPrice: price(85), toPrice: price(97) };
+      expect(decideStopEdit(book, side, edit, 'snap')).toEqual({ kind: 'snap', price: price(94) });
+      expect(decideStopEdit(book, side, { ...edit, toPrice: price(94) }, 'refuse')).toEqual({ kind: 'allow' });
+    });
+    it(`${side}: searches the nearer passing interval even when its midpoint fails`, () => {
+      const book = enforcedRiskBook({
+        market: { ...market, precision: { amount: 1, price: 0.01 } },
+        referencePrice: 100,
+        bufferBps: 0,
+        maxLoss: { kind: 'amount', value: 13 },
+        positions: [openPosition(side, 1, 100, market)],
+        orders: [
+          stopOrder(side, price(94), 0, { id: 'edit' }),
+          stopOrder(side, price(90)),
+          limitEntry(side, price(95), 2, { stopLoss: undefined }),
+          limitEntry(side, price(98), 1, { stopLoss: undefined }),
+        ],
+      });
+      const known = { ...book, bracketStopOf: () => null };
+      const edit = { orderId: 'edit', fromPrice: price(94), toPrice: price(99) };
+      expect(decideStopEdit(known, side, edit, 'snap')).toEqual({ kind: 'snap', price: price(97.99) });
+      expect(decideStopEdit(known, side, { ...edit, toPrice: price(97.99) }, 'refuse')).toEqual({ kind: 'allow' });
+    });
+  }
+});
+
+describe('ledger flat input contract', () => {
+  it.each(['net', 'long', 'short'] as const)(
+    '%s: explicit flat absorbs a closing fill; missing or null stays unknown',
+    (leg) => {
+      const side = leg === 'short' ? OrderSide.Sell : OrderSide.Buy;
+      const other = side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy;
+      const trade = { account: 'test', symbol: 'BTC/USDT:USDT', leg };
+      const reserved = reserveSend(NO_RESERVATIONS, {
+        ...trade,
+        sendId: 'close',
+        side: other,
+        closeOnly: true,
+        venueOrderIds: ['order'],
+        price: 60_000,
+        nativeSize: 1,
+        marketFilled: true,
+      });
+      const state = recordFill(
+        reserved,
+        { ...trade, side: other, orderId: 'order', price: 60_000, nativeSize: 1, heardAt: 1 },
+        leg === 'net' && side === OrderSide.Sell ? -1 : 1,
+      );
+      for (const positions of [{}, { [leg]: null }]) {
+        expect(absorbFills(state, trade.account, trade.symbol, positions)).toBe(state);
+      }
+      expect(absorbFills(state, trade.account, trade.symbol, { [leg]: 0 }).sends).toEqual([]);
+    },
+  );
+});
