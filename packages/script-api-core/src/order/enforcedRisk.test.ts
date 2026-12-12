@@ -565,6 +565,820 @@ const seededRandom = (seed: number) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
 };
 
+type VenueStop = {
+  readonly price: number;
+  readonly size: number | 'whole';
+  readonly exit: number;
+  bracket?: true;
+  position?: true;
+};
+/** `at`: where it fills on the walk, where that is not its fill price (at the market, for what fills at once). */
+type VenueEntry = {
+  readonly id: string;
+  readonly price: number;
+  readonly size: number;
+  readonly bracket?: number;
+  readonly at?: number;
+  /** The rest of an entry filled in part: it fills wholly or not at all. */
+  readonly rest?: true;
+  /** The original half-fill sample when quantities are expressed in native units. */
+  readonly half?: number;
+  /** A venue-confirmed scope; omitted worlds still choose each bracket independently. */
+  readonly scope?: 'order' | 'position';
+};
+type VenueLot = { size: number; readonly price: number; readonly id: string };
+/** Every order of what fills at once: the last bracket replacing the stops governs (review A of #4223, B1). */
+const orderings = <T>(items: readonly T[]): T[][] =>
+  items.length <= 1
+    ? [[...items]]
+    : items.flatMap((item, i) =>
+        orderings([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+      );
+/**
+ * The venue truth of the stop-edit and opening properties: price walks toward the stops, filling each entry (its fee
+ * paid) and firing each stop it reaches, and a fired stop is gone. At one price the venue promises no order, so every
+ * order of the events there is walked (round 4: a stop may fire, an entry fill and another stop fire). A filled
+ * entry's bracket closes its own size (`perOrder`), replaces the whole stops (`wholeStops`) or replaces every stop
+ * (`everyStop`). Once flat, only position-scoped stops can go with the position (`'brackets'` or `'all'`);
+ * standalone stops and per-order brackets survive, and unknown scope never invents a cancellation.
+ * With `partial` (a lot), an entry may also fill only one lot or half of it, the rest never filling, or filling later
+ * at its price, after anything else there (TEAL-491 review: a part can leave a sized stop flattening the trade).
+ * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops.
+ * Returns the worst loss (Infinity where size is left open), the most any order closes, and every lot any order leaves
+ * open, by id.
+ */
+const walkVenueCore = (
+  {
+    isLong,
+    fee,
+    buffer,
+    held,
+    closed = 0,
+    stops,
+    brackets = [],
+    entries,
+    mode,
+    dropOnFlat = false,
+    partial,
+    mixed = false,
+    lossOnly = false,
+    lossLimit,
+    allBracketOrders = false,
+    flattenAfter,
+    referencePrice,
+    cancellable = false,
+  }: {
+    isLong: boolean;
+    fee: number;
+    buffer: number;
+    held: readonly VenueLot[];
+    closed?: number;
+    stops: readonly VenueStop[];
+    /** Brackets in place before the walk, as a filled entry's would be (an opening's own stop). */
+    brackets?: readonly { price: number; size: number; scope?: 'order' | 'position' }[];
+    entries: readonly VenueEntry[];
+    mode: 'perOrder' | 'wholeStops' | 'everyStop';
+    dropOnFlat?: false | 'brackets' | 'all';
+    partial?: number;
+    mixed?: boolean;
+    /** Stop once unbounded: callers asking only for worst loss do not need the remaining realized losses or IDs. */
+    lossOnly?: boolean;
+    /** A completed world above this bound settles a loss-only comparison; intermediate realized loss cannot. */
+    lossLimit?: number;
+    /** Share continuation states across every execution order of the initial brackets. */
+    allBracketOrders?: boolean;
+    /** One separate reduce-only close after this many fills/stops, or at any point, at the last market price. */
+    flattenAfter?: number | 'any';
+    referencePrice?: number;
+    /** Each resting entry may be cancelled, sharing continuations with the kept-entry worlds. */
+    cancellable?: boolean;
+  },
+  trackedId?: string,
+  preserveIds = false,
+  preserveRows = preserveIds,
+) => {
+  /** `a` is reached after `b` as price walks toward the stops. */
+  const after = (a: number, b: number) => (isLong ? a < b : a > b);
+  type Scope = typeof mode | ReadonlySet<VenueStop>;
+  // Each bracket may replace any subset of the sized venue stops, independently of every other bracket.
+  const sized = stops.filter((stop) => stop.size !== 'whole');
+  const modes: Scope[] = mixed
+    ? [
+        ...Array.from({ length: 2 ** sized.length }, (_, index) => {
+          const mask = 2 ** sized.length - 1 - index;
+          return new Set(sized.filter((_, i) => mask & (1 << i)));
+        }),
+        'perOrder',
+      ]
+    : [mode];
+  const modesFor = (scope: 'order' | 'position' | undefined): Scope[] =>
+    scope === 'order'
+      ? ['perOrder']
+      : scope === 'position'
+        ? modes.filter((own) => own !== 'perOrder').length > 0
+          ? modes.filter((own) => own !== 'perOrder')
+          : ['wholeStops']
+        : modes;
+  const bracketOn = (live: VenueStop[], price: number, size: number, own: Scope = mode): VenueStop[] => {
+    const bracket = { price, exit: price * (isLong ? 1 - buffer : 1 + buffer), bracket: true as const };
+    if (own === 'perOrder') return [...live, { ...bracket, size }];
+    const kept =
+      own === 'everyStop'
+        ? []
+        : live.filter((stop) => !stop.bracket && stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)));
+    return [...kept, { ...bracket, size: 'whole', position: true }];
+  };
+  let loss = 0;
+  let most = 0;
+  const stranded = new Set<string>();
+  const lotId = (id: string) => (preserveIds ? id : id === trackedId ? 'tracked' : 'other');
+  type State = {
+    lots: VenueLot[];
+    closed: number;
+    live: VenueStop[];
+    queue: readonly VenueEntry[];
+    events: number;
+    market: number;
+    flattened: boolean;
+  };
+  const seen = new Map<string, number>();
+  const walk = ({ lots, closed: sum, live, queue, events, market, flattened }: State): void => {
+    if (
+      (lossOnly && (loss === Infinity || (lossLimit !== undefined && loss > lossLimit))) ||
+      (trackedId !== undefined && stranded.has('tracked'))
+    )
+      return;
+    if (!flattened && (flattenAfter === 'any' || events === flattenAfter)) {
+      const exit = market * (isLong ? 1 - buffer : 1 + buffer);
+      const total = lots.reduce(
+        (cost, lot) => cost + lot.size * (isLong ? lot.price - exit : exit - lot.price) + fee * lot.size * exit,
+        sum,
+      );
+      walk({
+        lots: [],
+        closed: total,
+        live: live.filter((stop) => !stop.position),
+        queue,
+        events: events + 1,
+        market,
+        flattened: true,
+      });
+      if (flattenAfter !== 'any') return;
+    }
+    if (!preserveRows)
+      lots = lots.reduce<VenueLot[]>((joined, lot) => {
+        const last = joined.at(-1);
+        if (last?.id === lot.id && last.price === lot.price) last.size += lot.size;
+        else joined.push({ ...lot });
+        return joined;
+      }, []);
+    if (queue.length === 0 && (flattenAfter === undefined || flattenAfter === 'any' || flattened)) {
+      // Without future entries, tied stops differ only in exit cost; the more costly exit consumes size first.
+      const next = lots.map((lot) => ({ ...lot }));
+      const cost = (stop: VenueStop) => stop.exit * (isLong ? fee - 1 : fee + 1);
+      const ordered = [...live].sort((a, b) =>
+        a.price === b.price ? cost(b) - cost(a) : after(a.price, b.price) ? 1 : -1,
+      );
+      let total = sum;
+      for (const stop of ordered) {
+        let left = Math.min(
+          stop.size === 'whole' ? Infinity : stop.size,
+          next.reduce((held, lot) => held + lot.size, 0),
+        );
+        total += fee * left * stop.exit;
+        while (left > 1e-12 && next.length > 0) {
+          const take = Math.min(next[0].size, left);
+          total += take * (isLong ? next[0].price - stop.exit : stop.exit - next[0].price);
+          next[0].size -= take;
+          left -= take;
+          if (next[0].size <= 1e-12) next.shift();
+        }
+      }
+      const open = next.filter((lot) => lot.size > 1e-9);
+      for (const lot of open) stranded.add(lot.id);
+      loss = Math.max(loss, open.length > 0 ? Infinity : total);
+      most = Math.max(most, total);
+      return;
+    }
+    // Equal future states share continuations: costs keep the greater realized loss; ID reachability needs one visit.
+    const key = JSON.stringify([
+      lots,
+      live
+        .map((stop) =>
+          JSON.stringify([stops.indexOf(stop), stop.price, stop.size, stop.exit, stop.bracket, stop.position]),
+        )
+        .sort(),
+      queue.map((entry) => JSON.stringify(entry)).sort(),
+      ...(flattenAfter === undefined ? [] : [flattenAfter === 'any' ? flattened : events, market]),
+    ]);
+    if (seen.has(key) && (trackedId !== undefined || (seen.get(key) as number) >= sum)) return;
+    seen.set(key, sum);
+    const reached = [...queue.map((entry) => entry.at ?? entry.price), ...live.map((stop) => stop.price)];
+    if (reached.length === 0) {
+      const open = lots.filter((lot) => lot.size > 1e-9);
+      for (const lot of open) stranded.add(lot.id);
+      loss = Math.max(loss, open.length > 0 ? Infinity : sum);
+      most = Math.max(most, sum);
+      return;
+    }
+    const price = reached.reduce((first, p) => (after(first, p) ? p : first));
+    for (const entry of queue) {
+      if ((entry.at ?? entry.price) !== price) continue;
+      if (cancellable)
+        walk({ lots, closed: sum, live, queue: queue.filter((other) => other !== entry), events, market, flattened });
+      const sizes =
+        partial === undefined || entry.rest || entry.size <= partial + 1e-12
+          ? [entry.size]
+          : [
+              ...new Set([
+                partial,
+                entry.half ?? Math.max(partial, Math.round(entry.size / 2 / partial) * partial),
+                entry.size,
+              ]),
+            ];
+      for (const size of sizes) {
+        const left = entry.size - size;
+        for (const rest of left > 1e-12 ? [[], [{ ...entry, size: left, rest: true as const }]] : [[]]) {
+          for (const own of entry.bracket === undefined ? [mode] : modesFor(entry.scope)) {
+            walk({
+              lots: [...lots.map((lot) => ({ ...lot })), { size, price: entry.price, id: entry.id }],
+              closed: sum + fee * size * entry.price,
+              live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own),
+              queue: [...queue.filter((other) => other !== entry), ...rest],
+              events: events + 1,
+              market: price,
+              flattened,
+            });
+          }
+        }
+      }
+    }
+    const fired = new Set<string>();
+    for (const stop of live) {
+      const key = `${stops.indexOf(stop)}:${stop.size}:${stop.exit}:${stop.bracket ?? false}:${stop.position ?? false}`;
+      if (stop.price !== price || fired.has(key)) continue;
+      fired.add(key);
+      const next = lots.map((lot) => ({ ...lot }));
+      let left = Math.min(
+        stop.size === 'whole' ? Infinity : stop.size,
+        next.reduce((total, lot) => total + lot.size, 0),
+      );
+      let total = sum + fee * left * stop.exit;
+      while (left > 1e-12 && next.length > 0) {
+        const take = Math.min(next[0].size, left);
+        total += take * (isLong ? next[0].price - stop.exit : stop.exit - next[0].price);
+        next[0].size -= take;
+        left -= take;
+        if (next[0].size <= 1e-12) next.shift();
+      }
+      let rest = live.filter((other) => other !== stop);
+      if (dropOnFlat && next.reduce((total, lot) => total + lot.size, 0) <= 1e-9) {
+        rest = rest.filter((other) => !other.position || (dropOnFlat === 'brackets' && !other.bracket));
+      }
+      walk({ lots: next, closed: total, live: rest, queue, events: events + 1, market: price, flattened });
+    }
+  };
+  const starts = new Set<string>();
+  const start = (live: VenueStop[], remaining: typeof brackets): void => {
+    if (lossOnly && (loss === Infinity || (lossLimit !== undefined && loss > lossLimit))) return;
+    if (remaining.length === 0) {
+      const key = JSON.stringify(
+        live.map((stop) => [stops.indexOf(stop), stop.price, stop.size, stop.exit, stop.bracket, stop.position]).sort(),
+      );
+      if (starts.has(key)) return;
+      starts.add(key);
+      walk({
+        lots: held.filter((lot) => lot.size > 0).map((lot) => ({ ...lot, id: lotId(lot.id) })),
+        closed,
+        live,
+        queue: entries.map((entry) => ({ ...entry, id: lotId(entry.id) })),
+        events: 0,
+        market: referencePrice ?? held[0]?.price ?? 0,
+        flattened: false,
+      });
+      return;
+    }
+    for (const i of allBracketOrders ? remaining.map((_, i) => i) : [0]) {
+      const { price, size, scope } = remaining[i];
+      for (const own of modesFor(scope))
+        start(
+          bracketOn(live, price, size, own),
+          remaining.filter((_, index) => index !== i),
+        );
+    }
+  };
+  start([...stops], brackets);
+  return { loss, closed: most, stranded };
+};
+
+const walkVenueWithIds = (world: Parameters<typeof walkVenueCore>[0]) => {
+  // Preserve the oracle's per-lot cutoff: combining distinct dust lots could move them above 1e-9.
+  const tiny = (size: number) => size > 0 && size <= 1e-9;
+  const partial = world.partial;
+  const dust =
+    world.held.some((lot) => tiny(lot.size)) ||
+    world.entries.some((entry) => tiny(entry.size)) ||
+    (partial !== undefined &&
+      (tiny(partial) ||
+        world.entries.some((entry) =>
+          [partial, Math.max(partial, Math.round(entry.size / 2 / partial) * partial)].some(
+            (part) => entry.size - part > 1e-12 && tiny(entry.size - part),
+          ),
+        )));
+  const idsAtPrice = new Map<number, string>();
+  const sharedPrice = [...world.held, ...world.entries].some(({ price, id }) => {
+    const previous = idsAtPrice.get(price);
+    idsAtPrice.set(price, id);
+    return previous !== undefined && previous !== id;
+  });
+  if (dust) return walkVenueCore(world, undefined, true);
+  if (!sharedPrice) return walkVenueCore(world, undefined, true, false);
+  // Prices and FIFO quantities determine loss; IDs matter only when asking which order can remain open.
+  const worst = walkVenueCore(world);
+  const stranded = new Set<string>();
+  if (worst.loss === Infinity && !world.lossOnly) {
+    const ids = new Set([...world.held.map((lot) => lot.id), ...world.entries.map((entry) => entry.id)]);
+    for (const id of ids) {
+      if (walkVenueCore(world, id).stranded.has('tracked')) stranded.add(id);
+    }
+  }
+  return { ...worst, stranded };
+};
+
+const walkVenue = (world: Parameters<typeof walkVenueCore>[0]) => {
+  const partial = world.partial ?? 0;
+  const unit = partial / 2;
+  const sizes = [
+    ...world.held.map((lot) => lot.size),
+    ...world.entries.map((entry) => entry.size),
+    ...(world.brackets ?? []).map((bracket) => bracket.size),
+    ...world.stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.size])),
+  ];
+  const units = (size: number) => Math.round(size / unit);
+  const integral =
+    unit > 1e-9 &&
+    sizes.every((size) => {
+      const count = size / unit;
+      return (
+        (size === 0 || size > 1e-9) &&
+        Number.isSafeInteger(units(size)) &&
+        Math.abs(count - units(size)) <= Number.EPSILON * Math.max(1, Math.abs(count)) * 4
+      );
+    });
+  if (!integral) return walkVenueWithIds(world);
+  // Native half-lots make equivalent fill histories share exact quantity keys, without rounding arbitrary sizes.
+  const result = walkVenueWithIds({
+    ...world,
+    partial: 2,
+    closed: (world.closed ?? 0) / unit,
+    lossLimit: world.lossLimit === undefined ? undefined : world.lossLimit / unit,
+    held: world.held.map((lot) => ({ ...lot, size: units(lot.size) })),
+    entries: world.entries.map((entry) => ({
+      ...entry,
+      size: units(entry.size),
+      half: units(entry.half ?? Math.max(partial, Math.round(entry.size / 2 / partial) * partial)),
+    })),
+    brackets: world.brackets?.map((bracket) => ({ ...bracket, size: units(bracket.size) })),
+    stops: world.stops.map((stop) => ({ ...stop, size: stop.size === 'whole' ? 'whole' : units(stop.size) })),
+  });
+  return { ...result, loss: result.loss * unit, closed: result.closed * unit };
+};
+
+describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
+  const ACCOUNT = 'confirmed-entry-stop';
+  const SYMBOL = 'BTCUSDT';
+  const replacement = { scope: 'order' as const, replacesPrevious: true };
+  const setup = (side: PositionSide, prior?: number | null) => {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+    const row = limitEntry(side, at(90), 1, { id: 'unknown' });
+    const book: EnforcedRiskBook = {
+      ...enforcedRiskBook({
+        market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.01, price: 0.01 } },
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 100 },
+        positions: [openPosition(side, 1, 100)],
+        orders: [stopOrder(side, at(80)), row],
+        farthestBrackets: {},
+      }),
+      entryStopReplacementOf: () => replacement,
+    };
+    const reserved = reserveRestingEntries(NO_RESERVATIONS, book, ACCOUNT, SYMBOL, { at: 0, hedged: false });
+    const state =
+      prior === undefined
+        ? reserved
+        : { ...reserved, sends: reserved.sends.map((held) => ({ ...held, bracketStop: prior })) };
+    const pending = reserveAmend(state, {
+      amendId: 'add-stop',
+      venueOrderId: row.id,
+      account: ACCOUNT,
+      symbol: SYMBOL,
+      side: entrySide,
+      leg: 'net',
+      price: at(90),
+      marketFilled: false,
+      nativeFilled: 0,
+      nativeRemaining: 1,
+      bracketStop: at(85),
+    });
+    const gated = (ledger: EnforcedRiskReservations, on = book) => withReservations(on, ledger, ACCOUNT, SYMBOL);
+    const confirmation = { ...replacement, stop: at(85) };
+    return { at, book, row, entrySide, state, pending, gated, confirmation };
+  };
+
+  it('the venue oracle cancels only position stops when a separate close flattens the trade', () => {
+    for (const isLong of [true, false]) {
+      const at = (price: number) => (isLong ? price : 200 - price);
+      const world: Parameters<typeof walkVenue>[0] = {
+        isLong,
+        fee: 0,
+        buffer: 0,
+        referencePrice: 100,
+        held: [{ id: 'held', price: 100, size: 1 }],
+        stops: [],
+        entries: [{ id: 'later', price: at(85), size: 1 }],
+        mode: 'wholeStops',
+        dropOnFlat: 'all',
+        flattenAfter: 0,
+      };
+      expect(walkVenue({ ...world, brackets: [{ price: at(80), size: 1, scope: 'order' }] }).loss).toBe(5);
+      expect(walkVenue({ ...world, brackets: [{ price: at(80), size: 1, scope: 'position' }] }).loss).toBe(Infinity);
+      expect(walkVenue({ ...world, stops: [{ price: at(80), exit: at(80), size: 'whole' }] }).loss).toBe(5);
+      expect(
+        walkVenue({ ...world, stops: [{ price: at(80), exit: at(80), size: 'whole', position: true }] }).loss,
+      ).toBe(Infinity);
+    }
+  });
+
+  it.each([1_400_001, 21_400_001])(
+    'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
+    (seed) => {
+      const RUNS = Number(process.env.ENTRY_STOP_OPEN_RUNS ?? 40_000);
+      const stats = {
+        allowed: 0,
+        refused: 0,
+        accepted: 0,
+        confirmed: 0,
+        timeout: 0,
+        rejected: 0,
+        revoked: 0,
+        opening: 0,
+      };
+      for (let run = 0; run < RUNS; run++) {
+        const random = seededRandom(seed + run);
+        const pick = (n: number) => Math.floor(random() * n);
+        const isLong = random() < 0.5;
+        const side = isLong ? LONG : SHORT;
+        const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+        const at = (price: number) => (isLong ? price : 200 - price);
+        const far = (a: number, b: number) => (isLong ? Math.min(a, b) : Math.max(a, b));
+        const fee = 0.0005;
+        const buffer = 0.0005;
+        const exit = (price: number) => price * (isLong ? 1 - buffer : 1 + buffer);
+        const heldSize = (1 + pick(15)) / 10;
+        const positionStop = at(80 + pick(19));
+        const maxLoss = 10 + pick(91);
+        let record = random() < 0.5 ? undefined : at(65 + pick(20));
+        const scope = (['order', 'position', 'unknown'] as const)[pick(3)];
+        const replacement = { scope, replacesPrevious: random() < 0.8 };
+        const entries = Array.from({ length: 1 + pick(2) }, (_, index) => {
+          const price = at(90 + pick(9));
+          const stop = at(
+            Math.min(
+              (isLong ? price : 200 - price) - 1,
+              Math.max(record === undefined ? 60 : isLong ? record : 200 - record, 60) + pick(20),
+            ),
+          );
+          return {
+            id: `entry-${index}`,
+            price,
+            size: (1 + pick(10)) / 10,
+            stop,
+            reported: index > 0 && random() < 0.5,
+            orderScoped: false,
+          };
+        });
+        const row = entries[0];
+        const toStop = at((isLong ? row.price : 200 - row.price) - 1 - pick(30));
+        const book = (): EnforcedRiskBook => ({
+          ...enforcedRiskBook({
+            market: { ...LINEAR_BTCUSDT, takerFee: fee, precision: { price: 0.01, amount: 0.1 } },
+            bufferBps: buffer * 10_000,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: maxLoss },
+            positions: [openPosition(side, heldSize, 100)],
+            orders: [
+              stopOrder(side, positionStop, 0, { id: 'position' }),
+              ...entries.map((entry) =>
+                limitEntry(side, entry.price, entry.size, {
+                  id: entry.id,
+                  ...(entry.reported ? { stopLoss: entry.stop } : {}),
+                }),
+              ),
+            ],
+            farthestBrackets: record === undefined ? {} : isLong ? { long: record } : { short: record },
+          }),
+          entryStopReplacementOf: () => replacement,
+        });
+        let state = reserveRestingEntries(NO_RESERVATIONS, book(), ACCOUNT, SYMBOL, { at: 0, hedged: false });
+        const gated = () => withReservations(book(), state, ACCOUNT, SYMBOL);
+        const truth = (opening?: { price: number; size: number; stop: number }) =>
+          walkVenue({
+            isLong,
+            fee,
+            buffer,
+            referencePrice: 100,
+            partial: 0.1,
+            mixed: true,
+            mode: 'wholeStops',
+            dropOnFlat: 'all',
+            flattenAfter: 'any',
+            cancellable: true,
+            lossOnly: true,
+            held: [
+              { id: 'held', price: 100, size: heldSize },
+              ...(opening ? [{ id: 'opening', price: opening.price, size: opening.size }] : []),
+            ],
+            closed: opening ? fee * opening.price * opening.size : 0,
+            stops: [{ price: positionStop, exit: exit(positionStop), size: 'whole', position: true }],
+            brackets: opening ? [{ price: opening.stop, size: opening.size }] : [],
+            entries: entries.map((entry) => ({
+              id: entry.id,
+              price: entry.price,
+              size: entry.size,
+              bracket: entry.stop,
+              ...(entry.orderScoped ? { scope: 'order' as const } : {}),
+            })),
+          }).loss;
+        const fail = (message: string) =>
+          new Error(
+            `seed ${seed} run ${run}: ${message}: ${JSON.stringify({
+              isLong,
+              heldSize,
+              positionStop,
+              maxLoss,
+              record,
+              replacement,
+              entries,
+              toStop,
+              state,
+            })}`,
+          );
+        const checkCount = () => {
+          const budget = readEnforcedRiskBudget(gated(), side);
+          if (!budget) return;
+          const actual = truth();
+          if (budget.committedLoss < actual - 1e-5 * (1 + entries.length))
+            throw fail(`count ${budget.committedLoss}, venue ${actual}`);
+        };
+        checkCount();
+        const before = gated();
+        state = reserveAmend(state, {
+          amendId: 'replace',
+          venueOrderId: row.id,
+          account: ACCOUNT,
+          symbol: SYMBOL,
+          side: entrySide,
+          leg: 'net',
+          price: row.price,
+          marketFilled: false,
+          nativeFilled: 0,
+          nativeRemaining: row.size,
+          bracketStop: toStop,
+        });
+        const decision = decideEntryStopAmend(before, gated(), side, { orderId: row.id, toStop });
+        if (decision.kind !== 'allow') {
+          state = releaseNotSent(state, 'replace');
+          stats.refused++;
+          continue;
+        }
+        stats.allowed++;
+        if (record !== undefined) record = far(record, toStop);
+        // Before an answer the earlier bracket remains venue truth and the ledger must still cover it.
+        checkCount();
+        const answer = pick(3);
+        const confirmed = answer === 0 && scope === 'order' && replacement.replacesPrevious;
+        if (answer === 0 || (answer === 1 && random() < 0.5)) {
+          row.stop = toStop;
+          row.orderScoped = scope === 'order';
+        }
+        if (answer === 2) {
+          state = releaseNotSent(state, 'replace');
+          stats.rejected++;
+        } else {
+          state = acknowledgeSend(state, 'replace', {
+            readAfter: 2,
+            ...(answer === 0 ? { accepted: true, confirmedBracket: { ...replacement, stop: toStop } } : {}),
+          });
+          if (answer === 0) stats.accepted++;
+          else stats.timeout++;
+          if (confirmed) stats.confirmed++;
+        }
+        checkCount();
+        const opening = {
+          side: entrySide,
+          legs: [{ price: 100, nativeSize: (1 + pick(5)) / 10, marketFilled: true }],
+          attachedStop: at(99),
+        };
+        const outcome = enforceOpeningRisk(gated(), opening, 'cap');
+        if (outcome.send) {
+          const fillPrice = 100 * (isLong ? 1 + buffer : 1 - buffer);
+          for (const size of [
+            ...new Set([Math.min(0.1, outcome.nativeSize), outcome.nativeSize / 2, outcome.nativeSize]),
+          ]) {
+            const actual = truth({ price: fillPrice, size, stop: opening.attachedStop });
+            if (actual > maxLoss + 1e-7) throw fail(`opening ${size} risks ${actual}`);
+          }
+          stats.opening++;
+        }
+        if (confirmed && random() < 0.5) {
+          state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+            issuedAt: 2,
+            orders: entries.map((entry) => ({
+              id: entry.id,
+              side: entrySide,
+              status: OrderStatus.Open,
+              ...(entry === row ? { stopLoss: undefined } : {}),
+            })),
+            positions: { net: isLong ? heldSize : -heldSize },
+          });
+          const held = state.sends.find((entry) => entry.venueOrderIds.includes(row.id));
+          if (held?.confirmedBracket !== undefined || !held?.bracketUnread)
+            throw fail('explicit no-stop read stayed confirmed');
+          stats.revoked++;
+        }
+      }
+      expect(stats.allowed).toBeGreaterThan(RUNS / 5);
+      expect(stats.refused).toBeGreaterThan(RUNS / 20);
+      for (const key of ['accepted', 'timeout', 'rejected'] as const)
+        expect(stats[key], key).toBeGreaterThan(RUNS / 20);
+      expect(stats.opening).toBeGreaterThan(RUNS / 100);
+      expect(stats.confirmed).toBeGreaterThan(RUNS / 100);
+      expect(stats.revoked).toBeGreaterThan(RUNS / 200);
+    },
+    600_000,
+  );
+
+  for (const side of [LONG, SHORT]) {
+    it(`${side}: only an accepted, confirmed order-scoped replacement unblocks the side`, () => {
+      const { at, state, pending, gated, confirmation } = setup(side);
+      expect(readEnforcedRiskBudget(gated(state), side)).toBeNull();
+      expect(decideEntryStopAmend(gated(state), gated(pending), side, { orderId: 'unknown', toStop: at(85) })).toEqual({
+        kind: 'allow',
+      });
+      const unconfirmed: ReservationAck[] = [
+        { readAfter: 1 },
+        { readAfter: 1, accepted: false, confirmedBracket: confirmation },
+        { readAfter: 1, accepted: true },
+        { readAfter: 1, accepted: true, confirmedBracket: { ...confirmation, scope: 'unknown' } },
+        { readAfter: 1, accepted: true, confirmedBracket: { ...confirmation, scope: 'position' } },
+        { readAfter: 1, accepted: true, confirmedBracket: { ...confirmation, replacesPrevious: false } },
+        { readAfter: 1, accepted: true, confirmedBracket: { ...confirmation, stop: at(84) } },
+      ];
+      for (const ack of unconfirmed) {
+        const held = acknowledgeSend(pending, 'add-stop', ack);
+        expect(held.sends[0].bracketStop).toBeUndefined();
+        expect(readEnforcedRiskBudget(gated(held), side)).toBeNull();
+      }
+      expect(readEnforcedRiskBudget(gated(releaseNotSent(pending, 'add-stop')), side)).toBeNull();
+      const accepted = acknowledgeSend(pending, 'add-stop', {
+        readAfter: 1,
+        accepted: true,
+        confirmedBracket: confirmation,
+      });
+      expect(accepted.sends[0].bracketStop).toBe(at(85));
+      const budget = readEnforcedRiskBudget(gated(accepted), side);
+      expect(budget?.committedLoss).toBeLessThanOrEqual(100);
+      const market = side === LONG ? marketBuy(100, 0.01) : marketSell(100, 0.01);
+      expect(enforceOpeningRisk(gated(accepted), market, 'cap').send).toBe(true);
+    });
+
+    it(`${side}: missing scope, position scope or surviving earlier stops retain the strict refusal`, () => {
+      const { at, book, state, pending, gated } = setup(side);
+      for (const capability of [
+        undefined,
+        { ...replacement, scope: 'position' as const },
+        { ...replacement, scope: 'unknown' as const },
+        { ...replacement, replacesPrevious: false },
+      ]) {
+        const on = { ...book, entryStopReplacementOf: () => capability };
+        expect(
+          decideEntryStopAmend(gated(state, on), gated(pending, on), side, { orderId: 'unknown', toStop: at(85) }),
+        ).toMatchObject({ kind: 'refuse', reason: 'unknownBracket' });
+      }
+    });
+
+    it(`${side}: a fresh explicit no-stop read revokes confirmation; an unread field does not`, () => {
+      const { row, entrySide, pending, gated, confirmation } = setup(side);
+      const accepted = acknowledgeSend(pending, 'add-stop', {
+        readAfter: 2,
+        accepted: true,
+        confirmedBracket: confirmation,
+      });
+      const venueRow = { id: row.id, status: OrderStatus.Open, side: entrySide };
+      const read = (issuedAt: number, reportsNone: boolean) =>
+        applyVenueRead(accepted, ACCOUNT, SYMBOL, {
+          issuedAt,
+          orders: [{ ...venueRow, ...(reportsNone ? { stopLoss: undefined } : {}) }],
+          positions: { net: side === LONG ? 1 : -1 },
+        });
+      expect(readEnforcedRiskBudget(gated(read(1, true)), side)?.committedLoss).toBeLessThanOrEqual(100);
+      expect(readEnforcedRiskBudget(gated(read(2, false)), side)?.committedLoss).toBeLessThanOrEqual(100);
+      const contradicted = read(2, true);
+      expect(contradicted.sends[0].bracketUnread).toBe(true);
+      expect(contradicted.sends[0].confirmedBracket).toBeUndefined();
+      expect(readEnforcedRiskBudget(gated(contradicted), side)).toBeNull();
+    });
+
+    it(`${side}: confirmation also resolves a riding entry while retaining older known brackets`, () => {
+      for (const prior of [null, side === LONG ? 70 : 130]) {
+        const { at, pending, gated, confirmation } = setup(side, prior);
+        const accepted = acknowledgeSend(pending, 'add-stop', {
+          readAfter: 1,
+          accepted: true,
+          confirmedBracket: confirmation,
+        });
+        expect(accepted.sends[0].bracketStop).toBe(prior === null ? at(85) : prior);
+        expect(accepted.sends[0].knownBrackets).toContain(at(85));
+        if (prior !== null) expect(accepted.sends[0].knownBrackets).toContain(prior);
+        expect(readEnforcedRiskBudget(gated(accepted), side)?.committedLoss).toBeLessThanOrEqual(100);
+      }
+    });
+
+    it(`${side}: recovery is bounded by L and the farthest recorded bracket`, () => {
+      const { at, book, state, pending, gated } = setup(side);
+      const recorded = {
+        ...book,
+        orders: [...book.orders, limitEntry(side, at(95), 1, { id: 'second' })],
+        farthestBrackets: side === LONG ? { long: at(86) } : { short: at(86) },
+      };
+      expect(
+        decideEntryStopAmend(gated(state, recorded), gated(pending, recorded), side, {
+          orderId: 'unknown',
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse' });
+      const smallLimit = {
+        ...book,
+        policy: { ...book.policy, kind: 'enforced' as const, maxLoss: { kind: 'amount' as const, value: 1 } },
+      };
+      expect(
+        decideEntryStopAmend(gated(state, smallLimit), gated(pending, smallLimit), side, {
+          orderId: 'unknown',
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse' });
+      const two = {
+        ...book,
+        orders: [...book.orders, limitEntry(side, at(95), 1, { id: 'second' })],
+        farthestBrackets: side === LONG ? { long: at(70) } : { short: at(70) },
+      };
+      expect(
+        decideEntryStopAmend(gated(state, two), gated(pending, two), side, { orderId: 'unknown', toStop: at(85) }),
+      ).toEqual({ kind: 'allow' });
+    });
+
+    it(`${side}: confirmation leaves an already known bracket on its existing path`, () => {
+      const { at, pending, confirmation } = setup(side, side === LONG ? 70 : 130);
+      const accepted = acknowledgeSend(pending, 'add-stop', {
+        readAfter: 1,
+        accepted: true,
+        confirmedBracket: confirmation,
+      });
+      expect(accepted.sends[0].bracketStop).toBe(at(70));
+      expect(accepted.sends[0].confirmedBracket).toBeUndefined();
+    });
+
+    it(`${side}: advice offers only a replacement that the same gate admits`, () => {
+      const { book, state, gated } = setup(side);
+      const market = side === LONG ? marketBuy(100, 0.01) : marketSell(100, 0.01);
+      const refused = enforceOpeningRisk(gated(state), market, 'cap');
+      expect(refused.send).toBe(false);
+      if (refused.send || refused.decision.kind !== 'refuse') throw new Error('expected the unread entry refusal');
+      const entry = refused.decision.unknownBracketEntries?.[0];
+      expect(entry?.addStopAt).toBeDefined();
+      if (entry?.addStopAt === undefined) throw new Error('expected an admitted replacement price');
+      expect(refused.message).toContain(`Add a stop loss at ${entry?.addStopAt}, or cancel it.`);
+      expect(
+        decideEntryStopAmend(gated(state), gated(state), side, { orderId: entry?.orderId, toStop: entry.addStopAt }),
+      ).toEqual({ kind: 'allow' });
+      for (const capability of [
+        undefined,
+        { ...replacement, scope: 'position' as const },
+        { ...replacement, replacesPrevious: false },
+      ]) {
+        const on = { ...book, entryStopReplacementOf: () => capability };
+        const outcome = enforceOpeningRisk(gated(state, on), market, 'cap');
+        expect(outcome.send).toBe(false);
+        if (outcome.send) throw new Error('expected the unread entry refusal');
+        expect(outcome.message).not.toContain('Add a stop loss');
+      }
+    });
+  }
+});
+
 describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
   const NO_ATTACH = "Not sent. This venue can't attach a stop loss to a resting order of this type.";
   const unattached = (book: EnforcedRiskBook): EnforcedRiskBook => ({ ...book, attachedStopOnResting: false });
@@ -3304,838 +4118,967 @@ describe('reservations: every admitted opening send (§4.4)', () => {
     expect(counted(half)).toBeCloseTo(tiny, 20);
   });
 
-  it('never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order', () => {
-    // A venue simulator in one-way or hedge mode: 2-5 overlapping opening sends on either side, each placed,
-    // refused or silently lost. Placed ones fill in random chunks and may be cancelled or amended (several
-    // amends in flight, by venue id before the ack included). Reduce-only closes and stop or take-profit
-    // fills trim the position at any time, idle stretches with nothing held included. The page hears fills
-    // in any order (some never; a close before any frame that holds it), the store position lands any later
-    // prefix of the executions, rows appear, go stale or vanish, venue reads are issued at random times
-    // (some without the leg's position) and land later, and the trader clears finished sends, whether or
-    // not their fills were heard or landed. Some runs trade 1e-10 lots. Orders resting before the ledger started may show
-    // fills the store has not landed yet. Amends move toward or away from the market, and an amend of an order
-    // no reservation holds reserves its resting row first. Some entries are conditional, and their amends can
-    // drag the trigger past the stop. Some runs stall: amends are lost, rows vanish and fill events go missing.
-    // In some one-way runs unsized reduce-only closes go out, their fills often unheard, and some runs share the
-    // ledger with another account resting the same venue ids. After every step, on each side, the book the gate
-    // reads must cover what the venue may still put on the trade, in size and in committed loss, and no
-    // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
-    const RUNS = 20_000;
-    const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
-    const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
-    const RECORD = { long: 59_000, short: 61_000 };
-    const VENUE_STOPS = [
-      { id: 'stop-long', status: OrderStatus.Open, side: OrderSide.Sell, reduceOnly: true },
-      { id: 'stop-short', status: OrderStatus.Open, side: OrderSide.Buy, reduceOnly: true },
-    ];
-    const stats = {
-      steps: 0,
-      lossChecks: 0,
-      absorbed: 0,
-      absorbedBesideHeld: 0,
-      read: 0,
-      notSent: 0,
-      cleared: 0,
-      maxSends: 0,
-      hedgeRuns: 0,
-      tinyRuns: 0,
-      sellSends: 0,
-      closes: 0,
-      idleCloses: 0,
-      amends: 0,
-      amendsBeforeAck: 0,
-      amendsOverlapping: 0,
-      amendsCreated: 0,
-      amendsReverted: 0,
-      amendsLowering: 0,
-      preexisting: 0,
-      preexistingAhead: 0,
-      conditional: 0,
-      pastStop: 0,
-      stalledRuns: 0,
-      unsizedCloses: 0,
-      unsizedUnheard: 0,
-      decoyRuns: 0,
-      releases: 0,
-    };
-    for (let run = 0; run < RUNS; run++) {
-      const random = seededRandom(run + 1);
-      const pick = (n: number) => Math.floor(random() * n);
-      const hedge = random() < 0.3;
-      const LOT = random() < 0.15 ? 1e-10 : 0.001;
-      const EPS = LOT * 1e-6;
-      const mix = random();
-      const count = 2 + pick(4);
-      const idleUntil = pick(12);
-      const stalls = random() < 0.25;
-      const closers = !hedge && random() < 0.4;
-      const decoy = random() < 0.3;
-      stats.maxSends = Math.max(stats.maxSends, count);
-      if (hedge) stats.hedgeRuns++;
-      if (LOT < 0.001) stats.tinyRuns++;
-      if (stalls) stats.stalledRuns++;
-      if (decoy) stats.decoyRuns++;
-      type Amend = {
-        id: string;
-        price: number;
-        trigger?: number;
-        total: number;
-        venue: 'pending' | 'applied' | 'refused' | 'lost';
-        answered: boolean;
+  it.each([1, 20_000_001])(
+    'never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order (seed %i)',
+    (seed) => {
+      // A venue simulator in one-way or hedge mode: 2-5 overlapping opening sends on either side, each placed,
+      // refused or silently lost. Placed ones fill in random chunks and may be cancelled or amended (several
+      // amends in flight, by venue id before the ack included). Reduce-only closes and stop or take-profit
+      // fills trim the position at any time, idle stretches with nothing held included. The page hears fills
+      // in any order (some never; a close before any frame that holds it), the store position lands any later
+      // prefix of the executions, rows appear, go stale or vanish, venue reads are issued at random times
+      // (some without the leg's position) and land later, and the trader clears finished sends, whether or
+      // not their fills were heard or landed. Some runs trade 1e-10 lots. Orders resting before the ledger started may show
+      // fills the store has not landed yet. Amends move toward or away from the market, and an amend of an order
+      // no reservation holds reserves its resting row first. Some entries are conditional, and their amends can
+      // drag the trigger past the stop. Some runs stall: amends are lost, rows vanish and fill events go missing.
+      // In some one-way runs unsized reduce-only closes go out, their fills often unheard, and some runs share the
+      // ledger with another account resting the same venue ids. After every step, on each side, the book the gate
+      // reads must cover what the venue may still put on the trade, in size and in committed loss, and no
+      // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
+      const RUNS = Number(process.env.ENTRY_STOP_LEDGER_RUNS ?? 40_000);
+      const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
+      const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
+      const RECORD = { long: 59_000, short: 61_000 };
+      const VENUE_STOPS = [
+        { id: 'stop-long', status: OrderStatus.Open, side: OrderSide.Sell, reduceOnly: true },
+        { id: 'stop-short', status: OrderStatus.Open, side: OrderSide.Buy, reduceOnly: true },
+      ];
+      const stats = {
+        steps: 0,
+        lossChecks: 0,
+        absorbed: 0,
+        absorbedBesideHeld: 0,
+        read: 0,
+        notSent: 0,
+        cleared: 0,
+        maxSends: 0,
+        hedgeRuns: 0,
+        tinyRuns: 0,
+        sellSends: 0,
+        closes: 0,
+        idleCloses: 0,
+        amends: 0,
+        amendsBeforeAck: 0,
+        amendsOverlapping: 0,
+        amendsCreated: 0,
+        amendsReverted: 0,
+        amendsLowering: 0,
+        preexisting: 0,
+        preexistingAhead: 0,
+        conditional: 0,
+        pastStop: 0,
+        stalledRuns: 0,
+        unsizedCloses: 0,
+        unsizedUnheard: 0,
+        decoyRuns: 0,
+        releases: 0,
+        entryStopAmends: 0,
+        confirmedEntryStops: 0,
+        unconfirmedEntryStops: 0,
+        refusedEntryStops: 0,
       };
-      type Row = { remaining: number; status: OrderStatus; price: number; trigger?: number; amount: number };
-      type Send = {
-        id: string;
-        vid: string;
-        side: OrderSide;
-        leg: ReservationLeg;
-        size: number;
-        price: number;
-        /** A conditional entry's activation trigger; it executes at `price`. */
-        trigger?: number;
-        hostSize: number;
-        hostPrice: number;
-        hostTrigger?: number;
-        market: boolean;
-        clientId: boolean;
-        /** Resting before the ledger started: placed with the mode off, before a reload, or elsewhere. */
-        preexisting: boolean;
-        /** Its earlier fills are executions the store has not landed yet, rather than in the start position. */
-        ahead: boolean;
-        admitted: boolean;
-        venue: 'pending' | 'placed' | 'refused' | 'lost';
-        acked: boolean;
-        ackedVid: boolean;
-        filled: number;
-        cancelled: boolean;
-        row: Row | null;
-        amends: Amend[];
-      };
-      const sends: Send[] = Array.from({ length: count }, (_, i) => {
-        const side =
-          mix < 0.2 ? OrderSide.Buy : mix < 0.4 ? OrderSide.Sell : random() < 0.5 ? OrderSide.Buy : OrderSide.Sell;
-        const buy = side === OrderSide.Buy;
-        if (!buy) stats.sellSends++;
-        const preexisting = random() < 0.15;
-        const market = !preexisting && random() < 0.4;
-        const size = (1 + pick(4)) * LOT;
-        const price = market ? 60_000 : buy ? 59_900 + pick(99) : 60_001 + pick(99);
-        const trigger = !market && random() < 0.25 ? (buy ? 59_900 + pick(99) : 60_001 + pick(99)) : undefined;
-        if (preexisting) stats.preexisting++;
-        if (trigger !== undefined) stats.conditional++;
-        // it may have filled before: in the starting position, or still ahead of the store
-        const filled = preexisting ? pick(Math.round(size / LOT)) * LOT : 0;
-        const ahead = filled > 0 && random() < 0.5;
-        if (ahead) stats.preexistingAhead++;
-        return {
-          id: `c${i}`,
-          vid: `v${i}`,
-          side,
-          leg: hedge ? (buy ? 'long' : 'short') : 'net',
-          size,
-          price,
-          trigger,
-          hostSize: size,
-          hostPrice: price,
-          hostTrigger: trigger,
-          market,
-          clientId: random() < 0.8,
-          preexisting,
-          ahead,
-          admitted: preexisting,
-          venue: preexisting ? 'placed' : 'pending',
-          acked: preexisting,
-          ackedVid: preexisting,
-          filled,
-          cancelled: false,
-          row: preexisting
-            ? { remaining: size - filled, status: OrderStatus.Open, price, trigger, amount: size }
-            : null,
-          amends: [],
+      for (let run = 0; run < RUNS; run++) {
+        const random = seededRandom(run + seed);
+        const pick = (n: number) => Math.floor(random() * n);
+        const hedge = random() < 0.3;
+        const LOT = random() < 0.15 ? 1e-10 : 0.001;
+        const EPS = LOT * 1e-6;
+        const mix = random();
+        const count = 2 + pick(4);
+        const idleUntil = pick(12);
+        const stalls = random() < 0.25;
+        const closers = !hedge && random() < 0.4;
+        const decoy = random() < 0.3;
+        stats.maxSends = Math.max(stats.maxSends, count);
+        if (hedge) stats.hedgeRuns++;
+        if (LOT < 0.001) stats.tinyRuns++;
+        if (stalls) stats.stalledRuns++;
+        if (decoy) stats.decoyRuns++;
+        type Amend = {
+          id: string;
+          price: number;
+          trigger?: number;
+          total: number;
+          venue: 'pending' | 'applied' | 'refused' | 'lost';
+          answered: boolean;
+          bracketStop?: number;
         };
-      });
-      const legs: ReservationLeg[] = hedge ? ['long', 'short'] : ['net'];
-      const start: Partial<Record<ReservationLeg, number>> = hedge
-        ? { long: pick(4) * LOT, short: pick(4) * LOT }
-        : { net: (pick(7) - 3) * LOT };
-      type Execution = {
-        send: number;
-        /** An unsized close's execution: the index of its close. */
-        close?: number;
-        leg: ReservationLeg;
-        signed: number;
-        price: number;
-        lost: boolean;
-        heard: boolean;
-      };
-      const executions: Execution[] = sends.flatMap((s, i) =>
-        s.ahead
-          ? [
-              {
-                send: i,
-                leg: s.leg,
-                signed: s.leg === 'net' && s.side === OrderSide.Sell ? -s.filled : s.filled,
-                price: s.price,
-                lost: random() < 0.3,
-                heard: false,
-              },
-            ]
-          : [],
-      );
-      type Close = {
-        id: string;
-        vid: string;
-        side: OrderSide;
-        venue: 'pending' | 'placed' | 'refused' | 'lost';
-        acked: boolean;
-      };
-      const closes: Close[] = [];
-      let landed = 0;
-      let clock = 0;
-      let state = NO_RESERVATIONS;
-      type Snapshot = {
-        issuedAt: number;
-        orders: ReservationVenueRead['orders'];
-        executed: number;
-        positions: boolean;
-      };
-      const reads: Snapshot[] = [];
-      type Leg = { size: number; entry: number };
-      // each leg after the first `n` executions; a reduce leaves the average entry where it was
-      const positionAfter = (n: number) => {
-        const at = Object.fromEntries(legs.map((leg) => [leg, { size: start[leg] ?? 0, entry: 60_000 }])) as Record<
-          ReservationLeg,
-          Leg
-        >;
-        for (const e of executions.slice(0, n)) {
-          const p = at[e.leg];
-          const next = p.size + e.signed;
-          if (Math.abs(p.size) <= EPS || Math.sign(e.signed) === Math.sign(p.size)) {
-            const was = Math.abs(p.size);
-            p.entry = (was * p.entry + Math.abs(e.signed) * e.price) / (was + Math.abs(e.signed));
-          } else if (Math.sign(next) === -Math.sign(p.size) && Math.abs(next) > EPS) p.entry = e.price;
-          p.size = next;
-        }
-        return at;
-      };
-      const positionsOf = (at: Record<ReservationLeg, Leg>) => {
-        if (hedge) {
-          const hedged = { positionMode: PositionMode.Hedged };
-          return [
-            ...(at.long.size > EPS ? [openPosition(LONG, at.long.size, at.long.entry, LINEAR_BTCUSDT, hedged)] : []),
-            ...(at.short.size > EPS
-              ? [openPosition(SHORT, at.short.size, at.short.entry, LINEAR_BTCUSDT, hedged)]
-              : []),
-          ];
-        }
-        if (at.net.size > EPS) return [openPosition(LONG, at.net.size, at.net.entry)];
-        return at.net.size < -EPS ? [openPosition(SHORT, -at.net.size, at.net.entry)] : [];
-      };
-      // one-way: this side's resting entries earn no closing credit, so only a position on it counts
-      const onSide = (at: Record<ReservationLeg, Leg>, side: OrderSide) =>
-        hedge
-          ? at[side === OrderSide.Buy ? 'long' : 'short'].size
-          : Math.max(0, side === OrderSide.Buy ? at.net.size : -at.net.size);
-      const opening = (s: Send, size: number) => (s.leg === 'net' && s.side === OrderSide.Sell ? -size : size);
-      const isOpen = (s: Send) => s.venue === 'placed' && !s.cancelled && s.filled < s.size - EPS;
-      const venueRemaining = (s: Send) =>
-        !s.admitted ? 0 : s.venue === 'pending' ? s.size : isOpen(s) ? s.size - s.filled : 0;
-      const reservationOf = (s: Send) => (s.preexisting ? restingId(s.vid) : s.id);
-      const holds = (id: string) => state.sends.some((r) => r.sendId === id);
-      const ours = (st: EnforcedRiskReservations) => ({
-        sends: st.sends.filter((r) => r.account === ACCOUNT),
-        journals: st.journals.filter((j) => j.account === ACCOUNT),
-      });
-      // what the trader cleared leaves by a Clear; every other release must be backed by the venue
-      const clearedIds = new Set<string>();
-      const heldNow = () => new Set(ours(state).sends.map((r) => r.sendId));
-      let heldBefore = new Set<string>();
-      // the first gate after load reserves what was already resting; later gates may run it again
-      const reserveResting = () => {
-        const book = enforcedRiskBook({ positions: positionsOf(positionAfter(landed)), orders: rows() });
-        state = reserveRestingEntries(state, book, ACCOUNT, SYMBOL, { at: clock, hedged: hedge });
-      };
-      const rows = () =>
-        sends.flatMap((s) =>
-          s.row
+        type Row = { remaining: number; status: OrderStatus; price: number; trigger?: number; amount: number };
+        type Send = {
+          id: string;
+          vid: string;
+          side: OrderSide;
+          leg: ReservationLeg;
+          size: number;
+          price: number;
+          /** A conditional entry's activation trigger; it executes at `price`. */
+          trigger?: number;
+          hostSize: number;
+          hostPrice: number;
+          hostTrigger?: number;
+          market: boolean;
+          clientId: boolean;
+          /** Resting before the ledger started: placed with the mode off, before a reload, or elsewhere. */
+          preexisting: boolean;
+          /** Its earlier fills are executions the store has not landed yet, rather than in the start position. */
+          ahead: boolean;
+          admitted: boolean;
+          venue: 'pending' | 'placed' | 'refused' | 'lost';
+          acked: boolean;
+          ackedVid: boolean;
+          filled: number;
+          cancelled: boolean;
+          row: Row | null;
+          amends: Amend[];
+          bracket: number | null;
+        };
+        const sends: Send[] = Array.from({ length: count }, (_, i) => {
+          const side =
+            mix < 0.2 ? OrderSide.Buy : mix < 0.4 ? OrderSide.Sell : random() < 0.5 ? OrderSide.Buy : OrderSide.Sell;
+          const buy = side === OrderSide.Buy;
+          if (!buy) stats.sellSends++;
+          const preexisting = random() < 0.15;
+          const market = !preexisting && random() < 0.4;
+          const size = (1 + pick(4)) * LOT;
+          const price = market ? 60_000 : buy ? 59_900 + pick(99) : 60_001 + pick(99);
+          const trigger = !market && random() < 0.25 ? (buy ? 59_900 + pick(99) : 60_001 + pick(99)) : undefined;
+          if (preexisting) stats.preexisting++;
+          if (trigger !== undefined) stats.conditional++;
+          // it may have filled before: in the starting position, or still ahead of the store
+          const filled = preexisting ? pick(Math.round(size / LOT)) * LOT : 0;
+          const ahead = filled > 0 && random() < 0.5;
+          if (ahead) stats.preexistingAhead++;
+          return {
+            id: `c${i}`,
+            vid: `v${i}`,
+            side,
+            leg: hedge ? (buy ? 'long' : 'short') : 'net',
+            size,
+            price,
+            trigger,
+            hostSize: size,
+            hostPrice: price,
+            hostTrigger: trigger,
+            market,
+            clientId: random() < 0.8,
+            preexisting,
+            ahead,
+            admitted: preexisting,
+            venue: preexisting ? 'placed' : 'pending',
+            acked: preexisting,
+            ackedVid: preexisting,
+            filled,
+            bracket: null,
+            cancelled: false,
+            row: preexisting
+              ? { remaining: size - filled, status: OrderStatus.Open, price, trigger, amount: size }
+              : null,
+            amends: [],
+          };
+        });
+        const legs: ReservationLeg[] = hedge ? ['long', 'short'] : ['net'];
+        const start: Partial<Record<ReservationLeg, number>> = hedge
+          ? { long: pick(4) * LOT, short: pick(4) * LOT }
+          : { net: (pick(7) - 3) * LOT };
+        type Execution = {
+          send: number;
+          /** An unsized close's execution: the index of its close. */
+          close?: number;
+          leg: ReservationLeg;
+          signed: number;
+          price: number;
+          lost: boolean;
+          heard: boolean;
+        };
+        const executions: Execution[] = sends.flatMap((s, i) =>
+          s.ahead
             ? [
-                limitEntry(s.side === OrderSide.Buy ? LONG : SHORT, s.row.trigger ?? s.row.price, s.row.amount, {
-                  id: s.row.status === OrderStatus.Creating ? `ghost-${s.id}` : s.vid,
-                  clientOrderId: s.clientId ? s.id : undefined,
-                  remaining: s.row.remaining,
-                  filled: s.row.amount - s.row.remaining,
-                  status: s.row.status,
-                  type: s.market
-                    ? OrderType.Market
-                    : s.row.trigger !== undefined
-                      ? OrderType.Conditional
-                      : OrderType.Limit,
-                  ...(s.row.trigger !== undefined ? { extra: { conditionalOrderPrice: s.row.price } } : {}),
-                }),
+                {
+                  send: i,
+                  leg: s.leg,
+                  signed: s.leg === 'net' && s.side === OrderSide.Sell ? -s.filled : s.filled,
+                  price: s.price,
+                  lost: random() < 0.3,
+                  heard: false,
+                },
               ]
             : [],
         );
-      const rowOf = (s: Send, status = OrderStatus.Open): Row => ({
-        remaining: s.size - s.filled,
-        status,
-        price: s.price,
-        trigger: s.trigger,
-        amount: s.size,
-      });
-      const check = (after: string) => {
-        stats.steps++;
-        const store = positionAfter(landed);
-        const venue = positionAfter(executions.length);
-        const book = withReservations(
-          enforcedRiskBook({
-            positions: positionsOf(store),
-            orders: [STOP_LONG, STOP_SHORT, ...rows()],
-            farthestBrackets: RECORD,
-          }),
-          state,
-          ACCOUNT,
-          SYMBOL,
-        );
-        const fail = (what: string) =>
-          new Error(
-            `run ${run}, after ${after}: ${what}: ${JSON.stringify({ hedge, LOT, start, sends, executions, landed, state })}`,
-          );
-        for (const side of [OrderSide.Buy, OrderSide.Sell]) {
-          // an unsized close in flight opens nothing: the walk never prices it, so neither does this
-          const working =
-            book.orders.filter((o) => isWorkingOpeningOrder(o, side)).reduce((t, o) => t + book.nativeRemaining(o), 0) +
-            (book.extraEntries ?? [])
-              .filter((e) => e.side === side && !e.closeOnly)
-              .reduce((t, e) => t + e.nativeSize, 0);
-          const truth = sends.filter((s) => s.side === side).reduce((t, s) => t + venueRemaining(s), 0);
-          const countedReach = onSide(store, side) + working;
-          const venueReach = onSide(venue, side) + truth;
-          if (countedReach < venueReach - EPS)
-            throw fail(`${side} counts ${countedReach}, the venue may reach ${venueReach}`);
-        }
-        // the walk itself treats sizes under 1e-9 as flat, so 1e-10 lots are checked in size only
-        if (random() < 0.25 && LOT >= 0.001) {
-          stats.lossChecks++;
-          const trueBook = enforcedRiskBook({
-            positions: positionsOf(venue),
-            orders: [STOP_LONG, STOP_SHORT],
-            farthestBrackets: RECORD,
-            extraEntries: sends
-              .filter((s) => venueRemaining(s) > EPS)
-              .map((s) => ({
-                side: s.side,
-                price: s.price,
-                nativeSize: venueRemaining(s),
-                marketFilled: s.market,
-                ...(s.trigger !== undefined ? { trigger: s.trigger } : {}),
-                stop: null,
-              })),
-          });
-          for (const side of [LONG, SHORT]) {
-            const countedLoss = readEnforcedRiskBudget(book, side)?.committedLoss;
-            const trueLoss = readEnforcedRiskBudget(trueBook, side)?.committedLoss;
-            // float noise only: one lot here is about $1 of loss
-            if (countedLoss === undefined || trueLoss === undefined || countedLoss < trueLoss * (1 - 1e-6)) {
-              throw fail(`${side} committed loss ${countedLoss}, true ${trueLoss}`);
-            }
+        type Close = {
+          id: string;
+          vid: string;
+          side: OrderSide;
+          venue: 'pending' | 'placed' | 'refused' | 'lost';
+          acked: boolean;
+        };
+        const closes: Close[] = [];
+        let landed = 0;
+        let clock = 0;
+        let state = NO_RESERVATIONS;
+        type Snapshot = {
+          issuedAt: number;
+          orders: ReservationVenueRead['orders'];
+          executed: number;
+          positions: boolean;
+        };
+        const reads: Snapshot[] = [];
+        type Leg = { size: number; entry: number };
+        // each leg after the first `n` executions; a reduce leaves the average entry where it was
+        const positionAfter = (n: number) => {
+          const at = Object.fromEntries(legs.map((leg) => [leg, { size: start[leg] ?? 0, entry: 60_000 }])) as Record<
+            ReservationLeg,
+            Leg
+          >;
+          for (const e of executions.slice(0, n)) {
+            const p = at[e.leg];
+            const next = p.size + e.signed;
+            if (Math.abs(p.size) <= EPS || Math.sign(e.signed) === Math.sign(p.size)) {
+              const was = Math.abs(p.size);
+              p.entry = (was * p.entry + Math.abs(e.signed) * e.price) / (was + Math.abs(e.signed));
+            } else if (Math.sign(next) === -Math.sign(p.size) && Math.abs(next) > EPS) p.entry = e.price;
+            p.size = next;
           }
-        }
-        // a release the trader did not make: its order can no longer fill, and the store holds all it filled
-        const now = heldNow();
-        for (const id of heldBefore) {
-          if (now.has(id) || clearedIds.has(id)) continue;
-          stats.releases++;
-          const s = sends.find((o) => o.id === id || restingId(o.vid) === id);
-          const c = closes.find((o) => o.id === id);
-          const mine = (e: Execution) =>
-            s ? e.close === undefined && sends[e.send] === s : e.close === closes.indexOf(c as Close);
-          const unlanded = executions.slice(landed).some(mine);
-          const mayFill = s ? venueRemaining(s) > EPS : c?.venue === 'pending';
-          // a send's row re-reserved under its resting id still holds it
-          const rereserved = s && !s.preexisting && now.has(restingId(s.vid));
-          if ((mayFill || unlanded) && !rereserved)
-            throw fail(`${id} released while it ${mayFill ? 'may still fill' : 'has fills the store lacks'}`);
-        }
-        heldBefore = now;
-      };
-      const tally = (before: EnforcedRiskReservations, key: 'absorbed' | 'read' | 'notSent' | 'cleared') => {
-        stats[key] += Math.max(0, before.sends.length - state.sends.length);
-      };
-      const land = (to: number) => {
-        landed = Math.max(landed, to);
-        const before = state;
-        const at = positionAfter(landed);
-        state = absorbFills(state, ACCOUNT, SYMBOL, Object.fromEntries(legs.map((leg) => [leg, at[leg].size])));
-        // a fill released its send while another send stayed held
-        if (ours(state).sends.length > 0 && state.sends.length < before.sends.length) stats.absorbedBesideHeld++;
-        tally(before, 'absorbed');
-      };
-      const hear = (e: Execution) => {
-        e.heard = true;
-        const c = e.close === undefined ? undefined : closes[e.close];
-        const s = c ? undefined : sends[e.send];
-        const side =
-          e.leg === 'short'
-            ? e.signed > 0
-              ? OrderSide.Sell
-              : OrderSide.Buy
-            : e.signed > 0
-              ? OrderSide.Buy
-              : OrderSide.Sell;
-        state = recordFill(
-          state,
-          {
-            account: ACCOUNT,
-            symbol: SYMBOL,
-            leg: e.leg,
-            side,
-            nativeSize: Math.abs(e.signed),
-            price: e.price,
-            orderId: c ? c.vid : s ? s.vid : 'close',
-            clientOrderId: c ? c.id : s?.clientId ? s.id : undefined,
-            heardAt: clock,
-          },
-          positionAfter(landed)[e.leg].size,
-        );
-      };
-      const execute = (i: number, size: number, price: number) => {
-        const s = sends[i];
-        s.filled += size;
-        const lost = random() < (stalls ? 0.2 : 0.05);
-        executions.push({ send: i, leg: s.leg, signed: opening(s, size), price, lost, heard: false });
-      };
-      // written in the same step as the check that admitted it
-      const admit = (s: Send) => {
-        s.admitted = true;
-        state = reserveSend(state, {
-          sendId: s.id,
-          clientIds: s.clientId ? [s.id] : [],
-          account: ACCOUNT,
-          symbol: SYMBOL,
-          side: s.side,
-          leg: s.leg,
-          price: s.price,
-          nativeSize: s.size,
-          marketFilled: s.market,
-          ...(s.trigger !== undefined ? { trigger: s.trigger } : {}),
-          // admitted beside the stops, it rides them; a resting reservation's stop is unknown (round 15)
-          bracketStop: null,
+          return at;
+        };
+        const positionsOf = (at: Record<ReservationLeg, Leg>) => {
+          if (hedge) {
+            const hedged = { positionMode: PositionMode.Hedged };
+            return [
+              ...(at.long.size > EPS ? [openPosition(LONG, at.long.size, at.long.entry, LINEAR_BTCUSDT, hedged)] : []),
+              ...(at.short.size > EPS
+                ? [openPosition(SHORT, at.short.size, at.short.entry, LINEAR_BTCUSDT, hedged)]
+                : []),
+            ];
+          }
+          if (at.net.size > EPS) return [openPosition(LONG, at.net.size, at.net.entry)];
+          return at.net.size < -EPS ? [openPosition(SHORT, -at.net.size, at.net.entry)] : [];
+        };
+        // one-way: this side's resting entries earn no closing credit, so only a position on it counts
+        const onSide = (at: Record<ReservationLeg, Leg>, side: OrderSide) =>
+          hedge
+            ? at[side === OrderSide.Buy ? 'long' : 'short'].size
+            : Math.max(0, side === OrderSide.Buy ? at.net.size : -at.net.size);
+        const opening = (s: Send, size: number) => (s.leg === 'net' && s.side === OrderSide.Sell ? -size : size);
+        const isOpen = (s: Send) => s.venue === 'placed' && !s.cancelled && s.filled < s.size - EPS;
+        const venueRemaining = (s: Send) =>
+          !s.admitted ? 0 : s.venue === 'pending' ? s.size : isOpen(s) ? s.size - s.filled : 0;
+        const reservationOf = (s: Send) => (s.preexisting ? restingId(s.vid) : s.id);
+        const holds = (id: string) => state.sends.some((r) => r.sendId === id);
+        const ours = (st: EnforcedRiskReservations) => ({
+          sends: st.sends.filter((r) => r.account === ACCOUNT),
+          journals: st.journals.filter((j) => j.account === ACCOUNT),
         });
-        if (s.clientId && random() < 0.5) s.row = rowOf(s, OrderStatus.Creating);
-      };
-      const actions: (() => boolean)[] = [
-        // admit, after an opening stretch with nothing held
-        () => {
-          const s = sends.find((o) => !o.admitted);
-          if (!s || clock <= idleUntil) return false;
-          admit(s);
-          return true;
-        },
-        // the venue decides
-        () => {
-          const ready = sends.filter((o) => o.admitted && o.venue === 'pending');
-          if (ready.length === 0) return false;
-          const r = random();
-          const i = sends.indexOf(ready[pick(ready.length)]);
-          const s = sends[i];
-          s.venue = r < 0.75 ? 'placed' : r < 0.85 ? 'refused' : 'lost';
-          // a market send fills at once, in one or two executions, at or better than its assumed fill
-          if (s.venue === 'placed' && s.market) {
-            const first = s.size > LOT && random() < 0.5 ? LOT : s.size;
-            for (const size of first < s.size ? [first, s.size - first] : [first]) {
-              execute(i, size, s.side === OrderSide.Buy ? 60_000 - pick(5) : 60_000 + pick(5));
+        // what the trader cleared leaves by a Clear; every other release must be backed by the venue
+        const clearedIds = new Set<string>();
+        const heldNow = () => new Set(ours(state).sends.map((r) => r.sendId));
+        let heldBefore = new Set<string>();
+        // the first gate after load reserves what was already resting; later gates may run it again
+        const reserveResting = () => {
+          const book = enforcedRiskBook({ positions: positionsOf(positionAfter(landed)), orders: rows() });
+          state = reserveRestingEntries(state, book, ACCOUNT, SYMBOL, { at: clock, hedged: hedge });
+        };
+        const rows = () =>
+          sends.flatMap((s) =>
+            s.row
+              ? [
+                  limitEntry(s.side === OrderSide.Buy ? LONG : SHORT, s.row.trigger ?? s.row.price, s.row.amount, {
+                    id: s.row.status === OrderStatus.Creating ? `ghost-${s.id}` : s.vid,
+                    clientOrderId: s.clientId ? s.id : undefined,
+                    remaining: s.row.remaining,
+                    filled: s.row.amount - s.row.remaining,
+                    status: s.row.status,
+                    type: s.market
+                      ? OrderType.Market
+                      : s.row.trigger !== undefined
+                        ? OrderType.Conditional
+                        : OrderType.Limit,
+                    ...(s.row.trigger !== undefined ? { extra: { conditionalOrderPrice: s.row.price } } : {}),
+                  }),
+                ]
+              : [],
+          );
+        const rowOf = (s: Send, status = OrderStatus.Open): Row => ({
+          remaining: s.size - s.filled,
+          status,
+          price: s.price,
+          trigger: s.trigger,
+          amount: s.size,
+        });
+        const check = (after: string) => {
+          stats.steps++;
+          const store = positionAfter(landed);
+          const venue = positionAfter(executions.length);
+          const book = withReservations(
+            enforcedRiskBook({
+              positions: positionsOf(store),
+              orders: [STOP_LONG, STOP_SHORT, ...rows()],
+              farthestBrackets: RECORD,
+            }),
+            state,
+            ACCOUNT,
+            SYMBOL,
+          );
+          const fail = (what: string) =>
+            new Error(
+              `run ${run}, after ${after}: ${what}: ${JSON.stringify({ hedge, LOT, start, sends, executions, landed, state })}`,
+            );
+          for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+            // an unsized close in flight opens nothing: the walk never prices it, so neither does this
+            const working =
+              book.orders
+                .filter((o) => isWorkingOpeningOrder(o, side))
+                .reduce((t, o) => t + book.nativeRemaining(o), 0) +
+              (book.extraEntries ?? [])
+                .filter((e) => e.side === side && !e.closeOnly)
+                .reduce((t, e) => t + e.nativeSize, 0);
+            const truth = sends.filter((s) => s.side === side).reduce((t, s) => t + venueRemaining(s), 0);
+            const countedReach = onSide(store, side) + working;
+            const venueReach = onSide(venue, side) + truth;
+            if (countedReach < venueReach - EPS)
+              throw fail(`${side} counts ${countedReach}, the venue may reach ${venueReach}`);
+          }
+          // the walk itself treats sizes under 1e-9 as flat, so 1e-10 lots are checked in size only
+          if (random() < 0.25 && LOT >= 0.001) {
+            stats.lossChecks++;
+            const trueBook = enforcedRiskBook({
+              positions: positionsOf(venue),
+              orders: [STOP_LONG, STOP_SHORT],
+              farthestBrackets: RECORD,
+              extraEntries: sends
+                .filter((s) => venueRemaining(s) > EPS)
+                .map((s) => ({
+                  side: s.side,
+                  price: s.price,
+                  nativeSize: venueRemaining(s),
+                  marketFilled: s.market,
+                  ...(s.trigger !== undefined ? { trigger: s.trigger } : {}),
+                  stop: s.bracket,
+                })),
+            });
+            for (const side of [LONG, SHORT]) {
+              const countedLoss = readEnforcedRiskBudget(book, side)?.committedLoss;
+              const trueLoss = readEnforcedRiskBudget(trueBook, side)?.committedLoss;
+              // float noise only: one lot here is about $1 of loss
+              if (countedLoss === undefined || trueLoss === undefined || countedLoss < trueLoss * (1 - 1e-6)) {
+                throw fail(`${side} committed loss ${countedLoss}, true ${trueLoss}`);
+              }
             }
           }
-          return true;
-        },
-        // the answer, or a timeout; nothing still in flight can land after readAfter
-        () => {
-          const ready = sends.filter((o) => o.admitted && !o.acked && o.venue !== 'pending' && holds(o.id));
-          if (ready.length === 0) return false;
-          const s = ready[pick(ready.length)];
-          s.acked = true;
-          const before = state;
-          if (s.venue === 'refused' && random() < 0.6) {
-            state = releaseNotSent(state, s.id);
-            tally(before, 'notSent');
-          } else {
-            const venueOrderIds = s.venue === 'placed' && random() < 0.85 ? [s.vid] : [];
-            s.ackedVid = venueOrderIds.length > 0;
-            state = acknowledgeSend(state, s.id, { venueOrderIds, readAfter: clock + 1 + pick(3) });
+          // a release the trader did not make: its order can no longer fill, and the store holds all it filled
+          const now = heldNow();
+          for (const id of heldBefore) {
+            if (now.has(id) || clearedIds.has(id)) continue;
+            stats.releases++;
+            const s = sends.find((o) => o.id === id || restingId(o.vid) === id);
+            const c = closes.find((o) => o.id === id);
+            const mine = (e: Execution) =>
+              s ? e.close === undefined && sends[e.send] === s : e.close === closes.indexOf(c as Close);
+            const unlanded = executions.slice(landed).some(mine);
+            const mayFill = s ? venueRemaining(s) > EPS : c?.venue === 'pending';
+            // a send's row re-reserved under its resting id still holds it
+            const rereserved = s && !s.preexisting && now.has(restingId(s.vid));
+            if ((mayFill || unlanded) && !rereserved)
+              throw fail(`${id} released while it ${mayFill ? 'may still fill' : 'has fills the store lacks'}`);
           }
-          return true;
-        },
-        // a fill, its event maybe lost
-        () => {
-          const open = sends.map((o, i) => [o, i] as const).filter(([o]) => isOpen(o));
-          if (open.length === 0) return false;
-          const [s, i] = open[pick(open.length)];
-          const lots = Math.round((s.size - s.filled) / LOT);
-          execute(i, (1 + pick(lots)) * LOT, s.price);
-          return true;
-        },
-        () => {
-          const open = sends.filter(isOpen);
-          if (open.length === 0) return false;
-          open[pick(open.length)].cancelled = true;
-          return true;
-        },
-        // a reduce-only close, stop or take profit: heard before any frame that holds it
-        () => {
-          const venue = positionAfter(executions.length);
-          const open = legs.filter((leg) => Math.abs(venue[leg].size) >= LOT - EPS);
-          if (open.length === 0 || random() < 0.5) return false;
-          const leg = open[pick(open.length)];
-          const size = venue[leg].size;
-          const close = (1 + pick(Math.round(Math.abs(size) / LOT))) * LOT;
-          const e: Execution = {
-            send: -1,
-            leg,
-            signed: -Math.sign(size) * close,
-            price: 60_000,
-            lost: false,
-            heard: false,
-          };
-          executions.push(e);
-          hear(e);
-          stats.closes++;
-          if (ours(state).sends.length === 0) stats.idleCloses++;
-          return true;
-        },
-        // the store position lands a later prefix of the executions
-        () => {
-          if (landed >= executions.length) return false;
-          land(landed + 1 + pick(executions.length - landed));
-          return true;
-        },
-        // a fill event arrives, in any order
-        () => {
-          const waiting = executions.filter((e) => !e.heard && !e.lost);
-          if (waiting.length === 0) return false;
-          hear(waiting[pick(waiting.length)]);
-          return true;
-        },
-        // a row appears, goes stale, or vanishes (a retired ghost, a TTL)
-        () => {
-          const s = sends[pick(count)];
-          if (!s.admitted) return false;
-          if (random() < (stalls ? 0.5 : 0.3)) s.row = null;
-          else if (isOpen(s)) s.row = rowOf(s);
-          else if (s.venue !== 'pending') s.row = null;
-          return true;
-        },
-        // a venue read is issued now, and lands later
-        () => {
-          reads.push({
-            issuedAt: clock,
-            orders: [
-              ...VENUE_STOPS,
-              ...sends.filter(isOpen).map((o) => ({
-                id: o.vid,
-                ...(o.clientId ? { clientOrderId: o.id } : {}),
-                status: OrderStatus.Open,
-                side: o.side,
-              })),
-            ],
-            executed: executions.length,
-            positions: random() < 0.9,
-          });
-          return true;
-        },
-        () => {
-          if (reads.length === 0) return false;
-          const [snapshot] = reads.splice(pick(reads.length), 1);
-          if (snapshot.positions) landed = Math.max(landed, snapshot.executed);
-          const at = positionAfter(snapshot.executed);
+          heldBefore = now;
+        };
+        const tally = (before: EnforcedRiskReservations, key: 'absorbed' | 'read' | 'notSent' | 'cleared') => {
+          stats[key] += Math.max(0, before.sends.length - state.sends.length);
+        };
+        const land = (to: number) => {
+          landed = Math.max(landed, to);
           const before = state;
-          state = applyVenueRead(state, ACCOUNT, SYMBOL, {
-            issuedAt: snapshot.issuedAt,
-            orders: snapshot.orders,
-            positions: snapshot.positions ? Object.fromEntries(legs.map((leg) => [leg, at[leg].size])) : {},
-          });
-          tally(before, 'read');
-          return true;
-        },
-        // the trader clears a send the venue has finished, its fills heard, landed or neither
-        () => {
-          const done = [
-            ...sends.filter((o) => holds(reservationOf(o)) && o.venue !== 'pending' && !isOpen(o)).map(reservationOf),
-            ...closes.filter((o) => holds(o.id) && o.venue !== 'pending').map((o) => o.id),
-          ];
-          if (done.length === 0 || random() < 0.8) return false;
-          const before = state;
-          const id = done[pick(done.length)];
-          clearedIds.add(id);
-          state = clearReservation(state, id, clock);
-          tally(before, 'cleared');
-          return true;
-        },
-        // a risk-adding amend of a resting order the page can address: by its row or the ack's venue id
-        () => {
-          const able = sends.filter(
-            (o) => o.venue === 'placed' && !o.market && (o.ackedVid || o.row?.status === OrderStatus.Open),
+          const at = positionAfter(landed);
+          state = absorbFills(state, ACCOUNT, SYMBOL, Object.fromEntries(legs.map((leg) => [leg, at[leg].size])));
+          // a fill released its send while another send stayed held
+          if (ours(state).sends.length > 0 && state.sends.length < before.sends.length) stats.absorbedBesideHeld++;
+          tally(before, 'absorbed');
+        };
+        const hear = (e: Execution) => {
+          e.heard = true;
+          const c = e.close === undefined ? undefined : closes[e.close];
+          const s = c ? undefined : sends[e.send];
+          const side =
+            e.leg === 'short'
+              ? e.signed > 0
+                ? OrderSide.Sell
+                : OrderSide.Buy
+              : e.signed > 0
+                ? OrderSide.Buy
+                : OrderSide.Sell;
+          state = recordFill(
+            state,
+            {
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              leg: e.leg,
+              side,
+              nativeSize: Math.abs(e.signed),
+              price: e.price,
+              orderId: c ? c.vid : s ? s.vid : 'close',
+              clientOrderId: c ? c.id : s?.clientId ? s.id : undefined,
+              heardAt: clock,
+            },
+            positionAfter(landed)[e.leg].size,
           );
-          if (able.length === 0) return false;
-          const s = able[pick(able.length)];
-          const view = s.row?.status === OrderStatus.Open ? s.row : null;
-          const shownFilled = view ? view.amount - view.remaining : 0;
-          const buy = s.side === OrderSide.Buy;
-          // toward the market adds risk; away from it, toward the stop, lowers it. A trigger can pass the stop;
-          // the limit, where it executes, stays near the market, since this venue's price never moves
-          const lowering = random() < 0.4;
-          const direction = lowering ? -1 : 1;
-          const toward = (from: number, step: number) =>
-            buy ? Math.min(59_999, from + step) : Math.max(60_001, from - step);
-          const price = toward(s.hostPrice, direction * (1 + pick(40)));
-          const trigger =
-            s.hostTrigger === undefined ? undefined : toward(s.hostTrigger, direction * (1 + pick(1_500)));
-          const total = Math.max(shownFilled + LOT, s.hostSize + (pick(4) - 1) * LOT);
-          const amendId = `${s.id}-a${s.amends.length}`;
-          // the amend's gate reserves resting rows no reservation holds, as every gate may
-          const before = state.sends.length;
-          reserveResting();
-          const amend: ReservationAmend = {
-            amendId,
-            venueOrderId: s.vid,
-            ...(s.clientId ? { clientOrderId: s.id } : {}),
+        };
+        const execute = (i: number, size: number, price: number) => {
+          const s = sends[i];
+          s.filled += size;
+          const lost = random() < (stalls ? 0.2 : 0.05);
+          executions.push({ send: i, leg: s.leg, signed: opening(s, size), price, lost, heard: false });
+        };
+        // written in the same step as the check that admitted it
+        const admit = (s: Send) => {
+          s.admitted = true;
+          state = reserveSend(state, {
+            sendId: s.id,
+            clientIds: s.clientId ? [s.id] : [],
             account: ACCOUNT,
             symbol: SYMBOL,
             side: s.side,
             leg: s.leg,
-            price,
-            ...(trigger !== undefined ? { trigger } : {}),
-            marketFilled: false,
-            nativeFilled: shownFilled,
-            nativeRemaining: total - shownFilled,
-          };
-          try {
-            state = reserveAmend(state, amend);
-          } catch (error) {
-            // its order is reserved nowhere and shows no row to reserve: the host does not send it
-            if (error instanceof EnforcedRiskReservationError && error.code === 'notReserved') return true;
-            throw error;
-          }
-          if (s.amends.some((a) => !a.answered)) stats.amendsOverlapping++;
-          if (!s.acked) stats.amendsBeforeAck++;
-          s.amends.push({ id: amendId, price, trigger, total, venue: 'pending', answered: false });
-          if (trigger !== undefined && (buy ? trigger < 59_000 : trigger > 61_000)) stats.pastStop++;
-          s.hostPrice = price;
-          s.hostTrigger = trigger;
-          s.hostSize = total;
-          stats.amends++;
-          if (lowering) stats.amendsLowering++;
-          if (state.sends.length > before) stats.amendsCreated++;
-          return true;
-        },
-        // the venue applies an order's amends in the order sent
-        () => {
-          const waiting = sends.filter((o) => o.amends.some((a) => a.venue === 'pending'));
-          if (waiting.length === 0) return false;
-          const s = waiting[pick(waiting.length)];
-          const amend = s.amends.find((a) => a.venue === 'pending');
-          if (!amend) return false;
-          const r = random();
-          if (r < (stalls ? 0.4 : 0.1)) amend.venue = 'lost';
-          else if (r < 0.85 && isOpen(s) && amend.total > s.filled + EPS) {
-            amend.venue = 'applied';
-            s.size = amend.total;
-            s.price = amend.price;
-            s.trigger = amend.trigger;
-          } else amend.venue = 'refused';
-          return true;
-        },
-        // an amend's answer, or its timeout
-        () => {
-          const ready = sends.flatMap((o) =>
-            o.amends.filter((a) => a.venue !== 'pending' && !a.answered).map((a) => [o, a] as const),
-          );
-          if (ready.length === 0) return false;
-          const [s, amend] = ready[pick(ready.length)];
-          amend.answered = true;
-          if (amend.venue === 'refused' && random() < 0.6) {
+            price: s.price,
+            nativeSize: s.size,
+            marketFilled: s.market,
+            ...(s.trigger !== undefined ? { trigger: s.trigger } : {}),
+            // admitted beside the stops, it rides them; a resting reservation's stop is unknown (round 15)
+            bracketStop: null,
+          });
+          if (s.clientId && random() < 0.5) s.row = rowOf(s, OrderStatus.Creating);
+        };
+        const actions: (() => boolean)[] = [
+          // admit, after an opening stretch with nothing held
+          () => {
+            const s = sends.find((o) => !o.admitted);
+            if (!s || clock <= idleUntil) return false;
+            admit(s);
+            return true;
+          },
+          // the venue decides
+          () => {
+            const ready = sends.filter((o) => o.admitted && o.venue === 'pending');
+            if (ready.length === 0) return false;
+            const r = random();
+            const i = sends.indexOf(ready[pick(ready.length)]);
+            const s = sends[i];
+            s.venue = r < 0.75 ? 'placed' : r < 0.85 ? 'refused' : 'lost';
+            // a market send fills at once, in one or two executions, at or better than its assumed fill
+            if (s.venue === 'placed' && s.market) {
+              const first = s.size > LOT && random() < 0.5 ? LOT : s.size;
+              for (const size of first < s.size ? [first, s.size - first] : [first]) {
+                execute(i, size, s.side === OrderSide.Buy ? 60_000 - pick(5) : 60_000 + pick(5));
+              }
+            }
+            return true;
+          },
+          // the answer, or a timeout; nothing still in flight can land after readAfter
+          () => {
+            const ready = sends.filter((o) => o.admitted && !o.acked && o.venue !== 'pending' && holds(o.id));
+            if (ready.length === 0) return false;
+            const s = ready[pick(ready.length)];
+            s.acked = true;
             const before = state;
-            state = releaseNotSent(state, amend.id);
-            if (state !== before) stats.amendsReverted++;
-          } else {
-            // an applied amend is usually answered as accepted; otherwise it timed out
-            const applied = amend.venue === 'applied';
-            state = acknowledgeSend(state, amend.id, {
-              venueOrderIds: applied && random() < 0.5 ? [s.vid] : [],
-              readAfter: clock + 1 + pick(3),
-              accepted: applied && random() < 0.8,
+            if (s.venue === 'refused' && random() < 0.6) {
+              state = releaseNotSent(state, s.id);
+              tally(before, 'notSent');
+            } else {
+              const venueOrderIds = s.venue === 'placed' && random() < 0.85 ? [s.vid] : [];
+              s.ackedVid = venueOrderIds.length > 0;
+              state = acknowledgeSend(state, s.id, { venueOrderIds, readAfter: clock + 1 + pick(3) });
+            }
+            return true;
+          },
+          // a fill, its event maybe lost
+          () => {
+            const open = sends.map((o, i) => [o, i] as const).filter(([o]) => isOpen(o));
+            if (open.length === 0) return false;
+            const [s, i] = open[pick(open.length)];
+            const lots = Math.round((s.size - s.filled) / LOT);
+            execute(i, (1 + pick(lots)) * LOT, s.price);
+            return true;
+          },
+          () => {
+            const open = sends.filter(isOpen);
+            if (open.length === 0) return false;
+            open[pick(open.length)].cancelled = true;
+            return true;
+          },
+          // a reduce-only close, stop or take profit: heard before any frame that holds it
+          () => {
+            const venue = positionAfter(executions.length);
+            const open = legs.filter((leg) => Math.abs(venue[leg].size) >= LOT - EPS);
+            if (open.length === 0 || random() < 0.5) return false;
+            const leg = open[pick(open.length)];
+            const size = venue[leg].size;
+            const close = (1 + pick(Math.round(Math.abs(size) / LOT))) * LOT;
+            const e: Execution = {
+              send: -1,
+              leg,
+              signed: -Math.sign(size) * close,
+              price: 60_000,
+              lost: false,
+              heard: false,
+            };
+            executions.push(e);
+            hear(e);
+            stats.closes++;
+            if (ours(state).sends.length === 0) stats.idleCloses++;
+            return true;
+          },
+          // the store position lands a later prefix of the executions
+          () => {
+            if (landed >= executions.length) return false;
+            land(landed + 1 + pick(executions.length - landed));
+            return true;
+          },
+          // a fill event arrives, in any order
+          () => {
+            const waiting = executions.filter((e) => !e.heard && !e.lost);
+            if (waiting.length === 0) return false;
+            hear(waiting[pick(waiting.length)]);
+            return true;
+          },
+          // a row appears, goes stale, or vanishes (a retired ghost, a TTL)
+          () => {
+            const s = sends[pick(count)];
+            if (!s.admitted) return false;
+            if (random() < (stalls ? 0.5 : 0.3)) s.row = null;
+            else if (isOpen(s)) s.row = rowOf(s);
+            else if (s.venue !== 'pending') s.row = null;
+            return true;
+          },
+          // a venue read is issued now, and lands later
+          () => {
+            reads.push({
+              issuedAt: clock,
+              orders: [
+                ...VENUE_STOPS,
+                ...sends.filter(isOpen).map((o) => ({
+                  id: o.vid,
+                  ...(o.clientId ? { clientOrderId: o.id } : {}),
+                  status: OrderStatus.Open,
+                  side: o.side,
+                })),
+              ],
+              executed: executions.length,
+              positions: random() < 0.9,
             });
-          }
-          return true;
-        },
-        // a later gate reserves resting rows again: idempotent, and stale rows only overcount
-        () => {
-          reserveResting();
-          return true;
-        },
-        // one-way: an unsized reduce-only close goes out against the position the store shows
-        () => {
-          const net = positionAfter(landed).net?.size ?? 0;
-          if (!closers || Math.abs(net) < LOT - EPS) return false;
-          const c: Close = {
-            id: `z${closes.length}`,
-            vid: `vz${closes.length}`,
-            side: net > 0 ? OrderSide.Sell : OrderSide.Buy,
-            venue: 'pending',
-            acked: false,
-          };
-          closes.push(c);
-          state = reserveSend(state, {
-            sendId: c.id,
-            clientIds: [c.id],
-            account: ACCOUNT,
-            symbol: SYMBOL,
-            side: c.side,
-            leg: 'net',
-            price: 60_000,
-            nativeSize: 0,
-            marketFilled: true,
-            closeOnly: true,
+            return true;
+          },
+          () => {
+            if (reads.length === 0) return false;
+            const [snapshot] = reads.splice(pick(reads.length), 1);
+            if (snapshot.positions) landed = Math.max(landed, snapshot.executed);
+            const at = positionAfter(snapshot.executed);
+            const before = state;
+            state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+              issuedAt: snapshot.issuedAt,
+              orders: snapshot.orders,
+              positions: snapshot.positions ? Object.fromEntries(legs.map((leg) => [leg, at[leg].size])) : {},
+            });
+            tally(before, 'read');
+            return true;
+          },
+          // the trader clears a send the venue has finished, its fills heard, landed or neither
+          () => {
+            const done = [
+              ...sends.filter((o) => holds(reservationOf(o)) && o.venue !== 'pending' && !isOpen(o)).map(reservationOf),
+              ...closes.filter((o) => holds(o.id) && o.venue !== 'pending').map((o) => o.id),
+            ];
+            if (done.length === 0 || random() < 0.8) return false;
+            const before = state;
+            const id = done[pick(done.length)];
+            clearedIds.add(id);
+            state = clearReservation(state, id, clock);
+            tally(before, 'cleared');
+            return true;
+          },
+          // a risk-adding amend of a resting order the page can address: by its row or the ack's venue id
+          () => {
+            const able = sends.filter(
+              (o) => o.venue === 'placed' && !o.market && (o.ackedVid || o.row?.status === OrderStatus.Open),
+            );
+            if (able.length === 0) return false;
+            const s = able[pick(able.length)];
+            const view = s.row?.status === OrderStatus.Open ? s.row : null;
+            const shownFilled = view ? view.amount - view.remaining : 0;
+            const buy = s.side === OrderSide.Buy;
+            const activation = buy
+              ? Math.min(s.hostPrice, s.hostTrigger ?? s.hostPrice)
+              : Math.max(s.hostPrice, s.hostTrigger ?? s.hostPrice);
+            const oldBracket = ours(state).sends.find((held) => held.venueOrderIds.includes(s.vid))?.bracketStop;
+            const changesStop =
+              oldBracket == null && random() < 0.35 && (buy ? activation > 59_002 : activation < 60_998);
+            const bracketStop = changesStop
+              ? buy
+                ? 59_001 + pick(Math.floor(activation - 59_001))
+                : 60_999 - pick(Math.floor(60_999 - activation))
+              : undefined;
+            // toward the market adds risk; away from it, toward the stop, lowers it. A trigger can pass the stop;
+            // the limit, where it executes, stays near the market, since this venue's price never moves
+            const lowering = random() < 0.4;
+            const direction = lowering ? -1 : 1;
+            const toward = (from: number, step: number) =>
+              buy ? Math.min(59_999, from + step) : Math.max(60_001, from - step);
+            const price = changesStop ? s.hostPrice : toward(s.hostPrice, direction * (1 + pick(40)));
+            const trigger = changesStop
+              ? s.hostTrigger
+              : s.hostTrigger === undefined
+                ? undefined
+                : toward(s.hostTrigger, direction * (1 + pick(1_500)));
+            const total = changesStop ? s.hostSize : Math.max(shownFilled + LOT, s.hostSize + (pick(4) - 1) * LOT);
+            const amendId = `${s.id}-a${s.amends.length}`;
+            // the amend's gate reserves resting rows no reservation holds, as every gate may
+            const before = state.sends.length;
+            reserveResting();
+            const amend: ReservationAmend = {
+              amendId,
+              venueOrderId: s.vid,
+              ...(s.clientId ? { clientOrderId: s.id } : {}),
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              side: s.side,
+              leg: s.leg,
+              price,
+              ...(trigger !== undefined ? { trigger } : {}),
+              marketFilled: false,
+              nativeFilled: shownFilled,
+              nativeRemaining: total - shownFilled,
+              ...(bracketStop === undefined ? {} : { bracketStop }),
+            };
+            try {
+              state = reserveAmend(state, amend);
+            } catch (error) {
+              // its order is reserved nowhere and shows no row to reserve: the host does not send it
+              if (error instanceof EnforcedRiskReservationError && error.code === 'notReserved') return true;
+              throw error;
+            }
+            if (s.amends.some((a) => !a.answered)) stats.amendsOverlapping++;
+            if (!s.acked) stats.amendsBeforeAck++;
+            s.amends.push({
+              id: amendId,
+              price,
+              trigger,
+              total,
+              venue: 'pending',
+              answered: false,
+              ...(bracketStop === undefined ? {} : { bracketStop }),
+            });
+            if (bracketStop !== undefined) stats.entryStopAmends++;
+            if (trigger !== undefined && (buy ? trigger < 59_000 : trigger > 61_000)) stats.pastStop++;
+            s.hostPrice = price;
+            s.hostTrigger = trigger;
+            s.hostSize = total;
+            stats.amends++;
+            if (lowering) stats.amendsLowering++;
+            if (state.sends.length > before) stats.amendsCreated++;
+            return true;
+          },
+          // the venue applies an order's amends in the order sent
+          () => {
+            const waiting = sends.filter((o) => o.amends.some((a) => a.venue === 'pending'));
+            if (waiting.length === 0) return false;
+            const s = waiting[pick(waiting.length)];
+            const amend = s.amends.find((a) => a.venue === 'pending');
+            if (!amend) return false;
+            const r = random();
+            if (r < (stalls ? 0.4 : 0.1)) amend.venue = 'lost';
+            else if (r < 0.85 && isOpen(s) && amend.total > s.filled + EPS) {
+              amend.venue = 'applied';
+              s.size = amend.total;
+              s.price = amend.price;
+              s.trigger = amend.trigger;
+              if (amend.bracketStop !== undefined) s.bracket = amend.bracketStop;
+            } else amend.venue = 'refused';
+            return true;
+          },
+          // an amend's answer, or its timeout
+          () => {
+            const ready = sends.flatMap((o) =>
+              o.amends.filter((a) => a.venue !== 'pending' && !a.answered).map((a) => [o, a] as const),
+            );
+            if (ready.length === 0) return false;
+            const [s, amend] = ready[pick(ready.length)];
+            amend.answered = true;
+            if (amend.venue === 'refused' && random() < 0.6) {
+              const before = state;
+              state = releaseNotSent(state, amend.id);
+              if (state !== before) stats.amendsReverted++;
+              if (amend.bracketStop !== undefined) stats.refusedEntryStops++;
+            } else {
+              // an applied amend is usually answered as accepted; otherwise it timed out
+              const applied = amend.venue === 'applied';
+              const accepted = applied && random() < 0.8;
+              const confirmation =
+                amend.bracketStop !== undefined && s.bracket === amend.bracketStop && random() < 0.8
+                  ? {
+                      stop: amend.bracketStop,
+                      scope: random() < 0.8 ? ('order' as const) : ('position' as const),
+                      replacesPrevious: random() < 0.9,
+                    }
+                  : undefined;
+              const beforeBracket = ours(state).sends.find((held) => held.venueOrderIds.includes(s.vid))?.bracketStop;
+              state = acknowledgeSend(state, amend.id, {
+                venueOrderIds: applied && random() < 0.5 ? [s.vid] : [],
+                readAfter: clock + 1 + pick(3),
+                accepted,
+                ...(confirmation ? { confirmedBracket: confirmation } : {}),
+              });
+              if (amend.bracketStop !== undefined) {
+                const now = ours(state).sends.find((held) => held.venueOrderIds.includes(s.vid));
+                if (beforeBracket == null && typeof now?.bracketStop === 'number') stats.confirmedEntryStops++;
+                else stats.unconfirmedEntryStops++;
+              }
+            }
+            return true;
+          },
+          // a later gate reserves resting rows again: idempotent, and stale rows only overcount
+          () => {
+            reserveResting();
+            return true;
+          },
+          // one-way: an unsized reduce-only close goes out against the position the store shows
+          () => {
+            const net = positionAfter(landed).net?.size ?? 0;
+            if (!closers || Math.abs(net) < LOT - EPS) return false;
+            const c: Close = {
+              id: `z${closes.length}`,
+              vid: `vz${closes.length}`,
+              side: net > 0 ? OrderSide.Sell : OrderSide.Buy,
+              venue: 'pending',
+              acked: false,
+            };
+            closes.push(c);
+            state = reserveSend(state, {
+              sendId: c.id,
+              clientIds: [c.id],
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              side: c.side,
+              leg: 'net',
+              price: 60_000,
+              nativeSize: 0,
+              marketFilled: true,
+              closeOnly: true,
+            });
+            stats.unsizedCloses++;
+            return true;
+          },
+          // the venue takes it or not: it closes whatever is left of the position on its side, reduce-only
+          () => {
+            const pending = closes.filter((o) => o.venue === 'pending');
+            if (pending.length === 0) return false;
+            const c = pending[pick(pending.length)];
+            const r = random();
+            c.venue = r < 0.8 ? 'placed' : r < 0.9 ? 'refused' : 'lost';
+            if (c.venue !== 'placed') return true;
+            const net = positionAfter(executions.length).net.size;
+            const closing = c.side === OrderSide.Sell ? Math.max(0, net) : Math.max(0, -net);
+            if (closing <= EPS) return true;
+            const lost = random() < 0.4;
+            if (lost) stats.unsizedUnheard++;
+            executions.push({
+              send: -1,
+              close: closes.indexOf(c),
+              leg: 'net',
+              signed: c.side === OrderSide.Sell ? -closing : closing,
+              price: 60_000,
+              lost,
+              heard: false,
+            });
+            return true;
+          },
+          () => {
+            const ready = closes.filter((o) => !o.acked && o.venue !== 'pending' && holds(o.id));
+            if (ready.length === 0) return false;
+            const c = ready[pick(ready.length)];
+            c.acked = true;
+            if (c.venue === 'refused' && random() < 0.6) state = releaseNotSent(state, c.id);
+            else {
+              const venueOrderIds = c.venue === 'placed' && random() < 0.85 ? [c.vid] : [];
+              state = acknowledgeSend(state, c.id, { venueOrderIds, readAfter: clock + 1 + pick(3) });
+            }
+            return true;
+          },
+          // An unread entry's stop is replaced without changing its price or size; the answer may still be lost.
+          () => {
+            const able = sends.filter(
+              (s) =>
+                isOpen(s) &&
+                !s.market &&
+                s.row?.status === OrderStatus.Open &&
+                s.row.price === s.price &&
+                s.row.amount === s.size &&
+                s.amends.every((amend) => amend.answered),
+            );
+            const s = able[pick(able.length)];
+            if (!s || !s.row) return false;
+            reserveResting();
+            const held = ours(state).sends.find((r) => r.venueOrderIds.includes(s.vid));
+            if (!held || held.pendingAmends || held.bracketStop != null) return false;
+            const buy = s.side === OrderSide.Buy;
+            const activation = buy ? Math.min(s.price, s.trigger ?? s.price) : Math.max(s.price, s.trigger ?? s.price);
+            if (buy ? activation <= 59_002 : activation >= 60_998) return false;
+            const bracketStop = buy
+              ? 59_001 + pick(Math.floor(activation - 59_001))
+              : 60_999 - pick(Math.floor(60_999 - activation));
+            const amendId = `${s.id}-a${s.amends.length}`;
+            const pending = reserveAmend(state, {
+              amendId,
+              venueOrderId: s.vid,
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              side: s.side,
+              leg: s.leg,
+              price: s.price,
+              marketFilled: false,
+              ...(s.trigger === undefined ? {} : { trigger: s.trigger }),
+              nativeFilled: s.row.amount - s.row.remaining,
+              nativeRemaining: s.row.remaining,
+              bracketStop,
+            });
+            const roll = random();
+            const accepted = roll < 0.55;
+            const applied = accepted || (roll < 0.8 && random() < 0.5);
+            if (applied) s.bracket = bracketStop;
+            s.amends.push({
+              id: amendId,
+              price: s.price,
+              trigger: s.trigger,
+              total: s.size,
+              bracketStop,
+              venue: applied ? 'applied' : roll < 0.8 ? 'lost' : 'refused',
+              answered: true,
+            });
+            stats.amends++;
+            stats.entryStopAmends++;
+            if (roll >= 0.8) {
+              state = releaseNotSent(pending, amendId);
+              stats.refusedEntryStops++;
+            } else {
+              state = acknowledgeSend(pending, amendId, {
+                readAfter: clock + 1,
+                ...(accepted
+                  ? {
+                      accepted: true,
+                      confirmedBracket: { stop: bracketStop, scope: 'order' as const, replacesPrevious: true },
+                    }
+                  : {}),
+              });
+              if (accepted) stats.confirmedEntryStops++;
+              else stats.unconfirmedEntryStops++;
+            }
+            return true;
+          },
+        ];
+        // fills, their events and position frames come often; venue reads are rarer
+        const weights = [2, 2, 2, 3, 1, 1.2, 3, 3, 1, 0.4, 0.4, 1, 0.8, 1, 1, 0.2, 0.5, 1, 1, 1];
+        const total = weights.reduce((t, w) => t + w, 0);
+        // another account shares the ledger and rests orders under the same venue ids
+        if (decoy) {
+          state = reserveRestingEntries(state, enforcedRiskBook({ orders: rows() }), 'decoy', SYMBOL, {
+            at: clock,
+            hedged: hedge,
           });
-          stats.unsizedCloses++;
-          return true;
-        },
-        // the venue takes it or not: it closes whatever is left of the position on its side, reduce-only
-        () => {
-          const pending = closes.filter((o) => o.venue === 'pending');
-          if (pending.length === 0) return false;
-          const c = pending[pick(pending.length)];
-          const r = random();
-          c.venue = r < 0.8 ? 'placed' : r < 0.9 ? 'refused' : 'lost';
-          if (c.venue !== 'placed') return true;
-          const net = positionAfter(executions.length).net.size;
-          const closing = c.side === OrderSide.Sell ? Math.max(0, net) : Math.max(0, -net);
-          if (closing <= EPS) return true;
-          const lost = random() < 0.4;
-          if (lost) stats.unsizedUnheard++;
-          executions.push({
-            send: -1,
-            close: closes.indexOf(c),
-            leg: 'net',
-            signed: c.side === OrderSide.Sell ? -closing : closing,
-            price: 60_000,
-            lost,
-            heard: false,
-          });
-          return true;
-        },
-        () => {
-          const ready = closes.filter((o) => !o.acked && o.venue !== 'pending' && holds(o.id));
-          if (ready.length === 0) return false;
-          const c = ready[pick(ready.length)];
-          c.acked = true;
-          if (c.venue === 'refused' && random() < 0.6) state = releaseNotSent(state, c.id);
-          else {
-            const venueOrderIds = c.venue === 'placed' && random() < 0.85 ? [c.vid] : [];
-            state = acknowledgeSend(state, c.id, { venueOrderIds, readAfter: clock + 1 + pick(3) });
+        }
+        reserveResting();
+        heldBefore = heldNow();
+        check('ledger start');
+        for (let step = 0; step < 70; step++) {
+          clock++;
+          let roll = random() * total;
+          const action = weights.findIndex((w) => (roll -= w) < 0);
+          if (actions[action]()) check(`action ${action} at step ${step}`);
+        }
+        // drain: every send and amend is decided and finished at the venue, every surviving event is heard
+        // and landed, and a read issued after every readAfter lands
+        for (const s of sends) {
+          if (!s.admitted) admit(s);
+          if (s.venue === 'pending') s.venue = 'lost';
+          s.cancelled = true;
+          for (const amend of s.amends) if (amend.venue === 'pending') amend.venue = 'lost';
+        }
+        for (const s of sends) {
+          if (!s.acked && holds(s.id)) {
+            s.acked = true;
+            state = acknowledgeSend(state, s.id, { readAfter: clock });
           }
-          return true;
-        },
-      ];
-      // fills, their events and position frames come often; venue reads are rarer
-      const weights = [2, 2, 2, 3, 1, 1.2, 3, 3, 1, 0.4, 0.4, 1, 0.8, 1, 1, 0.2, 0.5, 1, 1];
-      const total = weights.reduce((t, w) => t + w, 0);
-      // another account shares the ledger and rests orders under the same venue ids
-      if (decoy) {
-        state = reserveRestingEntries(state, enforcedRiskBook({ orders: rows() }), 'decoy', SYMBOL, {
-          at: clock,
-          hedged: hedge,
-        });
-      }
-      reserveResting();
-      heldBefore = heldNow();
-      check('ledger start');
-      for (let step = 0; step < 70; step++) {
+          for (const amend of s.amends) {
+            if (amend.answered) continue;
+            amend.answered = true;
+            state = acknowledgeSend(state, amend.id, { readAfter: clock });
+          }
+        }
+        for (const c of closes) {
+          if (c.venue === 'pending') c.venue = 'lost';
+          if (!c.acked && holds(c.id)) {
+            c.acked = true;
+            state = acknowledgeSend(state, c.id, { readAfter: clock });
+          }
+        }
+        clock += 10;
+        for (const e of executions) if (!e.heard && !e.lost) hear(e);
+        land(executions.length);
+        check('drain');
+        // a close with no venue id waits for the trader: a live reduce-only stop is a read's only sight of it
+        for (const r of ours(state).sends) {
+          if (r.closeOnly && r.venueOrderIds.length === 0) {
+            clearedIds.add(r.sendId);
+            state = clearReservation(state, r.sendId, clock);
+          }
+        }
+        check('closes cleared');
         clock++;
-        let roll = random() * total;
-        const action = weights.findIndex((w) => (roll -= w) < 0);
-        if (actions[action]()) check(`action ${action} at step ${step}`);
+        const before = state;
+        const at = positionAfter(executions.length);
+        state = applyVenueRead(state, ACCOUNT, SYMBOL, {
+          issuedAt: clock,
+          orders: VENUE_STOPS,
+          positions: Object.fromEntries(legs.map((leg) => [leg, at[leg].size])),
+        });
+        tally(before, 'read');
+        check('final read');
+        expect(ours(state), `run ${run}: ${JSON.stringify({ state, executions, clock })}`).toEqual(NO_RESERVATIONS);
       }
-      // drain: every send and amend is decided and finished at the venue, every surviving event is heard
-      // and landed, and a read issued after every readAfter lands
-      for (const s of sends) {
-        if (!s.admitted) admit(s);
-        if (s.venue === 'pending') s.venue = 'lost';
-        s.cancelled = true;
-        for (const amend of s.amends) if (amend.venue === 'pending') amend.venue = 'lost';
-      }
-      for (const s of sends) {
-        if (!s.acked && holds(s.id)) {
-          s.acked = true;
-          state = acknowledgeSend(state, s.id, { readAfter: clock });
-        }
-        for (const amend of s.amends) {
-          if (amend.answered) continue;
-          amend.answered = true;
-          state = acknowledgeSend(state, amend.id, { readAfter: clock });
-        }
-      }
-      for (const c of closes) {
-        if (c.venue === 'pending') c.venue = 'lost';
-        if (!c.acked && holds(c.id)) {
-          c.acked = true;
-          state = acknowledgeSend(state, c.id, { readAfter: clock });
-        }
-      }
-      clock += 10;
-      for (const e of executions) if (!e.heard && !e.lost) hear(e);
-      land(executions.length);
-      check('drain');
-      // a close with no venue id waits for the trader: a live reduce-only stop is a read's only sight of it
-      for (const r of ours(state).sends) {
-        if (r.closeOnly && r.venueOrderIds.length === 0) {
-          clearedIds.add(r.sendId);
-          state = clearReservation(state, r.sendId, clock);
-        }
-      }
-      check('closes cleared');
-      clock++;
-      const before = state;
-      const at = positionAfter(executions.length);
-      state = applyVenueRead(state, ACCOUNT, SYMBOL, {
-        issuedAt: clock,
-        orders: VENUE_STOPS,
-        positions: Object.fromEntries(legs.map((leg) => [leg, at[leg].size])),
-      });
-      tally(before, 'read');
-      check('final read');
-      expect(ours(state), `run ${run}: ${JSON.stringify({ state, executions, clock })}`).toEqual(NO_RESERVATIONS);
-    }
-    expect(stats.maxSends).toBe(5);
-    // both modes, both sides, tiny lots, closes while nothing is held, amends of every kind, older orders
-    expect(stats.hedgeRuns).toBeGreaterThan(RUNS / 5);
-    expect(stats.tinyRuns).toBeGreaterThan(RUNS / 10);
-    expect(stats.sellSends).toBeGreaterThan(RUNS);
-    expect(stats.idleCloses).toBeGreaterThan(RUNS / 10);
-    expect(stats.amendsOverlapping).toBeGreaterThan(RUNS / 4);
-    expect(stats.amendsBeforeAck).toBeGreaterThan(100);
-    expect(stats.amendsCreated).toBeGreaterThan(RUNS / 20);
-    expect(stats.amendsReverted).toBeGreaterThan(RUNS / 20);
-    expect(stats.amendsLowering).toBeGreaterThan(RUNS / 4);
-    expect(stats.preexisting).toBeGreaterThan(RUNS / 4);
-    expect(stats.preexistingAhead).toBeGreaterThan(RUNS / 20);
-    // trigger entries dragged past the stop, stalls, unsized closes heard or not, and a shared ledger
-    expect(stats.conditional).toBeGreaterThan(RUNS / 2);
-    expect(stats.pastStop).toBeGreaterThan(RUNS / 50);
-    expect(stats.stalledRuns).toBeGreaterThan(RUNS / 5);
-    expect(stats.unsizedCloses).toBeGreaterThan(RUNS / 4);
-    expect(stats.unsizedUnheard).toBeGreaterThan(RUNS / 40);
-    expect(stats.decoyRuns).toBeGreaterThan(RUNS / 5);
-    expect(stats.releases).toBeGreaterThan(RUNS * 2);
-    expect(stats.steps).toBeGreaterThan(RUNS * 15);
-    expect(stats.lossChecks).toBeGreaterThan(RUNS * 3);
-    // every release path is exercised, and fills release sends while others are still held
-    expect(stats.absorbed).toBeGreaterThan(RUNS / 8);
-    expect(stats.absorbedBesideHeld).toBeGreaterThan(RUNS / 20);
-    expect(stats.read).toBeGreaterThan(RUNS * 2);
-    expect(stats.notSent).toBeGreaterThan(RUNS / 12);
-    expect(stats.cleared).toBeGreaterThan(RUNS / 5);
-    // about ten times slower on a CI runner than on a laptop; vitest's 5 s default would fail it
-  }, 300_000);
+      expect(stats.maxSends).toBe(5);
+      // both modes, both sides, tiny lots, closes while nothing is held, amends of every kind, older orders
+      expect(stats.hedgeRuns).toBeGreaterThan(RUNS / 5);
+      expect(stats.tinyRuns).toBeGreaterThan(RUNS / 10);
+      expect(stats.sellSends).toBeGreaterThan(RUNS);
+      expect(stats.idleCloses).toBeGreaterThan(RUNS / 10);
+      expect(stats.amendsOverlapping).toBeGreaterThan(RUNS / 4);
+      expect(stats.amendsBeforeAck).toBeGreaterThan(100);
+      expect(stats.amendsCreated).toBeGreaterThan(RUNS / 20);
+      expect(stats.amendsReverted).toBeGreaterThan(RUNS / 20);
+      expect(stats.amendsLowering).toBeGreaterThan(RUNS / 4);
+      expect(stats.preexisting).toBeGreaterThan(RUNS / 4);
+      expect(stats.preexistingAhead).toBeGreaterThan(RUNS / 20);
+      // trigger entries dragged past the stop, stalls, unsized closes heard or not, and a shared ledger
+      expect(stats.conditional).toBeGreaterThan(RUNS / 2);
+      expect(stats.pastStop).toBeGreaterThan(RUNS / 50);
+      expect(stats.stalledRuns).toBeGreaterThan(RUNS / 5);
+      expect(stats.unsizedCloses).toBeGreaterThan(RUNS / 4);
+      expect(stats.unsizedUnheard).toBeGreaterThan(RUNS / 40);
+      expect(stats.decoyRuns).toBeGreaterThan(RUNS / 5);
+      expect(stats.releases).toBeGreaterThan(RUNS * 2);
+      expect(stats.steps).toBeGreaterThan(RUNS * 15);
+      expect(stats.lossChecks).toBeGreaterThan(RUNS * 3);
+      // every release path is exercised, and fills release sends while others are still held
+      expect(stats.absorbed).toBeGreaterThan(RUNS / 8);
+      expect(stats.absorbedBesideHeld).toBeGreaterThan(RUNS / 20);
+      expect(stats.read).toBeGreaterThan(RUNS * 2);
+      expect(stats.notSent).toBeGreaterThan(RUNS / 12);
+      expect(stats.cleared).toBeGreaterThan(RUNS / 5);
+      expect(stats.entryStopAmends).toBeGreaterThan(RUNS / 10);
+      expect(stats.confirmedEntryStops).toBeGreaterThan(RUNS / 100);
+      expect(stats.unconfirmedEntryStops).toBeGreaterThan(RUNS / 100);
+      expect(stats.refusedEntryStops).toBeGreaterThan(RUNS / 100);
+      // about ten times slower on a CI runner than on a laptop; vitest's 5 s default would fail it
+    },
+    600_000,
+  );
 
   it('TEAL-504: an unanswered amend counts both sets of terms, and the venue floor holds its order at one', () => {
     // a buy for 0.05 resting at 59,500, amended to 59,800 and unanswered: the venue holds one of the two. The gate
@@ -7171,340 +8114,6 @@ describe("Luke's review (TEAL-485)", () => {
     }
     if (taken.length === 0) throw fail('offers nothing the gate admits');
     return taken;
-  };
-
-  type VenueStop = {
-    readonly price: number;
-    readonly size: number | 'whole';
-    readonly exit: number;
-    bracket?: true;
-    position?: true;
-  };
-  /** `at`: where it fills on the walk, where that is not its fill price (at the market, for what fills at once). */
-  type VenueEntry = {
-    readonly id: string;
-    readonly price: number;
-    readonly size: number;
-    readonly bracket?: number;
-    readonly at?: number;
-    /** The rest of an entry filled in part: it fills wholly or not at all. */
-    readonly rest?: true;
-    /** The original half-fill sample when quantities are expressed in native units. */
-    readonly half?: number;
-  };
-  type VenueLot = { size: number; readonly price: number; readonly id: string };
-  /** Every order of what fills at once: the last bracket replacing the stops governs (review A of #4223, B1). */
-  const orderings = <T>(items: readonly T[]): T[][] =>
-    items.length <= 1
-      ? [[...items]]
-      : items.flatMap((item, i) =>
-          orderings([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
-        );
-  /**
-   * The venue truth of the stop-edit and opening properties: price walks toward the stops, filling each entry (its fee
-   * paid) and firing each stop it reaches, and a fired stop is gone. At one price the venue promises no order, so every
-   * order of the events there is walked (round 4: a stop may fire, an entry fill and another stop fire). A filled
-   * entry's bracket closes its own size (`perOrder`), replaces the whole stops (`wholeStops`) or replaces every stop
-   * (`everyStop`). Once flat, only position-scoped stops can go with the position (`'brackets'` or `'all'`);
-   * standalone stops and per-order brackets survive, and unknown scope never invents a cancellation.
-   * With `partial` (a lot), an entry may also fill only one lot or half of it, the rest never filling, or filling later
-   * at its price, after anything else there (TEAL-491 review: a part can leave a sized stop flattening the trade).
-   * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops.
-   * Returns the worst loss (Infinity where size is left open), the most any order closes, and every lot any order leaves
-   * open, by id.
-   */
-  const walkVenueCore = (
-    {
-      isLong,
-      fee,
-      buffer,
-      held,
-      closed = 0,
-      stops,
-      brackets = [],
-      entries,
-      mode,
-      dropOnFlat = false,
-      partial,
-      mixed = false,
-      lossOnly = false,
-      lossLimit,
-      allBracketOrders = false,
-    }: {
-      isLong: boolean;
-      fee: number;
-      buffer: number;
-      held: readonly VenueLot[];
-      closed?: number;
-      stops: readonly VenueStop[];
-      /** Brackets in place before the walk, as a filled entry's would be (an opening's own stop). */
-      brackets?: readonly { price: number; size: number }[];
-      entries: readonly VenueEntry[];
-      mode: 'perOrder' | 'wholeStops' | 'everyStop';
-      dropOnFlat?: false | 'brackets' | 'all';
-      partial?: number;
-      mixed?: boolean;
-      /** Stop once unbounded: callers asking only for worst loss do not need the remaining realized losses or IDs. */
-      lossOnly?: boolean;
-      /** A completed world above this bound settles a loss-only comparison; intermediate realized loss cannot. */
-      lossLimit?: number;
-      /** Share continuation states across every execution order of the initial brackets. */
-      allBracketOrders?: boolean;
-    },
-    trackedId?: string,
-    preserveIds = false,
-    preserveRows = preserveIds,
-  ) => {
-    /** `a` is reached after `b` as price walks toward the stops. */
-    const after = (a: number, b: number) => (isLong ? a < b : a > b);
-    type Scope = typeof mode | ReadonlySet<VenueStop>;
-    // Each bracket may replace any subset of the sized venue stops, independently of every other bracket.
-    const sized = stops.filter((stop) => stop.size !== 'whole');
-    const modes: Scope[] = mixed
-      ? [
-          ...Array.from({ length: 2 ** sized.length }, (_, index) => {
-            const mask = 2 ** sized.length - 1 - index;
-            return new Set(sized.filter((_, i) => mask & (1 << i)));
-          }),
-          'perOrder',
-        ]
-      : [mode];
-    const bracketOn = (live: VenueStop[], price: number, size: number, own: Scope = mode): VenueStop[] => {
-      const bracket = { price, exit: price * (isLong ? 1 - buffer : 1 + buffer), bracket: true as const };
-      if (own === 'perOrder') return [...live, { ...bracket, size }];
-      const kept =
-        own === 'everyStop'
-          ? []
-          : live.filter((stop) => !stop.bracket && stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)));
-      return [...kept, { ...bracket, size: 'whole', position: true }];
-    };
-    let loss = 0;
-    let most = 0;
-    const stranded = new Set<string>();
-    const lotId = (id: string) => (preserveIds ? id : id === trackedId ? 'tracked' : 'other');
-    type State = {
-      lots: VenueLot[];
-      closed: number;
-      live: VenueStop[];
-      queue: readonly VenueEntry[];
-    };
-    const seen = new Map<string, number>();
-    const walk = ({ lots, closed: sum, live, queue }: State): void => {
-      if (
-        (lossOnly && (loss === Infinity || (lossLimit !== undefined && loss > lossLimit))) ||
-        (trackedId !== undefined && stranded.has('tracked'))
-      )
-        return;
-      if (!preserveRows)
-        lots = lots.reduce<VenueLot[]>((joined, lot) => {
-          const last = joined.at(-1);
-          if (last?.id === lot.id && last.price === lot.price) last.size += lot.size;
-          else joined.push({ ...lot });
-          return joined;
-        }, []);
-      if (queue.length === 0) {
-        // Without future entries, tied stops differ only in exit cost; the more costly exit consumes size first.
-        const next = lots.map((lot) => ({ ...lot }));
-        const cost = (stop: VenueStop) => stop.exit * (isLong ? fee - 1 : fee + 1);
-        const ordered = [...live].sort((a, b) =>
-          a.price === b.price ? cost(b) - cost(a) : after(a.price, b.price) ? 1 : -1,
-        );
-        let total = sum;
-        for (const stop of ordered) {
-          let left = Math.min(
-            stop.size === 'whole' ? Infinity : stop.size,
-            next.reduce((held, lot) => held + lot.size, 0),
-          );
-          total += fee * left * stop.exit;
-          while (left > 1e-12 && next.length > 0) {
-            const take = Math.min(next[0].size, left);
-            total += take * (isLong ? next[0].price - stop.exit : stop.exit - next[0].price);
-            next[0].size -= take;
-            left -= take;
-            if (next[0].size <= 1e-12) next.shift();
-          }
-        }
-        const open = next.filter((lot) => lot.size > 1e-9);
-        for (const lot of open) stranded.add(lot.id);
-        loss = Math.max(loss, open.length > 0 ? Infinity : total);
-        most = Math.max(most, total);
-        return;
-      }
-      // Equal future states share continuations: costs keep the greater realized loss; ID reachability needs one visit.
-      const key = JSON.stringify([
-        lots,
-        live
-          .map((stop) =>
-            JSON.stringify([stops.indexOf(stop), stop.price, stop.size, stop.exit, stop.bracket, stop.position]),
-          )
-          .sort(),
-        queue.map((entry) => JSON.stringify(entry)).sort(),
-      ]);
-      if (seen.has(key) && (trackedId !== undefined || (seen.get(key) as number) >= sum)) return;
-      seen.set(key, sum);
-      const reached = [...queue.map((entry) => entry.at ?? entry.price), ...live.map((stop) => stop.price)];
-      if (reached.length === 0) {
-        const open = lots.filter((lot) => lot.size > 1e-9);
-        for (const lot of open) stranded.add(lot.id);
-        loss = Math.max(loss, open.length > 0 ? Infinity : sum);
-        most = Math.max(most, sum);
-        return;
-      }
-      const price = reached.reduce((first, p) => (after(first, p) ? p : first));
-      for (const entry of queue) {
-        if ((entry.at ?? entry.price) !== price) continue;
-        const sizes =
-          partial === undefined || entry.rest || entry.size <= partial + 1e-12
-            ? [entry.size]
-            : [
-                ...new Set([
-                  partial,
-                  entry.half ?? Math.max(partial, Math.round(entry.size / 2 / partial) * partial),
-                  entry.size,
-                ]),
-              ];
-        for (const size of sizes) {
-          const left = entry.size - size;
-          for (const rest of left > 1e-12 ? [[], [{ ...entry, size: left, rest: true as const }]] : [[]]) {
-            for (const own of entry.bracket === undefined ? [mode] : modes) {
-              walk({
-                lots: [...lots.map((lot) => ({ ...lot })), { size, price: entry.price, id: entry.id }],
-                closed: sum + fee * size * entry.price,
-                live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own),
-                queue: [...queue.filter((other) => other !== entry), ...rest],
-              });
-            }
-          }
-        }
-      }
-      const fired = new Set<string>();
-      for (const stop of live) {
-        const key = `${stops.indexOf(stop)}:${stop.size}:${stop.exit}:${stop.bracket ?? false}:${stop.position ?? false}`;
-        if (stop.price !== price || fired.has(key)) continue;
-        fired.add(key);
-        const next = lots.map((lot) => ({ ...lot }));
-        let left = Math.min(
-          stop.size === 'whole' ? Infinity : stop.size,
-          next.reduce((total, lot) => total + lot.size, 0),
-        );
-        let total = sum + fee * left * stop.exit;
-        while (left > 1e-12 && next.length > 0) {
-          const take = Math.min(next[0].size, left);
-          total += take * (isLong ? next[0].price - stop.exit : stop.exit - next[0].price);
-          next[0].size -= take;
-          left -= take;
-          if (next[0].size <= 1e-12) next.shift();
-        }
-        let rest = live.filter((other) => other !== stop);
-        if (dropOnFlat && next.reduce((total, lot) => total + lot.size, 0) <= 1e-9) {
-          rest = rest.filter((other) => !other.position || (dropOnFlat === 'brackets' && !other.bracket));
-        }
-        walk({ lots: next, closed: total, live: rest, queue });
-      }
-    };
-    const starts = new Set<string>();
-    const start = (live: VenueStop[], remaining: typeof brackets): void => {
-      if (lossOnly && (loss === Infinity || (lossLimit !== undefined && loss > lossLimit))) return;
-      if (remaining.length === 0) {
-        const key = JSON.stringify(
-          live
-            .map((stop) => [stops.indexOf(stop), stop.price, stop.size, stop.exit, stop.bracket, stop.position])
-            .sort(),
-        );
-        if (starts.has(key)) return;
-        starts.add(key);
-        walk({
-          lots: held.filter((lot) => lot.size > 0).map((lot) => ({ ...lot, id: lotId(lot.id) })),
-          closed,
-          live,
-          queue: entries.map((entry) => ({ ...entry, id: lotId(entry.id) })),
-        });
-        return;
-      }
-      for (const i of allBracketOrders ? remaining.map((_, i) => i) : [0]) {
-        const { price, size } = remaining[i];
-        for (const own of modes)
-          start(
-            bracketOn(live, price, size, own),
-            remaining.filter((_, index) => index !== i),
-          );
-      }
-    };
-    start([...stops], brackets);
-    return { loss, closed: most, stranded };
-  };
-
-  const walkVenueWithIds = (world: Parameters<typeof walkVenueCore>[0]) => {
-    // Preserve the oracle's per-lot cutoff: combining distinct dust lots could move them above 1e-9.
-    const tiny = (size: number) => size > 0 && size <= 1e-9;
-    const partial = world.partial;
-    const dust =
-      world.held.some((lot) => tiny(lot.size)) ||
-      world.entries.some((entry) => tiny(entry.size)) ||
-      (partial !== undefined &&
-        (tiny(partial) ||
-          world.entries.some((entry) =>
-            [partial, Math.max(partial, Math.round(entry.size / 2 / partial) * partial)].some(
-              (part) => entry.size - part > 1e-12 && tiny(entry.size - part),
-            ),
-          )));
-    const idsAtPrice = new Map<number, string>();
-    const sharedPrice = [...world.held, ...world.entries].some(({ price, id }) => {
-      const previous = idsAtPrice.get(price);
-      idsAtPrice.set(price, id);
-      return previous !== undefined && previous !== id;
-    });
-    if (dust) return walkVenueCore(world, undefined, true);
-    if (!sharedPrice) return walkVenueCore(world, undefined, true, false);
-    // Prices and FIFO quantities determine loss; IDs matter only when asking which order can remain open.
-    const worst = walkVenueCore(world);
-    const stranded = new Set<string>();
-    if (worst.loss === Infinity && !world.lossOnly) {
-      const ids = new Set([...world.held.map((lot) => lot.id), ...world.entries.map((entry) => entry.id)]);
-      for (const id of ids) {
-        if (walkVenueCore(world, id).stranded.has('tracked')) stranded.add(id);
-      }
-    }
-    return { ...worst, stranded };
-  };
-
-  const walkVenue = (world: Parameters<typeof walkVenueCore>[0]) => {
-    const partial = world.partial ?? 0;
-    const unit = partial / 2;
-    const sizes = [
-      ...world.held.map((lot) => lot.size),
-      ...world.entries.map((entry) => entry.size),
-      ...(world.brackets ?? []).map((bracket) => bracket.size),
-      ...world.stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.size])),
-    ];
-    const units = (size: number) => Math.round(size / unit);
-    const integral =
-      unit > 1e-9 &&
-      sizes.every((size) => {
-        const count = size / unit;
-        return (
-          (size === 0 || size > 1e-9) &&
-          Number.isSafeInteger(units(size)) &&
-          Math.abs(count - units(size)) <= Number.EPSILON * Math.max(1, Math.abs(count)) * 4
-        );
-      });
-    if (!integral) return walkVenueWithIds(world);
-    // Native half-lots make equivalent fill histories share exact quantity keys, without rounding arbitrary sizes.
-    const result = walkVenueWithIds({
-      ...world,
-      partial: 2,
-      closed: (world.closed ?? 0) / unit,
-      lossLimit: world.lossLimit === undefined ? undefined : world.lossLimit / unit,
-      held: world.held.map((lot) => ({ ...lot, size: units(lot.size) })),
-      entries: world.entries.map((entry) => ({
-        ...entry,
-        size: units(entry.size),
-        half: units(entry.half ?? Math.max(partial, Math.round(entry.size / 2 / partial) * partial)),
-      })),
-      brackets: world.brackets?.map((bracket) => ({ ...bracket, size: units(bracket.size) })),
-      stops: world.stops.map((stop) => ({ ...stop, size: stop.size === 'whole' ? 'whole' : units(stop.size) })),
-    });
-    return { ...result, loss: result.loss * unit, closed: result.closed * unit };
   };
 
   /**
