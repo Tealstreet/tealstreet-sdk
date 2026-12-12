@@ -1397,11 +1397,11 @@ impl BybitLinear {
     /// connection cap, symbols the account is using come first: order sizing
     /// reads their ticker.
     fn ticker_topics(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
-        let markets = cx
-            .store
-            .markets()
-            .iter()
-            .filter(|m| self.owns_symbol(&m.symbol));
+        // An expired option keeps its row for the positions on it, but no stream.
+        let markets =
+            cx.store.markets().iter().filter(|m| {
+                self.owns_symbol(&m.symbol) && (m.active || !self.is_option(&m.symbol))
+            });
         if !self.variant.is_hyro() {
             return markets.map(|m| format!("tickers.{}", m.symbol)).collect();
         }
@@ -1429,7 +1429,12 @@ impl BybitLinear {
         }
         let mut topics: Vec<String> = Vec::new();
         let spot = self.variant.is_spot();
-        let listed = |symbol: &str| cx.store.market(symbol).is_some();
+        // Retained expired options resolve holdings, but cannot restore public streams.
+        let listed = |symbol: &str| {
+            cx.store
+                .market(symbol)
+                .is_some_and(|market| market.active || !self.is_option(symbol))
+        };
         for (symbol, state) in &self.books {
             if (!spot && Category::for_symbol(symbol) != self.category)
                 || matches!(state.sync, Sync::Resubscribing(_))
@@ -1536,10 +1541,14 @@ impl BybitLinear {
 
     fn drop_delivered_markets(&mut self, cx: &mut Cx<'_, Pending>) {
         let now = cx.protocol_now();
+        self.expire_options(cx, now);
         let expired: HashSet<_> = self
             .derivatives
             .iter()
-            .filter(|(_, product)| product.expiry.is_some_and(|expiry| expiry <= now))
+            .filter(|(_, product)| {
+                product.kind == ProductKind::Future
+                    && product.expiry.is_some_and(|expiry| expiry <= now)
+            })
             .map(|(symbol, _)| symbol.as_str())
             .collect();
         if !cx
@@ -1577,8 +1586,45 @@ impl BybitLinear {
         publish_product_metadata(cx.store, &self.classification, &self.derivatives);
     }
 
+    /// An option past its expiry goes inactive in place and leaves the listed
+    /// catalogue, so it streams no more; positions and orders keep resolving it.
+    fn expire_options(&mut self, cx: &mut Cx<'_, Pending>, now: f64) {
+        let expired = |symbol: &str| {
+            self.derivatives.get(symbol).is_some_and(|product| {
+                product.kind != ProductKind::Future
+                    && product.expiry.is_some_and(|expiry| expiry <= now)
+            })
+        };
+        if let Some(listed) = self.catalogs.get_mut(&Category::Option) {
+            listed.retain(|market| !expired(&market.symbol));
+        }
+        if !cx
+            .store
+            .markets()
+            .iter()
+            .any(|market| market.active && expired(&market.symbol))
+        {
+            return;
+        }
+        let markets = cx
+            .store
+            .markets()
+            .iter()
+            .map(|market| Market {
+                active: market.active && !expired(&market.symbol),
+                ..market.clone()
+            })
+            .collect();
+        cx.store.set_markets(markets);
+        publish_product_metadata(cx.store, &self.classification, &self.derivatives);
+    }
+
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         self.drop_delivered_markets(cx);
+        self.publish_public_interests(cx);
+    }
+
+    fn publish_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };
@@ -2012,6 +2058,9 @@ impl BybitLinear {
             publish_product_metadata(cx.store, &self.classification, &self.derivatives);
             self.drop_delivered_markets(cx);
             self.catalog_ready = true;
+            if self.catalogs.contains_key(&Category::Option) {
+                self.options_listed(cx);
+            }
             if cx.frame_fed() {
                 return;
             }
@@ -3873,7 +3922,7 @@ impl Venue for BybitLinear {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.on_unlisted_timer(cx, timer) {
+        if self.on_unlisted_timer(cx, timer) || self.on_option_timer(cx, timer) {
             return;
         }
         if self.fresh_positions_timer == Some(timer) {

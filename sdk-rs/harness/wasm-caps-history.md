@@ -4924,6 +4924,48 @@ Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention,
 | --- | ---: | ---: | ---: |
 | binance | 2700433 (job 148227738883) | 2697216 | 2711552 |
 
+## 2026-12-09 — #4173 raises the bybit cap at f5bb1442
+
+At #4173 head `f5bb1442`, Rust SDK run 48303756942 measures bybit over its cap; binance and
+combined pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit
+that adds this entry.
+
+Growth against the merge-base `c188459c`, both built locally on strix with the pinned toolchain:
+bybit +11991 B (2895468 → 2907459 B; local builds run about 1.4 KB above CI).
+Cause: TEAL-425 option listing refresh (option-only background walk, in-place merge, expired
+options kept inactive, refresh schedule).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2906091 (job 148303618710) | 2905088 | 2916352 |
+
+## 2026-12-10 — #4173 raises the combined cap at 2a254f02
+
+After merging master (#4172, TEAL-424) into #4173, Rust SDK run 48460013174 at head `2a254f02`
+measures combined over its cap; every family passes, bybit included under its #4173 cap.
+Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+Cause: TEAL-425 option listing refresh (engine `option_listing`, Bybit option-only walk) on top of
+TEAL-424's option tickers.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19421996 (job 148858391961) | 19421184 | 19432448 |
+
+Merging master later brought #4160's combined cap of 19494912 B, above this raise; the merge
+keeps the higher cap.
+
+## 2026-12-10 — #4173 raises the combined cap at 377d6a87
+
+At #4173 head `377d6a87` (a plain merge of master `70806e12`), Rust SDK run 48510355588
+measures combined over master's cap; every family passes. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+Cause: TEAL-425 option listing refresh (engine `option_listing`, Bybit option-only walk) on top
+of master's combined module. This supersedes the two earlier #4173 combined notes above.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19599786 (job 149027605243) | 19595264 | 19610624 |
+
 ## 2026-12-11 — #4208 raises caps at 6d03d8bf
 
 At #4208 head `6d03d8bf`, Rust SDK run 48734464648 measures the module below over
@@ -4956,6 +4998,26 @@ Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |
+
+## 2026-12-12 — #4173 raises the combined cap at 732f74d2
+
+After the current master merge and TEAL-425 review fixes, Rust SDK run 48969977820
+at source `732f74d218b2ec72445eb17e7efccf5c4d061191` measures combined above the
+19,737,600-byte cap. Jobs 150618946327 and 150618946351 independently build equal
+optimized web/Node modules: 19,743,061 bytes, SHA-256
+`0598dc54c6858bc59c737e689c30a89386f751db675ad4d182c37bff9b113e40`.
+Both jobs execute all 53 combined consumer tests successfully before the size failure;
+every family size job passes. Subsequent commits change tests only.
+
+Cause: TEAL-425 option-catalogue append/expiry and refresh recovery on top of the
+current master composition. The cap is computed through `planWasmCaps` using the
+two CI log measurements: ceil((measured + 10 KiB) / 1 KiB) KiB. The failed budget
+steps precede combined artifact upload, so no combined package is available to
+the artifact-directory updater for this run. No build profiles or family caps change.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19743061 | 19737600 | 19753984 | 10923 |
 
 ## 2026-12-12 — TEAL-528 preserves Bybit position-stop lifetime
 
