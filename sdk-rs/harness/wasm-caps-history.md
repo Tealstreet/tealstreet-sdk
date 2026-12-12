@@ -4993,3 +4993,19 @@ leaving 11,114 B reserve. This separate cap commit changes no build profile.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bybit | 2909334 | 2906112 | 2920448 |
+
+## 2026-12-12 — combined option-interest measurement (TEAL-429, #4175)
+
+The same production source as `478949fb7ff34c3ac174ccb665f79e1d7174d550`
+(cap-only head `7ddedbfc0a038dc520c7572956aeb3d35cfe3cd5`) measures
+19,738,075 B for both optimized web and Node modules on Linux with Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132; both SHA-256 values are
+`5e3e0ec4a2a27c40ddc44857c8a757f435a8d53102bea5757eaaa75f1855b108`.
+This is 475 B over the prior 19,737,600 B ceiling. The unchanged canonical
+build profile includes the shared option-interest helper and Bybit integration.
+The updater applies the configured 10 KiB reserve and KiB rounding in this
+separate cap commit; no other ceiling or profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19738075 | 19737600 | 19748864 |
