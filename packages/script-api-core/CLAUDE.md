@@ -703,19 +703,21 @@ entries } }` names every entry the trader can cancel (working rows and
   record for the side, every opening on the side refuses `unknownBracket`, as
   when flat; reduce-only orders and closes always pass. The refusal names
   each entry (`unknownBracketEntries`: order id when known, side, price,
-  native size) and its message says how to unblock: cancel it
-  (`unknownBracketMessage`). Adding a stop never unblocks it (round 16,
-  review A N2): with no record `decideEntryStopAmend` refuses the amend, and
-  an accepted one leaves the stop unread until a row reports it. A heard
+  native size). Its message offers an entry-stop replacement only when the
+  host proves order scope and replacement, the amend is admitted, and the
+  projected book admits at least part of the requested opening (TEAL-479).
+  Otherwise it offers cancellation (`unknownBracketMessage`). A heard
   fill the position does not hold yet is named with `filled: true` and
   worded as a fill to wait out, not an entry to cancel (review A N4). Known
   v1 limits (lead-accepted): with a position open, a resting entry whose stop
   the gate cannot read prices the whole position at the farthest bracket on
   record; with no record, openings on that side refuse until the trader
-  cancels it. An entry with no readable bracket of its own that fills after
+  cancels it or a confirmed replacement makes its bracket known. An entry
+  with no readable bracket of its own that fills after
   such an entry, so two such entries (riders reloaded on a venue whose rows
   do not report the attached stop), read as unbounded until one is
-  cancelled; the `beyondLastStop` refusal names them (below). Venues refuse a
+  cancelled or resolved by a confirmed replacement; the `beyondLastStop`
+  refusal names them (below). Venues refuse a
   stop at or through a limit entry's price, so an entry filling at the same
   price as an unread one fills first and is not beyond (review B F3: pricing
   it as beyond would lock same-price ladders).
@@ -797,6 +799,32 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
+- **An accepted replacement can resolve an unread entry stop (TEAL-479).**
+  The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and
+  `replacesPrevious: true` only when no older attached stop, including one
+  belonging to earlier fills, can remain live. `decideEntryStopAmend` receives
+  the exact venue `orderId`. Its existing allows remain unchanged; otherwise,
+  an add to an unread entry may pass only if the projected known book is
+  independently bounded within the max loss. It cannot pass farther than a
+  readable pre-edit `farthestBrackets` record, even when the host folded the
+  proposal into its later book first. A newly created record cannot bound
+  unrelated unread entries; an existing record's later widening still counts.
+  Owned unabsorbed fills receive the
+  replacement only through their matched venue order identity; unrelated
+  fills stay unread. Position-wide, mixed or unknown scope,
+  or an older stop that may survive, retains the strict decision.
+  After the venue accepts, `acknowledgeSend` also needs `accepted: true` and
+  `confirmedBracket: { stop, scope: 'order', replacesPrevious: true }`, with
+  `stop` exactly matching the pending amend. This resolves unknown and null
+  brackets, retaining every older known bracket, price/size layer, prior fill
+  and `olderRest` rule. Timeout, unanswered and refused amends never supply
+  this evidence. A read issued after acceptance that explicitly reports no
+  stop (`stopLoss` present but invalid/undefined) revokes the confirmation,
+  independently of position-read success and later unrelated acknowledgement
+  cutoffs. An omitted unread field does not. Hosts must preserve that
+  distinction: a complete stop-aware order listing with no stop must report
+  absence explicitly.
+  The host still folds every sent bracket into its durable record.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a

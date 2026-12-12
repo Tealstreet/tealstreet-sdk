@@ -91,6 +91,10 @@ pub struct Signed {
     params: Params,
     at: Option<ArrayAt>,
     resent: bool,
+    /// This resend follows a timestamp refusal, so its final release records
+    /// `resent_clock`, the clock it was actually signed on.
+    clock_resend: bool,
+    resent_clock: Option<clock::Stamp>,
     custody: Option<managed::Custody>,
 }
 impl Signed {
@@ -184,7 +188,6 @@ pub struct Bingx {
     live_priced: Vec<bool>,
     // Rows created only to hold live fields before the REST seed commits.
     staged_tickers: Vec<String>,
-    clock_reading: bool,
 }
 
 impl Bingx {
@@ -236,7 +239,6 @@ impl Bingx {
             tickers_committed: false,
             live_priced: Vec::new(),
             staged_tickers: Vec::new(),
-            clock_reading: false,
         }
     }
 
@@ -380,7 +382,8 @@ impl Bingx {
         }
     }
 
-    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed) {
+    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed, body: &str) {
+        signed.clock_resend = sign::timestamp::refused(body);
         // A refused envelope cannot contribute rows or decode status to a
         // later successful physical attempt of the same logical candle read.
         if let Pending::Candles { rows, valid, .. } = &mut signed.inner {
@@ -1309,15 +1312,20 @@ impl Venue for Bingx {
                     return;
                 }
                 if !signed.resent && resend_refused(cx, response.body) {
-                    self.resend_managed(cx, *signed);
+                    self.resend_managed(cx, *signed, response.body);
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     match (&context, signed.inner) {
                         (Some(context), Pending::Candles { rows, valid, .. }) => {
                             self.candle_response_context(cx, context, response, rows, valid)
                         }
                         (_, pending) => self.on_response(cx, pending, response),
                     }
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
                 return;
@@ -1535,7 +1543,7 @@ impl Venue for Bingx {
                 self.clock_failed(cx, probe, &error);
             }
             Pending::Signed(signed) if !signed.resent && resend_refused(cx, response.body) => {
-                self.resend_managed(cx, *signed);
+                self.resend_managed(cx, *signed, response.body);
             }
             Pending::Signed(signed) => {
                 if signed.context().is_some() && matches!(&signed.inner, Pending::Candles { .. }) {
@@ -1558,7 +1566,12 @@ impl Venue for Bingx {
                     );
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     self.on_stream_error(cx, signed.inner, response);
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
             }
@@ -1688,6 +1701,21 @@ impl Venue for Bingx {
                 self.unproven_http_evidence(&signed.inner, response, evidence)
             }
             _ => {}
+        }
+    }
+    fn on_signing_release(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        release: safe_cex_engine::SigningRelease,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http {
+            pending: Pending::Signed(signed),
+            ..
+        } = target
+            && signed.clock_resend
+        {
+            let time = release.time();
+            signed.resent_clock = Some(self.account.clock.stamp(time.protocol_ms - time.raw_ms));
         }
     }
     fn on_sign_error(
