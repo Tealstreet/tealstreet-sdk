@@ -495,19 +495,11 @@ pub struct Ticker {
     pub quote_volume: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct StopScope(std::num::NonZeroU8);
-
-impl std::fmt::Debug for StopScope {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl StopScope {
-    pub const POSITION: Self = Self(std::num::NonZeroU8::new(1).unwrap());
-    pub const STANDALONE: Self = Self(std::num::NonZeroU8::new(2).unwrap());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StopScope {
+    Position = 1,
+    Standalone = 2,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -555,14 +547,14 @@ pub mod order_trigger_word {
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
-            1 => Some(super::StopScope::POSITION),
-            2 => Some(super::StopScope::STANDALONE),
+            1 => Some(super::StopScope::Position),
+            2 => Some(super::StopScope::Standalone),
             _ => None,
         }
     }
 
     pub fn scope_word(scope: Option<super::StopScope>) -> u32 {
-        u32::from(scope.map_or(0, |scope| scope.0.get())) << STOP_SCOPE_SHIFT
+        scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
     }
 
     /// The word for one order's extra fields.

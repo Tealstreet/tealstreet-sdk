@@ -142,15 +142,16 @@ pub(crate) fn write<'a>(
     w.u32s(orders.iter().map(|order| {
         let (tp, sl) = triggers(order);
         let trigger = |value: Option<StopTriggerType>| value.map_or(0, |v| v as u32 + 1);
-        let flags = order.extra.as_ref().map_or(0, |extra| {
-            crate::model::order_trigger_word::scope_word(extra.stop_scope)
-                | if extra.native_algo {
-                    crate::model::order_trigger_word::NATIVE_ALGO
-                } else {
-                    0
-                }
-        });
-        trigger(tp) | (trigger(sl) << crate::model::order_trigger_word::SL_SHIFT) | flags
+        trigger(tp)
+            | (trigger(sl) << crate::model::order_trigger_word::SL_SHIFT)
+            | crate::model::order_trigger_word::scope_word(
+                order.extra.as_ref().and_then(|extra| extra.stop_scope),
+            )
+            | if order.extra.as_ref().is_some_and(|e| e.native_algo) {
+                crate::model::order_trigger_word::NATIVE_ALGO
+            } else {
+                0
+            }
     }));
     for order in orders {
         let symbol = w.string(&order.symbol);
