@@ -5,6 +5,7 @@ import type { HostBindings, HostExchange, HostOpeningAdmission } from './HostBin
 import { describe, expect, it, vi } from 'vitest';
 
 import { nativeFixture } from '../../../safe-cex/src/__tests__/cutover/nativeFixture';
+import { capturePlacementIntent, runWithPlacementIntent } from '../../../safe-cex/src/placementIntentContext';
 import { FrameStore } from '../../../safe-cex/src/store/frameStore';
 import { OrderSide, OrderType } from '../../../safe-cex/src/types';
 import { createCoreAdapter } from './createCoreAdapter';
@@ -59,7 +60,7 @@ function fixture(admit?: HostBindings['admitOpeningOrders'], send?: () => Promis
     readOrderbook: () => undefined,
     ...(admit ? { admitOpeningOrders: admit } : {}),
   };
-  return { adapter: createCoreAdapter(host), sent };
+  return { adapter: createCoreAdapter(host), sent, host, exchange };
 }
 
 const limit = (amount: number) => ({ symbol, side: OrderSide.Buy, type: OrderType.Limit, amount, price: 100 });
@@ -135,3 +136,106 @@ describe('createCoreAdapter enforced risk admission', () => {
     expect(f.sent).toEqual([]);
   });
 });
+
+describe('durable opening acknowledgements (TEAL-465)', () => {
+  it.each(['single', 'batch'] as const)(
+    'reserves a %s before awaiting its bracket, and sends only after acknowledgement',
+    async (kind) => {
+      let acknowledge!: () => void;
+      const settle = vi.fn();
+      const reserve = vi.fn(() => settle);
+      const beforeSend = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            acknowledge = resolve;
+          }),
+      );
+      const f = fixture((_account, orders) => ({ orders, reserve, beforeSend }));
+      const pending =
+        kind === 'single' ? f.adapter.placeOrder(limit(2), 'main') : f.adapter.placeOrders([limit(2)], 'main');
+      expect(reserve).toHaveBeenCalledOnce();
+      expect(beforeSend).toHaveBeenCalledOnce();
+      expect(f.sent).toEqual([]);
+      expect(settle).not.toHaveBeenCalled();
+      acknowledge();
+      await pending;
+      expect(f.sent).toHaveLength(1);
+      expect(settle).toHaveBeenCalledOnce();
+      expect(settle).toHaveBeenCalledWith({ ids: ['id-1'] });
+    },
+  );
+
+  it.each(['single', 'batch'] as const)(
+    'withholds a %s and releases it as notSent when acknowledgement fails',
+    async (kind) => {
+      const settle = vi.fn();
+      const failure = Object.assign(new Error('Record unavailable'), { outcome: 'unknown' });
+      const f = fixture((_account, orders) => ({
+        orders,
+        reserve: () => settle,
+        beforeSend: async () => {
+          throw failure;
+        },
+      }));
+      const pending =
+        kind === 'single' ? f.adapter.placeOrder(limit(2), 'main') : f.adapter.placeOrders([limit(2)], 'main');
+      await expect(pending).rejects.toBe(failure);
+      expect(f.sent).toEqual([]);
+      expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+    },
+  );
+
+  it('refuses an account replacement during the await without renewing the engine', async () => {
+    let acknowledge!: () => void;
+    const settle = vi.fn();
+    const f = fixture((_account, orders) => ({
+      orders,
+      reserve: () => settle,
+      beforeSend: () =>
+        new Promise<void>((resolve) => {
+          acknowledge = resolve;
+        }),
+    }));
+    const pending = f.adapter.placeOrder(limit(2), 'main');
+    const successor = { ...f.exchange, placeOrder: vi.fn(async () => ['wrong-owner']) };
+    f.host.getExchange = () => successor;
+    acknowledge();
+    await expect(pending).rejects.toThrow('Account changed before send');
+    expect(f.sent).toEqual([]);
+    expect(successor.placeOrder).not.toHaveBeenCalled();
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+  });
+
+  it('keeps the original synchronous dispatch when no acknowledgement hook exists', async () => {
+    const f = fixture((_account, orders) => ({ orders, reserve: () => () => {} }));
+    const pending = f.adapter.placeOrder(limit(2), 'main');
+    expect(f.sent).toHaveLength(1);
+    await pending;
+  });
+});
+
+it.each(['single', 'batch'] as const)(
+  'retains the caller placement intent across a %s acknowledgement wait',
+  async (kind) => {
+    const observed: (string | undefined)[] = [];
+    const id = '019a9b43-1000-7000-8000-000000000001';
+    const f = fixture(
+      (_account, orders) => ({
+        orders,
+        reserve: () => () => {},
+        beforeSend: async () => {
+          await Promise.resolve();
+        },
+      }),
+      async () => {
+        observed.push(capturePlacementIntent()?.id);
+        return ['native'];
+      },
+    );
+    await runWithPlacementIntent(id, () =>
+      kind === 'single' ? f.adapter.placeOrder(limit(2), 'main') : f.adapter.placeOrders([limit(2)], 'main'),
+    );
+    expect(observed).toEqual([id]);
+    expect(capturePlacementIntent()).toBeUndefined();
+  },
+);
