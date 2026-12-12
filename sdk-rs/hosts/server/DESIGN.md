@@ -77,6 +77,8 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `EXCHANGE_SERVER_SENTRY_DSN` | unset | Native error capture (`src/telemetry.rs`); Sentry is off when unset |
 | `REDIS_URL` | unset | Optional. Not used in v1; it is accepted so that today's compose files keep working |
 | `TEALSTREET_ENGINE_THREADS` | number of CPUs | Account actor threads (see Runtime) |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_USER` | `64` | Positive integer cap on each user's live, retained and pending DELEGATED residents |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX` | `4096` | Positive integer cap on the box's live, retained and pending DELEGATED residents |
 | `TEALSTREET_DIAGNOSTIC_BUILD` | `0` | `1` enables `diagnostic:server-health` frames for verbose clients |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN` | unset | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES` | `0` | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup |
@@ -1347,9 +1349,14 @@ the global wait; a user's later work cannot reserve the global queue in advance.
 Short disconnects preserve the user's pacing cooldown. Idle pacing records expire
 once no operation or cooldown remains; at most 4096 user records are retained.
 The existing per-identity proof serialization and composed deadline still apply.
+Excess per-user work returns the typed `init_unverified` refusal with
+`transient:true`, `stage:"capacity"` and `error_kind:"rateLimited"`; it does not
+close the socket or change another user's admissions.
 
-DELEGATED residents are bounded by `resident_budget::PER_USER` (64) and
-`PER_BOX` (4096). Both live and retained residents count, as do reserved new
+DELEGATED residents are bounded by `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`
+(default 64) and `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX` (default 4096).
+Both limits are read at startup; zero, malformed and overflowing values refuse
+startup. Both live and retained residents count, as do reserved new
 constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
 settings successors reuse their slot. The sizing check on 2026-12-07 found a
 maximum of eight registered venue accounts per user, with p99 seven across 189
@@ -1373,7 +1380,8 @@ or identity field and remains bound to the exact pending proof.
 
 `/health.delegatedMemory.lockingAvailable` is null before a lock attempt, true
 after successful locking, and sticky false after any failure. A failure emits one
-process-wide warning describing unlocked key memory and the lock-limit action.
+process-wide error describing unlocked key memory and the lock-limit action,
+with fixed telemetry kind `delegated.memory_lock_unavailable`.
 The box keeps serving and zeroizes allocations through the same ownership path.
 
 ### Per-user venue request budget and fair notification queue
