@@ -694,52 +694,53 @@ impl std::fmt::Debug for VenueError {
 pub struct AmendTarget(std::num::NonZeroU8);
 
 impl AmendTarget {
-    const ORDER_TYPES: [crate::model::OrderType; 6] = {
-        use crate::model::OrderType as T;
-        [
-            T::Market,
-            T::Limit,
-            T::Conditional,
-            T::StopLoss,
-            T::TakeProfit,
-            T::TrailingStopLoss,
-        ]
-    };
-    const MARKETS: [MarketClass; 3] = [
-        MarketClass::Perp,
-        MarketClass::BuilderPerp,
-        MarketClass::Spot,
-    ];
-
     pub fn new(
         order_type: crate::model::OrderType,
         reduce_only: bool,
         market: MarketClass,
     ) -> Self {
-        let order_type = Self::ORDER_TYPES
-            .iter()
-            .position(|t| *t == order_type)
-            .expect("closed order type") as u8;
-        let market = Self::MARKETS
-            .iter()
-            .position(|m| *m == market)
-            .expect("closed market") as u8;
+        use crate::model::OrderType as T;
+        let order_type = match order_type {
+            T::Market => 0,
+            T::Limit => 1,
+            T::Conditional => 2,
+            T::StopLoss => 3,
+            T::TakeProfit => 4,
+            T::TrailingStopLoss => 5,
+        };
+        let market = match market {
+            MarketClass::Perp => 0,
+            MarketClass::BuilderPerp => 1,
+            MarketClass::Spot => 2,
+        };
+        // Bit 0 marks presence; bits 1..=3, 4 and 5..=6 hold the closed facts.
         Self(
-            std::num::NonZeroU8::new(0x80 | market << 4 | u8::from(reduce_only) << 3 | order_type)
-                .expect("fixed presence bit"),
+            std::num::NonZeroU8::MIN | (market << 5 | u8::from(reduce_only) << 4 | order_type << 1),
         )
     }
 
     pub fn order_type(self) -> crate::model::OrderType {
-        Self::ORDER_TYPES[usize::from(self.0.get() & 0x07)]
+        use crate::model::OrderType as T;
+        match self.0.get() >> 1 & 0x07 {
+            0 => T::Market,
+            1 => T::Limit,
+            2 => T::Conditional,
+            3 => T::StopLoss,
+            4 => T::TakeProfit,
+            _ => T::TrailingStopLoss,
+        }
     }
 
     pub fn reduce_only(self) -> bool {
-        self.0.get() & 0x08 != 0
+        self.0.get() & 0x10 != 0
     }
 
     pub fn market(self) -> MarketClass {
-        Self::MARKETS[usize::from(self.0.get() >> 4 & 0x03)]
+        match self.0.get() >> 5 & 0x03 {
+            0 => MarketClass::Perp,
+            1 => MarketClass::BuilderPerp,
+            _ => MarketClass::Spot,
+        }
     }
 }
 
@@ -1411,18 +1412,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amend_target_packs_every_closed_fact_and_serializes_them_by_name() {
-        for order_type in AmendTarget::ORDER_TYPES {
+    fn amend_target_round_trips_every_order_type_reduce_only_and_market() {
+        use crate::model::OrderType as T;
+        for order_type in [
+            T::Market,
+            T::Limit,
+            T::Conditional,
+            T::StopLoss,
+            T::TakeProfit,
+            T::TrailingStopLoss,
+        ] {
             for reduce_only in [false, true] {
-                for market in AmendTarget::MARKETS {
+                for market in [
+                    MarketClass::Perp,
+                    MarketClass::BuilderPerp,
+                    MarketClass::Spot,
+                ] {
                     let target = AmendTarget::new(order_type, reduce_only, market);
                     assert_eq!(
                         (target.order_type(), target.reduce_only(), target.market()),
                         (order_type, reduce_only, market)
                     );
+                    assert_eq!(
+                        serde_json::to_value(target).unwrap(),
+                        serde_json::json!({
+                            "orderType": order_type,
+                            "reduceOnly": reduce_only,
+                            "market": market,
+                        })
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn amend_target_serializes_named_facts_and_keeps_one_byte_option() {
         let error = VenueError::new("x").amend_target(AmendTarget::new(
             crate::model::OrderType::StopLoss,
             true,
