@@ -118,8 +118,9 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 
 Hyperliquid and Bitrue honor a caller ID on the entry/native protective order. When an entry supplies an ID,
 its independently minted SL/TP children retain its namespace: Hyperliquid preserves `0x` plus the first eight
-hex digits (96 random bits remain); Bitrue preserves at most eight ASCII characters and its fresh
-suffix characters. Child IDs keep their minted length, stay distinct from their parent/siblings, and are included
+hex digits (92 random bits remain); Bitrue preserves at most eight ASCII characters and its fresh
+suffix characters. A leg-specific final character differs from the parent and other child even when random bytes repeat.
+Child IDs keep their minted length, stay distinct within the bracket, and are included
 in execution receipts before the write. Without a caller ID, generation is unchanged. No product-specific tag is
 interpreted by the SDK. Native and retained TS payload tests exercise both paths.
 
@@ -140,3 +141,8 @@ Numeric and broker-attributed ID formats are not rewritten by this change. Calle
 `mintClientOrderId` to discover supported shapes, and must not infer protective support from ordinary-order
 support. Bitrue amendments still cancel then replace: callers requiring continuous protection must place a new
 stop before cancelling the original and retain the original when the new placement is refused.
+
+The distinctness guarantee is bracket-local for caller ASCII namespaces. An unrelated caller can deliberately
+choose any venue-valid ID, including a derived child ID; neither these stateless helpers nor the venue APIs
+reserve an exclusive SDK namespace. Random suffixes reduce accidental cross-bracket collisions, but do not
+prove global uniqueness against arbitrary user-selected IDs.

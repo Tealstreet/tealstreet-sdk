@@ -3,18 +3,33 @@
 /// Keep a caller's namespace while retaining a fresh random suffix and the child's native length.
 /// Hex cloids retain eight hex prefix digits; other ASCII IDs retain at most eight characters.
 /// The entry still carries the caller ID verbatim, and each child has its own identity.
-pub fn inherit_prefix(parent: Option<&str>, minted: String) -> String {
+pub fn inherit_prefix(
+    parent: Option<&str>,
+    minted: String,
+    prefix_len: usize,
+    take_profit: bool,
+) -> String {
     let Some(parent) = parent.filter(|id| id.is_ascii()) else {
         return minted;
     };
-    let prefix_len = if parent.starts_with("0x") { 10 } else { 8 };
     let keep = prefix_len
         .min(parent.len())
         .min(minted.len().saturating_sub(1));
     if keep == 0 || !minted.is_ascii() {
         return minted;
     }
-    format!("{}{}", &parent[..keep], &minted[keep..])
+    // A leg-specific last character differs from the parent, even if random bytes repeat.
+    let suffixes = match parent.as_bytes().last() {
+        Some(b'0') => b"12",
+        Some(b'1') => b"02",
+        _ => b"01",
+    };
+    format!(
+        "{}{}{}",
+        &parent[..keep],
+        &minted[keep..minted.len() - 1],
+        char::from(suffixes[usize::from(take_profit)])
+    )
 }
 
 #[cfg(test)]
@@ -22,12 +37,12 @@ mod tests {
     use super::inherit_prefix;
 
     #[test]
-    fn keeps_hex_format_and_a_fresh_96_bit_suffix() {
+    fn keeps_hex_format_and_a_fresh_92_bit_suffix() {
         let parent = "0x74736173111111111111111111111111";
         let minted = "0x22222222333333334444444455555555".to_owned();
         assert_eq!(
-            inherit_prefix(Some(parent), minted),
-            "0x74736173333333334444444455555555"
+            inherit_prefix(Some(parent), minted, 10, false),
+            "0x74736173333333334444444455555550"
         );
     }
 
@@ -35,18 +50,60 @@ mod tests {
     fn keeps_an_ascii_namespace_without_length_growth() {
         let minted = "abcdefghijklmnopqrstu".to_owned();
         assert_eq!(
-            inherit_prefix(Some("tsasl1234567890123456"), minted.clone()),
-            "tsasl123ijklmnopqrstu"
+            inherit_prefix(Some("tsasl1234567890123456"), minted.clone(), 8, false),
+            "tsasl123ijklmnopqrst0"
         );
-        assert_eq!(inherit_prefix(None, minted.clone()), minted);
+        assert_eq!(inherit_prefix(None, minted.clone(), 8, false), minted);
+    }
+
+    #[test]
+    fn repeated_random_bytes_cannot_equal_the_parent_or_other_child() {
+        for parent in [
+            "0x74736173111111111111111111111110",
+            "tsasl1234567890123456",
+        ] {
+            for last in b"0123456789abcdef" {
+                let parent = format!("{}{}", &parent[..parent.len() - 1], char::from(*last));
+                let sl = inherit_prefix(
+                    Some(&parent),
+                    parent.clone(),
+                    if parent.starts_with("0x") { 10 } else { 8 },
+                    false,
+                );
+                let tp = inherit_prefix(
+                    Some(&parent),
+                    parent.clone(),
+                    if parent.starts_with("0x") { 10 } else { 8 },
+                    true,
+                );
+                assert_ne!(sl, parent);
+                assert_ne!(tp, parent);
+                assert_ne!(sl, tp);
+                assert_eq!(sl.len(), parent.len());
+                assert_eq!(tp.len(), parent.len());
+            }
+        }
+    }
+
+    #[test]
+    fn venue_width_does_not_follow_a_bitrue_callers_hex_like_text() {
+        assert_eq!(
+            inherit_prefix(
+                Some("0x1234567890Parent"),
+                "abcdefghijklmnopqrstu".into(),
+                8,
+                false
+            ),
+            "0x123456ijklmnopqrst0"
+        );
     }
 
     #[test]
     fn leaves_non_ascii_and_absent_namespaces_unchanged() {
         assert_eq!(
-            inherit_prefix(Some("名前"), "abcdefghijklmnop".into()),
+            inherit_prefix(Some("名前"), "abcdefghijklmnop".into(), 8, false),
             "abcdefghijklmnop"
         );
-        assert_eq!(inherit_prefix(None, "short".into()), "short");
+        assert_eq!(inherit_prefix(None, "short".into(), 8, false), "short");
     }
 }

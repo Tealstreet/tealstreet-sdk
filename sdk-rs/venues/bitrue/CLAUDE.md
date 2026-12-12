@@ -11,3 +11,7 @@ fresh rather than aging past `FRESH_TICKER_MS` into a "price reference is stale"
 Caller client-order IDs are honored verbatim on one unsplit ordinary or protective order, including an entry
 with attached protection. Embedded children inherit the caller's ASCII namespace (up to eight characters)
 with fresh random suffixes; no ID, limit, or charset rule changes. See `packages/safe-cex/CLIENT_ORDER_IDS.md`.
+
+A leg-specific final character differs from the caller and sibling even if minted randomness repeats;
+length and charset are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
+not global uniqueness against arbitrary unrelated user-selected venue IDs.

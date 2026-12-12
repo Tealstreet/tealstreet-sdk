@@ -5,6 +5,7 @@ import {
   MarginType,
   Market,
   OrderSide,
+  OrderStatus,
   OrderStopTriggerType,
   OrderType,
   Position,
@@ -58,6 +59,36 @@ const createExchange = () => {
 };
 
 describe('audit regression: Bitrue attached TP/SL payloads', () => {
+  it.each([OrderType.Limit, OrderType.StopLoss])(
+    'uses a fresh ID when a %s is cancelled and replaced',
+    async (type) => {
+      const exchange = createExchange();
+      const post = vi.fn().mockResolvedValue({ data: { code: '0', data: { orderId: 'replacement-order' } } });
+      vi.spyOn(exchange, 'fetchAndSetOrders').mockResolvedValue([]);
+      vi.spyOn(exchange, 'cancelOrders').mockResolvedValue(undefined);
+      exchange.unlimitedXHR = { post } as any;
+      await exchange.updateOrder({
+        order: {
+          id: 'original-order',
+          lastUpdate: 1_000,
+          clientOrderId: 'original-caller-id',
+          symbol: MARKET.symbol,
+          type,
+          side: OrderSide.Sell,
+          status: OrderStatus.Open,
+          amount: 0.01,
+          filled: 0,
+          remaining: 0.01,
+          price: 59_000,
+          reduceOnly: true,
+        },
+        update: { price: 58_000 },
+      });
+      expect(post.mock.calls[0][1].clientOrderId).not.toBe('original-caller-id');
+      expect(post.mock.calls[0][1].clientOrderId).toEqual(expect.any(String));
+    },
+  );
+
   it.each([
     ['long limit', OrderSide.Buy, OrderType.Limit, 'BUY'],
     ['short limit', OrderSide.Sell, OrderType.Limit, 'SELL'],
@@ -106,6 +137,10 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
 
     const children = parent.triggerOrderCreateParams as Array<Record<string, unknown>>;
     expect(children).toHaveLength(2);
+    expect(
+      new Set([parent.clientOrderId, ...children.map((child) => child.clientOrderId)].map((id) => String(id).slice(-1)))
+        .size,
+    ).toBe(3);
     expect(children).toEqual(
       expect.arrayContaining([
         expect.objectContaining({

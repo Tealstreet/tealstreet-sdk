@@ -3778,7 +3778,7 @@ export class HyperliquidExchange extends BaseExchange {
               },
             },
             reduce_only: this.resolveReduceOnly(market, true),
-            cloid: inheritClientOrderIdPrefix(opts.clientOrderId, mintHyperliquidCloid()),
+            cloid: inheritClientOrderIdPrefix(opts.clientOrderId, mintHyperliquidCloid(), 10, tpsl === 'tp'),
           },
           assetIndex,
         ),

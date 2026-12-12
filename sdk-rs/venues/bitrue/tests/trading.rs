@@ -1516,8 +1516,11 @@ fn caller_namespace_survives_attached_children_and_protective_placement() {
     let children = row["triggerOrderCreateParams"].as_array().unwrap();
     let mut ids = std::collections::BTreeSet::new();
     ids.insert(row["clientOrderId"].as_str().unwrap());
+    let mut suffixes = std::collections::BTreeSet::new();
+    suffixes.insert(row["clientOrderId"].as_str().unwrap().as_bytes().last());
     for child in children {
         let id = child["clientOrderId"].as_str().unwrap();
+        assert!(suffixes.insert(id.as_bytes().last()));
         assert!(id.starts_with("namespac"));
         assert!(id.len() < 32);
         assert!(ids.insert(id));

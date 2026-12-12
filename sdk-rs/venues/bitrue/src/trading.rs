@@ -708,6 +708,8 @@ impl Bitrue {
                 child.client_order_id = safe_cex_engine::client_order_id::inherit_prefix(
                     opts.client_order_id.as_deref(),
                     minted(cx)?,
+                    8,
+                    child.trigger_type == 2,
                 );
             }
             if opts.kind == OrderType::Market && !reduce {

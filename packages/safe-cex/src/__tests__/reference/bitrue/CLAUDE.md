@@ -733,3 +733,6 @@ Protective placement refreshes and the paced full-account sweep use this same
 producer. Successful cancel acknowledgements remove their targets through a
 frame; failed cancels and disposed instances preserve their published state.
 These test producers do not dispatch deleted mutable-store worker methods.
+
+The retained cancel/replace path clears the old caller ID before formatting, matching native replacement
+identity generation. Prefix width is venue-selected (eight characters), even when caller text begins 0x.

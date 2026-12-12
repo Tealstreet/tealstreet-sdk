@@ -25,11 +25,19 @@ export const defaultMintCandidates = (): string[] => [
 ];
 
 /** Independently minted bracket children keep the caller's ASCII namespace and a fresh random suffix. */
-export const inheritClientOrderIdPrefix = (parent: string | undefined, minted: string): string => {
+export const inheritClientOrderIdPrefix = (
+  parent: string | undefined,
+  minted: string,
+  prefixLength: 8 | 10,
+  takeProfit: boolean,
+): string => {
   const ascii = (value: string) => [...value].every((char) => char.charCodeAt(0) <= 0x7f);
   if (!parent || !ascii(parent) || !ascii(minted)) return minted;
-  const keep = Math.min(parent.startsWith('0x') ? 10 : 8, parent.length, Math.max(0, minted.length - 1));
-  return parent.slice(0, keep) + minted.slice(keep);
+  const keep = Math.min(prefixLength, parent.length, Math.max(0, minted.length - 1));
+  if (keep === 0) return minted;
+  // A leg-specific last character differs from the parent, even if random bytes repeat.
+  const suffixes = parent.endsWith('0') ? '12' : parent.endsWith('1') ? '02' : '01';
+  return parent.slice(0, keep) + minted.slice(keep, -1) + suffixes[takeProfit ? 1 : 0];
 };
 
 /** Bitrue carries IDs on ordinary orders, protective stops, and bracket parents. */

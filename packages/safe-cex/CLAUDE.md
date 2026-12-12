@@ -1448,10 +1448,12 @@ SDK.
   Hyperliquid (+spot), TxFlow (testnet plain Limit/Market). **Hyperliquid honors every shape**, stops and brackets
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
-  cloid. Children retain the caller's first eight hex digits and 96 fresh random bits.
+  cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
   Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
   ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
-  native length and the independently minted suffix. Hyperliquid also mints a cloid for every order it places,
+  native length, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling
+  distinctness within an ASCII caller bracket even if randomness repeats. Unrelated user-selected IDs are
+  not globally reserved. Hyperliquid also mints a cloid for every order it places,
   caller ID or not.
   **Rejecting venues**: AsterDEX, HyroTrader, Kraken (+spot),
   Lighter, MEXC, Polymarket.

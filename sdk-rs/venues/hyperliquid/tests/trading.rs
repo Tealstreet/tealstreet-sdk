@@ -173,8 +173,14 @@ fn all_actual_bracket_cloids_are_receipted_before_the_signed_write() {
         assert_ne!(receipt.identity, CLOID);
         assert_eq!(receipt.identity.len(), 34);
     }
-    assert_ne!(receipts[1].identity, receipts[2].identity);
-    assert_ne!(receipts[1].identity, receipts[2].identity);
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| r.identity.as_bytes().last())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
 }
 /// codex-mxb4mq's P1: mark, last and index disagree by over 25%, so the TP-to-SL
 /// projection does not run; a sell take profit moved below the mark already fires,

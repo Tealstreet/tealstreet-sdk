@@ -1100,6 +1100,8 @@ impl Hyperliquid {
                         c: safe_cex_engine::client_order_id::inherit_prefix(
                             opts.client_order_id.as_deref(),
                             mint_cloid(cx)?,
+                            10,
+                            kind == "tp",
                         ),
                     });
                 }
