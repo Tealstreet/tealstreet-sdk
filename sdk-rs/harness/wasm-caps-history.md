@@ -4978,3 +4978,18 @@ all other caps and the configured reserve policy are unchanged.
 <!-- TEAL-528 bybit: final 2905196 B, measured delta +108 B over the former cap; cap 2906112 B. -->
 <!-- TEAL-528 cryptocom: final 2061784 B, measured delta +472 B over the former cap; cap 2062336 B. -->
 <!-- TEAL-528 grvt: final 2382182 B, measured delta +358 B over the former cap; cap 2382848 B. -->
+
+## 2026-12-12 — option ticker interest on current master (TEAL-429, #4175)
+
+At source `478949fb7ff34c3ac174ccb665f79e1d7174d550`, the canonical Bybit
+family build on Linux with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132
+measures 2,909,334 B for both web and Node (identical SHA-256
+`0f79f797e5cd16526a662181e1ea334141c387f4d32d53a3a98454ba3a18a17b`).
+The unchanged build profile adds automatic held/working option selection and
+Bybit option-interest synchronization. This exceeds the prior cap by 3,222 B.
+The updater rule gives ceil((2,909,334 + 10,240) / 1,024) * 1,024 = 2,920,448 B,
+leaving 11,114 B reserve. This separate cap commit changes no build profile.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2909334 | 2906112 | 2920448 |
