@@ -1067,7 +1067,7 @@ impl MexcFutures {
             if let Some(timer) = self.account.asset_refresh.take() {
                 cx.clear_timer(timer);
             }
-            cx.notice(Level::Error, code::AUTH_REJECTED, &error.message);
+            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
             let refused = error.kind == Some(ErrorKind::AuthInvalid);
             cx.startup_failed(error);
             // As Bybit: a refused trading key also stops the private socket's login loop.
