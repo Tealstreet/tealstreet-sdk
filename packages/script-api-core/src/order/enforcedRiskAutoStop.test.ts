@@ -395,6 +395,10 @@ describe('autoStopVenueSupport', () => {
     expect(binance.supported).toBe(false);
     expect(autoStopUnavailableMessage('Binance', binance)).toMatch(/^Auto stop loss isn't available on Binance yet: /);
     expect(autoStopVenueSupport('asterdex').supported).toBe(false);
-    expect(autoStopVenueSupport('nonsense')).toEqual({ supported: false, why: 'it is not a known venue' });
+    expect(autoStopVenueSupport('nonsense')).toEqual({
+      supported: false,
+      why: 'it is not a known venue',
+      reason: 'unknownVenue',
+    });
   });
 });
