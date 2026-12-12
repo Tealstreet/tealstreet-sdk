@@ -639,7 +639,7 @@ interface TradeModel {
 type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket' | 'pastMarket';
 
 /** A working entry the walk found beyond the last stop: `source` is its row or extra entry, which `excludeEntries` takes. */
-interface BeyondCause extends Pick<EnforcedRiskWorkingEntry, 'stop' | 'filled'> {
+interface BeyondCause extends Pick<EnforcedRiskWorkingEntry, 'stop' | 'filled' | 'bracketUnread'> {
   readonly source: Order | EnforcedRiskWorkingEntry;
   readonly named: EnforcedRiskUnknownBracketEntry;
 }
@@ -2729,7 +2729,7 @@ const openingBlockerAdvice = (
     model = modelTrade(book, side, book.policy, position, { attachedStop: candidate.attachedStop });
   }
   const blockers = (model.beyondCauses ?? []).filter(
-    (cause) => !cause.filled && cause.stop !== null && !validPrice(cause.stop),
+    (cause) => !cause.filled && (cause.bracketUnread === true || (cause.stop !== null && !validPrice(cause.stop))),
   );
   if (blockers.length === 0) return undefined;
   const admits = (projected: EnforcedRiskBook) => {
@@ -2758,12 +2758,14 @@ const openingBlockerAdvice = (
   });
   if (toCancel.length > 0) {
     const cancelled = withoutEntries(book, toCancel);
-    // Cancelling shared resting terms cannot retract a market send or undo a heard fill.
+    // A cancel cannot undo a heard or possible fill, or retract an in-flight market send.
     const projected = {
       ...cancelled,
+      orders: book.orders.filter((order) => cancelled.orders.includes(order) || book.worstFillOf?.(order)),
       extraEntries: book.extraEntries?.filter(
         (entry) =>
           cancelled.extraEntries?.includes(entry) ||
+          entry.worstFill ||
           entry.filled ||
           (entry.marketFilled && entry.trigger === undefined),
       ),
