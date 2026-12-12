@@ -67,6 +67,10 @@ import {
  * design (§4.6) is one test; numbers are the design's, at its stated precision.
  */
 
+const comparison: typeof import('./enforcedRisk') | undefined = process.env.ENFORCED_RISK_COMPARE_MODULE
+  ? await import(process.env.ENFORCED_RISK_COMPARE_MODULE)
+  : undefined;
+
 const LONG = PositionSide.Long;
 const SHORT = PositionSide.Short;
 
@@ -10086,6 +10090,52 @@ describe("Luke's review (TEAL-485)", () => {
       });
 
       describe("TEAL-491: the venue's listed worlds clear the whole-position over-read", () => {
+        it(`${side}: each of two brackets chooses its own scope before a farther stop edit is admitted`, () => {
+          const book: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.03,
+            stops: [['stop', 59_107, 0]],
+            entries: [
+              ['e2', 59_420.5, 0.014, 59_271.75],
+              ['e1', 59_245.5, 0.025, 58_515.75],
+            ],
+            record: 58_515.75,
+          };
+          const at = mirror(60_000);
+          const after = moved(book, 'stop', 57_955);
+          const truth = (price: number) =>
+            Math.max(
+              ...([false, 'all'] as const).map(
+                (dropOnFlat) =>
+                  walkVenue({
+                    isLong,
+                    fee: 0.0005,
+                    buffer: 0.0005,
+                    held: [{ size: book.held, price: book.center, id: 'held' }],
+                    stops: [{ price: at(price), size: 'whole', exit: at(price) * (isLong ? 0.9995 : 1.0005) }],
+                    entries: book.entries.map(([id, price, size, stop]) => ({
+                      id,
+                      price: at(price),
+                      size,
+                      bracket: at(stop as number),
+                    })),
+                    mode: 'wholeStops',
+                    mixed: true,
+                    partial: 0.001,
+                    cancellable: true,
+                    dropOnFlat,
+                  }).loss,
+              ),
+            );
+          expect(truth(57_955)).toBeLessThan(100);
+          expect(readEnforcedRiskBudget(bookOf(after), side)?.committedLoss).toBeGreaterThan(100);
+          const edit = { orderId: 'stop', fromPrice: at(59_107), toPrice: at(57_955), reduceOnly: true };
+          expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
+          expect(truth(55_000)).toBeGreaterThan(100);
+          expect(decideStopEdit(bookOf(book), side, { ...edit, toPrice: at(55_000) }, 'refuse').kind).toBe('refuse');
+        });
+
         it(`${side}: a stop moved farther past a bracketed buy passes where the venue stays within the max loss`, () => {
           // The simple-book property's farther over-refusals (5 and 12 per 40,000 runs before TEAL-491): long 0.06 @
           // 60,000 stopped at 59,869, a buy for 0.023 at 59,190.5 stopped at 58,931.75, max loss 100. Moving the stop
@@ -12368,6 +12418,8 @@ describe("Luke's review (TEAL-485)", () => {
       refused: 0,
       named: 0,
       fartherOverRefused: 0,
+      comparisonOverRefused: 0,
+      newlyAllowed: 0,
     };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
@@ -12463,17 +12515,23 @@ describe("Luke's review (TEAL-485)", () => {
         reduceOnly: true,
       };
       const decision = decideStopEdit(book(from, 'whole'), side, edit, 'refuse');
+      const original = comparison?.decideStopEdit(book(from, 'whole'), side, edit, 'refuse');
+      if (original?.kind === 'allow' && decision.kind !== 'allow') throw fail('new refusal against comparison');
+      if (original && original.kind !== 'allow' && decision.kind === 'allow') stats.newlyAllowed++;
+      const asked = venue(toPrice, toSize);
+      if (original && original.kind !== 'allow' && asked <= Math.max(MAX, before) + 1e-5 * (1 + entries.length)) {
+        stats.comparisonOverRefused++;
+      }
       if (decision.kind === 'allow') {
         stats.allowed++;
         // TEAL-491: what it admits keeps the venue within the larger of the max loss and its loss before
-        const admitted = venue(toPrice, toSize);
+        const admitted = asked;
         if (admitted > Math.max(MAX, before) + 1e-5 * (1 + entries.length)) {
           throw fail(`${JSON.stringify(edit)} admitted though the venue goes ${before} → ${admitted}`);
         }
         continue;
       }
       stats.refused++;
-      const asked = venue(toPrice, toSize);
       if (!(asked > Math.max(MAX, before) + 1e-5 * (1 + entries.length))) {
         // farther only: the whole-position walk's over-read, accepted and tracked in TEAL-491 (pinned there)
         if (kind !== 'farther') {
@@ -12493,6 +12551,7 @@ describe("Luke's review (TEAL-485)", () => {
       if (!passes) throw fail(`${JSON.stringify(edit)} refused naming nothing that passes: ${decision.message}`);
       stats.named++;
     }
+    if (process.env.R5_SIMPLE_RUNS) console.log({ seed: SEED, runs: RUNS, ...stats });
     expect(stats.books).toBeGreaterThan(RUNS / 5);
     expect(stats.refused).toBeGreaterThan(RUNS / 50);
     expect(stats.allowed).toBeGreaterThan(RUNS / 10);
@@ -12655,6 +12714,12 @@ describe("Luke's review (TEAL-485)", () => {
       ontoStop: 0,
       reducingJudged: 0,
       overRefused: 0,
+      comparisonOverRefused: 0,
+      comparisonOverRefusedSized: 0,
+      comparisonOverRefusedFlat: 0,
+      comparisonOverRefusedRider: 0,
+      comparisonOverRefusedReserved: 0,
+      newlyAllowed: 0,
       overRefusedSized: 0,
       overRefusedFlat: 0,
       overRefusedRider: 0,
@@ -13097,6 +13162,10 @@ describe("Luke's review (TEAL-485)", () => {
         const before = check();
         if (pastMarket()) stats.pastMarketEdits++;
         const decision = decideStopEdit(book(), side, edit, mode);
+        const original = comparison?.decideStopEdit(book(), side, edit, mode);
+        if (original?.kind === 'allow' && decision.kind !== 'allow') throw fail('new refusal against comparison');
+        if (original?.kind === 'snap' && decision.kind === 'refuse') throw fail('lost snap against comparison');
+        if (original && original.kind !== 'allow' && decision.kind === 'allow') stats.newlyAllowed++;
         if (teal491 && step === 0 && (decision.kind !== 'refuse' || decision.reason !== 'beyondLastStop')) {
           throw fail(`the round-3b counterexample ${JSON.stringify(edit)} was ${JSON.stringify(decision)}`);
         }
@@ -13108,9 +13177,13 @@ describe("Luke's review (TEAL-485)", () => {
           if (entries.length > 0 || reserved.length > 0 || rider > 0) stats.strictlyCloserBesideEntries++;
           const gap =
             decision.kind === 'refuse' &&
-            ['unknownSize', 'noPrice', 'invalidFeeOrBuffer', 'unknownBracket', 'pastMarket'].includes(decision.reason);
+            ['unknownSize', 'noPrice', 'invalidFeeOrBuffer', 'unknownBracket', 'pastMarket'].includes(
+              decision.reason,
+            );
           if ((unmodelled && decision.kind !== 'allow') || gap) {
-            throw fail(`a stop moved closer ${JSON.stringify(edit)} was ${decision.kind}: ${JSON.stringify(decision)}`);
+            throw fail(
+              `a stop moved closer ${JSON.stringify(edit)} was ${decision.kind}: ${JSON.stringify(decision)}`,
+            );
           }
         }
         if (closerAtMarket && crossesFill && pastMarket()) {
@@ -13125,7 +13198,12 @@ describe("Luke's review (TEAL-485)", () => {
         } else if (toSize === target.size) stats.farther++;
         // a stop-limit left with its limit on the wrong side is not priced: the edit carries no new limit
         const leftWrongSide = target.limit !== undefined && after(toPrice, target.limit);
-        if (lowers && decision.kind !== 'allow' && !leftWrongSide && entries.every((e) => e.bracket !== 'unread')) {
+        if (
+          lowers &&
+          (decision.kind !== 'allow' || (original && original.kind !== 'allow')) &&
+          !leftWrongSide &&
+          entries.every((e) => e.bracket !== 'unread')
+        ) {
           // the venue worlds with the edit as asked: risk-reducing where none strands anything new or closes more loss
           const [price, size] = [target.price, target.size];
           const lossesBefore = worlds(bracketed, false, true, true);
@@ -13158,11 +13236,20 @@ describe("Luke's review (TEAL-485)", () => {
           }
           // the whole-position walk's over-reads, refused rather than credited (round 3b): accepted, TEAL-491
           if (reducing) {
-            if (flatSide) stats.overRefusedFlat++;
-            else if (rider > 0) stats.overRefusedRider++;
-            else if (sizedOnly) stats.overRefusedSized++;
-            else if (reserved.length > 0) stats.overRefusedReserved++;
-            else stats.overRefused++;
+            if (original && original.kind !== 'allow') {
+              if (flatSide) stats.comparisonOverRefusedFlat++;
+              else if (rider > 0) stats.comparisonOverRefusedRider++;
+              else if (sizedOnly) stats.comparisonOverRefusedSized++;
+              else if (reserved.length > 0) stats.comparisonOverRefusedReserved++;
+              else stats.comparisonOverRefused++;
+            }
+            if (decision.kind !== 'allow') {
+              if (flatSide) stats.overRefusedFlat++;
+              else if (rider > 0) stats.overRefusedRider++;
+              else if (sizedOnly) stats.overRefusedSized++;
+              else if (reserved.length > 0) stats.overRefusedReserved++;
+              else stats.overRefused++;
+            }
           }
         }
         if (decision.kind === 'refuse') {
@@ -13284,6 +13371,7 @@ describe("Luke's review (TEAL-485)", () => {
         if (before.t === Infinity) stats.venueBeforeUnbounded++;
       }
     }
+    console.log({ seed: SEED, runs: RUNS, ...stats });
     const contains526 = SEED <= 2_133_840 && SEED + RUNS > 2_133_840;
     expect(stats.teal526).toBeLessThanOrEqual(contains526 ? 1 : 0);
     expect(stats.closer).toBeGreaterThan(RUNS);
@@ -13339,7 +13427,7 @@ describe("Luke's review (TEAL-485)", () => {
     // Every refusal has a classified listing/proof limit; no proposal refused here was allowed by master.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 8);
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
-  }, 900_000);
+  }, Math.max(900_000, Number(process.env.R4_EDIT_RUNS ?? 2_000) * 1_000));
 
   it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', () => {
     // Review A's book shapes (round 3): an open position with whole stops (on some runs a stop-limit, its limit on
@@ -13366,6 +13454,8 @@ describe("Luke's review (TEAL-485)", () => {
     const stats = {
       admitted: 0,
       capped: 0,
+      newlyAdmitted: 0,
+      largerAdmissions: 0,
       refusedBeyond: 0,
       refusedLoss: 0,
       ties: 0,
@@ -13574,6 +13664,16 @@ describe("Luke's review (TEAL-485)", () => {
         ...(attached === undefined ? {} : { attachedStop: attached }),
       };
       const decision = decide(book, candidate);
+      const original = comparison?.decideEnforcedRisk(book, candidate);
+      const admittedBy = (decision: ReturnType<typeof decide>) =>
+        decision.kind === 'refuse' ? 0 : decision.kind === 'cap' ? decision.availableSize : size;
+      if (original) {
+        const before = admittedBy(original);
+        const after = admittedBy(decision);
+        if (after < before - 1e-9) throw new Error(`run ${run}: smaller admission against comparison`);
+        if (before === 0 && after > 0) stats.newlyAdmitted++;
+        else if (after > before + 1e-9) stats.largerAdmissions++;
+      }
       if (flat) stats.flat++;
       if (restingFlat) stats.restingFlat++;
       const wrongSide = (s: Stop) => s.limit !== undefined && after(s.price, s.limit);
@@ -13677,6 +13777,7 @@ describe("Luke's review (TEAL-485)", () => {
         );
       }
     }
+    console.log({ seed: SEED, runs: RUNS, ...stats });
     expect(stats.admitted).toBeGreaterThan(RUNS / 10);
     expect(stats.capped).toBeGreaterThan(RUNS / 100);
     expect(stats.refusedBeyond).toBeGreaterThan(RUNS / 10);

@@ -4102,7 +4102,7 @@ type ExactDrop = 'none' | 'all';
 type ExactConfigs = readonly number[];
 /**
  * One venue world: the entries kept (`kept`, a mask over the book's entries), the order its fills at once execute in
- * (`order`), the bracket scope and what a flat trade drops. `loss`: its worst over every order at its ties and every
+ * (`order`), each bracket's scope and what a flat trade drops. `loss`: its worst over every order at its ties and every
  * fill size, Infinity where one leaves size open. `leaves`: each bounded order's loss in each fill configuration.
  * `partial`: some kept entry may fill in part. `stranded`: the most of each lot (`position`, or an entry's) any order
  * leaves open, and `closed` the most its stops realize in any order, both with every entry filled wholly.
@@ -4110,7 +4110,7 @@ type ExactConfigs = readonly number[];
 interface ExactWorld {
   readonly kept: number;
   readonly order: string;
-  readonly scope: ExactScope;
+  readonly scopes: ReadonlyMap<string, ExactScope>;
   readonly drop: ExactDrop;
   readonly loss: number;
   readonly leaves: readonly ExactConfigs[];
@@ -4152,9 +4152,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * every fill between one lot and the whole, each order's loss is affine in the fills and its worst is at a corner;
  * where one may branch either way (a sized stop flattens some fills and not others), the listing is undefined. A
  * resting entry that may fill in part at a stop's or bracket's own price, the rest after it, is not listed either, nor
- * a book with more than one bracketed entry: a venue may scope each bracket on its own (Bybit's `tpslMode` is per
- * order), and no venue's record says it cannot. Undefined too where the book is not such a book or its worlds are past the bounds above: the strict walk then
- * decides alone.
+ * a book whose independent bracket scopes exceed the work budget. Undefined too where the book is not such a book or
+ * its worlds are past the bounds above: the strict walk then decides alone.
  */
 const exactVenueWorlds = (
   book: EnforcedRiskBook,
@@ -4306,17 +4305,24 @@ const exactVenueWorlds = (
   if (ctx.balanceInQuote && ctx.market.isInverse && entries.some((entry) => entry.partial)) return undefined;
   const sizedIds = stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.id]));
   if (sizedIds.length > MAX_EXACT_SIZED_STOPS) return undefined;
-  // a venue may scope each bracket on its own (Bybit's tpslMode is per order), and no venue's record says it cannot:
-  // two brackets may mix scopes, which no world here lists
-  if (entries.filter((entry) => entry.bracket !== undefined).length > 1) return undefined;
   const bracketed = entries.some((entry) => entry.bracket !== undefined);
-  const scopes: ExactScope[] = ['perOrder'];
+  const scopeChoices: ExactScope[] = ['perOrder'];
   if (bracketed) {
     for (let set = 0; set < 1 << sizedIds.length; set++) {
-      scopes.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
+      scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
     }
   }
   const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
+  function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
+    const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
+    if (entry === undefined) {
+      yield new Map();
+      return;
+    }
+    for (const remaining of bracketScopes(rest)) {
+      for (const scope of scopeChoices) yield new Map([...remaining, [entry.id, scope]]);
+    }
+  }
   const maxLoss = [
     reference,
     ...stops.map((stop) => stop.exit),
@@ -4330,7 +4336,7 @@ const exactVenueWorlds = (
     kept: number,
     order: readonly ExactEntry[],
     filled: readonly ExactEntry[],
-    scope: ExactScope,
+    scopes: ReadonlyMap<string, ExactScope>,
     drop: ExactDrop,
   ): ExactWorld => {
     const parts = filled.filter((entry) => entry.partial);
@@ -4349,6 +4355,7 @@ const exactVenueWorlds = (
     /** A filled entry's bracket joins the stops: its own size, or the whole trade in place of the stops it replaces. */
     const bracketOn = (live: readonly WalkStop[], entry: ExactEntry): readonly WalkStop[] => {
       if (entry.bracket === undefined) return live;
+      const scope = scopes.get(entry.id)!;
       const own = { id: `bracket:${entry.id}`, price: entry.bracket, exit: marketExit(entry.bracket), bracket: true };
       return scope === 'perOrder'
         ? [...live, { ...own, size: sizesOf(entry) }]
@@ -4454,7 +4461,7 @@ const exactVenueWorlds = (
     return {
       kept,
       order: order.map((entry) => entry.id).join(),
-      scope,
+      scopes,
       drop,
       loss: worst,
       leaves: [...leaves.values()],
@@ -4468,8 +4475,8 @@ const exactVenueWorlds = (
     for (let kept = 0; kept < 1 << optional; kept++) {
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
-        for (const scope of scopes) {
-          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scope, drop));
+        for (const scopes of bracketScopes(filled)) {
+          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
     }
@@ -4539,15 +4546,16 @@ const exactlyAdmits = (
     size === 'larger'
       ? !(side === PositionSide.Long ? edit.toPrice < edit.fromPrice : edit.toPrice > edit.fromPrice)
       : size === 'same' && (side === PositionSide.Long ? edit.toPrice > edit.fromPrice : edit.toPrice < edit.fromPrice);
-  const keyOf = ({ kept, order, scope, drop }: ExactWorld) =>
-    `${kept}|${order}|${
-      scope === 'perOrder'
-        ? scope
-        : [...scope]
-            .filter((id) => was.sized.has(id) && now.sized.has(id))
-            .sort()
-            .join()
-    }|${drop}`;
+  const keyOf = ({ kept, order, scopes, drop }: ExactWorld) =>
+    JSON.stringify([
+      kept,
+      order,
+      [...scopes].map(([entry, scope]) => [
+        entry,
+        scope === 'perOrder' ? scope : [...scope].filter((id) => was.sized.has(id) && now.sized.has(id)).sort(),
+      ]),
+      drop,
+    ]);
   const before = new Map<string, ExactWorld[]>();
   for (const world of was.worlds) before.set(keyOf(world), [...(before.get(keyOf(world)) ?? []), world]);
   const maxLoss = Math.min(was.maxLoss, now.maxLoss);
