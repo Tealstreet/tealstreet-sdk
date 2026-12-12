@@ -123,10 +123,10 @@ export interface EnforcedRiskCandidate {
    * order) prices at the farther of the position's farthest stop and every bracket, and no worse than per order.
    * As defence in depth, the host still passes it ONLY when the venue places that stop atomically with the entry
    * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
-   * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
-   * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
-   * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
-   * entry's own stop still matters.
+   * after the fill, or atomicity or scope is not known (Phemex or an engine predating Bybit's explicit Partial
+   * mode; TEAL-478), the host passes none, and a flat order with no planned stop
+   * then refuses `noStop`. Pricing considers both scopes; a plan or another entry's bracket never proves that
+   * an unread resting entry has its own stop (TEAL-540).
    */
   readonly attachedStop?: number;
 }
@@ -153,6 +153,7 @@ export interface EnforcedRiskBook {
   readonly referencePrice: number | undefined;
   /** `nativeLotStep`; undefined when the venue's units are unknown. */
   readonly lotStep: number | undefined;
+  /** Stops to attach to new openings while flat; they do not install protection on existing entries. */
   readonly plannedStops?: { readonly long?: number; readonly short?: number };
   /**
    * Per side, the farthest bracket the side has held: every planned stop and every bracket an opening send
@@ -1122,8 +1123,8 @@ const walkTrade = (
       ownBracket !== undefined ||
       restingEntries.some((leg) => leg.stop === null || validPrice(leg.stop)))
   ) {
-    // Flat, each entry was sent with its own attached stop or, without one, the planned stop of its moment, and
-    // moving the planned stop moves none of them. A venue may apply an attached stop to the whole position, so
+    // Flat, known brackets stay attached to their entries; a plan does not prove an unread entry was sent with one.
+    // Moving the planned stop moves none of them. A venue may apply an attached stop to the whole position, so
     // the bracket of whichever entry fills last can govern every lot: each entry, the candidate's legs included,
     // prices at the farthest bracket among the side's entries and today's planned stop, and while any entry's
     // bracket is unknown no nearer than the host's record. With no planned stop an order riding none has no stop.
@@ -1171,8 +1172,12 @@ const walkTrade = (
     };
     for (const leg of restingEntries) {
       let stranded = false;
-      // an amend may have removed its stop: nothing is sure to close what it opens
-      if (leg.stop === null) {
+      // A plan or price record never proves an unread resting entry has a stop (TEAL-540): the opening
+      // may close with its per-order stop first. Known amend alternatives may still be unapplied.
+      // Heard fills retain the documented Clear override; they are not future resting fills.
+      if (leg.stop === null || (!leg.filled && !validPrice(leg.stop))) {
+        const placed = counts(leg) ? placeEntry(leg) : undefined;
+        if (placed && 'unknown' in placed) unknown ??= placed.unknown;
         stranded = counts(leg);
         if (stranded) beyondEntries++;
       } else if (validPrice(leg.stop)) stranded = priceAt(leg, false, fartherOf(side, leg.stop, plannedStop) as number);
@@ -1213,7 +1218,7 @@ const walkTrade = (
       candidateBeyondLastStop: candidateBeyond,
       overrideStopPriced,
       ...unknownOutput(),
-      ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
+      ...(beyondCauses.length > 0 ? { beyondCauses, beyondUnknownEntries: beyondCauses.map((leg) => leg.named) } : {}),
       ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
       beyondByView: { flat: beyondCauses },
       ...(mixedBrackets ? { mixedBrackets } : {}),

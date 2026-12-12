@@ -263,7 +263,7 @@ describe('the gate: allow, fits, cap, refuse', () => {
   it('counts working entries, a scaled ladder as one order, and taker fallback when the venue has no fee', () => {
     const withEntry = enforcedRiskBook({
       plannedStops: { long: 59_000 },
-      orders: [limitEntry(LONG, 59_800, 0.05)],
+      orders: [limitEntry(LONG, 59_800, 0.05, { stopLoss: 59_000 })],
     });
     const capped = decide(withEntry, marketBuy(60_000, 1));
     expect(capped.kind === 'cap' && capped.availableSize).toBeLessThan(0.089);
@@ -1849,7 +1849,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
   });
 
   it('a second send reads the first one admitted, before anything shows', () => {
-    const state = reserveAll(send('c1', 0.04));
+    const state = reserveAll(send('c1', 0.04, { bracketStop: 59_000 }));
     const book = withReservations(workedExamples.linearFirstEntry(), state, ACCOUNT, SYMBOL);
     expect(decide(book, marketBuy(60_000, 1))).toMatchObject({ kind: 'cap', availableSize: 0.049 });
     expect(() => reserveSend(state, send('c1', 0.01))).toThrow('already reserved');
@@ -2788,6 +2788,11 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         ),
       };
       for (const [name, book] of Object.entries(books)) {
+        if (name === 'a row without one, after a reload') {
+          expect(readEnforcedRiskBudget(book, LONG)?.committedLoss).toBe(Infinity);
+          expect(decide(book, limitBuy(59_950, 1))).toMatchObject({ reason: 'beyondLastStop' });
+          continue;
+        }
         expect(readEnforcedRiskBudget(book, LONG)?.committedLoss, name).toBeCloseTo(used, 4);
         const second = decide(book, limitBuy(59_950, 1));
         const admitted = second.kind === 'cap' ? second.availableSize : second.kind === 'fits' ? 1 : 0;
@@ -3542,7 +3547,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
               { fromStop, toStop: bracket },
             );
             if (bracket !== null && fromStop !== undefined && bracket >= fromStop) {
-              expect(decision.kind).toBe('allow');
+              // A hidden older layer may still have no bracket despite the host's last known amend.
+              if (decision.kind !== 'allow') expect(decision.reason).toBe('beyondLastStop');
             }
             if (decision.kind !== 'allow') {
               state = releaseNotSent(state, amendId);
@@ -3675,10 +3681,11 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       const second = decide(after(58_000), limitBuy(59_600, 1));
       const admitted = second.kind === 'cap' ? second.availableSize : second.kind === 'fits' ? 1 : 0;
       expect(used + lossAtBracket(59_600, admitted, 59_000)).toBeLessThanOrEqual(100 + 1e-9);
-      // a record of planned stops alone (the round-10 contract) counted 40.64 and admitted 0.086: 158.81 of 100
-      expect(readEnforcedRiskBudget(after(59_000), LONG)?.committedLoss).toBeCloseTo(40.64, 2);
-      expect(decide(after(59_000), limitBuy(59_600, 1))).toMatchObject({ kind: 'cap', availableSize: 0.086 });
-      expect(used + lossAtBracket(59_600, 0.086, 59_000)).toBeCloseTo(158.81, 2);
+      // Neither price record proves this unread row still has its own stop (TEAL-540).
+      for (const record of [58_000, 59_000]) {
+        expect(readEnforcedRiskBudget(after(record), LONG)?.committedLoss).toBe(Infinity);
+        expect(decide(after(record), limitBuy(59_600, 1))).toMatchObject({ reason: 'beyondLastStop' });
+      }
     });
 
     it("review A B2: without the host's record an entry of unknown bracket refuses every opening", () => {
@@ -3726,7 +3733,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         )?.committedLoss,
       ).toBeCloseTo(used, 4);
       expect(readEnforcedRiskBudget(carried, LONG)).toBeNull();
-      expect(readEnforcedRiskBudget(reloaded(book({ long: 58_000 })), LONG)?.committedLoss).toBeCloseTo(used, 4);
+      expect(readEnforcedRiskBudget(reloaded(book({ long: 58_000 })), LONG)?.committedLoss).toBe(Infinity);
     });
 
     it("review B B1: a row at an amend's terms, optimistic or not, never covers the old terms while it is pending", () => {
@@ -5435,13 +5442,13 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(next?.committedLoss).toBeCloseTo(shortLoss(60_000 * (1 - BUFFER), size, 61_400), 4);
     });
 
-    it('review B N3: a farther admitted bracket folded into the record leaves an unknown row where admission priced it', () => {
-      const unknownRow = limitEntry(LONG, 59_900, 0.02, { id: 'x' });
+    it('review B N3: a farther admitted bracket leaves a known row where admission priced it', () => {
+      const knownRow = limitEntry(LONG, 59_900, 0.02, { id: 'x', stopLoss: 59_200 });
       const book = (farthest: number) =>
         enforcedRiskBook({
           plannedStops: { long: 59_500 },
           farthestBrackets: { long: farthest },
-          orders: [unknownRow],
+          orders: [knownRow],
         });
       const outcome = enforceOpeningRisk(book(59_200), limitBuy(59_950, 1, { attachedStop: 58_800 }), 'cap');
       if (!outcome.send) throw new Error('expected a send');
@@ -5450,7 +5457,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         NO_RESERVATIONS,
         send('c1', size, { price: 59_950, marketFilled: false, bracketStop: 58_800 }),
       );
-      // the host folds 58,800 into its record: the unknown row now reads there, as admission already priced it
+      // the new entry carries 58,800: the known row prices there too, as admission already priced it
       const next = readEnforcedRiskBudget(withReservations(book(58_800), state, ACCOUNT, SYMBOL), LONG);
       expect(next?.overBy).toBe(0);
       expect(next?.committedLoss).toBeCloseTo(longLoss(59_900, 0.02, 58_800) + longLoss(59_950, size, 58_800), 4);
@@ -5476,11 +5483,13 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       });
       // riding no stop it still has none
       expect(decide(recorded, limitBuy(59_900, 1))).toMatchObject({ reason: 'noStop' });
-      // with a planned stop it was sent with one: both price no nearer than the record
+      // A current plan does not prove the existing row was sent with a bracket (TEAL-540).
       const planned = { ...recorded, plannedStops: { long: 59_000 } };
-      const size = admitted(decide(planned, limitBuy(59_900, 1, { attachedStop: 59_000 })), 1);
-      expect(size).toBeGreaterThan(0);
-      expect(longLoss(59_800, 0.01, 58_000) + longLoss(59_900, size, 58_000)).toBeLessThanOrEqual(100);
+      expect(decide(planned, limitBuy(59_900, 1, { attachedStop: 59_000 }))).toMatchObject({
+        kind: 'refuse',
+        reason: 'beyondLastStop',
+        unknownBracketEntries: [named],
+      });
     });
 
     it('review B N1: unaccepted amends over market-at-once older terms refuse neither side', () => {
@@ -5544,7 +5553,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         });
       }
       expect(loss(59_800, releaseNotSent(removed, 'a3'))).toBeCloseTo(atBracket(59_500), 5);
-      // reserved from a row that showed no stop, its bracket is unknown: an amend's new one leaves it at the record
+      // Reserved from a row with no readable stop: a pending alternative does not prove the old terms had one.
       const planned = enforcedRiskBook({
         orders: [row()],
         plannedStops: { long: 59_800 },
@@ -5555,9 +5564,9 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         amendOf('a4', 59_900, 0.05, { bracketStop: 59_800 }),
       );
       for (const at of [unknown, acknowledgeSend(unknown, 'a4', { readAfter: 2, accepted: true })]) {
-        // its row shows the amend's price, so it covers both layers
+        // The row's new price does not establish protection on the older layer.
         const budget = readEnforcedRiskBudget(withReservations(planned, at, ACCOUNT, SYMBOL), LONG);
-        expect(budget?.committedLoss).toBeCloseTo(longLoss(59_900, 0.05, 59_000), 5);
+        expect(budget?.committedLoss).toBe(Infinity);
       }
     });
 
@@ -6074,23 +6083,27 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           const before = withReservations(book([row]), state, ACCOUNT, SYMBOL);
           const after = withReservations(book([row]), amended, ACCOUNT, SYMBOL);
           // the host has not folded 61,808 into its record yet: the gate read 37.64 at the record and allowed it
-          expect(readEnforcedRiskBudget(after, SHORT)?.committedLoss).toBeCloseTo(truth, 4);
+          if (shows) expect(readEnforcedRiskBudget(after, SHORT)?.committedLoss).toBeCloseTo(truth, 4);
+          else expect(readEnforcedRiskBudget(after, SHORT)?.committedLoss).toBe(Infinity);
           const decision = decideEntryStopAmend(before, after, SHORT, {
             ...(shows ? { fromStop: 61_365 } : {}),
             toStop: 61_808,
           });
           expect(decision).toMatchObject({
             kind: 'refuse',
-            reason: 'exceedsMaxLoss',
+            reason: shows ? 'exceedsMaxLoss' : 'overRisked',
             message: shows
               ? "Entry's stop loss not moved farther. That price risks more than the max loss. Moving it closer still works."
-              : "Entry's stop loss not added. That price risks more than the max loss.",
+              : "Entry's stop loss not added. The trade already risks more than the max loss.",
           });
           // answered, the amend's bracket still counts until the reservation leaves
           const answered = acknowledgeSend(amended, 'a1', { readAfter: 1, accepted: true });
-          expect(
-            readEnforcedRiskBudget(withReservations(book([row]), answered, ACCOUNT, SYMBOL), SHORT)?.committedLoss,
-          ).toBeCloseTo(truth, 4);
+          const counted = readEnforcedRiskBudget(
+            withReservations(book([row]), answered, ACCOUNT, SYMBOL),
+            SHORT,
+          )?.committedLoss;
+          if (shows) expect(counted).toBeCloseTo(truth, 4);
+          else expect(counted).toBe(Infinity);
         }
       });
 
@@ -7431,8 +7444,10 @@ describe('order shapes the walk must read correctly', () => {
       price: 60_000,
       nativeSize,
       marketFilled: true,
+      stop: 61_000,
     });
-    const restingSell = (nativeSize: number) => limitEntry(SHORT, 60_000, nativeSize, { type: OrderType.Market });
+    const restingSell = (nativeSize: number) =>
+      limitEntry(SHORT, 60_000, nativeSize, { type: OrderType.Market, stopLoss: 61_000 });
 
     it('lead (a): a resting sell smaller than the long counts fully as a short opening', () => {
       // the long can close first (its own stop, a reduce-only close) and leave the sell opening ungated
@@ -7713,7 +7728,11 @@ describe('fail-closed inputs', () => {
   });
 
   it('prices a working market row with no price at the market, and refuses a resting row with none', () => {
-    const marketRow = limitEntry(LONG, 0, 0.05, { type: OrderType.Market, status: OrderStatus.Creating });
+    const marketRow = limitEntry(LONG, 0, 0.05, {
+      type: OrderType.Market,
+      status: OrderStatus.Creating,
+      stopLoss: 59_000,
+    });
     const book = enforcedRiskBook({ plannedStops: { long: 59_000 }, orders: [marketRow] });
     const decision = decide(book, marketBuy(60_000, 50));
     expect(decision.kind).toBe('cap');
@@ -9393,9 +9412,9 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'beyondLastStop',
           unknownBracketEntries: [unread],
         });
-        // with a planned stop, the unread entry was sent with one: priced at the record, it fits
+        // A plan does not establish protection on an existing unread entry (TEAL-540).
         const planned = { ...book, plannedStops: record(side, at(85)) };
-        expect(decide(planned, candidate)).toMatchObject({ kind: 'fits' });
+        expect(decide(planned, candidate)).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
       });
 
       it(`${side}: r4869130308: an entry whose stop an amend may have removed is walked as having none`, () => {
@@ -9541,10 +9560,10 @@ describe("Luke's review (TEAL-485)", () => {
         // the same order resting refuses as well (r4869130293)
         const resting = { ...limitBuy(at(97), 1, { attachedStop: at(85) }), side: entrySide };
         expect(decide(book, resting)).toMatchObject(refused);
-        // with a planned stop, the unread entry was sent with one: both fit
+        // A plan does not establish protection on an existing unread entry (TEAL-540).
         const planned = { ...book, plannedStops: record(side, at(85)) };
-        expect(decide(planned, add(1, { attachedStop: at(85) }))).toMatchObject({ kind: 'fits' });
-        expect(decide(planned, resting)).toMatchObject({ kind: 'fits' });
+        expect(decide(planned, add(1, { attachedStop: at(85) }))).toMatchObject(refused);
+        expect(decide(planned, resting)).toMatchObject(refused);
       });
 
       describe(`${side}: a stop, an entry and another stop at one trigger may go in that order`, () => {

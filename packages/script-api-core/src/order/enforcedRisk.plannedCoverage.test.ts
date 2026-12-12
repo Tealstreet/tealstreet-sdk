@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+
+import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import {
+  enforcedRiskBook,
+  LINEAR_BTCUSDT,
+  limitEntry,
+  marketBuy,
+  marketSell,
+  stopOrder,
+} from './enforcedRisk.fixtures';
+
+for (const side of [PositionSide.Long, PositionSide.Short]) {
+  const long = side === PositionSide.Long;
+  const key = long ? 'long' : 'short';
+  const at = (price: number) => (long ? price : 200 - price);
+  const entry = limitEntry(side, at(95), 1, { id: 'unread' });
+  const candidate = long ? marketBuy(100, 1) : marketSell(100, 1);
+  const book = enforcedRiskBook({
+    market: { ...LINEAR_BTCUSDT, takerFee: 0 },
+    bufferBps: 0,
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 50 },
+    plannedStops: { [key]: at(90) },
+    farthestBrackets: { [key]: at(80) },
+    orders: [entry],
+  });
+
+  describe(`${side}: planned entry protection (TEAL-540)`, () => {
+    it('does not infer an existing entry bracket from a plan or its price record', () => {
+      expect(readEnforcedRiskBudget(book, side)).toMatchObject({
+        committedLoss: Infinity,
+        entriesBeyondLastStop: 1,
+      });
+      for (const opening of [candidate, { ...candidate, attachedStop: at(80) }]) {
+        expect(enforceOpeningRisk(book, opening, 'cap')).toMatchObject({
+          send: false,
+          decision: {
+            kind: 'refuse',
+            reason: 'beyondLastStop',
+            unknownBracketEntries: [
+              { orderId: 'unread', side: long ? OrderSide.Buy : OrderSide.Sell, price: at(95), nativeSize: 1 },
+            ],
+          },
+        });
+      }
+    });
+
+    it('admits the same book when the existing entry reports its own bracket', () => {
+      const known = { ...book, orders: [{ ...entry, stopLoss: at(80) }] };
+      expect(readEnforcedRiskBudget(known, side)).toMatchObject({ committedLoss: 15 });
+      expect(enforceOpeningRisk(known, candidate, 'cap')).toMatchObject({
+        send: true,
+        nativeSize: 1,
+        decision: { kind: 'fits', committedLoss: 35, maxLoss: 50 },
+        sends: [{ bracketStop: at(90) }],
+      });
+    });
+
+    it('uses a reservation bracket but does not infer one from amend alternatives', () => {
+      const reserved = { ...book, bracketStopOf: () => at(80) };
+      expect(enforceOpeningRisk(reserved, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+      for (const stop of [undefined, null]) {
+        const pending = { ...book, bracketStopOf: () => stop, knownStopsOf: () => [at(80)] };
+        expect(enforceOpeningRisk(pending, candidate, 'cap')).toMatchObject({
+          send: false,
+          decision: { reason: 'beyondLastStop' },
+        });
+      }
+    });
+
+    it('admits an unread entry covered by a surviving venue stop', () => {
+      const covered = { ...book, orders: [entry, stopOrder(side, at(80))] };
+      expect(enforceOpeningRisk(covered, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+    });
+
+    it('keeps a zero remainder and a reduce-only close out of opening risk', () => {
+      const empty = { ...book, orders: [{ ...entry, amount: 0, remaining: 0 }] };
+      expect(enforceOpeningRisk(empty, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+      expect(enforceOpeningRisk(book, { ...candidate, reduceOnly: true }, 'cap')).toMatchObject({ send: true });
+    });
+  });
+}

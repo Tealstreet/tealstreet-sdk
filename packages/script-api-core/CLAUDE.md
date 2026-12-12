@@ -380,14 +380,14 @@ entries } }` names every entry the trader can cancel (working rows and
   the entry carrying the stop may be cancelled first. Wherever the walk covers
   every entry, `modelTrade` walks again with only the resting entries that
   carry no known stop (a resting candidate with a bracket dropped too, an
-  at-once one kept, except flat with no venue or planned stop: its own stop
+  at-once one kept, except flat with no venue stop: its own stop
   then closes only its own lot, so it goes too; review A B1, round 4: a market
   buy for 1 stopped at 85 beside a buy at 95 whose bracket cannot be read
   fitted at 25); any entry that walk finds beyond the last stop is beyond,
   named in `beyondUnknownEntries` (openings) or `unknownBracketEntries` (stop
   edits) to cancel, and the committed loss is unbounded. So is every entry it
   holds where that walk is unbounded with nothing beyond: flat with no venue
-  or planned stop, an unread entry may carry no stop (CodeRabbit r4869130293:
+  stop, an unread entry may carry no stop (CodeRabbit r4869130293:
   a buy at 95 stopped at 85 beside a buy at 93 whose bracket cannot be read
   admitted a stopped buy at 97). An entry whose stop an amend may have
   removed (`stop: null`) carries no stop of its own here, whatever
@@ -430,6 +430,13 @@ entries } }` names every entry the trader can cancel (working rows and
   priced only at the record). The gate prices the
   candidate exactly as its reservation reads on the next book, so an admitted
   order never reads over-risked with nothing else changed (review B N2, N3).
+  A planned stop applies only to new sends (TEAL-540). With no venue stop,
+  an existing entry without a known bracket is unbounded even with a plan and
+  a readable farthest-bracket record: that record bounds a bracket's price,
+  never proves one exists. Refuse `beyondLastStop` and name the entry. Known
+  row or reservation brackets and surviving venue-stop coverage still count.
+  Known amend alternatives alone do not prove attachment. Heard fills retain
+  the explicit Clear override described below; they are not future resting fills.
   Moving the planned stop moves no bracket: tightening frees nothing an
   entry's bracket still uses, and loosening counts at once (over-risked, never
   snapped). An entry still refuses as `beyondLastStop` when it fills only
@@ -1207,7 +1214,9 @@ account, symbol, { at, hedged })` reserves each working opening row no
   `decideEntryStopAmend` (round 13); a part whose outcome names
   `bracketStop: null` is sent with no stop and reserved with null, never
   with a stop the host chose (round 14). Since round 15 no premise asks a row
-  to report its attached stop: an unread stop prices at the record.
+  to report its attached stop: an unread stop prices at the record beside
+  venue protection. Flat without venue protection, an unread resting entry
+  refuses unless its own bracket is known (TEAL-540).
   Absorption
   waits while overlapping sends' possible unheard fills could explain the
   move, and the send then double-counts until rule 4 or 5 releases it. A
