@@ -9,6 +9,7 @@ import {
   limitEntry,
   marketBuy,
   marketSell,
+  openPosition,
   stopOrder,
 } from './enforcedRisk.fixtures';
 
@@ -127,6 +128,101 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         if (refused.send) throw new Error('expected refusal');
         expect('unknownBracketEntries' in refused.decision).toBe(false);
       }
+    });
+
+    it('keeps exact cancellation and readable-stop advice for repairs that admit the opening', () => {
+      const named = `${candidate.side} 1 at ${at(95)}`;
+      const why = 'so an entry may fill after the trade has closed, with no stop to close it.';
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(book, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Cancel it.`,
+        });
+        const replacement = {
+          ...book,
+          entryStopReplacementOf: () => ({ scope: 'order' as const, replacesPrevious: true }),
+        };
+        expect(enforceOpeningRisk(replacement, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Add a stop loss at ${at(94.9)}, or cancel it.`,
+        });
+        expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, mode)).toMatchObject({ send: true });
+        expect(
+          enforceOpeningRisk({ ...book, orders: [{ ...entry, stopLoss: at(94.9) }] }, candidate, mode),
+        ).toMatchObject({ send: true });
+      }
+    });
+
+    it('keeps cancellation advice when removing the entry makes the request a pure close', () => {
+      const held = { ...book, positions: [openPosition(long ? PositionSide.Short : PositionSide.Long, 1, 100)] };
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent: orders already working close the position first, so this order would open. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it. A reduce-only close goes through.`,
+        });
+        expect(enforceOpeningRisk({ ...held, orders: [] }, candidate, mode)).toMatchObject({
+          send: true,
+          nativeSize: 1,
+          decision: { kind: 'allow', why: 'reducing' },
+        });
+      }
+    });
+
+    it('names blockers without promising cancellation when the candidate still refuses', () => {
+      const opening = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
+      const message = `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`;
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(book, opening, mode)).toMatchObject({ send: false, message });
+        expect(enforceOpeningRisk({ ...book, orders: [] }, opening, mode)).toMatchObject({ send: false });
+      }
+    });
+
+    it('names every unread blocker beside a separate known-stop cause', () => {
+      const second = limitEntry(side, at(94), 0.5, { id: 'second' });
+      const known = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      expect(enforceOpeningRisk({ ...book, orders: [entry, second, known] }, candidate, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 0.5 at ${at(94)}.`,
+      });
+      expect(enforceOpeningRisk({ ...book, orders: [known] }, candidate, 'cap')).toMatchObject({ send: false });
+    });
+
+    it('names market sends and cancelling entries without offering to cancel them', () => {
+      const inFlight = { id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true };
+      expect(enforceOpeningRisk({ ...book, extraEntries: [inFlight] }, candidate, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 1 at 100.`,
+      });
+      for (const order of [
+        { ...entry, status: OrderStatus.Canceling },
+        { ...entry, type: OrderType.Market, status: OrderStatus.Creating },
+      ]) {
+        expect(enforceOpeningRisk({ ...book, orders: [order] }, candidate, 'cap')).toMatchObject({
+          send: false,
+          message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+        });
+      }
+    });
+
+    it('does not promise cancellation when the requested size still refuses in refuse mode', () => {
+      const held = { ...book, plannedStops: undefined };
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 100, marketFilled: true }],
+        attachedStop: at(60),
+      };
+      expect(enforceOpeningRisk(held, opening, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+      });
+      expect(enforceOpeningRisk({ ...held, orders: [] }, opening, 'refuse')).toMatchObject({
+        send: false,
+        decision: { kind: 'cap' },
+      });
+      expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+      });
     });
 
     it('admits an unread entry covered by a surviving venue stop', () => {

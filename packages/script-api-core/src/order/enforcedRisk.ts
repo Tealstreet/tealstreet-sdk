@@ -639,7 +639,7 @@ interface TradeModel {
 type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket' | 'pastMarket';
 
 /** A working entry the walk found beyond the last stop: `source` is its row or extra entry, which `excludeEntries` takes. */
-interface BeyondCause {
+interface BeyondCause extends Pick<EnforcedRiskWorkingEntry, 'stop' | 'filled'> {
   readonly source: Order | EnforcedRiskWorkingEntry;
   readonly named: EnforcedRiskUnknownBracketEntry;
 }
@@ -2615,13 +2615,16 @@ const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
   closingDenied: ClosingDenied | undefined,
   restingAdvice?: string,
+  blockerAdvice?: string,
 ) => {
   const why =
     decision.kind === 'cap'
       ? `Only ${decision.availableSize} fits within the max loss.`
-      : decision.reason === 'restingNeedsStop' && restingAdvice
-        ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
-        : refusalText(decision.reason, decision.unknownBracketEntries);
+      : decision.reason === 'beyondLastStop' && blockerAdvice
+        ? blockerAdvice
+        : decision.reason === 'restingNeedsStop' && restingAdvice
+          ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
+          : refusalText(decision.reason, decision.unknownBracketEntries);
   // refuse mode sends no part of a flip; the close on its own is never refused (R3)
   if (decision.reducingSize > 0) {
     return `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`;
@@ -2706,6 +2709,62 @@ const sendsOf = (
   ];
 };
 
+/** Identify flat-book blockers independently of the verified cancellation list; advice never changes admission. */
+const openingBlockerAdvice = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  mode: EnforcedRiskGateMode,
+): string | undefined => {
+  if (book.policy.kind !== 'enforced') return undefined;
+  const side = sideOfOrder(candidate.side);
+  const position = sidePosition(book, side);
+  if (position === null || position.nativeSize > 0) return undefined;
+  let model = modelTrade(book, side, book.policy, position);
+  if (
+    model.stopState === 'none' &&
+    validPrice(candidate.attachedStop) &&
+    !model.unknown &&
+    !Number.isFinite(model.committedLoss)
+  ) {
+    model = modelTrade(book, side, book.policy, position, { attachedStop: candidate.attachedStop });
+  }
+  const blockers = (model.beyondCauses ?? []).filter(
+    (cause) => !cause.filled && cause.stop !== null && !validPrice(cause.stop),
+  );
+  if (blockers.length === 0) return undefined;
+  const admits = (projected: EnforcedRiskBook) => {
+    const decision = decideWithBracket(projected, candidate).decision;
+    return (
+      decision.kind === 'allow' ||
+      decision.kind === 'fits' ||
+      (mode === 'cap' && decision.kind === 'cap' && decision.availableSize > 0)
+    );
+  };
+  const cancellable = cancellableEntries(book, side);
+  const toCancel = blockers.filter(
+    (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
+  );
+  const named = toCancel.map((cause) => cause.named);
+  const stops = book.entryStopReplacementOf ? entryStopAdvice(book, side, named, candidate) : named;
+  const repairs: readonly EnforcedRiskUnknownBracketEntry[] = stops.map((entry) => {
+    if (!validPrice(entry.addStopAt)) return entry;
+    const projected = projectEntryStopReplacement(book, book, side, {
+      orderId: entry.orderId,
+      toStop: entry.addStopAt as number,
+    });
+    if (projected && admits(projected)) return entry;
+    const { addStopAt: _stop, ...unrepaired } = entry;
+    return unrepaired;
+  });
+  if (toCancel.length > 0 && admits(withoutEntries(book, toCancel))) return beyondUnknownMessage(repairs);
+  const repair = repairs.find((entry) => validPrice(entry.addStopAt));
+  if (repair) {
+    return `The entry ${describeEntry(repair)} has no stop loss this app can read. Add a stop loss at ${repair.addStopAt} to it.`;
+  }
+  const entries = listed(blockers.map((cause) => describeEntry(cause.named)));
+  return `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`;
+};
+
 /**
  * What a primitive sends (§5.3). Every opening entry point gates in `cap` (Sam, 2026-12-11, superseding the
  * per-source routing of TEAL-462/TEAL-471): a UI click, hotkey, module, custom or hotkey script, the Agent
@@ -2743,6 +2802,9 @@ export const enforceOpeningRisk = (
       closingDeniedOf(book, candidate, decision.reducingSize),
       decision.kind === 'refuse' && decision.reason === 'restingNeedsStop'
         ? restingNeedsStopAdvice(book, candidate)
+        : undefined,
+      decision.kind === 'refuse' && decision.reason === 'beyondLastStop'
+        ? openingBlockerAdvice(book, candidate, mode)
         : undefined,
     ),
   });

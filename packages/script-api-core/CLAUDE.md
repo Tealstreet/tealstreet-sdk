@@ -433,9 +433,11 @@ entries } }` names every entry the trader can cancel (working rows and
   A planned stop applies only to new sends (TEAL-540). With no venue stop,
   an existing entry without a known bracket is unbounded even with a plan and
   a readable farthest-bracket record: that record bounds a bracket's price,
-  never proves one exists. Refuse `beyondLastStop`; name unread entries only
-  when that set is cancellable and clears the requested opening's refusal, with
-  a plan or only the candidate's own attached stop. Known
+  never proves one exists. Refuse `beyondLastStop`; cancellation advice names unread entries
+  only when that set is cancellable and clears the requested opening's refusal, with
+  a plan or only the candidate's own attached stop. Other flat-book refusals name the
+  unread blockers without promising a repair. Any cancellation or confirmed stop replacement
+  offered in the message is probed against the requested opening in its gate mode. Known
   row or reservation brackets and surviving venue-stop coverage still count.
   Known amend alternatives alone do not prove attachment. Heard fills retain
   the explicit Clear override described below; they are not future resting fills.
@@ -849,8 +851,9 @@ entries } }` names every entry the trader can cancel (working rows and
   refusal whose cause is unread stops alone (round 16, lead item 6): the
   entries whose unread stop may close the trade before another fills, or
   that may fill after, named so cancelling them clears it ("cancel it";
-  `beyondUnknownMessage`). With any other cause it carries none and keeps
-  the generic text. `restingNeedsStop` offers only an alternative the gate
+  `beyondUnknownMessage`). Other causes carry no cancellation metadata; a flat-book
+  message still identifies unread blockers without promising that cancelling them clears it.
+  `restingNeedsStop` offers only an alternative the gate
   admits now (round 17: adding a stop to the order cannot clear it; TEAL-482,
   above).
   A refused one-way flip sends nothing; its message says a reduce-only close
