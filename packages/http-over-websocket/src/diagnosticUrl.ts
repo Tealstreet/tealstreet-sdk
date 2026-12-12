@@ -63,6 +63,7 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   const normalized = decoded.replace(/[^a-z0-9]/gi, '').toLowerCase();
   return (
     /^(?:key|sign|sig|auth|session|.*(?:api|access)sign)$/.test(normalized) ||
+    /^(?:sub)?accountid$/.test(normalized) ||
     /apikey|secret|password|passphrase|privatekey|accesskey|token|signature|authorization|listenkey|cookie/.test(
       normalized,
     ) ||
@@ -144,7 +145,9 @@ const isCredentialProse = (tokens: string[], index: number): boolean => {
   return seen > 0;
 };
 export const isSafeDiagnosticPrefix = (text: string): boolean => {
-  const tokens = text.split(/\s+/).filter((token) => token !== '');
+  // The worker's fixed timeout template has a duration, not an identifier.
+  const prefix = text.replace(/\b(Exchange start timed out after) [0-9]{1,8}s(?=;|$)/g, '$1');
+  const tokens = prefix.split(/\s+/).filter((token) => token !== '');
   return tokens.every((token, index) => {
     const word = stripWord(token);
     return (
