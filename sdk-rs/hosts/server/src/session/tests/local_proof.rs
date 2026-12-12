@@ -141,6 +141,39 @@ async fn local_proof_correct_key_attaches_only_after_verification() {
         .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn construction_capacity_after_successful_proof_keeps_its_typed_stage() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = registry(true);
+            let (mut session, mut sent) = user_session(registry.clone(), "alice");
+            let mut done = session.take_verified();
+            session.init(init()).await.unwrap();
+            let request = challenge(&mut sent).await;
+            session.handle(&response(&request, 7)).await.unwrap();
+            let completion = done.recv().await.unwrap();
+            assert!(completion.probe.as_ref().unwrap().permit.is_ok());
+            let mut held = Vec::new();
+            for seed in 10..18 {
+                let mut payload = init();
+                payload.key = base64::engine::general_purpose::STANDARD
+                    .encode(safe_cex_crypto::ed25519::public_key(&[seed; 32]).unwrap());
+                held.push(registry.probe_permit("alice", &payload).unwrap());
+            }
+            session.verification_completed(completion).await.unwrap();
+            let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let options = &refusal["d"]["data"][1];
+            assert_eq!(options["transient"], true);
+            assert_eq!(options["stage"], "capacity");
+            assert_eq!(options["error_kind"], "rateLimited");
+            assert_eq!(registry.account_count(), 0);
+            assert!(session.joined.is_empty());
+            drop(held);
+            session.close();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn local_proof_other_valid_key_cannot_touch_resident() {
     tokio::task::LocalSet::new()
