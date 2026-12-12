@@ -73,7 +73,12 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
 
     it('names unread entries only when cancelling them clears the refusal', () => {
       const beyond = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
-      for (const held of [book, { ...book, orders: [] }]) {
+      for (const held of [
+        book,
+        { ...book, orders: [] },
+        { ...book, plannedStops: undefined },
+        { ...book, plannedStops: undefined, orders: [] },
+      ]) {
         const refused = enforceOpeningRisk(held, beyond, 'cap');
         expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
         if (refused.send) throw new Error('expected refusal');
@@ -87,6 +92,21 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         expect('unknownBracketEntries' in refused.decision).toBe(false);
       }
       expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
+    });
+
+    it('keeps valid cancellation advice without a plan for both fitting and capped openings', () => {
+      const unplanned = { ...book, plannedStops: undefined };
+      for (const opening of [
+        { ...candidate, attachedStop: at(90) },
+        { ...candidate, legs: [{ price: 100, nativeSize: 100, marketFilled: true }], attachedStop: at(60) },
+      ]) {
+        const refused = enforceOpeningRisk(unplanned, opening, 'cap');
+        expect(refused).toMatchObject({
+          send: false,
+          decision: { reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'unread' }] },
+        });
+        expect(enforceOpeningRisk({ ...unplanned, orders: [] }, opening, 'cap')).toMatchObject({ send: true });
+      }
     });
 
     it('does not tell the trader to cancel a market send or an entry already cancelling', () => {

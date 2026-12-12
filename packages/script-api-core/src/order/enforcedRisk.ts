@@ -2220,9 +2220,9 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    // A flat planned book can also refuse the candidate itself; cancellation advice must clear that refusal.
+    // A flat book can also refuse the candidate itself; cancellation advice must clear that refusal.
     const entries =
-      before.stopState === 'planned' &&
+      position.nativeSize <= 0 &&
       before.beyondUnknownEntries?.length &&
       decideOpening(withoutEntries(book, before.beyondCauses ?? []), candidate).kind === 'refuse'
         ? undefined
