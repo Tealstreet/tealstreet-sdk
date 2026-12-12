@@ -87,6 +87,10 @@ const editStop = (
     mode,
   );
 
+const comparison: typeof import('./enforcedRisk') | undefined = process.env.ENFORCED_RISK_COMPARE_MODULE
+  ? await import(/* @vite-ignore */ process.env.ENFORCED_RISK_COMPARE_MODULE)
+  : undefined;
+
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {
     const decision = decide(workedExamples.linearFirstEntry(), marketBuy(60_000, 1));
@@ -10125,6 +10129,82 @@ describe("Luke's review (TEAL-485)", () => {
         });
       });
 
+      describe('TEAL-551: partial-fill tie coverage', () => {
+        // Stop-edit seed 2,100,001, run 9,560; mirrored to pin both directions.
+        const book: Book5 = {
+          center: 60_000,
+          maxLoss: 100,
+          held: 0.035,
+          stops: [
+            ['full', 59_181.49, 0.038],
+            ['sized', 59_028, 0.034],
+            ['sized2', 58_844.25, 0.035, 57_705.25],
+          ],
+          entries: [
+            ['e3', 59_028, 0.016, null],
+            ['e2', 59_181.5, 0.028, null],
+            ['e1', 59_028, 0.017, 58_424.75],
+          ],
+          record: 58_424.75,
+        };
+        const at = mirror(book.center);
+        const venueLoss = (partial?: number, fullPrice = book.stops[0][1]) =>
+          walkVenue({
+            isLong,
+            fee: 0.0005,
+            buffer: 0.0005,
+            held: [{ size: book.held, price: book.center, id: 'held' }],
+            stops: book.stops.map(([id, originalPrice, size, limit]) => {
+              const price = id === 'full' ? fullPrice : originalPrice;
+              return {
+                price: at(price),
+                size,
+                exit: limit === undefined ? at(price) * (isLong ? 0.9995 : 1.0005) : at(limit),
+              };
+            }),
+            entries: book.entries.map(([id, price, size, stop]) => ({
+              id,
+              price: at(price),
+              size,
+              ...(stop === null ? {} : { bracket: at(stop) }),
+            })),
+            mode: 'wholeStops',
+            mixed: true,
+            partial,
+            dropOnFlat: 'all',
+            lossOnly: true,
+          }).loss;
+
+        it(`${side}: partial fills expose the unbounded world missing from complete-fill controls`, () => {
+          expect(venueLoss()).toBeLessThan(Infinity);
+          expect(venueLoss(0.001)).toBe(Infinity);
+        });
+
+        it(`${side}: TEAL-551: the budget must include the unbounded partial-fill tie`, () => {
+          expect(readEnforcedRiskBudget(bookOf(book), side)?.committedLoss).toBe(venueLoss(0.001));
+        });
+
+        it(`${side}: a crossing edit from a bounded book refuses or keeps the partial-fill venue bounded`, () => {
+          const from = 59_027;
+          expect(venueLoss(0.001, from)).toBeLessThan(Infinity);
+          const edit = {
+            orderId: 'full',
+            fromPrice: at(from),
+            toPrice: at(59_254),
+            fromNativeSize: 0.038,
+            toNativeSize: 0.038,
+            reduceOnly: true,
+          };
+          const maxLoss = 200;
+          expect(venueLoss(0.001, from)).toBeLessThan(maxLoss);
+          const decision = decideStopEdit(bookOf({ ...book, maxLoss }), side, edit, 'snap');
+          if (decision.kind !== 'refuse') {
+            const price = decision.kind === 'snap' ? decision.price : edit.toPrice;
+            expect(venueLoss(0.001, at(price))).toBeLessThanOrEqual(maxLoss);
+          }
+        });
+      });
+
       it(`${side}: TEAL-491: listing the venue's worlds at its bounds decides within a drag frame`, () => {
         // four cancellable entries (one bracketed, each filling wholly or in part, off every stop's price) and three sized
         // stops, two tied, are the most a decision lists; a stop edit (both of its listings) and the budget's billion-lot
@@ -12635,6 +12715,14 @@ describe("Luke's review (TEAL-485)", () => {
     const FEE = 0.0005;
     const tickMarket = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
     const stats = {
+      comparison: {
+        proposals: 0,
+        newRefusals: {} as Record<string, number>,
+        changedSnaps: 0,
+        newlyAllowed: 0,
+        baselineUndercounts: 0,
+        baselineUnsafeEdits: 0,
+      },
       closer: 0,
       closerRefusedBeyond: 0,
       closerRefusedLoss: 0,
@@ -13097,7 +13185,36 @@ describe("Luke's review (TEAL-485)", () => {
         const before = check();
         if (pastMarket()) stats.pastMarketEdits++;
         const decision = decideStopEdit(book(), side, edit, mode);
-        if (teal491 && step === 0 && (decision.kind !== 'refuse' || decision.reason !== 'beyondLastStop')) {
+        if (comparison) {
+            const original = comparison.decideStopEdit(book(), side, edit, mode);
+            const paired = stats.comparison;
+            paired.proposals++;
+            if (original.kind !== 'refuse' && decision.kind === 'refuse') {
+              const direction = closer ? 'closer' : farther ? 'farther' : 'samePrice';
+              const key = `${direction}:${toSize === target.size ? 'sameSize' : 'resize'}:${decision.reason}`;
+              paired.newRefusals[key] = (paired.newRefusals[key] ?? 0) + 1;
+            }
+            if (original.kind === 'refuse' && decision.kind !== 'refuse') paired.newlyAllowed++;
+            if (original.kind !== 'refuse' && decision.kind !== 'refuse') {
+              const priceOf = (d: typeof decision) => (d.kind === 'snap' ? d.price : toPrice);
+              const sizeOf = (d: typeof decision) => (d.kind === 'snap' ? (d.nativeSize ?? toSize) : toSize);
+              if (priceOf(original) !== priceOf(decision) || sizeOf(original) !== sizeOf(decision))
+                paired.changedSnaps++;
+            }
+            if (original.kind !== 'refuse') {
+              const [price, size] = [target.price, target.size];
+              target.price = original.kind === 'snap' ? original.price : toPrice;
+              target.size = original.kind === 'snap' ? (original.nativeSize ?? toSize) : toSize;
+              const baselineTruth = truth();
+              const baselineCount = comparison.readEnforcedRiskBudget(book(), side)?.committedLoss;
+              if (baselineCount !== undefined && baselineCount < baselineTruth - 1e-5) paired.baselineUndercounts++;
+              if (after(target.price, at(60_000)) && baselineTruth > Math.max(MAX, before.t) + 1e-5)
+                paired.baselineUnsafeEdits++;
+              target.price = price;
+              target.size = size;
+            }
+          }
+          if (teal491 && step === 0 && (decision.kind !== 'refuse' || decision.reason !== 'beyondLastStop')) {
           throw fail(`the round-3b counterexample ${JSON.stringify(edit)} was ${JSON.stringify(decision)}`);
         }
         const unmodelled = pastMarket() || readEnforcedRiskBudget(book(), side) === null;
@@ -13284,6 +13401,9 @@ describe("Luke's review (TEAL-485)", () => {
         if (before.t === Infinity) stats.venueBeforeUnbounded++;
       }
     }
+    console.log(JSON.stringify({ seed: SEED, runs: RUNS, ...stats }));
+    // Small seed overrides reproduce individual books; distribution coverage needs the broad sample.
+    if (RUNS < 2_000) return;
     const contains526 = SEED <= 2_133_840 && SEED + RUNS > 2_133_840;
     expect(stats.teal526).toBeLessThanOrEqual(contains526 ? 1 : 0);
     expect(stats.closer).toBeGreaterThan(RUNS);
@@ -13339,7 +13459,7 @@ describe("Luke's review (TEAL-485)", () => {
     // Every refusal has a classified listing/proof limit; no proposal refused here was allowed by master.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 8);
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
-  }, 900_000);
+  }, Math.max(900_000, Number(process.env.R4_EDIT_RUNS ?? 2_000) * 1_000));
 
   it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', () => {
     // Review A's book shapes (round 3): an open position with whole stops (on some runs a stop-limit, its limit on

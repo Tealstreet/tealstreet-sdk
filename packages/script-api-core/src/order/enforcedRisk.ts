@@ -2006,16 +2006,19 @@ const walkTrade = (
               (item) => item.remaining,
             );
             const end = phase[phase.length - 1];
-            if (
-              end &&
-              end.sizeAfter <= EPSILON &&
-              end.order.role === 'stop' &&
-              (filled.length === 0 || phase.some((step) => step.order === filled[0])) &&
-              !points.has(end.order.price)
-            ) {
-              points.add(end.order.price);
-              flattens.push({ point: end.order.price, tieStrands: true });
-              flats.push(end.order);
+            if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop') {
+              // A flat before the bracket's fill still starts a later phase that can install and lose it.
+              if (!flatSet.has(end.order)) {
+                flatSet.add(end.order);
+                flats.push(end.order);
+              }
+              if (
+                (filled.length === 0 || phase.some((step) => step.order === filled[0])) &&
+                !points.has(end.order.price)
+              ) {
+                points.add(end.order.price);
+                flattens.push({ point: end.order.price, tieStrands: true });
+              }
             }
           }
         }
