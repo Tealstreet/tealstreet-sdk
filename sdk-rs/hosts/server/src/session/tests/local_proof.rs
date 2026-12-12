@@ -62,7 +62,7 @@ fn response(request: &Request, seed: u8) -> String {
 async fn another_users_join_completes_while_one_users_fresh_key_proofs_wait() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(true);
+            let registry = registry(false);
             let resident = crate::accounts::testing::trading_account(&registry, "bob", &init());
             let mut pending = Vec::new();
             for seed in 10..18 {
@@ -77,13 +77,28 @@ async fn another_users_join_completes_while_one_users_fresh_key_proofs_wait() {
                 pending.push((session, sent));
             }
             let (mut excess, mut refused) = user_session(registry.clone(), "alice");
+            let mut excess_done = excess.take_verified();
             excess.init(init()).await.unwrap();
+            excess
+                .verification_completed(excess_done.recv().await.unwrap())
+                .await
+                .unwrap();
             let refusal: Value = serde_json::from_str(&refused.try_recv().unwrap()).unwrap();
             let options = &refusal["d"]["data"][1];
             assert_eq!(options["transient"], true);
             assert_eq!(options["stage"], "capacity");
             assert_eq!(options["error_kind"], "rateLimited");
             assert!(excess.pending_verifications.is_empty());
+
+            let (mut delegated, mut delegated_sent) = user_session(registry.clone(), "alice");
+            delegated.open_probed_handover(InitPayload {
+                signing_mode: Some("delegated".into()),
+                ..init()
+            });
+            let refusal: Value = serde_json::from_str(&delegated_sent.try_recv().unwrap()).unwrap();
+            assert_eq!(refusal["d"]["data"][1]["stage"], "capacity");
+            assert_eq!(refusal["d"]["data"][1]["error_kind"], "rateLimited");
+            assert_eq!(refusal["d"]["data"][1]["transient"], true);
 
             let (mut bob, mut sent) = user_session(registry.clone(), "bob");
             let mut done = bob.take_verified();
@@ -101,6 +116,7 @@ async fn another_users_join_completes_while_one_users_fresh_key_proofs_wait() {
             }
             bob.close();
             excess.close();
+            delegated.close();
         })
         .await;
 }
@@ -145,7 +161,7 @@ async fn local_proof_correct_key_attaches_only_after_verification() {
 async fn construction_capacity_after_successful_proof_keeps_its_typed_stage() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(true);
+            let registry = registry(false);
             let (mut session, mut sent) = user_session(registry.clone(), "alice");
             let mut done = session.take_verified();
             session.init(init()).await.unwrap();

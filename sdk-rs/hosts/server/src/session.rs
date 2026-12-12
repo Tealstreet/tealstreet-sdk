@@ -542,13 +542,7 @@ impl Session {
                         permit,
                     )
                     .await
-                    .map_err(|refusal| {
-                        if matches!(refusal.stage, RefusalStage::Capacity) {
-                            refusal
-                        } else {
-                            refusal.at(RefusalStage::AccountAttach)
-                        }
-                    }),
+                    .map_err(|refusal| refusal.at(RefusalStage::AccountAttach)),
                 Err(refusal) => Err(refusal),
             };
             drop(candidate);

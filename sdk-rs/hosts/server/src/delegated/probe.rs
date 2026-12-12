@@ -131,7 +131,10 @@ impl ProbeRefusal {
     }
 
     pub(crate) fn at(mut self, stage: RefusalStage) -> Self {
-        self.stage = stage;
+        // Capacity remains the refusal source inside later admission phases.
+        if !matches!(self.stage, RefusalStage::Capacity) {
+            self.stage = stage;
+        }
         self
     }
 
