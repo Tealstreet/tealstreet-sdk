@@ -8,7 +8,7 @@
 
 import jwt from 'jsonwebtoken';
 
-import { isTokenExpired } from './proxyTokenExpiry';
+import { isTokenExpired, PROXY_TOKEN_REFRESH_BUFFER_MS } from './proxyTokenExpiry';
 import { diagnosticConsole } from './utils/diagnosticRedaction';
 
 export { isTokenExpired } from './proxyTokenExpiry';
@@ -36,7 +36,6 @@ type TokenFetch = {
 let tokenFetch: TokenFetch | null = null;
 let expectedOwner: string | undefined;
 let acceptBroadcasts = true;
-const REFRESH_BUFFER_MS = 60 * 1000;
 const MIN_REFRESH_INTERVAL_MS = 30 * 1000;
 let lastFetchAttempt = 0;
 let refreshTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -154,7 +153,7 @@ function scheduleRefresh(): void {
     return;
   }
 
-  const refreshAt = cachedExpiresAt - REFRESH_BUFFER_MS;
+  const refreshAt = cachedExpiresAt - PROXY_TOKEN_REFRESH_BUFFER_MS;
   const delay = Math.max(refreshAt - Date.now(), MIN_REFRESH_INTERVAL_MS);
 
   refreshTimeout = setTimeout(() => {
@@ -187,7 +186,7 @@ function usableToken(token: string): boolean {
     typeof token === 'string' &&
     Number.isFinite(expiration) &&
     expiration > 0 &&
-    !isTokenExpired(token) &&
+    !isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) &&
     (!expectedOwner || getTokenOwner(token) === expectedOwner)
   );
 }
