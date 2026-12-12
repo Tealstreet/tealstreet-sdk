@@ -2756,7 +2756,20 @@ const openingBlockerAdvice = (
     const { addStopAt: _stop, ...unrepaired } = entry;
     return unrepaired;
   });
-  if (toCancel.length > 0 && admits(withoutEntries(book, toCancel))) return beyondUnknownMessage(repairs);
+  if (toCancel.length > 0) {
+    const cancelled = withoutEntries(book, toCancel);
+    // Cancelling shared resting terms cannot retract a market send or undo a heard fill.
+    const projected = {
+      ...cancelled,
+      extraEntries: book.extraEntries?.filter(
+        (entry) =>
+          cancelled.extraEntries?.includes(entry) ||
+          entry.filled ||
+          (entry.marketFilled && entry.trigger === undefined),
+      ),
+    };
+    if (admits(projected)) return beyondUnknownMessage(repairs);
+  }
   const repair = repairs.find((entry) => validPrice(entry.addStopAt));
   if (repair) {
     return `The entry ${describeEntry(repair)} has no stop loss this app can read. Add a stop loss at ${repair.addStopAt} to it.`;
