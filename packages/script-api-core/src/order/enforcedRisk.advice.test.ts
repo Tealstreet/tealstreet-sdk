@@ -215,6 +215,49 @@ describe('actionable risk advice', () => {
         ).send,
       ).toBe(true);
     });
+    it(`${side}: omits a repair alternative that only permits a capped opening`, () => {
+      const at = {
+        ...enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          bufferBps: 0,
+          positions: [openPosition(side, 1, 100, market)],
+          maxLoss: { kind: 'amount', value: 100 },
+          orders: [stopOrder(side, price(80)), limitEntry(side, price(90), 1, { id: 'unread' })],
+        }),
+        entryStopReplacementOf: () => ({ scope: 'order' as const, replacesPrevious: true }),
+      };
+      const candidate = {
+        side: buy,
+        attachedStop: price(99),
+        legs: [{ price: 100, nativeSize: 80, marketFilled: true }],
+      };
+      const repaired = {
+        ...at,
+        orders: at.orders.map((order) => (order.id === 'unread' ? { ...order, stopLoss: price(89.99) } : order)),
+      };
+      expect(decideEntryStopAmend(at, at, side, { orderId: 'unread', toStop: price(89.99) })).toEqual({
+        kind: 'allow',
+      });
+      expect(enforceOpeningRisk(repaired, candidate, 'refuse')).toMatchObject({
+        send: false,
+        decision: { kind: 'cap' },
+      });
+      expect(
+        enforceOpeningRisk({ ...at, orders: at.orders.filter((order) => order.id !== 'unread') }, candidate, 'refuse')
+          .send,
+      ).toBe(true);
+      expect(enforceOpeningRisk(at, candidate, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${buy} 1 at ${price(90)} has no stop loss this app can read, so its risk cannot be measured. Cancel it.`,
+      });
+      const small = { ...candidate, legs: [{ ...candidate.legs[0], nativeSize: 1 }] };
+      expect(enforceOpeningRisk(repaired, small, 'refuse').send).toBe(true);
+      expect(enforceOpeningRisk(at, small, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${buy} 1 at ${price(90)} has no stop loss this app can read, so its risk cannot be measured. Add a stop loss at ${price(89.99)}, or cancel it.`,
+      });
+    });
     it(`${side}: keeps the size refusal when stop repair cannot clear the requested size`, () => {
       const at = enforcedRiskBook({
         market,

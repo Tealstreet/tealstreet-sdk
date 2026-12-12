@@ -2143,19 +2143,7 @@ const decideWithBracketOnly = (
   readonly bracketStop?: number | null;
   readonly refusalAdvice?: string;
 } => {
-  const strict = exactOpening(book, candidate, decideOpening(book, candidate));
-  const decision =
-    strict.kind === 'refuse' && strict.unknownBracketEntries && book.entryStopReplacementOf
-      ? {
-          ...strict,
-          unknownBracketEntries: entryStopAdvice(
-            book,
-            sideOfOrder(candidate.side),
-            strict.unknownBracketEntries,
-            candidate,
-          ),
-        }
-      : strict;
+  const decision = exactOpening(book, candidate, decideOpening(book, candidate));
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
   const side = sideOfOrder(candidate.side);
@@ -2192,16 +2180,29 @@ const decideWithBracketOnly = (
 
 const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate) => {
   const outcome = decideWithBracketOnly(book, candidate);
-  if (outcome.refusalAdvice !== undefined) return outcome;
-  if (outcome.decision.kind !== 'refuse') return outcome;
-  const advice = checkedOpeningAdvice(book, candidate, outcome.decision);
+  if (outcome.refusalAdvice !== undefined || outcome.decision.kind !== 'refuse') return outcome;
+  const strict = outcome.decision;
+  // Add advice only at the public boundary; repair and cancel probes run the same decision without re-entering advice.
+  const decision =
+    strict.unknownBracketEntries && book.entryStopReplacementOf
+      ? {
+          ...strict,
+          unknownBracketEntries: entryStopAdvice(
+            book,
+            sideOfOrder(candidate.side),
+            strict.unknownBracketEntries,
+            candidate,
+          ),
+        }
+      : strict;
+  const advice = checkedOpeningAdvice(book, candidate, decision);
   return advice
     ? {
         ...outcome,
         refusalAdvice: advice.message,
-        decision: { ...outcome.decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
+        decision: { ...decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
       }
-    : outcome;
+    : { ...outcome, decision };
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -5182,7 +5183,7 @@ export const decideEntryStopAmend = (
   return budget && budget.committedLoss <= budget.maxLoss + LOSS_EPSILON ? { kind: 'allow' } : strict;
 };
 
-/** Advice names a concrete stop only after the same replacement gate admits that amend on this book. */
+/** Advice names a stop only after the replacement and the full requested opening pass their gates. */
 const entryStopAdvice = (
   book: EnforcedRiskBook,
   side: PositionSide,
@@ -5206,9 +5207,7 @@ const entryStopAdvice = (
     if (decision.kind !== 'allow') return entry;
     const projected = projectEntryStopReplacement(book, book, side, { orderId: entry.orderId, toStop });
     if (!projected) return entry;
-    const opening = exactOpening(projected, candidate, decideOpening(projected, candidate));
-    return opening.kind === 'fits' || (opening.kind === 'cap' && opening.availableSize > 0)
-      ? { ...entry, addStopAt: toStop }
-      : entry;
+    const opening = decideWithBracketOnly(projected, candidate).decision;
+    return opening.kind === 'fits' ? { ...entry, addStopAt: toStop } : entry;
   });
 };
