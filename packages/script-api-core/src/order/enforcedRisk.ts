@@ -1145,6 +1145,7 @@ const walkTrade = (
     let candidateBeyond = false;
     let candidateUnstopped = false;
     const beyondCauses: BeyondCause[] = [];
+    const unreadBeyondCauses: BeyondCause[] = [];
     /**
      * At the shared bracket; an entry that fills only once price is past `ownStop` has nothing to close it. True when
      * it is beyond.
@@ -1179,7 +1180,10 @@ const walkTrade = (
         const placed = counts(leg) ? placeEntry(leg) : undefined;
         if (placed && 'unknown' in placed) unknown ??= placed.unknown;
         stranded = counts(leg);
-        if (stranded) beyondEntries++;
+        if (stranded) {
+          beyondEntries++;
+          if (!leg.filled && isBracketUnknown(leg)) unreadBeyondCauses.push(leg);
+        }
       } else if (validPrice(leg.stop)) stranded = priceAt(leg, false, fartherOf(side, leg.stop, plannedStop) as number);
       else if (shared !== undefined) stranded = priceAt(leg, false, shared);
       if (stranded) beyondCauses.push(leg);
@@ -1218,7 +1222,13 @@ const walkTrade = (
       candidateBeyondLastStop: candidateBeyond,
       overrideStopPriced,
       ...unknownOutput(),
-      ...(beyondCauses.length > 0 ? { beyondCauses, beyondUnknownEntries: beyondCauses.map((leg) => leg.named) } : {}),
+      ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
+      ...(unreadBeyondCauses.length > 0 &&
+      unreadBeyondCauses.length === beyondCauses.length &&
+      !candidateBeyond &&
+      !candidateUnstopped
+        ? { beyondUnknownEntries: unreadBeyondCauses.map((leg) => leg.named) }
+        : {}),
       ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
       beyondByView: { flat: beyondCauses },
       ...(mixedBrackets ? { mixedBrackets } : {}),
@@ -2206,7 +2216,14 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    return refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries);
+    // A flat planned book can also refuse the candidate itself; cancellation advice must clear that refusal.
+    const entries =
+      before.stopState === 'planned' &&
+      before.beyondUnknownEntries?.length &&
+      decideOpening(withoutEntries(book, before.beyondCauses ?? []), candidate).kind === 'refuse'
+        ? undefined
+        : before.beyondUnknownEntries;
+    return refusal('beyondLastStop', exposure, undefined, entries);
   }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them

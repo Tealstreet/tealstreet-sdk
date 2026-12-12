@@ -5,6 +5,7 @@ import { enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   LINEAR_BTCUSDT,
+  limitBuy,
   limitEntry,
   marketBuy,
   marketSell,
@@ -68,6 +69,24 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
           decision: { reason: 'beyondLastStop' },
         });
       }
+    });
+
+    it('names unread entries only when cancelling them clears the refusal', () => {
+      const beyond = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
+      for (const held of [book, { ...book, orders: [] }]) {
+        const refused = enforceOpeningRisk(held, beyond, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
+      const knownBeyond = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      for (const orders of [[knownBeyond], [entry, knownBeyond]]) {
+        const refused = enforceOpeningRisk({ ...book, orders }, candidate, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
+      expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
     });
 
     it('admits an unread entry covered by a surviving venue stop', () => {
