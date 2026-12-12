@@ -135,7 +135,8 @@ before editing:
   and account replacement withholds openings without losing earlier close receipts.
   The existing admission's optional `beforeSend` also selects partial dispatch:
   its shared hook runs once for openings, never before closes. Its shared reservation
-  stays uncertain for mixed/split native receipts until fresh venue evidence; the
+  stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
   Cancels never consult the policy. Hosts without the mode (CLI, mobile) omit it. `'refuse'`

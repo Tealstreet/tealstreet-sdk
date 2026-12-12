@@ -200,7 +200,57 @@ describe('acknowledged program dispatch', () => {
     expect(f.sent).toEqual([[close()]]);
     expect(result.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Shared fold refused' });
     expect(result.results?.[1].parts[0].outcome).toBe('accepted');
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+  });
+
+  it('settles an existing admission for an all-closing batch without awaiting its hook', async () => {
+    const settle = vi.fn();
+    const reserve = vi.fn(() => settle);
+    const beforeSend = vi.fn(() => new Promise<void>(() => {}));
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve, beforeSend });
+    const pending = f.adapter.placeOrders([close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    const result = await pending;
+    expect(result.results?.[0].parts[0]).toEqual(part('closing', 2, 'accepted', ['venue-1']));
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+  });
+
+  it.each([
+    [[], ['entry-b', 'stop-b']],
+    [['entry-a', 'stop-a'], ['entry-b']],
+  ])('retains a shared reservation when per-order receipts cannot map to original legs: %j / %j', async (a, b) => {
+    const settle = vi.fn();
+    const f = fixture();
+    f.placeOrders.mockResolvedValueOnce(a).mockResolvedValueOnce(b);
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle, beforeSend: async () => {} });
+    const result = await f.adapter.placeOrders([limit(), limit(3)], 'main');
+    expect(result.results?.[0].parts[0].outcome).toBe(a.length ? 'accepted' : 'unknown');
+    expect(result.results?.[1].parts[0]).toEqual(part('opening', 3, 'accepted', b));
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+  });
+
+  it('settles a shared reservation with proven one-ID-per-original-opening receipts', async () => {
+    const settle = vi.fn();
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle, beforeSend: async () => {} });
+    await f.adapter.placeOrders([limit(), limit(3)], 'main');
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ ids: ['venue-1', 'venue-2'] });
+  });
+
+  it('keeps an empty individual native receipt unknown and retains its reservation', async () => {
+    const settle = vi.fn();
+    const f = fixture(policy((orders) => orders.map((order) => ({ ...allowed(order), reserve: () => settle }))));
+    f.placeOrders.mockResolvedValueOnce([]);
+    const result = await f.adapter.placeOrders([limit()], 'main');
+    expect(result.results?.[0].parts[0]).toMatchObject({
+      outcome: 'unknown',
+      orderIds: [],
+      error: 'No order receipt returned; order may still be open',
+    });
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
   });
 
   it('a synchronous existing admission refusal cannot hold a mixed close or a flip close', async () => {
@@ -413,6 +463,44 @@ describe('acknowledged program dispatch', () => {
     ack.resolve();
     await pending;
   });
+
+  it.each([OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss])(
+    'a sized non-reduce-only %s waits for acknowledgement and respects refusal',
+    async (type) => {
+      const ack = deferred();
+      const admit = vi.fn((orders: readonly PlaceOrderOpts[]) =>
+        orders.map((order) => allowed(order, () => ack.promise)),
+      );
+      const f = fixture(policy(admit));
+      const stop = { ...limit(), type, reduceOnly: false };
+      const pending = f.adapter.placeOrders([stop, close()], 'main');
+      expect(f.sent).toEqual([[close()]]);
+      expect(admit).toHaveBeenCalledWith([stop]);
+      ack.reject(new Error('Stop opening refused'));
+      const result = await pending;
+      expect(f.sent).toEqual([[close()]]);
+      expect(result.results?.[0].parts[0]).toMatchObject({
+        kind: 'opening',
+        outcome: 'notSent',
+        error: 'Stop opening refused',
+      });
+    },
+  );
+
+  it.each([OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss])(
+    'a zero-sized full-position %s bypasses opening admission',
+    async (type) => {
+      const admit = vi.fn(() => {
+        throw new Error('must not gate closes');
+      });
+      const f = fixture(policy(admit));
+      const stop = { ...limit(0), type };
+      const pending = f.adapter.placeOrders([stop], 'main');
+      expect(f.sent).toEqual([[stop]]);
+      expect(admit).not.toHaveBeenCalled();
+      expect((await pending).results?.[0].parts[0]).toEqual(part('closing', 0, 'accepted', ['venue-1']));
+    },
+  );
 
   it('an invalid opening does not prevent later valid closes', async () => {
     const f = fixture(policy((orders) => orders.map((order) => allowed(order))));

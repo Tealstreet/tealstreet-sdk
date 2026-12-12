@@ -43,6 +43,8 @@ const messageOf = (error: unknown): string => {
   }
 };
 const notSent = (message: string) => Object.assign(new Error(message), { outcome: 'notSent' as const });
+const isClosing = (order: PlaceOrderOpts): boolean =>
+  order?.reduceOnly === true || order?.close === true || (order?.amount === 0 && isStopLikeOrderType(order?.type));
 
 const acknowledge = async (admission: HostAcknowledgedOpening, timeoutMs = 5_000): Promise<void> => {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw notSent('Opening acknowledgement timeout is invalid');
@@ -124,6 +126,9 @@ export const dispatchAcknowledgedOrders = async ({
       const child = intent ? placementLegIntent(intent, `order:${part.index}:${part.kind}`) : undefined;
       sent = true;
       const ids = await runWithPlacementIntent(child?.id, () => dispatch(order));
+      if (ids.length === 0) {
+        throw Object.assign(new Error('No order receipt returned; order may still be open'), { outcome: 'unknown' });
+      }
       results[part.index].push(
         Object.freeze({
           kind: part.kind,
@@ -158,12 +163,12 @@ export const dispatchAcknowledgedOrders = async ({
   for (const [index, source] of orders.entries()) {
     const original: Part = {
       index,
-      kind: source?.reduceOnly || source?.close || isStopLikeOrderType(source?.type) ? 'closing' : 'opening',
+      kind: isClosing(source) ? 'closing' : 'opening',
       order: source,
     };
     try {
       const order = prepare(source);
-      const closeOnly = order.reduceOnly === true || order.close === true || isStopLikeOrderType(order.type);
+      const closeOnly = isClosing(order);
       const key = JSON.stringify([order.symbol, order.side]);
       const exposure = closeOnly
         ? { reducingSize: order.amount, openingSize: 0 }
@@ -210,9 +215,18 @@ export const dispatchAcknowledgedOrders = async ({
     }
   }
 
+  let reservationFailure: { error: unknown } | undefined;
+  if (batchAdmission) {
+    try {
+      settleBatch = batchAdmission.reserve();
+    } catch (error) {
+      firstFailure ??= { error };
+      reservationFailure = { error };
+    }
+  }
   if (openings.length > 0) {
     try {
-      if (batchAdmission) settleBatch = batchAdmission.reserve();
+      if (reservationFailure) throw reservationFailure.error;
       const admissions = batchAdmission
         ? openings.map((part) => {
             const admitted = batchAdmission.orders[part.index];
@@ -270,12 +284,13 @@ export const dispatchAcknowledgedOrders = async ({
     const openingParts = rows.flatMap((row) => row.parts.filter((part) => part.kind === 'opening'));
     const onlyOpenings = rows.every((row) => row.parts.length === 1 && row.parts[0].kind === 'opening');
     const allAccepted = openingParts.every((part) => part.outcome === 'accepted');
-    const noEffects = openingParts.every(
-      (part) => (part.outcome === 'notSent' || part.outcome === 'rejected') && part.orderIds.length === 0,
-    );
+    const noEffects = rows
+      .flatMap((row) => row.parts)
+      .every((part) => (part.outcome === 'notSent' || part.outcome === 'rejected') && part.orderIds.length === 0);
     try {
-      if (allAccepted && onlyOpenings) settleBatch({ ids: orderIds });
-      else {
+      if (allAccepted && onlyOpenings && openingParts.every((part) => part.orderIds.length === 1)) {
+        settleBatch({ ids: orderIds });
+      } else {
         // A shared reservation cannot map split receipts to original legs; retain it until venue evidence.
         settleBatch({
           error: Object.assign(
