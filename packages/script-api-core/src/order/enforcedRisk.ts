@@ -3987,8 +3987,12 @@ const decideLoweringStopEdit = (
     edit,
     side,
     book.ctx.market.precision.price,
-    (price) =>
-      judge(price, undefined, true).fits || exactlyAdmits(book, side, { ...edit, toPrice: price }, searchBudget),
+    (price) => {
+      const at = walkAt(price);
+      // Exact loss alone cannot clear a stop the public gate cannot price or an unread bracket.
+      if (!at.overrideStopPriced || at.unknown) return false;
+      return judge(price, undefined, true).fits || exactlyAdmits(book, side, { ...edit, toPrice: price }, searchBudget);
+    },
     book,
   );
   if (mode === 'snap' && nearest !== null) return { kind: 'snap', price: nearest };

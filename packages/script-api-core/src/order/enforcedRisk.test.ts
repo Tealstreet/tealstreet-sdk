@@ -8046,7 +8046,8 @@ describe('the solve and the stop-edit cap', () => {
   });
 
   it('re-prices a resting probe with a bracket strictly beyond its limit', () => {
-    // Locked profit funds the resting entry's valid bracket one tick beyond the limit.
+    // Master reported a >=1,000,000 probe with an invalid bracket equal to the limit (61,000).
+    // The nearest valid bracket (60,999.9) instead admits 1999.9, funded by the locked profit.
     const market = feeless(0.001);
     const book = enforcedRiskBook({
       market,

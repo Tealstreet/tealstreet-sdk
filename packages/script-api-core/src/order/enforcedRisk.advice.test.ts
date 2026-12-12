@@ -237,6 +237,105 @@ describe('actionable risk advice', () => {
     },
   );
 
+  it.each([PositionSide.Long, PositionSide.Short])(
+    '%s: caps an equal-price rider at the nearest valid bracket',
+    (side) => {
+      const isLong = side === PositionSide.Long;
+      const price = (p: number) => (isLong ? p : 200 - p);
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+      const book = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 1, 100, market)],
+        orders: [stopOrder(side, price(90))],
+        maxLoss: { kind: 'amount', value: 50 },
+      });
+      const candidate = (at: number, size: number) => ({
+        side: isLong ? OrderSide.Buy : OrderSide.Sell,
+        legs: [{ price: price(at), nativeSize: size, marketFilled: false }],
+      });
+      // Master used bracket 90 at limit 90; bracket 89 costs one per lot plus 11 on the held lot.
+      for (const requested of [1, 39, 40, 100]) {
+        expect(enforceOpeningRisk(book, candidate(90, requested), 'cap')).toMatchObject({
+          send: true,
+          nativeSize: Math.min(requested, 39),
+          capped: requested > 39,
+          sends: [{ bracketStop: price(89) }],
+        });
+      }
+      expect(enforceOpeningRisk(book, candidate(91, 100), 'cap')).toMatchObject({
+        send: true,
+        nativeSize: 40,
+        sends: [{ bracketStop: price(90) }],
+      });
+      const off = { ...book, policy: { kind: 'off' as const } };
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(off, candidate(90, 100), mode)).toEqual({
+          send: true,
+          nativeSize: 100,
+          capped: false,
+          decision: { kind: 'allow', why: 'modeOff' },
+          sends: [{ nativeSize: 100, reduceOnly: false }],
+        });
+        expect(
+          decideStopEdit(
+            off,
+            side,
+            { orderId: 'missing', fromPrice: price(90), toPrice: price(80) },
+            mode === 'cap' ? 'snap' : 'refuse',
+          ),
+        ).toEqual({ kind: 'allow' });
+      }
+      expect(decideEntryStopAmend(off, off, side, { orderId: 'missing', toStop: null })).toEqual({ kind: 'allow' });
+      expect(readEnforcedRiskBudget(off, side)).toBeNull();
+    },
+  );
+
+  it.each([PositionSide.Long, PositionSide.Short])('%s: never snaps to an unpriced stop-limit tick', (side) => {
+    const isLong = side === PositionSide.Long;
+    const price = (p: number) => (isLong ? p : 200 - p);
+    const market = { ...LINEAR_BTCUSDT, precision: { amount: 1, price: 0.5 } };
+    const book = enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      bufferBps: 0,
+      positions: [openPosition(side, 1, 100, market)],
+      maxLoss: { kind: 'amount', value: 10 },
+      farthestBrackets: isLong ? { long: 60 } : { short: 140 },
+      orders: [
+        stopOrder(side, price(75), 2, { id: 'edit', extra: { conditionalOrderPrice: price(80) } }),
+        stopOrder(side, price(95), 0, { id: 'other', extra: { conditionalOrderPrice: price(90) } }),
+        limitEntry(side, price(98), 2, { id: 'entry', stopLoss: price(60) }),
+      ],
+    });
+    const edit = { orderId: 'edit', fromPrice: price(75), toPrice: price(99) };
+    expect(decideStopEdit(book, side, { ...edit, toPrice: price(79.5) }, 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'stopNotFound',
+    });
+    expect(decideStopEdit(book, side, edit, 'snap')).toMatchObject({ kind: 'refuse', maxLossPrice: null });
+    const controls = [
+      { book: { ...book, orders: book.orders.filter((order) => order.id !== 'entry') }, expected: 94.5 },
+      {
+        book: {
+          ...book,
+          orders: book.orders.map((order) => (order.id === 'edit' ? { ...order, extra: undefined } : order)),
+        },
+        expected: 97.5,
+      },
+    ];
+    for (const control of controls) {
+      expect(decideStopEdit(control.book, side, edit, 'snap')).toEqual({
+        kind: 'snap',
+        price: price(control.expected),
+      });
+      expect(decideStopEdit(control.book, side, { ...edit, toPrice: price(control.expected) }, 'refuse')).toEqual({
+        kind: 'allow',
+      });
+    }
+  });
+
   it('keeps a no-plan refusal explicit instead of offering an unrequested close-first action', () => {
     const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
     const book = enforcedRiskBook({
