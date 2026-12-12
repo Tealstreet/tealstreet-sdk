@@ -3,9 +3,12 @@ import type {
   Candle,
   ExchangeName,
   ExchangeOptions,
+  ExecutionsOptions,
+  IncomeHistoryOptions,
   OHLCVOptions,
   Order,
   OrderBook,
+  OrderHistoryOptions,
   PlaceOrderOpts,
 } from '../../../types';
 import type { DeriveCandleWindow } from './derive.public';
@@ -15,6 +18,7 @@ import { FrameStore } from '../../../store/frameStore';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { DeriveAccount } from './derive.account';
 import { createPrivateAPI, createPublicAPI, deriveCall, ownerWallet } from './derive.api';
+import { DeriveHistory } from './derive.history';
 import {
   deriveCandleWindow,
   deriveNumber,
@@ -54,6 +58,7 @@ export class DeriveExchange extends BaseExchange {
   privateSocket: DerivePrivateWebSocket;
   account: DeriveAccount;
   trading: DeriveTrading;
+  history: DeriveHistory;
   /** Signing data by instrument name, and each symbol's `(minp, maxp)` order price band. */
   readonly instruments = new Map<string, DeriveInstrument>();
   readonly bounds = new Map<string, [number, number]>();
@@ -87,6 +92,12 @@ export class DeriveExchange extends BaseExchange {
       instrument: (id) => this.instruments.get(id),
       bounds: (symbol) => this.bounds.get(symbol),
       snapshot: () => this.account.snapshot(),
+    });
+    this.history = new DeriveHistory({
+      store,
+      xhr: this.privateXhr,
+      subaccountId: () => this.account.subaccountId,
+      disposed: () => this.isDisposed,
     });
   }
 
@@ -264,8 +275,10 @@ export class DeriveExchange extends BaseExchange {
   placeOrders = (orders: PlaceOrderOpts[]) => this.trading.placeOrders(orders);
   cancelOrders = (orders: Order[]) => this.trading.cancelOrders(orders);
   cancelSymbolOrders = (symbol: string) => this.trading.cancelSymbolOrders(symbol);
-  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) =>
-    this.trading.updateOrder(opts);
+  updateOrder = (opts: { order: Order; update: { price?: number; amount?: number } }) => this.trading.updateOrder(opts);
+  fetchHistoricalFills = (opts: ExecutionsOptions) => this.history.fetchHistoricalFills(opts);
+  fetchHistoricalOrders = (opts?: OrderHistoryOptions) => this.history.fetchHistoricalOrders(opts);
+  fetchIncomeHistory = (opts?: IncomeHistoryOptions) => this.history.fetchIncomeHistory(opts);
   setLeverage = () => this.rejectPreflight(UNSUPPORTED);
   changeMarginType = () => this.rejectPreflight(UNSUPPORTED);
   changePositionMode = () => this.rejectPreflight(UNSUPPORTED);

@@ -1217,9 +1217,6 @@ impl Venue for Lighter {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -1658,6 +1655,7 @@ impl Venue for Lighter {
                             is_spot: Some(false),
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
                             taker_fee: None,
                             maker_fee: None,
                         });

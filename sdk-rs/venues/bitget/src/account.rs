@@ -191,8 +191,10 @@ pub struct Account {
     pub route_exhausted: bool,
     /// `30014` login refusals since the last accepted login.
     expired_logins: u8,
-    /// The clock read after the last `30014` answered with Bitget's time.
+    /// The login in flight was signed after a clock read answered with Bitget's time.
     login_clock_verified: bool,
+    /// The last clock read answered; the next login sent is signed on Bitget's time.
+    clock_answered: bool,
     poll: Option<TimerId>,
     /// Backs off the settings probe that gates private startup; transient failures never end it.
     probe: safe_cex_engine::startup::Backoff<()>,
@@ -436,7 +438,10 @@ impl BitgetFutures {
         self.refresh_orders(cx, false);
     }
 
-    fn send_private_login(&self, cx: &mut Cx<'_, Pending>, socket: safe_cex_engine::SocketId) {
+    fn send_private_login(&mut self, cx: &mut Cx<'_, Pending>, socket: safe_cex_engine::SocketId) {
+        // A REST 40008 can sample the clock while an older login is in flight: only a login
+        // sent after the answer counts as signed on Bitget's time.
+        self.account.login_clock_verified = std::mem::take(&mut self.account.clock_answered);
         if let Some(identity) = self.options.credentials.clone() {
             cx.send_signed(
                 socket,
@@ -454,7 +459,7 @@ impl BitgetFutures {
         }
     }
 
-    fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.auth_clock.is_some() {
             return;
         }
@@ -508,7 +513,7 @@ impl BitgetFutures {
             cx.observe_protocol_time(server);
             answered = true;
         }
-        self.account.login_clock_verified = answered;
+        self.account.clock_answered = answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock.waiting.filter(|socket| {
             self.sockets[3].socket == Some(*socket)
@@ -3810,7 +3815,7 @@ pub(crate) fn is_algo(kind: OrderType) -> bool {
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
     )
 }
-fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
+pub(crate) fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
     match row.execute_price {
         ExecutionPrice::Value(price) if price.is_finite() && price >= 0.0 => Some(price),
         // Only explicit Classic TPSL market rows prove that blank means market.
@@ -4027,6 +4032,17 @@ fn socket_key_rejection(text: &str) -> Option<f64> {
         "30012" => Some(30012.0),
         _ => None,
     }
+}
+
+/// A REST `40008` "Request timestamp expired": signed on a clock Bitget no longer accepts.
+pub(crate) fn expired_request_clock(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Header<'_>>(response.body)
+        .is_ok_and(|header| matches!(header.code.get(), "40008" | r#""40008""#))
 }
 
 fn expired_login_clock(text: &str) -> bool {

@@ -178,7 +178,8 @@ HIP-3 assets get no `activeAssetData` subscription (channel limit), so the Rust
 engine's startup settings seed is what leverage/margin writes start from. Assets
 with `onlyIsolated` or `marginMode: strictIsolated | noCross` seed isolated, and
 every seed caps leverage at the market maximum. Cross on such an asset is refused
-before signing. The standalone `hyperliquidspot` engine ignores `orderUpdates`, so
+before signing. The same meta sets `Market.isolatedOnly: true` (MARKETS flag
+`ISOLATED_ONLY`), so a margin toggle can hide cross instead of meeting the refusal. The standalone `hyperliquidspot` engine ignores `orderUpdates`, so
 it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
 
 ## File Structure

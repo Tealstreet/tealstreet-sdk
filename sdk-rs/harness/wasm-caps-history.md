@@ -7,6 +7,77 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — master `439d4f19` over the combined cap
+
+Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
+Rust SDK run 48816796140), so every SDK PR inherits a red `WASM caps` check. No family check
+fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB: 19734528 for master alone.
+
+The cap is set to 19737600, Rule 17 for #4221's 19726493 B measured at its head `9e6bac2d`
+(job 150130687976 in run 48826710472), which covers master with room for that open PR. #4221
+measures and raises its own caps as it changes (TEALSTREET-NEXT-ESS).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19723547 (master `439d4f19`) / 19726493 (#4221) | 19721216 | 19737600 |
+
+## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
+
+Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
+(TEALSTREET-NEXT-F6M). At #4215 head `3ff4f9e7`, Rust SDK run 48781654956 measures the
+combined module over its cap; the bitget family passes its own. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+
+Cause: Bitget's `Effect::ExecutionRead` plan-row read and its parsing of the pending-plan row.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710187 (job 149972558458) | 19709952 | 19721216 |
+
+## 2026-12-11 — #4200 raises caps at 11e7d57b
+
+BingX bracket links across an engine restart (TEAL-501). At #4200 head `11e7d57b`, Rust SDK
+run 48700989439 measures the modules below over their caps; every other family passes. Rule 17
+gives ceil((measured + 10 KiB) / 1 KiB) KiB for each. The raise is the commit that adds this entry.
+
+Cause: the engine's scoped restart record (`safe_cex_engine::restart_state`), BingX's restart
+link export/restore and pruning (serde of `LinkState` from bytes), and the wasm
+`exportRestartState`/`restoreRestartState` bindings.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19699496 (job 149701145525) | 19687424 | 19709952 |
+| bingx | 2574874 (job 149701146004) | 2563072 | 2585600 |
+
+## 2026-12-10 — Derive hosted statement signing
+
+Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
+device-side statement signer (TEAL-229), merged onto master's caps after the history and beta
+admission merge. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2160487 B (web and Node identical); rule 17 gives ceil((2160487 + 10 KiB) / 1 KiB) KiB = 2170880
+B, 16384 B over master's cap. The combined engine was not built locally; its cap rises by the
+same 16384 B to 19687424 B. The combined artifact carries no seal, and the `WASM caps` workflow
+only raises caps, so a higher CI measurement raises a cap; a lower one leaves it.
+
+## 2026-12-10 — Derive history and beta admission
+
+Derive gains fills, order history and income reads, settled-only funding, refusal of
+order-history filters, and Rust beta admission (TEAL-229), merged onto the trigger-order
+branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2143290 B (web and Node identical); rule 17 gives ceil((2143290 + 10 KiB) / 1 KiB) KiB = 2154496 B, 48128 B over the
+trigger-order cap. The combined engine was not built locally: CI measured it at 19656961 B
+before the last 3261 B of Derive growth, and rule 17 over 19656961 + 3261 B gives 19671040 B.
+The combined artifact carries no seal, and the `WASM caps` workflow only raises caps, so a
+higher CI measurement raises the combined cap; a lower one leaves it.
+
+## 2026-12-10 — Derive trigger orders
+
+Derive gains stop and take-profit trigger orders and the trigger-order read (TEAL-229), merged
+onto the amend branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132
+measured 2096008 B (web and Node identical); rule 17 gives ceil((2096008 + 10 KiB) / 1 KiB) KiB
+= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19608576 B;
+it was not built locally. CI's sealed measurement replaces either if it differs.
+
 ## 2026-12-10 — Derive amend by replace
 
 Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A
@@ -4894,3 +4965,36 @@ of master's combined module. This supersedes the two earlier #4173 combined note
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19599786 (job 149027605243) | 19595264 | 19610624 |
+
+## 2026-12-11 — #4208 raises caps at 6d03d8bf
+
+At #4208 head `6d03d8bf`, Rust SDK run 48734464648 measures the module below over
+its cap; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Cause: TEALSTREET-NEXT-F5Z's frame-fed `frontendOpenOrders` entry-link read
+(`Request::AmendLinks`, `Job::entry_link`) in `sdk-rs/venues/hyperliquid`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2616868 (job 149812052393) | 2615296 | 2627584 |
+
+At head `5272298d`, Rust SDK run 48763594800 measures the combined module over its cap
+by the same change; it is raised by the same rule.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710414 (job 149910379968) | 19709952 | 19721216 |
+
+## 2026-12-11 — #4210 raises caps at 8e8772b8
+
+At #4210 head `8e8772b8`, Rust SDK run 48745001487 measures the module below over
+its cap; every other family's size passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth: lighter 2580379 B against its 2545664 B cap (+34715 B over the cap).
+Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-crypto/secp256k1`, linking the k256 signing arm (`Secp256k1Digest`) that the lighter family did not carry before.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |

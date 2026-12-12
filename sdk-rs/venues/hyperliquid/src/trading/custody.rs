@@ -67,7 +67,7 @@ impl Hyperliquid {
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
-                safe_cex_engine::request_context::Error::Capacity.venue_error(),
+                job.amend_error(safe_cex_engine::request_context::Error::Capacity.venue_error()),
             );
             return;
         }
@@ -75,7 +75,7 @@ impl Hyperliquid {
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, error.venue_error());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
                     return;
                 }
                 selection.authority(identity)
@@ -83,7 +83,9 @@ impl Hyperliquid {
             _ => {
                 cx.refuse_command(
                     Operation::Mutation,
-                    not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    job.amend_error(
+                        not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    ),
                 );
                 return;
             }
@@ -95,7 +97,7 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, error.venue_error());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -123,7 +125,7 @@ impl Hyperliquid {
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
-            let _ = cx.fail_preflight(&preflight, error.venue_error());
+            let _ = cx.fail_preflight(&preflight, job.amend_error(error.venue_error()));
             return;
         }
         job.custody = Some(Custody {
@@ -575,7 +577,7 @@ impl Hyperliquid {
         reporter: UnknownReporter,
     ) {
         let result = result.map_err(|error| {
-            let error = job.journal.failure(error);
+            let error = job.journal.failure(job.amend_error(error));
             if matches!(reporter, UnknownReporter::Venue) {
                 match &job.batch {
                     Some(batch) => {
@@ -737,7 +739,7 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 };
 const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
-const POST_ONLY: &str = "Post only order would have immediately matched";
+pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
@@ -794,34 +796,53 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
     };
 // Official Error responses / PerpMargin is a definite per-row rejection.
 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
+    place_refusal("Insufficient margin to place order."),
+    // BadAloPx: the normalized native row message proves post-only would match.
+    // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+    safe_cex_engine::classify::Row {
+        key: safe_cex_engine::classify::Key::Message(POST_ONLY),
+        verdict: safe_cex_engine::classify::Verdict::RefusedCause(
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ),
+        only: Some(safe_cex_engine::classify::Intent::Place),
+    },
+    place_refusal(REDUCE_ONLY),
+    place_refusal("Order must have minimum value of $10."),
+    place_refusal("Order could not immediately match against any resting orders."),
+    place_refusal("Order has invalid price."),
+    place_refusal("Order has invalid size."),
+    place_refusal("Order has zero size."),
+    place_refusal("Builder fee has not been approved."),
+    place_refusal("Reduce-only is invalid for spot trading."),
+    // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
+    // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
+    place_refusal("Placing trigger orders is not enabled on spot trading yet."),
+];
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
-    rows: &[
-        place_refusal("Insufficient margin to place order."),
-        // BadAloPx: the normalized native row message proves post-only would match.
-        // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
-        safe_cex_engine::classify::Row {
-            key: safe_cex_engine::classify::Key::Message(POST_ONLY),
-            verdict: safe_cex_engine::classify::Verdict::RefusedCause(
-                safe_cex_engine::ErrorCause::PostOnlyWouldTake,
-            ),
-            only: Some(safe_cex_engine::classify::Intent::Place),
-        },
-        place_refusal(REDUCE_ONLY),
-        place_refusal("Order must have minimum value of $10."),
-        place_refusal("Order could not immediately match against any resting orders."),
-        place_refusal("Order has invalid price."),
-        place_refusal("Order has invalid size."),
-        place_refusal("Order has zero size."),
-        place_refusal("Builder fee has not been approved."),
-        place_refusal("Reduce-only is invalid for spot trading."),
-        // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
-        // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
-        place_refusal("Placing trigger orders is not enabled on spot trading yet."),
-    ],
+    rows: &PLACE_REFUSALS,
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
     status: &[],
 };
+/// "Error placing new order during modify: …" carries the new order's own placement
+/// refusal, after HL's cancel ran: the same rows, read under the modify's Amend intent.
+pub(super) const MODIFY_PLACEMENT: safe_cex_engine::classify::CodeTable =
+    safe_cex_engine::classify::CodeTable {
+        rows: &scoped(PLACE_REFUSALS, safe_cex_engine::classify::Intent::Amend),
+        ..BATCH
+    };
+const fn scoped<const N: usize>(
+    mut rows: [safe_cex_engine::classify::Row; N],
+    intent: safe_cex_engine::classify::Intent,
+) -> [safe_cex_engine::classify::Row; N] {
+    let mut index = 0;
+    while index < N {
+        rows[index].only = Some(intent);
+        index += 1;
+    }
+    rows
+}
 impl Request {
     pub(crate) fn reconciliation(
         &self,

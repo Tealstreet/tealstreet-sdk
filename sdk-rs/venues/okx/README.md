@@ -108,10 +108,11 @@ This PR remains stacked on #3348; re-merge master after that dependency lands.
 Stop-after-Unknown is a recorded parity exception (Sean/daxx, 2026-11-08).
 When a native response leaves a write unproven, the rest of that action stays
 unsent, including signature-looking replies and protective replacements. The
-terminal preserves accepted IDs and indexed placement facts, identifies the
-unconfirmed request, and says `We couldn’t confirm this change. Check your open orders before trying again.`.
+terminal preserves accepted IDs and indexed placement facts and says
+`We couldn’t confirm this change. Check your open orders before trying again.`.
+The request itself stays out of that text (TEAL-481); the Requests Log records it.
 The venue emits one `order.outcome_unknown` event with the command, accepted
-count and unconfirmed request. Late acknowledgements cannot restart the action
+count and the unconfirmed request's order identity. Late acknowledgements cannot restart the action
 or emit another terminal/event. Proven signature refusals and definite native
 cancel-row refusals retain their existing resend/continuation behavior.
 

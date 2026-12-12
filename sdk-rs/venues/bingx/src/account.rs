@@ -146,6 +146,8 @@ pub struct Account {
     source_orders_owed: bool,
     /// A streamed open order lacked attachment proof while a read older than it was in flight.
     attachment_proof_owed: bool,
+    /// This account's signing clock against BingX (`crate::clock`).
+    pub(crate) clock: crate::clock::State,
     positions_in_flight: Option<u64>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
@@ -1670,6 +1672,8 @@ impl Account {
         typed: Option<&VenueError>,
         credentials: &Credentials,
     ) {
+        // Only this failure may carry the resend clock note; never a later one.
+        let clock_detail = self.clock.detail.take();
         if matches!(&request,Request::ListenKey{epoch}|Request::Keepalive{epoch} if *epoch!=self.epoch)
         {
             return;
@@ -1702,10 +1706,13 @@ impl Account {
         if let Some(error) = typed.filter(|error| error.kind == Some(ErrorKind::RateLimited)) {
             cx.retried_failure_error("bingx.account:private", error);
         } else {
-            cx.retried_failure(
-                "bingx.account:private",
-                format!("BingX private request failed: {error}"),
-            );
+            let message = format!("BingX private request failed: {error}");
+            match clock_detail {
+                Some(detail) => {
+                    cx.retried_failure_detail("bingx.account:private", &message, &detail)
+                }
+                None => cx.retried_failure("bingx.account:private", message),
+            }
         }
         match request {
             Request::ListenKey { .. } => {
@@ -2281,6 +2288,18 @@ fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta 
     )
 }
 
+/// Whether one REST order row is `id` and, under the open-orders rule, proves it
+/// carried no TP/SL, parent or group.
+pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
+    open_order::protection_evidence(item)
+        .is_some_and(|evidence| !evidence.linked && evidence.id == id)
+        && open_order::parse(item, cx).is_ok_and(|parsed| {
+            parsed.order.id == id
+                && parsed.fields.is_empty()
+                && parsed.metadata.is_some_and(|meta| meta.3 == Some(false))
+        })
+}
+
 fn native_protection(native: &NativeOrder<'_>) -> bool {
     native
         .parent_order_id
@@ -2320,11 +2339,16 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
     {
         return None;
     }
-    let quantity = native.quantity.filter(|q| q.is_finite() && *q > 0.0)?;
     let stop = matches!(
         native.kind.as_ref(),
         "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
     );
+    // A full-position stop reads quantity 0 and closes whatever the position holds (F51).
+    let full = matches!(native.kind.as_ref(), "STOP_MARKET" | "TAKE_PROFIT_MARKET")
+        && native.close_position == Some(true);
+    let quantity = native
+        .quantity
+        .filter(|q| q.is_finite() && (*q > 0.0 || (full && *q == 0.0)))?;
     if !stop && !(native.kind == "LIMIT" && native.reduce_only == Some(true)) {
         return None;
     }

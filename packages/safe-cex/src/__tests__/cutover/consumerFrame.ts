@@ -56,6 +56,7 @@ export function consumerFrame(
             (m.isPerpetual ? 8 : 0) |
             (m.isExpiring ? 16 : 0) |
             (m.isReadOnly ? 32 : 0) |
+            (m.isolatedOnly ? 64 : 0) |
             (quantityUnits << 8),
         ),
       ],

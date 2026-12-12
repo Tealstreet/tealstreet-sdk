@@ -1203,6 +1203,7 @@ fn market_rows(
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: meta.isolated_only().then_some(true),
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1340,6 +1341,7 @@ fn spot_rows(
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         });
@@ -1415,9 +1417,6 @@ impl Venue for Hyperliquid {
 
     fn fence_uncertain_placements(&self) -> bool {
         true
-    }
-    fn enforces_reduce_only(&self, store: &safe_cex_engine::Store, symbol: &str) -> bool {
-        !self.spot && store.market(symbol).is_none_or(|m| m.is_spot != Some(true))
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {

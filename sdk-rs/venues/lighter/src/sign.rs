@@ -1,4 +1,5 @@
-//! Native Lighter transaction envelopes and ECgFp5 signing.
+//! Native Lighter transaction envelopes, signed by a standard (ECgFp5
+//! Schnorr) or ECDSA (secp256k1) API key.
 use safe_cex_crypto::lighter::poseidon2_hash_fp5;
 #[cfg(test)]
 use safe_cex_crypto::lighter::schnorr_sign;
@@ -96,12 +97,46 @@ pub fn chain_id(robinhood: bool, testnet: bool) -> u32 {
     }
 }
 
-/// The public signing scope: chain, account and API key slot.
+/// The API key type in the slot. Both sign the same 40-byte Poseidon2 tx hash;
+/// lighter-go's `ECDSAKeyManager` differs only in the final step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyScheme {
+    /// The standard key: ECgFp5 Schnorr, an 80-byte `s || e` signature.
+    #[default]
+    Schnorr,
+    /// A secp256k1 key over the EIP-191 digest of the tx hash (or of the raw
+    /// auth message): a 64-byte `r || s` signature, no recovery id.
+    Ecdsa,
+}
+impl KeyScheme {
+    fn algorithm(self) -> Algorithm {
+        match self {
+            Self::Schnorr => Algorithm::SchnorrDigest,
+            Self::Ecdsa => Algorithm::Secp256k1Digest,
+        }
+    }
+    /// The wire signature from one provider value: Schnorr's 80 bytes as is,
+    /// a `Secp256k1Digest` `r || s || recovery` without its recovery id.
+    fn signature(self, value: &[u8]) -> Result<&[u8], SignError> {
+        match (self, value) {
+            (Self::Schnorr, value) if value.len() == 80 => Ok(value),
+            (Self::Ecdsa, [signature @ .., recovery])
+                if signature.len() == 64 && *recovery <= 1 =>
+            {
+                Ok(signature)
+            }
+            _ => Err(SignError::InvalidResult),
+        }
+    }
+}
+
+/// The public signing scope: chain, account, API key slot and its key type.
 #[derive(Clone, Copy, Debug)]
 pub struct Account {
     chain_id: u32,
     account_index: u64,
     api_key_index: u8,
+    scheme: KeyScheme,
 }
 impl Account {
     pub fn new(chain_id: u32, account_index: u64, api_key_index: u8) -> Result<Self, String> {
@@ -113,7 +148,12 @@ impl Account {
             chain_id,
             account_index,
             api_key_index,
+            scheme: KeyScheme::Schnorr,
         })
+    }
+    pub fn with_scheme(mut self, scheme: KeyScheme) -> Self {
+        self.scheme = scheme;
+        self
     }
 }
 
@@ -724,13 +764,23 @@ impl SignStep for TxRecipe {
         for (tx, nonce) in &self.txs {
             let input = tx_input(&self.account, tx, *nonce, now_ms)
                 .map_err(|_| SignError::InvalidRequest)?;
-            // Entropy is not secret on its own: the nonce is keyed by the scalar.
-            let mut payload = Vec::with_capacity(32 + input.preimage.len());
-            payload.resize(32, 0);
-            dispatch.signing_bytes(&mut payload)?;
-            payload.extend_from_slice(&input.preimage);
+            let payload = match self.account.scheme {
+                KeyScheme::Schnorr => {
+                    // Entropy is not secret on its own: the nonce is keyed by the scalar.
+                    let mut payload = Vec::with_capacity(32 + input.preimage.len());
+                    payload.resize(32, 0);
+                    dispatch.signing_bytes(&mut payload)?;
+                    payload.extend_from_slice(&input.preimage);
+                    payload
+                }
+                // RFC6979: deterministic, so no entropy. Schnorr signs this same tx hash.
+                KeyScheme::Ecdsa => safe_cex_crypto::ethereum::ethereum_message_hash(
+                    &poseidon2_hash_fp5(&input.preimage).map_err(|_| SignError::InvalidRequest)?,
+                )
+                .to_vec(),
+            };
             operations.push(Operation::Sign {
-                algorithm: Algorithm::SchnorrDigest,
+                algorithm: self.account.scheme.algorithm(),
                 key: self.identity.signing_ref()?.clone(),
                 payload: vec![PayloadPart::Bytes { bytes: payload }],
             });
@@ -778,15 +828,13 @@ impl SignStep for TxRecipe {
         if digest.as_slice() != commitment || signatures.len() != prepared.len() {
             return Err(SignError::InvalidResult);
         }
+        let scheme = self.account.scheme;
         let signed = prepared
             .into_iter()
             .zip(signatures)
             .map(|(input, signature)| {
-                if signature.len() != 80 {
-                    return Err(SignError::InvalidResult);
-                }
                 input
-                    .finish(signature)
+                    .finish(scheme.signature(signature)?)
                     .map_err(|_| SignError::InvalidResult)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -936,10 +984,19 @@ impl SignStep for AuthRecipe {
         let deadline = (stamp / 1000.).floor() as u64 + 60;
         let (message, data) =
             auth_message(&self.account, deadline).map_err(|_| SignError::InvalidRequest)?;
-        let mut payload = Vec::with_capacity(32 + data.len());
-        payload.resize(32, 0);
-        dispatch.signing_bytes(&mut payload)?;
-        payload.extend_from_slice(&data);
+        let payload = match self.account.scheme {
+            KeyScheme::Schnorr => {
+                let mut payload = Vec::with_capacity(32 + data.len());
+                payload.resize(32, 0);
+                dispatch.signing_bytes(&mut payload)?;
+                payload.extend_from_slice(&data);
+                payload
+            }
+            // lighter-go ConstructAuthToken: ECDSA signs the raw message, not its Poseidon hash.
+            KeyScheme::Ecdsa => {
+                safe_cex_crypto::ethereum::ethereum_message_hash(message.as_bytes()).to_vec()
+            }
+        };
         self.message = Some(message);
         self.unsigned = Some(Self::unsigned(outbound));
         let statement = statement::auth(&self.account, deadline);
@@ -957,7 +1014,7 @@ impl SignStep for AuthRecipe {
                     }],
                 },
                 Operation::Sign {
-                    algorithm: Algorithm::SchnorrDigest,
+                    algorithm: self.account.scheme.algorithm(),
                     key: self.identity.signing_ref()?.clone(),
                     payload: vec![PayloadPart::Bytes { bytes: payload }],
                 },
@@ -980,9 +1037,10 @@ impl SignStep for AuthRecipe {
         let [digest, signature] = result.values.as_slice() else {
             return Err(SignError::InvalidResult);
         };
-        if digest.as_slice() != commitment || signature.len() != 80 {
+        if digest.as_slice() != commitment {
             return Err(SignError::InvalidResult);
         }
+        let signature = self.account.scheme.signature(signature)?;
         let token = format!("{message}:{}", safe_cex_crypto::hex(signature));
         match (&self.placement, outbound) {
             (AuthPlacement::Query, Action::Http(http)) => {

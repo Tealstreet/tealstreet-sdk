@@ -55,6 +55,7 @@ pub mod repair;
 pub mod request_budget;
 pub mod request_context;
 pub mod resource_ids;
+pub mod restart_state;
 pub mod selected_read;
 #[cfg(feature = "sign-meta")]
 pub mod sign_meta;
@@ -97,10 +98,10 @@ pub use engine::{
     DEFAULT_COMMAND_WAIT_MS, Engine, EngineUnknownOutcome, Event, Fill, FillFinancials,
     HttpReadClass, HttpRelease, HttpRequest, MAX_COMMAND_WAIT_MS, MergedScopeAuth, Method, Notice,
     PollTimerBounds, Query, ROUTE_EXHAUSTED_CLOSE, RequestId, RequestRoute, Response,
-    SigningTarget, SocketChannel, SocketContext, SocketId, SocketSpec, SubscriptionTopic, TimerId,
-    UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT, UnknownOutcomeTelemetry, Venue, VenueAction,
-    WebSocketCommit, WebSocketHandoff, WebSocketWrite, WebSocketWriteBinding,
-    unsupported_venue_action,
+    SETTING_GUIDANCE, SigningTarget, SocketChannel, SocketContext, SocketId, SocketSpec,
+    SubscriptionTopic, TimerId, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT,
+    UnknownOutcomeTelemetry, Venue, VenueAction, WebSocketCommit, WebSocketHandoff, WebSocketWrite,
+    WebSocketWriteBinding, unsupported_venue_action,
 };
 pub use error::{
     BuilderAuthorization, BuilderAuthorizationReason, ErrorCause, ErrorKind, Outcome, Partial,

@@ -215,8 +215,101 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - the new `order_id` completes the command.
   - A reply that cancelled the old order but carries `create_order_error` fails
     the command with no outcome, because the old order is gone.
-- **Not yet:** trigger orders, leverage, margin type and position mode. These are
-  refused as unsupported.
+- **Trigger orders** (PR 5): StopLoss and TakeProfit are market orders with
+  `trigger_type` `stoploss`/`takeprofit` and `trigger_price_type` `mark`. The
+  trigger is `triggerPrice`, or else `price`.
+  - Any trigger type other than mark is refused; Derive supports only mark.
+  - The limit is the live band scaled from the mark to the trigger:
+    `trigger × maxp / mark` for a buy and `trigger × minp / mark` for a sell,
+    rounded inward. Derive refuses a trigger whose limit is unfillable (11055).
+  - The signature lasts 60 days; Derive requires 30 to 90.
+  - Untriggered orders are not in `open_orders`, so each snapshot also reads
+    `private/get_trigger_orders`; both lists commit together.
+  - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
+    Cancel-by-symbol also cancels each stored trigger on that symbol after
+    `cancel_by_instrument`, because one left behind can still fire.
+  - Derive refuses replacing a trigger (11054); amend accepts only limit orders.
+- **Not yet:** conditional limit orders, attached TP/SL, leverage, margin type and
+  position mode. These are refused as unsupported.
+
+## History (PR 6)
+
+`Query::Fills` reads `private/get_trade_history`, `Query::OrderHistory` reads
+`private/get_order_history` and `Query::Income` reads trades, then
+`private/get_funding_history`. All three page by number from 1 with `page_size` 1000.
+
+- **Window end fixed at the first page.** `to_timestamp` (`end_timestamp` for funding) is the
+  caller's `to` or the command time, and every later page sends the same value, so rows
+  that land during the walk cannot shift a page.
+- **Stop at `num_pages`.** The venue answers a page past `num_pages` with the last page,
+  so a walk that relied on an empty page would loop. When another page is still needed, a
+  nonempty page of only repeated identities stalls the walk as incomplete; a repeated final
+  page completes it, and an empty page before the last continues it.
+- **Order history has no instrument filter.** The symbol is applied locally. It holds only
+  terminal orders; live trigger orders come from `get_trigger_orders`.
+  Derive sets `rejectOrderHistoryFilters`: the venue has no order id or status filter,
+  so a read asking for either is refused rather than answered unfiltered.
+- **Income.** Each trade gives `REALIZED_PNL` (`realized_pnl_excl_fees`) and `COMMISSION`,
+  or `REBATE` when the fee is negative, with ids `<trade_id>:pnl` and `<trade_id>:fee`.
+  Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`, only
+  once their `batch_status` is `Settled`: a batch still in progress or failed at any stage
+  has not reached the account. A funding page names no subaccount; each event does, and one
+  naming another subaccount fails the read. The funding event's `pnl` is the periodic perp
+  settlement. It is not income: it would double
+  count the trades' realized PnL. An `incomeType` filter skips any stage it excludes.
+- **Limits.** A window with `from` and no `limit` walks to its start. Otherwise the default
+  is 1000 rows. Rows are sorted newest first and truncated.
+- **Live check pending.** The newest-first page order is assumed from the docs. The first
+  funded-account read must confirm it, because stopping a walk early at `limit` depends on it.
+
+## Beta admission (PR 7)
+
+Derive joins the Rust beta roster (`BETA_VENUES`, `beta-venues.mjs`), and its
+WASM family joins the generated beta loader. The construction rule sets
+`betaAdmitted: true`. Only local session-key accounts are admitted: remote and
+payload signing stay disabled until hosted signing (PR 8), so beta admission
+refuses an account that is not `publicDataOnly` and is configured with a signing callback.
+A `publicDataOnly` account is admitted even with a callback, which it never uses. Hosted
+signing (PR 8) lifts the refusal for server signing, but not for an SDK `remoteSigner`; see
+below. Production availability remains a separate gate, in NX's exchange metadata.
+
+## Hosted signing (PR 8)
+
+COSIGNED and DELEGATED follow the wallet-venue pattern of GRVT, Hyperliquid and TxFlow.
+Every Derive sign request opens with `Sha256{statement}`: `derive-login/1` (the login
+stamp and owner wallet) for headers and the socket login, and `derive-order/1` for an order
+or replace. An order statement carries the owner, network, subaccount, nonce, expiry, login
+stamp and the trade data. The venue derives its own digests from the statement through the
+same derivation the device runs, so the two cannot disagree. Only the device also binds the
+nonce to the stamp: the engine's nonce comes from the raw host clock and its stamp from the
+calibrated protocol clock, which sit apart after a suspend or a clock correction, and a LOCAL
+order must still sign then. A COSIGNED device would refuse such an order; that is one of the
+gaps COSIGNED waits on.
+
+- **Device (`hosted_wallet`).** `derive-address` returns the session key's address only for
+  the device's own wallet. `derive-login` and `derive-order` rebuild the digests for the
+  device's own wallet, its own signer address and its account's network. They refuse any
+  of these:
+  - a stamp more than 60 s from the device clock;
+  - an expiry past 120 days or already passed;
+  - a nonce off the stamp;
+  - an unknown field.
+
+  The module is fixed to the trade module, so no statement can sign a transfer or a
+  withdrawal.
+- **Remote signer.** `Family::Derive` binds the address at setup. It forwards a login
+  (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
+  The venue checks that each signature recovers to the bound address over its own digest.
+- **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. Its
+  account identity is the opaque owner wallet, scoped to the Tealstreet user. What a second
+  session key for a live account should do (replace the signer, be refused, or be a separate
+  account) is undecided (TEAL-503); today it joins the existing resident, which keeps
+  signing with the key it was built with. This is an open gap, not the intended contract.
+- **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
+  admission refuses a private Derive account with a `remoteSigner` callback
+  (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).
+- **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
+  funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
 
 ## Attribution
 

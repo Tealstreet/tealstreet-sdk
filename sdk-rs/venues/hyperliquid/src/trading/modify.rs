@@ -1,6 +1,6 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
-use super::custody::{MODIFY, NOT_MODIFIABLE, table_message};
+use super::custody::{MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message};
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
@@ -19,9 +19,6 @@ pub(super) const QUOTE_UNAVAILABLE: &str =
     "a fresh opposing quote is unavailable; load the order book and try again";
 const QUOTE_MAX_AGE_MS: f64 = 5_000.;
 const QUOTE_MAX_FUTURE_SKEW_MS: f64 = 1_000.;
-/// HL pushes bbo only on change, so a quiet book's quote can expire between sizing and
-/// release; one that would not stay fresh this much longer is re-read first (F3N).
-const QUOTE_HEADROOM_MS: f64 = 1_000.;
 
 pub(super) struct Quote {
     symbol: String,
@@ -29,28 +26,39 @@ pub(super) struct Quote {
     levels: [Option<crate::wire::Level>; 2],
 }
 
+fn post_only_lost_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} order was cancelled but not replaced: Hyperliquid treats amended orders as post-only and the new price would have filled immediately. Place it again if you still want it."
+    )
+}
+
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
 }
 
-/// `headroom` ages the quote only; future skew is always judged at `now`.
-fn fresh(time: f64, now: f64, headroom: f64) -> bool {
-    time.is_finite()
-        && time - now <= QUOTE_MAX_FUTURE_SKEW_MS
-        && now + headroom - time <= QUOTE_MAX_AGE_MS
+pub(super) fn quote_refusal(symbol: &str, detail: &str, linked: bool) -> VenueError {
+    if linked && detail == POST_ONLY_CROSSES {
+        safe_cex_engine::protective_amend::refused(Some(protective::LINKED_ENTRY.into()))
+    } else {
+        not_sent(unchanged(symbol, detail))
+    }
+}
+
+fn fresh(time: f64, now: f64) -> bool {
+    time.is_finite() && time - now <= QUOTE_MAX_FUTURE_SKEW_MS && now - time <= QUOTE_MAX_AGE_MS
 }
 
 fn check_quote(
     level: Option<&crate::wire::Level>,
     time: f64,
-    (now, headroom): (f64, f64),
+    now: f64,
     order_side: OrderSide,
     price: f64,
 ) -> Result<(), &'static str> {
     let level = level
         .filter(|l| l.px.is_finite() && l.px > 0. && l.sz.is_finite() && l.sz > 0.)
         .ok_or(QUOTE_UNAVAILABLE)?;
-    if !fresh(time, now, headroom) {
+    if !fresh(time, now) {
         return Err(QUOTE_UNAVAILABLE);
     }
     let crosses = if order_side == OrderSide::Buy {
@@ -72,15 +80,6 @@ impl Hyperliquid {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
     ) -> Result<(), &'static str> {
-        self.amend_quote_check_at(cx, opts, 0.)
-    }
-
-    fn amend_quote_check_at(
-        &self,
-        cx: &Cx<'_, Pending>,
-        opts: &PlaceOrderOpts,
-        headroom: f64,
-    ) -> Result<(), &'static str> {
         let market = cx.store.market(&opts.symbol).ok_or(QUOTE_UNAVAILABLE)?;
         let price: f64 = price_wire(
             opts.price.unwrap_or(0.),
@@ -90,19 +89,18 @@ impl Hyperliquid {
         .map_err(|_| QUOTE_UNAVAILABLE)?
         .parse()
         .map_err(|_| QUOTE_UNAVAILABLE)?;
-        let at = (cx.protocol_now(), headroom);
+        let at = cx.protocol_now();
         self.modify_quote_check(&opts.symbol, opts.side, price, at)
     }
 
-    /// `at` is the venue time and the extra age a quote must still survive.
+    /// `now` is calibrated venue time; no extra quote-age margin gates a write.
     pub(crate) fn modify_quote_check(
         &self,
         symbol: &str,
         order_side: OrderSide,
         price: f64,
-        at: (f64, f64),
+        now: f64,
     ) -> Result<(), &'static str> {
-        let (now, headroom) = at;
         let side = if order_side == OrderSide::Buy { 1 } else { 0 };
         let acquired = self
             .trading
@@ -115,7 +113,7 @@ impl Hyperliquid {
             return check_quote(
                 quote.levels[side].as_ref(),
                 quote.time,
-                at,
+                now,
                 order_side,
                 price,
             );
@@ -137,8 +135,8 @@ impl Hyperliquid {
                 .flatten()
                 .filter(|(other, _)| *other >= time)
             {
-                if fresh(*newer, now, headroom) {
-                    check_quote(levels[side].first(), *newer, at, order_side, price)?;
+                if fresh(*newer, now) {
+                    check_quote(levels[side].first(), *newer, now, order_side, price)?;
                 }
             }
             (time, level)
@@ -163,7 +161,7 @@ impl Hyperliquid {
                 _ => return Err(QUOTE_UNAVAILABLE),
             }
         };
-        check_quote(level, time, at, order_side, price)
+        check_quote(level, time, now, order_side, price)
     }
 
     pub(super) fn read_missing_amend_quote(
@@ -178,9 +176,7 @@ impl Hyperliquid {
         let Some(Step::Modify { opts, .. }) = job.steps.front() else {
             return false;
         };
-        if job.amend_quote_read
-            || self.amend_quote_check_at(cx, opts, QUOTE_HEADROOM_MS) != Err(QUOTE_UNAVAILABLE)
-        {
+        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
             return false;
         }
         let symbol = opts.symbol.clone();
@@ -224,7 +220,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         if let Some(detail) = detail {
-            self.finish_trade(cx, Err(not_sent(unchanged(symbol, detail))));
+            self.finish_trade(cx, Err(quote_refusal(symbol, detail, job.linked_entry)));
         } else {
             self.release_trade_builder(cx);
         }
@@ -356,8 +352,24 @@ impl Hyperliquid {
             code: NativeCode::None,
             message: table_message(detail),
         };
+        // HL rests every modified order as ALO, even one sent as GTC (fixture
+        // `accepted_new_oid_original_cancelled`), so a price the book reached in flight lands here.
+        let crossed = native.message == POST_ONLY;
+        let text = match crossed {
+            true => post_only_lost_text(&source.symbol),
+            false => native.message.to_owned(),
+        };
+        // A placement refusal HL documents is a known partial beside the applied cancel,
+        // never Unknown, so nothing is fenced behind it (F23). An admitted linked entry's
+        // children may have gone with it, so its loss stays Unknown.
+        let linked = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.linked_entry);
+        let table = if linked { &MODIFY } else { &MODIFY_PLACEMENT };
         let recorded = cx
-            .classify_write(&request.context, &MODIFY, Some(&native), native.message)
+            .classify_write(&request.context, table, Some(&native), text.as_str())
             .and_then(|fact| {
                 cx.http_write_fact(
                     &request.context,
@@ -382,12 +394,13 @@ impl Hyperliquid {
             }]);
             // `finish_trade` notes the lost order and keeps the outcome Unknown, as cancel-replace does.
             job.effective = true;
-            job.replacing_order = Some(source.symbol.clone());
+            // The crossed text already says the order is gone and not replaced.
+            job.replacing_order = (!crossed).then(|| source.symbol.clone());
         }
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
         self.restore_cancel(cx, &request.effect);
-        let error = VenueError::new(native.message)
+        let error = VenueError::new(text)
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
             .venue_message(native.message);

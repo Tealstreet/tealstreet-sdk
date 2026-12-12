@@ -121,6 +121,7 @@ fn released<const REGISTERED: bool>(frame_fed: bool) -> (Engine<Demo<REGISTERED>
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         }]);

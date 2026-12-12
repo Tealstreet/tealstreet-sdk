@@ -24,20 +24,26 @@ pub const LOGIN_ID: &str = "login";
 struct Prepared {
     stamp_ms: u64,
     digest: [u8; 32],
+    statement_hash: [u8; 32],
 }
 
 fn signing(identity: &Identity) -> Result<KeyRef, SignError> {
     Ok(identity.signing_ref()?.clone())
 }
 
+/// `[statement, address, login signature]`: the statement lets a keyless server
+/// ask the device holding the session key, which rebuilds the digest itself.
 fn login_work(
     key: &KeyRef,
+    owner: &str,
     stamp_ms: u64,
     host: &str,
     path: &str,
     method: &str,
 ) -> Result<(SignRequest, Prepared), SignError> {
     let digest = login_digest(stamp_ms);
+    let statement = crate::statement::login(owner, stamp_ms);
+    let statement_hash = safe_cex_crypto::sha256(statement.as_bytes());
     let work = SignRequest {
         receipt: SignReceipt {
             stamp_ms: Some(stamp_ms as f64),
@@ -51,6 +57,11 @@ fn login_work(
             path: path.into(),
         },
         operations: vec![
+            Operation::Sha256 {
+                payload: vec![PayloadPart::Bytes {
+                    bytes: statement.into_bytes(),
+                }],
+            },
             Operation::PublicAddress { key: key.clone() },
             Operation::Sign {
                 algorithm: Algorithm::Secp256k1Digest,
@@ -62,10 +73,17 @@ fn login_work(
         ],
     };
     work.validate()?;
-    Ok((work, Prepared { stamp_ms, digest }))
+    Ok((
+        work,
+        Prepared {
+            stamp_ms,
+            digest,
+            statement_hash,
+        },
+    ))
 }
 
-/// `0x` + r || s || v (27/28) by the provider's own public address (value 0),
+/// `0x` + r || s || v (27/28) by the provider's own public address (value 1),
 /// refusing a high-S signature or one that does not recover to that address.
 pub(crate) fn signature(
     values: &[Vec<u8>],
@@ -79,7 +97,7 @@ pub(crate) fn signature(
     ];
     let signature = values.get(index).ok_or(SignError::InvalidResult)?;
     let address = values
-        .first()
+        .get(1)
         .filter(|a| a.len() == 20)
         .ok_or(SignError::InvalidResult)?;
     let signer = ethereum::get_address(&format!("0x{}", hex(address)))
@@ -162,8 +180,14 @@ impl SignStep for Headers {
         ethereum::get_address(&self.wallet).map_err(|_| SignError::InvalidRequest)?;
         let key = signing(&self.identity)?;
         let (host, path) = split_url(&self.url)?;
-        let (work, prepared) =
-            login_work(&key, dispatch.stamp_ms().floor() as u64, host, path, "POST")?;
+        let (work, prepared) = login_work(
+            &key,
+            &self.wallet,
+            dispatch.stamp_ms().floor() as u64,
+            host,
+            path,
+            "POST",
+        )?;
         self.prepared = Some((work.clone(), prepared));
         Ok(work)
     }
@@ -172,7 +196,10 @@ impl SignStep for Headers {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         self.attest(outbound)?;
         work.validate_result(result)?;
-        let signature = signature(&result.values, 1, &prepared.digest)?;
+        if result.values[0] != prepared.statement_hash {
+            return Err(SignError::InvalidResult);
+        }
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::Http(http) = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -233,6 +260,7 @@ impl SignStep for WsLogin {
         let key = signing(&self.identity)?;
         let (work, prepared) = login_work(
             &key,
+            &self.wallet,
             dispatch.stamp_ms().floor() as u64,
             self.host,
             "/v3/ws",
@@ -245,7 +273,10 @@ impl SignStep for WsLogin {
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         work.validate_result(result)?;
-        let signature = signature(&result.values, 1, &prepared.digest)?;
+        if result.values[0] != prepared.statement_hash {
+            return Err(SignError::InvalidResult);
+        }
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::WsSend { text, .. } = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -276,5 +307,105 @@ impl SignStep for WsLogin {
 
     fn freshness_ms(&self) -> f64 {
         20_000.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safe_cex_crypto::signer::LocalSigner;
+    use safe_cex_engine::{HttpRequest, RequestId, SocketId};
+
+    fn fixture() -> (Identity, LocalSigner) {
+        let key = KeyRef("session-fixture".into());
+        let identity = Identity::new(KeyRef("owner-fixture".into()), Some(key.clone()));
+        let mut signer = LocalSigner::new();
+        signer
+            .insert_declared(key, vec![0x11; 32], Algorithm::Secp256k1Digest)
+            .unwrap();
+        (identity, signer)
+    }
+
+    #[test]
+    fn http_login_apply_requires_the_exact_statement_commitment() {
+        const OWNER: &str = "0x2222222222222222222222222222222222222222";
+        const URL: &str = "https://api.derive.xyz/v3/private/get_subaccount";
+        for corrupt in [false, true] {
+            let (identity, signer) = fixture();
+            let (work, prepared) = login_work(
+                identity.signing_ref().unwrap(),
+                OWNER,
+                1_720_512_000_000,
+                "api.derive.xyz",
+                "/v3/private/get_subaccount",
+                "POST",
+            )
+            .unwrap();
+            let mut result = signer.sign_now(&work).unwrap();
+            if corrupt {
+                result.values[0][0] ^= 1;
+            }
+            let mut step = Headers::new(identity, OWNER.into(), URL.into(), Some("{}".into()));
+            step.prepared = Some((work, prepared));
+            let mut action = Action::Http(HttpRequest {
+                id: RequestId(1),
+                method: Method::Post,
+                url: URL.into(),
+                route: None,
+                timeout_ms: None,
+                headers: vec![("Content-Type", "application/json".into())],
+                signer_headers: vec![],
+                body: Some("{}".into()),
+            });
+            let applied = step.apply(&mut action, &result);
+            let Action::Http(http) = action else {
+                unreachable!()
+            };
+            if corrupt {
+                assert_eq!(applied, Err(SignError::InvalidResult));
+                assert_eq!(http.headers.len(), 1);
+            } else {
+                applied.unwrap();
+                assert_eq!(http.headers.len(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn ws_login_apply_requires_the_exact_statement_commitment() {
+        const OWNER: &str = "0x2222222222222222222222222222222222222222";
+        for corrupt in [false, true] {
+            let (identity, signer) = fixture();
+            let (work, prepared) = login_work(
+                identity.signing_ref().unwrap(),
+                OWNER,
+                1_720_512_000_000,
+                "api.derive.xyz",
+                "/v3/ws",
+                "WS",
+            )
+            .unwrap();
+            let mut result = signer.sign_now(&work).unwrap();
+            if corrupt {
+                result.values[0][0] ^= 1;
+            }
+            let mut step = WsLogin::new(identity, OWNER.into(), "api.derive.xyz");
+            step.prepared = Some((work, prepared));
+            let mut action = Action::WsSend {
+                socket: SocketId(1),
+                text: String::new(),
+            };
+            let applied = step.apply(&mut action, &result);
+            let Action::WsSend { text, .. } = action else {
+                unreachable!()
+            };
+            if corrupt {
+                assert_eq!(applied, Err(SignError::InvalidResult));
+                assert!(text.is_empty());
+            } else {
+                applied.unwrap();
+                assert!(text.contains("public/login"));
+            }
+        }
     }
 }

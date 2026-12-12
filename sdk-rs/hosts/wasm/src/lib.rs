@@ -182,6 +182,14 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::export_restart_state`: venue state kept across a restart.
+    fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// `Engine::restore_restart_state`, for the same account scope only.
+    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
+        false
+    }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
         Err("frame ingest requires a frameFed engine".into())
@@ -369,6 +377,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
+    }
+    fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        Engine::export_restart_state(self, scope)
+    }
+    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        Engine::restore_restart_state(self, scope, record)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -1469,6 +1483,20 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = setSourceClockOffset)]
     pub fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         self.inner.set_source_clock_offset(offset_ms);
+    }
+
+    /// Venue state the host keeps for `scope` (its account) across an engine
+    /// restart, or `undefined` when the venue keeps none. Contains no keys.
+    #[wasm_bindgen(js_name = exportRestartState)]
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        self.inner.export_restart_state(scope)
+    }
+
+    /// Restore a record exported for the same `scope` by an earlier engine;
+    /// `false`, applying nothing, for any other scope or an unreadable record.
+    #[wasm_bindgen(js_name = restoreRestartState)]
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        self.inner.restore_restart_state(scope, record)
     }
 
     #[wasm_bindgen(js_name = applyFrame)]
@@ -2890,6 +2918,161 @@ mod tests {
                 options,
                 "{venue}"
             );
+        }
+    }
+
+    #[cfg(all(
+        feature = "apexomni",
+        feature = "asterdex",
+        feature = "backpack",
+        feature = "binance",
+        feature = "bingx",
+        feature = "bitget",
+        feature = "bitrue",
+        feature = "bitunix",
+        feature = "blofin",
+        feature = "bybit",
+        feature = "coinbase",
+        feature = "cryptocom",
+        feature = "derive",
+        feature = "grvt",
+        feature = "hyperliquid",
+        feature = "kraken",
+        feature = "kucoin",
+        feature = "kucoinspot",
+        feature = "lighter",
+        feature = "mexc",
+        feature = "okx",
+        feature = "orderly",
+        feature = "paradex",
+        feature = "phemex",
+        feature = "polymarket",
+        feature = "txflow",
+        feature = "weex",
+        feature = "woo"
+    ))]
+    #[test]
+    fn every_venue_fence_admits_reduce_only_exactly_where_its_capability_says() {
+        // TEAL-488: the uncertain-placement fence reads `reduce_only_enforced`, the
+        // published capability, so the two agree for every venue and order kind.
+        use safe_cex_engine::model::{Market, OrderType, PlaceOrderOpts};
+        const ENFORCING: [&str; 11] = [
+            "bybit",
+            "bybitdemo",
+            "bybitinverse",
+            "cryptocom",
+            "grvt",
+            "hyperliquid",
+            "kraken",
+            "lighter",
+            "lighter-robinhood",
+            "paradex",
+            "woo",
+        ];
+        let venues = [
+            "coinbase",
+            "coinbasespot",
+            "apexomni",
+            "asterdex",
+            "binance",
+            "binancespot",
+            "binanceinverse",
+            "backpack",
+            "binancepm",
+            "bitget",
+            "bitgetusdc",
+            "bitgetinverse",
+            "blofin",
+            "bitrue",
+            "bitunix",
+            "grvt",
+            "mexc",
+            "woo",
+            "bingx",
+            "bybit",
+            "bybitinverse",
+            "bybitspot",
+            "bybitdemo",
+            "hyrotrader",
+            "cryptocom",
+            "kucoin",
+            "kucoinspot",
+            "polymarket",
+            "hyperliquid",
+            "hyperliquidspot",
+            "paradex",
+            "txflow",
+            "kraken",
+            "krakenspot",
+            "lighter",
+            "lighter-robinhood",
+            "weex",
+            "phemex",
+            "kodiakfi",
+            "mode",
+            "what",
+            "woofi",
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+        ];
+        let market = |symbol: &str, is_spot: bool| -> Market {
+            let mut market: Market = serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap();
+            market.is_spot = Some(is_spot);
+            market
+        };
+        let mut store = safe_cex_engine::Store::default();
+        store.set_markets(vec![market("PERP", false), market("SPOT", true)]);
+        let kinds = [
+            (OrderType::Market, "market"),
+            (OrderType::Limit, "limit"),
+            (OrderType::Conditional, "conditional"),
+            (OrderType::StopLoss, "stop_market"),
+            (OrderType::TakeProfit, "take_profit_market"),
+            (OrderType::TrailingStopLoss, "trailing_stop_market"),
+        ];
+        for venue in venues {
+            let options = if venue == "txflow" {
+                r#"{"publicDataOnly":true,"testnet":true}"#.to_owned()
+            } else if venue == "hyrotrader" {
+                r#"{"publicDataOnly":true,"endpoints":{"rest":"https://hyro.test","publicWs":"wss://hyro.test/public","privateWs":"wss://hyro.test/private"}}"#.to_owned()
+            } else {
+                r#"{"publicDataOnly":true}"#.to_owned()
+            };
+            let Ok(engine) = super::WasmEngine::new(venue, &options, None) else {
+                panic!("{venue} engine constructs");
+            };
+            let capabilities = engine.inner.capabilities();
+            assert_eq!(
+                capabilities.enforces_reduce_only,
+                ENFORCING.contains(&venue),
+                "{venue}"
+            );
+            for (kind, wire) in kinds {
+                for symbol in ["PERP", "SPOT", "UNLISTED"] {
+                    for reduce_only in [None, Some(false), Some(true)] {
+                        let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
+                            "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                            "price": 90, "triggerPrice": 90, "reduceOnly": reduce_only
+                        }))
+                        .unwrap();
+                        assert_eq!(order.kind, kind);
+                        assert_eq!(
+                            capabilities.reduce_only_enforced(&store, &order),
+                            capabilities.enforces_reduce_only
+                                && symbol == "PERP"
+                                && reduce_only == Some(true),
+                            "{venue} {kind:?} {symbol} {reduce_only:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

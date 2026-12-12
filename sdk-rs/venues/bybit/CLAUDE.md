@@ -27,3 +27,7 @@ replaying subscriptions; unknown topics produce one grouped warning. See
 Options list and expire mid-session: an option-only background walk merges rows in
 place and expired options stay inactive (TEAL-425). See
 [`README.md`](README.md#option-listing-teal-425).
+
+Linear and inverse entries send attached legs as `tpslMode: Partial` on every lot, so each
+stop covers only its own order; HyroTrader ignores `tpslMode` and stays Full. See
+[`README.md`](README.md#attached-stops-are-order-scoped-teal-478).

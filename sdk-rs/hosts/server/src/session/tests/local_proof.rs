@@ -58,6 +58,69 @@ fn response(request: &Request, seed: u8) -> String {
     json!({"t":"sign-res", "d":serde_json::to_value(response).unwrap()}).to_string()
 }
 
+#[tokio::test(start_paused = true)]
+async fn another_users_join_completes_while_one_users_fresh_key_proofs_wait() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = registry(false);
+            let resident = crate::accounts::testing::trading_account(&registry, "bob", &init());
+            let mut pending = Vec::new();
+            for seed in 10..18 {
+                let (mut session, mut sent) = user_session(registry.clone(), "alice");
+                let mut payload = init();
+                payload.key = base64::engine::general_purpose::STANDARD
+                    .encode(safe_cex_crypto::ed25519::public_key(&[seed; 32]).unwrap());
+                session.init(payload).await.unwrap();
+                if seed == 10 {
+                    let _unanswered = challenge(&mut sent).await;
+                }
+                pending.push((session, sent));
+            }
+            let (mut excess, mut refused) = user_session(registry.clone(), "alice");
+            let mut excess_done = excess.take_verified();
+            excess.init(init()).await.unwrap();
+            excess
+                .verification_completed(excess_done.recv().await.unwrap())
+                .await
+                .unwrap();
+            let refusal: Value = serde_json::from_str(&refused.try_recv().unwrap()).unwrap();
+            let options = &refusal["d"]["data"][1];
+            assert_eq!(options["transient"], true);
+            assert_eq!(options["stage"], "capacity");
+            assert_eq!(options["error_kind"], "rateLimited");
+            assert!(excess.pending_verifications.is_empty());
+
+            let (mut delegated, mut delegated_sent) = user_session(registry.clone(), "alice");
+            delegated.open_probed_handover(InitPayload {
+                signing_mode: Some("delegated".into()),
+                ..init()
+            });
+            let refusal: Value = serde_json::from_str(&delegated_sent.try_recv().unwrap()).unwrap();
+            assert_eq!(refusal["d"]["data"][1]["stage"], "capacity");
+            assert_eq!(refusal["d"]["data"][1]["error_kind"], "rateLimited");
+            assert_eq!(refusal["d"]["data"][1]["transient"], true);
+
+            let (mut bob, mut sent) = user_session(registry.clone(), "bob");
+            let mut done = bob.take_verified();
+            let start = tokio::time::Instant::now();
+            bob.init(init()).await.unwrap();
+            let request = challenge(&mut sent).await;
+            bob.handle(&response(&request, 7)).await.unwrap();
+            let completion = done.recv().await.unwrap();
+            bob.verification_completed(completion).await.unwrap();
+            assert!(Arc::ptr_eq(&bob.joined["acct"].account, &resident));
+            assert!(start.elapsed() < Duration::from_millis(500));
+            assert!(pending.iter().all(|(session, _)| session.joined.is_empty()));
+            for (session, _) in pending {
+                session.close();
+            }
+            bob.close();
+            excess.close();
+            delegated.close();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn local_proof_correct_key_attaches_only_after_verification() {
     tokio::task::LocalSet::new()
@@ -89,6 +152,39 @@ async fn local_proof_correct_key_attaches_only_after_verification() {
             session.verification_completed(completed).await.unwrap();
             assert!(Arc::ptr_eq(&session.joined["acct"].account, &resident));
             assert!(registry.holds(&resident, session.socket));
+            session.close();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn construction_capacity_after_successful_proof_keeps_its_typed_stage() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = registry(false);
+            let (mut session, mut sent) = user_session(registry.clone(), "alice");
+            let mut done = session.take_verified();
+            session.init(init()).await.unwrap();
+            let request = challenge(&mut sent).await;
+            session.handle(&response(&request, 7)).await.unwrap();
+            let completion = done.recv().await.unwrap();
+            assert!(completion.probe.as_ref().unwrap().permit.is_ok());
+            let mut held = Vec::new();
+            for seed in 10..18 {
+                let mut payload = init();
+                payload.key = base64::engine::general_purpose::STANDARD
+                    .encode(safe_cex_crypto::ed25519::public_key(&[seed; 32]).unwrap());
+                held.push(registry.probe_permit("alice", &payload).unwrap());
+            }
+            session.verification_completed(completion).await.unwrap();
+            let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let options = &refusal["d"]["data"][1];
+            assert_eq!(options["transient"], true);
+            assert_eq!(options["stage"], "capacity");
+            assert_eq!(options["error_kind"], "rateLimited");
+            assert_eq!(registry.account_count(), 0);
+            assert!(session.joined.is_empty());
+            drop(held);
             session.close();
         })
         .await;

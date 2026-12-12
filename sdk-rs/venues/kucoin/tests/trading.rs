@@ -79,6 +79,7 @@ impl Harness {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -736,8 +737,14 @@ fn released_signature_refusal_then_signer_refused_resend_is_unknown() {
             assert!(h.done(1).is_err(), "{write} at {status}");
             let error = h.failures.last().unwrap();
             assert_eq!(error.outcome, Some(Outcome::Unknown), "{write} at {status}");
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(write, "leverage" | "margin" | "mode") {
+                "Check the setting before trying again"
+            } else {
+                "Check your open orders"
+            };
             assert!(
-                error.message.contains("Check your open orders"),
+                error.message.contains(guidance),
                 "{write} at {status}: {}",
                 error.message
             );
@@ -3638,14 +3645,15 @@ fn dispatched_write_ambiguity_matrix() {
             let case = format!("{operation} {status} {body}: {error:?}");
             assert_eq!(error.outcome, Some(Outcome::Unknown), "{case}");
             let text = error.legacy_text().to_lowercase();
-            assert!(
-                text.contains("confirm")
-                    && text
-                        .to_ascii_lowercase()
-                        .replace("check your open orders", "check open orders")
-                        .contains("check open orders"),
-                "{case}"
-            );
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if operation == "setting" {
+                text.contains("check the setting before trying again")
+                    && !text.contains("open orders")
+            } else {
+                text.replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
+            assert!(text.contains("confirm") && guidance, "{case}");
             assert!(
                 !text.contains("refused") && !text.contains("no stop"),
                 "{case}"
@@ -3800,11 +3808,17 @@ fn review_3259_futures_warning_is_normalized_before_the_terminal() {
             .collect();
         assert_eq!(warnings.len(), 1, "{operation}: {:?}", h.actions);
         let (warning_at, message) = warnings[0];
+        // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+        let guidance = if operation == "setting" {
+            message.contains("Check the setting before trying again")
+                && !message.contains("open orders")
+        } else {
+            message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+        };
         assert!(
-            message.contains("confirm")
-                && message
-                    .replace("Check your open orders", "Check Open Orders")
-                    .contains("Check Open Orders"),
+            message.contains("confirm") && guidance,
             "{operation}: {message}"
         );
         assert!(!message.contains("refused"), "{operation}: {message}");

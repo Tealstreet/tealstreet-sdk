@@ -607,9 +607,6 @@ impl Venue for Blofin {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn guard_pending_placements(&self) -> bool {
         true
@@ -906,6 +903,7 @@ impl Venue for Blofin {
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
                             taker_fee: None,
                             maker_fee: None,
                         })

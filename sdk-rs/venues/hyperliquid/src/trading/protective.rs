@@ -5,10 +5,11 @@ use safe_cex_engine::Store;
 use safe_cex_engine::error::Protection;
 
 /// Native linkage the SDK cannot carry refuses NotSent as a typed protective-amend
-/// warning (DZG, F1W): expected, with a way forward in the text.
+/// warning (DZG): expected, with a way forward in the text.
 pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attached to an entry order; order unchanged. Edit it on Hyperliquid.";
 /// HL's modify keeps an entry's children but not their size (live 2026-12-09).
 pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
+/// Stays an untyped NotSent: NX groups its exact prefixed text as its own expected refusal (F1W).
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
@@ -34,10 +35,7 @@ impl Hyperliquid {
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
         self.observe_order_links(row);
-        let old = cx
-            .store
-            .order(id)
-            .ok_or("Hyperliquid amendment source is no longer open")?;
+        let old = cx.store.order(id).ok_or(crate::trading::SOURCE_ENDED)?;
         if row.oid.to_string() != id
             || self.coin(cx, &old.symbol) != Some(row.coin.as_ref())
             || !matches!(row.side.as_ref(), "A" | "B")
@@ -45,7 +43,7 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
-        if self.account.native_linked_orders.contains(id) {
+        if self.account.native_linked_orders.contains(id) || self.amend_entry_link() == Some(true) {
             self.admit_linked_entry(row)?;
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
@@ -146,8 +144,9 @@ impl Hyperliquid {
             && row.sz == 0.
             && row.reduce_only == Some(true))
         .then_some("positionTpsl");
-        // A child's empty children list does not prove it has no entry parent.
-        if cx.frame_fed() && grouping.is_none() {
+        // A child's empty children list does not prove it has no entry parent; only a
+        // fresh open-orders read that lists no entry holding it does.
+        if cx.frame_fed() && grouping.is_none() && self.amend_entry_link() != Some(false) {
             return Err(UNVERIFIED_ENTRY_LINK.into());
         }
         if !cx.store.loaded().positions {
@@ -329,9 +328,18 @@ impl Hyperliquid {
                 &record.order.symbol,
                 record.order.side,
                 record.order.price,
-                (release.time.protocol_ms, 0.),
+                release.time.protocol_ms,
             )
-            .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+            .map_err(|detail| {
+                modify::quote_refusal(
+                    &source.symbol,
+                    detail,
+                    self.trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                )
+            })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
             let admitted = self
@@ -559,6 +567,11 @@ impl Hyperliquid {
         if !job.effective || !definitive || job.amend_filled {
             return Some(error);
         }
+        // A stop entry protects no position: its loss reads as any replaced order's.
+        if !p.before.reduce_only && !closes_position(cx.store, &p.before) {
+            job.replacing_order = job.replacing_stop.take().map(|(symbol, ..)| symbol);
+            return Some(error);
+        }
         if restore_obsolete(cx.store, p) {
             job.stop_note = Some("Original protection was not restored because the position closed or newer protection superseded it".into());
             job.replacing_stop = None;
@@ -603,7 +616,13 @@ pub(super) fn apply_read_mark(cx: &mut Cx<'_, Pending>, symbol: &str, mark: f64,
     cx.store.observe_ticker_fields(symbol, 1 << 3);
 }
 
+/// A reduce-only trigger needs the position it closes; a stop entry opens or adds
+/// to one and needs none (TEALSTREET-NEXT-DZG variant).
 fn has_position(store: &Store, order: &Order) -> bool {
+    !order.reduce_only || closes_position(store, order)
+}
+
+fn closes_position(store: &Store, order: &Order) -> bool {
     store.positions().iter().any(|p| {
         p.symbol == order.symbol
             && p.contracts > 0.

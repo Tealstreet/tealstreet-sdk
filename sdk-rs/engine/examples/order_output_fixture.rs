@@ -33,6 +33,7 @@ fn market(symbol: &str, pretty: Option<&str>) -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }

@@ -3033,6 +3033,7 @@ fn market_from_wire(m: &Instrument<'_>, variant: Variant, category: Category) ->
         is_spot: variant.is_spot().then_some(true),
         is_perpetual: Some(!variant.is_spot() && category != Category::Option && !expiring),
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }
@@ -3269,9 +3270,6 @@ impl Venue for BybitLinear {
     // own same-intent retry, which recovers identity through link reads.
     fn fence_uncertain_placements(&self) -> bool {
         !self.variant.is_hyro()
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        !self.variant.is_spot()
     }
 
     fn judges_protective_amend(

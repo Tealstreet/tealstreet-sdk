@@ -10,16 +10,51 @@ export type EnforcedRiskMaxLoss =
   /** In the market's quote currency (USD, USDT or USDC). */
   | { readonly kind: 'amount'; readonly value: number };
 
-export type EnforcedRiskAccountOverride = { readonly maxLoss: EnforcedRiskMaxLoss } | { readonly exempt: true };
+export type EnforcedRiskMaxLossKind = EnforcedRiskMaxLoss['kind'];
+
+/**
+ * The last value entered for each kind, so switching kinds restores that kind's own number. A
+ * number is never carried across kinds: $1000 switched to percent must not become 1000%.
+ */
+export type EnforcedRiskMaxLossByKind = Readonly<Partial<Record<EnforcedRiskMaxLossKind, number>>>;
+
+export type EnforcedRiskAccountOverride =
+  | { readonly maxLoss: EnforcedRiskMaxLoss; readonly maxLossByKind?: EnforcedRiskMaxLossByKind }
+  /** An exempt account keeps its remembered values, so making it governed again restores them. */
+  | { readonly exempt: true; readonly maxLossByKind?: EnforcedRiskMaxLossByKind };
 
 export interface EnforcedRiskModeSettings {
   readonly enabled: boolean;
+  /** The active max loss; `maxLossByKind` only remembers values for the kind switch. */
   readonly maxLoss: EnforcedRiskMaxLoss;
+  readonly maxLossByKind?: EnforcedRiskMaxLossByKind;
   /** Slippage assumed on market-filled legs, in basis points. */
   readonly bufferBps: number;
   /** Keyed by account name, like the per-account max-drawdown map. */
   readonly accountOverrides: Readonly<Record<string, EnforcedRiskAccountOverride>>;
+  /**
+   * Tealstreet places and moves each side's stop loss at the max-loss price (TEAL-517). Absent means off: stored
+   * settings from before it read unchanged.
+   */
+  readonly autoStopLoss?: true;
 }
+
+/**
+ * Auto stop loss's max loss for one side, frozen when the side opened (TEAL-517): `value` in the risk currency, and the
+ * setting it was resolved from. It is used until the side goes flat or that setting changes.
+ */
+export interface EnforcedRiskFrozenMaxLoss {
+  readonly value: number;
+  readonly from: EnforcedRiskMaxLoss;
+}
+
+/** Account name -> symbol -> the frozen max loss per side. Stored as `trade.enforcedRiskAutoStopFrozen`. */
+export type EnforcedRiskAutoStopFrozen = Readonly<
+  Record<
+    string,
+    Readonly<Record<string, { readonly long?: EnforcedRiskFrozenMaxLoss; readonly short?: EnforcedRiskFrozenMaxLoss }>>
+  >
+>;
 
 /** Account name -> symbol -> the planned stop price per side while flat. */
 export type EnforcedRiskPlannedStops = Readonly<
@@ -27,6 +62,8 @@ export type EnforcedRiskPlannedStops = Readonly<
 >;
 
 export const DEFAULT_ENFORCED_RISK_MAX_LOSS: EnforcedRiskMaxLoss = { kind: 'percentOfAdjustedBalance', value: 1 };
+/** First-time fixed amount: this percent of the adjusted balance, in whole quote-currency units. */
+export const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT = 1;
 export const DEFAULT_ENFORCED_RISK_BUFFER_BPS = 5;
 /** Generous ceiling: a buffer is a slippage allowance, not a second max loss. */
 export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
@@ -34,6 +71,7 @@ export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
 export const DEFAULT_ENFORCED_RISK_MODE: EnforcedRiskModeSettings = {
   enabled: false,
   maxLoss: DEFAULT_ENFORCED_RISK_MAX_LOSS,
+  maxLossByKind: { [DEFAULT_ENFORCED_RISK_MAX_LOSS.kind]: DEFAULT_ENFORCED_RISK_MAX_LOSS.value },
   bufferBps: DEFAULT_ENFORCED_RISK_BUFFER_BPS,
   accountOverrides: {},
 };
@@ -44,18 +82,75 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveFinite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
-export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | undefined => {
-  if (!isRecord(raw) || !isPositiveFinite(raw.value)) return undefined;
-  if (raw.kind === 'percentOfAdjustedBalance' && raw.value <= 100) return { kind: raw.kind, value: raw.value };
-  if (raw.kind === 'amount') return { kind: raw.kind, value: raw.value };
+export type EnforcedRiskMaxLossValueError = 'required' | 'notPositive' | 'overHundredPercent';
+
+/** Why a value cannot be a max loss of this kind: percent in (0, 100], amount above 0. */
+export const enforcedRiskMaxLossValueError = (
+  kind: EnforcedRiskMaxLossKind,
+  value: number | null | undefined,
+): EnforcedRiskMaxLossValueError | undefined => {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'required';
+  if (!Number.isFinite(value) || value <= 0) return 'notPositive';
+  if (kind === 'percentOfAdjustedBalance' && value > 100) return 'overHundredPercent';
   return undefined;
+};
+
+export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | undefined => {
+  if (!isRecord(raw) || typeof raw.value !== 'number') return undefined;
+  if (raw.kind !== 'percentOfAdjustedBalance' && raw.kind !== 'amount') return undefined;
+  return enforcedRiskMaxLossValueError(raw.kind, raw.value) ? undefined : { kind: raw.kind, value: raw.value };
+};
+
+/**
+ * The remembered value per kind, valid entries only, with the active max loss always winning for
+ * its own kind. Settings stored before the kinds were remembered get just the active one.
+ */
+export const withEnforcedRiskMaxLossByKind = (
+  maxLoss: EnforcedRiskMaxLoss | undefined,
+  rawByKind?: unknown,
+): EnforcedRiskMaxLossByKind => {
+  const byKind: Partial<Record<EnforcedRiskMaxLossKind, number>> = {};
+  if (isRecord(rawByKind)) {
+    for (const kind of ['percentOfAdjustedBalance', 'amount'] as const) {
+      const value = rawByKind[kind];
+      if (typeof value === 'number' && !enforcedRiskMaxLossValueError(kind, value)) byKind[kind] = value;
+    }
+  }
+  if (maxLoss) byKind[maxLoss.kind] = maxLoss.value;
+  return byKind;
+};
+
+/**
+ * The value a kind starts from when the user switches to it: its remembered value, else a
+ * first-time default. Percent defaults to 1%; an amount defaults to 1% of the adjusted balance,
+ * rounded to a whole unit, and stays `undefined` while that balance is unknown (or rounds to
+ * zero), so the UI asks for a number instead of guessing one. Never the other kind's number.
+ */
+export const enforcedRiskMaxLossValueFor = (
+  kind: EnforcedRiskMaxLossKind,
+  byKind: EnforcedRiskMaxLossByKind | undefined,
+  adjustedBalance?: number | null,
+): number | undefined => {
+  const remembered = byKind?.[kind];
+  if (remembered !== undefined && !enforcedRiskMaxLossValueError(kind, remembered)) return remembered;
+  if (kind === 'percentOfAdjustedBalance') return DEFAULT_ENFORCED_RISK_MAX_LOSS.value;
+  if (typeof adjustedBalance !== 'number' || !Number.isFinite(adjustedBalance) || adjustedBalance <= 0)
+    return undefined;
+  const amount = Math.round((adjustedBalance * DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT) / 100);
+  return amount > 0 ? amount : undefined;
 };
 
 const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined => {
   if (!isRecord(raw)) return undefined;
-  if (raw.exempt === true) return { exempt: true };
+  if (raw.exempt === true) {
+    const maxLossByKind = withEnforcedRiskMaxLossByKind(undefined, raw.maxLossByKind);
+    return Object.keys(maxLossByKind).length > 0 ? { exempt: true, maxLossByKind } : { exempt: true };
+  }
   const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss);
-  return maxLoss ? { maxLoss } : undefined;
+  if (!maxLoss) return undefined;
+  // Only when it remembers the other kind too, so an override that never switched keeps its old shape
+  const maxLossByKind = withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind);
+  return Object.keys(maxLossByKind).length > 1 ? { maxLoss, maxLossByKind } : { maxLoss };
 };
 
 /** Stored settings with defaults applied field by field; an invalid field falls back alone. */
@@ -75,11 +170,22 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
       return override ? [[account, override]] : [];
     }),
   );
+  // An unreadable active max loss falls back to percent, at the percent the user last entered
+  const maxLoss = parseEnforcedRiskMaxLoss(raw.maxLoss) ?? {
+    kind: DEFAULT_ENFORCED_RISK_MAX_LOSS.kind,
+    value:
+      enforcedRiskMaxLossValueFor(
+        DEFAULT_ENFORCED_RISK_MAX_LOSS.kind,
+        withEnforcedRiskMaxLossByKind(undefined, raw.maxLossByKind),
+      ) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS.value,
+  };
   return {
     enabled: raw.enabled === true,
-    maxLoss: parseEnforcedRiskMaxLoss(raw.maxLoss) ?? DEFAULT_ENFORCED_RISK_MAX_LOSS,
+    maxLoss,
+    maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind),
     bufferBps,
     accountOverrides,
+    ...(raw.autoStopLoss === true ? { autoStopLoss: true as const } : {}),
   };
 };
 
@@ -107,4 +213,23 @@ export const plannedStopFor = (
 ): number | undefined => {
   const price = plannedStops?.[account]?.[symbol]?.[side];
   return isPositiveFinite(price) ? price : undefined;
+};
+
+/**
+ * The side's frozen max loss while it still applies: positive, and resolved from the max loss now in force. Undefined
+ * once the setting changed, so the host freezes the new one (TEAL-517).
+ */
+export const frozenMaxLossFor = (
+  frozen: EnforcedRiskAutoStopFrozen | undefined,
+  account: string,
+  symbol: string,
+  side: 'long' | 'short',
+  current: EnforcedRiskMaxLoss,
+): number | undefined => {
+  const record = isRecord(frozen) && Object.hasOwn(frozen, account) ? frozen[account] : undefined;
+  const bySymbol = isRecord(record) && Object.hasOwn(record, symbol) ? record[symbol] : undefined;
+  const entry = isRecord(bySymbol) ? bySymbol[side] : undefined;
+  if (!isRecord(entry) || !isPositiveFinite(entry.value)) return undefined;
+  const from = parseEnforcedRiskMaxLoss(entry.from);
+  return from && from.kind === current.kind && from.value === current.value ? entry.value : undefined;
 };

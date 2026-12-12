@@ -15,6 +15,8 @@ use safe_cex_engine::model::OrderStatus;
 
 const VERSION: u8 = 6;
 const MODE_KNOWN: u8 = 1;
+/// The restart record's own version, apart from the handoff section's.
+const RESTART_VERSION: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u32).to_le_bytes());
@@ -159,6 +161,29 @@ impl Trading {
         out
     }
 
+    /// The bracket links an engine restarted for this account restores
+    /// (TEAL-501): a version byte and the pruned link JSON. Only the links
+    /// travel; observations and fences are re-read by the new engine.
+    pub(crate) fn export_restart_links(&mut self, store: &safe_cex_engine::Store) -> Vec<u8> {
+        let mut out = vec![RESTART_VERSION];
+        serde_json::to_writer(&mut out, &self.links.restart_snapshot(&self.jobs, store))
+            .expect("bracket links");
+        out
+    }
+
+    /// Restore [`Trading::export_restart_links`]; `false`, applying nothing,
+    /// for another version, malformed JSON, links outside their bounds or a
+    /// record claiming lost pending evidence.
+    pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> bool {
+        let Some((&RESTART_VERSION, json)) = bytes.split_first() else {
+            return false;
+        };
+        let Ok(links) = serde_json::from_slice::<cascade::LinkState>(json) else {
+            return false;
+        };
+        links.valid() && self.links.restore(links)
+    }
+
     /// Replace the observations with a data source's; `false` leaves them as
     /// they were when the bytes are not a version this build reads.
     pub(crate) fn apply_venue_state(
@@ -194,12 +219,17 @@ impl Trading {
         );
         for run in self.jobs.values_mut() {
             if let Some(source) = run.job.amend_source.as_ref() {
+                let unknown = self.unconfirmed_protection.contains(source);
                 // Omission after source retirement is not REST proof of absent protection.
-                if self.unconfirmed_protection.contains(source)
+                if unknown
                     || !rows
                         .iter()
                         .any(|row| row.0 == *source && row.3 == Some(false))
                 {
+                    // Only a bare omission may be settled by re-reading the source.
+                    run.job.attachment_evidence |= unknown
+                        || self.native_protection.contains(source)
+                        || rows.iter().any(|row| row.0 == *source);
                     self.unconfirmed_protection.insert(source.clone());
                     run.job.attachment_unconfirmed = true;
                 }
