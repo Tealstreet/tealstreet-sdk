@@ -849,14 +849,14 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         None
     } else {
         match tpsl_mode {
-            Some("Full" | "Partial") => Some(StopScope::Position),
+            Some("Full" | "Partial") => Some(StopScope::POSITION),
             _ => None,
         }
     };
     let stop_scope = if is_stop && protective && !hyro {
         leg_scope.or_else(|| {
             (tpsl_mode.is_none() && matches!(stop_order_type, Some("Stop" | "StopOrder")))
-                .then_some(StopScope::Standalone)
+                .then_some(StopScope::STANDALONE)
         })
     } else {
         None
@@ -4355,8 +4355,8 @@ mod row_class_tests {
     fn normalized_stops_retain_native_scope() {
         for symbol in ["BTCUSDT", "BTCUSD"] {
             for (mode, scope) in [
-                (Some("Full"), Some(StopScope::Position)),
-                (Some("Partial"), Some(StopScope::Position)),
+                (Some("Full"), Some(StopScope::POSITION)),
+                (Some("Partial"), Some(StopScope::POSITION)),
                 (None, None),
                 (Some("Future"), None),
             ] {
@@ -4411,15 +4411,15 @@ mod row_class_tests {
                 .extra
                 .as_ref()
                 .and_then(|extra| extra.stop_scope),
-            Some(StopScope::Standalone)
+            Some(StopScope::STANDALONE)
         );
     }
 
     #[test]
     fn virtual_attached_legs_retain_scope_without_marking_the_entry() {
         for (mode, scope) in [
-            ("Full", StopScope::Position),
-            ("Partial", StopScope::Position),
+            ("Full", StopScope::POSITION),
+            ("Partial", StopScope::POSITION),
         ] {
             let json = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
                 "side":"Buy", "orderType":"Limit", "orderStatus":"New",

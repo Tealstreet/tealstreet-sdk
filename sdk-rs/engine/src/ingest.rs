@@ -2488,7 +2488,7 @@ pub(crate) mod tests {
     #[test]
     fn stop_scope_round_trips_without_changing_legacy_triggers() {
         use crate::model::{OrderExtra, StopScope, order_trigger_word as word};
-        for scope in [None, Some(StopScope::Position), Some(StopScope::Standalone)] {
+        for scope in [None, Some(StopScope::POSITION), Some(StopScope::STANDALONE)] {
             let mut source = Store::default();
             let mut order = crate::model::CancelOrderRef {
                 id: "scope".into(),

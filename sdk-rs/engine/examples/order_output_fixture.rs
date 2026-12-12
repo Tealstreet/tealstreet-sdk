@@ -105,7 +105,7 @@ fn main() {
         exact.take_profit = Some(0.);
         exact.stop_loss = Some(0.);
         exact.extra = Some(OrderExtra {
-            stop_scope: Some(StopScope::Position),
+            stop_scope: Some(StopScope::POSITION),
             remaining_native: Some(7.),
             filled_in_placement_units: Some(3.),
             remaining_notional: Some(700.),
@@ -116,7 +116,7 @@ fn main() {
         let mut terminal = exact.clone();
         terminal.id = "terminal".into();
         terminal.status = OrderStatus::Canceled;
-        terminal.extra.as_mut().unwrap().stop_scope = Some(StopScope::Standalone);
+        terminal.extra.as_mut().unwrap().stop_scope = Some(StopScope::STANDALONE);
         let mut catalogue = Store::default();
         catalogue.set_quantity_units(units);
         catalogue.set_markets(store.markets().to_vec());
