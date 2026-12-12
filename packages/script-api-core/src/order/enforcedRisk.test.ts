@@ -10767,6 +10767,46 @@ describe("Luke's review (TEAL-485)", () => {
         },
       );
 
+      it.each([OrderStopScope.Position, OrderStopScope.Standalone] as const)(
+        `${side}: TEAL-528 flat %s stop cannot inherit hypothetical market size`,
+        (scope) => {
+          const at = (value: number) => (isLong ? value : 200 - value);
+          const book = enforcedRiskBook({
+            market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
+            bufferBps: 0,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 100 },
+            positions: [],
+            orders: [stopOrder(side, at(80), 0, { extra: { stopScope: scope } })],
+          });
+          const candidate = isLong ? marketBuy(100, 1) : marketSell(100, 1);
+          const positionScoped = scope === OrderStopScope.Position;
+          expect(readEnforcedRiskBudget(book, side)?.stopState).toBe(positionScoped ? 'none' : 'fully');
+          expect(decide(book, candidate).kind).toBe(positionScoped ? 'refuse' : 'fits');
+          const reserved = withReservations(
+            book,
+            reserveSend(NO_RESERVATIONS, {
+              sendId: 'market',
+              clientIds: ['market'],
+              account: 'scope-account',
+              symbol: 'BTCUSDT',
+              side: candidate.side,
+              leg: 'net',
+              price: 100,
+              nativeSize: 1,
+              marketFilled: true,
+              bracketStop: null,
+            }),
+            'scope-account',
+            'BTCUSDT',
+          );
+          expect(readEnforcedRiskBudget(reserved, side)?.committedLoss).toBe(positionScoped ? Infinity : 20);
+          expect(decide(reserved, candidate).kind).toBe(positionScoped ? 'refuse' : 'fits');
+          const held = { ...book, positions: [openPosition(side, 1, 100)] };
+          expect(decide(held, candidate)).toMatchObject({ kind: 'fits', committedLoss: 40 });
+        },
+      );
+
       it.each([90, 97])(
         `${side}: a Full bracket needs its establishing fill before a sized flatten (entry %s)`,
         (entry) => {

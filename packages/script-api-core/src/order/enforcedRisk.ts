@@ -1002,6 +1002,8 @@ const walkTrade = (
     const overriddenSize = override?.nativeSize;
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
+    // The observed flat cancelled these stops before any candidate or reserved market fill.
+    if (flat && order.extra?.stopScope === 'position') continue;
     const overridden = override !== undefined;
     const ownTrigger = override ? override.price : order.price;
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
