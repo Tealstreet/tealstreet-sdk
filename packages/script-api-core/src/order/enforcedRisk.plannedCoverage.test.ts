@@ -426,6 +426,44 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
+    it('keeps blocker names when whole-position cancellation metadata is withheld', () => {
+      const held = {
+        ...book,
+        ctx: { ...book.ctx, market: { ...book.ctx.market, precision: { price: 0.01, amount: 0.1 } } },
+        policy: { kind: 'enforced' as const, bufferBps: 5, maxLoss: { kind: 'amount' as const, value: 69 } },
+        lotStep: 0.1,
+        positions: [openPosition(long ? PositionSide.Short : PositionSide.Long, 0.7, 100)],
+        plannedStops: {},
+        farthestBrackets: { [key]: at(69) },
+        orders: [stopOrder(side, at(73), 1.6)],
+        extraEntries: [
+          { id: 'none', side: candidate.side, price: at(90), nativeSize: 0.1, marketFilled: false, stop: null },
+          {
+            id: 'unread',
+            side: candidate.side,
+            price: at(94),
+            nativeSize: 0.1,
+            marketFilled: false,
+            knownStops: [at(81)],
+          },
+        ],
+      };
+      const opening = {
+        side: candidate.side,
+        legs: [{ price: at(101), nativeSize: 2.1, marketFilled: false }],
+        attachedStop: at(76),
+      };
+      const outcome = enforceOpeningRisk(held, opening, 'refuse');
+      expect(outcome.decision).not.toHaveProperty('unknownBracketEntries');
+      expect(outcome).toMatchObject({
+        send: false,
+        messageInfo: { params: { why: { kind: 'openingUnreadBlockers' } } },
+      });
+      if (outcome.send) throw new Error('expected refusal');
+      expect(outcome.message).toContain(`${candidate.side} 0.1 at ${at(94)}`);
+      expect(outcome.message).not.toContain('Cancel ');
+    });
+
     it('keeps valid cancellation beside readable possible-fill protection', () => {
       const resting = { id: 'shared', side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
       const protectedFill = {

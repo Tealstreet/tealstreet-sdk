@@ -2785,6 +2785,7 @@ const openingBlockerAdvice = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode,
+  hasCancellationMetadata: boolean,
 ): EnforcedRiskMessage | undefined => {
   if (book.policy.kind !== 'enforced') return undefined;
   const side = sideOfOrder(candidate.side);
@@ -2802,7 +2803,14 @@ const openingBlockerAdvice = (
   const blockers = (model.beyondCauses ?? []).filter(
     (cause) => !cause.filled && (cause.bracketUnread === true || (cause.stop !== null && !validPrice(cause.stop))),
   );
-  if (blockers.length === 0) return undefined;
+  if (blockers.length === 0) {
+    const entries = model.beyondUnknownEntries;
+    if (hasCancellationMetadata || !entries?.some((entry) => !entry.filled)) return undefined;
+    return riskMessage(
+      { kind: 'openingUnreadBlockers', params: { entries } },
+      `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${listed(entries.map(describeEntry))}.`,
+    );
+  }
   const admits = (projected: EnforcedRiskBook) =>
     canSendOpening(decideWithBracket(projected, candidate, mode).decision, mode);
   const cancellable = cancellableEntries(book, side);
@@ -2878,7 +2886,7 @@ export const enforceOpeningRisk = (
         ? restingNeedsStopAdvice(book, candidate)
         : undefined,
       decision.kind === 'refuse' && decision.reason === 'beyondLastStop'
-        ? openingBlockerAdvice(book, candidate, mode)
+        ? openingBlockerAdvice(book, candidate, mode, !!decision.unknownBracketEntries?.length)
         : undefined,
     ),
   });
