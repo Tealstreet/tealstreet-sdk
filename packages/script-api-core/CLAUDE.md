@@ -461,7 +461,16 @@ entries } }` names every entry the trader can cancel (working rows and
   the one that may flatten it. Once any bracket is in play it may have
   replaced the full stops, so a sized venue stop that flattens the trade
   alone, from the start or again from any flat, is such a point too,
-  wherever the bracketed entries rest. From the start it closes only what is
+  even when every visible stop is sized: an entry can install the Full stop
+  itself (TEAL-491, edit run 1,292). In that case the flattening witness
+  includes the fill that installs Full and its added size; a flat before
+  that fill cannot cancel a bracket that does not exist yet. This holds
+  wherever the bracketed entries rest. From each flat, a bracketed resting entry is walked both
+  wholly and at its minimum fill (one lot when known), even at one set of terms:
+  cancelling the rest can let a sized stop flatten it before a later stopless
+  entry (TEAL-491 B2, edit run 1,250: the strict budget read 69.49 while that
+  later entry was unbounded). This bounds the budget and the exact walk's
+  fallback alike. From the start it closes only what is
   surely held there, the position and the fills heard: an at-once entry, a
   reserved rider or the candidate's at-once legs may fill in part or not at
   all (round 6, review B: short 0.015 beside a sized stop for 0.025 and
@@ -589,15 +598,25 @@ entries } }` names every entry the trader can cancel (working rows and
   one's bracket can govern every lot; `withReservations` gives reservation
   order, not execution order), each bracket scope (closing its own size, or
   replacing the whole stops, earlier brackets and any set of the sized stops)
-  and, once brackets are in play, what a flat drops (nothing, its brackets,
-  or every stop), each walked in every order at each tied price, a fired stop
-  gone. Such a book: venue stops (one past the market fires first, at the
+  and what a flat drops (nothing, or position-scoped Full stops), each walked
+  in every order at each tied price, a fired stop
+  gone. Standalone stops and per-order Partial brackets survive a flat;
+  unknown scope never supplies evidence for cancelling them. Opening property
+  run 80 is pinned as a master/branch control under this premise. TEAL-528 is
+  the accepted master-equal baseline Full scope gap: normalized orders lose
+  Bybit's `tpslMode`. Its explicit Full80 / sized85→95 / bare90 repro and
+  standalone80 control are pinned; only that explicit Full case is excluded
+  pending scope plumbing. The generated baseline stops are standalone.
+  Such a book:
+  venue stops (one past the market fires first, at the
   market, and only where nothing fills at once), resting limit entries on the
   loss side and market sends in flight, each entry's bracket known or known
   to be none and strictly beyond its fill; no reservation at other terms, no
   unanswered amend, unheard fill, unread bracket, trigger or chase entry. At
-  most 4 cancellable entries, 3 sized stops and 60,000 walk steps per decision
-  (`MAX_EXACT_*`, a step counted once per fill configuration, below); past any
+  most 4 entries (opening legs and heard fills included), 3 sized stops and
+  60,000 walk steps per admission check or search (`MAX_EXACT_*`, a step
+  counted once per fill configuration). A stop edit may check its requested
+  price and then search with a separate budget; past any
   of them the strict walk decides alone. Fills in part (TEAL-491 review): each
   world is walked in every fill configuration at once, every entry that may
   fill in part filled wholly, then each alone at one lot. Where every branch
@@ -656,15 +675,11 @@ entries } }` names every entry the trader can cancel (working rows and
   executes first; and beside a whole stop at 90, a sized stop for 1 at 92 and
   buys for 1 in flight stopped at 80 and 95, moving the sized stop to 85 takes
   the world where the one stopped at 80 executes last from 48 to 55. The
-  oracle's `walkVenue` fills each entry wholly, one lot or half (the rest
+  oracle's `walkVenue` independently varies each bracket's replaced sized-stop
+  subset and cancellation of position-scoped Full stops on flat. It fills
+  each entry wholly, one lot or half (the rest
   never, or later at its price), and the opening property walks the opening
-  and the send in flight wholly or in part, its brackets in every order. Measured on
-  the same seeds (40,000 runs each), the stop-edit property's over-refusals
-  of edits that raise no venue world fell from 4,376 and 4,154 to 80 and 54
-  (sized-only books 3,456 and 3,445 to 1,400 and 1,415, those left beside
-  reservations at other terms, which the listing skips), the simple books'
-  from 5 and 12 to 0, and the opening property's from 2,131 and 2,127 refused
-  and 595 and 577 capped to 1,507 and 1,512, and 224 and 217. Known
+  and the send in flight wholly or in part, its brackets in every order. Known
   consequence: after an edit or opening admitted this way the strict budget
   may still read the trade over the max loss, or unbounded, so a later
   opening or farther edit the listing cannot clear refuses.
