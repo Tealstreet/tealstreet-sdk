@@ -964,6 +964,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_how_upgrade_cannot_outlive_the_request_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = NetworkTransport::with_routing(
+            RoutingPlan {
+                http: HttpRoute {
+                    mode: HttpRouteMode::How,
+                    tunnel_url: Some(format!("ws://{}/tunnel", listener.local_addr().unwrap())),
+                    ..HttpRoute::default()
+                },
+                ..RoutingPlan::default()
+            },
+            Arc::new(|| Box::pin(async { Ok("fixture-token".into()) })),
+        );
+        let mut packet = request("https://venue.invalid/private");
+        packet.timeout_ms = Some(1_000);
+        let task = tokio::spawn(transport.prepare_http(packet, RoutingIntent::Primary));
+        // Accept TCP, but never answer the WebSocket upgrade.
+        let (_socket, _) = listener.accept().await.unwrap();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert!(matches!(error, HttpPrepareError::ExpiredWithBudget(_)));
+        assert_eq!(
+            error.message(),
+            "HTTP tunnel readiness timed out (class=orderWrite budget=1000ms elapsed=1000ms)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn every_class_bounds_preparation_and_reports_the_original_budget() {
         for class in [
             RequestClass::Discovery,

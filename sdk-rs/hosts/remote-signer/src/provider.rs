@@ -42,6 +42,7 @@ pub(crate) enum Family {
     DoubleSha256,
     Hyperliquid,
     Grvt,
+    Derive,
     Lighter,
     Paradex,
     Orderly,
@@ -57,6 +58,7 @@ impl Family {
             "bitunix" => Self::DoubleSha256,
             "hyperliquid" | "hyperliquidspot" => Self::Hyperliquid,
             "grvt" => Self::Grvt,
+            "derive" => Self::Derive,
             "lighter" | "lighter-robinhood" => Self::Lighter,
             "paradex" => Self::Paradex,
             "orderly" | "kodiakfi" | "mode" | "what" | "woofi" => Self::Orderly,
@@ -70,7 +72,7 @@ impl Family {
             Self::Backpack => Algorithm::Ed25519,
             Self::Coinbase => Algorithm::Es256,
             Self::DoubleSha256 => Algorithm::Sha256SecretSuffix,
-            Self::Hyperliquid | Self::Grvt => Algorithm::Secp256k1Digest,
+            Self::Hyperliquid | Self::Grvt | Self::Derive => Algorithm::Secp256k1Digest,
             Self::Lighter => Algorithm::SchnorrDigest,
             Self::Paradex => Algorithm::StarkDigest,
             Self::Orderly => Algorithm::Ed25519,
@@ -302,7 +304,7 @@ impl PublicBindingSource {
             return Err(SignError::Unsupported);
         }
         let bytes = match inner.family {
-            Family::Hyperliquid | Family::Grvt | Family::Paradex => {
+            Family::Hyperliquid | Family::Grvt | Family::Derive | Family::Paradex => {
                 inner.bound().ok_or(SignError::Unavailable)?
             }
             Family::Backpack => {
@@ -602,6 +604,7 @@ impl Inner {
         let values = match self.family {
             Family::Hyperliquid => self.sign_wallet(&operations).await?,
             Family::Grvt => self.sign_grvt(&operations).await?,
+            Family::Derive => self.sign_derive(&operations).await?,
             Family::Lighter => self.sign_lighter(&operations).await?,
             Family::Paradex => self.sign_stark(&operations).await?,
             Family::DoubleSha256 => self.sign_double_sha256(&operations).await?,
@@ -752,6 +755,55 @@ impl Inner {
                 let (address, signature) = joined.split_at(20);
                 self.bind(address)?;
                 Ok(vec![sha256(preimage), address.to_vec(), signature.to_vec()])
+            }
+            _ => refused(),
+        }
+    }
+
+    // Derive binds the session key's address at setup; a login (one signature) or an
+    // order (action and login) sends its statement, which the device rebuilds itself.
+    async fn sign_derive(&self, operations: &[Operation]) -> Result<Vec<Vec<u8>>, SignError> {
+        self.keyed_by_signing(operations)?;
+        match operations {
+            [Operation::PublicAddress { .. }] => {
+                let public = utf8(&self.primary.public)?;
+                let address = self
+                    .device(public, "derive-address", |v| prefixed(v, 20))
+                    .await?;
+                self.bind(&address)?;
+                Ok(vec![address])
+            }
+            [
+                Operation::Sha256 { payload: statement },
+                Operation::PublicAddress { .. },
+                signs @ ..,
+            ] if matches!(signs.len(), 1 | 2)
+                && signs.iter().all(|sign| {
+                    matches!(
+                        sign,
+                        Operation::Sign {
+                            algorithm: Algorithm::Secp256k1Digest,
+                            payload,
+                            ..
+                        } if single_bytes(payload, 32).is_ok_and(|bytes| bytes.len() == 32)
+                    )
+                }) =>
+            {
+                let preimage = single_bytes(statement, MAX_PAYLOAD)?;
+                let format = if signs.len() == 1 {
+                    "derive-login"
+                } else {
+                    "derive-order"
+                };
+                let length = 20 + 65 * signs.len();
+                let joined = self
+                    .device(utf8(preimage)?, format, |v| prefixed(v, length))
+                    .await?;
+                let (address, signatures) = joined.split_at(20);
+                self.bind(address)?;
+                let mut values = vec![sha256(preimage), address.to_vec()];
+                values.extend(signatures.chunks(65).map(<[u8]>::to_vec));
+                Ok(values)
             }
             _ => refused(),
         }
@@ -1215,7 +1267,7 @@ impl Signer for RemoteProvider {
 
     fn owned_public_address_capability(&self) -> Capability {
         match self.inner.family {
-            Family::Hyperliquid | Family::Paradex => Capability::Supported,
+            Family::Hyperliquid | Family::Derive | Family::Paradex => Capability::Supported,
             _ => Capability::Unsupported,
         }
     }
@@ -1225,7 +1277,7 @@ impl Signer for RemoteProvider {
         request: SignRequest,
     ) -> Option<Box<dyn OwnedSetupExecution>> {
         let admitted = match (self.inner.family, request.operations.as_slice()) {
-            (Family::Hyperliquid, [Operation::PublicAddress { key }]) => {
+            (Family::Hyperliquid | Family::Derive, [Operation::PublicAddress { key }]) => {
                 self.inner.owns_signing(key)
             }
             (

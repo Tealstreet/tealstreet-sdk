@@ -76,6 +76,7 @@ impl Harness {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -657,6 +658,27 @@ fn documented_stp_account_read_and_write_use_v3_endpoint() {
     assert!(write.url.contains("/fapi/v3/stpMode?stpMode=EXPIRE_BOTH&"));
     h.reply(write, r#"{"code":200,"msg":"success"}"#);
     assert!(h.result(2).is_ok());
+}
+
+#[test]
+fn an_unconfirmed_stp_mode_change_names_the_setting() {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let mut h = Harness::options(v3_options());
+    h.command(Command::SetStpMode {
+        command: 3,
+        mode: StpMode::ExpireBoth,
+    });
+    let write = h.requests.remove(0);
+    assert_eq!(write.method, Method::Post);
+    assert!(write.url.contains("/fapi/v3/stpMode?"));
+    h.reply_status(
+        write,
+        503,
+        r#"{"msg":"Unknown error, please check your request or try again later."}"#,
+    );
+    let error = h.result(3).as_ref().unwrap_err();
+    assert!(error.contains(safe_cex_engine::SETTING_GUIDANCE), "{error}");
+    assert!(!error.contains("open orders"), "{error}");
 }
 
 #[test]

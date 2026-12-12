@@ -37,6 +37,7 @@ const RELAY_UPSTREAM = {
   // ApeX's login refuses an IP-bound key from a browser (live, 2026-11-02).
   apexPrivate: 'wss://quote.omni.apex.exchange/realtime_private?v=2',
   wooPrivate: 'wss://wss.woox.io/v2/ws/private/stream/',
+  bitunixPrivate: 'wss://fapi.bitunix.com/private/',
 } as const;
 const relay = (upstream: string): string => buildRelayUrl('jp', upstream);
 
@@ -73,7 +74,9 @@ export const BROWSER_WS_HOSTS = {
   okxJaPrivate: `${OKX_JA}/ws/v5/private`,
   okxJaBusiness: `${OKX_JA}/ws/v5/business`,
   bitunixPublic: 'wss://bitunix-fapi-proxy-ja.tealstreet.io/public/',
-  bitunixPrivate: 'wss://bitunix-fapi-proxy-ja.tealstreet.io/private/',
+  // Through the tunnel relay, which authenticates the session and dials Bitunix from the
+  // fleet IPs every Bitunix key already allows for REST (it was the athena-tyo passthrough).
+  bitunixPrivate: relay(RELAY_UPSTREAM.bitunixPrivate),
   bitunixFutures: 'wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2',
 } as const;
 

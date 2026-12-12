@@ -1190,6 +1190,10 @@ impl Venue for Lighter {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare_native` signs reduce_only, legs included; the venue cancels what remains once the
+            // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
+            // runs on Lighter's matching engine, so it relies on those same docs.
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1211,9 +1215,6 @@ impl Venue for Lighter {
     // reconcile_uncertain reads all active orders at once, so a placement or
     // amend may wait for that read instead of duplicating an unproven one.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
 
@@ -1654,6 +1655,7 @@ impl Venue for Lighter {
                             is_spot: Some(false),
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
                             taker_fee: None,
                             maker_fee: None,
                         });

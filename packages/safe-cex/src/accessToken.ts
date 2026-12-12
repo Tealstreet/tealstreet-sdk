@@ -17,7 +17,7 @@ import {
   refreshProxyToken as refreshProxyTokenFromClient,
   setToken,
 } from './proxyTokenClient';
-import { isTokenExpired } from './proxyTokenExpiry';
+import { isTokenExpired, PROXY_TOKEN_REFRESH_BUFFER_MS } from './proxyTokenExpiry';
 import { diagnosticConsole } from './utils/diagnosticRedaction';
 
 export { isTokenExpired } from './proxyTokenExpiry';
@@ -138,8 +138,9 @@ export async function getProxyToken(): Promise<string> {
 
   // If a custom refresh function is set (CLI), use it when needed
   if (customRefreshFn) {
-    if (isTokenExpired(currentProxyToken)) {
-      return refreshModuleProxyToken();
+    if (isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)) {
+      const token = await refreshModuleProxyToken();
+      return isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) ? '' : token;
     }
     return currentProxyToken;
   }

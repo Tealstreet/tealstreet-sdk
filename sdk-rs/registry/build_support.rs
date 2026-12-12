@@ -223,6 +223,8 @@ struct BridgeRule {
     api_key_index_required: bool,
     isolated_book_subscriptions: bool,
     dispatch_signing: bool,
+    /// `key` is a public address the engine reads, kept in its options under dispatch signing.
+    public_key: bool,
     read_credentials: ReadCredentialsPolicy,
     helpers: Option<HelperCapabilities>,
 }
@@ -299,7 +301,7 @@ fn rule(value: &Rule) -> String {
         String::new()
     };
     let bridge = format!(
-        "BridgeRule {{ spot: {}, demo: DemoRule::{:?}, primary_credentials_only: {}, payload_signing: {}, api_key_index_required: {}, isolated_book_subscriptions: {}, dispatch_signing: {}, read_credentials: ReadCredentialsPolicy::{:?}{helpers} }}",
+        "BridgeRule {{ spot: {}, demo: DemoRule::{:?}, primary_credentials_only: {}, payload_signing: {}, api_key_index_required: {}, isolated_book_subscriptions: {}, dispatch_signing: {}, public_key: {}, read_credentials: ReadCredentialsPolicy::{:?}{helpers} }}",
         bridge.spot,
         bridge.demo,
         bridge.primary_credentials_only,
@@ -307,6 +309,7 @@ fn rule(value: &Rule) -> String {
         bridge.api_key_index_required,
         bridge.isolated_book_subscriptions,
         bridge.dispatch_signing,
+        bridge.public_key,
         bridge.read_credentials
     );
     let slot = |value: &Option<IdentitySetupPolicy>| match value {

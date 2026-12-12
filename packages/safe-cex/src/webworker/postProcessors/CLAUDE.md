@@ -232,6 +232,17 @@ it through `calculateOrdersRisk(..., precomputedMaps)`. The
 function falls back to building them itself when the optional
 arg is omitted (tests, ad-hoc callers).
 
+### The loss walk is shared with enforced risk mode
+
+`calculateOrdersRisk`'s loss-direction loop is `walkLossDirection` (`risk.ts`):
+structure only (entries re-average, partial stops close a slice, a full or
+trailing stop ends the walk), no pricing. The chart prices its steps with
+`multiply(size, distance)`; enforced risk mode (`script-api-core`
+`enforcedRisk.ts`, TEAL-452) prices the same steps with the inverse-safe PnL
+helper over native sizes. Change the walk's rules once, there; never fork the
+loop back into either caller. `risk.walk.test.ts` pins the chart's profiles
+byte for byte, so the native `sdk-rs` mirror needs no change.
+
 ### Don't deep-clone payloads before `postMessage`
 
 `postMessage` already runs `structuredClone` at the worker → main

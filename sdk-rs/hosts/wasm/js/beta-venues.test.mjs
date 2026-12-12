@@ -16,11 +16,11 @@ const OUT = [
   'polymarket', 'txflow', 'weex',
 ];
 
-test('the beta set is exactly the 45 IN venues in 24 families', () => {
-  assert.equal(betaVenueNames.length, 45);
+test('the beta set is exactly the 46 IN venues in 25 families', () => {
+  assert.equal(betaVenueNames.length, 46);
   assert.deepEqual(betaVenueFamilies, [
     'apexomni', 'asterdex', 'backpack', 'binance', 'bingx', 'bitget', 'bitrue', 'bitunix', 'blofin', 'bybit', 'coinbase',
-    'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'kucoin', 'kucoinspot', 'lighter', 'mexc', 'okx', 'orderly',
+    'cryptocom', 'derive', 'grvt', 'hyperliquid', 'kraken', 'kucoin', 'kucoinspot', 'lighter', 'mexc', 'okx', 'orderly',
     'paradex', 'phemex', 'woo',
   ]);
 });

@@ -675,6 +675,7 @@ impl MexcFutures {
             is_expiring: None,
             is_spot: None,
             is_read_only: None,
+            isolated_only: None,
         }))
     }
     fn candle(raw: Kline<'_>) -> Candle {

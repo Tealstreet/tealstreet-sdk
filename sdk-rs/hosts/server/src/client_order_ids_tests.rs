@@ -245,6 +245,13 @@ fn client_id_okxeudemo() {
     assert_eq!(actual, json!(HEX), "okxeudemo: native hex contract");
 }
 
+// Derive's `label` holds 64 bytes and round-trips on order rows, so the UUID fits.
+#[test]
+fn client_id_derive() {
+    let actual = serde_json::to_value(client_order_id("derive", INTENT)).unwrap();
+    assert_eq!(actual, json!(INTENT), "derive: native uuid contract");
+}
+
 #[test]
 fn client_id_paradex() {
     let actual = serde_json::to_value(client_order_id("paradex", INTENT)).unwrap();
@@ -290,6 +297,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
         "coinbase",
         "coinbasespot",
         "cryptocom",
+        "derive",
         "grvt",
         "hyperliquid",
         "hyperliquidspot",

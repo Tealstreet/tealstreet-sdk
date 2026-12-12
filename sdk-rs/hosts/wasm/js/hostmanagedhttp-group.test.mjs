@@ -343,3 +343,14 @@ test('shared asynchronous admission refuses grouped resources before claim or se
   assert.equal(r.host.managedHttp.resources.size, 0);
   r.host.dispose();
 });
+
+test('a group bind failure reports the member error class and redacted message', async () => {
+  const r = rig({ bindFailure: 8 });
+  const calls = [];
+  r.host.engine.httpPreparationFailed = (...args) => { calls.push(args); return cancel(); };
+  await r.start();
+  assert.equal(r.events.some(([kind]) => kind === 'claim' || kind === 'send'), false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].filter((_, i) => i !== 2), [tokens[0], 'invalid', 'Error: private bind detail']);
+  r.host.dispose();
+});

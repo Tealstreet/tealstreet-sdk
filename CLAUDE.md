@@ -12,6 +12,12 @@ Package- and app-specific `CLAUDE.md` files still apply. Before editing package
 or app code, read the nearest `CLAUDE.md` and treat it as the more specific
 context.
 
+The native exchange image workflow pushes a per-attempt staging tag, retries
+keyless signing up to five times with backoff, then verifies the exact workflow
+identity before publishing `sdk-<sha>`. Its final check verifies that tag and
+requires the signed digest to match the build. Offline workflow tests live in
+`.github/tests/native-image-signing.test.cjs` and run in SDK checks.
+
 The host ownership observation/teardown contract lives in
 [`sdk-rs/README.md`](sdk-rs/README.md#host-ownership-observation-and-teardown).
 
@@ -54,6 +60,15 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 `NotSent` by the engine, for every venue, before any lock, fence or venue sees it
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
+
+The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
+the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
+`true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
+so; each `true` cites both beside it. Unknown, older or unverified records read `false`
+(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
+only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
+what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
+by proving the capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
@@ -139,3 +154,7 @@ action (`safe_cex_engine::error::with_detail`), never after it.
 "Chase on X ended without a result: "**: NX `isPageEngineLostChaseNotice`
 (`apps/web/src/order/hostedAlgoInterruption.ts`) matches that prefix to drop it on
 Hosted accounts, whose own notice replaces it.
+
+Bracket identity namespace continuity is shared by `sdk-rs/engine/src/client_order_id.rs` and
+`packages/safe-cex/src/exchanges/clientOrderId.ts`; per-venue caller-ID support and limits live in
+`packages/safe-cex/CLIENT_ORDER_IDS.md`.

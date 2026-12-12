@@ -736,12 +736,13 @@ fn command_failure_message(summary: &str, detail: &str) -> String {
     format!("{summary}\nContext: {detail}")
 }
 
-/// Every order of this placement is reduce-only and its venue enforces that.
+/// Every order of this placement is reduce-only and its venue enforces that
+/// (`Capabilities::reduce_only_enforced`, the answer hosts read).
 #[cfg(feature = "order-locks")]
 fn enforced_close<V: Venue>(venue: &V, store: &Store, command: &Command) -> bool {
+    let capabilities = venue.capabilities();
     matches!(command, Command::PlaceOrders { orders, .. } if !orders.is_empty()
-        && orders.iter().all(|order| order.reduce_only == Some(true)
-            && venue.enforces_reduce_only(store, &order.symbol)))
+        && orders.iter().all(|order| capabilities.reduce_only_enforced(store, order)))
 }
 
 /// The command and reason when a venue's option record refuses it before I/O.
@@ -2143,6 +2144,9 @@ struct IoCore {
     entropy: Option<crate::entropy::Entropy>,
     #[cfg(feature = "order-locks")]
     order_locks: crate::order_locks::OrderLocks,
+    /// Setting commands in flight: a venue may issue its request after the dispatch window,
+    /// so the request registry alone cannot say a command was a setting.
+    setting_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
@@ -2444,6 +2448,7 @@ impl Default for IoCore {
             entropy: None,
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
+            setting_commands: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -3336,6 +3341,17 @@ impl<P> Cx<'_, P> {
         self.core().notice(level, log_code::REQUEST_FAILED, message);
     }
 
+    /// [`Self::retried_failure`] with a diagnostic `detail` appended after the
+    /// level is chosen from `message` alone, so varying detail never escalates.
+    pub fn retried_failure_detail(&mut self, site: &'static str, message: &str, detail: &str) {
+        let level = self.retried_failure_level(site, message);
+        self.core().notice(
+            level,
+            log_code::REQUEST_FAILED,
+            format!("{message} ({detail})"),
+        );
+    }
+
     /// [`Self::retried_failure`] for a classified read failure, carrying the
     /// error's fields ([`Self::notice_error`]). A private read the venue refused
     /// for the key itself (an auth kind, such as a Bybit 10010 IP mismatch) is
@@ -4165,7 +4181,11 @@ impl crate::engine::CoreCx<'_> {
     }
 
     pub fn command_error(&mut self, command: CommandId, message: impl Into<String>) {
-        let message = message.into();
+        let mut message = message.into();
+        // A setting's interim warning names the setting, like its terminal (TEALSTREET-NEXT-ESS).
+        if self.io.core.setting_commands.contains(&command) {
+            message = unknown_outcome::setting_guidance(&message);
+        }
         if command == 0 {
             self.notice(Level::Error, log_code::COMMAND_FAILED, message);
         } else {
@@ -4269,6 +4289,15 @@ impl crate::engine::CoreCx<'_> {
             error.message = command_failure_message(&summary, &error.message);
             for report in &mut reports {
                 *report = command_failure_message(&summary, report);
+            }
+        }
+        // A setting is no order: its Unknown guidance names the setting (TEALSTREET-NEXT-ESS).
+        if self.io.core.setting_commands.remove(&command) {
+            if let Err(error) = &mut result {
+                unknown_outcome::apply_setting_guidance(error);
+            }
+            for report in &mut reports {
+                *report = unknown_outcome::setting_guidance(report);
             }
         }
         for message in reports {
@@ -4616,7 +4645,8 @@ mod public_feed_watch_tests {
 #[path = "unknown_outcome.rs"]
 mod unknown_outcome;
 pub use unknown_outcome::{
-    EngineUnknownOutcome, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT, UnknownOutcomeTelemetry,
+    EngineUnknownOutcome, SETTING_GUIDANCE, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT,
+    UnknownOutcomeTelemetry,
 };
 
 pub trait Venue {
@@ -5042,6 +5072,17 @@ pub trait Venue {
     }
     /// Frame-fed: apply a data source's VENUE_STATE section.
     fn apply_venue_state(&mut self, _cx: &mut Cx<'_, Self::Pending>, _state: &[u8]) {}
+    /// Venue state the host keeps across an engine restart and gives the next
+    /// engine for the same account (`crate::restart_state`). `None` when the
+    /// venue keeps none.
+    fn export_restart_state(&mut self, _store: &crate::store::Store) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore [`Venue::export_restart_state`]'s payload, already checked to
+    /// belong to this engine's account. `false` when unreadable: nothing applied.
+    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
+        false
+    }
     /// Frame-fed: after each ingested frame, derive or prune venue state from
     /// the store (orders, positions, loaded flags).
     fn on_frame_ingested(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
@@ -5069,12 +5110,6 @@ pub trait Venue {
     /// Unknown until a fresh order read resolves it. Opt in only when
     /// `reconcile_uncertain` starts that read at once, so the fence is short-lived.
     fn fence_uncertain_placements(&self) -> bool {
-        false
-    }
-
-    /// The venue itself refuses a reduce-only order on `symbol` that would open
-    /// a position, so such a close passes the uncertain-placement fence.
-    fn enforces_reduce_only(&self, _store: &Store, _symbol: &str) -> bool {
         false
     }
 
@@ -6230,6 +6265,20 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// The venue's restart state sealed for the host's account `scope`
+    /// (`crate::restart_state`); `None` when the venue keeps none.
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        let payload = self.venue.export_restart_state(&self.store)?;
+        crate::restart_state::seal(scope, &payload)
+    }
+
+    /// Restore a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`. Any other scope, version or a malformed record applies nothing.
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        crate::restart_state::open(scope, record)
+            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -7124,6 +7173,8 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
+                // A venue action is never a setting; a reused id drops an earlier label.
+                cx.io.core.setting_commands.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
@@ -7429,6 +7480,16 @@ impl<V: Venue> Engine<V> {
                 cx.io.core.request_contexts.dispatch = command
                     .completion_id()
                     .map(|id| (id, command.write_intent()));
+                // A reused id never inherits an earlier setting's label.
+                match cx.io.core.request_contexts.dispatch {
+                    Some((id, crate::classify::Intent::Setting)) => {
+                        cx.io.core.setting_commands.insert(id);
+                    }
+                    Some((id, _)) => {
+                        cx.io.core.setting_commands.remove(&id);
+                    }
+                    None => {}
+                }
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::command(&command);
                 self.venue.on_command(&mut cx, command);
@@ -9889,6 +9950,7 @@ mod streaming_tests {
         book_subscribers: u32,
         symbol_amend: bool,
         fence_uncertain: bool,
+        enforces_reduce_only: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         commands: Vec<Command>,
@@ -10000,6 +10062,7 @@ mod streaming_tests {
             Capabilities {
                 amend_with_symbol: self.symbol_amend,
                 symbol_cancel_misses_unseen: true,
+                enforces_reduce_only: self.enforces_reduce_only,
                 ..Capabilities::BASE
             }
         }
@@ -10158,6 +10221,86 @@ mod streaming_tests {
                 text: &format!("complete:{command}:{}", if failed { "error" } else { "ok" }),
             },
         );
+    }
+
+    /// TEAL-488: a reduce-only order passes the uncertain-placement fence exactly
+    /// where the published `enforces_reduce_only` says the venue enforces it, for
+    /// every order kind, and never on a spot or unknown market.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn the_fence_admits_a_reduce_only_order_exactly_where_the_capability_says() {
+        use crate::model::OrderType;
+        let kinds = [
+            (OrderType::Market, "market"),
+            (OrderType::Limit, "limit"),
+            (OrderType::Conditional, "conditional"),
+            (OrderType::StopLoss, "stop_market"),
+            (OrderType::TakeProfit, "take_profit_market"),
+            (OrderType::TrailingStopLoss, "trailing_stop_market"),
+        ];
+        for enforces in [false, true] {
+            for scoped in [false, true] {
+                for (kind, wire) in kinds {
+                    for (symbol, is_spot) in [("A", Some(false)), ("S", Some(true)), ("U", None)] {
+                        let mut engine = frame_engine();
+                        engine.venue.enforces_reduce_only = enforces;
+                        engine.venue.scoped = scoped;
+                        let mut markets = Vec::new();
+                        if let Some(is_spot) = is_spot {
+                            let mut market: crate::model::Market =
+                                serde_json::from_value(serde_json::json!({
+                                    "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD",
+                                    "active": true,
+                                    "precision": {"amount": 1, "price": 1},
+                                    "limits": {"amount": {"min": 1, "max": 100},
+                                               "leverage": {"min": 1, "max": 10}}
+                                }))
+                                .unwrap();
+                            market.is_spot = Some(is_spot);
+                            markets.push(market);
+                        }
+                        engine.store.set_markets(markets);
+                        engine.handle(0., Event::Command(held_place(1, symbol)));
+                        engine.handle(
+                            1.,
+                            Event::WsMessage {
+                                socket: SocketId(1),
+                                text: "complete:1:unknown",
+                            },
+                        );
+                        assert!(engine.io.core.order_locks.uncertain(symbol));
+                        engine.drain_actions().for_each(drop);
+                        let close: crate::model::PlaceOrderOpts =
+                            serde_json::from_value(serde_json::json!({
+                                "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                                "price": 90, "triggerPrice": 90, "reduceOnly": true
+                            }))
+                            .unwrap();
+                        assert_eq!(close.kind, kind);
+                        let published = engine
+                            .capabilities()
+                            .reduce_only_enforced(&engine.store, &close);
+                        assert_eq!(published, enforces && is_spot == Some(false));
+                        engine.handle(
+                            0.,
+                            Event::Command(Command::PlaceOrders {
+                                command: 2,
+                                orders: vec![close],
+                            }),
+                        );
+                        let fenced = engine.drain_actions().any(|a| {
+                            matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error })
+                                if error.outcome == Some(crate::Outcome::NotSent)
+                                    && error.legacy_text().contains("An earlier order hasn’t been confirmed"))
+                        });
+                        assert_eq!(
+                            !fenced, published,
+                            "{kind:?} on {symbol}, enforces {enforces}, scoped {scoped}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "order-locks")]
@@ -10769,6 +10912,7 @@ mod streaming_tests {
             book_subscribers: 0,
             symbol_amend: false,
             fence_uncertain: true,
+            enforces_reduce_only: false,
             scoped: true,
             commands: Vec::new(),
         });
@@ -10806,6 +10950,7 @@ mod streaming_tests {
             book_subscribers: 0,
             symbol_amend: false,
             fence_uncertain: true,
+            enforces_reduce_only: false,
             scoped: true,
             commands: Vec::new(),
         })
@@ -11340,6 +11485,7 @@ mod streaming_tests {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
             taker_fee: None,
             maker_fee: None,
         }

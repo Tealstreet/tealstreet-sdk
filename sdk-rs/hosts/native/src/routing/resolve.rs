@@ -1060,12 +1060,13 @@ mod tests {
             !urls.iter().any(|u| u.starts_with(TABLE_TUNNEL)),
             "{urls:?}"
         );
-        // 15 strategy hosts and 6 fallbacks, each a relay under the tunnel.
+        // 15 strategy hosts and 7 fallbacks (Bitunix's private one since it left
+        // its passthrough), each a relay under the tunnel.
         let relayed = urls
             .iter()
             .filter(|u| u.starts_with(&format!("{to}?ts-relay=")))
             .count();
-        assert_eq!(relayed, 21);
+        assert_eq!(relayed, 22);
         assert!(urls.contains(&format!(
             "{to}?ts-relay=wss%3A%2F%2Fwss.woox.io%2Fv2%2Fws%2Fprivate%2Fstream%2F"
         )));

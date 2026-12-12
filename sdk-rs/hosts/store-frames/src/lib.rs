@@ -655,6 +655,7 @@ mod tests {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
             taker_fee: Some(0.001),
             maker_fee: Some(0.0002),
         }]);

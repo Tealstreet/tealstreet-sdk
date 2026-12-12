@@ -14,6 +14,7 @@ use super::*;
 mod apexomni;
 mod asterdex;
 mod coinbase;
+mod derive;
 mod grvt;
 mod kraken;
 

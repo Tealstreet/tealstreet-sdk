@@ -547,6 +547,7 @@ mod enabled {
                 if domain.is_some_and(|domain| {
                     *domain != crate::nonce::HYPERLIQUID_AGENT
                         && *domain != crate::nonce::ASTERDEX_V3
+                        && *domain != crate::nonce::DERIVE
                 }) {
                     return Err(SignError::InvalidRequest.venue_error());
                 }

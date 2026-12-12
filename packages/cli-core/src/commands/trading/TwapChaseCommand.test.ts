@@ -418,3 +418,19 @@ describe('TwapCommand — twap chase parsing', () => {
     });
   });
 });
+
+describe('TwapCommand — options (TEAL-426)', () => {
+  it.each(['twap buy $1000 duration=1h', 'twap chase buy $1000 duration=1h'])(
+    'refuses an option market: %s',
+    async (command) => {
+      const ex = makeExchange();
+      (ex.store!.markets![0] as { info?: unknown }).info = { instrumentKind: 'PUT' };
+      const r = await new TwapCommand().execute(ctx(command.split(' '), ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(
+        'TWAP isn’t available for options: BTCUSDT is an option market. Place a limit order instead.',
+      );
+      expect(r.taskAction).toBeUndefined();
+    },
+  );
+});

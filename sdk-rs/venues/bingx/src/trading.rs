@@ -48,6 +48,10 @@ use std::{
 use write_plan::Journals;
 
 const ORDER: &str = "/openApi/swap/v2/trade/order";
+/// Whether one REST order row is the given id and proves it carried no protection.
+pub type ReprovesRow = fn(&str, &str, &Cx<'_, Pending>) -> bool;
+const REPLACED_UNCONFIRMED: &str =
+    "Order replaced. Attached protection could not be confirmed; check TP/SL.";
 const CANCEL_ALL: &str = "/openApi/swap/v2/trade/allOpenOrders";
 const AMEND: &str = "/openApi/swap/v1/trade/amend";
 const REPLACE: &str = "/openApi/swap/v1/trade/cancelReplace";
@@ -102,6 +106,10 @@ impl Request {
     pub fn places_order(&self) -> bool {
         matches!(self.call, Call::Place)
     }
+    /// A replaced order's confirmation read: it writes nothing.
+    pub fn confirms_protection(&self) -> bool {
+        matches!(self.call, Call::Reprove { .. })
+    }
 }
 enum Call {
     Place,
@@ -115,6 +123,10 @@ enum Call {
     /// A cascade read: the cancelled entry's own row, or one linked leg's.
     Read {
         link: cascade::Link,
+    },
+    /// A replaced order's own row, re-read once when the stream only omitted it.
+    Reprove {
+        id: String,
     },
     Amend {
         id: String,
@@ -161,6 +173,10 @@ struct Job {
     amend_source: Option<String>,
     amend_source_terminal: bool,
     attachment_unconfirmed: bool,
+    /// Anything beyond the source's bare omission: a row, linkage or fence.
+    attachment_evidence: bool,
+    /// The replaced order's own row proved it carried no protection (TEAL-510).
+    attachment_reproved: bool,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
@@ -312,7 +328,7 @@ impl Run {
                 || error.outcome == Some(Outcome::Unknown))
         {
             error.message = if !self.native_ids.is_empty() {
-                "Order replaced. Attached protection could not be confirmed; check TP/SL."
+                REPLACED_UNCONFIRMED
             } else if error.outcome == Some(Outcome::Unknown) {
                 "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
             } else {
@@ -689,6 +705,8 @@ impl Trading {
         }
     }
 
+    /// Returns whether this observation newly fenced an open order's price moves
+    /// on unknown attachments, so only an open-orders read can release it.
     pub fn observe_order(
         &mut self,
         order: &Order,
@@ -696,7 +714,7 @@ impl Trading {
         position_side: &str,
         attached: Option<bool>,
         native_status: &str,
-    ) {
+    ) -> bool {
         let attached = attached.or_else(|| {
             self.observed.get(&order.id).and_then(|known| {
                 (matches!(native_kind, "LIMIT" | "MARKET")
@@ -716,13 +734,14 @@ impl Trading {
         }
         if order.status != OrderStatus::Open {
             self.observe_terminal_order(&order.id);
-            return;
+            return false;
         }
-        if attached.is_none() {
-            self.observe_protection_evidence(order.id.clone(), false);
+        let newly_fenced = if attached.is_none() {
+            self.observe_protection_evidence(order.id.clone(), false)
         } else {
             self.unconfirmed_protection.remove(&order.id);
-        }
+            false
+        };
         let attached = if attached == Some(true) || self.native_protection.contains(&order.id) {
             self.observe_protection_evidence(order.id.clone(), true);
             Some(true)
@@ -740,22 +759,26 @@ impl Trading {
                 original: None,
             },
         );
+        newly_fenced
     }
 
-    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) {
+    /// Returns whether absent evidence newly fenced `id` on unknown attachments.
+    pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) -> bool {
         for run in self.jobs.values_mut() {
             if run.job.amend_source.as_deref() == Some(id.as_str()) {
                 run.job.attachment_unconfirmed = true;
+                run.job.attachment_evidence = true;
             }
         }
         if !attached {
-            self.unconfirmed_protection.insert(id);
-            return;
+            let protected = self.native_protection.contains(&id);
+            return self.unconfirmed_protection.insert(id) && !protected;
         }
         if let Some(seen) = self.observed.get_mut(&id) {
             seen.attached = Some(true);
         }
         self.native_protection.insert(id);
+        false
     }
 
     pub(crate) fn observe_terminal_order(&mut self, id: &str) {
@@ -810,7 +833,9 @@ impl Trading {
         let cascades = matches!(&command, Command::CancelOrders { ids, .. }
             if cascade::any_linked(cx.store, &self.links, ids)
                 || !cascade::unidentified(cx, &self.links, ids).is_empty());
-        let Some(entry) = Entry::begin(cx, credentials, cascades) else {
+        // A price move may re-read the replaced order's TP/SL (TEAL-510).
+        let reads = cascades || matches!(&command, Command::AmendOrder { price: Some(_), .. });
+        let Some(entry) = Entry::begin(cx, credentials, reads) else {
             return true;
         };
         let (id, result) = match command {
@@ -959,7 +984,8 @@ impl Trading {
             return;
         };
         let attachment_unconfirmed = run.job.amend_source.as_ref().is_some_and(|id| {
-            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+            self.native_protection.contains(id)
+                || (self.unconfirmed_protection.contains(id) && !run.job.attachment_reproved)
         });
         run.job.attachment_unconfirmed |=
             attachment_unconfirmed && (run.job.cancelled || !run.native_ids.is_empty());
@@ -973,7 +999,11 @@ impl Trading {
             let _ = cx.fail_plan(&plan, error);
             return;
         }
-        if attachment_unconfirmed && !run.job.cancelled && !run.job.steps.is_empty() {
+        let reproving = matches!(
+            run.job.steps.front().map(|step| &step.call),
+            Some(Call::Reprove { .. })
+        );
+        if attachment_unconfirmed && !run.job.cancelled && !run.job.steps.is_empty() && !reproving {
             let error = not_sent(
                 "BingX order protection became linked or unconfirmed during amendment; pending replacement withheld. Check the order and protection.",
             );
@@ -1055,6 +1085,9 @@ impl Trading {
             // An engine-sealed failure shows these words: they carry the cascade's report.
             if let Some(detail) = run.sealed_detail() {
                 words = format!("{words} {detail}");
+            }
+            if reproving {
+                words = REPLACED_UNCONFIRMED.into();
             }
             if cx.independent_write_plan_active(&context) {
                 words = UNKNOWN_WORDS.into();
@@ -1169,6 +1202,15 @@ impl Trading {
         else {
             return;
         };
+        // A lost confirmation read keeps the replaced order's TP/SL warning.
+        if matches!(request.call, Call::Reprove { .. }) {
+            let error = run.failure(unknown(format!(
+                "BingX could not re-read the replaced order: {}",
+                error.message
+            )));
+            let _ = cx.fail_plan(&request.plan, error);
+            return;
+        }
         // A lost cascade read writes nothing: the entry cancel already settled.
         if matches!(request.call, Call::Read { .. }) {
             let error = VenueError::new(format!(
@@ -1344,6 +1386,7 @@ impl Trading {
         credentials: Option<&Credentials>,
         mut request: Request,
         response: Response<'_>,
+        reproves: ReprovesRow,
         on_effects: impl FnOnce(&mut Cx<'_, Pending>, &Request),
     ) {
         self.settle_retired(cx);
@@ -1352,6 +1395,10 @@ impl Trading {
         }
         if let Call::Read { link } = request.call {
             return self.cascade_read(cx, credentials, request, link, response);
+        }
+        if let Call::Reprove { id } = &request.call {
+            let id = id.clone();
+            return self.reprove_read(cx, credentials, request, &id, response, reproves);
         }
         let envelope = parse_envelope(response.body);
         let data = envelope.as_ref().ok().and_then(|e| e.data.as_ref());
@@ -1796,7 +1843,27 @@ impl Trading {
             if self.links.replace(old_id, id, restricted) {
                 self.unconfirmed_protection.insert(id.clone());
                 run.job.attachment_unconfirmed = true;
+                run.job.attachment_evidence = true;
             }
+        }
+        // The stream drops a replaced order's row before our reply, which proves
+        // nothing about its TP/SL; one signed read of that order settles it.
+        if let (Call::Replace { old_id }, Ok([_])) = (&request.call, result.as_deref())
+            && run.job.attachment_unconfirmed
+            && !run.job.attachment_evidence
+            && !self.native_protection.contains(old_id)
+            && run.error.is_none()
+            && run.job.steps.is_empty()
+            && let Some(symbol) = request.params.text_value("symbol")
+        {
+            run.job.steps.push_back(Step {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: ORDER,
+                params: Params::new().str("symbol", symbol).str("orderId", old_id),
+                call: Call::Reprove { id: old_id.clone() },
+                role: None,
+            });
         }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
@@ -1853,6 +1920,55 @@ impl Trading {
             cx.finish_plan_call(&request.plan, &request.slot, &request.context)
         };
         settled.map_err(|_| ())
+    }
+
+    /// Clears the replacement's TP/SL warning only when the replaced order's own
+    /// row proves it carried none; any other reply keeps the warning.
+    fn reprove_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: Option<&Credentials>,
+        request: Request,
+        id: &str,
+        response: Response<'_>,
+        reproves: ReprovesRow,
+    ) {
+        #[derive(Deserialize)]
+        struct Reply<'a> {
+            code: i64,
+            #[serde(borrow)]
+            data: Option<Nested<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct Nested<'a> {
+            #[serde(borrow)]
+            order: &'a serde_json::value::RawValue,
+        }
+        let proven = (200..300).contains(&response.status)
+            && serde_json::from_str::<Reply<'_>>(response.body).is_ok_and(|reply| {
+                reply.code == 0
+                    && reply
+                        .data
+                        .is_some_and(|data| reproves(data.order.get(), id, cx))
+            });
+        let Some(run) = self
+            .jobs
+            .get_mut(&request.command)
+            .filter(|run| run.plan.owner() == request.plan.owner())
+        else {
+            let _ = cx.finish_plan_call(&request.plan, &request.slot, &request.context);
+            return;
+        };
+        if proven && !run.job.attachment_evidence && !self.native_protection.contains(id) {
+            run.job.attachment_reproved = true;
+            run.job.attachment_unconfirmed = false;
+        }
+        if Self::settle_call(cx, run, &request).is_err() {
+            let error = run.failure(unknown("BingX follow-up settlement refused"));
+            let _ = cx.fail_plan(&request.plan, error);
+            return;
+        }
+        self.advance(cx, credentials, request.command);
     }
 
     /// A cascade read writes nothing: it only decides which legs follow (TEAL-179).
@@ -2400,7 +2516,18 @@ impl Trading {
                 .as_ref()
                 .filter(|v| v.matches(o, &meta.native_kind, &meta.position_side))
             {
-                let params = original.params().ok_or(
+                let opposite = if o.side == OrderSide::Sell {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                };
+                let held = cx
+                    .store
+                    .positions()
+                    .iter()
+                    .find(|p| p.symbol == o.symbol && p.side == opposite)
+                    .map(|p| p.contracts);
+                let params = original.params(held).ok_or(
                     "Exact native protection parameters are unavailable; stop not changed",
                 )?;
                 if replacement.len() != 1 {
@@ -2831,9 +2958,11 @@ fn decode(call: &Call, data: &Data<'_>, absent: bool) -> Result<Vec<String>, Ven
             .ok_or_else(|| unknown("BingX replacement response omitted a fresh order id"))?;
             Ok(vec![id])
         }
-        Call::Leverage { .. } | Call::Margin { .. } | Call::Mode { .. } | Call::Read { .. } => {
-            Ok(Vec::new())
-        }
+        Call::Leverage { .. }
+        | Call::Margin { .. }
+        | Call::Mode { .. }
+        | Call::Read { .. }
+        | Call::Reprove { .. } => Ok(Vec::new()),
     }
 }
 fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled: bool) {
@@ -2864,7 +2993,7 @@ fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled:
             }
             trading.observed.remove(old_id);
         }
-        Call::Replace { .. } | Call::Read { .. } => {}
+        Call::Replace { .. } | Call::Read { .. } | Call::Reprove { .. } => {}
         Call::Leverage {
             symbol,
             leverage,

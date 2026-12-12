@@ -1323,3 +1323,80 @@ fn late_linkage_warning_survives_a_successful_protective_put_back() {
         |action| matches!(action, Action::Http(request) if request.url.ends_with("/exchange"))
     ));
 }
+
+#[test]
+fn an_amend_refusal_carries_the_closed_shape_of_its_order() {
+    use safe_cex_engine::error::{AmendTarget, MarketClass};
+    let row = order("Stop Market", "80", "1");
+    let (mut e, _) = setup(&row);
+    e.store_mut().set_positions(vec![]);
+    let read = amend(&mut e, 75., None);
+    let actions = size_reply(&mut e, &read, &row);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+            _ => None,
+        })
+        .expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.amend_target,
+        Some(AmendTarget::new(
+            OrderType::StopLoss,
+            true,
+            MarketClass::Perp
+        ))
+    );
+    let wire = serde_json::to_value(error).unwrap();
+    assert_eq!(
+        wire["amendTarget"],
+        json!({"orderType":"stop_market","reduceOnly":true,"market":"perp"})
+    );
+}
+
+#[test]
+fn a_stop_entry_needs_no_closing_position_to_be_amended() {
+    // A buy stop that opens or adds to a position, not reduce-only: neither flat nor an
+    // existing long makes it "already closed" (TEALSTREET-NEXT-DZG variant).
+    for flat in [false, true] {
+        let mut row = order("Stop Market", "120", "1");
+        row["side"] = "B".into();
+        row["limitPx"] = "130".into();
+        row["reduceOnly"] = false.into();
+        let (mut e, _) = setup(&row);
+        if flat {
+            e.store_mut().set_positions(vec![]);
+        }
+        let read = amend(&mut e, 125., None);
+        let replacement = replace_after_read(&mut e, &read, &row);
+        let wire = &action(&replacement)["orders"][0];
+        assert_eq!(wire["b"], true, "flat={flat}");
+        assert_eq!(wire["r"], false, "flat={flat}");
+        assert_eq!(wire["t"]["trigger"]["triggerPx"], "125", "flat={flat}");
+        // A refused replacement loses an entry, not protection.
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order has invalid price."}]}}}"#,
+        );
+        let a = prepared_now(&mut e);
+        let a = advance_packet_timers(&mut e, a, 2668.);
+        let error = a
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("flat={flat}: {a:?}"));
+        assert_eq!(error.protection, None, "flat={flat}: {error:?}");
+        assert!(
+            error
+                .message
+                .contains("order was cancelled and its replacement was declined"),
+            "flat={flat}: {}",
+            error.message
+        );
+    }
+}

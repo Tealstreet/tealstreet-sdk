@@ -450,3 +450,4 @@ export {
 export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization } from './exchanges/txflow/txflow.agent';
 
 export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
+export { enforcesReduceOnly } from './exchanges/base';

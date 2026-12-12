@@ -274,7 +274,7 @@
           },
           "private": {
             "kind": "fallbackOnly",
-            "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+            "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
           },
           "business": {
             "kind": "fallbackOnly",

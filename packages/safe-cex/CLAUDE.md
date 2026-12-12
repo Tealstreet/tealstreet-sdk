@@ -92,9 +92,17 @@ remain observable through the general account-construction warning.
 
 Settled native write errors retain their captured, closed host `command` name.
 Worker serialization and `classifiedError` preserve it; `exchangeErrorTags`
-emits only allowlisted `error_command` values. This is caller-operation evidence,
+emits only allowlisted `error_command` values. A failed engine READ (a 120 s
+`COMMAND_TIMEOUT` included) keeps its op as `readCommand` and the tag
+`error_read_command`, from a closed read list; `command` stays write-only, so
+`isTransportFailure` is unchanged (TEALSTREET-NEXT-F3T). This is caller-operation evidence,
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
+
+A failed amend may carry closed `amendTarget: { orderType, reduceOnly, market }`
+(engine `AmendTarget`; market is `perp`, `builderPerp` or `spot`, never a symbol).
+Host, worker clone and `classifiedError` keep it; `exchangeErrorTags` emits
+`amend_order_type`, `amend_reduce_only` and `amend_market`. Hyperliquid sets it.
 
 `classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
 caller warning presentation. Its NotSent/no-effects contract is documented in
@@ -1440,7 +1448,13 @@ SDK.
   Hyperliquid (+spot), TxFlow (testnet plain Limit/Market). **Hyperliquid honors every shape**, stops and brackets
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
-  cloid. It also mints a cloid for every order it places, caller ID or not.
+  cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
+  ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
+  native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling
+  distinctness within an ASCII caller bracket even if randomness repeats. Unrelated user-selected IDs are
+  not globally reserved. Short minted output is padded before prefix/marker application, within native limits. Hyperliquid also mints a cloid for every order it places,
+  caller ID or not.
   **Rejecting venues**: AsterDEX, HyroTrader, Kraken (+spot),
   Lighter, MEXC, Polymarket.
 - **No broker prefix is composed onto a caller ID.** The generated paths keep
@@ -2239,7 +2253,10 @@ keep payload-signed REST there. The native short-lived token
 or the `auth` query parameter only on that deployment's exact API origin and this
 explicit method/path allowlist:
 GET `/api/v1/trades`, `/api/v1/accountInactiveOrders`, `/api/v1/accountActiveOrders`,
-`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs); POST `/api/v1/changeAccountTier` (the existing user setting).
+`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs),
+`/api/v1/nextNonce` and `/api/v1/account` (a guarded stop/TP edit signs its nonce and builder-approval
+reads; TEAL-514); POST `/api/v1/changeAccountTier` (the existing user setting). A signed Lighter read
+added on the Rust side needs its path here, or every browser user on the public proxy is refused at bind.
 Every other venue credential header and every `signature`/`sign` query parameter
 is refused, including on Lighter. Binding repeats the check on the signer's final
 URL, query tokens and venue headers before raw binding; refusal releases the
@@ -2460,6 +2477,11 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token freshness**: browser/worker caches and custom refresh caches
+  renew within 60 seconds of expiry, using the same margin as scheduled refresh.
+  Every lookup rechecks wall time after suspension; a near-expiry token cannot
+  satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
   a main-window fetch. A JWT with a usable expiry and the known `userId` can win via

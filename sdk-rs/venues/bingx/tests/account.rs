@@ -1857,9 +1857,11 @@ fn signature_rejection_is_re_signed_and_resent_exactly_once() {
 const SERVER_TIME: &str = "/openApi/swap/v2/server/time";
 const TIMESTAMP_REFUSED: &str = r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#;
 const PLACE: &str = "/openApi/swap/v2/trade/order";
-const RESENT: &str = "BingX refused a request timestamp (109400); re-signing and resending it once at clock offset +0 ms";
-const RESYNCED: &str =
-    "BingX server clock read after a timestamp refusal (109400): offset now +3005 ms";
+/// BingX's own text for 100421 (TEALSTREET-NEXT-ENE/F6H), whose code also marks cancel-only markets.
+const TIMESTAMP_MISMATCH: &str = r#"{"code":100421,"msg":"Null timestamp or timestamp mismatch, try to  run our sample code  from the link https://bingx-api.github.io/docs/","data":{}}"#;
+const RESENT: &str =
+    "BingX refused a request timestamp; re-signing and resending it once at clock offset +0 ms";
+const RESYNCED: &str = "BingX server clock read after a timestamp refusal: offset now +3005 ms";
 
 fn place_one(h: &mut Harness, command: u32) -> HttpRequest {
     h.now += 1.0;
@@ -2052,6 +2054,113 @@ fn a_timestamp_refused_metadata_read_resends_once() {
     assert_eq!(sends(&h, "/trade/leverage"), 0);
     answer_server_time(&mut h);
     assert_eq!(sends(&h, SERVER_TIME), 0);
+}
+
+#[test]
+fn a_timestamp_mismatch_refused_read_resends_once_and_resyncs_the_clock() {
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let mode = h.take(MODE);
+    assert_eq!(stamp(&mode), h.now, "re-signed on a fresh stamp");
+    assert_eq!(count(&h, RESENT), 1);
+    answer_server_time(&mut h);
+    assert_eq!(count(&h, RESYNCED), 1);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    assert_eq!(sends(&h, MODE), 0, "no third send");
+    assert!(h.logs.iter().any(|l| l.contains("private request failed")));
+}
+
+#[test]
+fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps() {
+    let mut h = Harness::ready_with_orders(r#"{"code":0,"data":[]}"#);
+    let first = place_one(&mut h, 804);
+    h.now += 6_000.0;
+    h.reply(first.id, 200, TIMESTAMP_MISMATCH);
+    let second = h.take(PLACE);
+    assert_eq!(stamp(&second), h.now, "re-signed on a fresh stamp");
+    answer_server_time(&mut h);
+    h.reply(second.id, 200, TIMESTAMP_MISMATCH);
+    let (_, error) = h
+        .failures
+        .iter()
+        .find(|(id, _)| *id == 804)
+        .expect("surfaced");
+    // Refused at BingX's gateway before any processing: definitely not placed.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(sends(&h, PLACE), 0, "exactly one resend");
+
+    // Later requests stamp on BingX's clock, so recurring refusals stop.
+    let next = place_one(&mut h, 805);
+    assert_eq!(stamp(&next), h.now + 3_005.0);
+}
+
+#[test]
+fn a_final_timestamp_refusal_names_the_clock_its_resend_was_signed_on() {
+    let failed = |h: &Harness| {
+        h.events
+            .iter()
+            .filter(|e| e.message.contains("private request failed"))
+            .map(|e| (e.level, e.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    let orders = h.take(ORDERS);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let mode = h.take(MODE);
+    // BingX's clock answers before the resend is refused: the resend was still
+    // signed on the old offset, so the report names that one.
+    answer_server_time(&mut h);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert_eq!(reported.len(), 1, "{:?}", h.logs);
+    assert!(
+        reported[0].1.ends_with(
+            " (resent at signing clock offset +0 ms, before BingX's clock read answered)"
+        ),
+        "{}",
+        reported[0].1
+    );
+
+    // A resend signed on the measured offset and still refused arrived late.
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let orders = h.take(ORDERS);
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert!(
+        reported[1]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
+        "{}",
+        reported[1].1
+    );
+
+    // Other refusals keep their message unchanged.
+    let balance = h.take(BALANCE);
+    h.reply(
+        balance.id,
+        200,
+        r#"{"code":100004,"msg":"denied","data":[]}"#,
+    );
+    assert_eq!(
+        failed(&h).last().unwrap().1,
+        "BingX private request failed: denied (100004) (balance read)"
+    );
+    answer_server_time(&mut h);
+}
+
+#[test]
+fn a_100421_without_timestamp_text_is_not_a_clock_refusal() {
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    h.reply(
+        mode.id,
+        200,
+        r#"{"code":100421,"msg":"This pair is currently restricted from API trading","data":{}}"#,
+    );
+    assert_eq!(sends(&h, MODE) + sends(&h, SERVER_TIME), 0);
 }
 
 #[test]
@@ -5655,6 +5764,10 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
                     });
                 } else {
                     page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+                    // The bare omission is re-read once (TEAL-510); a TP/SL on the
+                    // original keeps the warning.
+                    let read = page.take("/trade/order?");
+                    page.reply(read.id, 200, &query_row(r#""takeProfit":{"type":"TAKE_PROFIT_MARKET","quantity":0.2,"stopPrice":61000,"price":0,"workingType":"MARK_PRICE"}"#));
                 }
                 let error = &page.failures.iter().find(|(id, _)| *id == 89)
                     .unwrap_or_else(|| panic!("warning lost: prior_unknown={prior_unknown} sparse={sparse} lost_reply={lost_reply}: {:?}", page.done)).1;
@@ -5678,6 +5791,116 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
                 }
             }
         }
+    }
+}
+
+/// A BingX Query Order reply for the replaced order, with `extra` fields.
+fn query_row(extra: &str) -> String {
+    format!(
+        r#"{{"code":0,"data":{{"order":{{"orderId":8389765519993909000,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"CANCELLED","origQty":"0.2","executedQty":"0","price":"59000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client"{}{extra}}}}}}}"#,
+        if extra.is_empty() { "" } else { "," }
+    )
+}
+
+/// TEAL-510: a page-engine replace whose source row the stream only omitted is
+/// settled by one read of the original order. Only a clean row clears the warning.
+#[test]
+fn frame_fed_omitted_source_reread_settles_replacement_warning() {
+    enum Read {
+        Clean(&'static str),
+        Linked(&'static str),
+        Other(u16, &'static str),
+        Lost,
+        Late,
+    }
+    let zero = r#""takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
+    for read in [
+        Read::Clean(""),
+        Read::Clean(zero),
+        Read::Linked(
+            r#""stopLoss":{"type":"STOP_MARKET","quantity":0.2,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#,
+        ),
+        Read::Linked(r#""parentOrderId":"8389765519993909001""#),
+        Read::Other(200, r#"{"code":80016,"msg":"order not exist"}"#),
+        Read::Other(
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":1,"symbol":"BTC-USDT"}}}"#,
+        ),
+        Read::Other(500, "{}"),
+        Read::Lost,
+        Read::Late,
+    ] {
+        let mut source = Harness::ready();
+        let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+        page.respond("/quote/contracts", 200, MARKETS);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.requests.clear();
+        page.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut page);
+        let replacement = page.take("/trade/cancelReplace");
+        source.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+        assert!(
+            page.failures.is_empty() && page.done.is_empty(),
+            "settled before its read"
+        );
+        let request = page.take("/trade/order?");
+        assert!(
+            request.url.contains("orderId=8389765519993909000")
+                && request.url.contains("signature="),
+            "{}",
+            request.url
+        );
+        match read {
+            Read::Clean(extra) | Read::Linked(extra) => {
+                page.reply(request.id, 200, &query_row(extra))
+            }
+            Read::Other(status, body) => page.reply(request.id, status, body),
+            Read::Lost => page.event(Event::HttpFailed {
+                request: request.id,
+                error: "reply lost",
+            }),
+            Read::Late => {
+                let due = page.now + 5_000.0;
+                page.fire_at(due);
+            }
+        }
+        if let Read::Clean(_) = read {
+            assert!(page.failures.is_empty(), "{:?}", page.failures);
+            assert!(
+                page.done
+                    .iter()
+                    .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["replacement"]"#)),
+                "{:?}",
+                page.done
+            );
+        } else {
+            let error = &page
+                .failures
+                .iter()
+                .find(|(id, _)| *id == 89)
+                .unwrap_or_else(|| panic!("warning lost: {:?}", page.done))
+                .1;
+            assert!(
+                error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+                "{error:?}"
+            );
+        }
+        assert!(
+            page.requests.is_empty(),
+            "{:?}",
+            page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
     }
 }
 

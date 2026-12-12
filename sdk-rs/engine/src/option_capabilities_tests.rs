@@ -89,6 +89,7 @@ fn market(symbol: &str) -> Market {
         is_spot: None,
         is_perpetual: Some(symbol == PERP),
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }

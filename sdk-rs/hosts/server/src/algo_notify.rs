@@ -46,6 +46,8 @@ pub struct AlgoNotify {
     /// Rechecked per event: a COSIGNED resident can become DELEGATED.
     delegated: Arc<dyn Fn() -> bool + Send + Sync>,
     held: Arc<AtomicBool>,
+    #[cfg(test)]
+    wall_clock: Option<(u64, Instant)>,
 }
 
 impl AlgoNotify {
@@ -60,6 +62,8 @@ impl AlgoNotify {
             scope,
             delegated,
             held,
+            #[cfg(test)]
+            wall_clock: None,
         }
     }
 
@@ -67,12 +71,20 @@ impl AlgoNotify {
         self.notifier.push(self.build(draft));
     }
 
+    fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some((epoch_ms, start)) = self.wall_clock {
+            return epoch_ms + start.elapsed().as_millis() as u64;
+        }
+        crate::accounts::now_ms()
+    }
+
     fn build(&self, draft: Draft) -> HostNotification {
         HostNotification::build(
             &self.scope,
             draft,
             self.held.load(Ordering::Relaxed),
-            crate::accounts::now_ms(),
+            self.now_ms(),
         )
     }
 
@@ -475,7 +487,7 @@ impl Tap {
                 "{}\0{symbol}\0{:?}\0{}",
                 algo_name(algo),
                 order_side,
-                crate::accounts::now_ms()
+                self.notify.now_ms()
             ),
             fields: Fields::default()
                 .symbol(symbol)
@@ -536,7 +548,7 @@ impl Tap {
         let name = algo_name(algo);
         let natural_key = match (algo, end) {
             (Algo::Twap, End::ServerStopped) => {
-                format!("{name}\0{id}\0serverRestart\0{}", crate::accounts::now_ms())
+                format!("{name}\0{id}\0serverRestart\0{}", self.notify.now_ms())
             }
             _ => format!("{name}\0{id}"),
         };

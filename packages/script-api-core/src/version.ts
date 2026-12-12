@@ -42,5 +42,9 @@
  * 2.0.0 — Position greeks are each `number | null` (null is unpublished),
  *         gain `rho` and a `convention`, so a newly stamped script cannot load
  *         on a host that returns them as numbers with no rho (TEAL-424).
+ * 2.1.0 — `placeOrder` / `placeOrders` results may carry `sizing`
+ *         (`OpeningOrderSizing`): enforced risk mode sized an opening order
+ *         down to fit the max loss instead of refusing it (TEAL-462, Sam
+ *         2026-12-11). Hosts gate through `HostBindings.admitOpeningOrders`.
  */
-export const CORE_API_VERSION = '2.0.0';
+export const CORE_API_VERSION = '2.1.0';

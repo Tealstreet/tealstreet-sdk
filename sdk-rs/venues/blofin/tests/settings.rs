@@ -55,9 +55,9 @@ fn assert_unknown_setting(command: Command, path: &str, status: u16, response: &
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{path}: {error:?}");
     let text = error.legacy_text();
     assert!(text.contains("confirm"), "{path}: {text}");
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
     assert!(
-        text.replace("Check your open orders", "Check Open Orders")
-            .contains("Check Open Orders"),
+        text.contains("Check the setting before trying again."),
         "{path}: {text}"
     );
     assert!(!text.contains("rejected"), "{path}: {text}");
@@ -292,14 +292,13 @@ fn http_setting_failures_distinguish_transport_status_from_vendor_evidence() {
                 assert!(
                     error
                         .legacy_text()
-                        .replace("Check your open orders", "Check Open Orders")
-                        .contains("Check Open Orders"),
+                        .contains("Check the setting before trying again."),
                     "{error:?}"
                 );
                 assert!(matches!(
                     &error.elements.as_ref().unwrap()[0].result,
                     safe_cex_engine::write_plan::ElementResult::Unknown { error }
-                        if error.message == "We couldn’t confirm this change. Check your open orders before trying again."
+                        if error.message == "We couldn’t confirm this change. Check the setting before trying again."
                 ));
             }
             assert!(!h.pending.iter().any(|r| r.method == Method::Post));

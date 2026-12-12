@@ -1,0 +1,4 @@
+{
+  "status": "excluded",
+  "reason": "Client Hosted gate awaits a live test with a funded account; the device statement signing is built, but the bound private-startup proof is not."
+}

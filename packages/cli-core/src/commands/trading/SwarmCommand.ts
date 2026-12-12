@@ -5,6 +5,7 @@ import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@te
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
  * `swarm <side> <size> into <count> [reduce] [irregular]` — fire N
@@ -108,6 +109,10 @@ export class SwarmCommand extends TradingBaseCommand {
         continue;
       }
       return this.error(this.unknownOrderArgument(a));
+    }
+
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
+      return this.error(optionRefusal('Swarm', symbol));
     }
 
     // Health gate — block opening exposure when the private stream is

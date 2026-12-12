@@ -61,6 +61,20 @@ const nativeAmountProblem = (
  * REFUSAL legible before the user confirms, never to replace that check.
  */
 
+/**
+ * Why every option order is refused (TEAL-426, Sam 2026-12-09). Until the
+ * confirm card can show premium, maximum loss and breakeven, the Agent places,
+ * amends, cancels, closes and re-levers no option, and bulk requests skip them.
+ */
+export const OEMS_OPTION_REFUSAL =
+  "Option orders aren't available to the Agent yet: the confirm card can't show the premium, maximum loss and breakeven.";
+
+/** One row naming the option positions a bulk reduce or close left out. */
+const bulkOptionSkip = (positions: readonly OemsPositionRef[]): string =>
+  `Option positions are left out of bulk requests: ${positions
+    .map((position) => `${position.symbol} ${position.side} on ${position.account}`)
+    .join(', ')}.`;
+
 /** Several venues cancel one round-trip per order, so a batch is chunked
  *  rather than sent whole — cancelling forty orders arrives as two calls. */
 const MAX_CANCEL_BATCH = 25;
@@ -239,6 +253,8 @@ const trim = (value: number): string => {
 interface Lookups {
   readonly marketFor: (account: string, symbol: string) => OemsMarketRef | undefined;
   readonly accountProblem: (account: string) => string | undefined;
+  /** Any market, position or order ref on this account and symbol says option. */
+  readonly isOption: (account: string, symbol: string) => boolean;
 }
 
 const buildLookups = (context: OemsContext): Lookups => {
@@ -247,8 +263,14 @@ const buildLookups = (context: OemsContext): Lookups => {
 
   const accounts = new Map(context.accounts.map((account) => [account.name, account]));
 
+  const options = new Set<string>();
+  for (const row of [...context.markets, ...context.positions, ...context.orders]) {
+    if (row.isOption === true) options.add(`${row.account} ${upper(row.symbol)}`);
+  }
+
   return {
     marketFor: (account, symbol) => markets.get(`${account} ${upper(symbol)}`),
+    isOption: (account, symbol) => options.has(`${account} ${upper(symbol)}`),
     accountProblem: (name) => {
       const account = accounts.get(name);
       if (!account) return `no account named "${name}"`;
@@ -275,6 +297,23 @@ const matchOrders = (context: OemsContext, scope: OemsOrderScope): OemsOrderRef[
       (scope.side === undefined || scope.side === order.side) &&
       (scope.reduceOnly === undefined || scope.reduceOnly === order.reduceOnly),
   );
+
+/**
+ * The positions a reduce or close acts on, after options are taken out. A bulk
+ * scope (no symbols named) skips them in one row; naming one is a refusal.
+ */
+const withoutOptionPositions = (
+  lookups: Lookups,
+  scope: OemsPositionScope,
+  positions: readonly OemsPositionRef[],
+  out: StepOutput,
+): OemsPositionRef[] => {
+  const options = positions.filter((position) => lookups.isOption(position.account, position.symbol));
+  if (options.length > 0) {
+    out.reasons.push(scope.symbols && scope.symbols.length > 0 ? OEMS_OPTION_REFUSAL : bulkOptionSkip(options));
+  }
+  return positions.filter((position) => !options.includes(position));
+};
 
 /** A step resolver does not know its own index, so it emits commands WITHOUT
  *  `step` and `resolveOemsPlan` stamps it on the way out. */
@@ -407,11 +446,12 @@ const resolveReduce = (
     return out;
   }
 
-  const positions = matchPositions(context, step.scope);
-  if (positions.length === 0) {
+  const matched = matchPositions(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open positions match that description');
     return out;
   }
+  const positions = withoutOptionPositions(lookups, step.scope, matched, out);
 
   for (const position of positions) {
     const problem = lookups.accountProblem(position.account);
@@ -466,11 +506,12 @@ const resolveClose = (
   overrides?: readonly OemsOverride[],
 ): StepOutput => {
   const out = empty();
-  const positions = matchPositions(context, step.scope);
-  if (positions.length === 0) {
+  const matched = matchPositions(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open positions match that description');
     return out;
   }
+  const positions = withoutOptionPositions(lookups, step.scope, matched, out);
 
   for (const position of positions) {
     const problem = lookups.accountProblem(position.account);
@@ -525,11 +566,14 @@ const resolveCancel = (
   step: Extract<OemsIntent, { kind: 'cancel_orders' }>,
 ): StepOutput => {
   const out = empty();
-  const orders = matchOrders(context, step.scope);
-  if (orders.length === 0) {
+  const matched = matchOrders(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open orders match that description');
     return out;
   }
+  // Option orders are left out of the cancel and reported, bulk or named alike.
+  const orders = matched.filter((order) => !lookups.isOption(order.account, order.symbol));
+  if (orders.length < matched.length) out.reasons.push(OEMS_OPTION_REFUSAL);
 
   const byAccount = new Map<string, OemsOrderRef[]>();
   for (const order of orders) {
@@ -600,6 +644,10 @@ const resolvePlace = (
           ...(edit.price !== undefined && rawStep.orderType !== 'market' ? { price: edit.price } : {}),
         };
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);
@@ -728,6 +776,10 @@ const resolveStop = (
           ...(edit.price !== undefined ? { price: edit.price } : {}),
         };
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);
@@ -836,6 +888,10 @@ const resolveAmend = (
     out.reasons.push(`no open order ${step.orderId} on ${step.account}`);
     return out;
   }
+  if (lookups.isOption(order.account, order.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
 
   const hasPrice = step.price !== undefined;
   const hasAmount = step.amount !== undefined;
@@ -897,6 +953,10 @@ const resolveLeverage = (
   step: Extract<OemsIntent, { kind: 'set_leverage' }>,
 ): StepOutput => {
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);

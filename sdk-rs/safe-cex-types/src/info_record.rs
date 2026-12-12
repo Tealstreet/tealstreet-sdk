@@ -3,7 +3,7 @@ use serde::ser::SerializeStruct;
 
 impl serde::Serialize for crate::Market {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct(crate::model_field::INFO_RECORD, 18)?;
+        let mut state = serializer.serialize_struct(crate::model_field::INFO_RECORD, 19)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("symbol", &self.symbol)?;
         if let Some(value) = &self.pretty_symbol {
@@ -34,6 +34,9 @@ impl serde::Serialize for crate::Market {
         }
         if let Some(value) = &self.is_read_only {
             state.serialize_field("isReadOnly", value)?;
+        }
+        if let Some(value) = &self.isolated_only {
+            state.serialize_field("isolatedOnly", value)?;
         }
         match &self.info {
             None => {}

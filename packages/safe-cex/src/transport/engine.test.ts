@@ -2100,17 +2100,29 @@ describe('Bybit product public sockets', () => {
 
 
 describe('Bitunix explicit WebSocket routing', () => {
-  it.each([true, false, undefined])('honors explicit route=%s from the first connect for every stable feed', (tealstreetWsRoute) => {
+  // The private socket's route is the tunnel relay (an authenticated session, fleet egress);
+  // RelayWebSocket dials it asynchronously, never raw.connect. It was the athena-tyo passthrough.
+  const privateRelay = 'wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F';
+  const relayDials = () => mocks.relay.mock.calls.map(([url]) => url as string);
+  beforeEach(() => {
+    mocks.relay.mockReset();
+    mocks.relay.mockImplementation(function () {
+      return { addEventListener: vi.fn(), send: vi.fn(), close: vi.fn() };
+    });
+  });
+
+  it.each([true, false, undefined])('honors explicit route=%s from the first connect for every stable feed', async (tealstreetWsRoute) => {
     const opts = options({ tealstreetWsRoute });
     const plan = resolveEngineRoutingPlan('bitunix', opts, 'https://fapi.bitunix.com');
     // Legacy TS callers keep consuming fallback from the shared resolver.
     const legacy = resolveExchangeRouting('bitunix', opts);
     expect(legacy.wsPublic.host).toBeUndefined();
     expect(legacy.wsPublic.fallback).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/public/');
+    expect(legacy.wsPrivate.fallback).toBe(privateRelay);
     const feeds = [
       ['public', 'ticker:0', 'wss://fapi.bitunix.com/public/', 'wss://bitunix-fapi-proxy-ja.tealstreet.io/public/'],
       ['public', 'price:300', 'wss://fapi.bitunix.com/public/', 'wss://bitunix-fapi-proxy-ja.tealstreet.io/public/'],
-      ['private', 'private', 'wss://fapi.bitunix.com/private/', 'wss://bitunix-fapi-proxy-ja.tealstreet.io/private/'],
+      ['private', 'private', 'wss://fapi.bitunix.com/private/', privateRelay],
       ['business', 'futures', 'wss://api.bitunix.com/ws-futures/?from=contract&compress=2', 'wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2'],
     ] as const;
     const raw = makeRaw();
@@ -2119,12 +2131,22 @@ describe('Bitunix explicit WebSocket routing', () => {
       for (const [channel, feed, url, proxy] of feeds) {
         expect(plan.ws[channel].host).toBe(tealstreetWsRoute ? proxy : undefined);
         expect(plan.ws[channel].fallback).toBe(tealstreetWsRoute ? undefined : proxy);
+        const relayed = proxy === privateRelay;
+        // The last socket this feed opened: a relay dial, or a raw connect.
+        const dialled = async (expected: string) => {
+          if (relayed && expected === proxy) {
+            await vi.waitFor(() => expect(relayDials().at(-1)).toBe(proxy));
+            mocks.relay.mockClear();
+          } else {
+            expect(raw.connect.mock.lastCall![0]).toBe(expected);
+          }
+        };
         for (let attempt = 0; attempt < 3; attempt++) {
           transport.connect(url, { channel, context: { feed, recover: false }, onOpen() {}, onMessage() {}, onClose() {} });
-          expect(raw.connect.mock.lastCall![0]).toBe(tealstreetWsRoute || attempt === 2 ? proxy : url);
+          await dialled(tealstreetWsRoute || attempt === 2 ? proxy : url);
         }
         transport.connect(url, { channel, context: { feed: `recover:${feed}`, recover: true }, onOpen() {}, onMessage() {}, onClose() {} });
-        expect(raw.connect.mock.lastCall![0]).toBe(proxy);
+        await dialled(proxy);
       }
     } finally { transport.dispose!(); }
   });
@@ -2132,7 +2154,7 @@ describe('Bitunix explicit WebSocket routing', () => {
   it('keeps the explicit route on testnet', () => {
     const plan = resolveEngineRoutingPlan('bitunix', options({ tealstreetWsRoute: true, testnet: true }), 'https://fapi.bitunix.com');
     expect(plan.ws.public.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/public/');
-    expect(plan.ws.private.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/private/');
+    expect(plan.ws.private.host).toBe(privateRelay);
   });
 
   it('keeps direct-provider sockets direct and reports unsupported explicit routing', () => {

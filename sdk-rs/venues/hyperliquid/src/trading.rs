@@ -121,6 +121,8 @@ struct Job {
     journal: write_plan::Journal,
     replacement: Option<String>,
     amend_source: Option<String>,
+    /// Closed diagnostics for the amended order, attached to the amend's failure.
+    amend_target: Option<safe_cex_engine::error::AmendTarget>,
     amend_filled: bool,
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
@@ -147,6 +149,12 @@ struct Job {
     /// What the failure must add: a Plan's text is projected from its recorded fact.
     stop_note: Option<String>,
     protection: Option<Box<protective::Amend>>,
+    /// The sizing read admitted a price-only native modify of an unfilled linked
+    /// entry, whose TP/SL children HL carries to the new oid.
+    linked_entry: bool,
+    /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
+    /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
+    entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
 }
@@ -199,6 +207,12 @@ fn intent_expired() -> VenueError {
         .kind(ErrorKind::Timeout)
 }
 impl Job {
+    fn amend_error(&self, mut error: VenueError) -> VenueError {
+        if error.amend_target.is_none() {
+            error.amend_target = self.amend_target;
+        }
+        error
+    }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
             || self.steps.iter().any(|step| match step {
@@ -289,6 +303,10 @@ const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
 /// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
 pub(crate) const UNKNOWN_OID: &str = "unknownOid";
+/// The stream ended the order (filled or cancelled) while its amend was sizing; HL's
+/// slightly older read can still call it open. Nothing was sent (DZG).
+pub(crate) const SOURCE_ENDED: &str =
+    "the order is no longer open (it may have filled or been cancelled)";
 /// Hyperliquid refuses an order worth less than this.
 const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
@@ -496,6 +514,7 @@ impl Hyperliquid {
         }
         let mut replacement = None;
         let mut amend_source = None;
+        let mut amend_target = None;
         let mut replacing_stop = None;
         let mut replacing_order = None;
         let mut amend_size = None;
@@ -612,8 +631,22 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
                     return;
                 };
-                if self.account.native_linked_orders.contains(&id) {
-                    cx.refuse_command(Operation::Mutation, not_sent("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged"));
+                let target = self.amend_target(cx, &old);
+                let linked = self.account.native_linked_orders.contains(&id);
+                let linked_refusal =
+                    |text: &str| safe_cex_engine::protective_amend::refused(Some(text.to_owned()));
+                if linked && !self.account.native_linked_parents.contains(&id) {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        linked_refusal(protective::LINKED_LEG).amend_target(target),
+                    );
+                    return;
+                }
+                if linked && (old.filled > 0. || amount.is_some_and(|total| total != old.amount)) {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        linked_refusal(protective::LINKED_ENTRY).amend_target(target),
+                    );
                     return;
                 }
                 if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
@@ -624,7 +657,8 @@ impl Hyperliquid {
                 if !matches!(old.status, OrderStatus::Open | OrderStatus::Creating) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent("Hyperliquid order is not available for amendment"),
+                        not_sent("Hyperliquid order is not available for amendment")
+                            .amend_target(target),
                     );
                     return;
                 }
@@ -679,6 +713,14 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                // Cancel-then-replace would drop the entry's attached children.
+                if linked && !native {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        linked_refusal(protective::LINKED_ENTRY).amend_target(target),
+                    );
+                    return;
+                }
                 if limit_amend(&old, &opts)
                     && (native || post_only(&opts))
                     && let Err(detail) = self.amend_quote_check(cx, &opts)
@@ -686,7 +728,7 @@ impl Hyperliquid {
                 {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, detail)),
+                        modify::quote_refusal(&old.symbol, detail, linked).amend_target(target),
                     );
                     return;
                 }
@@ -694,7 +736,8 @@ impl Hyperliquid {
                 if !native && limit_amend(&old, &opts) && post_only(&opts) {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES)),
+                        not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES))
+                            .amend_target(target),
                     );
                     return;
                 }
@@ -706,17 +749,18 @@ impl Hyperliquid {
                 let cloid = match cloid {
                     Ok(c) => c,
                     Err(e) => {
-                        cx.refuse_command(Operation::Mutation, not_sent(e));
+                        cx.refuse_command(Operation::Mutation, not_sent(e).amend_target(target));
                         return;
                     }
                 };
                 opts.client_order_id = cloid.clone();
                 replacement = cloid;
                 if let Err(error) = self.preflight(cx, std::slice::from_ref(&opts)) {
-                    cx.refuse_command(Operation::Mutation, not_sent(error));
+                    cx.refuse_command(Operation::Mutation, not_sent(error).amend_target(target));
                     return;
                 }
                 amend_source = Some(id);
+                amend_target = Some(target);
                 let steps = if native {
                     replacing_order = None;
                     VecDeque::from([Step::Modify {
@@ -778,6 +822,7 @@ impl Hyperliquid {
                 replacement,
                 amend_deadline: None,
                 amend_source,
+                amend_target,
                 amend_total: amend_size,
                 amend_read: false,
                 amend_quote_read: false,
@@ -792,9 +837,37 @@ impl Hyperliquid {
                 replacing_order,
                 stop_note: None,
                 protection: None,
+                linked_entry: false,
+                entry_link: None,
                 batch: None,
             },
         );
+    }
+    fn amend_target(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+    ) -> safe_cex_engine::error::AmendTarget {
+        use safe_cex_engine::error::MarketClass;
+        let market = if self.spot_market(cx, &order.symbol) {
+            MarketClass::Spot
+        } else if self
+            .coin(cx, &order.symbol)
+            .is_some_and(|coin| coin.contains(':'))
+        {
+            MarketClass::BuilderPerp
+        } else {
+            MarketClass::Perp
+        };
+        safe_cex_engine::error::AmendTarget::new(order.kind, order.reduce_only, market)
+    }
+    /// Known linkage fences this job's writes unless the sizing read admitted it.
+    fn linkage_fenced(&self, job: &Job) -> bool {
+        !job.linked_entry
+            && job
+                .amend_source
+                .as_ref()
+                .is_some_and(|id| self.account.native_linked_orders.contains(id))
     }
     fn preflight(&self, cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Result<(), String> {
         let mut seen = HashSet::new();
@@ -999,7 +1072,8 @@ impl Hyperliquid {
             b: opts.side == OrderSide::Buy,
             p: price,
             s: float_wire(if positional { 0.0 } else { size })?,
-            r: !spot && opts.reduce_only.unwrap_or(false),
+            // A position TP/SL always closes, so it says so (TEAL-486); spot has no flag.
+            r: !spot && (positional || opts.reduce_only.unwrap_or(false)),
             t,
             c: cloid,
         };
@@ -1023,7 +1097,12 @@ impl Hyperliquid {
                                 tpsl: kind,
                             },
                         },
-                        c: mint_cloid(cx)?,
+                        c: safe_cex_engine::client_order_id::inherit_prefix(
+                            opts.client_order_id.as_deref(),
+                            mint_cloid(cx)?,
+                            10,
+                            kind == "tp",
+                        ),
                     });
                 }
             }
@@ -1080,7 +1159,10 @@ impl Hyperliquid {
         {
             self.finish_trade(
                 cx,
-                Err(not_sent("Hyperliquid amendment source is no longer open")),
+                Err(
+                    not_sent(format!("Hyperliquid amendment not sent: {SOURCE_ENDED}"))
+                        .kind(ErrorKind::Rejected),
+                ),
             );
             return;
         }
@@ -1156,7 +1238,12 @@ impl Hyperliquid {
         let (action, effect) = match prepared {
             Ok(v) => v,
             Err(error) => {
-                self.finish_trade(cx, Err(not_sent(error)));
+                let error = if error == protective::LINKED_ENTRY {
+                    safe_cex_engine::protective_amend::refused(Some(error))
+                } else {
+                    not_sent(error)
+                };
+                self.finish_trade(cx, Err(error));
                 return;
             }
         };
@@ -1301,8 +1388,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .filter(|job| !job.effective && !job.cancel_missed)
-            .and_then(|job| job.amend_source.as_ref())
-            .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            .is_some_and(|job| self.linkage_fenced(job))
         {
             return Err("Hyperliquid attached TP/SL children were observed during amendment; replacement withheld. Check the order and protection.".into());
         }
@@ -1370,8 +1456,19 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
-                self.amend_quote_check(cx, &opts)
-                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
+                self.amend_quote_check(cx, &opts).map_err(|detail| {
+                    if self
+                        .trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.linked_entry)
+                        && detail == modify::POST_ONLY_CROSSES
+                    {
+                        protective::LINKED_ENTRY.into()
+                    } else {
+                        modify::unchanged(&source.symbol, detail)
+                    }
+                })?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {
@@ -1394,7 +1491,8 @@ impl Hyperliquid {
                 let mut record = placement_records(cx, &opts.symbol, &wires)
                     .pop()
                     .ok_or("Hyperliquid amendment has no order")?;
-                // HL rests the modified order as ALO (live, TEAL-29).
+                // HL rests the modified order as ALO even when we send GTC (live, TEAL-29: fixture
+                // `hyperliquid-batch-modify.json` case `accepted_new_oid_original_cancelled`).
                 record.order.time_in_force = Some(TimeInForce::PostOnly);
                 let order = wires.pop().ok_or("Hyperliquid amendment has no order")?;
                 Ok((
@@ -2008,19 +2106,35 @@ impl Hyperliquid {
             } else {
                 result
             };
-            let result = if job.effective
+            // An admitted entry modify that HL accepted kept its children; a lost or
+            // unproven one cannot say what happened to them, as a write after a cancel cannot.
+            let kept_children = job.linked_entry && result.is_ok();
+            let unknown_entry = job.linked_entry
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
+            let result = if (job.effective || unknown_entry)
+                && !kept_children
                 && job
                     .amend_source
                     .as_ref()
                     .is_some_and(|id| self.account.native_linked_orders.contains(id))
             {
+                // A definite refusal after the cancel keeps its reason and its "declined" note.
+                let refused = job.ids.is_empty()
+                    && result.as_ref().is_err_and(|error| {
+                        error.outcome == Some(Outcome::Rejected)
+                            && error.kind != Some(ErrorKind::RateLimited)
+                    });
                 let message = if job.ids.is_empty() {
-                    if job.journal.row_outcomes().last().is_some_and(|row| {
-                        matches!(
-                            row.result,
-                            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
-                        )
-                    }) {
+                    if refused
+                        || job.journal.row_outcomes().last().is_some_and(|row| {
+                            matches!(
+                                row.result,
+                                safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+                            )
+                        })
+                    {
                         format!(
                             "{} Attached protection could not be confirmed. Check open orders and TP/SL.",
                             result
@@ -2042,7 +2156,9 @@ impl Hyperliquid {
                         .into()
                 };
                 let mut error = result.err().unwrap_or_else(|| unproven(&message));
-                error.outcome = Some(Outcome::Unknown);
+                if !refused {
+                    error.outcome = Some(Outcome::Unknown);
+                }
                 error.protection = None;
                 error.presents = true;
                 error.message = message;
@@ -2127,6 +2243,27 @@ impl Hyperliquid {
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
+    /// The frame-fed entry-link proof `id`'s amend still needs: a sized TP/SL, unread.
+    pub(crate) fn amend_entry_link_unread(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        cx.frame_fed()
+            && self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.entry_link.is_none())
+            && cx.store.order(id).is_some_and(|order| {
+                matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && order.amount > 0.
+            })
+    }
+    pub(crate) fn set_amend_entry_link(&mut self, linked: bool) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.entry_link = Some(linked);
+        }
+    }
+    pub(crate) fn amend_entry_link(&self) -> Option<bool> {
+        self.trading.active.as_ref()?.entry_link
+    }
     pub(crate) fn amend_read_current(&self, id: &str, amend: AmendRead) -> bool {
         self.trading.active.as_ref().is_some_and(|job| {
             job.amend_source.as_deref() == Some(id)
@@ -2188,8 +2325,7 @@ impl Hyperliquid {
             }
             if total > 0. && left <= 0. { return Err("Hyperliquid amendment source was filled; order unchanged".into()); }
             let filled = (total - left).max(0.0);
-            let reduce_only = cx.store.order(id)
-                .ok_or("Hyperliquid amendment source is no longer open")?.reduce_only;
+            let reduce_only = cx.store.order(id).ok_or(SOURCE_ENDED)?.reduce_only;
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
                 Step::Modify { source, opts } => {
@@ -2246,9 +2382,16 @@ impl Hyperliquid {
                 }
                 self.release_trade_builder(cx);
             }
+            Err(error)
+                if [protective::LINKED_LEG, protective::LINKED_ENTRY].contains(&error.as_str()) =>
+            {
+                let error = safe_cex_engine::protective_amend::refused(Some(error));
+                self.finish_trade(cx, Err(error));
+            }
             Err(error) => {
+                let ended = gone || error == SOURCE_ENDED;
                 let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
-                if gone {
+                if ended {
                     error = error.kind(ErrorKind::Rejected);
                 }
                 self.finish_trade(cx, Err(error));

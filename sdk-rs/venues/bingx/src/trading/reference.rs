@@ -88,7 +88,7 @@ impl Trading {
         let Entry::Preflight(owner, _) = &entry else {
             return;
         };
-        let context = match cx.preflight_read_context(
+        let context = match cx.preflight_public_read_context(
             owner,
             Policy {
                 operation: Operation::Read,

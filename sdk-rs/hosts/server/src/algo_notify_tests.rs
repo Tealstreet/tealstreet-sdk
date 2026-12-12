@@ -439,7 +439,11 @@ fn place() -> Command {
 
 #[tokio::test(start_paused = true)]
 async fn algo_child_rejections_notify_once_per_window_and_other_failures_never() {
-    let (tap, notifier) = tap(true, false);
+    let (mut tap, notifier) = tap(true, false);
+    // This epoch makes the first hashed notification id contain "70000".
+    // Advance wall time with Tokio's paused clock, including the repeat window.
+    const EPOCH_MS: u64 = 1_800_000_013_915;
+    Rc::get_mut(&mut tap).unwrap().notify.wall_clock = Some((EPOCH_MS, Instant::now()));
     let venue = Rc::new(Venue {
         store: RefCell::new(store(Vec::new())),
         outcome: Cell::new(Some(Outcome::Rejected)),
@@ -468,16 +472,39 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
         1,
         "one per window; unknown, notSent and cancels never"
     );
-    assert_eq!(queued[0]["kind"], "orderRejected");
-    assert_eq!(queued[0]["severity"], "warning");
-    assert_eq!(
-        queued[0]["fields"],
-        json!({"symbol":"BTCUSDT","side":"sell","verb":"rejected","algo":"chase","cause":"venueRejected"})
-    );
     let _ = port.command(place()).await;
-    assert_eq!(sent(&notifier).len(), 2, "a new window notifies again");
-    let text = serde_json::to_string(&sent(&notifier)).unwrap();
-    assert!(!text.contains("123.45") && !text.contains("70000") && !text.contains("refusal"));
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 2, "a new window notifies again");
+    let expected_ids = [
+        "e988d22b477e63de4e70000936de5ca66a441f43227bc55d98c61f1fabeb5e08",
+        "7ff4474469a1d22d73a2d73fe1e2597d2482de216d166115478a50b986f76d5b",
+    ];
+    for (index, notification) in queued.iter().enumerate() {
+        // Exact field allowlists reject prices, sizes and venue text in either
+        // the envelope or fields, without treating opaque hashes as payloads.
+        assert_eq!(
+            notification,
+            &json!({
+                "id": expected_ids[index],
+                "user": "auth0|u1",
+                "accountDigest": "09c821ff6d2bb2f5089165c10c7a2587c96e362da3100ba10e2283a73516ceac",
+                "venue": "bybit",
+                "kind": "orderRejected",
+                "severity": "warning",
+                "occurredAt": EPOCH_MS + index as u64 * REJECT_REPEAT.as_millis() as u64,
+                "clientPresent": false,
+                "collapseKey": "orderRejected:09c821ff6d2bb2f5",
+                "fields": {
+                    "symbol": "BTCUSDT",
+                    "side": "sell",
+                    "verb": "rejected",
+                    "algo": "chase",
+                    "cause": "venueRejected"
+                }
+            }),
+            "rejection notification must contain only the public contract"
+        );
+    }
 }
 
 #[test]

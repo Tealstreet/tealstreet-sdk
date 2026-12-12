@@ -105,6 +105,7 @@ fn released_probe(frame_fed: bool) -> (Engine<ManagedHookProbe>, RequestId) {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }]);

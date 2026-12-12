@@ -1,7 +1,10 @@
 // Real HOW + reconnect loop with wall-clock jumps and no timer advancement.
+import { AxiosHeaders } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { HOWWebSocket } from './HOWWebSocket';
+import { createAxiosHttpOverWebsocketAdapter, READINESS_CAP_MS } from './axiosHttpOverWebsocketAdapter';
+import { configureHOW } from './config';
 import { onTunnelLaneFallback, resetTunnelLane, TOKYO_HOW_EGRESS, tunnelLanePort } from './tunnelEndpoints';
 
 class ConnectingSocket {
@@ -83,6 +86,42 @@ describe('HOW wall-clock connect expiry', () => {
     }
     expect(ConnectingSocket.instances).toHaveLength(count + 1);
   }
+
+  it.each([1_000, 90_000])('bounds a request whose socket never opens with a %i ms budget', async (timeout) => {
+    configureHOW({ getProxyToken: async () => 'fixture-token', isTokenExpired: () => false });
+    const adapter = createAxiosHttpOverWebsocketAdapter({
+      WebSocket: ConnectingSocket as unknown as typeof WebSocket,
+    });
+    const send = vi.spyOn(ConnectingSocket.prototype, 'send');
+    const settled = vi.fn();
+    const startedAt = Date.now();
+    try {
+      const pending = adapter({
+        url: 'https://venue.test/instruments-info',
+        method: 'GET',
+        headers: new AxiosHeaders(),
+        timeout,
+      }).catch((error: unknown) => {
+        settled(error);
+        return error;
+      });
+      const expiresAfter = Math.min(timeout, READINESS_CAP_MS);
+      await vi.advanceTimersByTimeAsync(expiresAfter - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledOnce();
+      expect(await pending).toMatchObject({
+        name: timeout > READINESS_CAP_MS ? 'TradeTunnelReadinessError' : 'TradeTunnelTimeoutError',
+        budgetMs: timeout,
+        elapsedMs: expiresAfter,
+      });
+      expect(Date.now()).toBe(startedAt + expiresAfter);
+      expect(send).not.toHaveBeenCalled();
+      if (timeout > READINESS_CAP_MS) expect(ConnectingSocket.instances.length).toBeGreaterThan(2);
+    } finally {
+      adapter.dispose();
+    }
+  });
 
   it('a hidden tick abandons a 997-second-old attempt before its delayed timeout callback', async () => {
     await vi.advanceTimersByTimeAsync(1);

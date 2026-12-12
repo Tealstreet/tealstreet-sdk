@@ -69,6 +69,8 @@ const unsupportedAliases: ExchangeName[] = [
   'bitrue',
   'bitunix',
   'blofin',
+  // Derive has no account-identity read (TEAL-229).
+  'derive',
   'hyrotrader',
   'hyperliquid',
   'hyperliquidspot',
@@ -205,7 +207,7 @@ function fixture(name: ExchangeName, options: Partial<ExchangeOptions> = {}) {
 it('retains remaining historical identity cases and covers the beta alias subset', () => {
   const inventory = [...commandAliases, ...coinbaseAliases, ...orderlyAliases, ...unsupportedAliases];
   // Retired venues leave the remaining identity and beta coverage intact.
-  expect(new Set(inventory).size).toBe(47);
+  expect(new Set(inventory).size).toBe(48);
   expect(inventory.filter((name) => RUST_VENUES.has(name)).sort()).toEqual([...RUST_VENUES].sort());
   expect(commandAliases.length + coinbaseAliases.length + orderlyAliases.length).toBe(31);
 });

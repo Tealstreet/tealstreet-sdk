@@ -932,23 +932,39 @@ fn binance_options_raw_and_explicit_setups_start_eapi_with_the_binance_provider_
 
 #[cfg(feature = "derive")]
 #[test]
-fn derive_is_public_only() {
+fn derive_private_requires_wallet_and_session_key() {
     construct("derive", r#"{"publicDataOnly":true}"#).unwrap();
     construct("derive", r#"{"publicDataOnly":true,"testnet":true}"#).unwrap();
     assert_eq!(
         rejected("derive", r#"{"publicDataOnly":false}"#),
-        "Derive private accounts are not supported"
-    );
-    assert_eq!(
-        rejected(
-            "derive",
-            r#"{"publicDataOnly":true,"publicMode":{"requested":false}}"#
-        ),
-        "Derive private accounts are not supported"
+        "Derive requires the owner wallet address"
     );
     let options: EngineOptions =
-        serde_json::from_str(r#"{"key":"key","secret":"secret","publicMode":{}}"#).unwrap();
+        serde_json::from_str(r#"{"key":"0x1111111111111111111111111111111111111111","secret":"secret","deriveSubaccountId":9,"publicMode":{}}"#)
+            .unwrap();
+    assert_eq!(options.derive_subaccount_id, Some(9));
     let mode = options.construction("derive");
-    assert_eq!(mode.can_sign, Some(false));
-    assert_eq!(mode.public_data_only, Some(true));
+    assert_eq!(mode.can_sign, Some(true));
+    // Local setup takes the session key and leaves the public wallet for the venue.
+    let mut options: EngineOptions = serde_json::from_str(&format!(
+        r#"{{"key":"0x1111111111111111111111111111111111111111","secret":"0x{}"}}"#,
+        "ab".repeat(32)
+    ))
+    .unwrap();
+    let (signer, identities) =
+        safe_cex_venues::prepare_local_signer_for("derive", &mut options).unwrap();
+    assert!(options.secret.is_none() && identities.primary.is_some());
+    assert_eq!(
+        options.key.as_deref(),
+        Some("0x1111111111111111111111111111111111111111")
+    );
+    options.signing = Some(identities);
+    safe_cex_venues::build_with_signer(
+        "derive",
+        options,
+        Some(safe_cex_engine::test_support::seeded_entropy(17)),
+        Some(signer),
+        Accept,
+    )
+    .unwrap();
 }

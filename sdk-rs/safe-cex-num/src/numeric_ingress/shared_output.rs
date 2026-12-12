@@ -257,7 +257,7 @@ impl JsNumberOutput for safe_cex_types::OrderBookOrders {
 
 impl JsNumberOutput for safe_cex_types::OrderExtra {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { remaining_native, filled_in_placement_units, remaining_notional, conditional_order_price, reject_reason, is_from_chaser, chaser_id, chaser_attempts, chaser_max_attempts });
+        crate::js_number_output!(self, struct { stop_scope, remaining_native, filled_in_placement_units, remaining_notional, conditional_order_price, reject_reason, is_from_chaser, chaser_id, chaser_attempts, chaser_max_attempts });
     }
 }
 
@@ -282,6 +282,12 @@ impl JsNumberOutput for safe_cex_types::OrderStatus {
 impl JsNumberOutput for safe_cex_types::OrderStopTriggerType {
     fn check_number_output(&self) {
         crate::js_number_output!(self, enum { MarkPrice, LastPrice, IndexPrice });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::OrderStopScope {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { Position, Standalone });
     }
 }
 
@@ -380,7 +386,7 @@ impl JsNumberOutput for safe_cex_types::ExchangeOptionsExternalPublicData {
 
 impl JsNumberOutput for safe_cex_types::Market {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, taker_fee, maker_fee, runtime } passthrough { info });
+        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, isolated_only, taker_fee, maker_fee, runtime } passthrough { info });
     }
 }
 

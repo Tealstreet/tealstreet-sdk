@@ -4,6 +4,7 @@
 use safe_cex_engine::signing::{Context, Identities, Operation, Provider, SignError, SignRequest};
 
 #[cfg(any(
+    feature = "derive",
     feature = "hyperliquid",
     feature = "txflow",
     feature = "lighter",
@@ -36,7 +37,8 @@ pub struct Account {
 }
 
 pub fn admitted(venue: &str) -> bool {
-    (cfg!(feature = "hyperliquid") && matches!(venue, "hyperliquid" | "hyperliquidspot"))
+    (cfg!(feature = "derive") && venue == "derive")
+        || (cfg!(feature = "hyperliquid") && matches!(venue, "hyperliquid" | "hyperliquidspot"))
         || (cfg!(feature = "grvt") && venue == "grvt")
         || (cfg!(feature = "txflow") && venue == "txflow")
         || (cfg!(feature = "asterdex") && venue == "asterdex")
@@ -204,6 +206,103 @@ fn lighter_sign(
     ))
 }
 
+/// Derive: `derive-address` returns the session key's address for the device's own
+/// wallet; `derive-login` and `derive-order` rebuild the login and trade digests from
+/// a statement bound to that wallet, this signer and the account's network, returning
+/// the address and each signature (v 27/28). A supplied digest is never signed.
+#[cfg(feature = "derive")]
+fn derive(
+    identities: &Identities,
+    account: &Account,
+    provider: &Provider,
+    to_sign: &str,
+    output_format: &str,
+    now_ms: f64,
+) -> Result<String, SignError> {
+    use safe_cex_venue_derive::statement;
+    let identity = identities.primary.as_ref().ok_or(SignError::Unavailable)?;
+    let signing = identity.signing_ref()?.clone();
+    let owner = account.key.as_deref().ok_or(SignError::Unavailable)?;
+    let run = |operations: Vec<Operation>| -> Result<Vec<Vec<u8>>, SignError> {
+        let work = SignRequest {
+            receipt: Default::default(),
+            context: Context {
+                venue: "derive".into(),
+                method: "HOSTED".into(),
+                ..Default::default()
+            },
+            operations,
+        };
+        work.validate()?;
+        let result = provider.sign_ready(&work).ok_or(SignError::Unavailable)??;
+        work.validate_result(&result)?;
+        if !result.headers.is_empty() || result.values.first().is_none_or(|a| a.len() != 20) {
+            return Err(SignError::InvalidResult);
+        }
+        Ok(result.values.clone())
+    };
+    let address = || Operation::PublicAddress {
+        key: signing.clone(),
+    };
+    let sign = |digest: [u8; 32]| Operation::Sign {
+        algorithm: Algorithm::Secp256k1Digest,
+        key: signing.clone(),
+        payload: vec![PayloadPart::Bytes {
+            bytes: digest.to_vec(),
+        }],
+    };
+    let values = match output_format {
+        "derive-address" => {
+            let own = safe_cex_venue_derive::sign::parse_address(owner)
+                .map_err(|_| SignError::Unavailable)?;
+            if safe_cex_venue_derive::sign::parse_address(to_sign).ok() != Some(own) {
+                return Err(SignError::InvalidRequest);
+            }
+            run(vec![address()])?
+        }
+        "derive-login" => {
+            let digest = statement::login_digest_for(to_sign, owner, now_ms)?;
+            run(vec![address(), sign(digest)])?
+        }
+        "derive-order" => {
+            // The action digest names the signer, so the device reads its own address first.
+            let own: [u8; 20] = run(vec![address()])?[0]
+                .as_slice()
+                .try_into()
+                .map_err(|_| SignError::InvalidResult)?;
+            let (action, login) = statement::order_digests(
+                to_sign,
+                &statement::Signer {
+                    owner,
+                    address: own,
+                    testnet: account.testnet,
+                    now_ms,
+                },
+            )?;
+            let values = run(vec![address(), sign(action), sign(login)])?;
+            if values[0] != own {
+                return Err(SignError::InvalidResult);
+            }
+            values
+        }
+        _ => return Err(SignError::InvalidRequest),
+    };
+    let mut joined = values[0].clone();
+    for signature in &values[1..] {
+        if signature.len() != 65 {
+            return Err(SignError::InvalidResult);
+        }
+        let mut signature = signature.clone();
+        match &mut signature[64] {
+            v @ (0 | 1) => *v += 27,
+            27 | 28 => {}
+            _ => return Err(SignError::InvalidResult),
+        }
+        joined.extend_from_slice(&signature);
+    }
+    Ok(format!("0x{}", safe_cex_crypto::hex(&joined)))
+}
+
 /// Answer a remote wallet request: wallet formats use hex, Aster request
 /// formats return a JSON credential/signature batch.
 /// `now_ms` is the device's protocol clock, for families whose statements expire.
@@ -229,6 +328,20 @@ pub fn sign(
             output_format,
             now_ms,
         );
+    }
+    #[cfg(feature = "derive")]
+    if venue == "derive" {
+        return derive(
+            identities,
+            account,
+            provider,
+            to_sign,
+            output_format,
+            now_ms,
+        );
+    }
+    if output_format.starts_with("derive-") {
+        return Err(SignError::Unsupported);
     }
     #[cfg(feature = "grvt")]
     if venue == "grvt" {

@@ -1398,6 +1398,7 @@ fn market_from_wire(m: &SymbolInfo<'_>, variant: Variant) -> Market {
         is_spot: spot.then_some(true),
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
         taker_fee: None,
         maker_fee: None,
     }
@@ -1532,9 +1533,6 @@ impl Venue for BinanceFutures {
     }
     fn fence_uncertain_placements(&self) -> bool {
         true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        !self.is_spot()
     }
     // Every open-orders census commits its cover (`settle_orders`); options
     // reads commit none yet.

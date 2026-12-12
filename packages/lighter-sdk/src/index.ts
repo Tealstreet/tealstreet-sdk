@@ -6,7 +6,7 @@
  * ## Features
  *
  * - **Type-safe API client** - Fully typed HTTP API client with request/response interceptors
- * - **Transaction signing** - Schnorr signature support using Poseidon2 hash and ECgFp5 curve
+ * - **Transaction signing** - Schnorr (Poseidon2 over ECgFp5) and ECDSA (secp256k1) API keys
  * - **Key management** - Secure key generation and management utilities
  * - **Order management** - Create, cancel, and query orders with full type safety
  * - **Account management** - Manage accounts, balances, and positions
@@ -81,6 +81,15 @@
  * @see {@link module:types}
  */
 export * from './types';
+
+// API key type detection and ECDSA (secp256k1) signing
+export {
+  ecdsaLighterPublicKey,
+  ecdsaSignLighterMessage,
+  ecdsaSignLighterTxHash,
+  lighterApiKeyType,
+  type LighterApiKeyType,
+} from './signer/ecdsa';
 
 // ============================================================================
 // Client Classes

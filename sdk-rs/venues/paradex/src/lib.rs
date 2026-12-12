@@ -182,6 +182,9 @@ impl Venue for Paradex {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
+            // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -227,9 +230,6 @@ impl Venue for Paradex {
     }
     // reconcile_uncertain starts an order read dispatched after the write.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     // Private reads bind the account's JWT Session; the engine copies the Bearer

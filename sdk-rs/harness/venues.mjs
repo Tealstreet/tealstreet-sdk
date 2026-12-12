@@ -885,6 +885,12 @@ export const VENUES = {
     recordPublicCorsDirect: true,
     tsBooksSubscribed: (exchange, count) => exchange.publicWebsocket.bookListeners.size >= count,
     virtualPrivateClock: true,
+    // Every Derive call is a JSON-RPC POST; only order methods change state.
+    isWrite: (method, url) => method === 'POST' && /\/v3\/private\/(order|replace|cancel)/.test(new URL(url).pathname),
+    // The login frame carries a timestamped signature; the private tape's subaccount accepts it.
+    socketMessage: (message) => (message?.method === 'public/login' ? undefined : message),
+    socketReplies: (_url, message) =>
+      message?.method === 'public/login' ? [JSON.stringify({ id: 'login', result: [9] })] : [],
   },
   txflow: {
     rust: 'txflow',

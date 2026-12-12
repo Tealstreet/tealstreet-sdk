@@ -71,7 +71,8 @@ fn hosted_identity_covers_each_declared_remote_venue() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 32);
+    // 33 since Derive enabled remote signing; its identity is the opaque owner wallet.
+    assert_eq!(checked, 33);
 }
 
 #[test]

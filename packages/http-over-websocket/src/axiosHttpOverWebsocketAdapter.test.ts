@@ -656,6 +656,126 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
     expect(mockWs.sendToken).not.toHaveBeenCalled();
   });
 
+  describe.each(['prepare', 'prepareLegacy'] as const)('%s pre-readiness deadlines', (method) => {
+    it.each([500, READINESS_CAP_MS, READINESS_CAP_MS + 1_000])(
+      'checks the readiness cap on an already-authenticated socket after %i ms of setup',
+      async (setupMs) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(Date.parse('2026-12-12T00:00:00Z'));
+        const lookup = vi.fn(async () => 'fixture-token');
+        configureHOW({
+          bindProxyToken: () => {
+            vi.setSystemTime(Date.now() + setupMs);
+            return lookup;
+          },
+        });
+        const adapter = createAxiosHttpOverWebsocketAdapter();
+        const callerConfig = {
+          url: 'https://venue.test/instruments-info',
+          method: 'GET',
+          headers: new AxiosHeaders(),
+          timeout: 90_000,
+        };
+        try {
+          const pending = adapter[method](callerConfig);
+          if (setupMs < READINESS_CAP_MS) {
+            const prepared = await pending;
+            expect(prepared.bind(callerConfig).ready()).toBe(true);
+            prepared.cancel();
+          } else {
+            await expect(pending).rejects.toMatchObject({
+              name: 'TradeTunnelReadinessError',
+              config: callerConfig,
+              budgetMs: 90_000,
+              elapsedMs: setupMs,
+            });
+          }
+          expect(lookup).not.toHaveBeenCalled();
+          expect(mockWs.sendToken).not.toHaveBeenCalled();
+          expect(mockWs.sentMessages).toEqual([]);
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          adapter.dispose();
+          configureHOW({ bindProxyToken: undefined });
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each([
+      ['connect', 1_000],
+      ['connect', 90_000],
+      ['authorization', 1_000],
+      ['authorization', 90_000],
+    ] as const)('bounds stalled %s from request entry with a %i ms budget', async (stage, timeout) => {
+      vi.useFakeTimers();
+      const startedAt = Date.parse('2026-12-12T00:00:00Z');
+      vi.setSystemTime(startedAt);
+      const token = Promise.withResolvers<string>();
+      const lookup = vi.fn(() => token.promise);
+      configureHOW({
+        bindProxyToken: () => {
+          // Synchronous host setup consumes the same budget as the later awaits.
+          vi.setSystemTime(Date.now() + 500);
+          return lookup;
+        },
+        isTokenExpired: () => false,
+      });
+      mockWs.isOpen = stage !== 'connect';
+      mockWs.authState = 'Unknown';
+      const adapter = createAxiosHttpOverWebsocketAdapter();
+      const callerConfig = {
+        url: 'https://venue.test/instruments-info',
+        method: 'GET',
+        headers: new AxiosHeaders(),
+        timeout,
+      };
+      try {
+        const settled = vi.fn();
+        const pending = adapter[method](callerConfig).then(
+          (prepared) => {
+            prepared.cancel();
+            settled(prepared);
+          },
+          (error: unknown) => {
+            settled(error);
+            return error;
+          },
+        );
+        const expiresAfter = Math.min(timeout, READINESS_CAP_MS);
+        await vi.advanceTimersByTimeAsync(expiresAfter - 501);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toHaveBeenCalledOnce();
+        expect(await pending).toMatchObject({
+          name:
+            stage === 'authorization'
+              ? 'ProxyTokenUnavailableError'
+              : timeout > READINESS_CAP_MS
+                ? 'TradeTunnelReadinessError'
+                : 'TradeTunnelTimeoutError',
+          config: callerConfig,
+          budgetMs: timeout,
+          elapsedMs: expiresAfter,
+        });
+        expect(Date.now()).toBe(startedAt + expiresAfter);
+        expect(lookup).toHaveBeenCalledTimes(stage === 'authorization' ? 1 : 0);
+        mockWs.isOpen = true;
+        mockWs.authState = 'Good';
+        token.resolve('late-fixture-token');
+        await vi.advanceTimersByTimeAsync(90_000);
+        expect(settled).toHaveBeenCalledOnce();
+        expect(mockWs.sendToken).not.toHaveBeenCalled();
+        expect(mockWs.sentMessages).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        adapter.dispose();
+        configureHOW({ bindProxyToken: undefined });
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe.each(['prepare', 'prepareLegacy'] as const)('%s token-wait deadlines', (method) => {
     const config = () => ({
       url: '/v5/market/instruments-info',

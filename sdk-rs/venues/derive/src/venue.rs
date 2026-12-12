@@ -18,10 +18,32 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub testnet: bool,
     pub public_data_only: bool,
+    /// The owner wallet (EOA or multisig) whose subaccount trades; public.
+    pub wallet: Option<String>,
+    /// The session key's signing identity.
+    pub credentials: Option<safe_cex_engine::signing::Identity>,
+    /// Required only when the wallet has more than one subaccount.
+    pub subaccount_id: Option<u64>,
+}
+safe_cex_crypto::redacted_debug!(Options);
+impl Options {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.public_data_only {
+            return Ok(());
+        }
+        safe_cex_crypto::ethereum::get_address(self.wallet.as_deref().unwrap_or(""))
+            .map_err(|_| "Derive requires the owner wallet address")?;
+        self.credentials
+            .as_ref()
+            .ok_or("Derive requires its session key")?
+            .signing_ref()
+            .map_err(|_| "Derive requires its session key")?;
+        Ok(())
+    }
 }
 
 struct Depth {
@@ -41,7 +63,8 @@ struct Candles {
     timer: Option<TimerId>,
 }
 pub struct Derive {
-    options: Options,
+    pub(crate) options: Options,
+    pub(crate) account: crate::account::Account,
     socket: Option<SocketId>,
     open: bool,
     feed: Option<FeedId>,
@@ -51,7 +74,12 @@ pub struct Derive {
     books: Vec<Depth>,
     candles: HashMap<(String, Interval), Candles>,
     generation: u64,
-    signing: HashMap<String, SigningIdentity>,
+    pub(crate) signing: HashMap<String, SigningIdentity>,
+    /// Each symbol's `(minp, maxp)` order price band from the latest ticker.
+    pub(crate) bounds: HashMap<String, (f64, f64)>,
+    /// Which band sides the live feed set since the startup ticker read began.
+    live_bounds: HashMap<String, (bool, bool)>,
+    pub(crate) trading: crate::trading::Trading,
     retry: safe_cex_engine::startup::Backoff<bool>,
     live_tickers: safe_cex_engine::startup::LiveTickers,
 }
@@ -76,6 +104,9 @@ pub enum Pending {
         rows: Vec<Candle>,
         invalid: bool,
     },
+    Account(crate::account::Request),
+    Trade(crate::trading::Request),
+    History(Box<crate::history::Request>),
 }
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -158,9 +189,16 @@ const fn policy() -> Policy {
     }
 }
 impl Derive {
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        // `validate` accepts the wallet with or without `0x`; signing and headers use one form.
+        if let Some(wallet) = &mut options.wallet
+            && let Ok(normalized) = safe_cex_crypto::ethereum::get_address(wallet)
+        {
+            *wallet = normalized;
+        }
         Self {
             options,
+            account: Default::default(),
             socket: None,
             open: false,
             feed: None,
@@ -171,18 +209,28 @@ impl Derive {
             candles: HashMap::new(),
             generation: 0,
             signing: HashMap::new(),
+            bounds: HashMap::new(),
+            live_bounds: HashMap::new(),
+            trading: Default::default(),
             retry: Default::default(),
             live_tickers: Default::default(),
         }
     }
-    fn rest(&self) -> &'static str {
+    pub(crate) fn rest(&self) -> &'static str {
         if self.options.testnet {
             "https://testnet.api.derive.xyz/v3"
         } else {
             "https://api.derive.xyz/v3"
         }
     }
-    fn ws(&self) -> &'static str {
+    pub(crate) fn ws_host(&self) -> &'static str {
+        if self.options.testnet {
+            "testnet.api.derive.xyz"
+        } else {
+            "api.derive.xyz"
+        }
+    }
+    pub(crate) fn ws(&self) -> &'static str {
         if self.options.testnet {
             "wss://testnet.api.derive.xyz/v3/ws"
         } else {
@@ -255,6 +303,7 @@ impl Derive {
     }
     fn tickers(&mut self, cx: &mut Cx<'_, Pending>) {
         self.live_tickers.begin();
+        self.live_bounds.clear();
         let Ok(context) = cx.http_live_context(Scope::Background, policy()) else {
             self.retry.failed(cx, false);
             return;
@@ -502,6 +551,11 @@ impl Derive {
                     state.timer = Some(cx.set_timer(10_000.));
                 }
             }
+            pending @ Pending::Account(_) => self.on_account_failed(cx, pending, error),
+            Pending::Trade(request) => self.trade_response(cx, request, Err(error)),
+            Pending::History(request) => {
+                self.history_reject(cx, *request, safe_cex_engine::VenueError::new(error))
+            }
         }
     }
 }
@@ -511,21 +565,77 @@ impl Venue for Derive {
         Some("Derive")
     }
     fn http_plans() -> bool {
-        false
+        true
+    }
+    fn dispatch_nonce() -> bool {
+        true
+    }
+    fn http_release() -> safe_cex_engine::HttpRelease<Self> {
+        safe_cex_engine::HttpRelease::NonceUnscheduled(|_, _, _| Ok(()))
+    }
+    fn address_nonce_domain(&self) -> Option<&'static safe_cex_engine::nonce::NonceDomain> {
+        Some(&safe_cex_engine::nonce::DERIVE)
+    }
+    fn public_address_slots(&self) -> safe_cex_engine::AddressSetupSlots {
+        if self.options.public_data_only || self.options.validate().is_err() {
+            safe_cex_engine::AddressSetupSlots::None
+        } else {
+            safe_cex_engine::AddressSetupSlots::Primary
+        }
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
+    fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        self.request_snapshot(cx);
+    }
+    fn on_http_owner_retired_preflight(
+        &mut self,
+        retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trade_owner_retired(retired)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: &safe_cex_engine::request_context::Preflight,
+    ) {
+        self.trade_preflight_ready(cx, owner);
+    }
+    fn on_http_plan_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        owner: &safe_cex_engine::request_context::Plan,
+    ) {
+        self.trade_plan_ready(cx, owner);
+    }
+    fn capture_http_reconciliation(
+        &self,
+        pending: &Pending,
+    ) -> Result<
+        safe_cex_engine::request_context::ReconciliationData,
+        safe_cex_engine::request_context::Error,
+    > {
+        match pending {
+            Pending::Trade(request) => request.reconciliation(),
+            _ => Err(safe_cex_engine::request_context::Error::Invalid),
+        }
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
             Pending::Markets { .. } => S::MARKETS,
             Pending::Tickers { .. } => S::TICKERS,
+            Pending::Account(request) if request.startup() => S::ACCOUNT,
             _ => S::NONE,
         }
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !self.options.public_data_only {
+        if let Err(error) = self.options.validate() {
             cx.startup_failed(
-                safe_cex_engine::VenueError::new("Derive private accounts are not supported")
-                    .kind(safe_cex_engine::ErrorKind::Unsupported),
+                safe_cex_engine::VenueError::new(error)
+                    .kind(safe_cex_engine::ErrorKind::InvalidInput),
             );
             return;
         }
@@ -534,16 +644,27 @@ impl Venue for Derive {
     fn managed_sockets() -> bool {
         true
     }
+    /// `get_order_history` has no order id or status filter, so the engine refuses both
+    /// rather than ignore them.
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            reject_order_history_filters: true,
+            ..safe_cex_engine::Capabilities::BASE
+        }
+    }
     fn socket_capabilities() -> safe_cex_engine::socket_lifecycle::SocketCapabilities {
         safe_cex_engine::socket_lifecycle::SocketCapabilities { handoff: false }
     }
     fn socket_control(
         &self,
         _: &safe_cex_engine::Store,
-        _: FeedId,
+        feed: FeedId,
         _: bool,
         text: &str,
     ) -> Control {
+        if self.is_private_feed(feed) {
+            return self.private_control(text);
+        }
         if text == "pong" {
             Control::Pong
         } else {
@@ -555,6 +676,21 @@ impl Venue for Derive {
         cx: &mut Cx<'_, Pending>,
         event: LifecycleEvent,
     ) -> Result<(), SocketError> {
+        let feed = match &event {
+            LifecycleEvent::Opened(e) | LifecycleEvent::Ping(e) | LifecycleEvent::RetryLogin(e) => {
+                e.feed()
+            }
+            LifecycleEvent::Ready { epoch, .. }
+            | LifecycleEvent::Authenticated { epoch, .. }
+            | LifecycleEvent::AuthFailure { epoch, .. }
+            | LifecycleEvent::Retired { epoch, .. } => epoch.feed(),
+            LifecycleEvent::Reconnect(feed)
+            | LifecycleEvent::InterestsCommitted { feed, .. }
+            | LifecycleEvent::InterestsRefused { feed, .. } => *feed,
+        };
+        if self.is_private_feed(feed) {
+            return self.private_socket_event(cx, event);
+        }
         match event {
             LifecycleEvent::Opened(epoch) => {
                 self.socket = Some(epoch.socket());
@@ -629,6 +765,9 @@ impl Venue for Derive {
         interests: &[Interest],
         emit: &mut dyn FnMut(EncodedBatch) -> Result<(), SocketError>,
     ) -> Result<(), SocketError> {
+        if self.is_private_feed(feed) {
+            return self.encode_private_interests(subscribe, interests, emit);
+        }
         if self.feed != Some(feed) {
             return Err(SocketError::Stale);
         }
@@ -691,6 +830,10 @@ impl Venue for Derive {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
+        if self.is_private_socket(socket) {
+            self.private_message(cx, text);
+            return;
+        }
         if self.socket != Some(socket) || !self.open {
             return;
         }
@@ -744,6 +887,10 @@ impl Venue for Derive {
                 | (u16::from(t.stats.as_ref().is_some_and(|s| s.c.is_some())) << 9)
                 | (u16::from(t.stats.as_ref().is_some_and(|s| s.v.is_some())) << 10);
             cx.store.update_ticker(&symbol, |ticker| t.apply(ticker));
+            t.bounds(self.bounds.entry(symbol.clone()).or_default());
+            let live = self.live_bounds.entry(symbol.clone()).or_default();
+            live.0 |= t.minp.is_some_and(|n| n.0.is_finite() && n.0 > 0.);
+            live.1 |= t.maxp.is_some_and(|n| n.0.is_finite() && n.0 > 0.);
             self.live_tickers.record(cx.store, &symbol, mask);
         } else if let Some(id) = params
             .channel
@@ -828,15 +975,34 @@ impl Venue for Derive {
                     Err(_) => *invalid = true,
                 }
             }
+            Pending::History(request) => self.history_item(cx, request, item),
             _ => {}
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        let pending = match pending {
+            Pending::Account(request) => {
+                self.account_response(cx, request, response);
+                return;
+            }
+            Pending::Trade(request) => {
+                self.trade_response(cx, request, Ok(response));
+                return;
+            }
+            Pending::History(request) => {
+                self.history_response(cx, *request, response);
+                return;
+            }
+            pending => pending,
+        };
         if !(200..300).contains(&response.status) {
             self.failed(cx, pending, &format!("HTTP {}", response.status));
             return;
         }
         match pending {
+            Pending::Account(_) | Pending::Trade(_) | Pending::History(_) => {
+                unreachable!("routed above")
+            }
             Pending::Markets {
                 context,
                 page,
@@ -910,15 +1076,35 @@ impl Venue for Derive {
                     };
                     if let Some(row) = result.tickers.get(&market.id) {
                         row.apply(&mut ticker);
+                        // A side the live feed already set is newer than this read.
+                        let band = self.bounds.entry(market.symbol.clone()).or_default();
+                        let live = self
+                            .live_bounds
+                            .get(&market.symbol)
+                            .copied()
+                            .unwrap_or_default();
+                        let mut read = *band;
+                        row.bounds(&mut read);
+                        if !live.0 {
+                            band.0 = read.0;
+                        }
+                        if !live.1 {
+                            band.1 = read.1;
+                        }
                     }
                     rows.push(ticker);
                 }
                 self.live_tickers.finish(cx.store, &mut rows);
+                self.live_bounds.clear();
                 cx.store.set_tickers(rows);
                 self.retry.succeeded(cx, &false);
-                cx.store.set_orders(vec![]);
-                cx.store.set_positions(vec![]);
-                cx.store.set_balance(Default::default());
+                if self.private() {
+                    self.account_start(cx);
+                } else {
+                    cx.store.set_orders(vec![]);
+                    cx.store.set_positions(vec![]);
+                    cx.store.set_balance(Default::default());
+                }
             }
             Pending::Candles {
                 context,
@@ -993,7 +1179,28 @@ impl Venue for Derive {
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         self.failed(cx, pending, error);
     }
+    fn on_stream_error(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        response: Response<'_>,
+    ) {
+        match pending {
+            Pending::History(request) => self.history_stream_error(cx, *request, response),
+            pending => self.failed(
+                cx,
+                pending,
+                &format!(
+                    "response did not contain the expected list: {}",
+                    response.body
+                ),
+            ),
+        }
+    }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.account_timer(cx, timer) {
+            return;
+        }
         if let Some(markets) = self.retry.on_timer(timer) {
             if markets {
                 self.markets(cx, 1, vec![], HashMap::new(), HashSet::new());
@@ -1098,6 +1305,12 @@ impl Venue for Derive {
                 }
                 self.candle_request(cx, symbol, interval, (from, to), Some(root), None);
             }
+            Command::Query { command, query } => self.query(cx, command, query),
+            other @ (Command::PlaceOrders { .. }
+            | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelSymbolOrders { .. }
+            | Command::AmendOrder { .. }) => self.trade_command(cx, other),
             other => {
                 if other.completion_id().is_some() {
                     let operation = if matches!(
@@ -1117,7 +1330,7 @@ impl Venue for Derive {
                     } else {
                         Operation::Read
                     };
-                    cx.refuse_command(operation, "Derive private operations are not supported");
+                    cx.refuse_command(operation, "Derive does not support this operation yet");
                 }
             }
         }

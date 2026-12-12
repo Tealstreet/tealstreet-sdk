@@ -28,3 +28,11 @@ wallet saw, `free` moved only by marks. See [`sdk-rs/venues/bybit/README.md`](RE
 Bybit public reconnects prune delivered dated contracts using native expiry before
 replaying subscriptions; unknown topics produce one grouped warning. See
 [`README.md`](README.md#unknown-public-topics).
+
+Linear and inverse entries send attached legs as `tpslMode: Partial` on every lot, so each
+stop covers only its own order; HyroTrader ignores `tpslMode` and stays Full. See
+[`README.md`](README.md#attached-stops-are-order-scoped-teal-478).
+
+Bybit positional TP/SL uses Set Trading Stop, which has no orderLinkId field. Entry-attached SL/TP has
+no independently selectable child ID; the create-order orderLinkId belongs to the entry. Other adapters'
+protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this adapter is unchanged.

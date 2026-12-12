@@ -161,6 +161,10 @@ fn scale(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
         .iter()
         .find(|m| m["symbol"] == target)
         .ok_or_else(|| format!("Market not found for {target}"))?;
+    #[cfg(feature = "options")]
+    if market["isOption"] == true {
+        return Err(safe_cex_algos::option_refusal("Scale", &target));
+    }
     let last = rows(store, "tickers")
         .iter()
         .find(|t| t["symbol"] == target)

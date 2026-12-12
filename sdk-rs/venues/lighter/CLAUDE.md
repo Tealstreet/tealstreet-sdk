@@ -4,3 +4,11 @@ Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
+
+**API key type.** A 64-hex secret is an ECDSA (secp256k1) key: Lighter setup
+(`LocalSigner::from_setup_with_lighter_principal`) declares it
+`Secp256k1Digest` instead of `SchnorrDigest`, and `load_credential` reads the
+scheme back with `cx.can_sign`. ECDSA signs the EIP-191 digest of the same
+Poseidon2 tx hash (or of the raw auth message) and sends 64-byte `r || s`;
+remote signers and hosted wallets stay Schnorr-only. Vectors:
+`tests/ecdsa_signing.rs` against lighter-go (TEAL-515).

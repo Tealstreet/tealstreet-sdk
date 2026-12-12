@@ -1,6 +1,7 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { subtract } from '@tealstreet/safe-cex/src/utils/safe-math';
 
@@ -127,6 +128,10 @@ export class ScaleCommand extends TradingBaseCommand {
 
     if (parsedCommand.unexpectedArgument) {
       return this.error(this.unknownOrderArgument(parsedCommand.unexpectedArgument));
+    }
+
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === targetSymbol))) {
+      return this.error(optionRefusal('Scale', targetSymbol));
     }
 
     const { allowTaker, reduceOnly } = parsedCommand;

@@ -236,6 +236,35 @@ export interface PositionCloseSkipped {
   readonly reason: 'locked' | 'locked-group';
 }
 
+/**
+ * Enforced risk mode sized an opening order down to fit the max loss rather than refusing it (Sam,
+ * 2026-12-11; every entry point). Present only when that happened: without it the order went out at the
+ * size asked for. Sizes are NATIVE, like `PlaceOrderOptions.amount`.
+ */
+export interface OpeningOrderSizing {
+  readonly symbol: string;
+  readonly requestedSize: number;
+  /** Rounded down to the lot step, so never above what fits. */
+  readonly sentSize: number;
+  /** Absent only when nothing of the new size could be priced. */
+  readonly maxLoss?: number;
+  /** The currency `maxLoss` is in (the account's risk currency for this market). */
+  readonly currency: string;
+  /** "Sized down from 1 to 0.089 to fit the max loss of 100 USDT." */
+  readonly reason: string;
+}
+
+export interface PlaceOrderResult {
+  readonly orderIds: readonly string[];
+  readonly sizing?: OpeningOrderSizing;
+}
+
+export interface PlaceOrdersResult {
+  readonly orderIds: readonly string[];
+  /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
+  readonly sizing?: readonly OpeningOrderSizing[];
+}
+
 export interface ClosePositionResult {
   readonly orderIds: readonly string[];
   readonly skipped?: readonly PositionCloseSkipped[];
@@ -353,8 +382,8 @@ export interface CoreStorage {
 }
 
 export interface CoreExchange {
-  placeOrder(opts: PlaceOrderOptions): Promise<{ orderIds: readonly string[] }>;
-  placeOrders(opts: readonly PlaceOrderOptions[]): Promise<{ orderIds: readonly string[] }>;
+  placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
+  placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;

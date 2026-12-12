@@ -294,6 +294,33 @@ test('unsupported custom transport and bind failures never call legacy request o
   }
 });
 
+test('a bind refusal reports its class and redacted message, still as an invalid preparation', async () => {
+  const sig = 'ab'.repeat(80);
+  const refusal = Object.assign(new Error(`[lighter] refused: signed request to the public proxy (/api/v1/nextNonce?account_index=281474976710655&auth=1700000000:281474976710655:3:${sig}) authorization: 1700000000:12345:3:${sig} nonce=987654321 key=0x${'cd'.repeat(20)}`), { name: 'SignedPublicProxyRefusal', code: 'HTTP_PREPARATION_INVALID' });
+  for (const [thrown, expected] of [
+    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query authorization: :redacted /],
+    [new TypeError("Failed to execute 'fetch': Invalid header value"), /^TypeError: Failed to execute 'fetch': Invalid header value$/],
+    [new HttpPreparationError('invalid'), undefined],
+  ]) {
+    const r = rig(() => ({ bind() { throw thrown; } }));
+    const calls = [];
+    r.host.engine.httpPreparationFailed = (...args) => { calls.push(args); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(calls.length, 1);
+    const [value, code, , detail] = calls[0];
+    assert.equal(value, token);
+    assert.equal(code, 'invalid');
+    if (expected === undefined) assert.equal(calls[0].length, 3);
+    else {
+      assert.match(detail, expected);
+      assert.ok(detail.length <= 230);
+      assert.doesNotMatch(detail, /abab|cdcd|281474976710655|12345|987654321|1700000000/);
+    }
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, 0);
+    r.host.dispose();
+  }
+});
+
 test('cancelled preparation completion cannot replace live resources or call engine', async () => {
   let finish, closed = 0, signal;
   const r = rig((request) => { signal = request.signal; return new Promise((resolve) => { finish = resolve; }); });

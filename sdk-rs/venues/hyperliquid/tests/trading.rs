@@ -112,7 +112,13 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 let error = errors[0];
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(error.protection, None);
-                assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let standard = if operation == "setting" {
+                    SETTING_UNKNOWN_TEXT
+                } else {
+                    ENGINE_UNKNOWN_TEXT
+                };
+                assert!(error.message.contains(standard), "{error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(
@@ -162,7 +168,19 @@ fn all_actual_bracket_cloids_are_receipted_before_the_signed_write() {
         assert_eq!(receipt.identity, wire["c"].as_str().unwrap());
     }
     assert_eq!(receipts[0].identity, CLOID);
-    assert_ne!(receipts[1].identity, receipts[2].identity);
+    for receipt in receipts.iter().skip(1) {
+        assert!(receipt.identity.starts_with(&CLOID[..10]));
+        assert_ne!(receipt.identity, CLOID);
+        assert_eq!(receipt.identity.len(), 34);
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| r.identity.as_bytes().last())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
 }
 /// codex-mxb4mq's P1: mark, last and index disagree by over 25%, so the TP-to-SL
 /// projection does not run; a sell take profit moved below the mark already fires,
@@ -310,6 +328,25 @@ fn bybit_controls_reject_the_whole_batch_before_any_write() {
                 if error.legacy_text().contains("Bybit")
         )));
     }
+}
+
+#[test]
+fn a_position_stop_is_sent_reduce_only_even_unasked() {
+    // TEAL-486: a positionTpsl order closes the position, so `r` says so on the wire.
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":0}"#,
+            )],
+        }),
+    );
+    let b = body(&write(&mut e));
+    assert_eq!(b["action"]["grouping"], "positionTpsl");
+    assert_eq!(b["action"]["orders"][0]["s"], "0");
+    assert_eq!(b["action"]["orders"][0]["r"], true);
 }
 
 #[test]
@@ -1036,6 +1073,8 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions
@@ -1477,6 +1516,11 @@ fn flat_hip3_margin_change_uses_a_leverage_within_the_market_maximum() {
 #[test]
 fn cross_on_an_isolated_only_market_is_rejected_before_signing() {
     let (mut e, _) = ready_with_dex("disabled", true);
+    // The market carries the flag the margin toggle reads to hide cross.
+    assert_eq!(
+        e.store().market("XYZ|FOO-PERP").unwrap().isolated_only,
+        Some(true)
+    );
     e.handle(
         2000.0,
         Event::Command(Command::SetMarginType {

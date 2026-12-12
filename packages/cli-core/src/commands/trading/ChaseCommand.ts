@@ -8,6 +8,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import type { ExchangeLike } from '../../types';
 import { formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
  * Chase watch mode parameters - returned when watch mode is requested
@@ -325,6 +326,9 @@ export class ChaseCommand extends TradingBaseCommand {
     reduceOnly: boolean,
     terminate?: import('@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderOptions').ChaserTerminate,
   ): Promise<string> {
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
+      throw new Error(optionRefusal('Chase', symbol));
+    }
     const size = this.parseSizeAndConvertIfUsd(
       exchange,
       symbol,

@@ -308,6 +308,22 @@ fn spot_orders_use_spot_prices_never_reduce_only_and_ignore_leverage() {
     assert_eq!(wire["r"], false);
     // Spot allows 8 - szDecimals price decimals (perps 6 - szDecimals).
     assert_eq!(wire["p"], "30.123");
+    // TEAL-486: `enforcesReduceOnly` describes perps. A spot order asked as reduce-only is
+    // sent and recorded as a plain order, so a host never counts it as venue-enforced.
+    reply(
+        &mut r.e,
+        &write,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
+    );
+    prepared_now(&mut r.e).into_iter().for_each(drop);
+    let stored =
+        r.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.symbol == "HYPE/USDH")
+            .expect("the spot order is held");
+    assert!(!stored.reduce_only);
 }
 
 #[test]
