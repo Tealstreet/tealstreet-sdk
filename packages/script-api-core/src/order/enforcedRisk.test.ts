@@ -2383,7 +2383,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             }
             // the bracket it was priced at: sent attached, reserved, and folded into the record
             const bracket = outcome.sends[0].bracketStop as number;
-            expect(bracket).toBe(attachedStop ?? planned);
+            expect(bracket).toBe(attachedStop ?? Math.min(planned as number, price - LINEAR_BTCUSDT.precision.price));
             farthest = fold(bracket);
             if (planned !== undefined && bracket < planned) stats.fartherAttached++;
             if (planned === undefined) stats.admittedWithoutPlanned++;

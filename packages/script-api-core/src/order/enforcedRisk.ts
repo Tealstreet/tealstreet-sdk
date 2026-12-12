@@ -2140,36 +2140,28 @@ const decideWithBracketOnly = (
   if (book.policy.kind !== 'enforced' || position === null) return { decision };
   const planned = side === PositionSide.Long ? book.plannedStops?.long : book.plannedStops?.short;
   const model = modelTrade(book, side, book.policy, position);
-  if (model.stopState === 'planned' && validPrice(planned)) return { decision, bracketStop: planned };
+  const plannedBracket = model.stopState === 'planned' && validPrice(planned) ? planned : undefined;
   if (model.stopState === 'none') return { decision };
   // an at-once rider is part of the position before anything can flatten it; a resting one carries the riding bracket
-  if (executesAtOnce(candidate)) return { decision, bracketStop: null };
-  if (validPrice(model.ridingBracket)) {
+  if (executesAtOnce(candidate)) return { decision, bracketStop: plannedBracket ?? null };
+  const carried = plannedBracket ?? model.ridingBracket;
+  if (validPrice(carried)) {
     const deepest = candidate.legs.reduce(
       (price, leg) => (side === PositionSide.Long ? Math.min(price, leg.price) : Math.max(price, leg.price)),
       candidate.legs[0].price,
     );
-    if (side === PositionSide.Long ? model.ridingBracket >= deepest : model.ridingBracket <= deepest) {
+    if (side === PositionSide.Long ? carried >= deepest : carried <= deepest) {
       const bracket = firstTickPast(deepest, book.ctx.market.precision.price, side === PositionSide.Long);
       if (!validPrice(bracket)) return { decision: refusal('noPrice', pickSizes(exposureOf(book, candidate))) };
       const priced = { ...candidate, attachedStop: bracket };
       const corrected = decideWithBracketOnly(book, priced);
       if (corrected.decision.kind !== 'refuse') return corrected;
-      const closed: EnforcedRiskBook = {
-        ...book,
-        positions: book.positions.filter((row) => row.side !== side),
-        orders: book.orders.filter(
-          (order) => order.side === candidate.side || !(order.reduceOnly || order.close || order.amount === 0),
-        ),
-      };
-      const afterClose = position.nativeSize > 0 ? decideWithBracketOnly(closed, priced).decision : undefined;
-      const closeWorks = afterClose?.kind === 'allow' || afterClose?.kind === 'fits';
       return {
         ...corrected,
-        refusalAdvice: `A resting entry needs a stop loss strictly past its limit. ${closeWorks ? 'Close the existing position first.' : refusalText(corrected.decision.reason, corrected.decision.unknownBracketEntries)}`,
+        refusalAdvice: `A resting entry needs a stop loss strictly past its limit. ${refusalText(corrected.decision.reason, corrected.decision.unknownBracketEntries)}`,
       };
     }
-    return { decision, bracketStop: model.ridingBracket };
+    return { decision, bracketStop: carried };
   }
   // unreachable (a rider rides a venue stop, which sets the bracket); never send a resting entry with no stop
   return { decision: refusal('noStop', pickSizes(exposureOf(book, candidate))) };
@@ -3957,11 +3949,13 @@ const decideLoweringStopEdit = (
     return withEntries(refuseLowering(larger)(after.rest.unknown, refusalText(after.rest.unknown, entries)), entries);
   }
   if (after.fits) return { kind: 'allow' };
+  const searchBudget: ExactBudget = { steps: MAX_EXACT_STEPS };
   const nearest = coveringStopPrice(
     edit,
     side,
     book.ctx.market.precision.price,
-    (price) => judge(price, undefined, true).fits,
+    (price) =>
+      judge(price, undefined, true).fits || exactlyAdmits(book, side, { ...edit, toPrice: price }, searchBudget),
     book,
   );
   if (mode === 'snap' && nearest !== null) return { kind: 'snap', price: nearest };

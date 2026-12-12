@@ -8,6 +8,7 @@ import { enforcedRiskBook, limitEntry, LINEAR_BTCUSDT, openPosition, stopOrder }
 const worstLoss = (
   held: number,
   entries: readonly { price: number; size: number; stop?: number; unread?: boolean }[],
+  venueStop: boolean,
 ) => {
   let worst = 0;
   const visit = (i: number, chosen: { price: number; size: number; stop?: number; whole: boolean }[]) => {
@@ -22,7 +23,7 @@ const worstLoss = (
       return;
     }
     const lots = [{ size: held, price: 100 }, ...chosen.map((entry) => ({ size: 0, price: entry.price }))];
-    let stops = [{ price: 90, lot: -1, installed: false }];
+    let stops = venueStop ? [{ price: 90, lot: -1, installed: false }] : [];
     let loss = 0;
     const close = (lot: number, price: number) => {
       for (let k = 0; k < lots.length; k++)
@@ -81,14 +82,14 @@ describe('opening advice and stop searches against venue outcomes', () => {
             id: `e${k}`,
             ...(random() < 0.5 ? { stopLoss: price(80) } : {}),
           }),
-        );
+        ).map((row) => (held === 0 && run % 2 === 1 ? { ...row, stopLoss: price(80) } : row));
         const book = enforcedRiskBook({
           market,
           referencePrice: 100,
           bufferBps: 0,
           maxLoss: { kind: 'amount', value: limit },
           positions: held > 0 ? [openPosition(side, held, 100, market)] : [],
-          orders: [stopOrder(side, price(90), 0, { id: 'stop' }), ...rows],
+          orders: [...(held > 0 || run % 2 === 0 ? [stopOrder(side, price(90), 0, { id: 'stop' })] : []), ...rows],
           plannedStops: isLong ? { long: 90 } : { short: 110 },
           farthestBrackets: isLong ? { long: 80 } : { short: 120 },
         });
@@ -109,14 +110,18 @@ describe('opening advice and stop searches against venue outcomes', () => {
             );
           }
           const openingStop = typeof send.bracketStop === 'number' ? price(send.bracketStop) : undefined;
-          const truth = worstLoss(held, [
-            { price: at, size: send.nativeSize, stop: openingStop },
-            ...rows.map((row) => ({
-              price: price(row.price),
-              size: 1,
-              ...(row.stopLoss ? { stop: 80 } : { unread: true }),
-            })),
-          ]);
+          const truth = worstLoss(
+            held,
+            [
+              { price: at, size: send.nativeSize, stop: openingStop },
+              ...rows.map((row) => ({
+                price: price(row.price),
+                size: 1,
+                ...(row.stopLoss ? { stop: 80 } : { unread: true }),
+              })),
+            ],
+            book.orders.some((order) => order.id === 'stop'),
+          );
           if (truth > limit) throw new Error(`seed ${seed}, run ${run}: admitted loss ${truth} > ${limit}`);
         } else if (/Cancel|cancel the resting/.test(outcome.message)) {
           cancels++;

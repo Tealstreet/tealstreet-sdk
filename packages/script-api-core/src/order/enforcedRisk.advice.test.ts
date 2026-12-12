@@ -179,6 +179,62 @@ describe('actionable risk advice', () => {
     if (outcome.send) expect(outcome.sends[0].bracketStop).toBeLessThan(59_000);
   });
 
+  it.each([PositionSide.Long, PositionSide.Short])(
+    '%s: a flat planned bracket is strictly past the limit too',
+    (side) => {
+      const isLong = side === PositionSide.Long;
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+      const book = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        plannedStops: isLong ? { long: 90 } : { short: 110 },
+        maxLoss: { kind: 'amount', value: 10 },
+      });
+      const candidate = {
+        side: isLong ? OrderSide.Buy : OrderSide.Sell,
+        legs: [{ price: isLong ? 90 : 110, nativeSize: 1, marketFilled: false }],
+      };
+      expect(enforceOpeningRisk(book, candidate, 'cap')).toMatchObject({
+        send: true,
+        sends: [{ bracketStop: isLong ? 89 : 111 }],
+      });
+      expect(
+        enforceOpeningRisk(
+          { ...book, policy: { kind: 'enforced', bufferBps: 0, maxLoss: { kind: 'amount', value: 0.5 } } },
+          candidate,
+          'cap',
+        ),
+      ).toMatchObject({
+        send: false,
+        message:
+          'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
+      });
+    },
+  );
+
+  it('keeps a no-plan refusal explicit instead of offering an unrequested close-first action', () => {
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+    const book = enforcedRiskBook({
+      market,
+      referencePrice: 100,
+      bufferBps: 0,
+      positions: [openPosition(PositionSide.Long, 1, 100, market)],
+      orders: [stopOrder(PositionSide.Long, 90)],
+      maxLoss: { kind: 'amount', value: 10 },
+    });
+    const candidate = limitBuy(90, 1);
+    expect(enforceOpeningRisk(book, candidate, 'cap')).toMatchObject({
+      send: false,
+      message:
+        'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
+    });
+    expect(enforceOpeningRisk({ ...book, positions: [], orders: [] }, candidate, 'cap')).toMatchObject({
+      send: false,
+      decision: { reason: 'noStop' },
+    });
+  });
+
   it.each([
     { seed: 483001, run: 198, size: 2 },
     { seed: 20483001, run: 1433, size: 1 },
@@ -203,7 +259,7 @@ describe('actionable risk advice', () => {
         send: false,
         decision: { reason: 'exceedsMaxLoss' },
         message:
-          'Not sent. A resting entry needs a stop loss strictly past its limit. Close the existing position first.',
+          'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
       });
       expect(
         enforceOpeningRisk({ ...book, positions: [], orders: [] }, { ...candidate, attachedStop: bracket }, 'cap').send,
@@ -250,6 +306,48 @@ describe('nearest passing stop tick', () => {
       const edit = { orderId: 'edit', fromPrice: price(94), toPrice: price(99) };
       expect(decideStopEdit(known, side, edit, 'snap')).toEqual({ kind: 'snap', price: price(97.99) });
       expect(decideStopEdit(known, side, { ...edit, toPrice: price(97.99) }, 'refuse')).toEqual({ kind: 'allow' });
+    });
+    it(`${side}: includes prices admitted by the exact-world fallback`, () => {
+      const book = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 2, 100, market)],
+        maxLoss: { kind: 'amount', value: 10 },
+        farthestBrackets: side === PositionSide.Long ? { long: 60 } : { short: 140 },
+        orders: [
+          stopOrder(side, price(70), 0, { id: 'edit', extra: { conditionalOrderPrice: price(65) } }),
+          stopOrder(side, price(75), 1),
+          limitEntry(side, price(83), 1, { stopLoss: price(75) }),
+        ],
+      });
+      const edit = { orderId: 'edit', fromPrice: price(70), toPrice: price(99) };
+      expect(decideStopEdit(book, side, { ...edit, toPrice: price(74) }, 'refuse')).toEqual({ kind: 'allow' });
+      const result = decideStopEdit(book, side, edit, 'snap');
+      expect(result).toMatchObject({ kind: 'snap' });
+      if (result.kind === 'snap') {
+        expect(decideStopEdit(book, side, { ...edit, toPrice: result.price }, 'refuse')).toEqual({ kind: 'allow' });
+        for (let p = price(result.price) + 1; p < 99; p++)
+          expect(decideStopEdit(book, side, { ...edit, toPrice: price(p) }, 'refuse').kind).not.toBe('allow');
+      }
+    });
+    it(`${side}: snaps an unpriced sized stop-limit to the nearest exact admission`, () => {
+      const withFees = { ...market, takerFee: 0.0005, precision: { amount: 1, price: 0.5 } };
+      const book = enforcedRiskBook({
+        market: withFees,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 2, 100, withFees)],
+        maxLoss: { kind: 'amount', value: 10 },
+        orders: [
+          stopOrder(side, price(82), 2, { id: 'edit', extra: { conditionalOrderPrice: price(84) } }),
+          stopOrder(side, price(90), 2),
+        ],
+      });
+      const edit = { orderId: 'edit', fromPrice: price(82), toPrice: price(99) };
+      expect(decideStopEdit(book, side, edit, 'snap')).toEqual({ kind: 'snap', price: price(89.5) });
+      expect(decideStopEdit(book, side, { ...edit, toPrice: price(89.5) }, 'refuse')).toEqual({ kind: 'allow' });
+      expect(decideStopEdit(book, side, { ...edit, toPrice: price(90) }, 'refuse').kind).toBe('refuse');
     });
   }
 });
