@@ -3,7 +3,14 @@ import type { EnforcedRiskWorkingEntry } from './enforcedRisk';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide,
+  OrderStatus,
+  OrderStopScope,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
 import {
   type EnforcedRiskBook,
   classifyExposure,
@@ -7396,8 +7403,8 @@ describe("Luke's review (TEAL-485)", () => {
           if (next[0].size <= 1e-12) next.shift();
         }
         let rest = live.filter((other) => other !== stop);
-        if (dropOnFlat && next.reduce((total, lot) => total + lot.size, 0) <= 1e-9) {
-          rest = rest.filter((other) => !other.position || (dropOnFlat === 'brackets' && !other.bracket));
+        if (next.reduce((total, lot) => total + lot.size, 0) <= 1e-9) {
+          rest = rest.filter((other) => !other.position || (other.bracket && !dropOnFlat));
         }
         walk({ lots: next, closed: total, live: rest, queue });
       }
@@ -7430,7 +7437,10 @@ describe("Luke's review (TEAL-485)", () => {
           );
       }
     };
-    start([...stops], brackets);
+    start(
+      stops.filter((stop) => !stop.position || held.some((lot) => lot.size > 1e-9)),
+      brackets,
+    );
     return { loss, closed: most, stranded };
   };
 
@@ -10691,44 +10701,47 @@ describe("Luke's review (TEAL-485)", () => {
         expect(decide(book, isLong ? marketBuy(60_000, 0.001) : marketSell(60_000, 0.001)).kind).toBe('refuse');
       });
 
-      it(`${side}: TEAL-528 pins the master-equal baseline Full scope gap and standalone control`, () => {
-        const at = (value: number) => (isLong ? value : 200 - value);
-        const world = {
-          isLong,
-          fee: 0,
-          buffer: 0,
-          held: [{ size: 1, price: 100, id: 'held' }],
-          stops: [
-            { price: at(80), size: 'whole' as const, exit: at(80) },
-            { price: at(95), size: 1, exit: at(95) },
-          ],
-          entries: [{ id: 'bare', price: at(90), size: 1 }],
-          mode: 'perOrder' as const,
-          dropOnFlat: 'all' as const,
-        };
-        expect(walkVenue(world).loss).toBe(15);
-        expect(walkVenue({ ...world, stops: [{ ...world.stops[0], position: true }, world.stops[1]] }).loss).toBe(
-          Infinity,
-        );
-        const book = {
-          ...enforcedRiskBook({
-            market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
-            bufferBps: 0,
-            referencePrice: 100,
-            maxLoss: { kind: 'amount', value: 100 },
-            positions: [openPosition(side, 1, 100)],
-            orders: [
-              stopOrder(side, at(80), 0, { id: 'full' }),
-              stopOrder(side, at(85), 1, { id: 'sized' }),
-              limitEntry(side, at(90), 1, { id: 'bare' }),
+      it.each([OrderStopScope.Position, OrderStopScope.Standalone] as const)(
+        `${side}: TEAL-528 respects %s stop cancellation on flat`,
+        (scope) => {
+          const at = (value: number) => (isLong ? value : 200 - value);
+          const world = {
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ size: 1, price: 100, id: 'held' }],
+            stops: [
+              {
+                price: at(80),
+                size: 'whole' as const,
+                exit: at(80),
+                ...(scope === 'position' ? { position: true as const } : {}),
+              },
+              { price: at(95), size: 1, exit: at(95) },
             ],
-          }),
-          bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
-        };
-        // TEAL-528, accepted master-equal exclusion: normalized baseline Full scope is unavailable to both gates.
-        // Only this explicit Full control is exempt from the admission assertion; generated standalone stops survive.
-        expect(
-          decideStopEdit(
+            entries: [{ id: 'bare', price: at(90), size: 1 }],
+            mode: 'perOrder' as const,
+            dropOnFlat: 'all' as const,
+          };
+          const afterLoss = walkVenue(world).loss;
+          expect(afterLoss).toBe(scope === 'position' ? Infinity : 15);
+          expect(walkVenue({ ...world, dropOnFlat: false }).loss).toBe(afterLoss);
+          const book = {
+            ...enforcedRiskBook({
+              market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
+              bufferBps: 0,
+              referencePrice: 100,
+              maxLoss: { kind: 'amount', value: 100 },
+              positions: [openPosition(side, 1, 100)],
+              orders: [
+                stopOrder(side, at(80), 0, { id: 'full', extra: { stopScope: scope } }),
+                stopOrder(side, at(85), 1, { id: 'sized', extra: { stopScope: OrderStopScope.Standalone } }),
+                limitEntry(side, at(90), 1, { id: 'bare' }),
+              ],
+            }),
+            bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+          };
+          const decision = decideStopEdit(
             book,
             side,
             {
@@ -10740,9 +10753,19 @@ describe("Luke's review (TEAL-485)", () => {
               reduceOnly: true,
             },
             'refuse',
-          ),
-        ).toEqual({ kind: 'allow' });
-      });
+          );
+          // Full80 disappears when sized95 flattens; a standalone80 survives to close bare90.
+          expect(decision.kind).toBe(scope === 'position' ? 'refuse' : 'allow');
+          if (decision.kind === 'allow') expect(afterLoss).toBeLessThanOrEqual(100);
+          const after = {
+            ...book,
+            orders: book.orders.map((order) => (order.id === 'sized' ? { ...order, price: at(95) } : order)),
+          };
+          expect(readEnforcedRiskBudget(after, side)?.committedLoss).toBe(afterLoss);
+          const flat = { ...after, positions: [], orders: after.orders.filter((order) => order.id !== 'sized') };
+          expect(readEnforcedRiskBudget(flat, side)?.committedLoss).toBe(scope === 'position' ? Infinity : 10);
+        },
+      );
 
       it.each([90, 97])(
         `${side}: a Full bracket needs its establishing fill before a sized flatten (entry %s)`,

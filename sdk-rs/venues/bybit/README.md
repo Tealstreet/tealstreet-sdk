@@ -397,3 +397,13 @@ stop path (`plan_partial_stop_amend`; TEAL-159).
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
+
+## Normalized stop scope (TEAL-528)
+
+Protective derivatives orders carry `extra.stopScope`: `Full` TP/SL is `position`
+and cancels when the position goes flat; `Partial` and native standalone stops
+are `standalone`. Virtual attached legs retain their parent's explicit mode.
+A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
+the scope unknown. The order
+frame preserves this field for the enforced-risk walk, so a Full stop cannot
+protect an entry that fills after a sized stop has flattened the position.

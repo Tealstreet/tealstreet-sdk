@@ -12,8 +12,8 @@ use safe_cex_engine::execution::{Arithmetic, CumulativePrice, Cursor, Rejection,
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Balance, CoinBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopTriggerType,
-    TimeInForce,
+    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopScope,
+    StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::text::JoinWith;
@@ -845,17 +845,35 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra =
-        (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some()).then(|| {
-            OrderExtra {
-                remaining_native: inverse.then_some(remaining),
-                remaining_notional: inverse.then_some(remaining),
-                reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
-                    .then_some(RejectReason::PostOnly),
-                conditional_order_price: stop_limit,
-                ..OrderExtra::default()
-            }
-        });
+    let leg_scope = if hyro {
+        None
+    } else {
+        match tpsl_mode {
+            Some("Full") => Some(StopScope::Position),
+            Some("Partial") => Some(StopScope::Standalone),
+            _ => None,
+        }
+    };
+    let stop_scope = if is_stop && protective && !hyro {
+        leg_scope.or_else(|| {
+            (tpsl_mode.is_none() && matches!(stop_order_type, Some("Stop" | "StopOrder")))
+                .then_some(StopScope::Standalone)
+        })
+    } else {
+        None
+    };
+    let extra = (inverse
+        || reject == Some(POST_ONLY_REJECT_REASON)
+        || stop_limit.is_some()
+        || stop_scope.is_some())
+    .then(|| OrderExtra {
+        stop_scope,
+        remaining_native: inverse.then_some(remaining),
+        remaining_notional: inverse.then_some(remaining),
+        reject_reason: (reject == Some(POST_ONLY_REJECT_REASON)).then_some(RejectReason::PostOnly),
+        conditional_order_price: stop_limit,
+        ..OrderExtra::default()
+    });
     let id = o.order_id.to_string();
     let parent = Order {
         id: id.clone(),
@@ -925,9 +943,10 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
                 },
                 client_order_id: None,
                 trigger_type: trigger(present(by)),
-                extra: inverse.then(|| OrderExtra {
-                    remaining_native: Some(remaining),
-                    remaining_notional: Some(remaining),
+                extra: (inverse || leg_scope.is_some()).then(|| OrderExtra {
+                    stop_scope: leg_scope,
+                    remaining_native: inverse.then_some(remaining),
+                    remaining_notional: inverse.then_some(remaining),
                     ..OrderExtra::default()
                 }),
                 ..parent.clone()
@@ -4331,6 +4350,96 @@ mod tests {
 #[cfg(test)]
 mod row_class_tests {
     use super::*;
+
+    #[test]
+    fn normalized_stops_retain_native_scope() {
+        for symbol in ["BTCUSDT", "BTCUSD"] {
+            for (mode, scope) in [
+                (Some("Full"), Some(StopScope::Position)),
+                (Some("Partial"), Some(StopScope::Standalone)),
+                (None, None),
+                (Some("Future"), None),
+            ] {
+                let mut value = serde_json::json!({"orderId":"stop", "symbol":symbol,
+                    "side":"Sell", "orderType":"Market", "orderStatus":"Untriggered",
+                    "stopOrderType":"StopLoss", "qty":"2", "leavesQty":"2",
+                    "triggerPrice":"80", "reduceOnly":true, "closeOnTrigger":true});
+                if let Some(mode) = mode {
+                    value["tpslMode"] = mode.into();
+                }
+                let json = value.to_string();
+                let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+                let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+                assert_eq!(
+                    mapped.orders[0]
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.stop_scope),
+                    scope
+                );
+                assert_eq!(
+                    mapped.orders[0].amount,
+                    if mode == Some("Full") { 0. } else { 2. }
+                );
+                let hyro = map_order(&row, &Store::default(), 1., true).unwrap();
+                assert_eq!(
+                    hyro.orders[0]
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.stop_scope),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_reduce_only_stop_is_standalone_without_a_tpsl_mode() {
+        let json = r#"{"orderId":"stop", "symbol":"BTCUSDT", "side":"Sell",
+            "orderType":"Market", "orderStatus":"Untriggered", "stopOrderType":"Stop",
+            "qty":"2", "leavesQty":"2", "triggerPrice":"80", "reduceOnly":true}"#;
+        let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
+        let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+        assert_eq!(
+            mapped.orders[0]
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.stop_scope),
+            Some(StopScope::Standalone)
+        );
+    }
+
+    #[test]
+    fn virtual_attached_legs_retain_scope_without_marking_the_entry() {
+        for (mode, scope) in [
+            ("Full", StopScope::Position),
+            ("Partial", StopScope::Standalone),
+        ] {
+            let json = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New",
+                "qty":"2", "leavesQty":"2", "price":"100", "stopLoss":"80",
+                "takeProfit":"120", "tpslMode":mode})
+            .to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(mapped.orders.len(), 3);
+            assert_eq!(
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.stop_scope),
+                None
+            );
+            for leg in &mapped.orders[1..] {
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_native, None);
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_notional, None);
+                assert_eq!(
+                    leg.extra.as_ref().and_then(|extra| extra.stop_scope),
+                    Some(scope)
+                );
+            }
+        }
+    }
 
     #[test]
     fn documented_stop_order_types_map() {

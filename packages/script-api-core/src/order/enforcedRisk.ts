@@ -498,6 +498,8 @@ type WalkEntry = LossWalkOrder & {
 };
 type WalkStop = LossWalkOrder & {
   role: 'stop';
+  /** A venue-proven position stop is cancelled when the position goes flat. */
+  position?: true;
   orderId?: string;
   exitPrice: number;
   marketExit: boolean;
@@ -528,7 +530,7 @@ const ordersAtTie = (
       key =
         item.role === 'entry'
           ? `e${item.fillPrice}:${item.remaining}:${item.bracket ?? ''}:${item.candidate}`
-          : `s${exitOf(item)}:${item.remaining}`;
+          : `s${exitOf(item)}:${item.remaining}:${item.position ?? false}`;
       keys.set(item, key);
     }
     return key;
@@ -1040,6 +1042,7 @@ const walkTrade = (
     if (firesNow) firesAtOnce = true;
     walkItems.push({
       role: 'stop',
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
       orderId: order.id,
       exitPrice: limitExit ? limit : trigger,
       marketExit: !limitExit,
@@ -1374,14 +1377,16 @@ const walkTrade = (
     order: WalkOrder,
     brackets?: ReadonlyMap<WalkItem, WalkStop>,
   ) => {
-    const firstPhase = walkOnce(start, sorted);
+    const live = start <= EPSILON ? sorted.filter((item) => item.role !== 'stop' || !item.position) : sorted;
+    const firstPhase = walkOnce(start, live);
     const phases = [firstPhase];
     const steps = [...firstPhase];
     let laterPhase: typeof firstPhase = [];
-    let pending = sorted;
+    let pending = live;
     let bracketed = brackets === undefined;
     for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
       pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
+      pending = pending.filter((item) => item.role !== 'stop' || !item.position);
       // flat, a stop closes nothing until the next entry fills
       const nextEntry = pending.findIndex((item) => item.role === 'entry');
       if (nextEntry < 0) break;
@@ -4007,8 +4012,7 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
- * Baseline rows model standalone stops; TEAL-528's exact master-equal Full-position scope gap is pinned separately,
- * pending normalized scope metadata. Unknown baseline scope never invents a cancellation in the oracle.
+ * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
  *
  * Each kept entry but a heard fill may fill only in part, the rest never filling: a sized stop (or a bracket left
  * standing once flat) then closes the trade where the whole fill would not, and drops what a flat drops. Each world is
@@ -4114,7 +4118,14 @@ const exactVenueWorlds = (
     const buffered = marketExit(trigger);
     // fired at once, a limit short of the market is marketable and fills there
     const exit = !firesNow && validPrice(limit) && (isLong ? limit < buffered : limit > buffered) ? limit : buffered;
-    stops.push({ id: order.id, price: trigger, exit, size, bracket: false });
+    stops.push({
+      id: order.id,
+      price: trigger,
+      exit,
+      size,
+      bracket: false,
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
+    });
   }
   // a market send in flight fills at once, if at all, at the market less the buffer; a heard one surely does
   for (const entry of book.extraEntries ?? []) {
@@ -4273,8 +4284,8 @@ const exactVenueWorlds = (
           return sum;
         });
         let rest = live.filter((other) => other !== stop);
-        if (drop !== 'none' && flat) {
-          rest = rest.filter((other) => !other.position);
+        if (flat) {
+          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
         }
         walk(
           held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
@@ -4299,10 +4310,12 @@ const exactVenueWorlds = (
       }, Array<number>(configs).fill(0)),
       order.reduce<readonly WalkStop[]>(
         bracketOn,
-        stops.map((stop) => ({
-          ...stop,
-          size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
-        })),
+        stops
+          .filter((stop) => !stop.position || position.nativeSize > EPSILON)
+          .map((stop) => ({
+            ...stop,
+            size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
+          })),
       ),
       filled.filter((entry) => entry.price !== undefined),
     );

@@ -108,6 +108,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
       triggerType: OrderStopTriggerType.MarkPrice,
       slTriggerType: OrderStopTriggerType.MarkPrice,
       extra: {
+        stopScope: 'position',
         remainingNative: 7,
         filledInPlacementUnits: 3,
         remainingNotional: 700,
@@ -116,6 +117,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
       },
     });
     expect(terminal.status).toBe(OrderStatus.Canceled);
+    expect(terminal.extra?.stopScope).toBe('standalone');
     expect(rows.map((order) => [order.amount, order.filled, order.remaining])).toEqual([
       [10, 0.3, 0.7],
       [10, 0.3, 0.7],
