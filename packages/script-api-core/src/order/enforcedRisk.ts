@@ -123,10 +123,10 @@ export interface EnforcedRiskCandidate {
    * order) prices at the farther of the position's farthest stop and every bracket, and no worse than per order.
    * As defence in depth, the host still passes it ONLY when the venue places that stop atomically with the entry
    * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
-   * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
-   * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
-   * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
-   * entry's own stop still matters.
+   * after the fill, or atomicity or scope is not known (Phemex or an engine predating Bybit's explicit Partial
+   * mode; TEAL-478), the host passes none, and a flat order with no planned stop
+   * then refuses `noStop`. Pricing considers both scopes; a plan or another entry's bracket never proves that
+   * an unread resting entry has its own stop (TEAL-540).
    */
   readonly attachedStop?: number;
 }
@@ -153,6 +153,7 @@ export interface EnforcedRiskBook {
   readonly referencePrice: number | undefined;
   /** `nativeLotStep`; undefined when the venue's units are unknown. */
   readonly lotStep: number | undefined;
+  /** Stops to attach to new openings while flat; they do not install protection on existing entries. */
   readonly plannedStops?: { readonly long?: number; readonly short?: number };
   /**
    * Per side, the farthest bracket the side has held: every planned stop and every bracket an opening send
@@ -640,7 +641,7 @@ interface TradeModel {
 type ModelUnknown = 'unknownSize' | 'noPrice' | 'unknownBracket' | 'pastMarket';
 
 /** A working entry the walk found beyond the last stop: `source` is its row or extra entry, which `excludeEntries` takes. */
-interface BeyondCause {
+interface BeyondCause extends Pick<EnforcedRiskWorkingEntry, 'stop' | 'filled' | 'bracketUnread'> {
   readonly source: Order | EnforcedRiskWorkingEntry;
   readonly named: EnforcedRiskUnknownBracketEntry;
 }
@@ -1127,8 +1128,8 @@ const walkTrade = (
       ownBracket !== undefined ||
       restingEntries.some((leg) => leg.stop === null || validPrice(leg.stop)))
   ) {
-    // Flat, each entry was sent with its own attached stop or, without one, the planned stop of its moment, and
-    // moving the planned stop moves none of them. A venue may apply an attached stop to the whole position, so
+    // Flat, known brackets stay attached to their entries; a plan does not prove an unread entry was sent with one.
+    // Moving the planned stop moves none of them. A venue may apply an attached stop to the whole position, so
     // the bracket of whichever entry fills last can govern every lot: each entry, the candidate's legs included,
     // prices at the farthest bracket among the side's entries and today's planned stop, and while any entry's
     // bracket is unknown no nearer than the host's record. With no planned stop an order riding none has no stop.
@@ -1149,6 +1150,7 @@ const walkTrade = (
     let candidateBeyond = false;
     let candidateUnstopped = false;
     const beyondCauses: BeyondCause[] = [];
+    const unreadBeyondCauses: BeyondCause[] = [];
     /**
      * At the shared bracket; an entry that fills only once price is past `ownStop` has nothing to close it. True when
      * it is beyond.
@@ -1176,10 +1178,17 @@ const walkTrade = (
     };
     for (const leg of restingEntries) {
       let stranded = false;
-      // an amend may have removed its stop: nothing is sure to close what it opens
-      if (leg.stop === null) {
+      // A plan or price record never proves an unread resting entry has a stop (TEAL-540): the opening
+      // may close with its per-order stop first. Known amend alternatives may still be unapplied.
+      // Heard fills retain the documented Clear override; they are not future resting fills.
+      if (leg.stop === null || (!leg.filled && !validPrice(leg.stop))) {
+        const placed = counts(leg) ? placeEntry(leg) : undefined;
+        if (placed && 'unknown' in placed) unknown ??= placed.unknown;
         stranded = counts(leg);
-        if (stranded) beyondEntries++;
+        if (stranded) {
+          beyondEntries++;
+          if (!leg.filled && isBracketUnknown(leg)) unreadBeyondCauses.push(leg);
+        }
       } else if (validPrice(leg.stop)) stranded = priceAt(leg, false, fartherOf(side, leg.stop, plannedStop) as number);
       else if (shared !== undefined) stranded = priceAt(leg, false, shared);
       if (stranded) beyondCauses.push(leg);
@@ -1200,6 +1209,7 @@ const walkTrade = (
           ]
         : [];
     const unbounded = beyondEntries > 0 || candidateBeyond || candidateUnstopped;
+    const cancellable = unreadBeyondCauses.length > 0 ? cancellableEntries(book, side) : [];
     return {
       side,
       // with no planned stop an order must bring its own, as from flat with no stop (`noStop`)
@@ -1219,6 +1229,15 @@ const walkTrade = (
       overrideStopPriced,
       ...unknownOutput(),
       ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
+      ...(unreadBeyondCauses.length > 0 &&
+      unreadBeyondCauses.length === beyondCauses.length &&
+      unreadBeyondCauses.every(
+        (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
+      ) &&
+      !candidateBeyond &&
+      !candidateUnstopped
+        ? { beyondUnknownEntries: unreadBeyondCauses.map((leg) => leg.named) }
+        : {}),
       ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
       beyondByView: { flat: beyondCauses },
       ...(mixedBrackets ? { mixedBrackets } : {}),
@@ -2213,7 +2232,14 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    return refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries);
+    // A flat book can also refuse the candidate itself; cancellation advice must clear that refusal.
+    const entries =
+      position.nativeSize <= 0 &&
+      before.beyondUnknownEntries?.length &&
+      decideOpening(withoutEntries(book, before.beyondCauses ?? []), candidate).kind === 'refuse'
+        ? undefined
+        : before.beyondUnknownEntries;
+    return refusal('beyondLastStop', exposure, undefined, entries);
   }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
@@ -2601,13 +2627,16 @@ const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
   closingDenied: ClosingDenied | undefined,
   restingAdvice?: string,
+  blockerAdvice?: string,
 ) => {
   const why =
     decision.kind === 'cap'
       ? `Only ${decision.availableSize} fits within the max loss.`
-      : decision.reason === 'restingNeedsStop' && restingAdvice
-        ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
-        : refusalText(decision.reason, decision.unknownBracketEntries);
+      : decision.reason === 'beyondLastStop' && blockerAdvice
+        ? blockerAdvice
+        : decision.reason === 'restingNeedsStop' && restingAdvice
+          ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
+          : refusalText(decision.reason, decision.unknownBracketEntries);
   // refuse mode sends no part of a flip; the close on its own is never refused (R3)
   if (decision.reducingSize > 0) {
     return `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`;
@@ -2692,6 +2721,77 @@ const sendsOf = (
   ];
 };
 
+/** Identify flat-book blockers independently of the verified cancellation list; advice never changes admission. */
+const openingBlockerAdvice = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  mode: EnforcedRiskGateMode,
+): string | undefined => {
+  if (book.policy.kind !== 'enforced') return undefined;
+  const side = sideOfOrder(candidate.side);
+  const position = sidePosition(book, side);
+  if (position === null || position.nativeSize > 0) return undefined;
+  let model = modelTrade(book, side, book.policy, position);
+  if (
+    model.stopState === 'none' &&
+    validPrice(candidate.attachedStop) &&
+    !model.unknown &&
+    !Number.isFinite(model.committedLoss)
+  ) {
+    model = modelTrade(book, side, book.policy, position, { attachedStop: candidate.attachedStop });
+  }
+  const blockers = (model.beyondCauses ?? []).filter(
+    (cause) => !cause.filled && (cause.bracketUnread === true || (cause.stop !== null && !validPrice(cause.stop))),
+  );
+  if (blockers.length === 0) return undefined;
+  const admits = (projected: EnforcedRiskBook) => {
+    const decision = decideWithBracket(projected, candidate).decision;
+    return (
+      decision.kind === 'allow' ||
+      decision.kind === 'fits' ||
+      (mode === 'cap' && decision.kind === 'cap' && decision.availableSize > 0)
+    );
+  };
+  const cancellable = cancellableEntries(book, side);
+  const toCancel = blockers.filter(
+    (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
+  );
+  const named = toCancel.map((cause) => cause.named);
+  const stops = book.entryStopReplacementOf ? entryStopAdvice(book, side, named, candidate) : named;
+  const repairs: readonly EnforcedRiskUnknownBracketEntry[] = stops.map((entry) => {
+    if (!validPrice(entry.addStopAt)) return entry;
+    const projected = projectEntryStopReplacement(book, book, side, {
+      orderId: entry.orderId,
+      toStop: entry.addStopAt as number,
+    });
+    if (projected && admits(projected)) return entry;
+    const { addStopAt: _stop, ...unrepaired } = entry;
+    return unrepaired;
+  });
+  if (toCancel.length > 0) {
+    const cancelled = withoutEntries(book, toCancel);
+    // A cancel cannot undo a heard or possible fill, or retract an in-flight market send.
+    const projected = {
+      ...cancelled,
+      orders: book.orders.filter((order) => cancelled.orders.includes(order) || book.worstFillOf?.(order)),
+      extraEntries: book.extraEntries?.filter(
+        (entry) =>
+          cancelled.extraEntries?.includes(entry) ||
+          entry.worstFill ||
+          entry.filled ||
+          (entry.marketFilled && entry.trigger === undefined),
+      ),
+    };
+    if (admits(projected)) return beyondUnknownMessage(repairs);
+  }
+  const repair = repairs.find((entry) => validPrice(entry.addStopAt));
+  if (repair) {
+    return `The entry ${describeEntry(repair)} has no stop loss this app can read. Add a stop loss at ${repair.addStopAt} to it.`;
+  }
+  const entries = listed(blockers.map((cause) => describeEntry(cause.named)));
+  return `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`;
+};
+
 /**
  * What a primitive sends (§5.3). Every opening entry point gates in `cap` (Sam, 2026-12-11, superseding the
  * per-source routing of TEAL-462/TEAL-471): a UI click, hotkey, module, custom or hotkey script, the Agent
@@ -2729,6 +2829,9 @@ export const enforceOpeningRisk = (
       closingDeniedOf(book, candidate, decision.reducingSize),
       decision.kind === 'refuse' && decision.reason === 'restingNeedsStop'
         ? restingNeedsStopAdvice(book, candidate)
+        : undefined,
+      decision.kind === 'refuse' && decision.reason === 'beyondLastStop'
+        ? openingBlockerAdvice(book, candidate, mode)
         : undefined,
     ),
   });

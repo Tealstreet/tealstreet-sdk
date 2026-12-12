@@ -1,0 +1,374 @@
+import { describe, expect, it } from 'vitest';
+
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import {
+  enforcedRiskBook,
+  LINEAR_BTCUSDT,
+  limitBuy,
+  limitEntry,
+  marketBuy,
+  marketSell,
+  openPosition,
+  stopOrder,
+} from './enforcedRisk.fixtures';
+
+for (const side of [PositionSide.Long, PositionSide.Short]) {
+  const long = side === PositionSide.Long;
+  const key = long ? 'long' : 'short';
+  const at = (price: number) => (long ? price : 200 - price);
+  const entry = limitEntry(side, at(95), 1, { id: 'unread' });
+  const candidate = long ? marketBuy(100, 1) : marketSell(100, 1);
+  const book = enforcedRiskBook({
+    market: { ...LINEAR_BTCUSDT, takerFee: 0 },
+    bufferBps: 0,
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 50 },
+    plannedStops: { [key]: at(90) },
+    farthestBrackets: { [key]: at(80) },
+    orders: [entry],
+  });
+
+  describe(`${side}: planned entry protection (TEAL-540)`, () => {
+    it('does not infer an existing entry bracket from a plan or its price record', () => {
+      expect(readEnforcedRiskBudget(book, side)).toMatchObject({
+        committedLoss: Infinity,
+        entriesBeyondLastStop: 1,
+      });
+      for (const opening of [candidate, { ...candidate, attachedStop: at(80) }]) {
+        expect(enforceOpeningRisk(book, opening, 'cap')).toMatchObject({
+          send: false,
+          decision: {
+            kind: 'refuse',
+            reason: 'beyondLastStop',
+            unknownBracketEntries: [
+              { orderId: 'unread', side: long ? OrderSide.Buy : OrderSide.Sell, price: at(95), nativeSize: 1 },
+            ],
+          },
+        });
+      }
+    });
+
+    it('admits the same book when the existing entry reports its own bracket', () => {
+      const known = { ...book, orders: [{ ...entry, stopLoss: at(80) }] };
+      expect(readEnforcedRiskBudget(known, side)).toMatchObject({ committedLoss: 15 });
+      expect(enforceOpeningRisk(known, candidate, 'cap')).toMatchObject({
+        send: true,
+        nativeSize: 1,
+        decision: { kind: 'fits', committedLoss: 35, maxLoss: 50 },
+        sends: [{ bracketStop: at(90) }],
+      });
+    });
+
+    it('uses a reservation bracket but does not infer one from amend alternatives', () => {
+      const reserved = { ...book, bracketStopOf: () => at(80) };
+      expect(enforceOpeningRisk(reserved, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+      for (const stop of [undefined, null]) {
+        const pending = { ...book, bracketStopOf: () => stop, knownStopsOf: () => [at(80)] };
+        expect(enforceOpeningRisk(pending, candidate, 'cap')).toMatchObject({
+          send: false,
+          decision: { reason: 'beyondLastStop' },
+        });
+      }
+    });
+
+    it('names unread entries only when cancelling them clears the refusal', () => {
+      const beyond = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
+      for (const held of [
+        book,
+        { ...book, orders: [] },
+        { ...book, plannedStops: undefined },
+        { ...book, plannedStops: undefined, orders: [] },
+      ]) {
+        const refused = enforceOpeningRisk(held, beyond, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
+      const knownBeyond = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      for (const orders of [[knownBeyond], [entry, knownBeyond]]) {
+        const refused = enforceOpeningRisk({ ...book, orders }, candidate, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
+      expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
+    });
+
+    it('keeps valid cancellation advice without a plan for both fitting and capped openings', () => {
+      const unplanned = { ...book, plannedStops: undefined };
+      for (const opening of [
+        { ...candidate, attachedStop: at(90) },
+        { ...candidate, legs: [{ price: 100, nativeSize: 100, marketFilled: true }], attachedStop: at(60) },
+      ]) {
+        const refused = enforceOpeningRisk(unplanned, opening, 'cap');
+        expect(refused).toMatchObject({
+          send: false,
+          decision: { reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'unread' }] },
+        });
+        expect(enforceOpeningRisk({ ...unplanned, orders: [] }, opening, 'cap')).toMatchObject({ send: true });
+      }
+    });
+
+    it('does not tell the trader to cancel a market send or an entry already cancelling', () => {
+      const inFlight = {
+        ...book,
+        orders: [],
+        extraEntries: [{ id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true }],
+      };
+      for (const held of [
+        inFlight,
+        { ...inFlight, orders: [entry] },
+        { ...inFlight, orders: [entry], extraEntries: [{ ...inFlight.extraEntries[0], id: entry.id }] },
+        { ...book, orders: [{ ...entry, type: OrderType.Market, status: OrderStatus.Creating }] },
+        { ...book, orders: [{ ...entry, status: OrderStatus.Canceling }] },
+      ]) {
+        const refused = enforceOpeningRisk(held, candidate, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
+    });
+
+    it('keeps exact cancellation and readable-stop advice for repairs that admit the opening', () => {
+      const named = `${candidate.side} 1 at ${at(95)}`;
+      const why = 'so an entry may fill after the trade has closed, with no stop to close it.';
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(book, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Cancel it.`,
+        });
+        const replacement = {
+          ...book,
+          entryStopReplacementOf: () => ({ scope: 'order' as const, replacesPrevious: true }),
+        };
+        expect(enforceOpeningRisk(replacement, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Add a stop loss at ${at(94.9)}, or cancel it.`,
+        });
+        expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, mode)).toMatchObject({ send: true });
+        expect(
+          enforceOpeningRisk({ ...book, orders: [{ ...entry, stopLoss: at(94.9) }] }, candidate, mode),
+        ).toMatchObject({ send: true });
+      }
+    });
+
+    it('keeps cancellation advice when removing the entry makes the request a pure close', () => {
+      const held = { ...book, positions: [openPosition(long ? PositionSide.Short : PositionSide.Long, 1, 100)] };
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent: orders already working close the position first, so this order would open. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it. A reduce-only close goes through.`,
+        });
+        expect(enforceOpeningRisk({ ...held, orders: [] }, candidate, mode)).toMatchObject({
+          send: true,
+          nativeSize: 1,
+          decision: { kind: 'allow', why: 'reducing' },
+        });
+      }
+    });
+
+    it('names blockers without promising cancellation when the candidate still refuses', () => {
+      const opening = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
+      const message = `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`;
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(book, opening, mode)).toMatchObject({ send: false, message });
+        expect(enforceOpeningRisk({ ...book, orders: [] }, opening, mode)).toMatchObject({ send: false });
+      }
+    });
+
+    it('names every unread blocker beside a separate known-stop cause', () => {
+      const second = limitEntry(side, at(94), 0.5, { id: 'second' });
+      const known = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      expect(enforceOpeningRisk({ ...book, orders: [entry, second, known] }, candidate, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 0.5 at ${at(94)}.`,
+      });
+      expect(enforceOpeningRisk({ ...book, orders: [known] }, candidate, 'cap')).toMatchObject({ send: false });
+    });
+
+    it('names market sends and cancelling entries without offering to cancel them', () => {
+      const inFlight = { id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true };
+      expect(enforceOpeningRisk({ ...book, extraEntries: [inFlight] }, candidate, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 1 at 100.`,
+      });
+      for (const order of [
+        { ...entry, status: OrderStatus.Canceling },
+        { ...entry, type: OrderType.Market, status: OrderStatus.Creating },
+      ]) {
+        expect(enforceOpeningRisk({ ...book, orders: [order] }, candidate, 'cap')).toMatchObject({
+          send: false,
+          message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+        });
+      }
+    });
+
+    it('retains uncancellable shared-ID market layers in cancellation probes', () => {
+      const resting = { id: 'shared', side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      const market = { id: 'shared', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true };
+      for (const mode of ['cap', 'refuse'] as const) {
+        for (const inFlight of [market, { ...market, id: 'other' }]) {
+          const held = { ...book, orders: [], extraEntries: [resting, inFlight] };
+          expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+            send: false,
+            message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 1 at 100.`,
+          });
+          expect(enforceOpeningRisk({ ...held, extraEntries: [inFlight] }, candidate, mode)).toMatchObject({
+            send: false,
+          });
+        }
+        const protectedMarket = { ...market, stop: at(80) };
+        expect(
+          enforceOpeningRisk({ ...book, orders: [], extraEntries: [resting, protectedMarket] }, candidate, mode),
+        ).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+        });
+        expect(
+          enforceOpeningRisk({ ...book, orders: [], extraEntries: [protectedMarket] }, candidate, mode),
+        ).toMatchObject({ send: true });
+      }
+    });
+
+    it('retains shared-ID heard fills when checking a strict-mode cancellation remedy', () => {
+      const resting = { id: 'shared', side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      const heard = {
+        id: 'shared',
+        side: candidate.side,
+        price: 100,
+        nativeSize: 1,
+        marketFilled: true,
+        filled: true as const,
+        stop: at(80),
+      };
+      const held = {
+        ...book,
+        policy: { kind: 'enforced' as const, bufferBps: 0, maxLoss: { kind: 'amount' as const, value: 25 } },
+        orders: [],
+        extraEntries: [resting, heard],
+      };
+      expect(enforceOpeningRisk(held, candidate, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+      });
+      expect(enforceOpeningRisk({ ...held, extraEntries: [heard] }, candidate, 'refuse')).toMatchObject({
+        send: false,
+        decision: { kind: 'cap' },
+      });
+      expect(enforceOpeningRisk(held, candidate, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+      });
+      expect(enforceOpeningRisk({ ...held, extraEntries: [heard] }, candidate, 'cap')).toMatchObject({ send: true });
+    });
+
+    it('does not promise cancellation when the requested size still refuses in refuse mode', () => {
+      const held = { ...book, plannedStops: undefined };
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 100, marketFilled: true }],
+        attachedStop: at(60),
+      };
+      expect(enforceOpeningRisk(held, opening, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+      });
+      expect(enforceOpeningRisk({ ...held, orders: [] }, opening, 'refuse')).toMatchObject({
+        send: false,
+        decision: { kind: 'cap' },
+      });
+      expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+      });
+    });
+
+    it('checks null-stop unread blockers against the requested gate mode', () => {
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 100, marketFilled: true }],
+        attachedStop: at(60),
+      };
+      const reserved = {
+        id: entry.id,
+        side: candidate.side,
+        price: at(95),
+        nativeSize: 1,
+        marketFilled: false,
+        stop: null,
+        bracketUnread: true as const,
+      };
+      for (const held of [
+        { ...book, bracketStopOf: () => null, bracketUnreadOf: () => true },
+        { ...book, orders: [], extraEntries: [reserved] },
+      ]) {
+        expect(enforceOpeningRisk(held, opening, 'refuse')).toMatchObject({
+          send: false,
+          decision: { kind: 'refuse', reason: 'beyondLastStop' },
+          message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)}.`,
+        });
+        expect(enforceOpeningRisk({ ...held, orders: [], extraEntries: [] }, opening, 'refuse')).toMatchObject({
+          send: false,
+          decision: { kind: 'cap' },
+        });
+        expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+        });
+      }
+    });
+
+    it('does not erase possible unheard fills when offering cancellation', () => {
+      const worstFill = { price: 100, marketFilled: true };
+      const resting = { id: entry.id, side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      for (const held of [
+        { ...book, worstFillOf: () => worstFill },
+        { ...book, orders: [], extraEntries: [{ ...resting, worstFill }] },
+        { ...book, orders: [], extraEntries: [resting, { ...resting, price: at(94), worstFill }] },
+      ]) {
+        for (const mode of ['cap', 'refuse'] as const) {
+          const labels =
+            held.extraEntries?.length === 2
+              ? `${candidate.side} 1 at ${at(95)} and ${candidate.side} 1 at ${at(94)}`
+              : `${candidate.side} 1 at ${at(95)}`;
+          expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+            send: false,
+            message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${labels}.`,
+          });
+        }
+      }
+    });
+
+    it('keeps valid cancellation beside readable possible-fill protection', () => {
+      const resting = { id: 'shared', side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      const protectedFill = {
+        ...resting,
+        price: at(94),
+        stop: at(80),
+        worstFill: { price: at(94), marketFilled: true },
+      };
+      const held = { ...book, orders: [], extraEntries: [resting, protectedFill] };
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
+        });
+        expect(enforceOpeningRisk({ ...held, extraEntries: [protectedFill] }, candidate, mode)).toMatchObject({
+          send: true,
+        });
+      }
+    });
+
+    it('admits an unread entry covered by a surviving venue stop', () => {
+      const covered = { ...book, orders: [entry, stopOrder(side, at(80))] };
+      expect(enforceOpeningRisk(covered, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+    });
+
+    it('keeps a zero remainder and a reduce-only close out of opening risk', () => {
+      const empty = { ...book, orders: [{ ...entry, amount: 0, remaining: 0 }] };
+      expect(enforceOpeningRisk(empty, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+      expect(enforceOpeningRisk(book, { ...candidate, reduceOnly: true }, 'cap')).toMatchObject({ send: true });
+    });
+  });
+}
