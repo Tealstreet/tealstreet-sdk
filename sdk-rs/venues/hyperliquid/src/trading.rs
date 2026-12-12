@@ -207,6 +207,12 @@ fn intent_expired() -> VenueError {
         .kind(ErrorKind::Timeout)
 }
 impl Job {
+    fn amend_error(&self, mut error: VenueError) -> VenueError {
+        if error.amend_target.is_none() {
+            error.amend_target = self.amend_target;
+        }
+        error
+    }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
             || self.steps.iter().any(|step| match step {
@@ -2157,9 +2163,6 @@ impl Hyperliquid {
             };
             if let Err(mut error) = result {
                 error = error.partial_ids(&job.ids);
-                if error.amend_target.is_none() {
-                    error.amend_target = job.amend_target;
-                }
                 let unknown = error.outcome != Some(Outcome::Rejected)
                     || error.kind == Some(ErrorKind::RateLimited);
                 if job.effective

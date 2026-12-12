@@ -72,15 +72,15 @@ fn page_engine() -> (Engine<Hyperliquid>, Vec<String>) {
 }
 
 fn page_engine_for(application_id: Option<String>) -> (Engine<Hyperliquid>, Vec<String>) {
-    let mut e = private_engine(
-        Options {
-            key: Some(ACCOUNT.into()),
-            application_id,
-            ..Options::default()
-        },
-        TEST_SECRET.into(),
-        false,
-    );
+    page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id,
+        ..Options::default()
+    })
+}
+
+fn page_engine_options(options: Options) -> (Engine<Hyperliquid>, Vec<String>) {
+    let mut e = private_engine(options, TEST_SECRET.into(), false);
     e.set_frame_fed().unwrap();
     e.start(1000.0);
     let mut reads = Vec::new();
@@ -1335,4 +1335,71 @@ fn only_read(actions: &[Action], expected: &str) -> HttpRequest {
     assert_eq!(reads.len(), 1, "{actions:?}");
     assert_eq!(kind(&reads[0]), expected, "{actions:?}");
     reads.into_iter().next().unwrap()
+}
+
+#[test]
+fn public_only_enqueue_refusals_keep_amend_targets_and_leave_placements_untagged() {
+    let (mut source, socket) = ready("disabled");
+    message(
+        &mut source,
+        socket,
+        1500.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
+    );
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut page, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        public_data_only: true,
+        ..Options::default()
+    });
+    page.apply_frame(1500., &frame, true).unwrap();
+    for command in
+        [
+            Command::AmendOrder {
+                command: 90,
+                id: "9".into(),
+                price: Some(85.),
+                amount: None,
+            },
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![serde_json::from_str(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":85,"amount":1}"#,
+            ).unwrap()],
+            },
+        ]
+    {
+        let id = command.completion_id().unwrap();
+        page.handle(2000., Event::Command(command));
+        let actions = prepared_now(&mut page);
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command, error }) if *command == id => {
+                    Some(error)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{actions:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::AuthInvalid));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert_eq!(error.message, "Hyperliquid signing key is missing");
+        let target = serde_json::to_value(error).unwrap()["amendTarget"].clone();
+        assert_eq!(
+            target,
+            if id == 90 {
+                serde_json::json!({"orderType": "limit", "reduceOnly": false, "market": "perp"})
+            } else {
+                Value::Null
+            }
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_) | Action::ManagedHttp(_)))
+        );
+    }
 }
