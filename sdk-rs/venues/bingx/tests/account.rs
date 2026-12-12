@@ -2097,6 +2097,61 @@ fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps
 }
 
 #[test]
+fn a_final_timestamp_refusal_names_the_clock_its_resend_was_signed_on() {
+    let failed = |h: &Harness| {
+        h.events
+            .iter()
+            .filter(|e| e.message.contains("private request failed"))
+            .map(|e| (e.level, e.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    let orders = h.take(ORDERS);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let mode = h.take(MODE);
+    // BingX's clock answers before the resend is refused: the resend was still
+    // signed on the old offset, so the report names that one.
+    answer_server_time(&mut h);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert_eq!(reported.len(), 1, "{:?}", h.logs);
+    assert!(
+        reported[0].1.ends_with(
+            " (resent at signing clock offset +0 ms, before BingX's clock read answered)"
+        ),
+        "{}",
+        reported[0].1
+    );
+
+    // A resend signed on the measured offset and still refused arrived late.
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let orders = h.take(ORDERS);
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert!(
+        reported[1]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
+        "{}",
+        reported[1].1
+    );
+
+    // Other refusals keep their message unchanged.
+    let balance = h.take(BALANCE);
+    h.reply(
+        balance.id,
+        200,
+        r#"{"code":100004,"msg":"denied","data":[]}"#,
+    );
+    assert_eq!(
+        failed(&h).last().unwrap().1,
+        "BingX private request failed: denied (100004) (balance read)"
+    );
+    answer_server_time(&mut h);
+}
+
+#[test]
 fn a_100421_without_timestamp_text_is_not_a_clock_refusal() {
     let mut h = Harness::new();
     let mode = h.take(MODE);
