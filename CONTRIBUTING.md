@@ -55,6 +55,44 @@ git pull --ff-only origin master
 git branch -d feat/my-change
 ```
 
+## Testing budgets
+
+Root `yarn test` runs every workspace's `test-ci` and `test-unit` through a
+shared Vitest duration reporter. Any individual default-run test over **120 s**
+fails the run, including synchronous tests that cannot be interrupted by a
+Vitest timeout. CI uploads each test's name and duration in the `test-durations`
+artifact (`.cache/test-durations/` locally). This is a completed-test duration
+gate, so it does not interrupt an infinite loop.
+
+Property tests should default to at most about **60 s per test on CI**, leaving
+headroom for runner load. Measure against a recent master **SDK checks** job,
+keep every assertion, and move full sweeps behind a descriptive `*_RUNS` env var.
+Beside a lowered default, document the old run count, measured CI time and reason.
+Use `nice` and `--maxWorkers=2` for scoped local measurements.
+
+A longer full sweep must opt out per test, with an explicit reason and its
+specific env var; setting an unrelated env var never exempts a test:
+
+```ts
+it('checks generated books', ({ task }) => {
+  task.meta.testBudget = {
+    runsEnv: 'BOOK_CHECK_RUNS',
+    reason: 'Exhaustive book enumeration for an explicit full sweep.',
+  };
+  const runs = Number(process.env.BOOK_CHECK_RUNS ?? 100);
+  // Generate books and keep all correctness and coverage assertions.
+});
+```
+
+Only a positive integer value of that test's env var activates the exception.
+The reporter prints `FULL SWEEP`, its reason and duration, and records the
+exception in the artifact. Turbo forwards `*_RUNS` and `*_SEED`; test tasks
+always execute so the duration gate measures the current runner. For example:
+
+```bash
+R6_FLOOR_RUNS=1000 yarn test --filter=@tealstreet/script-api-core
+```
+
 ## Licensing
 
 This repository is MIT-licensed (see `LICENSE`). By opening a pull request you

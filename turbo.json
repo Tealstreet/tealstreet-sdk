@@ -1,6 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "agentGuidance": false,
+  "globalDependencies": [".github/scripts/test-duration-reporter.mjs", ".github/scripts/test-ci.mjs"],
   "tasks": {
     "build": {
       "outputs": ["dist/**"],
@@ -10,7 +11,7 @@
       "dependsOn": ["^build"]
     },
     "lint": {},
-    "test-ci": {},
-    "test-unit": {}
+    "test-ci": { "cache": false, "env": ["*_RUNS", "*_SEED"] },
+    "test-unit": { "cache": false, "env": ["*_RUNS", "*_SEED"] }
   }
 }
