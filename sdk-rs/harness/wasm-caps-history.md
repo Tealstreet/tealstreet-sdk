@@ -4998,3 +4998,23 @@ Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |
+
+## 2026-12-12 — #4173 raises the combined cap at 732f74d2
+
+After the current master merge and TEAL-425 review fixes, Rust SDK run 48969977820
+at source `732f74d218b2ec72445eb17e7efccf5c4d061191` measures combined above the
+19,737,600-byte cap. Jobs 150618946327 and 150618946351 independently build equal
+optimized web/Node modules: 19,743,061 bytes, SHA-256
+`0598dc54c6858bc59c737e689c30a89386f751db675ad4d182c37bff9b113e40`.
+Both jobs execute all 53 combined consumer tests successfully before the size failure;
+every family size job passes. Subsequent commits change tests only.
+
+Cause: TEAL-425 option-catalogue append/expiry and refresh recovery on top of the
+current master composition. The cap is computed through `planWasmCaps` using the
+two CI log measurements: ceil((measured + 10 KiB) / 1 KiB) KiB. The failed budget
+steps precede combined artifact upload, so no combined package is available to
+the artifact-directory updater for this run. No build profiles or family caps change.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19743061 | 19737600 | 19753984 | 10923 |
