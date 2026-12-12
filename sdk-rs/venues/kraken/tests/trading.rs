@@ -2247,14 +2247,14 @@ fn dispatched_write_ambiguity_matrix() {
                 "{case}"
             );
             let text = error.legacy_text().to_lowercase();
-            assert!(
-                text.contains("confirm")
-                    && text
-                        .to_ascii_lowercase()
-                        .replace("check your open orders", "check open orders")
-                        .contains("check open orders"),
-                "{case}"
-            );
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if operation == "setting" {
+                text.contains("check the setting before trying again")
+            } else {
+                text.replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
+            assert!(text.contains("confirm") && guidance, "{case}");
             assert!(
                 !text.contains("refused") && !text.contains("no stop"),
                 "{case}"

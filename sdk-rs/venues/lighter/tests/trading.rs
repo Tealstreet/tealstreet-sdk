@@ -1676,7 +1676,13 @@ fn a_maker_only_key_refusal_says_what_the_key_allows() {
             .expect("maker-only failure");
         let diagnostic = "This Lighter API key is maker-only, which allows only post-only orders and cancels; change leverage or place market and stop orders from a key that is not maker-only: maker-only api key can only send 0ms delay transactions";
         if error.outcome == Some(Outcome::Unknown) {
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            // A leverage change is a setting, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            assert!(
+                error.message.contains(
+                    "We couldn’t confirm this change. Check the setting before trying again."
+                ),
+                "{body}"
+            );
             assert_eq!(
                 error.venue_message.as_deref(),
                 Some("maker-only api key can only send 0ms delay transactions")
