@@ -7,22 +7,6 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-11 — #4221 raises the bitget cap at 74615b25
-
-An unconfirmed setting change names the setting rather than open orders (TEALSTREET-NEXT-ESS).
-At #4221 head `74615b25`, Rust SDK run 48831075234 measures the bitget family over its cap in the
-bitgetusdc and bitget replay measurements; every other family passes, and the combined module
-fits #4222's cap. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit
-that adds this entry.
-
-Growth against master `439d4f19` (bitget and bitgetusdc both 3123815 B, jobs 150095524560 and
-150095524774 in run 48816796140): bitget +1439 B. Cause: the engine's `setting_commands` record
-and the setting-guidance rewrite, which every venue family links.
-
-| module | measured B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| bitget | 3125254 (bitgetusdc, job 150146939111) | 3125248 | 3136512 |
-
 ## 2026-12-11 — master `439d4f19` over the combined cap
 
 Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
