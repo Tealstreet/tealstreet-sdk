@@ -11,6 +11,8 @@
     "waiting": "Waiting for install prompt..."
   },
   "trade": {
+    "spot-account-bybit": "Select a Bybit Spot account to see spot markets. To add one, choose Spot mode under Bybit.",
+    "spot-account-required": "Select or add a spot-capable account to see spot markets.",
     "settingsTrading": "Trading",
     "positionLocks": "Position locks",
     "positionLocksDescription": "Locked positions are skipped by Close all, close hotkeys, the command bar and Agent closes. Custom hotkey scripts ignore locks. Take-profit, stop-loss and liquidation still apply.",
