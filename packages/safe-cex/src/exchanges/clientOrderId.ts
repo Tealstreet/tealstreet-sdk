@@ -24,6 +24,23 @@ export const defaultMintCandidates = (): string[] => [
   String(100_000_000 + Math.floor(Math.random() * 900_000_000)),
 ];
 
+/** Independently minted bracket children keep the caller's ASCII namespace and a fresh random suffix. */
+export const inheritClientOrderIdPrefix = (parent: string | undefined, minted: string): string => {
+  const ascii = (value: string) => [...value].every((char) => char.charCodeAt(0) <= 0x7f);
+  if (!parent || !ascii(parent) || !ascii(minted)) return minted;
+  const keep = Math.min(parent.startsWith('0x') ? 10 : 8, parent.length, Math.max(0, minted.length - 1));
+  return parent.slice(0, keep) + minted.slice(keep);
+};
+
+/** Bitrue carries IDs on ordinary orders, protective stops, and bracket parents. */
+export const isBitrueClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  opts.type === OrderType.Limit || opts.type === OrderType.Market
+    ? opts.triggerPrice === undefined
+    : (opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+      (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+      opts.stopLoss === undefined &&
+      opts.takeProfit === undefined;
+
 export const isRegularClientOrderShape = (opts: PlaceOrderOpts): boolean =>
   (opts.type === OrderType.Limit || opts.type === OrderType.Market) &&
   opts.triggerPrice === undefined &&

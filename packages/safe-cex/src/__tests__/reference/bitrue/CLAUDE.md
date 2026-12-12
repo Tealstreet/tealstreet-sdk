@@ -601,7 +601,7 @@ Fresh deterministic Bitrue regressions live under `src/__tests__/audit-regressio
 
 Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor verbatim on one native order, or reject before any write).
 
-- Sends `clientOrderId` on the regular payload, rule 1-31 characters (Bitrue: shorter than 32).
+- Sends `clientOrderId` verbatim on one unsplit ordinary or protective payload, including bracket parents, rule 1-31 characters (Bitrue: shorter than 32). Bracket children keep up to eight ASCII prefix characters and independently mint their suffixes.
 - Lookup follows `BaseExchange.findOrderByClientOrderId`: match the exact symbol
   and client ID in the store first, then read that symbol's `/fapi/v2/openOrders`.
   It retains the shared helper's native-order/parent-ID aliases and rejects

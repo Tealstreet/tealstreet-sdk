@@ -113,3 +113,30 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
   matcher needs a per-venue accessor rather than one field.
 - **Crypto.com and Backpack drop it entirely**, so their orders can only be
   matched by shape (symbol, side, size, price, time).
+
+## Protective orders and child namespace continuity
+
+Hyperliquid and Bitrue honor a caller ID on the entry/native protective order. When an entry supplies an ID,
+its independently minted SL/TP children retain its namespace: Hyperliquid preserves `0x` plus the first eight
+hex digits (96 random bits remain); Bitrue preserves at most eight ASCII characters and its fresh
+suffix characters. Child IDs keep their minted length, stay distinct from their parent/siblings, and are included
+in execution receipts before the write. Without a caller ID, generation is unchanged. No product-specific tag is
+interpreted by the SDK. Native and retained TS payload tests exercise both paths.
+
+| Venue / shape | Caller ID support in this change | Native constraint / evidence |
+| --- | --- | --- |
+| Hyperliquid / spot, sized and position TP/SL | Supported; existing behavior | `0x` + 32 lowercase hex digits; [exchange endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint) |
+| Hyperliquid bracket children | Parent namespace preserved on distinct child IDs | Same format and length as the entry |
+| Bitrue sized protective/close stop | Supported on one unsplit native order | Fewer than 32 characters; [futures order API](https://www.bitrue.com/api_docs_includes_file/futures/index.html) |
+| Bitrue bracket children | Parent namespace preserved on distinct child IDs | Native `triggerOrderCreateParams[].clientOrderId`; same fewer-than-32-character limit |
+| Bybit / inverse / demo / HyroTrader positional TP/SL | No caller ID field at this endpoint | [Set Trading Stop](https://bybit-exchange.github.io/docs/v5/position/trading-stop) creates system-owned child orders; no `orderLinkId` parameter |
+| Bybit entry-attached SL/TP | No independently selectable child ID | [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order) provides the entry's `orderLinkId`, not a child ID |
+| OKX / EU / demo protective algos | Native fields exist; existing SDK regular-order-only guard retained | Native `algoClOrdId` / `attachAlgoClOrdId`, up to 32 alphanumerics; [OKX API](https://app.okx.com/docs-v5/en/) |
+| Bitget / inverse / USDC protective plans | Native fields exist; existing SDK regular-order-only guard retained | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) |
+| BloFin protective TP/SL | Native field exists; existing SDK regular-order-only guard retained | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL |
+| Other venues | Unchanged | Existing table above and each adapter's shape guard remain authoritative; no new protective-ID support is claimed |
+
+Numeric and broker-attributed ID formats are not rewritten by this change. Callers must still use
+`mintClientOrderId` to discover supported shapes, and must not infer protective support from ordinary-order
+support. Bitrue amendments still cancel then replace: callers requiring continuous protection must place a new
+stop before cancelling the original and retain the original when the new placement is refused.

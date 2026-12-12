@@ -76,6 +76,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
         type,
         side,
         amount: 0.01,
+        clientOrderId: 'namespace123456789012345',
         price: type === OrderType.Limit ? 60_000 : undefined,
         stopLoss: side === OrderSide.Buy ? 59_000 : 61_000,
         takeProfit: side === OrderSide.Buy ? 61_000 : 59_000,
@@ -94,6 +95,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
         type: type === OrderType.Limit ? 'LIMIT' : 'MARKET',
       }),
     );
+    expect(parent.clientOrderId).toBe('namespace123456789012345');
     expect(parent).not.toHaveProperty('conditionOrder');
     if (type === OrderType.Limit) {
       expect(parent.volume).toBe('0.01');
@@ -123,7 +125,9 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
       ]),
     );
     for (const child of children) {
-      expect(child.clientOrderId).toEqual(expect.any(String));
+      expect(child.clientOrderId).toMatch(/^namespac/);
+      expect(String(child.clientOrderId).length).toBeLessThan(32);
+      expect(child.clientOrderId).not.toBe(parent.clientOrderId);
       expect(child).not.toHaveProperty('side');
       expect(child).not.toHaveProperty('open');
       expect(child).not.toHaveProperty('volume');
@@ -152,5 +156,29 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
 
     expect(post).toHaveBeenCalledTimes(1);
     expect(refetchOrders).not.toHaveBeenCalled();
+  });
+});
+
+describe('Bitrue protective caller IDs', () => {
+  it('honors the caller ID on a standalone close stop with a redundant trigger', async () => {
+    const exchange = createExchange();
+    const post = vi.fn().mockResolvedValue({ data: { code: '0', data: { orderId: 'stop-id' } } });
+    vi.spyOn(exchange, 'fetchAndSetOrders').mockResolvedValue([]);
+    exchange.unlimitedXHR = { post } as any;
+    await exchange.placeOrder({
+      symbol: MARKET.symbol,
+      type: OrderType.StopLoss,
+      side: OrderSide.Sell,
+      amount: 0.01,
+      price: 59000,
+      triggerPrice: 59000,
+      reduceOnly: true,
+      clientOrderId: 'protective123456789012345',
+    });
+    expect(post.mock.calls[0][1]).toMatchObject({
+      clientOrderId: 'protective123456789012345',
+      conditionOrder: true,
+      open: 'CLOSE',
+    });
   });
 });

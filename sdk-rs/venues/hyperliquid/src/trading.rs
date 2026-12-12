@@ -1097,7 +1097,10 @@ impl Hyperliquid {
                                 tpsl: kind,
                             },
                         },
-                        c: mint_cloid(cx)?,
+                        c: safe_cex_engine::client_order_id::inherit_prefix(
+                            opts.client_order_id.as_deref(),
+                            mint_cloid(cx)?,
+                        ),
                     });
                 }
             }

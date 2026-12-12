@@ -97,6 +97,9 @@ const HONORING: Array<[string, ExchangeCtor]> = [
   ['woo', WOOXExchange],
 ];
 
+// TEAL-547: Bitrue protective and bracket shapes are covered by positive native/TS payload tests now.
+const REGULAR_ONLY = HONORING.filter(([name]) => name !== 'bitrue');
+
 // Honor a caller ID on EVERY shape, not only plain Limit/Market: a stop is one
 // native order, and on a bracket the ID goes on the entry while each TP/SL leg
 // gets its own minted ID. So the shape-refusal cases above do not apply.
@@ -220,7 +223,7 @@ describe('clientOrderId fails closed before any write', () => {
     vi.spyOn(HyrotraderExchange.prototype, 'getBybitRestBaseUrl').mockReturnValue('https://simulator.test');
   });
 
-  it.each(HONORING)('%s rejects a caller ID on a TP/SL bracket shape before any transport', async (name, Ctor) => {
+  it.each(REGULAR_ONLY)('%s rejects a caller ID on a TP/SL bracket shape before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);
 
     await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000 }))).rejects.toThrow(
@@ -230,7 +233,7 @@ describe('clientOrderId fails closed before any write', () => {
     expect(transportCalls).not.toHaveBeenCalled();
   });
 
-  it.each(HONORING)('%s rejects a caller ID on a standalone stop before any transport', async (name, Ctor) => {
+  it.each(REGULAR_ONLY)('%s rejects a caller ID on a standalone stop before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);
 
     await expect(
@@ -266,7 +269,7 @@ describe('clientOrderId fails closed before any write', () => {
       exchange.placeOrders([
         order(),
         order({ clientOrderId: '12345' }),
-        order({ type: OrderType.TakeProfit, side: OrderSide.Sell, clientOrderId: '67890' }),
+        order({ type: OrderType.TrailingStopLoss, side: OrderSide.Sell, clientOrderId: '67890' }),
       ]),
     ).rejects.toThrow(/clientOrderId cannot be honored/);
     expect(transportCalls).not.toHaveBeenCalled();
@@ -450,7 +453,7 @@ describe('mintClientOrderId', () => {
     expect(emitted).toEqual([]);
   });
 
-  it.each(HONORING)('%s mints nothing for a shape or size it would refuse', (name, Ctor) => {
+  it.each(REGULAR_ONLY)('%s mints nothing for a shape or size it would refuse', (name, Ctor) => {
     const { exchange, emitted } = setup(name, Ctor);
     expect(exchange.mintClientOrderId(order({ stopLoss: 49_000 }))).toBeUndefined();
     expect(exchange.mintClientOrderId(order({ type: OrderType.StopLoss, triggerPrice: 49_000 }))).toBeUndefined();

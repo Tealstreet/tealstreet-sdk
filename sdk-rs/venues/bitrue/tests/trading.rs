@@ -59,7 +59,8 @@ fn invalid_final_batch_member_prevents_every_write() {
         r#"{"symbol":"E-BTC-USDT","type":"conditional","side":"buy","amount":0.003,"triggerPrice":2000}"#,
         r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"timeInForce":"ImmediateOrCancel"}"#,
         r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.02,"price":2000,"clientOrderId":"cannotSplit"}"#,
-        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"cannotAttach","stopLoss":1800}"#,
+        // TEAL-547 permits caller IDs on attached protection; unsupported trailing shapes still refuse.
+        r#"{"symbol":"E-BTC-USDT","type":"trailing_stop_market","side":"sell","amount":0.003,"price":1800,"clientOrderId":"cannotTrail"}"#,
     ] {
         let mut h = Harness::new();
         h.place(&format!(r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}},{tail}]"#));
@@ -1503,4 +1504,47 @@ fn order_read(h: &mut Harness) -> HttpRequest {
         h.handle(at, Event::TimerFired { timer });
         h.collect();
     }
+}
+
+#[test]
+fn caller_namespace_survives_attached_children_and_protective_placement() {
+    let mut h = Harness::new();
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"namespace-123456789012345","stopLoss":1800,"takeProfit":2200}]"#);
+    let request = h.take(Method::Post, "/fapi/v2/order");
+    let row = body(&request);
+    assert_eq!(row["clientOrderId"], "namespace-123456789012345");
+    let children = row["triggerOrderCreateParams"].as_array().unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert(row["clientOrderId"].as_str().unwrap());
+    for child in children {
+        let id = child["clientOrderId"].as_str().unwrap();
+        assert!(id.starts_with("namespac"));
+        assert!(id.len() < 32);
+        assert!(ids.insert(id));
+    }
+    h.reply(request, r#"{"code":"0","data":{"orderId":123}}"#);
+    // A fresh loaded position is the working control; an unresolved entry cannot authorize a stop.
+    let mut h = Harness::new();
+    h.e.store_mut().set_positions(vec![Position {
+        id: "E-BTC-USDT".into(),
+        symbol: "E-BTC-USDT".into(),
+        side: PositionSide::Long,
+        entry_price: 2000.0,
+        notional: 20.0,
+        leverage: 20.0,
+        margin_type: Some(MarginType::Cross),
+        position_mode: Some(PositionMode::Oneway),
+        unrealized_pnl: 0.0,
+        realized_pnl: None,
+        contracts: 0.01,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    }]);
+
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"protective-123456789012345"}]"#);
+    let row = body(&h.take(Method::Post, "/fapi/v2/order"));
+    assert_eq!(row["clientOrderId"], "protective-123456789012345");
+    assert_eq!(row["conditionOrder"], true);
+    assert_eq!(row["open"], "CLOSE");
 }
