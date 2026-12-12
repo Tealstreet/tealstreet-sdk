@@ -10,6 +10,35 @@ use serde::Deserialize;
 
 const SERVER_TIME_TIMEOUT_MS: u32 = 5_000;
 
+/// Whether a server-time read is in flight, and the offset the last one set.
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) reading: bool,
+    pub(crate) measured: Option<f64>,
+}
+
+impl State {
+    /// A final timestamp refusal names the signing clock it was stamped on: a
+    /// BingX-measured offset still in effect points at slow delivery, not drift.
+    pub(crate) fn annotate<P>(&self, cx: &Cx<'_, P>, body: &str, error: String) -> String {
+        if !crate::sign::timestamp::refused(body) {
+            return error;
+        }
+        let offset = cx.protocol_now() - cx.now;
+        let basis = match self.measured {
+            Some(measured) if (measured - offset).abs() < 1. => "measured against BingX".to_owned(),
+            Some(measured) => format!("BingX measured {measured:+.0} ms, since replaced"),
+            None => "not measured against BingX".to_owned(),
+        };
+        let reading = if self.reading {
+            "; BingX clock read in flight"
+        } else {
+            ""
+        };
+        format!("{error} (signing clock offset {offset:+.0} ms, {basis}{reading})")
+    }
+}
+
 /// The one in-flight server-time read.
 pub struct Probe {
     context: Context,
@@ -29,11 +58,11 @@ struct ServerTimeData {
 impl Bingx {
     /// Every timestamp refusal asks; one read runs at a time.
     pub(crate) fn resync_clock(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.clock_reading {
+        if self.account.clock.reading {
             return;
         }
         match read_server_time(cx) {
-            Ok(()) => self.clock_reading = true,
+            Ok(()) => self.account.clock.reading = true,
             Err(reason) => clock_settled(cx, Err(reason)),
         }
     }
@@ -46,7 +75,7 @@ impl Bingx {
     ) {
         let delivered = cx.validate_http_context(&probe.context).is_ok();
         let _ = cx.finish_http_context(&probe.context);
-        self.clock_reading = false;
+        self.account.clock.reading = false;
         let server = serde_json::from_str::<ServerTime>(response.body)
             .ok()
             .map(|time| time.data.server_time)
@@ -59,6 +88,7 @@ impl Bingx {
         // The server read its clock about halfway through the round trip.
         let half_trip = (cx.now - probe.sent_at).max(0.) / 2.;
         let result = if cx.observe_protocol_time(server + half_trip) {
+            self.account.clock.measured = Some(cx.protocol_now() - cx.now);
             Ok(())
         } else {
             Err(format!("unusable server time {server}"))
@@ -68,7 +98,7 @@ impl Bingx {
 
     pub(crate) fn clock_failed(&mut self, cx: &mut Cx<'_, Pending>, probe: Probe, error: &str) {
         let _ = cx.finish_http_context(&probe.context);
-        self.clock_reading = false;
+        self.account.clock.reading = false;
         clock_settled(cx, Err(error.to_owned()));
     }
 }

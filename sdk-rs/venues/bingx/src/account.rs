@@ -146,6 +146,8 @@ pub struct Account {
     source_orders_owed: bool,
     /// A streamed open order lacked attachment proof while a read older than it was in flight.
     attachment_proof_owed: bool,
+    /// This account's signing clock against BingX (`crate::clock`).
+    pub(crate) clock: crate::clock::State,
     positions_in_flight: Option<u64>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
@@ -1312,7 +1314,10 @@ impl Account {
         if let Some(error) = key_refusal(&response) {
             cx.startup_read_refused(&error);
         }
-        if let Some(error) = response_error(response, is_key).map(|error| request.named(error)) {
+        if let Some(error) = response_error(response, is_key)
+            .map(|error| request.named(error))
+            .map(|error| self.clock.annotate(cx, response.body, error))
+        {
             if matches!(request, Request::Keepalive { .. })
                 && (response.status == 404 || {
                     let m = error.to_ascii_lowercase();

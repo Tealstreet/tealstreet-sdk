@@ -2097,6 +2097,48 @@ fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps
 }
 
 #[test]
+fn a_final_timestamp_refusal_names_the_signing_clock_it_was_stamped_on() {
+    let failed = |h: &Harness| {
+        h.logs
+            .iter()
+            .filter(|l| l.contains("private request failed"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    let orders = h.take(ORDERS);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let mode = h.take(MODE);
+    // The resend left before BingX's clock answered.
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let first = failed(&h);
+    assert_eq!(first.len(), 1, "{:?}", h.logs);
+    assert!(
+        first[0].ends_with(
+            "(signing clock offset +0 ms, not measured against BingX; BingX clock read in flight)"
+        ),
+        "{}",
+        first[0]
+    );
+
+    // After the measurement, a refusal stamped on BingX's own clock says so: the
+    // offset held, so the request arrived late (each refusal asks for a new read).
+    answer_server_time(&mut h);
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let orders = h.take(ORDERS);
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let last = failed(&h).pop().unwrap();
+    assert!(
+        last.ends_with(
+            "(signing clock offset +3005 ms, measured against BingX; BingX clock read in flight)"
+        ),
+        "{last}"
+    );
+    answer_server_time(&mut h);
+}
+
+#[test]
 fn a_100421_without_timestamp_text_is_not_a_clock_refusal() {
     let mut h = Harness::new();
     let mode = h.take(MODE);

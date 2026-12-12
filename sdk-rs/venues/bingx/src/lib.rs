@@ -184,7 +184,6 @@ pub struct Bingx {
     live_priced: Vec<bool>,
     // Rows created only to hold live fields before the REST seed commits.
     staged_tickers: Vec<String>,
-    clock_reading: bool,
 }
 
 impl Bingx {
@@ -236,7 +235,6 @@ impl Bingx {
             tickers_committed: false,
             live_priced: Vec::new(),
             staged_tickers: Vec::new(),
-            clock_reading: false,
         }
     }
 
@@ -1367,6 +1365,7 @@ impl Venue for Bingx {
             pending => pending,
         };
         if let Err(error) = success(response) {
+            let error = self.account.clock.annotate(cx, response.body, error);
             let typed = if matches!(pending, Pending::Candles { .. }) {
                 candle_rate_limit(&response, cx.protocol_now())
             } else {
@@ -1581,17 +1580,14 @@ impl Venue for Bingx {
                 }
                 let typed = account::read_refusal(&response, cx.protocol_now());
                 self.note_ban(cx, &response);
-                self.request_failed(
-                    cx,
-                    pending,
-                    &success(response).err().unwrap_or_else(|| {
-                        format!(
-                            "response did not contain the expected list: {}",
-                            response.body
-                        )
-                    }),
-                    typed.as_ref(),
-                );
+                let error = success(response).err().unwrap_or_else(|| {
+                    format!(
+                        "response did not contain the expected list: {}",
+                        response.body
+                    )
+                });
+                let error = self.account.clock.annotate(cx, response.body, error);
+                self.request_failed(cx, pending, &error, typed.as_ref());
                 self.ban_wait_ms = None;
             }
         }
