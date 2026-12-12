@@ -350,6 +350,7 @@ export class RustPublicFeedClient {
   private disposed = false;
   private ready = false;
   private catalog = new Map<string, FeedMarket>();
+  private accountMarkets: FeedMarket[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastPong = 0;
@@ -404,7 +405,14 @@ export class RustPublicFeedClient {
         this.failed(new Error('Invalid shared public feed catalog'));
         return;
       }
-      this.catalog = new Map(message.markets.map((market) => [market.symbol, market]));
+      const catalog = new Map(message.markets.map((market) => [market.symbol, market]));
+      try {
+        this.validateCatalog(this.accountMarkets, catalog);
+      } catch (error) {
+        this.failed(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      this.catalog = catalog;
       this.ready = true;
       this.lastPong = Date.now();
       if (!this.heartbeat)
@@ -436,12 +444,17 @@ export class RustPublicFeedClient {
     else if (this.ready && message.op === 'publicFeedUpdate') void this.ingest(message).catch(this.failed);
   };
   validateMarkets(markets: Market[]): void {
+    const expected = markets.map(feedMarket);
+    this.validateCatalog(expected, this.catalog);
+    this.accountMarkets = expected;
+  }
+  private validateCatalog(markets: FeedMarket[], catalog: Map<string, FeedMarket>): void {
     for (const market of markets) {
-      const shared = this.catalog.get(market.symbol);
+      const shared = catalog.get(market.symbol);
       // exchange-server's source can trail the account's own catalog by a listing, and any
       // source can trail it by an option listing until its own refresh re-announces `ready`.
       if (!shared && (this.policy.inProcess || market.option)) continue;
-      if (JSON.stringify(shared) !== JSON.stringify(feedMarket(market))) {
+      if (JSON.stringify(shared) !== JSON.stringify(market)) {
         throw new Error(`Shared public feed catalog/product mismatch: ${market.symbol}`);
       }
     }

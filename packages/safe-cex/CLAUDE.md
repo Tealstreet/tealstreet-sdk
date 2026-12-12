@@ -792,6 +792,8 @@ must match before account readiness; account-local metadata may be a subset.
 Catalog changes require restarting provider/accounts, except option rows (TEAL-425):
 options list and expire daily, so a change that only adds or drops option rows
 re-announces `ready`, and an account may list an option before its source does.
+Every re-announcement revalidates the last account identities before accepting
+updates, including an option that was absent from the provider's earlier catalogue.
 Book/candle requests for a symbol the source has not listed wait for it. Every
 other row keeps its identity check. Heartbeats release dead
 ports; provider loss or incompatible data disposes the receiving account without

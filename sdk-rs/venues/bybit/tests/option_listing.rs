@@ -536,72 +536,91 @@ fn a_chain_view_waits_a_minute_after_a_failed_listing_before_trying_again() {
 }
 
 #[test]
-fn an_unreleased_option_listing_expires_and_retries_without_a_restart() {
+fn an_unreleased_listing_expires_and_retries_options_without_a_restart() {
     use safe_cex_engine::Action;
     use safe_cex_engine::request_context::HttpAction;
 
-    let mut h = ready(false);
-    h.advance(60_000.);
-    h.engine
-        .handle_command(
-            h.now,
+    for full in [false, true] {
+        let mut h = ready(false);
+        h.advance(60_000.);
+        let command = if full {
+            Command::Venue {
+                command: 1,
+                action: VenueAction::RefreshMarkets,
+            }
+        } else {
             Command::FetchOptionChain {
                 command: 1,
                 query: serde_json::from_str(r#"{"underlying":"BTC"}"#).unwrap(),
-            },
-            None,
-        )
-        .unwrap();
-    h.engine.prepare_dispatch(h.now);
-    let mut held = None;
-    for action in h.engine.drain_actions() {
-        match action {
-            Action::ManagedHttp(action) => {
-                if let HttpAction::Prepare {
-                    preparation,
-                    request,
-                    ..
-                } = *action
-                {
-                    assert!(request.url.contains("category=option"));
-                    held = Some(preparation);
-                }
             }
-            Action::SetTimer { timer, at_ms } => h.timers.push((timer, at_ms)),
-            Action::ClearTimer { timer } => h.timers.retain(|(id, _)| *id != timer),
-            _ => {}
+        };
+        h.engine.handle_command(h.now, command, None).unwrap();
+        h.engine.prepare_dispatch(h.now);
+        let mut held = Vec::new();
+        for action in h.engine.drain_actions() {
+            match action {
+                Action::ManagedHttp(action) => {
+                    if let HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } = *action
+                    {
+                        assert!(request.url.contains("instruments-info"));
+                        held.push(preparation);
+                    }
+                }
+                Action::SetTimer { timer, at_ms } => h.timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => h.timers.retain(|(id, _)| *id != timer),
+                _ => {}
+            }
+        }
+        assert_eq!(held.len(), if full { 3 } else { 1 });
+        let before = symbols(&h);
+        h.advance(30_001.);
+        assert!(
+            held.iter()
+                .all(|token| !h.engine.http_preparation_pending(*token))
+        );
+        assert_eq!(
+            symbols(&h),
+            before,
+            "a timed out walk cannot edit the catalogue"
+        );
+        assert_eq!(option_listings(&h), 0);
+        h.advance(60_000.);
+        assert_eq!(
+            option_listings(&h),
+            1,
+            "the retired walk no longer blocks discovery"
+        );
+        assert!(
+            h.requests
+                .iter()
+                .all(|request| request.url.contains("category=option"))
+        );
+        respond(
+            &mut h,
+            "instruments-info",
+            "option",
+            None,
+            &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
+        );
+        assert!(active(&h, NEW));
+        h.advance(60_000.);
+        assert_eq!(
+            option_listings(&h),
+            0,
+            "successful retry clears its deadline timer"
+        );
+        if full {
+            assert!(h.result(1).unwrap().is_err());
+            assert_eq!(
+                h.done.iter().filter(|(command, _)| *command == 1).count(),
+                1
+            );
         }
     }
-    let held = held.expect("option HTTP preparation deliberately left pending");
-    let before = symbols(&h);
-    h.advance(30_001.);
-    assert!(!h.engine.http_preparation_pending(held));
-    assert_eq!(
-        symbols(&h),
-        before,
-        "a timed out walk cannot edit the catalogue"
-    );
-    assert_eq!(option_listings(&h), 0);
-    h.advance(60_000.);
-    assert_eq!(
-        option_listings(&h),
-        1,
-        "the retired walk no longer blocks discovery"
-    );
-    respond(
-        &mut h,
-        "instruments-info",
-        "option",
-        None,
-        &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
-    );
-    assert!(active(&h, NEW));
-    h.advance(60_000.);
-    assert_eq!(
-        option_listings(&h),
-        0,
-        "successful retry clears its deadline timer"
-    );
 }
 
 #[test]
@@ -615,6 +634,14 @@ fn an_expired_option_book_does_not_resubscribe_after_refresh() {
         frame.contains("subscribe") && frame.contains(&format!("orderbook.25.{SOON}"))
     }));
     h.advance(SOON_EXPIRY + 120_000. - h.now);
+    h.flush_subscriptions();
+    assert!(
+        h.sent_on("public/option").iter().any(|frame| {
+            frame.starts_with(r#"{"op":"unsubscribe""#)
+                && frame.contains(&format!("orderbook.25.{SOON}"))
+        }),
+        "expiry stops the book before the listing answers"
+    );
     h.sent.clear();
     respond(
         &mut h,
@@ -625,13 +652,6 @@ fn an_expired_option_book_does_not_resubscribe_after_refresh() {
     );
     h.flush_subscriptions();
     assert!(!active(&h, SOON));
-    assert!(
-        h.sent_on("public/option").iter().any(|frame| {
-            frame.starts_with(r#"{"op":"unsubscribe""#)
-                && frame.contains(&format!("orderbook.25.{SOON}"))
-        }),
-        "the committed expiry unsubscribes an already open book"
-    );
     assert!(!h.sent_on("public/option").iter().any(|frame| {
         frame.starts_with(r#"{"op":"subscribe""#) && frame.contains(&format!("orderbook.25.{SOON}"))
     }));

@@ -1621,6 +1621,10 @@ impl BybitLinear {
 
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         self.drop_delivered_markets(cx);
+        self.publish_public_interests(cx);
+    }
+
+    fn publish_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };

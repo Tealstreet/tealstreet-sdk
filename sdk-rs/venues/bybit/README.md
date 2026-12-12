@@ -154,8 +154,9 @@ restart of the account or the shared public feed:
   its own market rows from its own instrument read, so it runs it as well.
 - A scheduled refresh that finds a `refreshMarkets` walk in flight retries a minute
   later; that walk re-arms the schedule when it commits.
-- An option walk that expires before HTTP preparation finishes releases its
-  background context and retries a minute later, just like a failed HTTP read.
+- A walk that expires before HTTP preparation finishes releases its context;
+  option discovery retries a minute later, including after a retired full refresh.
+  Expiry removes public interests before the listing completes, even if it fails.
 - Rows merge in place (`safe_cex_engine::option_listing`): a listed row keeps its
   slot, a new one appends, and a row the listing dropped, or whose expiry passed,
   stays inactive with its terms, so positions, orders and history keep resolving

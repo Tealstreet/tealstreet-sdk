@@ -5,7 +5,7 @@ import { MessageChannel } from 'node:worker_threads';
 
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { rustPublicFeedIdentity, RustPublicFeedProvider } from '../../exchanges/rust/publicFeed';
+import { RustPublicFeedClient, rustPublicFeedIdentity, RustPublicFeedProvider } from '../../exchanges/rust/publicFeed';
 import { nativeStoreFrame } from '../cutover/nativeFixture';
 
 // TEAL-425: option rows list and expire mid-session. The shared provider re-announces a
@@ -146,4 +146,27 @@ it('holds a book request for an option the source has not listed until its listi
   await settle();
   expect(listenOrderBookForFeed).toHaveBeenCalledOnce();
   expect(listenOrderBookForFeed.mock.calls[0]).toContain(fresh.symbol);
+});
+
+it.each([false, true])('revalidates a deferred option identity when its provider lists it (mismatch=%s)', async (mismatch) => {
+  const fresh = option('BTC-25DEC26-110000-C-USDT', 110000);
+  const { account, relist } = harness([perp]);
+  const ingest = vi.fn(async () => {});
+  const failed = vi.fn();
+  const client = new RustPublicFeedClient(account as unknown as MessagePort, hello.identity, ingest, failed);
+  cleanups.push(() => client.dispose());
+  await client.connect();
+  await settle();
+  client.validateMarkets([perp, fresh]);
+  ingest.mockClear();
+  relist([perp, { ...fresh, contractSize: mismatch ? 10 : 1 }]);
+  await settle();
+  if (mismatch) {
+    expect(failed).toHaveBeenCalledOnce();
+    expect(failed.mock.calls[0][0].message).toContain('catalog/product mismatch');
+    expect(ingest).not.toHaveBeenCalled();
+  } else {
+    expect(failed).not.toHaveBeenCalled();
+    expect(ingest).toHaveBeenCalled();
+  }
 });

@@ -243,7 +243,7 @@ impl BybitLinear {
             self.market_refresh.walk_timer = None;
             self.fail_refresh(
                 cx,
-                VenueError::new("Bybit option listing deadline elapsed").kind(ErrorKind::Network),
+                VenueError::new("Bybit market listing deadline elapsed").kind(ErrorKind::Network),
             );
             return true;
         }
@@ -254,6 +254,8 @@ impl BybitLinear {
         let now = cx.protocol_now();
         self.expire_options(cx, now);
         let selected = self.category;
+        self.select_category(Category::Option);
+        self.publish_public_interests(cx);
         self.refresh_options(cx);
         self.select_category(selected);
         true
@@ -291,8 +293,8 @@ impl BybitLinear {
             background,
             lists,
         });
-        if reach == Reach::Options {
-            // Unreleased HTTP legs can retire silently; recover after their engine deadline.
+        if self.category_enabled(Category::Option) {
+            // Unreleased HTTP legs can retire silently, including a full walk blocking options.
             self.market_refresh.walk_timer = Some(cx.set_timer(f64::from(DEADLINE_MS) + 1.));
         }
         let selected = self.category;
@@ -546,9 +548,10 @@ impl BybitLinear {
         }
     }
     fn fail_refresh(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
-        let reach = self.market_refresh.active.as_ref().map(|walk| walk.reach);
+        let retry_options =
+            self.market_refresh.active.is_some() && self.category_enabled(Category::Option);
         self.end_walk(cx, error);
-        if reach == Some(Reach::Options) {
+        if retry_options {
             self.arm_option_timer(cx, OPTION_RETRY_MS);
         }
     }
