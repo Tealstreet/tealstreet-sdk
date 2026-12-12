@@ -13,5 +13,6 @@ with attached protection. Embedded children inherit the caller's ASCII namespace
 with fresh random suffixes; no ID, limit, or charset rule changes. See `packages/safe-cex/CLIENT_ORDER_IDS.md`.
 
 A leg-specific final character differs from the caller and sibling even if minted randomness repeats;
-length and charset are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
-not global uniqueness against arbitrary unrelated user-selected venue IDs.
+native length and charset limits are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
+not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
+within those limits before the full namespace and leg marker are applied.

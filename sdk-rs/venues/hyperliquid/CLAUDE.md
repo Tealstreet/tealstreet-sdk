@@ -70,5 +70,6 @@ The entry's caller cloid remains verbatim; each child still has its own receipte
 reference uses the same prefix rule. Standalone/positional stop cloids remain caller-owned.
 
 A leg-specific final character differs from the caller and sibling even if minted randomness repeats;
-length and charset are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
-not global uniqueness against arbitrary unrelated user-selected venue IDs.
+native length and charset limits are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
+not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
+within those limits before the full namespace and leg marker are applied.

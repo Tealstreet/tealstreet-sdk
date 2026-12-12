@@ -1,6 +1,6 @@
 //! Prefix continuity for independently minted bracket identities.
 
-/// Keep a caller's namespace while retaining a fresh random suffix and the child's native length.
+/// Keep a caller's namespace while retaining fresh random suffix bytes within the native length limit.
 /// Hex cloids retain eight hex prefix digits; other ASCII IDs retain at most eight characters.
 /// The entry still carries the caller ID verbatim, and each child has its own identity.
 pub fn inherit_prefix(
@@ -12,9 +12,7 @@ pub fn inherit_prefix(
     let Some(parent) = parent.filter(|id| id.is_ascii()) else {
         return minted;
     };
-    let keep = prefix_len
-        .min(parent.len())
-        .min(minted.len().saturating_sub(1));
+    let keep = prefix_len.min(parent.len());
     if keep == 0 || !minted.is_ascii() {
         return minted;
     }
@@ -24,12 +22,14 @@ pub fn inherit_prefix(
         Some(b'1') => b"02",
         _ => b"01",
     };
-    format!(
-        "{}{}{}",
-        &parent[..keep],
-        &minted[keep..minted.len() - 1],
-        char::from(suffixes[usize::from(take_profit)])
-    )
+    // Filtering a native mint can remove every character; pad within the caller's native length limit.
+    let width = minted.len().max(parent.len()).max(keep + 1);
+    let mut child = minted;
+    child.extend(std::iter::repeat_n('0', width - child.len()));
+    child.replace_range(..keep, &parent[..keep]);
+    child.pop();
+    child.push(char::from(suffixes[usize::from(take_profit)]));
+    child
 }
 
 #[cfg(test)]
@@ -96,6 +96,45 @@ mod tests {
             ),
             "0x123456ijklmnopqrst0"
         );
+    }
+
+    #[test]
+    fn short_entropy_keeps_the_full_namespace_and_distinct_bounded_children() {
+        for length in 1..=31 {
+            let parent = "a".repeat(length);
+            for minted in ["", "0", "00", "01234567"] {
+                let sl = inherit_prefix(Some(&parent), minted.into(), 8, false);
+                let tp = inherit_prefix(Some(&parent), minted.into(), 8, true);
+                assert_ne!(sl, parent);
+                assert_ne!(tp, parent);
+                assert_ne!(sl, tp);
+                assert!(sl.starts_with(&parent[..8.min(length)]));
+                assert!(tp.starts_with(&parent[..8.min(length)]));
+                assert!((1..=31).contains(&sl.len()));
+                assert!((1..=31).contains(&tp.len()));
+                assert!(
+                    sl.bytes()
+                        .chain(tp.bytes())
+                        .all(|c| c.is_ascii_alphanumeric())
+                );
+            }
+        }
+        let parent = "0x74736173111111111111111111111111";
+        for minted in ["", "0", "00"] {
+            let sl = inherit_prefix(Some(parent), minted.into(), 10, false);
+            let tp = inherit_prefix(Some(parent), minted.into(), 10, true);
+            assert_eq!(sl.len(), 34);
+            assert_eq!(tp.len(), 34);
+            assert_ne!(sl, tp);
+            assert!(sl.starts_with(&parent[..10]));
+            assert!(tp.starts_with(&parent[..10]));
+            assert!(
+                sl[2..]
+                    .bytes()
+                    .chain(tp[2..].bytes())
+                    .all(|c| c.is_ascii_hexdigit())
+            );
+        }
     }
 
     #[test]

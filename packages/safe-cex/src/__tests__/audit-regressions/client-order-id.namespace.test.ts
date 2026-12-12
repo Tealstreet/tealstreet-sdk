@@ -41,6 +41,30 @@ describe('bracket child identity namespaces', () => {
     );
   });
 
+  it('keeps the full namespace and distinct bounded IDs even with empty or short entropy', () => {
+    for (let length = 1; length <= 31; length++) {
+      const parent = 'a'.repeat(length);
+      for (const minted of ['', '0', '00', '01234567']) {
+        const sl = inheritClientOrderIdPrefix(parent, minted, 8, false);
+        const tp = inheritClientOrderIdPrefix(parent, minted, 8, true);
+        expect(new Set([parent, sl, tp]).size).toBe(3);
+        for (const child of [sl, tp]) {
+          expect(child.startsWith(parent.slice(0, 8))).toBe(true);
+          expect(child).toMatch(/^[A-Za-z0-9]{1,31}$/);
+        }
+      }
+    }
+    const parent = '0x74736173' + '1'.repeat(24);
+    for (const minted of ['', '0', '00']) {
+      const sl = inheritClientOrderIdPrefix(parent, minted, 10, false);
+      const tp = inheritClientOrderIdPrefix(parent, minted, 10, true);
+      expect(new Set([parent, sl, tp]).size).toBe(3);
+      for (const child of [sl, tp]) {
+        expect(child).toMatch(/^0x74736173[0-9a-f]{24}$/);
+      }
+    }
+  });
+
   it('leaves absent and non-ASCII namespaces on the existing generation path', () => {
     expect(inheritClientOrderIdPrefix(undefined, 'minted', 8, false)).toBe('minted');
     expect(inheritClientOrderIdPrefix('名前', 'minted', 8, true)).toBe('minted');

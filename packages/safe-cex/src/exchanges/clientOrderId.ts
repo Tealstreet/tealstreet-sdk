@@ -33,11 +33,13 @@ export const inheritClientOrderIdPrefix = (
 ): string => {
   const ascii = (value: string) => [...value].every((char) => char.charCodeAt(0) <= 0x7f);
   if (!parent || !ascii(parent) || !ascii(minted)) return minted;
-  const keep = Math.min(prefixLength, parent.length, Math.max(0, minted.length - 1));
+  const keep = Math.min(prefixLength, parent.length);
   if (keep === 0) return minted;
   // A leg-specific last character differs from the parent, even if random bytes repeat.
   const suffixes = parent.endsWith('0') ? '12' : parent.endsWith('1') ? '02' : '01';
-  return parent.slice(0, keep) + minted.slice(keep, -1) + suffixes[takeProfit ? 1 : 0];
+  // Filtering a native mint can remove every character; padding retains the caller namespace and venue limits.
+  const padded = minted.padEnd(Math.max(minted.length, parent.length, keep + 1), '0');
+  return parent.slice(0, keep) + padded.slice(keep, -1) + suffixes[takeProfit ? 1 : 0];
 };
 
 /** Bitrue carries IDs on ordinary orders, protective stops, and bracket parents. */

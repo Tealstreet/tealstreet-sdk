@@ -120,7 +120,9 @@ Hyperliquid and Bitrue honor a caller ID on the entry/native protective order. W
 its independently minted SL/TP children retain its namespace: Hyperliquid preserves `0x` plus the first eight
 hex digits (92 random bits remain); Bitrue preserves at most eight ASCII characters and its fresh
 suffix characters. A leg-specific final character differs from the parent and other child even when random bytes repeat.
-Child IDs keep their minted length, stay distinct within the bracket, and are included
+Short minted suffixes are zero-padded to at least the caller length (or prefix plus one character), within
+native limits, so even empty entropy output retains the namespace and distinct leg marker. Child IDs stay
+distinct within the bracket and are included
 in execution receipts before the write. Without a caller ID, generation is unchanged. No product-specific tag is
 interpreted by the SDK. Native and retained TS payload tests exercise both paths.
 
