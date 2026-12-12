@@ -54,7 +54,10 @@ const expectRuleABook = (book: EnforcedRiskBook, side: PositionSide, orderId: st
   expect(overRisked(moved(book, orderId, toPrice), side)).toBe(true);
 };
 
-/** Rule A: within the max loss before, past it at the dragged price; the drag snaps to the farthest passing tick. */
+/**
+ * Rule A: within the max loss before, past it at the dragged price; the drag snaps to the farthest passing tick: the
+ * strict walk's max-loss price, or farther where the venue's listed worlds admit it (TEAL-491).
+ */
 const expectSnapsToMaxLoss = (
   book: EnforcedRiskBook,
   side: PositionSide,
@@ -64,14 +67,17 @@ const expectSnapsToMaxLoss = (
 ) => {
   if (checkBook) expectRuleABook(book, side, orderId, toPrice);
   const decision = drag(book, side, orderId, toPrice, 'snap');
-  expect(decision).toEqual({ kind: 'snap', price: maxLossStopPrice(book, side, orderId) });
+  expect(decision).toMatchObject({ kind: 'snap' });
   if (decision.kind !== 'snap') return;
   const farther = side === LONG ? -1 : 1;
-  // between the old price and the dragged one, admitted as is, within the max loss
+  const strict = maxLossStopPrice(book, side, orderId) as number;
+  // between the old price and the dragged one, no nearer than the strict max-loss price, admitted as is
   expect(Math.sign(decision.price - fromPriceOf(book, orderId))).toBe(farther);
   expect(Math.sign(toPrice - decision.price)).toBe(farther);
+  expect(Math.sign(decision.price - strict)).not.toBe(-farther);
   expect(drag(book, side, orderId, decision.price, 'refuse')).toEqual({ kind: 'allow' });
-  expect(overRisked(moved(book, orderId, decision.price), side)).toBe(false);
+  // at the strict price the strict walk reads it within the max loss; past it, only the listed worlds do
+  if (decision.price === strict) expect(overRisked(moved(book, orderId, decision.price), side)).toBe(false);
   // the nearest passing tick to the dragged price: one tick farther is refused
   expect(drag(book, side, orderId, onTick(decision.price + farther * TICK), 'refuse')).toMatchObject({
     kind: 'refuse',
@@ -111,7 +117,8 @@ const hedged = { positionMode: PositionMode.Hedged };
 /*
  * Known gaps, both over-reads in `walkTrade` (which #4195, TEAL-504, rewrites); `it.fails` flips once fixed there.
  * GAP_A: beside bracketed entries a sized ladder reads partly unstopped, so a farther drag refuses rather than snaps.
- * GAP_B: over-risked, a closer drag past a bracketed entry is held to the venue floor before, so it snaps short of it.
+ * GAP_B (closed by TEAL-491's listed venue worlds): over-risked, a closer drag past a bracketed entry was held to the
+ * venue floor before, so it snapped short of it.
  */
 
 describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
@@ -208,12 +215,13 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectCloserAdmitted(book([whole(58_500), entry(59_800, 0.02, 59_000, 'entry')]), side, 'stop', at(59_000));
       });
 
-      // known gap, see GAP_B. The book is checked on its own so a broken fixture can't pass as the gap.
+      // GAP_B's book, checked on its own
       const closerPastBracketed = () => book([whole(58_500), entry(58_800, 0.02, 58_000, 'entry')]);
       it('a whole stop moved closer past a resting entry that carries its own stop: the book is over before and after', () => {
         expectRuleBBook(closerPastBracketed(), side, 'stop', at(59_000));
       });
-      it.fails('a whole stop moved closer past a resting entry that carries its own stop', () => {
+      // GAP_B, closed by TEAL-491: every venue world loses no more after the drag
+      it('a whole stop moved closer past a resting entry that carries its own stop', () => {
         expectCloserAdmitted(closerPastBracketed(), side, 'stop', at(59_000), false);
       });
 
