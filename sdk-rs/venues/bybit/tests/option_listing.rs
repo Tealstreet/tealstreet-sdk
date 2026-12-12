@@ -565,10 +565,9 @@ fn an_unreleased_listing_expires_and_retries_options_without_a_restart() {
                         request,
                         ..
                     } = *action
+                        && request.url.contains("instruments-info")
                     {
-                        if request.url.contains("instruments-info") {
-                            held.push(preparation);
-                        }
+                        held.push(preparation);
                     }
                 }
                 Action::SetTimer { timer, at_ms } => h.timers.push((timer, at_ms)),
