@@ -1,5 +1,7 @@
 import type { OemsReadResult } from './prompt';
 
+import { parseOemsEnforcedRiskBudget } from './enforcedRiskContext';
+
 import { isBook, shapeFor } from './readShapes';
 import type {
   OemsAccountRef,
@@ -127,6 +129,7 @@ const boundBalance = (balance: OemsBalanceRef): OemsBalanceRef => ({
 });
 
 const boundMarket = (market: OemsMarketRef): OemsMarketRef => ({
+  ...(market.enforcedRisk === undefined ? {} : { enforcedRisk: parseOemsEnforcedRiskBudget(market.enforcedRisk) }),
   symbol: clipName(market.symbol),
   account: clipName(market.account),
   lastPrice: num(market.lastPrice),

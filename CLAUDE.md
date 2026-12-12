@@ -154,3 +154,7 @@ action (`safe_cex_engine::error::with_detail`), never after it.
 "Chase on X ended without a result: "**: NX `isPageEngineLostChaseNotice`
 (`apps/web/src/order/hostedAlgoInterruption.ts`) matches that prefix to drop it on
 Hosted accounts, whose own notice replaces it.
+
+Bracket identity namespace continuity is shared by `sdk-rs/engine/src/client_order_id.rs` and
+`packages/safe-cex/src/exchanges/clientOrderId.ts`; per-venue caller-ID support and limits live in
+`packages/safe-cex/CLIENT_ORDER_IDS.md`.

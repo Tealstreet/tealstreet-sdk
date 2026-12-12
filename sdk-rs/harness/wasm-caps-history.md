@@ -5018,3 +5018,25 @@ the artifact-directory updater for this run. No build profiles or family caps ch
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | combined | 19743061 | 19737600 | 19753984 | 10923 |
+
+## 2026-12-12 — TEAL-528 preserves Bybit position-stop lifetime
+
+Linux measurements on sam-strix use the CI Rust 1.99.0, wasm-bindgen 0.2.129,
+Binaryen 132 and the unchanged family build profiles. The baseline is
+`8bee3329a7f30365482e90454860e9697c28bd83`; the compact representation is
+`f1c1444379d1185ba0533dcdab63ad464920cec2`. Web and Node sizes are identical.
+The final representation retains that compact Rust code. These four caps use
+the measured final size plus 512 B, rounded up to the required whole KiB;
+all other caps and the configured reserve policy are unchanged.
+
+| family | baseline B | compact / final B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bitget | 3129009 | 3126316 | 3125248 | 3127296 |
+| bybit | 2907950 | 2905196 | 2905088 | 2906112 |
+| cryptocom | 2064086 | 2061784 | 2061312 | 2062336 |
+| grvt | 2384708 | 2382182 | 2381824 | 2382848 |
+
+<!-- TEAL-528 bitget: final 3126316 B, measured delta +1068 B over the former cap; cap 3127296 B. -->
+<!-- TEAL-528 bybit: final 2905196 B, measured delta +108 B over the former cap; cap 2906112 B. -->
+<!-- TEAL-528 cryptocom: final 2061784 B, measured delta +472 B over the former cap; cap 2062336 B. -->
+<!-- TEAL-528 grvt: final 2382182 B, measured delta +358 B over the former cap; cap 2382848 B. -->
