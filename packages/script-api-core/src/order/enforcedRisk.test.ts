@@ -1,5 +1,5 @@
 import type { Order, Position } from '@tealstreet/safe-cex/src/types';
-import type { EnforcedRiskWorkingEntry } from './enforcedRisk';
+import type { EnforcedRiskUnknownBracketEntry, EnforcedRiskWorkingEntry } from './enforcedRisk';
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -1552,11 +1552,101 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
 });
 
 describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
-  // Generated from a6446c390dee91de286e34a4ea476a368c153315 on the same seeds as the open-position sweep.
-  // Both core files are identical on master 6b67f7cec39b683ef195c941add615561917100d; only legacy ack fields are sent.
+  // Project decision data explicitly: presentation messages and additive message metadata must not
+  // change parity with master. New decision fields belong in these projections and the master baseline.
+  const entries = (rows: readonly EnforcedRiskUnknownBracketEntry[] | undefined) =>
+    rows?.map(({ orderId, side, price, nativeSize, filled, addStopAt }) => ({
+      orderId,
+      side,
+      price,
+      nativeSize,
+      filled,
+      addStopAt,
+    }));
+  const budget = (value: ReturnType<typeof readEnforcedRiskBudget>) =>
+    value === null
+      ? null
+      : {
+          side: value.side,
+          stopState: value.stopState,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+          remaining: value.remaining,
+          overBy: value.overBy,
+          restingEntriesRisk: value.restingEntriesRisk,
+          entriesBeyondLastStop: value.entriesBeyondLastStop,
+          slices: value.slices.map(({ orderId, price, closedSize, loss }) => ({ orderId, price, closedSize, loss })),
+          availableSize: value.availableSize,
+          availableSizeIsLowerBound: value.availableSizeIsLowerBound,
+        };
+  const amend = (value: ReturnType<typeof decideEntryStopAmend>) => {
+    switch (value.kind) {
+      case 'allow':
+        return { kind: value.kind, warning: value.warning && { entries: entries(value.warning.entries) } };
+      case 'snap':
+        return { kind: value.kind, price: value.price, nativeSize: value.nativeSize };
+      case 'refuse':
+        return {
+          kind: value.kind,
+          reason: value.reason,
+          maxLossPrice: value.maxLossPrice,
+          unknownBracketEntries: entries(value.unknownBracketEntries),
+        };
+    }
+  };
+  const decision = (value: ReturnType<typeof enforceOpeningRisk>['decision']) => {
+    switch (value.kind) {
+      case 'allow':
+        return { kind: value.kind, why: value.why };
+      case 'fits':
+        return {
+          kind: value.kind,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+        };
+      case 'cap':
+        return {
+          kind: value.kind,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          availableSize: value.availableSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+        };
+      case 'refuse':
+        return {
+          kind: value.kind,
+          reason: value.reason,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+          unknownBracketEntries: entries(value.unknownBracketEntries),
+        };
+    }
+  };
+  const openingOutcome = (value: ReturnType<typeof enforceOpeningRisk>) =>
+    value.send
+      ? {
+          send: value.send,
+          nativeSize: value.nativeSize,
+          capped: value.capped,
+          decision: decision(value.decision),
+          sends: value.sends.map(({ nativeSize, reduceOnly, reserve, bracketStop }) => ({
+            nativeSize,
+            reduceOnly,
+            reserve,
+            bracketStop,
+          })),
+        }
+      : { send: value.send, decision: decision(value.decision) };
+  // Decision projections generated with enforcedRisk.ts and enforcedRiskReservations.ts from master
+  // e5b5379eb61695f9648952e1524890eadbdeebf9 on these seeds; only legacy ack fields are sent.
   const masterDigests = [
-    'd8df2d1a63a252b10ef803781718678acf0f64dd04ff795974b56412dc131ccd',
-    'c55b16e9628f6ee87bab111bf22c049c252d2107e5e689abd491ee6482805174',
+    'fe32d58551c7e6210416d9fa00aa528f04dfbf394f6c9b4fcb94ea61deefa227',
+    '544bb3fba024c981e70e02832a792f3af7c7799494a55fdda4c0b58975f96865',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches master across 40k absent-capability books (seed %i)',
@@ -1612,10 +1702,10 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
         hash.update(
           JSON.stringify(
             [
-              readEnforcedRiskBudget(gated(state), side),
-              decideEntryStopAmend(gated(state), gated(pending), side, { orderId: rows[0].id, toStop }),
-              readEnforcedRiskBudget(gated(accepted), side),
-              enforceOpeningRisk(gated(accepted), opening, 'cap'),
+              budget(readEnforcedRiskBudget(gated(state), side)),
+              amend(decideEntryStopAmend(gated(state), gated(pending), side, { orderId: rows[0].id, toStop })),
+              budget(readEnforcedRiskBudget(gated(accepted), side)),
+              openingOutcome(enforceOpeningRisk(gated(accepted), opening, 'cap')),
             ],
             (_, value) => (value === Infinity ? 'Infinity' : value),
           ),
