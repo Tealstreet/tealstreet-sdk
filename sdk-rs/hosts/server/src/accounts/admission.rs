@@ -222,7 +222,7 @@ impl Registry {
         let fairness = self
             .fairness
             .reserve(user)
-            .map_err(|_| ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity))?;
+            .map_err(|_| ProbeRefusal::CAPACITY)?;
         let (reservation, local_deadline) = match &strategy {
             ProofStrategy::PrivateStartup => (self.proof_queues.reserve(user, init)?, None),
             ProofStrategy::RegisteredSchnorr => (
@@ -669,6 +669,9 @@ impl Registry {
                     }
                     InitError::Message(message) => message,
                 };
+                if error == crate::admission_fairness::BUSY {
+                    return ProbeRefusal::CAPACITY;
+                }
                 if error == settings::VERIFIED_SETTINGS_DIFFER {
                     let conflict = self
                         .accounts
