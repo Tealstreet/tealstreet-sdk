@@ -2097,3 +2097,47 @@ fn missing_position_data_revokes_completeness() {
     ws(&mut e, socket, r#"{"channel":"push.personal.position"}"#);
     assert!(!e.store().positions_complete());
 }
+
+// A refused startup read's auth notice keeps the venue's code and kind, so hosts can tell
+// a user's own refused key from one of ours (TEALSTREET-NEXT-ES3).
+#[test]
+fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
+    use safe_cex_engine::Value;
+    for (body, code, kind) in [
+        (
+            r#"{"success":false,"code":602,"message":"Signature verification failed!"}"#,
+            "602",
+            "authInvalid",
+        ),
+        (
+            r#"{"success":false,"code":402,"message":"Api_key expired"}"#,
+            "402",
+            "authExpired",
+        ),
+        (
+            r#"{"success":false,"code":406,"message":"Accessing IP is not in the whitelist"}"#,
+            "406",
+            "authPermission",
+        ),
+    ] {
+        let (_, actions) = mode_read(body, 200);
+        let notices: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "auth.rejected" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        let field = |name| {
+            notices[0]
+                .fields
+                .iter()
+                .find_map(|(key, value)| (*key == name).then_some(value))
+        };
+        assert_eq!(field("venueCode"), Some(&Value::from(code)), "{body}");
+        assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
+    }
+}
