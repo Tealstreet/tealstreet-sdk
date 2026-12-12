@@ -803,8 +803,11 @@ entries } }` names every entry the trader can cancel (working rows and
   brackets, retaining every older known bracket, price/size layer, prior fill
   and `olderRest` rule. Timeout, unanswered and refused amends never supply
   this evidence. A read issued after acceptance that explicitly reports no
-  stop (`stopLoss` present but invalid/undefined) revokes the confirmation;
-  an omitted unread field does not. Hosts must preserve that distinction.
+  stop (`stopLoss` present but invalid/undefined) revokes the confirmation,
+  independently of position-read success and later unrelated acknowledgement
+  cutoffs. An omitted unread field does not. Hosts must preserve that
+  distinction: a complete stop-aware order listing with no stop must report
+  absence explicitly.
   The host still folds every sent bracket into its durable record.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a

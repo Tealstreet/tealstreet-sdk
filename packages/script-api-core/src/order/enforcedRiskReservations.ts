@@ -101,7 +101,7 @@ export interface EnforcedRiskReservation extends ReservationTerms {
    */
   readonly bracketUnread?: true;
   /** Last accepted order-scoped replacement, retained until a later explicit venue reading contradicts it. */
-  readonly confirmedBracket?: number;
+  readonly confirmedBracket?: { readonly stop: number; readonly readAfter: number };
   /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
@@ -555,7 +555,7 @@ export const acknowledgeSend = (
   const bracketed = {
     ...(confirmedStop === undefined ? applied : readable),
     ...(bracketStop === undefined ? {} : { bracketStop }),
-    ...(confirmedStop === undefined ? {} : { confirmedBracket: confirmedStop }),
+    ...(confirmedStop === undefined ? {} : { confirmedBracket: { stop: confirmedStop, readAfter: ack.readAfter } }),
     ...(knownBrackets.length > 0 ? { knownBrackets } : {}),
     ...(confirmedStop === undefined && bracketUnreadOf(holder, bracketStop) ? { bracketUnread: true as const } : {}),
   };
@@ -1033,8 +1033,9 @@ export const applyVenueRead = (
   // confirmed only where the leg's next move is read from these positions: a resynced or absent journal
   const sends = credited.sends.map((r) => {
     const contradicted =
+      ours(r) &&
       r.confirmedBracket !== undefined &&
-      answered(r) &&
+      read.issuedAt >= r.confirmedBracket.readAfter &&
       live.some((order) => isOrderOf(r, order) && Object.hasOwn(order, 'stopLoss') && !validPrice(order.stopLoss));
     const { bracketStop: _stop, confirmedBracket: _confirmed, ...unread } = r;
     const readBracket = contradicted ? { ...unread, bracketUnread: true as const } : r;

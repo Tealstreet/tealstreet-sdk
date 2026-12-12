@@ -1,6 +1,7 @@
 import type { Order, Position } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskWorkingEntry } from './enforcedRisk';
 
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
@@ -1292,6 +1293,27 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(readEnforcedRiskBudget(gated(contradicted), side)).toBeNull();
     });
 
+    it(`${side}: explicit absence revokes without positions and before an unrelated ack's later cutoff`, () => {
+      const { row, entrySide, pending, gated, confirmation } = setup(side);
+      const accepted = acknowledgeSend(pending, 'add-stop', {
+        readAfter: 2,
+        accepted: true,
+        confirmedBracket: confirmation,
+      });
+      const later = acknowledgeSend(accepted, accepted.sends[0].sendId, { readAfter: 10 });
+      expect(later.sends[0].readAfter).toBe(10);
+      const absent = { id: row.id, status: OrderStatus.Open, side: entrySide, stopLoss: undefined };
+      for (const positions of [{}, { net: null }]) {
+        const read = (issuedAt: number) =>
+          applyVenueRead(later, ACCOUNT, SYMBOL, { issuedAt, orders: [absent], positions });
+        expect(read(1).sends[0].confirmedBracket).toBeDefined();
+        const contradicted = read(2);
+        expect(contradicted.sends[0].confirmedBracket).toBeUndefined();
+        expect(contradicted.sends[0].bracketUnread).toBe(true);
+        expect(readEnforcedRiskBudget(gated(contradicted), side)).toBeNull();
+      }
+    });
+
     it(`${side}: confirmation also resolves a riding entry while retaining older known brackets`, () => {
       for (const prior of [null, side === LONG ? 70 : 130]) {
         const { at, pending, gated, confirmation } = setup(side, prior);
@@ -1377,6 +1399,82 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       }
     });
   }
+});
+
+describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
+  // Generated from a6446c390dee91de286e34a4ea476a368c153315 on the same seeds as the open-position sweep.
+  // Both core files are identical on master 6b67f7cec39b683ef195c941add615561917100d; only legacy ack fields are sent.
+  const masterDigests = [
+    'd8df2d1a63a252b10ef803781718678acf0f64dd04ff795974b56412dc131ccd',
+    'c55b16e9628f6ee87bab111bf22c049c252d2107e5e689abd491ee6482805174',
+  ];
+  it.each([1_400_001, 21_400_001])(
+    'matches master across 40k absent-capability books (seed %i)',
+    (seed) => {
+      const hash = createHash('sha256');
+      for (let run = 0; run < 40_000; run++) {
+        const random = seededRandom(seed + run);
+        const pick = (n: number) => Math.floor(random() * n);
+        const side = random() < 0.5 ? LONG : SHORT;
+        const isLong = side === LONG;
+        const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+        const at = (price: number) => (isLong ? price : 200 - price);
+        const held = (1 + pick(15)) / 10;
+        const stop = at(80 + pick(19));
+        const maxLoss = 10 + pick(91);
+        const record = random() < 0.5 ? undefined : at(65 + pick(20));
+        const rows = Array.from({ length: 1 + pick(2) }, (_, index) =>
+          limitEntry(side, at(90 + pick(9)), (1 + pick(10)) / 10, {
+            id: `entry-${index}`,
+            ...(random() < 0.25 ? { stopLoss: at(85) } : {}),
+          }),
+        );
+        const toStop = at((isLong ? rows[0].price : 200 - rows[0].price) - 1 - pick(30));
+        const book = enforcedRiskBook({
+          referencePrice: 100,
+          positions: [openPosition(side, held, 100)],
+          market: { ...LINEAR_BTCUSDT, precision: { price: 0.01, amount: 0.1 } },
+          maxLoss: { kind: 'amount', value: maxLoss },
+          orders: [stopOrder(side, stop, 0, { id: 'position' }), ...rows],
+          farthestBrackets: record === undefined ? {} : isLong ? { long: record } : { short: record },
+        });
+        const state = reserveRestingEntries(NO_RESERVATIONS, book, 'dormant', 'BTCUSDT', { at: 0, hedged: false });
+        const pending = reserveAmend(state, {
+          amendId: 'amend',
+          venueOrderId: rows[0].id,
+          account: 'dormant',
+          symbol: 'BTCUSDT',
+          side: entrySide,
+          leg: 'net',
+          price: rows[0].price,
+          nativeFilled: 0,
+          nativeRemaining: rows[0].amount,
+          marketFilled: false,
+          bracketStop: toStop,
+        });
+        const gated = (ledger: EnforcedRiskReservations) => withReservations(book, ledger, 'dormant', 'BTCUSDT');
+        const accepted = acknowledgeSend(pending, 'amend', { readAfter: 2, accepted: true });
+        const opening = {
+          side: entrySide,
+          legs: [{ price: 100, nativeSize: 0.3, marketFilled: true }],
+          attachedStop: at(99),
+        };
+        hash.update(
+          JSON.stringify(
+            [
+              readEnforcedRiskBudget(gated(state), side),
+              decideEntryStopAmend(gated(state), gated(pending), side, { orderId: rows[0].id, toStop }),
+              readEnforcedRiskBudget(gated(accepted), side),
+              enforceOpeningRisk(gated(accepted), opening, 'cap'),
+            ],
+            (_, value) => (value === Infinity ? 'Infinity' : value),
+          ),
+        );
+      }
+      expect(hash.digest('hex')).toBe(masterDigests[seed === 1_400_001 ? 0 : 1]);
+    },
+    300_000,
+  );
 });
 
 describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
