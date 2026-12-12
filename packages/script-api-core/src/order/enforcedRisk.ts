@@ -236,6 +236,13 @@ export type EnforcedRiskRefusal =
    */
   | 'restingNeedsStop';
 
+/** Shared entry-level context for an unbounded budget or stop-edit warning. */
+export interface EnforcedRiskWarning {
+  readonly message: string;
+  readonly messageInfo?: EnforcedRiskMessageInfo;
+  readonly entries: readonly EnforcedRiskUnknownBracketEntry[];
+}
+
 /**
  * Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked.
  * `availableSize` is the whole opening part: a capped multi-leg order scales each leg by
@@ -265,6 +272,7 @@ export type EnforcedRiskDecision =
       readonly openingSize: number;
       readonly committedLoss?: number;
       readonly maxLoss?: number;
+      readonly warning?: EnforcedRiskWarning;
       /**
        * With `unknownBracket`, the entries whose stop loss cannot be read. With `beyondLastStop`, when cancelling them
        * clears it: the entries whose unread stop may close the trade before an entry fills, or that may fill after.
@@ -2119,7 +2127,7 @@ const refusal = (
   exposure: Pick<EnforcedRiskExposure, 'reducingSize' | 'openingSize'>,
   model?: Pick<TradeModel, 'committedLoss' | 'maxLoss'>,
   unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[],
-): EnforcedRiskDecision => ({
+): Extract<EnforcedRiskDecision, { kind: 'refuse' }> => ({
   kind: 'refuse',
   reason,
   reducingSize: exposure.reducingSize,
@@ -2218,7 +2226,10 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    return refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries);
+    return {
+      ...refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries),
+      warning: unboundedTradeWarning(before),
+    };
   }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
@@ -2487,6 +2498,37 @@ const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEn
 const listed = (named: readonly string[]) =>
   named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
 
+/** A truthful warning for a known unbounded book, shared by budget displays and admission messages. */
+const unboundedTradeWarning = (model: TradeModel): EnforcedRiskWarning | undefined => {
+  if (model.committedLoss !== Infinity || model.unknown) return undefined;
+  const entries = [...new Set((model.beyondCauses ?? []).map((cause) => cause.named))];
+  if (entries.length === 0) return undefined;
+  const resting = entries.filter((entry) => !entry.filled);
+  const fills = entries.filter((entry) => entry.filled);
+  const descriptions = [
+    ...(resting.length
+      ? [
+          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting.map(describeEntry))} may fill without a stop loss.`,
+        ]
+      : []),
+    ...(fills.length
+      ? [
+          `The ${fills.length === 1 ? 'fill' : 'fills'} ${listed(fills.map(describeEntry))} may be left without a stop loss.`,
+        ]
+      : []),
+  ];
+  const recovery = fills.length
+    ? 'Add a readable stop loss for the unprotected size; cancel any unprotected resting entries.'
+    : `Cancel ${resting.length === 1 ? 'it' : 'them'} or add a readable stop loss.`;
+  return {
+    ...riskMessage(
+      { kind: 'unboundedTrade', params: { entries } },
+      `The trade is still unbounded. ${descriptions.join(' ')} ${recovery}`,
+    ),
+    entries,
+  };
+};
+
 /**
  * How the named entries unblock the side: a row reports the stop, or an accepted replacement resolves it. Advice
  * offers a replacement only after the gate verifies it and the requested opening; a fill clears once held.
@@ -2626,17 +2668,22 @@ const openingRefusalMessage = (
   restingAdvice?: EnforcedRiskMessage,
 ) => {
   const why =
-    decision.kind === 'cap'
+    decision.kind === 'refuse' && decision.warning
       ? riskMessage(
-          { kind: 'openingSizeCap', params: { availableSize: decision.availableSize } },
-          `Only ${decision.availableSize} fits within the max loss.`,
+          decision.warning.messageInfo ?? { kind: 'riskReason', params: { reason: decision.reason } },
+          decision.warning.message,
         )
-      : decision.reason === 'restingNeedsStop' && restingAdvice
+      : decision.kind === 'cap'
         ? riskMessage(
-            { kind: 'restingOrderUnsupported', params: { advice: restingAdvice.messageInfo } },
-            `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice.message}`,
+            { kind: 'openingSizeCap', params: { availableSize: decision.availableSize } },
+            `Only ${decision.availableSize} fits within the max loss.`,
           )
-        : refusalMessage(decision.reason, decision.unknownBracketEntries);
+        : decision.reason === 'restingNeedsStop' && restingAdvice
+          ? riskMessage(
+              { kind: 'restingOrderUnsupported', params: { advice: restingAdvice.messageInfo } },
+              `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice.message}`,
+            )
+          : refusalMessage(decision.reason, decision.unknownBracketEntries);
   // refuse mode sends no part of a flip; the close on its own is never refused (R3)
   if (decision.reducingSize > 0) {
     return riskMessage(
@@ -2794,6 +2841,8 @@ export interface EnforcedRiskBudget {
   readonly restingEntriesRisk: number;
   readonly entriesBeyondLastStop: number;
   readonly slices: readonly EnforcedRiskStopSlice[];
+  /** Present when named entries leave the trade unbounded; hosts show this beside the budget. */
+  readonly warning?: EnforcedRiskWarning;
   /** The largest new opening order at `assumedFill`, when one was given and the policy is enforced. */
   readonly availableSize?: number;
   /**
@@ -2846,6 +2895,7 @@ export const readEnforcedRiskBudget = (
       bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
     entriesBeyondLastStop: model.entriesBeyondLastStop,
     slices: model.slices,
+    ...(bounded ? {} : { warning: unboundedTradeWarning(model) }),
     ...available,
   };
 };
@@ -3239,23 +3289,25 @@ export type EnforcedRiskStopEditDecision =
   | {
       readonly kind: 'allow';
       /**
-       * A close by stop with entries resting (TEAL-495): the stop moved past the market fires at once and closes the
-       * trade, and each entry named may then reopen it, with that stop gone. The host shows `message` with the edit.
+       * A close may leave entries able to reopen the trade; a risk-reducing edit may leave it unbounded.
+       * The host shows `message` with the edit and names the entries needing protection.
        */
-      readonly warning?: {
-        readonly message: string;
-        readonly messageInfo?: EnforcedRiskMessageInfo;
-        readonly entries: readonly EnforcedRiskUnknownBracketEntry[];
-      };
+      readonly warning?: EnforcedRiskWarning;
     }
   /** UI edits: the farthest price, or with a smaller size the smallest size, that keeps the max loss. */
-  | { readonly kind: 'snap'; readonly price: number; readonly nativeSize?: number }
+  | {
+      readonly kind: 'snap';
+      readonly price: number;
+      readonly nativeSize?: number;
+      readonly warning?: EnforcedRiskWarning;
+    }
   | {
       readonly kind: 'refuse';
       readonly reason: EnforcedRiskStopEditRefusal;
       readonly maxLossPrice: number | null;
       /** What the host shows the trader; shared so every client says the same thing. */
       readonly message: string;
+      readonly warning?: EnforcedRiskWarning;
       /** Additive localization metadata; unknown kinds fall back to `message`. */
       readonly messageInfo?: EnforcedRiskMessageInfo;
       /**
@@ -4642,6 +4694,63 @@ export const decideStopEdit = (
   edit: EnforcedRiskStopEdit,
   mode: 'snap' | 'refuse',
 ): EnforcedRiskStopEditDecision => {
+  const decision = decideStopEditWithFallback(book, side, edit, mode);
+  if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return decision;
+  if (
+    !book.positionsLoaded ||
+    !validPrice(book.referencePrice) ||
+    !conversionReady(book.ctx) ||
+    !costsReady(book.ctx, book.policy)
+  )
+    return decision;
+  const position = sidePosition(book, side);
+  if (position === null) return decision;
+  const warning = unboundedTradeWarning(
+    modelTrade(book, side, book.policy, position, {
+      stopOverride: {
+        orderId: edit.orderId,
+        price: decision.kind === 'refuse' ? edit.fromPrice : decision.kind === 'snap' ? decision.price : edit.toPrice,
+        nativeSize:
+          decision.kind === 'refuse'
+            ? edit.fromNativeSize
+            : decision.kind === 'snap'
+              ? (decision.nativeSize ?? edit.toNativeSize)
+              : edit.toNativeSize,
+      },
+    }),
+  );
+  if (!warning) return decision;
+  if (decision.kind !== 'refuse') {
+    if (!decision.warning) return { ...decision, warning };
+    return {
+      ...decision,
+      warning: {
+        ...warning,
+        message: `${decision.warning.message} ${warning.message}`,
+        messageInfo: {
+          kind: 'unboundedTrade',
+          params: { entries: warning.entries, preceding: decision.warning.messageInfo },
+        },
+      },
+    };
+  }
+  return {
+    ...decision,
+    warning,
+    message: `${decision.message} ${warning.message}`,
+    messageInfo: {
+      kind: 'stopEditUnbounded',
+      params: { refusal: decision.messageInfo, entries: warning.entries },
+    },
+  };
+};
+
+const decideStopEditWithFallback = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskStopEditDecision => {
   const decision = decideStopEditModelled(book, side, edit, mode);
   if (decision.kind === 'snap' || (decision.kind === 'refuse' && EXACT_CLEARS.has(decision.reason))) {
     if (exactlyAdmits(book, side, edit)) return { kind: 'allow' };
@@ -4805,7 +4914,7 @@ const decideStopEditModelled = (
         fitting !== null &&
         farther &&
         (isLong ? fitting < fromPrice : fitting > fromPrice) &&
-        decideStopEdit(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
+        decideStopEditWithFallback(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
       if (passes && mode === 'snap') return { kind: 'snap', price: fitting };
       if (passes) {
         return {
@@ -4839,7 +4948,7 @@ const decideStopEditModelled = (
       causes !== undefined &&
       causes.length > 0 &&
       causes.every((cause) => !cause.named.filled) &&
-      decideStopEdit(withoutEntries(book, causes), side, edit, 'refuse').kind === 'allow';
+      decideStopEditWithFallback(withoutEntries(book, causes), side, edit, 'refuse').kind === 'allow';
     return {
       kind: 'refuse',
       reason: 'beyondLastStop',

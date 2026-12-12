@@ -114,6 +114,11 @@ before editing:
   bracketed entry. A later partial fill can install a Full bracket, a tied sized
   stop can flatten it and remove that bracket, and another entry can then fill
   without protection. Complete-fill walks alone do not bound that path.
+- **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
+  admission, but keep its budget at Infinity. `warning` on the budget and the
+  stop-edit decision names the stranded entries and tells the host to cancel
+  them or add readable protection. Risk-adding sends still refuse; their text
+  and metadata carry the same warning.
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too

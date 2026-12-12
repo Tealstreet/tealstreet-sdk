@@ -503,7 +503,7 @@ describe('resting entries past the last stop', () => {
     expect(enforceOpeningRisk(book(), marketBuy(100, 0.1), 'cap')).toMatchObject({
       send: false,
       messageInfo: expect.any(Object),
-      message: 'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+      message: 'Not sent. The trade is still unbounded. The resting entry buy 1 at 90 may fill without a stop loss. Cancel it or add a readable stop loss.',
     });
     const budget = readEnforcedRiskBudget(book(), LONG);
     expect(budget).toMatchObject({ committedLoss: Infinity, entriesBeyondLastStop: 1, overBy: 0 });
@@ -6112,7 +6112,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           farthestBrackets: { long: 59_000 },
         });
         const u2 = { orderId: 'u2', side: OrderSide.Buy, price: 59_500, nativeSize: 0.01 };
-        expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'cap')).toEqual({
+        expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'cap')).toMatchObject({
           send: false,
           decision: {
             kind: 'refuse',
@@ -6123,7 +6123,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           },
           messageInfo: expect.any(Object),
           message:
-            'Not sent. The resting entry buy 0.01 at 59500 has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.',
+            'Not sent. The trade is still unbounded. The resting entry buy 0.01 at 59500 may fill without a stop loss. Cancel it or add a readable stop loss.',
         });
         // cancelling it clears the side
         const cancelled = { ...book, orders: book.orders.filter((o) => o.id !== 'u2') };
@@ -6145,7 +6145,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           refused.send === false && refused.decision.kind === 'refuse' && refused.decision.unknownBracketEntries,
         ).toBe(undefined);
         expect(refused.send === false && refused.message).toBe(
-          'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+          'Not sent. The trade is still unbounded. The resting entry buy 0.01 at 59500 may fill without a stop loss. Cancel it or add a readable stop loss.',
         );
       });
 
@@ -8491,7 +8491,7 @@ describe("Luke's review (TEAL-485)", () => {
         throw fail('maxLossPrice differs from the text');
       taken.push('nearest');
     }
-    if (refusal.message.endsWith(' A stop moved past the market closes the trade and goes through.')) {
+    if (refusal.message.includes(' A stop moved past the market closes the trade and goes through.')) {
       if (!admitted(book, book.referencePrice as number)) throw fail('a stop past the market is not admitted');
       taken.push('pastMarket');
     }
@@ -8712,7 +8712,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'allow',
           warning: {
             messageInfo: expect.any(Object),
-            message: `Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`,
+            message: expect.stringContaining(`Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`),
             entries: [entry],
           },
         });
@@ -8779,22 +8779,22 @@ describe("Luke's review (TEAL-485)", () => {
         // leaves it exactly as exposed as before
         const stranded = book(at(90), [limitEntry(side, at(85), 1, { id: 'far' })]);
         expect(readEnforcedRiskBudget(stranded, side)?.entriesBeyondLastStop).toBe(1);
-        expect(editStop(stranded, side, 'stop', at(97), 'refuse')).toEqual({ kind: 'allow' });
-        expect(editStop(stranded, side, 'stop', at(92), 'snap')).toEqual({ kind: 'allow' });
+        expect(editStop(stranded, side, 'stop', at(97), 'refuse')).toMatchObject({ kind: 'allow' });
+        expect(editStop(stranded, side, 'stop', at(92), 'snap')).toMatchObject({ kind: 'allow' });
         // with the buy at 95 beside it, only that one is newly stranded: it alone is named, and the snap clears it
         const both = book(at(90), [
           limitEntry(side, at(85), 1, { id: 'far' }),
           limitEntry(side, at(95), 1, { id: 'entry' }),
         ]);
-        expect(editStop(both, side, 'stop', at(97), 'refuse')).toEqual({
+        expect(editStop(both, side, 'stop', at(97), 'refuse')).toMatchObject({
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`,
+          message: expect.stringContaining(`Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`),
           unknownBracketEntries: [entry],
         });
-        expect(editStop(both, side, 'stop', at(97), 'snap')).toEqual({ kind: 'snap', price: at(94.99) });
+        expect(editStop(both, side, 'stop', at(97), 'snap')).toMatchObject({ kind: 'snap', price: at(94.99) });
       });
 
       it(`${side}: an entry's stop moved closer passes where every entry it leaves past the stops was already past them`, () => {
@@ -8866,7 +8866,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'allow',
           warning: {
             messageInfo: expect.any(Object),
-            message: `Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`,
+            message: expect.stringContaining(`Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`),
             entries: [entry],
           },
         });
@@ -9505,11 +9505,11 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'beyondLastStop',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The resting entry ${entrySide} 0.01 at ${at(59_050)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(59_299.99)}.`,
+          message: expect.stringContaining(`Stop not moved. The resting entry ${entrySide} 0.01 at ${at(59_050)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(59_299.99)}.`),
           unknownBracketEntries: [stopless],
         };
-        expect(decideStopEdit(withStopless(), side, closer, 'refuse')).toEqual(refusal);
-        expect(decideStopEdit(withStopless(), side, closer, 'snap')).toEqual({ kind: 'snap', price: at(59_299.99) });
+        expect(decideStopEdit(withStopless(), side, closer, 'refuse')).toMatchObject(refusal);
+        expect(decideStopEdit(withStopless(), side, closer, 'snap')).toMatchObject({ kind: 'snap', price: at(59_299.99) });
         // the advice clears it: with the stopless buy cancelled the edit goes through
         expect(decideStopEdit(book(), side, closer, 'refuse')).toEqual({ kind: 'allow' });
       });
@@ -10182,6 +10182,85 @@ describe("Luke's review (TEAL-485)", () => {
 
         it(`${side}: TEAL-551: the budget must include the unbounded partial-fill tie`, () => {
           expect(readEnforcedRiskBudget(bookOf(book), side)?.committedLoss).toBe(venueLoss(0.001));
+        });
+
+        it(`${side}: preserves a closer snap and names its remaining unbounded exposure`, () => {
+          const warning = {
+            message: expect.stringContaining('The trade is still unbounded.'),
+            messageInfo: { kind: 'unboundedTrade' },
+            entries: expect.arrayContaining([
+              {
+                orderId: 'e3',
+                side: isLong ? OrderSide.Buy : OrderSide.Sell,
+                price: at(59_028),
+                nativeSize: 0.016,
+              },
+            ]),
+          };
+          const budget = readEnforcedRiskBudget(bookOf(book), side);
+          expect(budget).toMatchObject({
+            committedLoss: Infinity,
+            remaining: -Infinity,
+            warning,
+          });
+          expect(budget?.warning?.message).toContain('Cancel');
+          expect(budget?.warning?.message).toContain('add a readable stop loss');
+          const edit = {
+            orderId: 'full',
+            fromPrice: at(59_028),
+            toPrice: at(59_254),
+            fromNativeSize: 0.038,
+            toNativeSize: 0.038,
+            reduceOnly: true,
+          };
+          expect(decideStopEdit(bookOf(book), side, edit, 'snap')).toMatchObject({
+            kind: 'snap',
+            price: at(59_181.49),
+            warning,
+          });
+          const reduce = isLong ? marketSell : marketBuy;
+          expect(decideEnforcedRisk(bookOf(book), reduce(60_000, 0.001, { reduceOnly: true }))).toEqual({
+            kind: 'allow',
+            why: 'reducing',
+          });
+        });
+
+        it(`${side}: refuses risk-adding sends and stop edits while the book is unbounded`, () => {
+          const add = isLong ? marketBuy : marketSell;
+          for (const candidate of [
+            add(60_000, 0.001),
+            {
+              side: isLong ? OrderSide.Buy : OrderSide.Sell,
+              legs: [{ price: at(59_100), nativeSize: 0.001, marketFilled: false }],
+              attachedStop: at(58_000),
+            },
+          ]) {
+            const outcome = enforceOpeningRisk(bookOf(book), candidate, 'cap');
+            expect(outcome).toMatchObject({ send: false });
+            if (outcome.send) throw new Error('unbounded book admitted an add');
+            expect(outcome.message).toContain('still unbounded');
+            expect(outcome.message).toContain(`0.016 at ${at(59_028)}`);
+            expect(outcome.message).toContain('add a readable stop loss');
+          }
+          const edit = {
+            orderId: 'full',
+            fromPrice: at(59_181.49),
+            fromNativeSize: 0.038,
+            reduceOnly: true,
+          };
+          for (const proposal of [
+            { ...edit, toPrice: at(59_000), toNativeSize: 0.038 },
+            { ...edit, toPrice: edit.fromPrice, toNativeSize: 0.037 },
+          ]) {
+            for (const mode of ['refuse', 'snap'] as const) {
+              const decision = decideStopEdit(bookOf(book), side, proposal, mode);
+              expect(decision).toMatchObject({ kind: 'refuse' });
+              if (decision.kind !== 'refuse') throw new Error('unbounded book admitted a risk-adding edit');
+              expect(decision.message).toContain('still unbounded');
+              expect(decision.message).toContain(`0.016 at ${at(59_028)}`);
+              expect(decision.messageInfo?.kind).toBe('stopEditUnbounded');
+            }
+          }
         });
 
         it(`${side}: a crossing edit from a bounded book refuses or keeps the partial-fill venue bounded`, () => {
@@ -14543,15 +14622,15 @@ describe("Luke's review (TEAL-485)", () => {
         const past = sideOf(book38971);
         // the stop-limit's limit stays within the buffer of its new trigger, and no entry fills in between
         const closer = edit(past, 'full', sideOf(withStop(book38971, 'full', 59_060)).stops[0].price);
-        expect(decideStopEdit(bookOf(past, isLong), side, closer, 'refuse')).toEqual({ kind: 'allow' });
-        expect(decideStopEdit(bookOf(past, isLong), side, closer, 'snap')).toEqual({ kind: 'allow' });
+        expect(decideStopEdit(bookOf(past, isLong), side, closer, 'refuse')).toMatchObject({ kind: 'allow' });
+        expect(decideStopEdit(bookOf(past, isLong), side, closer, 'snap')).toMatchObject({ kind: 'allow' });
         // cancels and closes go through; an opening still refuses `pastMarket`
         for (const id of ['e1', 'e2', 'r1']) {
-          expect(decideStopEdit(cancelled(bookOf(past, isLong), id), side, closer, 'refuse')).toEqual({
+          expect(decideStopEdit(cancelled(bookOf(past, isLong), id), side, closer, 'refuse')).toMatchObject({
             kind: 'allow',
           });
         }
-        expect(decideEnforcedRisk(bookOf(past, isLong), close)).toEqual({ kind: 'allow', why: 'reducing' });
+        expect(decideEnforcedRisk(bookOf(past, isLong), close)).toMatchObject({ kind: 'allow', why: 'reducing' });
         expect(decideEnforcedRisk(bookOf(past, isLong), opening())).toMatchObject({
           kind: 'refuse',
           reason: 'pastMarket',
