@@ -12,6 +12,12 @@ Package- and app-specific `CLAUDE.md` files still apply. Before editing package
 or app code, read the nearest `CLAUDE.md` and treat it as the more specific
 context.
 
+The native exchange image workflow pushes a per-attempt staging tag, retries
+keyless signing up to five times with backoff, then verifies the exact workflow
+identity before publishing `sdk-<sha>`. Its final check verifies that tag and
+requires the signed digest to match the build. Offline workflow tests live in
+`.github/tests/native-image-signing.test.cjs` and run in SDK checks.
+
 The host ownership observation/teardown contract lives in
 [`sdk-rs/README.md`](sdk-rs/README.md#host-ownership-observation-and-teardown).
 
