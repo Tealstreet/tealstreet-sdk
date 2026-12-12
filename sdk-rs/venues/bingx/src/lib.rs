@@ -91,6 +91,8 @@ pub struct Signed {
     params: Params,
     at: Option<ArrayAt>,
     resent: bool,
+    /// The clock the one resend was signed on, set only after a timestamp refusal.
+    resent_clock: Option<clock::Stamp>,
     custody: Option<managed::Custody>,
 }
 impl Signed {
@@ -378,7 +380,8 @@ impl Bingx {
         }
     }
 
-    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed) {
+    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed, body: &str) {
+        signed.resent_clock = sign::timestamp::refused(body).then(|| self.account.clock.stamp(cx));
         // A refused envelope cannot contribute rows or decode status to a
         // later successful physical attempt of the same logical candle read.
         if let Pending::Candles { rows, valid, .. } = &mut signed.inner {
@@ -1307,15 +1310,20 @@ impl Venue for Bingx {
                     return;
                 }
                 if !signed.resent && resend_refused(cx, response.body) {
-                    self.resend_managed(cx, *signed);
+                    self.resend_managed(cx, *signed, response.body);
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     match (&context, signed.inner) {
                         (Some(context), Pending::Candles { rows, valid, .. }) => {
                             self.candle_response_context(cx, context, response, rows, valid)
                         }
                         (_, pending) => self.on_response(cx, pending, response),
                     }
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
                 return;
@@ -1365,7 +1373,6 @@ impl Venue for Bingx {
             pending => pending,
         };
         if let Err(error) = success(response) {
-            let error = self.account.clock.annotate(cx, response.body, error);
             let typed = if matches!(pending, Pending::Candles { .. }) {
                 candle_rate_limit(&response, cx.protocol_now())
             } else {
@@ -1534,7 +1541,7 @@ impl Venue for Bingx {
                 self.clock_failed(cx, probe, &error);
             }
             Pending::Signed(signed) if !signed.resent && resend_refused(cx, response.body) => {
-                self.resend_managed(cx, *signed);
+                self.resend_managed(cx, *signed, response.body);
             }
             Pending::Signed(signed) => {
                 if signed.context().is_some() && matches!(&signed.inner, Pending::Candles { .. }) {
@@ -1557,7 +1564,12 @@ impl Venue for Bingx {
                     );
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     self.on_stream_error(cx, signed.inner, response);
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
             }
@@ -1580,14 +1592,17 @@ impl Venue for Bingx {
                 }
                 let typed = account::read_refusal(&response, cx.protocol_now());
                 self.note_ban(cx, &response);
-                let error = success(response).err().unwrap_or_else(|| {
-                    format!(
-                        "response did not contain the expected list: {}",
-                        response.body
-                    )
-                });
-                let error = self.account.clock.annotate(cx, response.body, error);
-                self.request_failed(cx, pending, &error, typed.as_ref());
+                self.request_failed(
+                    cx,
+                    pending,
+                    &success(response).err().unwrap_or_else(|| {
+                        format!(
+                            "response did not contain the expected list: {}",
+                            response.body
+                        )
+                    }),
+                    typed.as_ref(),
+                );
                 self.ban_wait_ms = None;
             }
         }

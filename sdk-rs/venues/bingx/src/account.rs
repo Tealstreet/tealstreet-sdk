@@ -1314,10 +1314,7 @@ impl Account {
         if let Some(error) = key_refusal(&response) {
             cx.startup_read_refused(&error);
         }
-        if let Some(error) = response_error(response, is_key)
-            .map(|error| request.named(error))
-            .map(|error| self.clock.annotate(cx, response.body, error))
-        {
+        if let Some(error) = response_error(response, is_key).map(|error| request.named(error)) {
             if matches!(request, Request::Keepalive { .. })
                 && (response.status == 404 || {
                     let m = error.to_ascii_lowercase();
@@ -1707,10 +1704,13 @@ impl Account {
         if let Some(error) = typed.filter(|error| error.kind == Some(ErrorKind::RateLimited)) {
             cx.retried_failure_error("bingx.account:private", error);
         } else {
-            cx.retried_failure(
-                "bingx.account:private",
-                format!("BingX private request failed: {error}"),
-            );
+            let message = format!("BingX private request failed: {error}");
+            match self.clock.detail.take() {
+                Some(detail) => {
+                    cx.retried_failure_detail("bingx.account:private", &message, &detail)
+                }
+                None => cx.retried_failure("bingx.account:private", message),
+            }
         }
         match request {
             Request::ListenKey { .. } => {

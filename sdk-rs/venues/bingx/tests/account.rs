@@ -2097,12 +2097,12 @@ fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps
 }
 
 #[test]
-fn a_final_timestamp_refusal_names_the_signing_clock_it_was_stamped_on() {
+fn a_final_timestamp_refusal_names_the_clock_its_resend_was_signed_on() {
     let failed = |h: &Harness| {
-        h.logs
+        h.events
             .iter()
-            .filter(|l| l.contains("private request failed"))
-            .cloned()
+            .filter(|e| e.message.contains("private request failed"))
+            .map(|e| (e.level, e.message.clone()))
             .collect::<Vec<_>>()
     };
     let mut h = Harness::new();
@@ -2110,30 +2110,43 @@ fn a_final_timestamp_refusal_names_the_signing_clock_it_was_stamped_on() {
     let orders = h.take(ORDERS);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
     let mode = h.take(MODE);
-    // The resend left before BingX's clock answered.
+    // BingX's clock answers before the resend is refused: the resend was still
+    // signed on the old offset, so the report names that one.
+    answer_server_time(&mut h);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
-    let first = failed(&h);
-    assert_eq!(first.len(), 1, "{:?}", h.logs);
+    let reported = failed(&h);
+    assert_eq!(reported.len(), 1, "{:?}", h.logs);
     assert!(
-        first[0].ends_with(
-            "(signing clock offset +0 ms, not measured against BingX; BingX clock read in flight)"
+        reported[0].1.ends_with(
+            " (resent at signing clock offset +0 ms, before BingX's clock read answered)"
         ),
         "{}",
-        first[0]
+        reported[0].1
     );
 
-    // After the measurement, a refusal stamped on BingX's own clock says so: the
-    // offset held, so the request arrived late (each refusal asks for a new read).
-    answer_server_time(&mut h);
+    // A resend signed on the measured offset and still refused arrived late.
     h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
     let orders = h.take(ORDERS);
     h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
-    let last = failed(&h).pop().unwrap();
+    let reported = failed(&h);
     assert!(
-        last.ends_with(
-            "(signing clock offset +3005 ms, measured against BingX; BingX clock read in flight)"
-        ),
-        "{last}"
+        reported[1]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
+        "{}",
+        reported[1].1
+    );
+
+    // Other refusals keep their message unchanged.
+    let balance = h.take(BALANCE);
+    h.reply(
+        balance.id,
+        200,
+        r#"{"code":100004,"msg":"denied","data":[]}"#,
+    );
+    assert_eq!(
+        failed(&h).last().unwrap().1,
+        "BingX private request failed: denied (100004) (balance read)"
     );
     answer_server_time(&mut h);
 }

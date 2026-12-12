@@ -15,27 +15,43 @@ const SERVER_TIME_TIMEOUT_MS: u32 = 5_000;
 pub(crate) struct State {
     pub(crate) reading: bool,
     pub(crate) measured: Option<f64>,
+    /// Set only while a resent read's final timestamp refusal is being reported.
+    pub(crate) detail: Option<String>,
+}
+
+/// The signing clock a timestamp-refused read was resent on.
+#[derive(Clone, Copy)]
+pub(crate) struct Stamp {
+    offset: f64,
+    measured: Option<f64>,
+    reading: bool,
 }
 
 impl State {
-    /// A final timestamp refusal names the signing clock it was stamped on: a
-    /// BingX-measured offset still in effect points at slow delivery, not drift.
-    pub(crate) fn annotate<P>(&self, cx: &Cx<'_, P>, body: &str, error: String) -> String {
-        if !crate::sign::timestamp::refused(body) {
-            return error;
+    pub(crate) fn stamp<P>(&self, cx: &Cx<'_, P>) -> Stamp {
+        Stamp {
+            offset: cx.protocol_now() - cx.now,
+            measured: self.measured,
+            reading: self.reading,
         }
-        let offset = cx.protocol_now() - cx.now;
-        let basis = match self.measured {
-            Some(measured) if (measured - offset).abs() < 1. => "measured against BingX".to_owned(),
-            Some(measured) => format!("BingX measured {measured:+.0} ms, since replaced"),
+    }
+}
+
+impl Stamp {
+    /// A resend refused on a BingX-measured offset points at late delivery, not drift.
+    pub(crate) fn describe(self) -> String {
+        let Stamp {
+            offset,
+            measured,
+            reading,
+        } = self;
+        let basis = match measured {
+            Some(m) if (m - offset).abs() < 1. => "measured against BingX".to_owned(),
+            _ if reading => "before BingX's clock read answered".to_owned(),
+            Some(m) => format!("BingX measured {m:+.0} ms, since replaced"),
             None => "not measured against BingX".to_owned(),
         };
-        let reading = if self.reading {
-            "; BingX clock read in flight"
-        } else {
-            ""
-        };
-        format!("{error} (signing clock offset {offset:+.0} ms, {basis}{reading})")
+        format!("resent at signing clock offset {offset:+.0} ms, {basis}")
     }
 }
 
