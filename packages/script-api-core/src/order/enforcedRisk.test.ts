@@ -1015,8 +1015,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
 
   it.each([1_400_001, 21_400_001])(
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
-    (seed, { task }) => {
-      task.meta.testBudget = { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' };
+    { timeout: 600_000, meta: { testBudget: { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' } } },
+    (seed) => {
       // Previously 40_000 runs took 75–105 s per seed in SDK checks (48968043239).
       // Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 retains the full sweep.
       const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 10_000);
@@ -1269,7 +1269,6 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(stats.heardConfirmed).toBeGreaterThan(RUNS / 1000);
       expect(stats.foldedFirst).toBeGreaterThan(RUNS / 3);
     },
-    600_000,
   );
 
   for (const side of [LONG, SHORT]) {
@@ -4366,8 +4365,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
 
   it.each([1, 20_000_001])(
     'never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order (seed %i)',
-    (seed, { task }) => {
-      task.meta.testBudget = { runsEnv: 'RISK_LEDGER_RUNS', reason: 'Full concurrent reservation-ledger sweep.' };
+    { timeout: 600_000, meta: { testBudget: { runsEnv: 'RISK_LEDGER_RUNS', reason: 'Full concurrent reservation-ledger sweep.' } } },
+    (seed) => {
       // A venue simulator in one-way or hedge mode: 2-5 overlapping opening sends on either side, each placed,
       // refused or silently lost. Placed ones fill in random chunks and may be cancelled or amended (several
       // amends in flight, by venue id before the ack included). Reduce-only closes and stop or take-profit
@@ -4385,7 +4384,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
       // Previously 40_000 runs took 105–110 s per seed in SDK checks (48968043239).
       // Keep routine CI below about 60 s; RISK_LEDGER_RUNS=40000 retains the full sweep.
-      const RUNS = Number(process.env.RISK_LEDGER_RUNS ?? 10_000);
+      const RUNS = Number(process.env.RISK_LEDGER_RUNS ?? 20_000);
       const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
       const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
       const RECORD = { long: 59_000, short: 61_000 };
@@ -4428,7 +4427,9 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         refusedEntryStops: 0,
       };
       for (let run = 0; run < RUNS; run++) {
-        const random = seededRandom(run + seed);
+        // Use bin midpoints across the original 40k seeds to retain broad census coverage.
+        const sample = RUNS < 40_000 ? Math.floor(((run + 0.5) * 40_000) / RUNS) : run;
+        const random = seededRandom(sample + seed);
         const pick = (n: number) => Math.floor(random() * n);
         const hedge = random() < 0.3;
         const LOT = random() < 0.15 ? 1e-10 : 0.001;
@@ -4670,7 +4671,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           );
           const fail = (what: string) =>
             new Error(
-              `run ${run}, after ${after}: ${what}: ${JSON.stringify({ hedge, LOT, start, sends, executions, landed, state })}`,
+              `run ${run} (sample ${sample}), after ${after}: ${what}: ${JSON.stringify({ hedge, LOT, start, sends, executions, landed, state })}`,
             );
           for (const side of [OrderSide.Buy, OrderSide.Sell]) {
             // an unsized close in flight opens nothing: the walk never prices it, so neither does this
@@ -5289,7 +5290,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         });
         tally(before, 'read');
         check('final read');
-        expect(ours(state), `run ${run}: ${JSON.stringify({ state, executions, clock })}`).toEqual(NO_RESERVATIONS);
+        expect(ours(state), `run ${run} (sample ${sample}): ${JSON.stringify({ state, executions, clock })}`).toEqual(NO_RESERVATIONS);
       }
       expect(stats.maxSends).toBe(5);
       // both modes, both sides, tiny lots, closes while nothing is held, amends of every kind, older orders
@@ -5325,7 +5326,6 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(stats.unconfirmedEntryStops).toBeGreaterThan(RUNS / 100);
       expect(stats.refusedEntryStops).toBeGreaterThan(RUNS / 100);
     },
-    600_000,
   );
 
   it('TEAL-504: an unanswered amend counts both sets of terms, and the venue floor holds its order at one', () => {
