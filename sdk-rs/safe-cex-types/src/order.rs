@@ -69,6 +69,14 @@ pub enum OrderStopTriggerType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum OrderStopScope {
+    #[serde(rename = "position")]
+    Position,
+    #[serde(rename = "standalone")]
+    Standalone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub enum OrderRejectReason {
     #[serde(rename = "PostOnly")]
     PostOnly,
@@ -82,6 +90,12 @@ pub enum OrderRejectReason {
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct OrderExtra {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_scope: Option<OrderStopScope>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -496,9 +510,33 @@ mod strict_codecs {
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OrderStopScope")]
+    enum WireOrderStopScope {
+        #[serde(rename = "position")]
+        Position,
+        #[serde(rename = "standalone")]
+        Standalone,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OrderStopScope {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireOrderStopScope::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
+                value,
+            ))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
     #[serde(remote = "super::OrderExtra")]
     #[serde(rename_all = "camelCase")]
     struct WireOrderExtra {
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        stop_scope: Option<OrderStopScope>,
         #[serde(
             default,
             deserialize_with = "deserialize_present",
@@ -981,6 +1019,18 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                 ],
+            );
+            crate::strict_decode::tests::string_union::<OrderStopScope>(
+                "OrderStopScope",
+                WireOrderStopScope::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                vec!["position".into(), "standalone".into()],
             );
             crate::strict_decode::tests::record::<OrderExtra>("OrderExtra");
             crate::strict_decode::tests::record::<Order>("Order");

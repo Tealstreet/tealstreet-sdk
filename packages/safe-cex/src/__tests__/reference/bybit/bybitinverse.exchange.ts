@@ -2655,6 +2655,7 @@ export class BybitInverseExchange extends BaseExchange {
 
     const remainingNative = o.leavesQty ? parseFloat(o.leavesQty) : subtract(o.qty ?? 0, v(o, 'cumExecQty') ?? 0);
     const price = parseFloat(oPrice);
+    const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
 
     const orders: Order[] = [
       {
@@ -2665,10 +2666,10 @@ export class BybitInverseExchange extends BaseExchange {
         side: ORDER_SIDE[o.side],
         ...this.remainingInStoreUnits(remainingNative, price),
         price,
-        amount: (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0),
+        amount,
         filled: parseFloat(v(o, 'cumExecQty') ?? 0),
-        reduceOnly,
-        close: closeOnTrigger,
+        reduceOnly: reduceOnly || closeOnTrigger,
+        close: closeOnTrigger && (tpslMode === 'Full' || amount === 0),
         info: o,
         timeInForce,
         lastUpdate: virtualClock.getCurrentTimeMs(),
