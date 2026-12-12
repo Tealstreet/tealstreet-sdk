@@ -1,0 +1,607 @@
+import type { OrderPartResult } from '../api/CoreApi.types';
+import type { HostAcknowledgedOpening, HostBindings, HostExchange, HostOpeningOrderPolicy } from './HostBindings';
+import type { Order, PlaceOrderOpts, Position } from '../../../safe-cex/src/types';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { nativeFixture } from '../../../safe-cex/src/__tests__/cutover/nativeFixture';
+import {
+  capturePlacementIntent,
+  placementLegIntent,
+  runWithPlacementIntent,
+} from '../../../safe-cex/src/placementIntentContext';
+import { FrameStore } from '../../../safe-cex/src/store/frameStore';
+import { OrderSide, OrderType, PositionSide } from '../../../safe-cex/src/types';
+import { InProcessProxy } from '../proxy/InProcessProxy';
+import { createCoreAdapter } from './createCoreAdapter';
+
+const symbol = 'BTCUSDT';
+const limit = (amount = 2): PlaceOrderOpts => ({
+  symbol,
+  type: OrderType.Limit,
+  side: OrderSide.Buy,
+  amount,
+  price: 100,
+});
+const close = (amount = 2): PlaceOrderOpts => ({
+  symbol,
+  type: OrderType.Market,
+  side: OrderSide.Sell,
+  amount,
+  reduceOnly: true,
+});
+const flip = (amount = 15): PlaceOrderOpts => ({
+  symbol,
+  type: OrderType.Market,
+  side: OrderSide.Sell,
+  amount,
+  stopLoss: 110,
+});
+const position: Position = {
+  id: 'long',
+  symbol,
+  side: PositionSide.Long,
+  contracts: 10,
+  notional: 1000,
+  entryPrice: 100,
+  leverage: 1,
+  unrealizedPnl: 0,
+  liquidationPrice: null,
+};
+
+const deferred = () => {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+};
+
+const allowed = (
+  order: PlaceOrderOpts,
+  beforeSend: HostAcknowledgedOpening['beforeSend'] = async () => {},
+): HostAcknowledgedOpening => ({
+  order,
+  beforeSend,
+  reserve: () => () => {},
+});
+
+function fixture(policy?: HostOpeningOrderPolicy) {
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture({
+      markets: [
+        {
+          id: symbol,
+          symbol,
+          base: 'BTC',
+          quote: 'USDT',
+          active: true,
+          contractSize: 1,
+          isSpot: false,
+          precision: { amount: 0.1, price: 1 },
+          limits: { amount: { min: 0.1, max: 100 }, leverage: { min: 1, max: 100 } },
+        },
+      ],
+      positions: [position],
+      tickers: [{ symbol, last: 100, mark: 100 }],
+      orders: [
+        {
+          id: 'resting',
+          symbol,
+          type: OrderType.Limit,
+          side: OrderSide.Buy,
+          amount: 1,
+          remaining: 1,
+          filled: 0,
+          price: 100,
+          reduceOnly: false,
+          status: 'open',
+        } as Order,
+      ],
+    }),
+  );
+  const sent: PlaceOrderOpts[][] = [];
+  const intents: (string | undefined)[] = [];
+  const send = (orders: PlaceOrderOpts[]) => {
+    sent.push(orders.map((order) => ({ ...order })));
+    intents.push(capturePlacementIntent()?.id);
+    return Promise.resolve([`venue-${sent.length}`]);
+  };
+  const placeOrder = vi.fn((order: PlaceOrderOpts) => send([order]));
+  const placeOrders = vi.fn(send);
+  const cancelOrders = vi.fn(async () => {});
+  const exchange: HostExchange = {
+    name: 'binance',
+    capabilities: { enforcesReduceOnly: true },
+    store,
+    placeOrder,
+    placeOrders,
+    cancelOrders,
+  };
+  const host: HostBindings = {
+    getExchange: () => exchange,
+    getStore: () => store,
+    readActiveAccount: () => 'main',
+    readActiveSymbol: () => symbol,
+    readStreamingAccounts: () => ['main'],
+    readAllAccounts: () => [{ name: 'main' }],
+    readOrderbook: () => undefined,
+    ...(policy ? { openingOrderPolicy: () => policy } : {}),
+  };
+  return {
+    adapter: createCoreAdapter(host),
+    host,
+    exchange,
+    store,
+    sent,
+    intents,
+    placeOrder,
+    placeOrders,
+    cancelOrders,
+  };
+}
+
+const policy = (admit: HostOpeningOrderPolicy['admit'], timeoutMs?: number): HostOpeningOrderPolicy => ({
+  admit,
+  reduceOnlyMarket: () => true,
+  ...(timeoutMs === undefined ? {} : { timeoutMs }),
+});
+const part = (
+  kind: OrderPartResult['kind'],
+  amount: number,
+  outcome: OrderPartResult['outcome'],
+  orderIds: string[] = [],
+) => ({
+  kind,
+  amount,
+  outcome,
+  orderIds,
+});
+
+afterEach(() => vi.useRealTimers());
+
+describe('acknowledged program dispatch', () => {
+  it('the existing beforeSend contract also dispatches mixed closes before its shared acknowledgement', async () => {
+    const ack = deferred();
+    const beforeSend = vi.fn(() => ack.promise);
+    const reserve = vi.fn(() => vi.fn());
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, beforeSend, reserve });
+    const pending = f.adapter.placeOrders([limit(), close(), flip()], 'main');
+    expect(f.sent).toEqual([[close()], [close(8)]]);
+    expect(reserve).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(beforeSend).toHaveBeenCalledOnce());
+    ack.resolve();
+    const result = await pending;
+    expect(f.sent.slice(2)).toEqual([[limit()], [{ ...flip(), amount: 7 }]]);
+    expect(result.results?.[0].parts[0].outcome).toBe('accepted');
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+    expect(result.results?.[2].parts.map((part) => [part.kind, part.amount, part.outcome])).toEqual([
+      ['closing', 8, 'accepted'],
+      ['opening', 7, 'accepted'],
+    ]);
+    expect(beforeSend).toHaveBeenCalledOnce();
+  });
+
+  it('a refusal through the existing hook returns per-order results beside the accepted close', async () => {
+    const settle = vi.fn();
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({
+      orders,
+      reserve: () => settle,
+      beforeSend: async () => {
+        throw new Error('Shared fold refused');
+      },
+    });
+    const result = await f.adapter.placeOrders([limit(), close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    expect(result.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Shared fold refused' });
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+  });
+
+  it('a synchronous existing admission refusal cannot hold a mixed close or a flip close', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = () => {
+      throw new Error('Opening refused');
+    };
+    const result = await f.adapter.placeOrders([limit(), close(), flip()], 'main');
+    expect(f.sent).toEqual([[close()], [close(8)]]);
+    expect(result.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Opening refused' });
+    expect(result.results?.[2].parts.map((part) => [part.kind, part.outcome])).toEqual([
+      ['closing', 'accepted'],
+      ['opening', 'notSent'],
+    ]);
+  });
+
+  it('the existing hook times out without sending late openings or holding the close', async () => {
+    vi.useFakeTimers();
+    const ack = deferred();
+    const settle = vi.fn();
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({
+      orders,
+      reserve: () => settle,
+      beforeSend: () => ack.promise,
+    });
+    const pending = f.adapter.placeOrders([close(), limit()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+    expect(result.results?.[1].parts[0]).toMatchObject({
+      outcome: 'notSent',
+      error: 'Opening acknowledgement timed out; order not sent',
+    });
+    ack.resolve();
+    await Promise.resolve();
+    expect(f.sent).toEqual([[close()]]);
+    expect(settle).toHaveBeenCalledOnce();
+  });
+
+  it('dispatches closes immediately while each opening waits, and reports each input through the proxy', async () => {
+    const ack = deferred();
+    const settle = vi.fn();
+    const reserve = vi.fn(() => settle);
+    const admit = vi.fn((orders: readonly PlaceOrderOpts[]) =>
+      orders.map((order) => ({ ...allowed(order, () => ack.promise), reserve })),
+    );
+    const f = fixture(policy(admit));
+    const pending = new InProcessProxy(f.adapter).callWrite('placeOrders', [
+      [
+        { ...limit(), account: 'main' },
+        { ...close(), account: 'main' },
+        { ...limit(3), account: 'main' },
+      ],
+    ]);
+    expect(f.sent).toEqual([[close()]]);
+    expect(admit).toHaveBeenCalledWith([limit(), limit(3)]);
+    expect(reserve).toHaveBeenCalledTimes(2);
+    await f.adapter.cancelOrder('resting', { account: 'main' });
+    expect(f.cancelOrders).toHaveBeenCalledOnce();
+    expect(f.sent).toHaveLength(1);
+    ack.resolve();
+    await expect(pending).resolves.toEqual({
+      orderIds: ['venue-2', 'venue-1', 'venue-3'],
+      results: [
+        { index: 0, parts: [part('opening', 2, 'accepted', ['venue-2'])] },
+        { index: 1, parts: [part('closing', 2, 'accepted', ['venue-1'])] },
+        { index: 2, parts: [part('opening', 3, 'accepted', ['venue-3'])] },
+      ],
+    });
+    expect(settle.mock.calls.map(([value]) => value.ids)).toEqual([['venue-2'], ['venue-3']]);
+  });
+
+  it('retains an accepted close when synchronous admission refuses the openings', async () => {
+    const f = fixture(
+      policy(() => {
+        throw new Error('No stop is available');
+      }),
+    );
+    const pending = f.adapter.placeOrders([limit(), close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    await expect(pending).resolves.toMatchObject({
+      orderIds: ['venue-1'],
+      results: [
+        { index: 0, parts: [{ ...part('opening', 2, 'notSent'), error: 'No stop is available' }] },
+        { index: 1, parts: [part('closing', 2, 'accepted', ['venue-1'])] },
+      ],
+    });
+  });
+
+  it.each(['refusal', 'error'] as const)('an acknowledgement %s withholds only that opening', async (kind) => {
+    const failure = Object.assign(new Error(kind === 'refusal' ? 'Opening exceeds max loss' : 'Record unavailable'), {
+      outcome: 'unknown',
+    });
+    const settle = vi.fn();
+    const f = fixture(
+      policy((orders) =>
+        orders.map((order, i) => ({
+          ...allowed(order, async () => {
+            if (i === 0) throw failure;
+          }),
+          reserve: () => settle,
+        })),
+      ),
+    );
+    const pending = f.adapter.placeOrders([limit(), close(), limit(3)], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    const result = await pending;
+    expect(result.results?.[0].parts).toEqual([{ ...part('opening', 2, 'notSent'), error: failure.message }]);
+    expect(result.results?.[1].parts).toEqual([part('closing', 2, 'accepted', ['venue-1'])]);
+    expect(result.results?.[2].parts).toEqual([part('opening', 3, 'accepted', ['venue-2'])]);
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(settle).toHaveBeenCalledWith({
+      error: expect.objectContaining({ outcome: 'notSent', message: failure.message }),
+    });
+  });
+
+  it('times out a hung hook, aborts it and never sends after a late acknowledgement', async () => {
+    vi.useFakeTimers();
+    const ack = deferred();
+    const settle = vi.fn();
+    let signal: AbortSignal | undefined;
+    const f = fixture(
+      policy(
+        (orders) =>
+          orders.map((order) => ({
+            ...allowed(order, (incoming) => {
+              signal = incoming;
+              return ack.promise;
+            }),
+            reserve: () => settle,
+          })),
+        25,
+      ),
+    );
+    const pending = f.adapter.placeOrders([limit(), close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    await vi.advanceTimersByTimeAsync(25);
+    const result = await pending;
+    expect(signal?.aborted).toBe(true);
+    expect(result.results?.[0].parts).toEqual([
+      { ...part('opening', 2, 'notSent'), error: 'Opening acknowledgement timed out; order not sent' },
+    ]);
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+    ack.resolve();
+    await Promise.resolve();
+    expect(f.sent).toEqual([[close()]]);
+    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('sends a flip close as reduce-only without entry brackets, then its opening after acknowledgement', async () => {
+    const ack = deferred();
+    const admit = vi.fn((orders: readonly PlaceOrderOpts[]) =>
+      orders.map((order) => allowed(order, () => ack.promise)),
+    );
+    const f = fixture(policy(admit));
+    const pending = f.adapter.placeOrders([flip()], 'main');
+    expect(f.sent).toEqual([[close(10)]]);
+    expect(admit).toHaveBeenCalledWith([{ ...flip(), amount: 5 }]);
+    ack.resolve();
+    await expect(pending).resolves.toEqual({
+      orderIds: ['venue-1', 'venue-2'],
+      results: [
+        {
+          index: 0,
+          parts: [part('closing', 10, 'accepted', ['venue-1']), part('opening', 5, 'accepted', ['venue-2'])],
+        },
+      ],
+    });
+    expect(f.sent[1]).toEqual([{ ...flip(), amount: 5 }]);
+  });
+
+  it('reports a refused flip opening beside its already dispatched close', async () => {
+    const f = fixture(
+      policy((orders) =>
+        orders.map((order) =>
+          allowed(order, async () => {
+            throw new Error('No opening fits');
+          }),
+        ),
+      ),
+    );
+    const result = await f.adapter.placeOrders([flip()], 'main');
+    expect(f.sent).toEqual([[close(10)]]);
+    expect(result.results?.[0].parts).toEqual([
+      part('closing', 10, 'accepted', ['venue-1']),
+      { ...part('opening', 5, 'notSent'), error: 'No opening fits' },
+    ]);
+  });
+
+  it('gives a later opposite market order no closing credit already sent by this batch', async () => {
+    const ack = deferred();
+    const admit = vi.fn((orders: readonly PlaceOrderOpts[]) =>
+      orders.map((order) => allowed(order, () => ack.promise)),
+    );
+    const f = fixture(policy(admit));
+    const pending = f.adapter.placeOrders([close(8), flip()], 'main');
+    expect(f.sent).toEqual([[close(8)], [close(2)]]);
+    expect(admit).toHaveBeenCalledWith([{ ...flip(), amount: 13 }]);
+    ack.resolve();
+    await pending;
+  });
+
+  it('does not give resting opposite entries the market close exemption', async () => {
+    const ack = deferred();
+    const f = fixture(policy((orders) => orders.map((order) => allowed(order, () => ack.promise))));
+    const pending = f.adapter.placeOrders([{ ...limit(), side: OrderSide.Sell }], 'main');
+    expect(f.sent).toEqual([]);
+    ack.resolve();
+    await pending;
+  });
+
+  it('an invalid opening does not prevent later valid closes', async () => {
+    const f = fixture(policy((orders) => orders.map((order) => allowed(order))));
+    const result = await f.adapter.placeOrders([limit(NaN), close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    expect(result.results?.[0].parts[0].outcome).toBe('notSent');
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+  });
+
+  it('close-only calls do not consult admission or construct an acknowledgement timer', async () => {
+    vi.useFakeTimers();
+    const admit = vi.fn(() => {
+      throw new Error('must not gate closes');
+    });
+    const f = fixture(policy(admit));
+    const pending = f.adapter.placeOrders([close()], 'main');
+    expect(f.sent).toEqual([[close()]]);
+    expect(admit).not.toHaveBeenCalled();
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('an ordinary market closer goes immediately as reduce-only without consulting admission', async () => {
+    const admit = vi.fn(() => {
+      throw new Error('must not gate closes');
+    });
+    const f = fixture(policy(admit));
+    const pending = f.adapter.placeOrders(
+      [{ symbol, type: OrderType.Market, side: OrderSide.Sell, amount: 8 }],
+      'main',
+    );
+    expect(f.sent).toEqual([[close(8)]]);
+    expect(admit).not.toHaveBeenCalled();
+    await expect(pending).resolves.toMatchObject({
+      results: [{ index: 0, parts: [part('closing', 8, 'accepted', ['venue-1'])] }],
+    });
+  });
+
+  it('retains venue uncertainty and known child IDs on its own part', async () => {
+    const f = fixture(policy((orders) => orders.map((order) => allowed(order))));
+    f.placeOrders.mockRejectedValueOnce(
+      Object.assign(new Error('Reply lost; close may still be open'), {
+        outcome: 'unknown',
+        partialOrderIds: ['known-child'],
+      }),
+    );
+    const result = await f.adapter.placeOrders([close(), limit()], 'main');
+    expect(result.results?.[0].parts).toEqual([
+      { ...part('closing', 2, 'unknown', ['known-child']), error: 'Reply lost; close may still be open' },
+    ]);
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+    expect(result.orderIds).toEqual(['known-child', 'venue-1']);
+  });
+
+  it('owner replacement withholds openings without discarding an earlier close receipt', async () => {
+    const ack = deferred();
+    const f = fixture(policy((orders) => orders.map((order) => allowed(order, () => ack.promise))));
+    const pending = f.adapter.placeOrders([close(), limit()], 'main');
+    const successor = { ...f.exchange, placeOrders: vi.fn(async () => ['wrong-owner']) };
+    f.host.getExchange = () => successor;
+    ack.resolve();
+    const result = await pending;
+    expect(result.results?.[0].parts[0]).toEqual(part('closing', 2, 'accepted', ['venue-1']));
+    expect(result.results?.[1].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Account changed before send' });
+    expect(successor.placeOrders).not.toHaveBeenCalled();
+  });
+
+  it.each(['single', 'batch'] as const)(
+    'retains distinct caller placement identities through a %s flip wait',
+    async (kind) => {
+      const id = '019a9b43-1000-7000-8000-000000000001';
+      const f = fixture(
+        policy((orders) =>
+          orders.map((order) =>
+            allowed(order, async () => {
+              await Promise.resolve();
+            }),
+          ),
+        ),
+      );
+      await runWithPlacementIntent(id, () =>
+        kind === 'single' ? f.adapter.placeOrder(flip(), 'main') : f.adapter.placeOrders([flip()], 'main'),
+      );
+      // Capture the timestamp from the shared parser instead of inferring UUID encoding in this fixture.
+      const captured = runWithPlacementIntent(id, () => capturePlacementIntent()!);
+      expect(f.intents).toEqual([
+        placementLegIntent(captured, 'order:0:closing').id,
+        placementLegIntent(captured, 'order:0:opening').id,
+      ]);
+      expect(capturePlacementIntent()).toBeUndefined();
+    },
+  );
+
+  it('a failed single opening keeps its original refusal as a rejected promise', async () => {
+    const failure = new Error('No stop available');
+    const f = fixture(
+      policy((orders) =>
+        orders.map((order) =>
+          allowed(order, async () => {
+            throw failure;
+          }),
+        ),
+      ),
+    );
+    await expect(f.adapter.placeOrder(limit(), 'main')).rejects.toBe(failure);
+    expect(f.sent).toEqual([]);
+  });
+
+  it('reports the admitted size and sizing reason when a capped opening is withheld', async () => {
+    const sizing = {
+      symbol,
+      requestedSize: 2,
+      sentSize: 0.5,
+      maxLoss: 100,
+      currency: 'USDT',
+      reason: 'Sized down to 0.5',
+    };
+    const f = fixture(
+      policy((orders) =>
+        orders.map((order) => ({
+          ...allowed({ ...order, amount: 0.5 }, async () => {
+            throw new Error('Fold unavailable');
+          }),
+          sizing,
+        })),
+      ),
+    );
+    const result = await f.adapter.placeOrders([limit(), close()], 'main');
+    expect(result.results?.[0].parts).toEqual([
+      { ...part('opening', 0.5, 'notSent'), error: 'Fold unavailable', sizing },
+    ]);
+    expect(f.sent).toEqual([[close()]]);
+  });
+
+  it('rejects a noncanonical host size without withholding a valid sibling opening or close', async () => {
+    const f = fixture(
+      policy((orders) => orders.map((order, i) => allowed({ ...order, amount: i === 0 ? 0.54 : order.amount }))),
+    );
+    const result = await f.adapter.placeOrders([limit(), close(), limit(3)], 'main');
+    expect(result.results?.[0].parts[0]).toMatchObject({
+      outcome: 'notSent',
+      error: 'Opening admission returned an unrounded order',
+    });
+    expect(result.results?.[1].parts[0].outcome).toBe('accepted');
+    expect(result.results?.[2].parts[0].outcome).toBe('accepted');
+    expect(f.sent).toEqual([[close()], [limit(3)]]);
+  });
+
+  it('retains an accepted receipt and settles once if its reservation publication throws', async () => {
+    const settle = vi.fn(() => {
+      throw new Error('Ledger publication failed');
+    });
+    const f = fixture(policy((orders) => orders.map((order) => ({ ...allowed(order), reserve: () => settle }))));
+    const result = await f.adapter.placeOrders([limit()], 'main');
+    expect(result.results?.[0].parts).toEqual([
+      {
+        ...part('opening', 2, 'accepted', ['venue-1']),
+        error: 'Order accepted; reservation settlement failed: Ledger publication failed',
+      },
+    ]);
+    expect(settle).toHaveBeenCalledOnce();
+    expect(f.sent).toHaveLength(1);
+  });
+
+  it('one stalled acknowledgement does not hold another opening after its own acknowledgement', async () => {
+    const slow = deferred();
+    const fast = deferred();
+    const f = fixture(
+      policy((orders) => orders.map((order, i) => allowed(order, () => (i === 0 ? slow.promise : fast.promise)))),
+    );
+    const pending = f.adapter.placeOrders([limit(), close(), limit(3)], 'main');
+    fast.resolve();
+    await vi.waitFor(() => expect(f.sent).toEqual([[close()], [limit(3)]]));
+    slow.resolve();
+    await pending;
+    expect(f.sent).toEqual([[close()], [limit(3)], [limit()]]);
+  });
+
+  it.each(['absent', 'off'] as const)(
+    'with policy %s, preserves master batch bytes, dispatch timing and aggregate receipt',
+    async (mode) => {
+      const f = fixture();
+      if (mode === 'off') f.host.openingOrderPolicy = () => undefined;
+      const orders = [limit(2.09), close(), flip()];
+      const pending = f.adapter.placeOrders(orders, 'main');
+      expect(JSON.stringify(f.sent)).toBe(JSON.stringify([[limit(2.1), close(), flip()]]));
+      expect(f.placeOrders).toHaveBeenCalledOnce();
+      expect(f.placeOrder).not.toHaveBeenCalled();
+      expect(JSON.stringify(await pending)).toBe('{"orderIds":["venue-1"]}');
+    },
+  );
+});

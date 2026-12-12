@@ -117,16 +117,28 @@ before editing:
   the host reports requested size, sent size and why (a toast, an Agent
   outcome, and `sizing` on `placeOrder` / `placeOrders` results,
   `OpeningOrderSizing`, Core API 2.1.0). Programs reach the gate through
-  `HostBindings.admitOpeningOrders`, which `createCoreAdapter` calls after
-  the reduce-only clamp, reserves synchronously, and awaits the optional
-  admission's `beforeSend` durable bracket acknowledgement (TEAL-465) before
-  sending. A failed acknowledgement releases the reservation as `notSent` and
-  preserves the original refusal; no venue call runs. After an acknowledgement,
-  the adapter re-reads the captured account through the host and refuses an engine
-  replacement before writing. It captures the caller placement intent before the
-  wait and restores it only around the native dispatch, never as ambient async state.
-  Without the hook, dispatch timing is unchanged.
-  The reservation then settles with the send's outcome. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
+  `HostBindings.admitOpeningOrders` for synchronous native batches. An optional
+  `HostBindings.openingOrderPolicy(account)` selects acknowledged dispatch, returning
+  undefined when OFF. Every close starts immediately, including the reduce-only part
+  of a market flip; only the opening parts reach the policy's `admit` callback.
+  Each returned `HostAcknowledgedOpening` owns its reservation and `beforeSend`
+  acknowledgement. Failure or the bounded timeout withholds only that opening and
+  settles it once as `notSent`. Timeout aborts the callback signal; late resolution
+  never sends. Accepted, rejected, unknown and withheld parts retain separate receipts
+  in `PlaceOrdersResult.results` (Core API 2.2.0), indexed by the original batch.
+  A single flip exposes both receipts in `PlaceOrderResult.parts`; a failed single
+  opening still rejects with its original refusal. Native uncertainty stays unknown.
+  The host must price the callback's parts as openings, even while its position
+  snapshot still shows the close already dispatched. Resting entries earn no closing
+  credit; one-way market splitting requires the policy's proven `reduceOnlyMarket`.
+  Distinct child placement intents retain the caller's timestamp across the wait,
+  and account replacement withholds openings without losing earlier close receipts.
+  The existing admission's optional `beforeSend` also selects partial dispatch:
+  its shared hook runs once for openings, never before closes. Its shared reservation
+  stays uncertain for mixed/split native receipts until fresh venue evidence; the
+  per-opening policy supplies independent settlement. Without either acknowledgement
+  contract, native payloads, dispatch timing and receipts remain unchanged.
+  Cancels never consult the policy. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
   survives only for re-checks that must not cap twice. Chase/TWAP still do
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;

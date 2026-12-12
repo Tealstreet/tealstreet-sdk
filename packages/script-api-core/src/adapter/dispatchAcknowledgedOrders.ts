@@ -1,0 +1,309 @@
+import type { Market, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
+import type { BatchOrderResult, OrderPartResult, PlaceOrdersResult } from '../api/CoreApi.types';
+import type { HostAcknowledgedOpening, HostOpeningAdmission, HostOpeningOrderPolicy } from './HostBindings';
+
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
+import {
+  capturePlacementIntent,
+  placementLegIntent,
+  runWithPlacementIntent,
+} from '../../../safe-cex/src/placementIntentContext';
+import { OrderType } from '@tealstreet/safe-cex/src/types';
+
+import { classifyExposure } from '../order/enforcedRisk';
+import { isStopLikeOrderType } from '../order/orderPricing';
+
+interface Part {
+  readonly index: number;
+  readonly kind: OrderPartResult['kind'];
+  readonly order: PlaceOrderOpts;
+  readonly sizing?: HostAcknowledgedOpening['sizing'];
+}
+
+interface DispatchInputs {
+  readonly orders: readonly PlaceOrderOpts[];
+  readonly policy: HostOpeningOrderPolicy;
+  readonly market: (symbol: string) => Market;
+  readonly positions: (symbol: string) => readonly Position[];
+  readonly prepare: (order: PlaceOrderOpts) => PlaceOrderOpts;
+  readonly dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>;
+  readonly assertCurrent: () => void;
+  readonly batchAdmission?: HostOpeningAdmission;
+}
+
+interface AcknowledgedOrdersResult extends PlaceOrdersResult {
+  readonly results: readonly BatchOrderResult[];
+}
+
+const messageOf = (error: unknown): string => {
+  try {
+    return error instanceof Error ? error.message : String(error);
+  } catch {
+    return 'Order outcome unavailable';
+  }
+};
+const notSent = (message: string) => Object.assign(new Error(message), { outcome: 'notSent' as const });
+
+const acknowledge = async (admission: HostAcknowledgedOpening, timeoutMs = 5_000): Promise<void> => {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw notSent('Opening acknowledgement timeout is invalid');
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      admission.beforeSend(controller.signal),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = notSent('Opening acknowledgement timed out; order not sent');
+          reject(error);
+          controller.abort(error);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Every close starts synchronously; only opening parts cross the acknowledgement boundary. */
+export const dispatchAcknowledgedOrders = async ({
+  orders,
+  policy,
+  market,
+  positions,
+  prepare,
+  dispatch,
+  assertCurrent,
+  batchAdmission,
+}: DispatchInputs): Promise<{
+  readonly result: AcknowledgedOrdersResult;
+  readonly failure?: { readonly error: unknown };
+}> => {
+  const intent = capturePlacementIntent();
+  const results: OrderPartResult[][] = orders.map(() => []);
+  const openings: Part[] = [];
+  const pending: Promise<void>[] = [];
+  const closingCredit = new Map<string, number>();
+  let firstFailure: { error: unknown } | undefined;
+  let settleBatch: ReturnType<HostOpeningAdmission['reserve']> | undefined;
+  let sharedAcknowledgement: Promise<void> | undefined;
+
+  const fail = (part: Part, error: unknown, sent: boolean): void => {
+    firstFailure ??= { error };
+    let details: ReturnType<typeof serializeCommandError>;
+    try {
+      details = serializeCommandError(error);
+    } catch {
+      details = { message: messageOf(error) };
+    }
+    const outcome = details.outcome ?? 'unknown';
+    results[part.index].push(
+      Object.freeze({
+        kind: part.kind,
+        amount: part.order?.amount ?? 0,
+        outcome: sent ? (outcome === 'notSent' && details.partialOrderIds?.length ? 'unknown' : outcome) : 'notSent',
+        orderIds: Object.freeze(sent ? [...(details.partialOrderIds ?? [])] : []),
+        error: details.message,
+        ...(part.sizing ? { sizing: part.sizing } : {}),
+      }),
+    );
+  };
+
+  const send = async (part: Part, admission?: HostAcknowledgedOpening): Promise<void> => {
+    let settle: ReturnType<HostAcknowledgedOpening['reserve']> | undefined;
+    let sent = false;
+    let settled = false;
+    let effective = part;
+    try {
+      const order = Object.freeze({ ...(admission?.order ?? part.order) });
+      effective = { ...part, order, ...(admission?.sizing ? { sizing: admission.sizing } : {}) };
+      if (admission) {
+        settle = admission.reserve();
+        await acknowledge(admission, policy.timeoutMs);
+      }
+      assertCurrent();
+      const child = intent ? placementLegIntent(intent, `order:${part.index}:${part.kind}`) : undefined;
+      sent = true;
+      const ids = await runWithPlacementIntent(child?.id, () => dispatch(order));
+      results[part.index].push(
+        Object.freeze({
+          kind: part.kind,
+          amount: order.amount,
+          outcome: 'accepted',
+          orderIds: Object.freeze([...ids]),
+          ...(admission?.sizing ? { sizing: admission.sizing } : {}),
+        }),
+      );
+      settled = true;
+      settle?.({ ids });
+    } catch (error) {
+      if (settled) {
+        // Ledger publication cannot turn an accepted venue receipt into a second failed part.
+        firstFailure ??= { error };
+        const parts = results[part.index];
+        parts[parts.length - 1] = Object.freeze({
+          ...parts[parts.length - 1],
+          error: `Order accepted; reservation settlement failed: ${messageOf(error)}`,
+        });
+        return;
+      }
+      try {
+        settle?.({ error: sent ? error : notSent(messageOf(error)) });
+      } catch (settlementError) {
+        firstFailure ??= { error: settlementError };
+      }
+      fail(effective, error, sent);
+    }
+  };
+
+  for (const [index, source] of orders.entries()) {
+    const original: Part = {
+      index,
+      kind: source?.reduceOnly || source?.close || isStopLikeOrderType(source?.type) ? 'closing' : 'opening',
+      order: source,
+    };
+    try {
+      const order = prepare(source);
+      const closeOnly = order.reduceOnly === true || order.close === true || isStopLikeOrderType(order.type);
+      const key = JSON.stringify([order.symbol, order.side]);
+      const exposure = closeOnly
+        ? { reducingSize: order.amount, openingSize: 0 }
+        : classifyExposure(
+            {
+              side: order.side,
+              legs: [
+                {
+                  price: order.price ?? 1,
+                  nativeSize: order.amount,
+                  marketFilled: order.type === OrderType.Market,
+                  ...(order.triggerPrice !== undefined ? { trigger: order.triggerPrice } : {}),
+                },
+              ],
+            },
+            positions(order.symbol),
+            market(order.symbol),
+            {
+              pendingCloses: closingCredit.get(key) ?? 0,
+              reduceOnlyMarket: policy.reduceOnlyMarket(order.symbol),
+            },
+          );
+      if (closeOnly || exposure.reducingSize > 0) {
+        let closing = order;
+        if (!closeOnly) {
+          const {
+            stopLoss: _stop,
+            takeProfit: _take,
+            slTriggerType: _sl,
+            tpTriggerType: _tp,
+            clientOrderId: _id,
+            ...rest
+          } = order;
+          closing = prepare({ ...rest, amount: exposure.reducingSize, reduceOnly: true });
+        }
+        closingCredit.set(key, (closingCredit.get(key) ?? 0) + (closing.amount || Infinity));
+        pending.push(send({ index, kind: 'closing', order: closing }));
+      }
+      if (!closeOnly && exposure.openingSize > 0) {
+        openings.push({ index, kind: 'opening', order: Object.freeze({ ...order, amount: exposure.openingSize }) });
+      }
+    } catch (error) {
+      fail(original, error, false);
+    }
+  }
+
+  if (openings.length > 0) {
+    try {
+      if (batchAdmission) settleBatch = batchAdmission.reserve();
+      const admissions = batchAdmission
+        ? openings.map((part) => {
+            const admitted = batchAdmission.orders[part.index];
+            return {
+              order: { ...admitted, amount: admitted.amount - (orders[part.index].amount - part.order.amount) },
+              reserve: () => () => {},
+              beforeSend: () => (sharedAcknowledgement ??= Promise.resolve().then(() => batchAdmission.beforeSend!())),
+            };
+          })
+        : policy.admit(Object.freeze(openings.map((part) => part.order)));
+      if (admissions.length !== openings.length) throw notSent('Opening admission did not answer every order');
+      for (const [i, part] of openings.entries()) {
+        try {
+          const admission = admissions[i];
+          if (
+            admission.order.symbol !== part.order.symbol ||
+            admission.order.side !== part.order.side ||
+            admission.order.type !== part.order.type ||
+            admission.order.reduceOnly ||
+            admission.order.close ||
+            admission.order.amount > part.order.amount ||
+            typeof admission.beforeSend !== 'function'
+          ) {
+            throw notSent('Opening admission changed the order identity or increased its size');
+          }
+          const order = prepare(admission.order);
+          if (order.amount > part.order.amount) throw notSent('Opening admission increased the order size');
+          if (
+            ['amount', 'price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
+              (field) => order[field as keyof PlaceOrderOpts] !== admission.order[field as keyof PlaceOrderOpts],
+            )
+          ) {
+            throw notSent('Opening admission returned an unrounded order');
+          }
+          pending.push(send(part, { ...admission, order }));
+        } catch (error) {
+          fail(part, error, false);
+        }
+      }
+    } catch (error) {
+      for (const part of openings) fail(part, error, false);
+    }
+  }
+
+  await Promise.all(pending);
+  const rows = results.map((parts, index) =>
+    Object.freeze({
+      index,
+      parts: Object.freeze(parts.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'closing' ? -1 : 1))),
+    }),
+  );
+  const orderIds = Object.freeze(rows.flatMap((row) => row.parts.flatMap((part) => part.orderIds)));
+  const sizing = rows.flatMap((row) => row.parts.flatMap((part) => (part.sizing ? [part.sizing] : [])));
+  if (settleBatch) {
+    const openingParts = rows.flatMap((row) => row.parts.filter((part) => part.kind === 'opening'));
+    const onlyOpenings = rows.every((row) => row.parts.length === 1 && row.parts[0].kind === 'opening');
+    const allAccepted = openingParts.every((part) => part.outcome === 'accepted');
+    const noEffects = openingParts.every(
+      (part) => (part.outcome === 'notSent' || part.outcome === 'rejected') && part.orderIds.length === 0,
+    );
+    try {
+      if (allAccepted && onlyOpenings) settleBatch({ ids: orderIds });
+      else {
+        // A shared reservation cannot map split receipts to original legs; retain it until venue evidence.
+        settleBatch({
+          error: Object.assign(
+            new Error(
+              noEffects ? 'Opening orders were not accepted' : 'Batch parts dispatched; inspect per-order results',
+            ),
+            {
+              outcome: noEffects
+                ? openingParts.every((part) => part.outcome === 'notSent')
+                  ? 'notSent'
+                  : 'rejected'
+                : 'unknown',
+            },
+          ),
+        });
+      }
+    } catch (error) {
+      firstFailure ??= { error };
+    }
+  }
+  return {
+    result: Object.freeze({
+      orderIds,
+      results: Object.freeze(rows),
+      ...(batchAdmission?.sizing?.length || sizing.length
+        ? { sizing: Object.freeze([...(batchAdmission?.sizing ?? sizing)]) }
+        : {}),
+    }),
+    ...(firstFailure ? { failure: firstFailure } : {}),
+  };
+};
