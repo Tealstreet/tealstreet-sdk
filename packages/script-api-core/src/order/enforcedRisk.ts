@@ -1204,6 +1204,7 @@ const walkTrade = (
           ]
         : [];
     const unbounded = beyondEntries > 0 || candidateBeyond || candidateUnstopped;
+    const cancellable = unreadBeyondCauses.length > 0 ? cancellableEntries(book, side) : [];
     return {
       side,
       // with no planned stop an order must bring its own, as from flat with no stop (`noStop`)
@@ -1225,6 +1226,9 @@ const walkTrade = (
       ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
       ...(unreadBeyondCauses.length > 0 &&
       unreadBeyondCauses.length === beyondCauses.length &&
+      unreadBeyondCauses.every(
+        (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
+      ) &&
       !candidateBeyond &&
       !candidateUnstopped
         ? { beyondUnknownEntries: unreadBeyondCauses.map((leg) => leg.named) }

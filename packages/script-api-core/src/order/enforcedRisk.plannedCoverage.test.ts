@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
@@ -87,6 +87,26 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         expect('unknownBracketEntries' in refused.decision).toBe(false);
       }
       expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
+    });
+
+    it('does not tell the trader to cancel a market send or an entry already cancelling', () => {
+      const inFlight = {
+        ...book,
+        orders: [],
+        extraEntries: [{ id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true }],
+      };
+      for (const held of [
+        inFlight,
+        { ...inFlight, orders: [entry] },
+        { ...inFlight, orders: [entry], extraEntries: [{ ...inFlight.extraEntries[0], id: entry.id }] },
+        { ...book, orders: [{ ...entry, type: OrderType.Market, status: OrderStatus.Creating }] },
+        { ...book, orders: [{ ...entry, status: OrderStatus.Canceling }] },
+      ]) {
+        const refused = enforceOpeningRisk(held, candidate, 'cap');
+        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        if (refused.send) throw new Error('expected refusal');
+        expect('unknownBracketEntries' in refused.decision).toBe(false);
+      }
     });
 
     it('admits an unread entry covered by a surviving venue stop', () => {

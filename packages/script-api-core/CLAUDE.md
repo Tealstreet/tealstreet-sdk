@@ -434,7 +434,7 @@ entries } }` names every entry the trader can cancel (working rows and
   an existing entry without a known bracket is unbounded even with a plan and
   a readable farthest-bracket record: that record bounds a bracket's price,
   never proves one exists. Refuse `beyondLastStop`; name unread entries only
-  when cancelling that set clears the requested opening's refusal. Known
+  when that set is cancellable and clears the requested opening's refusal. Known
   row or reservation brackets and surviving venue-stop coverage still count.
   Known amend alternatives alone do not prove attachment. Heard fills retain
   the explicit Clear override described below; they are not future resting fills.
