@@ -20,7 +20,11 @@ import {
 } from '@tealstreet/ccxt-compat/src/functions/number';
 import { safeString } from '@tealstreet/ccxt-compat/src/functions/type';
 import { BaseExchange } from '../../../exchanges/base';
-import { orderCarriesClientOrderId, withReplacementClientOrderId } from '../../../exchanges/clientOrderId';
+import {
+  inheritClientOrderIdPrefix,
+  orderCarriesClientOrderId,
+  withReplacementClientOrderId,
+} from '../../../exchanges/clientOrderId';
 import { checkBuilderFeeApproved } from '../../../exchanges/hyperliquid/hyperliquid.builderFee';
 import {
   HYPERLIQUID_CLOID_PATTERN,
@@ -3774,7 +3778,7 @@ export class HyperliquidExchange extends BaseExchange {
               },
             },
             reduce_only: this.resolveReduceOnly(market, true),
-            cloid: mintHyperliquidCloid(),
+            cloid: inheritClientOrderIdPrefix(opts.clientOrderId, mintHyperliquidCloid(), 10, tpsl === 'tp'),
           },
           assetIndex,
         ),

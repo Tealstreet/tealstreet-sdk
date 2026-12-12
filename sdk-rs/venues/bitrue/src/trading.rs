@@ -626,12 +626,7 @@ impl Bitrue {
             .parse::<usize>()
             .map_err(|_| "Bitrue lot count exceeds addressable storage")?;
         if let Some(id) = &opts.client_order_id
-            && (!caller_id(id)
-                || protective
-                || parts != 1
-                || rest != 0.0
-                || opts.take_profit.is_some()
-                || opts.stop_loss.is_some())
+            && (!caller_id(id) || parts != 1 || rest != 0.0)
         {
             return Err("Bitrue cannot honor caller clientOrderId on this order".into());
         }
@@ -710,7 +705,12 @@ impl Bitrue {
             };
             // Each split is an independent parent, including its protection identities.
             for child in &mut payload.trigger_order_create_params {
-                child.client_order_id = minted(cx)?;
+                child.client_order_id = safe_cex_engine::client_order_id::inherit_prefix(
+                    opts.client_order_id.as_deref(),
+                    minted(cx)?,
+                    8,
+                    child.trigger_type == 2,
+                );
             }
             if opts.kind == OrderType::Market && !reduce {
                 let ticker = cx

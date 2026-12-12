@@ -360,6 +360,48 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
+    it('keeps blocker metadata distinct from verified cancellation advice', () => {
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 100, marketFilled: true }],
+        attachedStop: at(60),
+      };
+      const outcome = enforceOpeningRisk(book, opening, 'refuse');
+      const entryInfo = { orderId: entry.id, side: candidate.side, price: at(95), nativeSize: 1 };
+      expect(JSON.parse(JSON.stringify(outcome))).toMatchObject({
+        send: false,
+        messageInfo: {
+          kind: 'openingRefused',
+          params: { closing: 'none', why: { kind: 'openingUnreadBlockers', params: { entries: [entryInfo] } } },
+        },
+      });
+      expect(enforceOpeningRisk(book, opening, 'cap')).toMatchObject({
+        send: false,
+        messageInfo: {
+          kind: 'openingRefused',
+          params: {
+            closing: 'none',
+            why: { kind: 'riskReason', params: { reason: 'beyondLastStop', entries: [entryInfo] } },
+          },
+        },
+      });
+    });
+
+    it('does not treat a flat-cancelled position stop as surviving entry protection', () => {
+      const scopedStop = stopOrder(side, at(80), 0, { extra: { stopScope: 'position' } });
+      expect(enforceOpeningRisk({ ...book, orders: [entry, scopedStop] }, candidate, 'cap')).toMatchObject({
+        send: false,
+        decision: { reason: 'beyondLastStop' },
+      });
+      expect(
+        enforceOpeningRisk({ ...book, orders: [{ ...entry, stopLoss: at(80) }, scopedStop] }, candidate, 'cap'),
+      ).toMatchObject({ send: true });
+      const standalone = { ...scopedStop, extra: { stopScope: 'standalone' as const } };
+      expect(enforceOpeningRisk({ ...book, orders: [entry, standalone] }, candidate, 'cap')).toMatchObject({
+        send: true,
+      });
+    });
+
     it('admits an unread entry covered by a surviving venue stop', () => {
       const covered = { ...book, orders: [entry, stopOrder(side, at(80))] };
       expect(enforceOpeningRisk(covered, candidate, 'cap')).toMatchObject({ send: true, nativeSize: 1 });

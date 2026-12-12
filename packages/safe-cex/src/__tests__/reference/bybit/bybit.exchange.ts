@@ -3875,6 +3875,8 @@ export class BybitExchange extends BaseExchange {
     const remainingNative = o.leavesQty ? parseFloat(o.leavesQty) : subtract(o.qty ?? 0, v(o, 'cumExecQty') ?? 0);
     const price = parseFloat(oPrice);
     const isInverse = isBybitInverseSymbol(o.symbol);
+    const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
+    const isHyro = this.name === 'hyrotrader';
 
     const orders: Order[] = [
       {
@@ -3886,10 +3888,10 @@ export class BybitExchange extends BaseExchange {
         ...this.remainingInStoreUnits(o.symbol, remainingNative, price),
         extra: { remainingNative },
         price,
-        amount: (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0),
+        amount,
         filled: parseFloat(v(o, 'cumExecQty') ?? 0),
-        reduceOnly,
-        close: closeOnTrigger,
+        reduceOnly: reduceOnly || (!isHyro && closeOnTrigger),
+        close: closeOnTrigger && (isHyro || tpslMode === 'Full' || amount === 0),
         info: o,
         timeInForce,
         lastUpdate: virtualClock.getCurrentTimeMs(),

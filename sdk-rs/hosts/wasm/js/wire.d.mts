@@ -207,6 +207,7 @@ export type OrderTable = { count: number; market: Uint32Array; enums: Uint32Arra
   filledInPlacementUnits?: Float64Array;
   remainingNotional?: Float64Array;
   conditionalOrderPrice?: Float64Array;
+  stopScope?(i: number): 'position' | 'standalone' | undefined;
   tpTriggerType?(i: number): OrderEnums['triggerType'];
   slTriggerType?(i: number): OrderEnums['triggerType'];
   symbol?(i: number): string | undefined;
