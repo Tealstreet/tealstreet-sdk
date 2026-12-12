@@ -1288,7 +1288,10 @@ pub fn carries_guidance(message: &str, text: &str) -> bool {
     let body = body.trim_end_matches('.');
     let lower = message.to_lowercase();
     let actions = lower.matches("check your open orders").count()
-        + lower.matches("check open orders").count();
+        + lower.matches("check open orders").count()
+        + lower
+            .matches("check the setting before trying again")
+            .count();
     message.contains(body)
         && !message.contains(".;")
         && !message.contains(".:")
@@ -1810,6 +1813,23 @@ mod venue_message_tests {
 #[cfg(test)]
 mod gone_detail_tests {
     use super::*;
+
+    #[test]
+    fn setting_guidance_requires_exactly_one_action() {
+        let setting = "We couldn’t confirm this change. Check the setting before trying again.";
+        assert!(carries_guidance(setting, setting));
+        assert!(carries_guidance(&with_detail(setting, "HTTP 502"), setting));
+        for action in [
+            "Check the setting before trying again.",
+            "Check your open orders before trying again.",
+            "Check Open Orders before retrying.",
+        ] {
+            assert!(!carries_guidance(&format!("{setting} {action}"), setting));
+        }
+        let order = "We couldn’t confirm this change. Check your open orders before trying again.";
+        assert!(carries_guidance(order, order));
+        assert!(!carries_guidance(&format!("{order} {order}"), order));
+    }
 
     fn actions(text: &str) -> usize {
         let lower = text.to_lowercase();

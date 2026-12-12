@@ -81,6 +81,8 @@ its reports, and `command_error` rewrites a venue's interim warning; telemetry k
 wording. Finishing the command or rejecting it at
 entry clears the record, and any later dispatch reusing the id resets it. A stale completion
 (`Seal::Stale`) is not the command's end and leaves it in place.
+`carries_guidance` counts the setting action alongside order actions and rejects duplicate
+setting actions or a mixture of setting and order actions.
 
 # Integration tests behind `test-support`
 
