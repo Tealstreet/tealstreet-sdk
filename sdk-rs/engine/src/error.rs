@@ -715,7 +715,8 @@ impl AmendTarget {
         };
         // Bit 0 marks presence; bits 1..=3, 4 and 5..=6 hold the closed facts.
         Self(
-            std::num::NonZeroU8::MIN | (market << 5 | u8::from(reduce_only) << 4 | order_type << 1),
+            std::num::NonZeroU8::MIN
+                | ((market << 5) | (u8::from(reduce_only) << 4) | (order_type << 1)),
         )
     }
 
@@ -773,7 +774,6 @@ impl Serialize for AmendTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub enum MarketClass {
     Perp,
@@ -1418,19 +1418,19 @@ mod tests {
     #[test]
     fn amend_target_round_trips_every_order_type_reduce_only_and_market() {
         use crate::model::OrderType as T;
-        for order_type in [
-            T::Market,
-            T::Limit,
-            T::Conditional,
-            T::StopLoss,
-            T::TakeProfit,
-            T::TrailingStopLoss,
+        for (order_type, order_type_json) in [
+            (T::Market, "market"),
+            (T::Limit, "limit"),
+            (T::Conditional, "conditional"),
+            (T::StopLoss, "stop_market"),
+            (T::TakeProfit, "take_profit_market"),
+            (T::TrailingStopLoss, "trailing_stop_market"),
         ] {
             for reduce_only in [false, true] {
-                for market in [
-                    MarketClass::Perp,
-                    MarketClass::BuilderPerp,
-                    MarketClass::Spot,
+                for (market, market_json) in [
+                    (MarketClass::Perp, "perp"),
+                    (MarketClass::BuilderPerp, "builderPerp"),
+                    (MarketClass::Spot, "spot"),
                 ] {
                     let target = AmendTarget::new(order_type, reduce_only, market);
                     assert_eq!(
@@ -1438,12 +1438,10 @@ mod tests {
                         (order_type, reduce_only, market)
                     );
                     assert_eq!(
-                        serde_json::to_value(target).unwrap(),
-                        serde_json::json!({
-                            "orderType": order_type,
-                            "reduceOnly": reduce_only,
-                            "market": market,
-                        })
+                        serde_json::to_string(&target).unwrap(),
+                        format!(
+                            r#"{{"orderType":"{order_type_json}","reduceOnly":{reduce_only},"market":"{market_json}"}}"#
+                        )
                     );
                 }
             }

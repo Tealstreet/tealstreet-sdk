@@ -168,7 +168,9 @@ behind a prior write cannot consume that read budget. Sizing retries, mark reads
 and the final first-write claim share the captured bound; none restarts it.
 A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
 caller deadline runs out. Once a write is released, its outcome is retained and
-an uncertain send is never retried.
+an uncertain send is never retried. Amend failures retain the captured order type,
+reduce-only flag and market class in `amendTarget`, including local enqueue
+refusals and caller deadlines that expire while another trade holds the queue.
 
 Native amends obtain their own quote evidence when no UI book is subscribed,
 or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision

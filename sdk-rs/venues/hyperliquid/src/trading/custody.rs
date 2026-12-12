@@ -67,7 +67,7 @@ impl Hyperliquid {
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
-                safe_cex_engine::request_context::Error::Capacity.venue_error(),
+                job.amend_error(safe_cex_engine::request_context::Error::Capacity.venue_error()),
             );
             return;
         }
@@ -75,7 +75,7 @@ impl Hyperliquid {
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, error.venue_error());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
                     return;
                 }
                 selection.authority(identity)
@@ -83,7 +83,9 @@ impl Hyperliquid {
             _ => {
                 cx.refuse_command(
                     Operation::Mutation,
-                    not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    job.amend_error(
+                        not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    ),
                 );
                 return;
             }
@@ -95,7 +97,7 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, error.venue_error());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -123,7 +125,7 @@ impl Hyperliquid {
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
-            let _ = cx.fail_preflight(&preflight, error.venue_error());
+            let _ = cx.fail_preflight(&preflight, job.amend_error(error.venue_error()));
             return;
         }
         job.custody = Some(Custody {
@@ -575,7 +577,7 @@ impl Hyperliquid {
         reporter: UnknownReporter,
     ) {
         let result = result.map_err(|error| {
-            let error = job.journal.failure(error);
+            let error = job.journal.failure(job.amend_error(error));
             if matches!(reporter, UnknownReporter::Venue) {
                 match &job.batch {
                     Some(batch) => {
