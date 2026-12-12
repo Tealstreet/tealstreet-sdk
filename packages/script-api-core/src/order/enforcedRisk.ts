@@ -2077,7 +2077,7 @@ const walkTrade = (
     !wide.candidateBeyond &&
     feeRate <= 1 &&
     buffer < 1 &&
-    !tiesUnpriced &&
+    !worldsUnpriced &&
     variants.length === 0 &&
     lots.length === position.lots.length &&
     (options.candidateLegs ?? []).length === 0 &&

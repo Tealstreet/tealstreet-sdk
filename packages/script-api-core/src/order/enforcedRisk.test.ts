@@ -1556,15 +1556,15 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
   }
 });
 
-describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
-  // Generated from a6446c390dee91de286e34a4ea476a368c153315 on the same seeds as the open-position sweep.
-  // Both core files are identical on master 6b67f7cec39b683ef195c941add615561917100d; only legacy ack fields are sent.
-  const masterDigests = [
-    'd8df2d1a63a252b10ef803781718678acf0f64dd04ff795974b56412dc131ccd',
-    'c55b16e9628f6ee87bab111bf22c049c252d2107e5e689abd491ee6482805174',
+describe('TEAL-479: hosts without replacement capability retain baseline decisions', () => {
+  // TEAL-512 baseline: known brackets cover resting fills before the first flat, including absent-capability hosts.
+  // The same seeds as the open-position sweep keep legacy acknowledgements and dormant replacement behavior pinned.
+  const baselineDigests = [
+    'dd03a608ec59a02694633bedac8ea327ced849ef39bedcf506ceb2e6395ec702',
+    '374a6a81e1b674ccd7b0c1056fe8b325465aefe5a49f09f2714f73dcb8469535',
   ];
   it.each([1_400_001, 21_400_001])(
-    'matches master across 40k absent-capability books (seed %i)',
+    'matches the baseline across 40k absent-capability books (seed %i)',
     (seed) => {
       const hash = createHash('sha256');
       for (let run = 0; run < 40_000; run++) {
@@ -1626,7 +1626,7 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
           ),
         );
       }
-      expect(hash.digest('hex')).toBe(masterDigests[seed === 1_400_001 ? 0 : 1]);
+      expect(hash.digest('hex')).toBe(baselineDigests[seed === 1_400_001 ? 0 : 1]);
     },
     300_000,
   );
@@ -8951,7 +8951,7 @@ describe("Luke's review (TEAL-485)", () => {
   describe('a stop moved farther never leaves part of a fully stopped trade unstopped', () => {
     for (const { side } of sides) {
       // long 0.032 @ 60000 with only a sized stop for 0.033 at 59044.25; a buy for 0.006 at 58702.5 carries its stop at
-      // 58234.75: past the buy, the sized stop no longer closes all it opens, and only the stopped part was compared
+      // 58234.75: past the buy, its bracket closes what the sized stop leaves, within the max loss (TEAL-512)
       const at = (x: number) => (side === LONG ? x : 120_000 - x);
       const book = (sized: number) =>
         enforcedRiskBook({
@@ -8973,15 +8973,18 @@ describe("Luke's review (TEAL-485)", () => {
         reduceOnly: true,
       });
 
-      it(`${side}: past the entry it reads unbounded; short of it, it passes`, () => {
+      it(`${side}: the entry stays covered by its bracket when the sized stop moves past it`, () => {
         expect(Number.isFinite(readEnforcedRiskBudget(book(59_044.25), side)?.committedLoss)).toBe(true);
-        expect(readEnforcedRiskBudget(book(58_220.25), side)?.committedLoss).toBe(Infinity);
+        const after = readEnforcedRiskBudget(book(58_220.25), side);
+        expect(after?.stopState).toBe('sizedLadder');
+        expect(after?.committedLoss).toBeGreaterThan(0);
+        expect(after?.committedLoss).toBeLessThanOrEqual(100);
         expect(decideStopEdit(book(59_044.25), side, edit(58_800), 'refuse')).toEqual({ kind: 'allow' });
       });
 
       it(`${side}: TEAL-491: past a bracketed entry it passes, since that bracket closes what the entry opens`, () => {
-        // the strict walk reads it unbounded: it walks no entry's own bracket before the trade first goes flat. In every
-        // venue world the buy's bracket closes its size (or, replacing the stops, the whole trade) and the sized stop
+        // The strict walk and every venue world agree: the buy's bracket closes its size (or, replacing the stops,
+        // the whole trade) and the sized stop
         // closes the rest, within the max loss
         expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toEqual({ kind: 'allow' });
       });
