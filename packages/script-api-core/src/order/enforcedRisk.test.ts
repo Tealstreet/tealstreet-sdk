@@ -1,5 +1,5 @@
 import type { Order, Position } from '@tealstreet/safe-cex/src/types';
-import type { EnforcedRiskWorkingEntry } from './enforcedRisk';
+import type { EnforcedRiskUnknownBracketEntry, EnforcedRiskWorkingEntry } from './enforcedRisk';
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -122,6 +122,7 @@ describe('worked examples (§4.6)', () => {
       kind: 'refuse',
       reason: 'exceedsMaxLoss',
       maxLossPrice: 58_935.4,
+      messageInfo: expect.any(Object),
       message: 'Stop not moved: that price risks more than the max loss. The farthest stop within it is 58935.4.',
     });
     // one tick farther is over
@@ -363,6 +364,7 @@ describe('R3: reducing orders always pass', () => {
     expect(enforceOpeningRisk(book, flip, 'refuse')).toEqual({
       send: false,
       decision: expect.objectContaining({ kind: 'refuse', reason: 'noStop', reducingSize: 0.05 }),
+      messageInfo: expect.any(Object),
       message:
         'Not sent: this order would flip the position, and its opening part is refused. The trade has no stop loss. ' +
         'A reduce-only close of the existing position goes through.',
@@ -410,6 +412,7 @@ describe('R1 and R5: over-risked', () => {
       kind: 'refuse',
       reason: 'overRisked',
       maxLossPrice: null,
+      messageInfo: expect.any(Object),
       message: 'Stop not moved farther. The trade already risks more than the max loss. Moving it closer still works.',
     });
   });
@@ -444,6 +447,7 @@ describe('R1 and R5: over-risked', () => {
       kind: 'refuse',
       reason: 'stopNotFound',
       maxLossPrice: null,
+      messageInfo: expect.any(Object),
       message:
         'Stop not moved farther. That stop is not a working stop loss on this trade, so its risk cannot be measured. Moving it closer still works.',
     });
@@ -494,6 +498,7 @@ describe('resting entries past the last stop', () => {
     expect(decide(book(), marketBuy(100, 0.1))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
     expect(enforceOpeningRisk(book(), marketBuy(100, 0.1), 'cap')).toMatchObject({
       send: false,
+      messageInfo: expect.any(Object),
       message: 'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
     });
     const budget = readEnforcedRiskBudget(book(), LONG);
@@ -1557,11 +1562,101 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
 });
 
 describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
-  // Generated from a6446c390dee91de286e34a4ea476a368c153315 on the same seeds as the open-position sweep.
-  // Both core files are identical on master 6b67f7cec39b683ef195c941add615561917100d; only legacy ack fields are sent.
+  // Project decision data explicitly: presentation messages and additive message metadata must not
+  // change parity with master. New decision fields belong in these projections and the master baseline.
+  const entries = (rows: readonly EnforcedRiskUnknownBracketEntry[] | undefined) =>
+    rows?.map(({ orderId, side, price, nativeSize, filled, addStopAt }) => ({
+      orderId,
+      side,
+      price,
+      nativeSize,
+      filled,
+      addStopAt,
+    }));
+  const budget = (value: ReturnType<typeof readEnforcedRiskBudget>) =>
+    value === null
+      ? null
+      : {
+          side: value.side,
+          stopState: value.stopState,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+          remaining: value.remaining,
+          overBy: value.overBy,
+          restingEntriesRisk: value.restingEntriesRisk,
+          entriesBeyondLastStop: value.entriesBeyondLastStop,
+          slices: value.slices.map(({ orderId, price, closedSize, loss }) => ({ orderId, price, closedSize, loss })),
+          availableSize: value.availableSize,
+          availableSizeIsLowerBound: value.availableSizeIsLowerBound,
+        };
+  const amend = (value: ReturnType<typeof decideEntryStopAmend>) => {
+    switch (value.kind) {
+      case 'allow':
+        return { kind: value.kind, warning: value.warning && { entries: entries(value.warning.entries) } };
+      case 'snap':
+        return { kind: value.kind, price: value.price, nativeSize: value.nativeSize };
+      case 'refuse':
+        return {
+          kind: value.kind,
+          reason: value.reason,
+          maxLossPrice: value.maxLossPrice,
+          unknownBracketEntries: entries(value.unknownBracketEntries),
+        };
+    }
+  };
+  const decision = (value: ReturnType<typeof enforceOpeningRisk>['decision']) => {
+    switch (value.kind) {
+      case 'allow':
+        return { kind: value.kind, why: value.why };
+      case 'fits':
+        return {
+          kind: value.kind,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+        };
+      case 'cap':
+        return {
+          kind: value.kind,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          availableSize: value.availableSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+        };
+      case 'refuse':
+        return {
+          kind: value.kind,
+          reason: value.reason,
+          reducingSize: value.reducingSize,
+          openingSize: value.openingSize,
+          committedLoss: value.committedLoss,
+          maxLoss: value.maxLoss,
+          unknownBracketEntries: entries(value.unknownBracketEntries),
+        };
+    }
+  };
+  const openingOutcome = (value: ReturnType<typeof enforceOpeningRisk>) =>
+    value.send
+      ? {
+          send: value.send,
+          nativeSize: value.nativeSize,
+          capped: value.capped,
+          decision: decision(value.decision),
+          sends: value.sends.map(({ nativeSize, reduceOnly, reserve, bracketStop }) => ({
+            nativeSize,
+            reduceOnly,
+            reserve,
+            bracketStop,
+          })),
+        }
+      : { send: value.send, decision: decision(value.decision) };
+  // Decision projections generated with enforcedRisk.ts and enforcedRiskReservations.ts from master
+  // e5b5379eb61695f9648952e1524890eadbdeebf9 on these seeds; only legacy ack fields are sent.
   const masterDigests = [
-    'd8df2d1a63a252b10ef803781718678acf0f64dd04ff795974b56412dc131ccd',
-    'c55b16e9628f6ee87bab111bf22c049c252d2107e5e689abd491ee6482805174',
+    'fe32d58551c7e6210416d9fa00aa528f04dfbf394f6c9b4fcb94ea61deefa227',
+    '544bb3fba024c981e70e02832a792f3af7c7799494a55fdda4c0b58975f96865',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches master across 40k absent-capability books (seed %i)',
@@ -1617,10 +1712,10 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
         hash.update(
           JSON.stringify(
             [
-              readEnforcedRiskBudget(gated(state), side),
-              decideEntryStopAmend(gated(state), gated(pending), side, { orderId: rows[0].id, toStop }),
-              readEnforcedRiskBudget(gated(accepted), side),
-              enforceOpeningRisk(gated(accepted), opening, 'cap'),
+              budget(readEnforcedRiskBudget(gated(state), side)),
+              amend(decideEntryStopAmend(gated(state), gated(pending), side, { orderId: rows[0].id, toStop })),
+              budget(readEnforcedRiskBudget(gated(accepted), side)),
+              openingOutcome(enforceOpeningRisk(gated(accepted), opening, 'cap')),
             ],
             (_, value) => (value === Infinity ? 'Infinity' : value),
           ),
@@ -1652,6 +1747,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
     expect(enforceOpeningRisk(book, limitBuy(59_900, 0.005), 'refuse')).toMatchObject({
       send: false,
       decision: { reason: 'restingNeedsStop' },
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} Send it as a market order instead.`,
     });
     expect(decide(book, marketBuy(60_000, 0.005)).kind).toBe('fits');
@@ -1663,6 +1759,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
       expect(enforceOpeningRisk(book, limitBuy(59_900, 0.01), mode)).toMatchObject({
         send: false,
         decision: { kind: 'refuse', reason: 'restingNeedsStop' },
+        messageInfo: expect.any(Object),
         message: `${NO_ATTACH} Send a market order of 0.005 instead; that size fits within the max loss.`,
       });
     }
@@ -1677,6 +1774,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
     );
     expect(enforceOpeningRisk(short, { ...limitBuy(60_100, 0.01), side: OrderSide.Sell }, 'refuse')).toMatchObject({
       decision: { reason: 'restingNeedsStop' },
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} Send a market order of 0.004 instead; that size fits within the max loss.`,
     });
     expect(decide(short, marketSell(60_000, 0.004)).kind).toBe('fits');
@@ -1687,6 +1785,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
     expect(enforceOpeningRisk(book, limitBuy(59_900, 0.01), 'cap')).toMatchObject({
       send: false,
       decision: { reason: 'restingNeedsStop' },
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} A market order would not be sent either. Not even one lot fits within the max loss.`,
     });
     expect(decide(book, marketBuy(60_000, 0.01))).toMatchObject({ reason: 'exceedsMaxLoss' });
@@ -1698,6 +1797,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
     expect(decide(book, marketBuy(60_000, 0.02))).toMatchObject({ kind: 'cap', availableSize: 0.01 });
     expect(enforceOpeningRisk(book, limitBuy(59_900, 0.02), 'refuse')).toMatchObject({
       decision: { reason: 'restingNeedsStop' },
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} Send a market order of 0.01 instead; that size fits within the max loss.`,
     });
     // with no spare size on the sized stops, new size at the market rides no stop
@@ -1710,10 +1810,12 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
     expect(decide(exact, marketBuy(60_000, 0.02))).toMatchObject({ reason: 'needsAttachedStop' });
     expect(enforceOpeningRisk(exact, limitBuy(59_900, 0.02), 'refuse')).toMatchObject({
       decision: { reason: 'restingNeedsStop' },
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send it as a market order.`,
     });
     expect(decide(withWholeStop(exact, LONG, 59_300), marketBuy(60_000, 0.02)).kind).toBe('fits');
     expect(enforceOpeningRisk(exact, limitBuy(59_900, 0.1), 'refuse')).toMatchObject({
+      messageInfo: expect.any(Object),
       message: `${NO_ATTACH} A market order needs a stop loss for the whole position: add one at 59300, then send a market order of 0.083.`,
     });
     expect(decide(withWholeStop(exact, LONG, 59_300), marketBuy(60_000, 0.083)).kind).toBe('fits');
@@ -3712,6 +3814,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(enforceOpeningRisk(reserved, marketBuy(60_000, 0.001, { attachedStop: 59_990 }), 'cap'), name).toEqual({
           send: false,
           decision: expect.objectContaining({ reason: 'unknownBracket' }),
+          messageInfo: expect.any(Object),
           message: `Not sent. The resting entry buy ${first.availableSize} at 59950 has no stop loss this app can read, so its risk cannot be measured. Cancel it.`,
         });
         expect(readEnforcedRiskBudget(reserved, LONG), name).toBeNull();
@@ -3928,6 +4031,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(gate(NO_RESERVATIONS, book, marketSell(60_000, 1), 'refuse')).toEqual({
         send: false,
         decision: expect.objectContaining({ kind: 'refuse', reason: 'noStop', reducingSize: 0, openingSize: 1 }),
+        messageInfo: expect.any(Object),
         message:
           'Not sent: this market takes no reduce-only market order, so this order would open if anything else ' +
           'closes the position first. The trade has no stop loss. Closing the position goes through.',
@@ -5594,6 +5698,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         kind: 'refuse',
         reason: 'removesEntryStop',
         maxLossPrice: null,
+        messageInfo: expect.any(Object),
         message:
           "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it instead, or cancel the entry.",
       });
@@ -5609,6 +5714,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         kind: 'refuse',
         reason: 'unknownSize',
         maxLossPrice: null,
+        messageInfo: expect.any(Object),
         message: "Entry's stop loss not moved. Positions have not loaded. Retry when they have.",
       });
       expect(decideAmend(58_000, { positionsLoaded: false })).toMatchObject({ kind: 'refuse', reason: 'unknownSize' });
@@ -5954,6 +6060,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           expect(enforceOpeningRisk(unplanned, limitBuy(59_900, 0.02), 'cap')).toMatchObject({
             send: false,
             decision: { reason: 'noStop' },
+            messageInfo: expect.any(Object),
             message: 'Not sent. The trade has no stop loss.',
           });
           expect(enforceOpeningRisk(flat, marketBuy(60_000, 0.01), 'refuse')).toMatchObject({
@@ -6010,6 +6117,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             openingSize: 0.001,
             unknownBracketEntries: [u2],
           },
+          messageInfo: expect.any(Object),
           message:
             'Not sent. The resting entry buy 0.01 at 59500 has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.',
         });
@@ -6051,6 +6159,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             reason: 'unknownBracket',
             unknownBracketEntries: [{ side: OrderSide.Buy, price: 59_950, nativeSize: 0.01, filled: true }],
           },
+          messageInfo: expect.any(Object),
           message:
             'Not sent. The fill buy 0.01 at 59950, not in the position yet, has no stop loss this app can read, so its risk cannot be measured. Retry when the position updates.',
         });
@@ -6092,6 +6201,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           expect(decision).toMatchObject({
             kind: 'refuse',
             reason: 'exceedsMaxLoss',
+            messageInfo: expect.any(Object),
             message: shows
               ? "Entry's stop loss not moved farther. That price risks more than the max loss. Moving it closer still works."
               : "Entry's stop loss not added. That price risks more than the max loss.",
@@ -6115,6 +6225,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         const refused = {
           kind: 'refuse',
           reason: 'exceedsMaxLoss',
+          messageInfo: expect.any(Object),
           message: "Entry's stop loss not added. That price risks more than the max loss.",
         };
         // the host has not folded 59,000 into its record: the reserved amend and the internal fold each price it
@@ -6140,12 +6251,14 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message:
             "Entry's stop loss not added. The resting entry buy 0.05 at 59900 has no stop loss this app can read, so its risk cannot be measured. Cancel it.",
           unknownBracketEntries: [{ orderId: 'u1', side: OrderSide.Buy, price: 59_900, nativeSize: 0.05 }],
         });
         expect(decideEntryStopAmend(book, book, LONG, { toStop: null })).toMatchObject({
           reason: 'removesEntryStop',
+          messageInfo: expect.any(Object),
           message:
             "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Cancel the entry instead.",
         });
@@ -7153,6 +7266,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
                 openingSize: 0.01,
                 unknownBracketEntries: [named],
               },
+              messageInfo: expect.any(Object),
               message: `Not sent. ${why}`,
             });
           }
@@ -7198,6 +7312,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(enforceOpeningRisk(flat, marketBuy(60_000, 0.01), 'refuse')).toMatchObject({
           send: false,
           decision: { reason: 'unknownBracket', unknownBracketEntries: [{ ...named, nativeSize: 0.02 }] },
+          messageInfo: expect.any(Object),
           message:
             'Not sent. The resting entry buy 0.02 at 59900 has no stop loss this app can read, so its risk cannot be measured. Cancel it.',
         });
@@ -7216,6 +7331,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             reason: 'unknownBracket',
             unknownBracketEntries: [named, { orderId: 'twap-1', side: OrderSide.Buy, price: 59_800, nativeSize: 0.03 }],
           },
+          messageInfo: expect.any(Object),
           message:
             'Not sent. The resting entries buy 0.05 at 59900 and buy 0.03 at 59800 have no stop loss this app can read, so their risk cannot be measured. Cancel them.',
         });
@@ -7231,6 +7347,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         });
         expect(enforceOpeningRisk(flipBook, marketBuy(60_000, 0.12), 'refuse')).toMatchObject({
           send: false,
+          messageInfo: expect.any(Object),
           message: `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`,
         });
       });
@@ -7243,6 +7360,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved farther. ${why}`,
           unknownBracketEntries: [named],
         });
@@ -7251,6 +7369,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. ${why}`,
           unknownBracketEntries: [named],
         });
@@ -7262,6 +7381,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Entry's stop loss not moved farther. ${why} Moving it closer still works.`,
           unknownBracketEntries: [named],
         });
@@ -7271,6 +7391,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           kind: 'refuse',
           reason: 'unknownBracket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Entry's stop loss not moved. ${why}`,
           unknownBracketEntries: [named],
         });
@@ -7497,6 +7618,7 @@ describe('order shapes the walk must read correctly', () => {
       expect(decide({ ...book, plannedStops: undefined }, resting)).toMatchObject({ kind: 'refuse', reason: 'noStop' });
       expect(enforceOpeningRisk({ ...book, plannedStops: undefined }, resting, 'cap')).toMatchObject({
         send: false,
+        messageInfo: expect.any(Object),
         message:
           'Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ' +
           'The trade has no stop loss. A reduce-only order goes through.',
@@ -7517,6 +7639,7 @@ describe('order shapes the walk must read correctly', () => {
         expect(enforceOpeningRisk(book, plain, mode)).toEqual({
           send: false,
           decision: expect.objectContaining({ kind: 'refuse', reason: 'overRisked' }),
+          messageInfo: expect.any(Object),
           message:
             'Not sent: orders already working close the position first, so this order would open. ' +
             'The trade already risks more than the max loss. A reduce-only close goes through.',
@@ -7931,6 +8054,7 @@ describe('fail-closed inputs', () => {
         kind: 'refuse',
         reason: 'noPrice',
         maxLossPrice: null,
+        messageInfo: expect.any(Object),
         message: 'Stop not moved: the new stop price cannot be read.',
       });
     }
@@ -7945,6 +8069,7 @@ describe('fail-closed inputs', () => {
       kind: 'refuse',
       reason: 'noPrice',
       maxLossPrice: null,
+      messageInfo: expect.any(Object),
       message: "Stop not moved: the stop's current price cannot be read.",
     });
   });
@@ -8125,6 +8250,7 @@ describe('stop size edits (NX review)', () => {
         kind: 'refuse',
         reason: 'pastMarket',
         maxLossPrice: null,
+        messageInfo: expect.any(Object),
         message:
           'Stop not made smaller: past the market it fires at once, and what it would leave unstopped cannot be measured. Keep its size there, or make it smaller on the loss side of the market.',
       });
@@ -8538,6 +8664,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`,
           unknownBracketEntries: [entry],
         });
@@ -8580,6 +8707,7 @@ describe("Luke's review (TEAL-485)", () => {
         expect(editStop(book(), side, 'stop', at(101), 'refuse')).toEqual({
           kind: 'allow',
           warning: {
+            messageInfo: expect.any(Object),
             message: `Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`,
             entries: [entry],
           },
@@ -8632,6 +8760,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Entry's stop loss not moved. The resting entry ${entrySide} 1 at ${at(90)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first.`,
           unknownBracketEntries: [{ orderId: 'b', side: entrySide, price: at(90), nativeSize: 1 }],
         });
@@ -8657,6 +8786,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. The resting entry ${entrySide} 1 at ${at(95)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(94.99)}.`,
           unknownBracketEntries: [entry],
         });
@@ -8712,6 +8842,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'exceedsMaxLoss',
           maxLossPrice: at(94.99),
+          messageInfo: expect.any(Object),
           message: `Stop not moved: that price risks more than the max loss. The resting entry ${entrySide} 1 at ${at(95)} would fill after this stop closes the trade, and only a farther stop closes it. Cancel it first. The nearest stop within the max loss is ${at(94.99)}.`,
           unknownBracketEntries: [entry],
         });
@@ -8730,6 +8861,7 @@ describe("Luke's review (TEAL-485)", () => {
         expect(editStop(book(at(90)), side, 'near', at(101), 'refuse')).toEqual({
           kind: 'allow',
           warning: {
+            messageInfo: expect.any(Object),
             message: `Past the market this stop fires at once. The resting entry ${entrySide} 1 at ${at(95)} may then fill without it. Cancel it if the trade is done.`,
             entries: [entry],
           },
@@ -8781,6 +8913,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'exceedsMaxLoss',
           maxLossPrice: at(94.99),
+          messageInfo: expect.any(Object),
           message: `Stop not moved: that price risks more than the max loss. The nearest stop within the max loss is ${at(94.99)}.`,
         });
         expect(editStop(book(90), side, 'whole', at(97), 'snap')).toEqual({ kind: 'snap', price: at(94.99) });
@@ -8914,6 +9047,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'invalidFeeOrBuffer',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. The market's taker fee or the safety buffer is invalid. ${way}`,
         });
         const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
@@ -8921,6 +9055,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'stopNotFound',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. That stop is not a working stop loss on this trade, so its risk cannot be measured. ${way}`,
         });
       });
@@ -8942,6 +9077,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'overRisked',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: 'Stop not moved farther. The trade already risks more than the max loss.',
         });
       });
@@ -9364,6 +9500,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. The resting entry ${entrySide} 0.01 at ${at(59_050)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(59_299.99)}.`,
           unknownBracketEntries: [stopless],
         };
@@ -9468,6 +9605,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'exceedsMaxLoss',
           maxLossPrice: at(89.99),
+          messageInfo: expect.any(Object),
           message: `Stop not moved: that price risks more than the max loss. The resting entry ${entrySide} 1 at ${at(96)} would fill after this stop closes the trade, and only a farther stop closes it. Cancel it first. The nearest stop within the max loss is ${at(89.99)}.`,
           unknownBracketEntries: [{ orderId: 'a', side: entrySide, price: at(96), nativeSize: 1 }],
         });
@@ -14175,6 +14313,7 @@ describe("Luke's review (TEAL-485)", () => {
             kind: 'refuse',
             reason: 'exceedsMaxLoss',
             maxLossPrice: null,
+            messageInfo: expect.any(Object),
             message: 'Stop not moved: that price risks more than the max loss.',
           });
         }
@@ -14195,6 +14334,7 @@ describe("Luke's review (TEAL-485)", () => {
         ).toEqual({
           kind: 'allow',
           warning: {
+            messageInfo: expect.any(Object),
             message: expect.stringMatching(
               /^Past the market this stop fires at once\. The resting entries .* may then fill without it\. Cancel them if the trade is done\.$/,
             ),
@@ -14227,6 +14367,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'pastMarket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message:
             'Stop not moved. A stop loss on this side is past the market and fires at once. Retry when the position updates.',
         };
@@ -14311,6 +14452,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'pastMarket',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message:
             'Stop not moved. A stop loss on this side is past the market and fires at once. Retry when the position updates.',
         });
@@ -14478,6 +14620,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'stopNotFound',
           maxLossPrice: null,
+          messageInfo: expect.any(Object),
           message: `Stop not moved. Its limit at ${isLong ? 60_010 : 59_990} is past the market: fired, it would rest unfilled and close nothing.`,
         });
         // with nothing resting the model holds no stop either way, and the edit passes with no close warning

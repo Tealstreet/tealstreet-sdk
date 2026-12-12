@@ -1652,3 +1652,16 @@ executed placements. Custom hotkey scripts omit the hook.
 Id selection does not add venue-side targeting: the send remains a reduce-only
 market order with symbol, side and native amount. Hosts must skip a group with
 a locked sibling when this callback cannot target a venue position by id.
+
+## Enforced-risk message metadata
+
+`enforcedRiskMessages.ts` defines the additive `messageInfo` contract alongside
+opening refusals, stop-edit refusals and close-by-stop warnings. Hosts translate
+its stable `kind` and `params`, falling back to the complete existing `message`
+when metadata is absent or a kind is unknown. Nested reasons/advice retain their
+own kinds; entry lists retain raw sides, sizes, prices and fill status. Optional
+market-alternative sizes are the existing precision-normalized display strings.
+Never select a translation by parsing English or by the broad decision reason
+alone: `stopNotFound`, for example, describes several distinct stop-limit messages.
+`autoStopUnavailableMessageInfo` provides the same contract for known venue
+availability reasons; custom support records retain their existing English.
