@@ -2705,13 +2705,24 @@ const checkedOpeningAdvice = (
   const canCancel = (cause: BeyondCause) =>
     cause.named.orderId !== undefined &&
     mayRest(book, cause) &&
-    !('status' in cause.source && cause.source.status === OrderStatus.Canceling);
+    !book.orders.some((order) => order.id === cause.named.orderId && order.status === OrderStatus.Canceling);
   const at = (cancelled: readonly BeyondCause[]) => {
-    const ids = new Set(cancelled.flatMap((cause) => (cause.named.orderId === undefined ? [] : [cause.named.orderId])));
-    const grouped = sources.filter(
-      (cause) => cancelled.includes(cause) || (cause.named.orderId !== undefined && ids.has(cause.named.orderId)),
+    const resting = cancelled.filter(canCancel);
+    const ids = new Set(resting.map((cause) => cause.named.orderId));
+    const removed = new Set(
+      sources
+        .filter((cause) => canCancel(cause) && (resting.includes(cause) || ids.has(cause.named.orderId)))
+        .map((cause) => cause.source),
     );
-    return decideWithBracketOnly(withoutEntries(book, grouped), candidate).decision;
+    // Cancel all resting layers of the order, preserving heard fills and market sends even with the same id.
+    return decideWithBracketOnly(
+      {
+        ...book,
+        orders: book.orders.filter((order) => !removed.has(order)),
+        extraEntries: book.extraEntries?.filter((entry) => !removed.has(entry)),
+      },
+      candidate,
+    ).decision;
   };
   const passes = (result: EnforcedRiskDecision) => result.kind === 'allow' || result.kind === 'fits';
   const cleared = at(named);
@@ -2731,7 +2742,7 @@ const checkedOpeningAdvice = (
     };
   }
   if (entries.length === 0) return undefined;
-  const withoutAll = at(sources);
+  const withoutAll = decideWithBracketOnly(withoutEntries(book, sources), candidate).decision;
   const own =
     withoutAll.kind === 'cap'
       ? `Only ${withoutAll.availableSize} fits within the max loss.`

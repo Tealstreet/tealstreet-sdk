@@ -133,6 +133,66 @@ describe('actionable risk advice', () => {
           limitEntry(side, price(95), 1, { id: 'c' }),
         ],
       });
+    it(`${side}: a cancel cannot remove a heard fill sharing the order id`, () => {
+      const fill = { id: 'entry', side: buy, price: price(95), nativeSize: 1, marketFilled: true, filled: true };
+      const at = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 1, 100, market)],
+        maxLoss: { kind: 'amount', value: 40 },
+        orders: [stopOrder(side, price(90)), limitEntry(side, price(95), 1, { id: 'entry' })],
+        extraEntries: [fill],
+      });
+      const candidate = {
+        side: buy,
+        attachedStop: price(80),
+        legs: [{ price: 100, nativeSize: 1, marketFilled: true }],
+      };
+      const refused = enforceOpeningRisk(at, candidate, 'refuse');
+      const message = `Not sent. The resting entry ${buy} 1 at ${price(95)} has no stop loss this app can read, so its risk cannot be measured. The fill ${buy} 1 at ${price(95)}, not in the position yet, has no stop loss this app can read, so its risk cannot be measured. Retry when the position updates.`;
+      expect(refused).toMatchObject({ send: false, message });
+      expect(
+        enforceOpeningRisk({ ...at, extraEntries: [{ ...fill, id: undefined }] }, candidate, 'refuse'),
+      ).toMatchObject({ send: false, message });
+      const cancelled = { ...at, orders: at.orders.filter((order) => order.id !== 'entry') };
+      expect(enforceOpeningRisk(cancelled, candidate, 'refuse').send).toBe(false);
+      expect(enforceOpeningRisk({ ...cancelled, extraEntries: [] }, candidate, 'refuse').send).toBe(true);
+      const funded = {
+        ...at,
+        extraEntries: [
+          { ...fill, stop: price(80) },
+          { ...fill, filled: false, marketFilled: false, stop: price(80) },
+        ],
+        policy: { kind: 'enforced' as const, bufferBps: 0, maxLoss: { kind: 'amount' as const, value: 55 } },
+      };
+      expect(enforceOpeningRisk(funded, candidate, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${buy} 1 at ${price(95)} has no stop loss this app can read, so its risk cannot be measured. Cancel it.`,
+      });
+      expect(
+        enforceOpeningRisk(
+          { ...funded, orders: cancelled.orders, extraEntries: [funded.extraEntries[0]] },
+          candidate,
+          'refuse',
+        ).send,
+      ).toBe(true);
+      expect(
+        enforceOpeningRisk(
+          {
+            ...funded,
+            orders: funded.orders.map((order) =>
+              order.id === 'entry' ? { ...order, status: OrderStatus.Canceling } : order,
+            ),
+          },
+          candidate,
+          'refuse',
+        ),
+      ).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${buy} 1 at ${price(95)} has no stop loss this app can read, so its risk cannot be measured. An order update is pending; retry once it arrives.`,
+      });
+    });
     it(`${side}: names every cancellation needed to admit the requested order`, () => {
       const candidate = {
         side: buy,
