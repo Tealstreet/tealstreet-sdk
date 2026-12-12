@@ -509,6 +509,8 @@ type WalkEntry = LossWalkOrder & {
 };
 type WalkStop = LossWalkOrder & {
   role: 'stop';
+  /** A venue-proven position stop is cancelled when the position goes flat. */
+  position?: true;
   orderId?: string;
   exitPrice: number;
   marketExit: boolean;
@@ -539,7 +541,7 @@ const ordersAtTie = (
       key =
         item.role === 'entry'
           ? `e${item.fillPrice}:${item.remaining}:${item.bracket ?? ''}:${item.candidate}`
-          : `s${exitOf(item)}:${item.remaining}`;
+          : `s${exitOf(item)}:${item.remaining}:${item.position ?? false}`;
       keys.set(item, key);
     }
     return key;
@@ -609,10 +611,10 @@ interface TradeModel {
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
   /**
-   * The loss reads unbounded because of tied prices, naming no entry: an order there the walk does not price (past
-   * `MAX_TIE_PRICES` or `MAX_TIE_ORDERS`), or one that leaves the trade open. Nothing bounds it, so no bound passes.
+   * Unbounded through unpriced term worlds or tied prices (unlisted orders, or one leaving the trade open).
+   * This is not evidence of an unbounded venue path, so it supplies no stopped-part or prior-loss bound.
    */
-  readonly tiesUnpriced?: true;
+  readonly worldsUnpriced?: true;
   /**
    * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
    * record), the candidate's excepted. A resting part riding the position is sent with it attached.
@@ -1011,6 +1013,8 @@ const walkTrade = (
     const overriddenSize = override?.nativeSize;
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
+    // The observed flat cancelled these stops before any candidate or reserved market fill.
+    if (flat && order.extra?.stopScope === 'position') continue;
     const overridden = override !== undefined;
     const ownTrigger = override ? override.price : order.price;
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
@@ -1051,6 +1055,7 @@ const walkTrade = (
     if (firesNow) firesAtOnce = true;
     walkItems.push({
       role: 'stop',
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
       orderId: order.id,
       exitPrice: limitExit ? limit : trigger,
       marketExit: !limitExit,
@@ -1385,14 +1390,16 @@ const walkTrade = (
     order: WalkOrder,
     brackets?: ReadonlyMap<WalkItem, WalkStop>,
   ) => {
-    const firstPhase = walkOnce(start, sorted);
+    const live = start <= EPSILON ? sorted.filter((item) => item.role !== 'stop' || !item.position) : sorted;
+    const firstPhase = walkOnce(start, live);
     const phases = [firstPhase];
     const steps = [...firstPhase];
     let laterPhase: typeof firstPhase = [];
-    let pending = sorted;
+    let pending = live;
     let bracketed = brackets === undefined;
     for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
       pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
+      pending = pending.filter((item) => item.role !== 'stop' || !item.position);
       // flat, a stop closes nothing until the next entry fills
       const nextEntry = pending.findIndex((item) => item.role === 'entry');
       if (nextEntry < 0) break;
@@ -1533,7 +1540,7 @@ const walkTrade = (
             return tieBlocks.every((block) => block.ranked) ? phases(order, sorted) : phases(order);
           });
     // an order at a tie the walk does not price, or one that leaves the trade open: unbounded, naming no entry
-    const tiesUnpriced =
+    const worldsUnpriced =
       remaining <= EPSILON && (tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON));
     const walkedLoss =
       tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON)
@@ -1578,7 +1585,7 @@ const walkTrade = (
       tieWalks,
       slices,
       lastStopExit,
-      tiesUnpriced,
+      worldsUnpriced,
       tradeStopState,
       loss: unbounded ? Infinity : walkedLoss + attachedLoss,
       beyondCount: strandedRows.length,
@@ -1669,8 +1676,8 @@ const walkTrade = (
    * each. Between those the loss is linear in the split, so its worst is at one of them. The first world is the base:
    * each such entry wholly at its latest place. Past `MAX_TERM_WORLDS` worlds, or `MAX_TIE_WORK` walks over the orders
    * they hold, it adds one world holding each such entry in full at every place, priced so no lot books a gain
-   * (`worldOf`'s `bounding`): every world's size is no more than its at each step, so that bounds every split (fail
-   * closed). Unpriced, a lot held from the start below the market gained at the stops that closed it (review A B1).
+   * (`worldOf`'s `bounding`): every world's size is no more than its at each step, so that bounds every split unless
+   * position-stop cancellation depends on that size; then the loss is unpriced. Unpriced lots never book a gain.
    */
   const searchWorlds = (): World[] => {
     const whole = (k: number, p: number) =>
@@ -1768,6 +1775,11 @@ const walkTrade = (
     }
     const walked = [...evaluated.values()];
     if (!over) return walked;
+    // Extra size can prevent a flat and retain position stops that a smaller world cancels.
+    // Without every world, neither a finite loss nor a stopped-part bound is established.
+    if (walkItems.some((item) => item.role === 'stop' && item.position)) {
+      return [...walked, { ...walked[0], loss: Infinity, worldsUnpriced: true }];
+    }
     return [
       ...walked,
       worldOf(
@@ -1782,7 +1794,7 @@ const walkTrade = (
   const { slices, tradeStopState } = baseWorld;
   const { lastStopExit } = worstWorld;
   const perOrderLoss = worstWorld.loss;
-  const tiesUnpriced = worlds.some((world) => world.tiesUnpriced);
+  const worldsUnpriced = worlds.some((world) => world.worldsUnpriced);
   const perOrderBeyond = Math.max(...worlds.map((world) => world.beyondCount));
   const perOrderCandidateBeyond = worlds.some((world) => world.candidateBeyond);
   const perOrderCauses = [...new Set(worlds.flatMap((world) => world.causes))];
@@ -2119,7 +2131,7 @@ const walkTrade = (
     ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
     beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
-    ...(tiesUnpriced ? { tiesUnpriced } : {}),
+    ...(worldsUnpriced ? { worldsUnpriced } : {}),
     venueFloor,
     ...(entryFills.length > 0 ? { entryFills } : {}),
   };
@@ -2842,23 +2854,23 @@ export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: Positio
 
 /**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
- * the walk does not price, nothing is: Infinity.
+ * the walk does not price, or term worlds that exceed the search without a bound, nothing is: Infinity.
  */
 const stoppedLoss = (model: TradeModel) =>
-  Number.isFinite(model.committedLoss) || model.tiesUnpriced
+  Number.isFinite(model.committedLoss) || model.worldsUnpriced
     ? model.committedLoss
     : model.slices.reduce((total, s) => total + s.loss, 0);
 
 /**
  * What an edit is held to besides the max loss: the venue's loss before it, never more than its floor (round 5: the
  * committed loss may read the venue high, and an edit within it may raise the venue). Where the venue is surely
- * unbounded before, `unbounded`. A reading unbounded through unpriced ties bounds nothing (review B B2), nor one that
+ * unbounded before, `unbounded`. Unpriced term worlds or ties bound nothing (review B B2), nor a reading that
  * does not price the edited stop.
  */
 const boundBefore = (model: TradeModel, unbounded: number) =>
   // a stop the walk does not price before (one it cannot find, or a stop-limit left on the wrong side) is no part of
   // the floor's world
-  model.tiesUnpriced || !model.overrideStopPriced
+  model.worldsUnpriced || !model.overrideStopPriced
     ? -Infinity
     : model.venueFloor === Infinity
       ? unbounded
@@ -4074,8 +4086,7 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
- * Baseline rows model standalone stops; TEAL-528's exact master-equal Full-position scope gap is pinned separately,
- * pending normalized scope metadata. Unknown baseline scope never invents a cancellation in the oracle.
+ * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
  *
  * Each kept entry but a heard fill may fill only in part, the rest never filling: a sized stop (or a bracket left
  * standing once flat) then closes the trade where the whole fill would not, and drops what a flat drops. Each world is
@@ -4181,7 +4192,14 @@ const exactVenueWorlds = (
     const buffered = marketExit(trigger);
     // fired at once, a limit short of the market is marketable and fills there
     const exit = !firesNow && validPrice(limit) && (isLong ? limit < buffered : limit > buffered) ? limit : buffered;
-    stops.push({ id: order.id, price: trigger, exit, size, bracket: false });
+    stops.push({
+      id: order.id,
+      price: trigger,
+      exit,
+      size,
+      bracket: false,
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
+    });
   }
   // a market send in flight fills at once, if at all, at the market less the buffer; a heard one surely does
   for (const entry of book.extraEntries ?? []) {
@@ -4340,8 +4358,8 @@ const exactVenueWorlds = (
           return sum;
         });
         let rest = live.filter((other) => other !== stop);
-        if (drop !== 'none' && flat) {
-          rest = rest.filter((other) => !other.position);
+        if (flat) {
+          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
         }
         walk(
           held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
@@ -4366,10 +4384,12 @@ const exactVenueWorlds = (
       }, Array<number>(configs).fill(0)),
       order.reduce<readonly WalkStop[]>(
         bracketOn,
-        stops.map((stop) => ({
-          ...stop,
-          size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
-        })),
+        stops
+          .filter((stop) => !stop.position || position.nativeSize > EPSILON)
+          .map((stop) => ({
+            ...stop,
+            size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
+          })),
       ),
       filled.filter((entry) => entry.price !== undefined),
     );
@@ -4780,7 +4800,7 @@ const decideStopEditModelled = (
   // A stop that leaves part of the trade unstopped is priced by its stopped part alone only where the venue is surely
   // unbounded before (round 5: where it may close before, an entry's bracket closing the rest, the edit may raise it)
   const keepsBound = (model: TradeModel) =>
-    (before.venueFloor === Infinity && !before.tiesUnpriced) || Number.isFinite(model.committedLoss);
+    (before.venueFloor === Infinity && !before.worldsUnpriced) || Number.isFinite(model.committedLoss);
   // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
   if (
     keepsBound(after) &&

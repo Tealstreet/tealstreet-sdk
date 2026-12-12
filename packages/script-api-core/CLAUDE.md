@@ -600,13 +600,18 @@ entries } }` names every entry the trader can cancel (working rows and
   replacing the whole stops, earlier brackets and any set of the sized stops)
   and what a flat drops (nothing, or position-scoped Full stops), each walked
   in every order at each tied price, a fired stop
-  gone. Standalone stops and per-order Partial brackets survive a flat;
-  unknown scope never supplies evidence for cancelling them. Opening property
-  run 80 is pinned as a master/branch control under this premise. TEAL-528 is
-  the accepted master-equal baseline Full scope gap: normalized orders lose
-  Bybit's `tpslMode`. Its explicit Full80 / sized85→95 / bare90 repro and
-  standalone80 control are pinned; only that explicit Full case is excluded
-  pending scope plumbing. The generated baseline stops are standalone.
+  gone. Standalone stops survive a flat; the per-order bracket world models
+  surviving brackets, while whole-position worlds also model cancellation.
+  Unknown scope never supplies evidence for cancelling a normalized stop.
+  Opening property run 80 is pinned as a master/branch control under this premise. Bybit's
+  normalized `extra.stopScope` carries Full and Partial TP/SL as `position`,
+  preserving their whole or sized quantities, and a native standalone stop as
+  `standalone` (TEAL-528). The field names lifetime, not closing quantity. A known
+  position stop cancels on flat in the strict walk, exact worlds and oracle. An
+  observed flat removes it before candidate or reserved market lots can supply
+  any size. Missing scope retains the strict fallback. Full80 / sized85→95 /
+  bare90, its Partial80 variant and the standalone80 control are checked for both
+  sides without an exclusion. The generated baseline stops are standalone.
   Such a book:
   venue stops (one past the market fires first, at the
   market, and only where nothing fills at once), resting limit entries on the
@@ -1069,7 +1074,11 @@ entries } }` names every entry the trader can cancel (working rows and
     they hold (ties too many to price count as a full group), or where the
     whole placements alone number more than 48, it adds one world holding
     each such entry in full at every place, priced so no lot it holds books a
-    gain: a lot held from the start pays no better than the market, one filled
+    gain. With a live position-scoped stop, extra size can prevent a flat and
+    retain stops a smaller world cancels, so this fallback instead reads
+    unbounded and supplies no stopped-part or prior-loss bound (TEAL-528).
+    Exhaustive worlds keep cancellation on flat. Otherwise, a lot held from
+    the start pays no better than the market, one filled
     on the walk no better than its place, and every stop exits no better than
     the market at its trigger, nor than the reference. Every world's size is no more
     than the bound world's at each step, so it bounds every split (fail closed).
