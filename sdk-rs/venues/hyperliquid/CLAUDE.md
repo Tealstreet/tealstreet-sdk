@@ -64,3 +64,12 @@ reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.m
 `onlyIsolated` or `marginMode: strictIsolated | noCross` meta (`Instrument::isolated_only`)
 fills both the private `isolated_only` set behind the cross refusal and the public
 `Market.isolated_only` (TEAL-505); other markets leave it unset. The refusal stays as the backstop.
+
+Bracket child cloids inherit the caller's first eight hex digits after `0x`, retaining 92 fresh random bits.
+The entry's caller cloid remains verbatim; each child still has its own receipted identity. The TS protocol
+reference uses the same prefix rule. Standalone/positional stop cloids remain caller-owned.
+
+A leg-specific final character differs from the caller and sibling even if minted randomness repeats;
+native length and charset limits are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
+not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
+within those limits before the full namespace and leg marker are applied.
