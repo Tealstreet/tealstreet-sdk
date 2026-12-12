@@ -1015,8 +1015,11 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
 
   it.each([1_400_001, 21_400_001])(
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
-    (seed) => {
-      const RUNS = 40_000;
+    (seed, { task }) => {
+      task.meta.testBudget = { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' };
+      // Previously 40_000 runs took 75–105 s per seed in SDK checks (48968043239).
+      // Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 retains the full sweep.
+      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 10_000);
       const stats = {
         allowed: 0,
         refused: 0,
@@ -4363,7 +4366,8 @@ describe('reservations: every admitted opening send (§4.4)', () => {
 
   it.each([1, 20_000_001])(
     'never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order (seed %i)',
-    (seed) => {
+    (seed, { task }) => {
+      task.meta.testBudget = { runsEnv: 'RISK_LEDGER_RUNS', reason: 'Full concurrent reservation-ledger sweep.' };
       // A venue simulator in one-way or hedge mode: 2-5 overlapping opening sends on either side, each placed,
       // refused or silently lost. Placed ones fill in random chunks and may be cancelled or amended (several
       // amends in flight, by venue id before the ack included). Reduce-only closes and stop or take-profit
@@ -4379,7 +4383,9 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // ledger with another account resting the same venue ids. After every step, on each side, the book the gate
       // reads must cover what the venue may still put on the trade, in size and in committed loss, and no
       // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
-      const RUNS = 40_000;
+      // Previously 40_000 runs took 105–110 s per seed in SDK checks (48968043239).
+      // Keep routine CI below about 60 s; RISK_LEDGER_RUNS=40000 retains the full sweep.
+      const RUNS = Number(process.env.RISK_LEDGER_RUNS ?? 10_000);
       const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
       const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
       const RECORD = { long: 59_000, short: 61_000 };
@@ -5318,7 +5324,6 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(stats.confirmedEntryStops).toBeGreaterThan(RUNS / 100);
       expect(stats.unconfirmedEntryStops).toBeGreaterThan(RUNS / 100);
       expect(stats.refusedEntryStops).toBeGreaterThan(RUNS / 100);
-      // about ten times slower on a CI runner than on a laptop; vitest's 5 s default would fail it
     },
     600_000,
   );
@@ -12279,7 +12284,8 @@ describe("Luke's review (TEAL-485)", () => {
     expect(reservedRefused).toBeGreaterThan(RUNS / 50);
   }, 900_000);
 
-  it.skipIf(!process.env.R4_EDIT_RUNS)('property: stop edits beside resting entries and wrong-side stop-limits keep the venue within the max loss, and the gate never undercounts', () => {
+  it.skipIf(!process.env.R4_EDIT_RUNS)('property: stop edits beside resting entries and wrong-side stop-limits keep the venue within the max loss, and the gate never undercounts', ({ task }) => {
+    task.meta.testBudget = { runsEnv: 'R4_EDIT_RUNS', reason: 'Opt-in exhaustive stop-edit venue-world enumeration.' };
     // An open position (long or short) with a whole-position stop, a stop-limit on some runs with its limit on either
     // side of its trigger; on some runs a farther whole stop (a ladder), a sized reduce-only stop, and a sized or whole
     // stop-limit with its limit on the wrong side. Up to three resting entries carry their own stop on their row, none
@@ -13020,7 +13026,8 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
   }, 900_000);
 
-  it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', () => {
+  it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', ({ task }) => {
+    task.meta.testBudget = { runsEnv: 'R3_OPEN_RUNS', reason: 'Opt-in exhaustive opening venue-world enumeration.' };
     // Review A's book shapes (round 3): an open position with whole stops (on some runs a stop-limit, its limit on
     // either side), sized stops, and resting entries that carry their own stop, are known to carry none, or carry one
     // nobody can read (priced at the record), some at a stop's own price; on some runs a sized stop shares a whole
@@ -13384,7 +13391,8 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.overCapped).toBeLessThanOrEqual(RUNS / 100);
   }, 1_800_000);
 
-  it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', () => {
+  it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', ({ task }) => {
+    task.meta.testBudget = { runsEnv: 'R6_FLOOR_RUNS', reason: 'Full venue-floor world enumeration beyond the routine 50-book sample.' };
     // Small books, long or short about a market of 100: no position on some runs (review A B1); whole stops, the first a
     // stop-limit on some runs with its limit on either side; sized stops and stop-limits, some at a whole stop's trigger;
     // and up to three entries that carry their own stop, are known to carry none, or carry one nobody can read, some at a
