@@ -4726,6 +4726,20 @@ export const decideStopEdit = (
       ...decision,
       warning: {
         ...warning,
+        entries: [
+          ...decision.warning.entries,
+          ...warning.entries.filter(
+            (entry) =>
+              !decision.warning?.entries.some(
+                (prior) =>
+                  prior.orderId === entry.orderId &&
+                  prior.side === entry.side &&
+                  prior.price === entry.price &&
+                  prior.nativeSize === entry.nativeSize &&
+                  prior.filled === entry.filled,
+              ),
+          ),
+        ],
         message: `${decision.warning.message} ${warning.message}`,
         messageInfo: {
           kind: 'unboundedTrade',

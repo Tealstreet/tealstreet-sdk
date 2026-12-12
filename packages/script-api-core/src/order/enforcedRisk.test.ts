@@ -10263,6 +10263,32 @@ describe("Luke's review (TEAL-485)", () => {
           }
         });
 
+        it(`${side}: preserves every close-by-stop entry alongside the unbounded warning`, () => {
+          const decision = decideStopEdit(
+            bookOf(book),
+            side,
+            {
+              orderId: 'full',
+              fromPrice: at(59_181.49),
+              toPrice: at(60_001),
+              fromNativeSize: 0.038,
+              toNativeSize: 0.038,
+              reduceOnly: true,
+            },
+            'refuse',
+          );
+          expect(decision.kind).toBe('allow');
+          expect(decision.warning?.message).toContain('Past the market this stop fires at once.');
+          expect(decision.warning?.message).toContain('still unbounded');
+          expect(new Set(decision.warning?.entries.map((entry) => entry.orderId))).toEqual(
+            new Set(['e1', 'e2', 'e3']),
+          );
+          expect(decision.warning?.messageInfo).toMatchObject({
+            kind: 'unboundedTrade',
+            params: { preceding: { kind: 'stopCloseWarning' } },
+          });
+        });
+
         it(`${side}: a crossing edit from a bounded book refuses or keeps the partial-fill venue bounded`, () => {
           const from = 59_027;
           expect(venueLoss(0.001, from)).toBeLessThan(Infinity);
