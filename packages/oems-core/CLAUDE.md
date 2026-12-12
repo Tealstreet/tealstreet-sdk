@@ -466,3 +466,18 @@ Absent on cancels, amends, leverage changes and hedged `reduce_positions`
 commands, whose bare placement cannot carry a position address. Id-targeted
 `close_positions` commands can retain the address while editing the native amount.
 Closes and market orders omit editable `price`, which the resolver refuses.
+
+## Model-visible enforced risk
+
+`OemsMarketRef.enforcedRisk` is optional: omit it when the account/market is not
+in enforced-risk mode. Producers project `readEnforcedRiskBudget` from the shared
+core, including reservations, rather than compute risk locally. It contains a
+market fill reference and two fixed side slots (long = buy, short = sell), so
+bounding markets also bounds budgets; never append an unbounded trade list.
+A null side or opening size is unknown, not zero or unlimited. `stopState`
+keeps planned protection distinct from live protection: the Agent cannot attach
+entry stops. These are planning hints only; confirmation and live enforcement
+remain authoritative. `parseOemsEnforcedRiskBudget` validates the optional shape
+and projects fields by name on each bounding pass, rejecting malformed data
+with `OemsContextError` before any model spend. The SDK read manifest describes
+callable reads, not context fields, and requires no new method for this data.

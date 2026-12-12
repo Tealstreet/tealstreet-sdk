@@ -1511,6 +1511,10 @@ derivatives and spot:
 
 ### TP/SL as Position Stops
 
+The linear/demo and inverse replay references match native normalization:
+`closeOnTrigger` implies reduce-only, while `close` requires Full mode or zero
+quantity. Hyro retains its existing close-on-trigger mapping.
+
 When a full-sized position exists on the opposite side, `StopLoss` and `TakeProfit` orders are placed via `SET_TRADING_STOP` endpoint instead of `CREATE_ORDER`. This endpoint:
 
 - Does NOT return an `orderId` (returns empty array)

@@ -727,6 +727,7 @@ fn orders(
         let column = |n: usize| columns[n][i];
         let tp_sl = extra_triggers[i];
         let extra = OrderExtra {
+            stop_scope: word::stop_scope(tp_sl),
             take_profit_known: false,
             stop_loss_known: false,
             tp_trigger_type: optional(&TRIGGER, (tp_sl >> word::TP_SHIFT) & word::TRIGGER_MASK)?,
@@ -2483,6 +2484,31 @@ pub(crate) mod tests {
         let flag = |id: &str| store.order(id).unwrap().extra.as_ref().unwrap().native_algo;
         assert!(flag("algo"));
         assert!(!flag("legacy"));
+    }
+
+    #[test]
+    fn stop_scope_round_trips_without_changing_legacy_triggers() {
+        use crate::model::{OrderExtra, StopScope, order_trigger_word as word};
+        for scope in [None, Some(StopScope::Position), Some(StopScope::Standalone)] {
+            let mut source = Store::default();
+            let mut order = crate::model::CancelOrderRef {
+                id: "scope".into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = Some(OrderExtra {
+                stop_scope: scope,
+                native_algo: true,
+                ..OrderExtra::default()
+            });
+            source.set_orders(vec![order]);
+            let (store, _) = round_trip(&source);
+            assert_eq!(store.orders(), source.orders());
+            let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
+            assert_eq!(word::stop_scope(encoded), scope);
+            assert_eq!(encoded & 0xffff, 0);
+        }
+        assert_eq!(word::stop_scope(3 << word::STOP_SCOPE_SHIFT), None);
     }
 
     #[test]

@@ -144,6 +144,9 @@ pub(crate) fn write<'a>(
         let trigger = |value: Option<StopTriggerType>| value.map_or(0, |v| v as u32 + 1);
         trigger(tp)
             | (trigger(sl) << crate::model::order_trigger_word::SL_SHIFT)
+            | crate::model::order_trigger_word::scope_word(
+                order.extra.as_ref().and_then(|extra| extra.stop_scope),
+            )
             | if order.extra.as_ref().is_some_and(|e| e.native_algo) {
                 crate::model::order_trigger_word::NATIVE_ALGO
             } else {

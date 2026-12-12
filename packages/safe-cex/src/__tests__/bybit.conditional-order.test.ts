@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { BybitExchange } from './reference/bybit/bybit.exchange';
+import { BybitInverseExchange } from './reference/bybit/bybitinverse.exchange';
+import { HyrotraderExchange } from './reference/bybit/hyrotrader.exchange';
 import { OrderSide, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionMode, PositionSide } from '../types';
 
 const createStore = () =>
@@ -100,6 +102,32 @@ const rawOrder = (overrides: Record<string, any> = {}) => ({
 });
 
 describe('Bybit conditional orders', () => {
+  it.each(['bybit', 'bybitdemo', 'bybitinverse', 'hyrotrader'] as const)(
+    '%s distinguishes sized closing stops from whole-position stops',
+    (name) => {
+      const Exchange =
+        name === 'bybitinverse' ? BybitInverseExchange : name === 'hyrotrader' ? HyrotraderExchange : BybitExchange;
+      const exchange = new Exchange(name, { key: 'key', secret: 'secret', testnet: false } as any, createStore());
+      const cases = [
+        { qty: '0.5', tpslMode: undefined, closeOnTrigger: true, close: false, amount: 0.5 },
+        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: 'true', close: false, amount: 0.5 },
+        { qty: '0.5', tpslMode: 'Full', closeOnTrigger: true, close: true, amount: 0 },
+        { qty: '0', tpslMode: undefined, closeOnTrigger: true, close: true, amount: 0 },
+        { qty: '0.5', tpslMode: 'UNKNOWN', closeOnTrigger: true, close: false, amount: 0.5 },
+        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: false, close: false, amount: 0.5 },
+      ];
+      for (const { close, amount, ...fields } of cases) {
+        const [order] = exchange.mapOrder(
+          rawOrder({ symbol: name === 'bybitinverse' ? 'BTCUSD' : 'BTCUSDT', stopOrderType: 'StopLoss', ...fields }),
+        );
+        expect(order.type).toBe(OrderType.StopLoss);
+        expect(order.amount).toBe(amount);
+        expect(order.close).toBe(name === 'hyrotrader' ? Boolean(fields.closeOnTrigger) : close);
+        expect(order.reduceOnly).toBe(name !== 'hyrotrader' && Boolean(fields.closeOnTrigger));
+      }
+    },
+  );
+
   it('places an opening conditional market trigger order', async () => {
     const { exchange, post } = createExchange();
 

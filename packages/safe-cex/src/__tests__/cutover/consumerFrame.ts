@@ -211,7 +211,11 @@ export function consumerFrame(
           rows.map((row) => row.extra?.conditionalOrderPrice ?? NaN),
         ]),
       [
-        ...rows.map((row) => trigger.indexOf(row.tpTriggerType) | (trigger.indexOf(row.slTriggerType) << 8)),
+        ...rows.map((row) =>
+          trigger.indexOf(row.tpTriggerType) |
+          (trigger.indexOf(row.slTriggerType) << 8) |
+          ((row.extra?.stopScope === 'position' ? 1 : row.extra?.stopScope === 'standalone' ? 2 : 0) << 17),
+        ),
         ...rows.map((row) => ref(row.symbol)),
       ],
       1,
