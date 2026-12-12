@@ -31,6 +31,18 @@ describe('actionable risk advice', () => {
     });
   });
 
+  it('waits for an unheard market send outcome on a flat side', () => {
+    const book = enforcedRiskBook({
+      plannedStops: { long: 59000 },
+      extraEntries: [{ side: OrderSide.Buy, price: 60000, nativeSize: 0.01, marketFilled: true, stop: null }],
+    });
+    expect(enforceOpeningRisk(book, marketBuy(60000, 0.001), 'refuse')).toMatchObject({
+      send: false,
+      message: 'Not sent: an order is still pending; retry once its outcome arrives.',
+    });
+    expect(enforceOpeningRisk({ ...book, extraEntries: [] }, marketBuy(60000, 0.001), 'refuse').send).toBe(true);
+  });
+
   it('offers a closer entry stop when removal is refused', () => {
     const book = enforcedRiskBook({
       plannedStops: { long: 59_000 },
@@ -133,6 +145,85 @@ describe('actionable risk advice', () => {
           limitEntry(side, price(95), 1, { id: 'c' }),
         ],
       });
+    it(`${side}: a zero raw budget still searches lots within the loss-rounding tolerance`, () => {
+      const at = enforcedRiskBook({
+        market: { ...market, precision: { amount: 0.001, price: 0.0001 } },
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 1, 100, market)],
+        maxLoss: { kind: 'amount', value: 10 },
+        orders: [stopOrder(side, price(90))],
+      });
+      const candidate = { side: buy, legs: [{ price: price(90.0001), nativeSize: 0.01, marketFilled: false }] };
+      const outcome = enforceOpeningRisk(at, candidate, 'cap');
+      expect(outcome).toMatchObject({
+        send: true,
+        capped: true,
+        nativeSize: 0.005,
+        sends: [{ bracketStop: price(90) }],
+      });
+      for (let lots = 1; lots <= 5; lots++) {
+        expect(
+          enforceOpeningRisk(at, { ...candidate, legs: [{ ...candidate.legs[0], nativeSize: lots / 1000 }] }, 'refuse')
+            .send,
+        ).toBe(true);
+      }
+      expect(
+        enforceOpeningRisk(at, { ...candidate, legs: [{ ...candidate.legs[0], nativeSize: 0.006 }] }, 'refuse').send,
+      ).toBe(false);
+    });
+    it(`${side}: cancels amend layers linked through reservation metadata`, () => {
+      const layer = { side: buy, price: price(89), nativeSize: 1, marketFilled: false };
+      const at = {
+        ...enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          bufferBps: 0,
+          positions: [openPosition(side, 1, 100, market)],
+          maxLoss: { kind: 'amount', value: 100 },
+          orders: [stopOrder(side, price(95)), limitEntry(side, price(90), 1, { id: 'entry' })],
+          extraEntries: [layer],
+        }),
+        reservationOf: (entry: typeof layer) => (entry === layer ? { sendId: 'amend', orderId: 'entry' } : undefined),
+      };
+      const candidate = { side: buy, legs: [{ price: 100, nativeSize: 1, marketFilled: true }] };
+      expect(enforceOpeningRisk(at, candidate, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. The resting entry ${buy} 1 at ${price(90)} has no stop loss this app can read, so its risk cannot be measured. Cancel it.`,
+      });
+      expect(
+        enforceOpeningRisk(
+          { ...at, orders: at.orders.filter((order) => order.id !== 'entry'), extraEntries: [] },
+          candidate,
+          'refuse',
+        ).send,
+      ).toBe(true);
+    });
+    it(`${side}: closer advice checks the edited order and its host bracket metadata`, () => {
+      const a = limitEntry(side, price(91), 1, { id: 'a' });
+      const b = limitEntry(side, price(95), 1, { id: 'b', stopLoss: price(90) });
+      const at = {
+        ...enforcedRiskBook({
+          market: { ...market, precision: { amount: 1, price: 1 } },
+          referencePrice: 100,
+          bufferBps: 0,
+          maxLoss: { kind: 'amount', value: 1000 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [stopOrder(side, price(80)), a, b],
+        }),
+        bracketStopOf: (order: { id: string }) => (order.id === 'a' ? price(90) : undefined),
+      };
+      expect(decideEntryStopAmend(at, at, side, { orderId: 'a', fromStop: price(90), toStop: null })).toMatchObject({
+        kind: 'refuse',
+        message:
+          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Cancel the entry instead.",
+      });
+      expect(decideEntryStopAmend(at, at, side, { orderId: 'b', fromStop: price(90), toStop: null })).toMatchObject({
+        kind: 'refuse',
+        message:
+          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it closer.",
+      });
+    });
     it(`${side}: a cancel cannot remove a heard fill sharing the order id`, () => {
       const fill = { id: 'entry', side: buy, price: price(95), nativeSize: 1, marketFilled: true, filled: true };
       const at = enforcedRiskBook({

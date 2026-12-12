@@ -2413,8 +2413,9 @@ const solveAvailableSize = (
   };
   const budget = maxLoss - committedBefore;
   const cost = evaluate(requested).committedLoss - committedBefore;
-  if (!(budget > 0) || !(cost > 0)) return 0;
-  const seed = lotsOf(Math.min(requested, (requested * budget) / cost));
+  if (!(cost > 0)) return 0;
+  // A zero raw budget can still fit whole lots within LOSS_EPSILON; only fitsAt decides.
+  const seed = lotsOf(Math.min(requested, (requested * Math.max(0, budget)) / cost));
   // lo: the most lots known to fit (0 for none); hi: the most that might
   let lo = 0;
   let hi = lotsOf(requested);
@@ -2654,10 +2655,11 @@ const openingRefusalMessage = (
   if (closingDenied === 'noReduceOnly') {
     return `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why} Closing the position goes through.`;
   }
-  return why === WAITING_FILL_TEXT ? `Not sent: ${why}` : `Not sent. ${why}`;
+  return why === WAITING_FILL_TEXT || why === WAITING_ORDER_TEXT ? `Not sent: ${why}` : `Not sent. ${why}`;
 };
 
 const WAITING_FILL_TEXT = 'a fill is waiting for the position to update; retry once it does.';
+const WAITING_ORDER_TEXT = 'an order is still pending; retry once its outcome arrives.';
 
 /** Check an opening's proposed cancel against the whole gate, including the order's own refusal. */
 const checkedOpeningAdvice = (
@@ -2668,18 +2670,13 @@ const checkedOpeningAdvice = (
   if (decision.kind !== 'refuse' || !['beyondLastStop', 'unknownBracket'].includes(decision.reason)) return undefined;
   const side = sideOfOrder(candidate.side);
   const position = sidePosition(book, side);
-  if (
-    position?.nativeSize === 0 &&
-    (book.extraEntries ?? []).some(
-      (entry) =>
-        entry.side === candidate.side &&
-        !entry.closeOnly &&
-        entry.nativeSize > 0 &&
-        entry.stop === null &&
-        (entry.filled || (entry.marketFilled && entry.trigger === undefined)),
-    )
-  ) {
-    return { message: WAITING_FILL_TEXT };
+  if (position?.nativeSize === 0) {
+    const waiting = (book.extraEntries ?? []).filter(
+      (entry) => entry.side === candidate.side && !entry.closeOnly && entry.nativeSize > 0 && entry.stop === null,
+    );
+    if (waiting.some((entry) => entry.filled)) return { message: WAITING_FILL_TEXT };
+    if (waiting.some((entry) => entry.marketFilled && entry.trigger === undefined))
+      return { message: WAITING_ORDER_TEXT };
   }
   const entries = decision.unknownBracketEntries ?? [];
   const sources: BeyondCause[] = [
@@ -2694,7 +2691,7 @@ const checkedOpeningAdvice = (
       .map((source) => ({
         source,
         named: {
-          orderId: source.id,
+          orderId: source.id ?? book.reservationOf?.(source)?.orderId,
           side: source.side,
           price: source.trigger ?? source.price,
           nativeSize: source.nativeSize,
@@ -2727,8 +2724,15 @@ const checkedOpeningAdvice = (
   };
   const passes = (result: EnforcedRiskDecision) => result.kind === 'allow' || result.kind === 'fits';
   const cleared = at(named);
-  if (entries.length > 0 && named.every((cause) => cause.named.filled || canCancel(cause)) && passes(cleared))
-    return undefined;
+  if (entries.length > 0 && named.every((cause) => cause.named.filled || canCancel(cause)) && passes(cleared)) {
+    const checked = [
+      ...cancellableEntries(book, side)
+        .filter((entry) => named.some((cause) => canCancel(cause) && sameEntry(entry, cause.named)))
+        .map((entry) => ({ ...entries.find((own) => !own.filled && sameEntry(own, entry)), ...entry })),
+      ...entries.filter((entry) => entry.filled),
+    ];
+    return { message: refusalText(decision.reason, checked), entries: checked };
+  }
   const cancellable = sources.filter(canCancel);
   if (passes(at(cancellable))) {
     const trimmed = minimalCancel(cancellable, new Set(), (excluded) =>
@@ -5040,21 +5044,64 @@ const decideEntryStopAmendStrict = (
   if (toStop === null) {
     const tick = before.ctx.market.precision.price;
     const nearer = validPrice(fromStop) && validPrice(tick) ? firstTickPast(fromStop, tick, !isLong) : NaN;
-    const rows = before.orders.filter((order) => order.side === entrySideOf(side) && order.stopLoss === fromStop);
-    const extras = (before.extraEntries ?? []).filter(
-      (entry) => entry.side === entrySideOf(side) && entry.stop === fromStop,
+    const rows = before.orders.filter(
+      (order) =>
+        isWorkingOpeningOrder(order, entrySideOf(side)) &&
+        (edit.orderId !== undefined
+          ? order.id === edit.orderId
+          : fartherOf(side, validOrUndefined(order.stopLoss), validOrUndefined(before.bracketStopOf?.(order))) ===
+            fromStop),
     );
-    const target = [...rows, ...extras];
+    const extras = (before.extraEntries ?? []).filter(
+      (entry) =>
+        entry.side === entrySideOf(side) &&
+        !entry.filled &&
+        !entry.closeOnly &&
+        !(entry.marketFilled && entry.trigger === undefined) &&
+        (edit.orderId !== undefined
+          ? (entry.id ?? before.reservationOf?.(entry)?.orderId) === edit.orderId
+          : entry.stop === fromStop),
+    );
+    const originals = new Map<Order, Order>();
+    const originalExtras = new Map<EnforcedRiskWorkingEntry, EnforcedRiskWorkingEntry>();
+    const original = (order: Order) => originals.get(order) ?? order;
     const projected: EnforcedRiskBook = {
       ...before,
-      orders: before.orders.map((order) => (rows.includes(order) ? { ...order, stopLoss: nearer } : order)),
-      extraEntries: before.extraEntries?.map((entry) => (extras.includes(entry) ? { ...entry, stop: nearer } : entry)),
+      orders: before.orders.map((order) => {
+        if (!rows.includes(order)) return order;
+        const changed = { ...order, stopLoss: nearer };
+        originals.set(changed, order);
+        return changed;
+      }),
+      extraEntries: before.extraEntries?.map((entry) => {
+        if (!extras.includes(entry)) return entry;
+        const changed = { ...entry, stop: nearer };
+        originalExtras.set(changed, entry);
+        return changed;
+      }),
+      nativeRemaining: (order) => before.nativeRemaining(original(order)),
+      bracketStopOf: (order) => (originals.has(order) ? nearer : before.bracketStopOf?.(original(order))),
+      knownStopsOf: (order) => before.knownStopsOf?.(original(order)),
+      bracketUnreadOf: (order) => before.bracketUnreadOf?.(original(order)) === true,
+      worstFillOf: (order) => before.worstFillOf?.(original(order)),
+      entryStopReplacementOf: (order) => before.entryStopReplacementOf?.(original(order)),
+      reservationOf: (entry) => before.reservationOf?.(originalExtras.get(entry) ?? entry),
     };
+    const past = (price: number) => (isLong ? nearer < price : nearer > price);
     const closerWorks =
-      target.length === 1 &&
+      (edit.orderId !== undefined ? rows.length + extras.length > 0 : rows.length + extras.length === 1) &&
       validPrice(nearer) &&
-      (isLong ? nearer < target[0].price : nearer > target[0].price) &&
-      decideEntryStopAmend(before, projected, side, { fromStop, toStop: nearer }).kind === 'allow';
+      rows.every((order) =>
+        past(
+          validPrice(order.extra?.conditionalOrderPrice)
+            ? isLong
+              ? Math.min(order.price, order.extra.conditionalOrderPrice)
+              : Math.max(order.price, order.extra.conditionalOrderPrice)
+            : order.price,
+        ),
+      ) &&
+      extras.every((entry) => past(entry.price)) &&
+      decideEntryStopAmend(before, projected, side, { ...edit, toStop: nearer }).kind === 'allow';
     return {
       kind: 'refuse',
       reason: 'removesEntryStop',
