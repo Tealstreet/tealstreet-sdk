@@ -583,7 +583,11 @@ entries } }` names every entry the trader can cancel (working rows and
   the per-order walk walks no entry's own bracket before the trade first goes
   flat. Where a book is simple enough, `exactVenueWorlds` lists every world
   the venue may play instead: every set of entries the trader keeps (a send
-  in flight may never fill), each bracket scope (closing its own size, or
+  in flight may never fill), each kept entry but a heard fill filling wholly
+  or only in part (a send in flight, the opening, or a resting entry the trader
+  cancels once part has filled), every order of what fills at once (the last
+  one's bracket can govern every lot; `withReservations` gives reservation
+  order, not execution order), each bracket scope (closing its own size, or
   replacing the whole stops, earlier brackets and any set of the sized stops)
   and, once brackets are in play, what a flat drops (nothing, its brackets,
   or every stop), each walked in every order at each tied price, a fired stop
@@ -593,14 +597,37 @@ entries } }` names every entry the trader can cancel (working rows and
   to be none and strictly beyond its fill; no reservation at other terms, no
   unanswered amend, unheard fill, unread bracket, trigger or chase entry. At
   most 4 cancellable entries, 3 sized stops and 60,000 walk steps per decision
-  (`MAX_EXACT_*`); past any of them the strict walk decides alone. Decisions
-  only, never readings: `readEnforcedRiskBudget` and the venue floor stay the
-  strict walk's. A stop edit the strict walk refuses (`beyondLastStop`,
+  (`MAX_EXACT_*`, a step counted once per fill configuration, below); past any
+  of them the strict walk decides alone. Fills in part (TEAL-491 review): each
+  world is walked in every fill configuration at once, every entry that may
+  fill in part filled wholly, then each alone at one lot. Where every branch
+  agrees across them at every fill size, each order's loss is affine in the
+  fills, so its worst is at a corner and these bound it. Where one may go
+  either way (a sized stop, or a bracket left standing once flat, flattens
+  some fills and not others), where a resting entry that may fill in part
+  rests at a stop's or bracket's own price (a part may fill before it fires
+  and the rest after), or on an inverse market valued in quote (the loss then
+  depends on which lots a stop closes), the listing is undefined and the strict
+  walk decides alone. So is a book with more than one bracketed entry (the
+  opening's attached stop included): a venue may scope each bracket on its own
+  (Bybit's `tpslMode` is per order, and a Full position stop set elsewhere may
+  sit beside our Partial brackets), and no venue's capability record says it
+  cannot, so a world mixing scopes is never listed (review A of #4223, B3:
+  long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
+  a buy for 0.03 at 59,000 stopped at 57,900; a market buy for 0.04 stopped
+  at 59,300 fit at a listed worst of 91.17, and with the opening Partial and
+  the buy Full the venue loses 133.13 past a max loss of 100). Decisions only, with one reading: `readEnforcedRiskBudget`'s
+  committed loss, stop state and the venue floor stay the strict walk's, but its
+  `availableSize`, probed through `decideEnforcedRisk` with an assumed market
+  fill, follows the gate, the listing included (beside the TEAL-482 sized
+  ladder with 0.01 to spare it reads 0.01 where it read 0). A stop edit the strict walk refuses (`beyondLastStop`,
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
-  world, the trade after it is bounded and loses no more than the larger of
-  the max loss and that world's loss before; a stop moved closer at its size
-  (or larger and not farther) may also leave a world unbounded that already
-  was, leaving no lot more open and its stops realizing no more than the
+  world (the same entries kept, order of fills at once, scope and drop), the
+  trade after it is bounded and, at every fill size, loses no more than the
+  max loss, or no more than that world before (some order before at least
+  every order after, at each configuration's corner); a stop moved closer at
+  its size (or larger and not farther) may also leave a world unbounded that
+  already was, where no kept entry may fill in part, leaving no lot more open and its stops realizing no more than the
   larger of the max loss and what they realized before. A stop resized
   between sized and whole pairs with both of that world's scopes before, held
   to the less. A farther edit it cannot admit as asked snaps to, or names as
@@ -609,7 +636,8 @@ entries } }` names every entry the trader can cancel (working rows and
   `maxLossStopPrice` stays the strict walk's. An opening that fills at once and the strict walk refuses
   (`beyondLastStop`, `overRisked`, `exceedsMaxLoss`, `notFullyStopped`,
   `needsAttachedStop`) or caps fits where every world with it held from the
-  start (its attached stop its bracket) is bounded within the max loss;
+  start (its attached stop its bracket), it and every send in flight filling
+  wholly or in part in either order, is bounded within the max loss;
   otherwise it caps by bisection, each size it admits walked (the worst need
   not grow with size, so the cap may stop short of the most that fits).
   Soundness: the listed worlds include every world the gate's premises name
@@ -618,7 +646,19 @@ entries } }` names every entry the trader can cancel (working rows and
   between sizes or prices. Both counterexamples stay refused: review A's opening
   (long 1 @ 100, full stops at 95 and 70, a buy at 93 stopped at 80, a sized
   stop for 2 at 92, a stopless buy at 90) and round 3b's stop edit (above);
-  the opening and stop-edit properties generate both families. Measured on
+  the opening and stop-edit properties generate both families. The TEAL-491
+  review's three are pinned as refusals, long and short, each admitted past the max loss before fills in part and
+  execution orders were listed (no fee or buffer, long 1 @ 100): beside a sized
+  stop for 1.5 at 98, a whole stop at 90 and a stopless buy for 1 at 95, a
+  market buy for 1 stopped at 90 (max loss 100) is safe filled wholly (25) and
+  unbounded filled 0.5; beside a whole stop at 90 and a buy for 1 in flight
+  stopped at 80, a market buy for 1 stopped at 95 (max loss 45) loses 60 if it
+  executes first; and beside a whole stop at 90, a sized stop for 1 at 92 and
+  buys for 1 in flight stopped at 80 and 95, moving the sized stop to 85 takes
+  the world where the one stopped at 80 executes last from 48 to 55. The
+  oracle's `walkVenue` fills each entry wholly, one lot or half (the rest
+  never, or later at its price), and the opening property walks the opening
+  and the send in flight wholly or in part, its brackets in every order. Measured on
   the same seeds (40,000 runs each), the stop-edit property's over-refusals
   of edits that raise no venue world fell from 4,376 and 4,154 to 80 and 54
   (sized-only books 3,456 and 3,445 to 1,400 and 1,415, those left beside
