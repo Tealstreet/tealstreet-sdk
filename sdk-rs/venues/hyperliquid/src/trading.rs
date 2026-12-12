@@ -722,7 +722,7 @@ impl Hyperliquid {
                 {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, detail)).amend_target(target),
+                        modify::quote_refusal(&old.symbol, detail, linked).amend_target(target),
                     );
                     return;
                 }
@@ -1227,7 +1227,12 @@ impl Hyperliquid {
         let (action, effect) = match prepared {
             Ok(v) => v,
             Err(error) => {
-                self.finish_trade(cx, Err(not_sent(error)));
+                let error = if error == protective::LINKED_ENTRY {
+                    safe_cex_engine::protective_amend::refused(Some(error))
+                } else {
+                    not_sent(error)
+                };
+                self.finish_trade(cx, Err(error));
                 return;
             }
         };
@@ -1440,8 +1445,19 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
-                self.amend_quote_check(cx, &opts)
-                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
+                self.amend_quote_check(cx, &opts).map_err(|detail| {
+                    if self
+                        .trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.linked_entry)
+                        && detail == modify::POST_ONLY_CROSSES
+                    {
+                        protective::LINKED_ENTRY.into()
+                    } else {
+                        modify::unchanged(&source.symbol, detail)
+                    }
+                })?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {

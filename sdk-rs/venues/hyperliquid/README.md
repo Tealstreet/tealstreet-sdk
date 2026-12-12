@@ -271,14 +271,16 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes trigger the bounded on-demand read above. HL pushes bbo only
-when it changes, so at sizing a quote that would not stay fresh for one more second
-counts as stale too: otherwise a quiet book's quote passes sizing and expires before
-the final release claim (F3N). The headroom only ages the quote; future skew is still
-judged at the current venue time. If the read cannot
-provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
+missing or stale quotes trigger the bounded on-demand read above. A quote still
+fresh at sizing proceeds without an extra headroom refresh: waiting for an optional
+read could consume the amend deadline and refuse an otherwise valid modify (TEAL-498).
+Preparation and the final release claim still check current quote age and future skew.
+If a required read cannot provide evidence, the amend refuses `notSent` with
+fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
-the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+the best ask for a buy or best bid for a sell; equality crosses. A linked entry
+that crosses this quote receives the typed `PROTECTIVE_AMEND_REFUSED` warning,
+including when mid/mark alone would have admitted the modify. No mark fallback
 can authorize a modify. Callers need timestamped venue book evidence; an untimed
 shared book alone remains `notSent`. Standalone spot uses its finest retained depth
 tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale
