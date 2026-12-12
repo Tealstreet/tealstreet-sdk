@@ -6,6 +6,11 @@ type Recovery = 'none' | 'closer' | 'largerOrCloser' | 'cancelOrPastMarket';
 
 /** Stable semantic variants for hosts to translate without parsing the English fallback. */
 export type EnforcedRiskMessageInfo =
+  // Checked actions have no translation variant yet; hosts use the whole English fallback.
+  | {
+      readonly kind: 'checkedAdvice';
+      readonly params: { readonly reason?: EnforcedRiskRefusal; readonly entries?: Entries };
+    }
   | {
       readonly kind: 'riskReason';
       readonly params: { readonly reason: EnforcedRiskRefusal; readonly entries?: Entries };

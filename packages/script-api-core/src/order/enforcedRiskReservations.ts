@@ -186,7 +186,10 @@ export interface EnforcedRiskReservations {
 
 export const NO_RESERVATIONS: EnforcedRiskReservations = { sends: [], journals: [] };
 
-/** Store or venue positions by leg; null or missing when unknown. */
+/**
+ * Required host input: every loaded leg, including an absent/flat leg, is explicit (flat is 0).
+ * Null or omitted means not loaded/unknown and cannot absorb fills or settle a venue read.
+ */
 export type ReservationLegPositions = Partial<Record<ReservationLeg, number | null>>;
 
 /** A reservation the ledger refuses to write: the host must not send it as admitted. */

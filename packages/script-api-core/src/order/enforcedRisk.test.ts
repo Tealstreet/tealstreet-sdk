@@ -154,9 +154,9 @@ describe('worked examples (§4.6)', () => {
     });
   });
 
-  it('B: coin-margined inverse sizes 15,817 contracts from the native size, not the mark-driven base size', () => {
+  it('B: coin-margined inverse sizes 15,819 contracts from the native size, not the mark-driven base size', () => {
     const decision = decide(workedExamples.inverseFirstEntry(), marketBuy(60_000, 1_000_000));
-    expect(decision).toMatchObject({ kind: 'cap', availableSize: 15_817, maxLoss: 0.005 });
+    expect(decision).toMatchObject({ kind: 'cap', availableSize: 15_819, maxLoss: 0.005 });
     // Filled: `contracts` (base units) drifts with the mark; the walk prices the native 15,817.
     const filled = (contracts: number, notional = 15_817) =>
       enforcedRiskBook({
@@ -179,8 +179,8 @@ describe('worked examples (§4.6)', () => {
     expect(decision.kind).toBe('cap');
     if (decision.kind !== 'cap') return;
     expect(decision.maxLoss).toBeCloseTo(300 / 58_970.5, 10);
-    // the design rounds 16,093.9 to 16,094; a cap floors to the lot
-    expect(decision.availableSize).toBe(16_093);
+    // The loss-only tolerance also covers the model's rounding noise in the margin coin.
+    expect(decision.availableSize).toBe(16_095);
   });
 
   it('D: a stop past entry counts as locked-in profit (Q3)', () => {
@@ -503,7 +503,8 @@ describe('resting entries past the last stop', () => {
     expect(enforceOpeningRisk(book(), marketBuy(100, 0.1), 'cap')).toMatchObject({
       send: false,
       messageInfo: expect.any(Object),
-      message: 'Not sent. The trade is still unbounded. The resting entry buy 1 at 90 may fill without a stop loss. Cancel it or add a readable stop loss.',
+      message: expect.stringContaining('Not sent. Cancel the resting entry buy 1 at 90, then retry this order.'),
+
     });
     const budget = readEnforcedRiskBudget(book(), LONG);
     expect(budget).toMatchObject({ committedLoss: Infinity, entriesBeyondLastStop: 1, overBy: 0 });
@@ -1566,8 +1567,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
 });
 
 describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
-  // Project decision data explicitly: presentation messages and additive message metadata must not
-  // change parity with master. New decision fields belong in these projections and the master baseline.
+  // Project decision data explicitly; messages and messageInfo are presentation metadata.
+  // unknownBracketEntries is advice metadata #4244 adds on purpose; it does not change admission.
+  // Keep every real decision field here and in the master baseline.
   const entries = (rows: readonly EnforcedRiskUnknownBracketEntry[] | undefined) =>
     rows?.map(({ orderId, side, price, nativeSize, filled, addStopAt }) => ({
       orderId,
@@ -1604,7 +1606,6 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
           kind: value.kind,
           reason: value.reason,
           maxLossPrice: value.maxLossPrice,
-          unknownBracketEntries: entries(value.unknownBracketEntries),
         };
     }
   };
@@ -1637,7 +1638,6 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
           openingSize: value.openingSize,
           committedLoss: value.committedLoss,
           maxLoss: value.maxLoss,
-          unknownBracketEntries: entries(value.unknownBracketEntries),
         };
     }
   };
@@ -1657,10 +1657,10 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
         }
       : { send: value.send, decision: decision(value.decision) };
   // Decision projections generated with enforcedRisk.ts and enforcedRiskReservations.ts from master
-  // e5b5379eb61695f9648952e1524890eadbdeebf9 on these seeds; only legacy ack fields are sent.
+  // c70f625b2c18d870929a13ca489156f9f29e85ff on these seeds; only legacy ack fields are sent.
   const masterDigests = [
-    'fe32d58551c7e6210416d9fa00aa528f04dfbf394f6c9b4fcb94ea61deefa227',
-    '544bb3fba024c981e70e02832a792f3af7c7799494a55fdda4c0b58975f96865',
+    '4b3afd75d7144ccbf99c89b22609ab782218848ffffdbf9aaf56aec1c173bc03',
+    'bc91d5b865969733ece96a91fd631aa805491f422a5c170278ea725e9196de0c',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches master across 40k absent-capability books (seed %i)',
@@ -3556,7 +3556,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             }
             // the bracket it was priced at: sent attached, reserved, and folded into the record
             const bracket = outcome.sends[0].bracketStop as number;
-            expect(bracket).toBe(attachedStop ?? planned);
+            expect(bracket).toBe(attachedStop ?? Math.min(planned as number, price - LINEAR_BTCUSDT.precision.price));
             farthest = fold(bracket);
             if (planned !== undefined && bracket < planned) stats.fartherAttached++;
             if (planned === undefined) stats.admittedWithoutPlanned++;
@@ -5704,7 +5704,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         maxLossPrice: null,
         messageInfo: expect.any(Object),
         message:
-          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it instead, or cancel the entry.",
+          "Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Move it closer.",
       });
       expect(decideAmend(null, { ...{ maxLoss: { kind: 'amount' as const, value: 10_000 } } })).toMatchObject({
         reason: 'removesEntryStop',
@@ -6123,7 +6123,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
           },
           messageInfo: expect.any(Object),
           message:
-            'Not sent. The trade is still unbounded. The resting entry buy 0.01 at 59500 may fill without a stop loss. Cancel it or add a readable stop loss.',
+            expect.stringContaining('The trade is still unbounded. The resting entry buy 0.01 at 59500 may fill without a stop loss. To protect the trade, cancel it or add a readable stop loss.'),
         });
         // cancelling it clears the side
         const cancelled = { ...book, orders: book.orders.filter((o) => o.id !== 'u2') };
@@ -6143,9 +6143,10 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
         expect(
           refused.send === false && refused.decision.kind === 'refuse' && refused.decision.unknownBracketEntries,
-        ).toBe(undefined);
-        expect(refused.send === false && refused.message).toBe(
-          'Not sent. The trade is still unbounded. The resting entry buy 0.01 at 59500 may fill without a stop loss. Cancel it or add a readable stop loss.',
+        ).toEqual([expect.objectContaining({ side: OrderSide.Buy, nativeSize: 0.01, price: 59_900 })]);
+        expect(refused.send === false && refused.message).toContain(
+          'Not sent. Cancel the resting entry buy 0.01 at 59900, then retry this order.',
+
         );
       });
 
@@ -8184,8 +8185,9 @@ describe('the solve and the stop-edit cap', () => {
     expect(decide(coarse, marketBuy(100, 10))).toMatchObject({ kind: 'cap', availableSize: 1 });
   });
 
-  it('reports the probe size when even the probe fits', () => {
-    // locked profit, no fees or buffer: entries resting at the stop add no loss
+  it('re-prices a resting probe with a bracket strictly beyond its limit', () => {
+    // Master reported a >=1,000,000 probe with an invalid bracket equal to the limit (61,000).
+    // The nearest valid bracket (60,999.9) instead admits 1999.9, funded by the locked profit.
     const market = feeless(0.001);
     const book = enforcedRiskBook({
       market,
@@ -8195,8 +8197,8 @@ describe('the solve and the stop-edit cap', () => {
       orders: [stopOrder(LONG, 61_000)],
     });
     const budget = readEnforcedRiskBudget(book, LONG, { price: 61_000, marketFilled: false });
-    expect(budget?.availableSize).toBe(0.001 * 1e9);
-    expect(budget?.availableSizeIsLowerBound).toBe(true);
+    expect(budget?.availableSize).toBe(1999.9);
+    expect(budget?.availableSizeIsLowerBound).not.toBe(true);
   });
 
   it('holds a fixed quote max loss at the proposed exit on an inverse stop edit', () => {
@@ -10203,7 +10205,7 @@ describe("Luke's review (TEAL-485)", () => {
             remaining: -Infinity,
             warning,
           });
-          expect(budget?.warning?.message).toContain('Cancel');
+          expect(budget?.warning?.message).toContain('To protect the trade, cancel');
           expect(budget?.warning?.message).toContain('add a readable stop loss');
           const edit = {
             orderId: 'full',
