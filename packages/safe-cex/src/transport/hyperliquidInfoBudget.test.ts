@@ -1,5 +1,5 @@
 import type { InternalAxiosRequestConfig } from 'axios';
-import type { HyperliquidInfoBudget } from './hyperliquidInfoBudget';
+import type { HyperliquidInfoBudget, InfoBudgetStorage } from './hyperliquidInfoBudget';
 
 import { setImmediate } from 'node:timers';
 
@@ -2006,10 +2006,42 @@ it('keys resolved routes without account, credential, query or lane-port identit
   expect(custom).not.toBe(direct);
 });
 
+// Keep fake time fixed until the scheduler's storage updates (including follow-up updates) finish.
+const scheduledClient = () => {
+  const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+  const pending = new Set<Promise<unknown>>();
+  const storage: InfoBudgetStorage = {
+    update(key, change) {
+      const operation = backend.update(key, change);
+      pending.add(operation);
+      void operation.then(
+        () => pending.delete(operation),
+        () => pending.delete(operation),
+      );
+      return operation;
+    },
+  };
+  const idle = async () => {
+    do {
+      await Promise.allSettled([...pending]);
+      // Let promise continuations start their next storage update before checking for idle.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } while (pending.size);
+  };
+  const advance = async (ms: number) => {
+    await idle();
+    for (let left = ms; left > 0; left -= 100) {
+      await vi.advanceTimersByTimeAsync(Math.min(left, 100));
+      await idle();
+    }
+  };
+  return { budget: new budgetModule.HyperliquidInfoBudget(storage), idle, advance };
+};
+
 // AGT-299: every new public engine discovers perpDexs, 11 perp-dex catalogues and spot (13 x 20 weight),
-// all queued at once. Their polling stalls IndexedDB past its 1.5 s bound (like a busy main thread), so
-// the realm falls back and recovers mid-burst. Normal discovery ranks ahead of a bulk chart read until
-// the chart read has queued 5 s; then it ranks ahead of normal work.
+// all queued at once. Explicit transaction stalls exceed the 1.5 s storage bound, so
+// the realm falls back and recovers during the queued work. Normal discovery ranks ahead of a bulk
+// chart read until it has queued 5 s; then the chart read ranks ahead of normal work.
 describe('repeated public discovery on the direct row', () => {
   const DISCOVERY = [
     JSON.stringify({ type: 'perpDexs' }),
@@ -2031,38 +2063,73 @@ describe('repeated public discovery on the direct row', () => {
     });
     return read(budget, body, 20_000);
   };
-  const outcome = async (pending: Promise<unknown>) => {
-    const settled = pending.then(
-      (grant) => ({ grant }),
-      (error: unknown) => ({ error }),
-    );
-    for (let i = 0; i < 400; i++) await vi.advanceTimersByTimeAsync(100);
+  const outcome = async (scheduler: ReturnType<typeof scheduledClient>, pending: Promise<unknown>) => {
+    let finished = false;
+    const settled = pending
+      .then(
+        (grant) => ({ grant }),
+        (error: unknown) => ({ error }),
+      )
+      .finally(() => {
+        finished = true;
+      });
+    for (let elapsed = 0; !finished && elapsed < 60_000; elapsed += 100) await scheduler.advance(100);
+    expect(finished).toBe(true);
     return settled;
   };
-  const startEngines = async (budget: HyperliquidInfoBudget, engines: number) => {
-    const reads = Array.from({ length: engines }, () => discover(budget)).flat();
-    await flushDatabase();
+  const startEngines = async (scheduler: ReturnType<typeof scheduledClient>, engines: number) => {
+    const reads = Array.from({ length: engines }, () => discover(scheduler.budget)).flat();
+    await scheduler.idle();
     return reads;
   };
 
   it('one fresh engine leaves the chart read room within its bound', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const a = client();
-    await spend(a, 600);
-    const discovery = await startEngines(a, 1);
-    expect(await outcome(chartRead(a))).toMatchObject({ grant: { weight: 26, readClass: 'bulk' } });
-    await Promise.all(discovery);
+    const scheduler = scheduledClient();
+    await spend(scheduler.budget, 600);
+    const discovery = await startEngines(scheduler, 1);
+    expect(await outcome(scheduler, chartRead(scheduler.budget))).toMatchObject({
+      grant: { weight: 26, readClass: 'bulk' },
+    });
+    expect(await outcome(scheduler, Promise.all(discovery))).toHaveProperty('grant');
   });
 
   // Inverted from #3810, where three engines' 780 weight of queued discovery starved the chart read.
   it('three fresh engines no longer starve the chart read behind their queued discovery', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const a = client();
-    await spend(a, 600);
-    const discovery = await startEngines(a, 3);
-    expect(await outcome(chartRead(a))).toMatchObject({ grant: { weight: 26, readClass: 'bulk' } });
-    await outcome(Promise.allSettled(discovery));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const scheduler = scheduledClient();
+    await spend(scheduler.budget, 600);
+    const discoveryCount = 3 * DISCOVERY.length;
+    let attempts = 0;
+    let started!: () => void;
+    const nextAttempt = () =>
+      new Promise<void>((resolve) => {
+        started = resolve;
+      });
+    let transactions = nextAttempt();
+    const stalled = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(() => {
+      attempts++;
+      if (attempts % discoveryCount === 0) started();
+      return { objectStore: () => ({ get: () => ({}) }), abort: vi.fn() } as unknown as IDBTransaction;
+    });
+    const discovery = Array.from({ length: 3 }, () => discover(scheduler.budget)).flat();
+    await transactions;
+    transactions = nextAttempt();
+    await vi.advanceTimersByTimeAsync(1500);
+    await transactions;
+    await vi.advanceTimersByTimeAsync(1500);
+    await scheduler.idle();
+    expect(attempts).toBeGreaterThanOrEqual(2 * discoveryCount);
+    expect(warn).toHaveBeenCalledOnce();
+    stalled.mockRestore();
+    const recoveryAt = Date.now() + 30_000;
+    expect(await outcome(scheduler, chartRead(scheduler.budget))).toMatchObject({
+      grant: { weight: 26, readClass: 'bulk' },
+    });
+    await scheduler.advance(recoveryAt - Date.now());
+    await scheduler.budget.response(ORIGIN, 200, '');
+    expect(info.mock.calls.flat().join(' ')).toContain('storage recovered');
+    await outcome(scheduler, Promise.allSettled(discovery));
   });
 });
 
@@ -2081,41 +2148,36 @@ describe('chart read aging', () => {
         .wait(ORIGIN, body, deadline, signal(), readClass)
         .then((grant) => budget.admitDispatch(ORIGIN, grant, deadline, signal(), () => sent.push(label)));
     };
-  const drain = async (ms: number) => {
-    for (let i = 0; i < ms / 100; i++) {
-      await vi.advanceTimersByTimeAsync(100);
-      await flushDatabase();
-    }
-  };
-
   it('an aged chart read passes queued normal reads but never Orders, and both keep FIFO', async () => {
-    const a = client();
+    const scheduler = scheduledClient();
+    const a = scheduler.budget;
     await spend(a);
     const sent: string[] = [];
     const read = queue(a, sent);
     const reads = [read('orders-1', ORDERS, 'reconciliation')];
-    await flushDatabase();
+    await scheduler.idle();
     reads.push(read('normal-1', DISCOVERY, 'normal'));
-    await flushDatabase();
+    await scheduler.idle();
     reads.push(read('chart', CHART, 'bulk'));
-    await flushDatabase();
+    await scheduler.idle();
     reads.push(read('normal-2', DISCOVERY, 'normal'));
-    await drain(5000);
+    await scheduler.advance(5000);
     reads.push(read('orders-2', ORDERS, 'reconciliation'));
-    await drain(20_000);
+    await scheduler.advance(20_000);
     await Promise.all(reads);
     expect(sent).toEqual(['orders-1', 'orders-2', 'chart', 'normal-1', 'normal-2']);
   });
 
   it('a chart read queued under 5 s still ranks behind normal work', async () => {
-    const a = client();
+    const scheduler = scheduledClient();
+    const a = scheduler.budget;
     await spend(a, 800);
     const sent: string[] = [];
     const read = queue(a, sent);
     const reads = [read('chart', CHART, 'bulk')];
-    await flushDatabase();
+    await scheduler.idle();
     reads.push(read('normal', DISCOVERY, 'normal'));
-    await drain(4000);
+    await scheduler.advance(4000);
     await Promise.all(reads);
     expect(sent).toEqual(['normal', 'chart']);
   });
