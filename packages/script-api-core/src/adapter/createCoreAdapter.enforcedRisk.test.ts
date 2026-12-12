@@ -5,6 +5,7 @@ import type { HostBindings, HostExchange, HostOpeningAdmission } from './HostBin
 import { describe, expect, it, vi } from 'vitest';
 
 import { nativeFixture } from '../../../safe-cex/src/__tests__/cutover/nativeFixture';
+import { capturePlacementIntent, runWithPlacementIntent } from '../../../safe-cex/src/placementIntentContext';
 import { FrameStore } from '../../../safe-cex/src/store/frameStore';
 import { OrderSide, OrderType } from '../../../safe-cex/src/types';
 import { createCoreAdapter } from './createCoreAdapter';
@@ -212,3 +213,29 @@ describe('durable opening acknowledgements (TEAL-465)', () => {
     await pending;
   });
 });
+
+it.each(['single', 'batch'] as const)(
+  'retains the caller placement intent across a %s acknowledgement wait',
+  async (kind) => {
+    const observed: (string | undefined)[] = [];
+    const id = '019a9b43-1000-7000-8000-000000000001';
+    const f = fixture(
+      (_account, orders) => ({
+        orders,
+        reserve: () => () => {},
+        beforeSend: async () => {
+          await Promise.resolve();
+        },
+      }),
+      async () => {
+        observed.push(capturePlacementIntent()?.id);
+        return ['native'];
+      },
+    );
+    await runWithPlacementIntent(id, () =>
+      kind === 'single' ? f.adapter.placeOrder(limit(2), 'main') : f.adapter.placeOrders([limit(2)], 'main'),
+    );
+    expect(observed).toEqual([id]);
+    expect(capturePlacementIntent()).toBeUndefined();
+  },
+);

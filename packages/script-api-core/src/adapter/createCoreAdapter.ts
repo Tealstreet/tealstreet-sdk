@@ -162,6 +162,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     beforeSend?: () => Promise<void>,
     assertReady?: () => void,
   ): Promise<T> => {
+    const intent = capturePlacementIntent();
     if (beforeSend) {
       try {
         await beforeSend();
@@ -175,7 +176,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     }
     let ids: T;
     try {
-      ids = await send();
+      ids = await runWithPlacementIntent(intent?.id, send);
     } catch (error) {
       settle?.({ error });
       throw error;

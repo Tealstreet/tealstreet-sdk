@@ -123,7 +123,9 @@ before editing:
   sending. A failed acknowledgement releases the reservation as `notSent` and
   preserves the original refusal; no venue call runs. After an acknowledgement,
   the adapter re-reads the captured account through the host and refuses an engine
-  replacement before writing. Without the hook, dispatch timing is unchanged.
+  replacement before writing. It captures the caller placement intent before the
+  wait and restores it only around the native dispatch, never as ambient async state.
+  Without the hook, dispatch timing is unchanged.
   The reservation then settles with the send's outcome. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
   survives only for re-checks that must not cap twice. Chase/TWAP still do
   not START opening while the mode governs (TEAL-461: no per-child gate),
