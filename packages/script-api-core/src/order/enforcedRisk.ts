@@ -196,8 +196,8 @@ export interface EnforcedRiskBook {
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
   /**
-   * A reserved entry's send, and the row it matched (`withReservations` supplies them): what links the layers of one
-   * order with an unanswered amend, which carry no id of their own.
+   * A reserved entry or owned fill's send, and the row it matched (`withReservations` supplies them): what links
+   * the layers and fills of one order, which carry no id of their own.
    */
   readonly reservationOf?: (
     entry: EnforcedRiskWorkingEntry,
@@ -4903,6 +4903,7 @@ const decideEntryStopAmendStrict = (
 
 /** The book after a confirmed replacement; price/size layers and every older known bracket still count. */
 const projectEntryStopReplacement = (
+  before: EnforcedRiskBook,
   book: EnforcedRiskBook,
   side: PositionSide,
   { orderId, toStop }: EnforcedRiskEntryStopAmend,
@@ -4912,7 +4913,7 @@ const projectEntryStopReplacement = (
   if (!row || !(book.nativeRemaining(row) > 0)) return undefined;
   const replacement = book.entryStopReplacementOf?.(row);
   if (replacement?.scope !== 'order' || replacement.replacesPrevious !== true) return undefined;
-  const record = side === PositionSide.Long ? book.farthestBrackets.long : book.farthestBrackets.short;
+  const record = side === PositionSide.Long ? before.farthestBrackets?.long : before.farthestBrackets?.short;
   if (validPrice(record) && fartherOf(side, record, toStop) !== record) return undefined;
   const oldBracket = book.bracketStopOf;
   const oldKnown = book.knownStopsOf;
@@ -4949,7 +4950,7 @@ export const decideEntryStopAmend = (
 ): EnforcedRiskStopEditDecision => {
   const strict = decideEntryStopAmendStrict(before, after, side, edit);
   if (strict.kind === 'allow' || validPrice(edit.fromStop)) return strict;
-  const projected = projectEntryStopReplacement(after, side, edit);
+  const projected = projectEntryStopReplacement(before, after, side, edit);
   const budget = projected && readEnforcedRiskBudget(projected, side);
   return budget && budget.committedLoss <= budget.maxLoss + EPSILON ? { kind: 'allow' } : strict;
 };
@@ -4976,7 +4977,7 @@ const entryStopAdvice = (
       side === PositionSide.Long ? roundDownToMultiple(fill - tick, tick) : roundUpToMultiple(fill + tick, tick);
     const decision = decideEntryStopAmend(book, book, side, { orderId: entry.orderId, toStop });
     if (decision.kind !== 'allow') return entry;
-    const projected = projectEntryStopReplacement(book, side, { orderId: entry.orderId, toStop });
+    const projected = projectEntryStopReplacement(book, book, side, { orderId: entry.orderId, toStop });
     if (!projected) return entry;
     const opening = exactOpening(projected, candidate, decideOpening(projected, candidate));
     return opening.kind === 'fits' || (opening.kind === 'cap' && opening.availableSize > 0)

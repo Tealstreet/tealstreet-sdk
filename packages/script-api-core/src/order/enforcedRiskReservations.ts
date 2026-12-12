@@ -1177,14 +1177,16 @@ export const withReservations = (
     const entryRemaining = entry && validSize(entry.nativeSize) ? entry.nativeSize : 0;
     const fills = ownFills(state, r.sendId);
     for (const fill of fills) {
-      entries.push({
+      const ownedFill: EnforcedRiskWorkingEntry = {
         side: r.side,
         price: validPrice(fill.price) ? fill.price : r.price,
         nativeSize: Math.abs(fill.signedNative),
         marketFilled: true,
         filled: true,
         ...bracket,
-      });
+      };
+      entries.push(ownedFill);
+      reservations.set(ownedFill, { sendId: r.sendId, ...(row === undefined ? {} : { orderId: row.id }) });
     }
     // an unsized close may take the whole position: it consumes every closing credit on its side
     if (r.closeOnly && !(Number.isFinite(r.nativeSize) && r.nativeSize > 0)) {

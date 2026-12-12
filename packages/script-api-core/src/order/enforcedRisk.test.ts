@@ -1016,7 +1016,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
   it.each([1_400_001, 21_400_001])(
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
     (seed) => {
-      const RUNS = Number(process.env.ENTRY_STOP_OPEN_RUNS ?? 40_000);
+      const RUNS = 40_000;
       const stats = {
         allowed: 0,
         refused: 0,
@@ -1026,6 +1026,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         rejected: 0,
         revoked: 0,
         opening: 0,
+        heard: 0,
+        heardConfirmed: 0,
       };
       for (let run = 0; run < RUNS; run++) {
         const random = seededRandom(seed + run);
@@ -1063,6 +1065,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         });
         const row = entries[0];
         const toStop = at((isLong ? row.price : 200 - row.price) - 1 - pick(30));
+        let unabsorbed = 0;
+        let heardStop = row.stop;
+        let heardOrderScoped = false;
         const book = (): EnforcedRiskBook => ({
           ...enforcedRiskBook({
             market: { ...LINEAR_BTCUSDT, takerFee: fee, precision: { price: 0.01, amount: 0.1 } },
@@ -1075,6 +1080,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
               ...entries.map((entry) =>
                 limitEntry(side, entry.price, entry.size, {
                   id: entry.id,
+                  ...(entry === row ? { filled: unabsorbed } : {}),
                   ...(entry.reported ? { stopLoss: entry.stop } : {}),
                 }),
               ),
@@ -1084,6 +1090,24 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           entryStopReplacementOf: () => replacement,
         });
         let state = reserveRestingEntries(NO_RESERVATIONS, book(), ACCOUNT, SYMBOL, { at: 0, hedged: false });
+        if (row.size > 0.1 && (isLong ? row.price > positionStop : row.price < positionStop) && random() < 0.3) {
+          unabsorbed = Math.min(0.1, row.size / 2);
+          state = recordFill(
+            state,
+            {
+              account: ACCOUNT,
+              symbol: SYMBOL,
+              leg: 'net',
+              side: entrySide,
+              orderId: row.id,
+              nativeSize: unabsorbed,
+              price: row.price,
+              heardAt: 1,
+            },
+            isLong ? heldSize : -heldSize,
+          );
+          stats.heard++;
+        }
         const gated = () => withReservations(book(), state, ACCOUNT, SYMBOL);
         const truth = (opening?: { price: number; size: number; stop: number }) =>
           walkVenue({
@@ -1100,15 +1124,21 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
             lossOnly: true,
             held: [
               { id: 'held', price: 100, size: heldSize },
+              ...(unabsorbed > 0 ? [{ id: 'heard', price: row.price, size: unabsorbed }] : []),
               ...(opening ? [{ id: 'opening', price: opening.price, size: opening.size }] : []),
             ],
-            closed: opening ? fee * opening.price * opening.size : 0,
+            closed: (opening ? fee * opening.price * opening.size : 0) + fee * unabsorbed * row.price,
             stops: [{ price: positionStop, exit: exit(positionStop), size: 'whole', position: true }],
-            brackets: opening ? [{ price: opening.stop, size: opening.size }] : [],
+            brackets: [
+              ...(unabsorbed > 0
+                ? [{ price: heardStop, size: unabsorbed, ...(heardOrderScoped ? { scope: 'order' as const } : {}) }]
+                : []),
+              ...(opening ? [{ price: opening.stop, size: opening.size }] : []),
+            ],
             entries: entries.map((entry) => ({
               id: entry.id,
               price: entry.price,
-              size: entry.size,
+              size: entry.size - (entry === row ? unabsorbed : 0),
               bracket: entry.stop,
               ...(entry.orderScoped ? { scope: 'order' as const } : {}),
             })),
@@ -1145,8 +1175,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           leg: 'net',
           price: row.price,
           marketFilled: false,
-          nativeFilled: 0,
-          nativeRemaining: row.size,
+          nativeFilled: unabsorbed,
+          nativeRemaining: row.size - unabsorbed,
           bracketStop: toStop,
         });
         const decision = decideEntryStopAmend(before, gated(), side, { orderId: row.id, toStop });
@@ -1164,6 +1194,10 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         if (answer === 0 || (answer === 1 && random() < 0.5)) {
           row.stop = toStop;
           row.orderScoped = scope === 'order';
+          if (scope === 'order' && replacement.replacesPrevious) {
+            heardStop = toStop;
+            heardOrderScoped = true;
+          }
         }
         if (answer === 2) {
           state = releaseNotSent(state, 'replace');
@@ -1175,7 +1209,10 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           });
           if (answer === 0) stats.accepted++;
           else stats.timeout++;
-          if (confirmed) stats.confirmed++;
+          if (confirmed) {
+            stats.confirmed++;
+            if (unabsorbed > 0) stats.heardConfirmed++;
+          }
         }
         checkCount();
         const opening = {
@@ -1218,6 +1255,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(stats.opening).toBeGreaterThan(RUNS / 100);
       expect(stats.confirmed).toBeGreaterThan(RUNS / 100);
       expect(stats.revoked).toBeGreaterThan(RUNS / 200);
+      expect(stats.heard).toBeGreaterThan(RUNS / 10);
+      expect(stats.heardConfirmed).toBeGreaterThan(RUNS / 1000);
     },
     600_000,
   );
@@ -1342,6 +1381,13 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           toStop: at(85),
         }),
       ).toMatchObject({ kind: 'refuse' });
+      const foldedFirst = { ...recorded, farthestBrackets: side === LONG ? { long: at(85) } : { short: at(85) } };
+      expect(
+        decideEntryStopAmend(gated(state, recorded), gated(pending, foldedFirst), side, {
+          orderId: 'unknown',
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse' });
       const smallLimit = {
         ...book,
         policy: { ...book.policy, kind: 'enforced' as const, maxLoss: { kind: 'amount' as const, value: 1 } },
@@ -1360,6 +1406,82 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(
         decideEntryStopAmend(gated(state, two), gated(pending, two), side, { orderId: 'unknown', toStop: at(85) }),
       ).toEqual({ kind: 'allow' });
+    });
+
+    it(`${side}: an omitted runtime record is handled as unread in admission and advice`, () => {
+      const { at, book, state, pending, gated } = setup(side);
+      const on = { ...book, farthestBrackets: undefined } as unknown as EnforcedRiskBook;
+      expect(
+        decideEntryStopAmend(gated(state, on), gated(pending, on), side, { orderId: 'unknown', toStop: at(85) }),
+      ).toEqual({ kind: 'allow' });
+      const market = side === LONG ? marketBuy(100, 0.01) : marketSell(100, 0.01);
+      expect(enforceOpeningRisk(gated(state, on), market, 'cap').send).toBe(false);
+    });
+
+    it(`${side}: replacement resolves only its owned unabsorbed fills, preserving price and size`, () => {
+      const { at, book, state, row, entrySide, gated, confirmation } = setup(side);
+      const event = {
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        leg: 'net' as const,
+        side: entrySide,
+        orderId: row.id,
+        nativeSize: 0.25,
+        price: at(90),
+        heardAt: 1,
+      };
+      const filled = recordFill(state, event, side === LONG ? 1 : -1);
+      const on = {
+        ...book,
+        orders: book.orders.map((order) => (order.id === row.id ? { ...order, filled: 0.25 } : order)),
+      };
+      const amend = (ledger: EnforcedRiskReservations) =>
+        reserveAmend(ledger, {
+          amendId: 'fill-stop',
+          venueOrderId: row.id,
+          account: ACCOUNT,
+          symbol: SYMBOL,
+          side: entrySide,
+          leg: 'net',
+          price: at(90),
+          nativeFilled: 0.25,
+          nativeRemaining: 0.75,
+          marketFilled: false,
+          bracketStop: at(85),
+        });
+      const before = gated(filled, on);
+      const owned = before.extraEntries?.find((entry) => entry.filled);
+      expect(owned).toMatchObject({ nativeSize: 0.25, price: at(90), filled: true });
+      if (!owned) throw new Error('expected an unabsorbed fill');
+      expect(before.reservationOf?.(owned)?.orderId).toBe(row.id);
+      const pendingFill = amend(filled);
+      expect(decideEntryStopAmend(before, gated(pendingFill, on), side, { orderId: row.id, toStop: at(85) })).toEqual({
+        kind: 'allow',
+      });
+      const accepted = acknowledgeSend(pendingFill, 'fill-stop', {
+        readAfter: 2,
+        accepted: true,
+        confirmedBracket: confirmation,
+      });
+      const counted = gated(accepted, on);
+      expect(counted.extraEntries?.find((entry) => entry.filled)).toMatchObject({
+        nativeSize: 0.25,
+        price: at(90),
+        filled: true,
+        stop: at(85),
+      });
+      expect(readEnforcedRiskBudget(counted, side)?.committedLoss).toBeLessThanOrEqual(100);
+      const unrelated = recordFill(
+        filled,
+        { ...event, orderId: 'elsewhere', nativeSize: 0.1, price: at(88), heardAt: 2 },
+        side === LONG ? 1 : -1,
+      );
+      expect(
+        decideEntryStopAmend(gated(unrelated, on), gated(amend(unrelated), on), side, {
+          orderId: row.id,
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse', reason: 'unknownBracket' });
     });
 
     it(`${side}: confirmation leaves an already known bracket on its existing path`, () => {
@@ -4234,7 +4356,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // ledger with another account resting the same venue ids. After every step, on each side, the book the gate
       // reads must cover what the venue may still put on the trade, in size and in committed loss, and no
       // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
-      const RUNS = Number(process.env.ENTRY_STOP_LEDGER_RUNS ?? 40_000);
+      const RUNS = 40_000;
       const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
       const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
       const RECORD = { long: 59_000, short: 61_000 };
