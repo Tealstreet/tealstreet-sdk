@@ -627,11 +627,11 @@ entries } }` names every entry the trader can cancel (working rows and
   rests at a stop's or bracket's own price (a part may fill before it fires
   and the rest after), or on an inverse market valued in quote (the loss then
   depends on which lots a stop closes), the listing is undefined and the strict
-  walk decides alone. So is a book with more than one bracketed entry (the
-  opening's attached stop included): a venue may scope each bracket on its own
-  (Bybit's `tpslMode` is per order, and a Full position stop set elsewhere may
-  sit beside our Partial brackets), and no venue's capability record says it
-  cannot, so a world mixing scopes is never listed (review A of #4223, B3:
+  walk decides alone. Every bracket independently chooses its scope (the
+  opening's attached stop included): Bybit's `tpslMode` is per order, and a
+  Full position stop set elsewhere may sit beside our Partial brackets.
+  The listing includes every combination within the same work budget; a world
+  mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
   a buy for 0.03 at 59,000 stopped at 57,900; a market buy for 0.04 stopped
   at 59,300 fit at a listed worst of 91.17, and with the opening Partial and
