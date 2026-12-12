@@ -498,6 +498,62 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
+    it('does not cancel away possible fills in the general known-bracket advice fallback', () => {
+      const known = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      const reserved = {
+        id: known.id,
+        side: candidate.side,
+        price: known.price,
+        nativeSize: 1,
+        marketFilled: false,
+        stop: at(88),
+      };
+      const baseline = {
+        ...book,
+        policy: { kind: 'enforced' as const, bufferBps: 0, maxLoss: { kind: 'amount' as const, value: 10 } },
+      };
+      const possibleFill = { price: 100, marketFilled: true };
+      for (const held of [
+        { ...baseline, orders: [known], worstFillOf: () => possibleFill },
+        { ...baseline, orders: [], extraEntries: [{ ...reserved, worstFill: possibleFill }] },
+      ]) {
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, candidate, mode);
+          expect(outcome).toMatchObject({
+            send: false,
+            message:
+              'Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it.',
+          });
+          expect(outcome.decision).not.toHaveProperty('unknownBracketEntries');
+          // A real cancellation leaves the possible fill; that fill alone already exceeds the limit.
+          const retained = {
+            ...baseline,
+            orders: [],
+            extraEntries: [{ ...reserved, price: 100, filled: true as const }],
+          };
+          expect(enforceOpeningRisk(retained, candidate, mode)).toMatchObject({
+            send: false,
+            decision: { reason: 'overRisked', committedLoss: 12, maxLoss: 10 },
+          });
+        }
+      }
+      for (const unfilled of [
+        { ...baseline, orders: [known] },
+        { ...baseline, orders: [], extraEntries: [reserved] },
+      ]) {
+        for (const mode of ['cap', 'refuse'] as const) {
+          expect(enforceOpeningRisk(unfilled, candidate, mode)).toMatchObject({
+            send: false,
+            message: `Not sent. Cancel the resting entry ${candidate.side} 1 at ${at(85)}, then retry this order.`,
+            decision: { unknownBracketEntries: [{ orderId: known.id }] },
+          });
+          expect(enforceOpeningRisk({ ...unfilled, orders: [], extraEntries: [] }, candidate, mode)).toMatchObject({
+            send: true,
+          });
+        }
+      }
+    });
+
     it('keeps blocker metadata distinct from verified cancellation advice', () => {
       const opening = {
         ...candidate,

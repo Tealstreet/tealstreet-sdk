@@ -1717,4 +1717,6 @@ Flat-book unread-entry blockers use `openingUnreadBlockers`, separate from verif
 unknown nested kinds fall back to the complete English message, never an inferred cancel.
 The public opening boundary chooses this flat-book advice before the general checked-advice
 fallback. Both probe through the decision-only bracket path, keeping the requested gate mode
-for flat-book cancellation checks without recursively building more advice.
+for flat-book cancellation checks without recursively building more advice. General checked
+cancellation advice uses the same fill-preserving projection, including when every blocker
+has a readable bracket; cancelling a remainder cannot erase its possible fill.

@@ -2841,20 +2841,11 @@ const checkedOpeningAdvice = (
   const at = (cancelled: readonly BeyondCause[]) => {
     const resting = cancelled.filter(canCancel);
     const ids = new Set(resting.map((cause) => cause.named.orderId));
-    const removed = new Set(
-      sources
-        .filter((cause) => canCancel(cause) && (resting.includes(cause) || ids.has(cause.named.orderId)))
-        .map((cause) => cause.source),
+    const removed = sources.filter(
+      (cause) => canCancel(cause) && (resting.includes(cause) || ids.has(cause.named.orderId)),
     );
-    // Cancel all resting layers of the order, preserving heard fills and market sends even with the same id.
-    return decideWithBracketOnly(
-      {
-        ...book,
-        orders: book.orders.filter((order) => !removed.has(order)),
-        extraEntries: book.extraEntries?.filter((entry) => !removed.has(entry)),
-      },
-      candidate,
-    ).decision;
+    // A cancelled remainder cannot erase possible fills, heard fills or market sends sharing its id.
+    return decideWithBracketOnly(withoutCancelledRemainders(book, removed), candidate).decision;
   };
   const passes = (result: EnforcedRiskDecision) => result.kind === 'allow' || result.kind === 'fits';
   const cleared = at(named);
