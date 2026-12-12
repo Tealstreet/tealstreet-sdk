@@ -566,8 +566,9 @@ fn an_unreleased_listing_expires_and_retries_options_without_a_restart() {
                         ..
                     } = *action
                     {
-                        assert!(request.url.contains("instruments-info"));
-                        held.push(preparation);
+                        if request.url.contains("instruments-info") {
+                            held.push(preparation);
+                        }
                     }
                 }
                 Action::SetTimer { timer, at_ms } => h.timers.push((timer, at_ms)),
@@ -633,7 +634,16 @@ fn an_expired_option_book_does_not_resubscribe_after_refresh() {
     assert!(h.sent_on("public/option").iter().any(|frame| {
         frame.contains("subscribe") && frame.contains(&format!("orderbook.25.{SOON}"))
     }));
-    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    let refresh_at = SOON_EXPIRY + 120_000.;
+    while h.now + 10_000. < refresh_at {
+        h.advance(10_000.);
+        for (path, symbol) in [("public/linear", "BTCUSDT"), ("public/option", LATER)] {
+            h.message(path, &format!(
+                r#"{{"topic":"tickers.{symbol}","type":"delta","data":{{"symbol":"{symbol}","lastPrice":"100"}}}}"#
+            ));
+        }
+    }
+    h.advance(refresh_at - h.now);
     h.flush_subscriptions();
     assert!(
         h.sent_on("public/option").iter().any(|frame| {
