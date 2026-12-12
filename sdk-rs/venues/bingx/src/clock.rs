@@ -28,9 +28,10 @@ pub(crate) struct Stamp {
 }
 
 impl State {
-    pub(crate) fn stamp<P>(&self, cx: &Cx<'_, P>) -> Stamp {
+    /// The clock a request was released on, at its exact signing offset.
+    pub(crate) fn stamp(&self, offset: f64) -> Stamp {
         Stamp {
-            offset: cx.protocol_now() - cx.now,
+            offset,
             measured: self.measured,
             reading: self.reading,
         }

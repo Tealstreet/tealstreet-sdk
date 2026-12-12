@@ -1672,6 +1672,8 @@ impl Account {
         typed: Option<&VenueError>,
         credentials: &Credentials,
     ) {
+        // Only this failure may carry the resend clock note; never a later one.
+        let clock_detail = self.clock.detail.take();
         if matches!(&request,Request::ListenKey{epoch}|Request::Keepalive{epoch} if *epoch!=self.epoch)
         {
             return;
@@ -1705,7 +1707,7 @@ impl Account {
             cx.retried_failure_error("bingx.account:private", error);
         } else {
             let message = format!("BingX private request failed: {error}");
-            match self.clock.detail.take() {
+            match clock_detail {
                 Some(detail) => {
                     cx.retried_failure_detail("bingx.account:private", &message, &detail)
                 }

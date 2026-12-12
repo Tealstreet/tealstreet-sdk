@@ -91,7 +91,9 @@ pub struct Signed {
     params: Params,
     at: Option<ArrayAt>,
     resent: bool,
-    /// The clock the one resend was signed on, set only after a timestamp refusal.
+    /// This resend follows a timestamp refusal, so its final release records
+    /// `resent_clock`, the clock it was actually signed on.
+    clock_resend: bool,
     resent_clock: Option<clock::Stamp>,
     custody: Option<managed::Custody>,
 }
@@ -381,7 +383,7 @@ impl Bingx {
     }
 
     fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed, body: &str) {
-        signed.resent_clock = sign::timestamp::refused(body).then(|| self.account.clock.stamp(cx));
+        signed.clock_resend = sign::timestamp::refused(body);
         // A refused envelope cannot contribute rows or decode status to a
         // later successful physical attempt of the same logical candle read.
         if let Pending::Candles { rows, valid, .. } = &mut signed.inner {
@@ -1699,6 +1701,21 @@ impl Venue for Bingx {
                 self.unproven_http_evidence(&signed.inner, response, evidence)
             }
             _ => {}
+        }
+    }
+    fn on_signing_release(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        release: safe_cex_engine::SigningRelease,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http {
+            pending: Pending::Signed(signed),
+            ..
+        } = target
+            && signed.clock_resend
+        {
+            let time = release.time();
+            signed.resent_clock = Some(self.account.clock.stamp(time.protocol_ms - time.raw_ms));
         }
     }
     fn on_sign_error(
