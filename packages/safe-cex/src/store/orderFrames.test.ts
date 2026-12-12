@@ -177,6 +177,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
     expect(result?.parentId).toBe('parent');
     // CLI must use the reported inverse notional instead of the base remainder.
     const market: Market = {
+      reduceOnlyMarket: false,
       id: 'BTC',
       symbol: 'BTC',
       base: 'BTC',

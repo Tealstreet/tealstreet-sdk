@@ -29,6 +29,7 @@ const makeExchange = (name: ExchangeName = 'bitget') => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'FILUSDT',
             symbol: 'FILUSDT',
             base: 'FIL',

@@ -667,6 +667,7 @@ impl Venue for Woo {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::WooOrders,
             fill_history_time: safe_cex_engine::FillHistoryTime::NonnegativeSecondsOrMilliseconds,
             cancel_all: safe_cex_engine::CancelAll::Native,

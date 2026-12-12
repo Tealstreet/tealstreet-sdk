@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
+import { reduceOnlyMarket } from '../exchanges/base';
 import { classifyMarket } from '../instrument-class/resolve';
 import { FrameStore } from './frameStore';
 import { readMarketFrame } from './marketFrames';
@@ -22,6 +23,22 @@ const readRows = (frame: Frame): Market[] => {
 };
 
 describe('native Market output through the real packed decoder', () => {
+  it('publishes the per-market reduce-only capability and defaults unknown metadata to false', () => {
+    const row = readRows(fixture())[0];
+    expect(row.reduceOnlyMarket).toBe(false);
+    const frame = nativeFixture({
+      markets: [
+        { ...row, reduceOnlyMarket: true },
+        { ...row, id: 'other', symbol: 'OTHER', reduceOnlyMarket: false },
+      ],
+    });
+    expect(readRows(frame).map((market) => market.reduceOnlyMarket)).toEqual([true, false]);
+    expect(reduceOnlyMarket(undefined)).toBe(false);
+    expect(reduceOnlyMarket({})).toBe(false);
+    expect(reduceOnlyMarket({ reduceOnlyMarket: false })).toBe(false);
+    expect(reduceOnlyMarket({ reduceOnlyMarket: true })).toBe(true);
+  });
+
   it('retains native identity, zero limits, precision and optional metadata through FrameStore serialization', () => {
     const rows = readRows(fixture());
     const store = new FrameStore();

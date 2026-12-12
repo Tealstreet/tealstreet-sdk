@@ -35,6 +35,7 @@ it.each([
   },
 ])('shows the current order remaining base size for $name', (size) => {
   const market: Market = {
+    reduceOnlyMarket: false,
     id: 'TEST',
     base: 'TEST',
     quote: 'USDT',

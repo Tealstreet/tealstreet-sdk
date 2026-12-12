@@ -886,6 +886,7 @@ impl Paradex {
                     is_perpetual: None,
                     is_read_only: None,
                     isolated_only: None,
+                    reduce_only_market: true,
                     taker_fee: Some(m.taker_fee.0),
                     maker_fee: Some(m.maker_fee.0),
                 });

@@ -41,6 +41,7 @@ const slim = {
 describe('Derive public payload mapping', () => {
   it('maps a v3 perp instrument to one USDC-quoted market', () => {
     expect(mapDeriveMarket(instrument)).toEqual({
+      reduceOnlyMarket: true,
       id: 'ETH-PERP',
       symbol: 'ETHUSDC',
       base: 'ETH',

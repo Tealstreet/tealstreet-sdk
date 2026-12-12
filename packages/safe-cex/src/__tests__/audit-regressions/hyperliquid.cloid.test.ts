@@ -34,6 +34,7 @@ const okResponse = (statuses: unknown[]) => ({
 const createExchange = (options: Record<string, unknown> = {}) => {
   const store = new FrameStore();
   const market = {
+    reduceOnlyMarket: true,
     id: 'BTC',
     symbol: 'BTC-PERP',
     base: 'BTC',
@@ -349,6 +350,7 @@ describe('hyperliquidspot placement wires carry a cloid', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',

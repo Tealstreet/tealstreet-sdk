@@ -80,6 +80,8 @@ pub struct Capabilities {
     /// markets: Hyperliquid's perp engine also lists spot markets, whose orders carry
     /// no flag, so hosts read each order's own recorded `reduce_only` there.
     pub enforces_reduce_only: bool,
+    /// Conservative default for reduce-only MARKET support; individual Market records take precedence.
+    pub reduce_only_market: bool,
 }
 
 /// What a venue accepts on an option market. The engine refuses any other shape
@@ -337,6 +339,7 @@ impl Capabilities {
         symbol_cancel_misses_unseen: false,
         order_read_covers: false,
         enforces_reduce_only: false,
+        reduce_only_market: false,
     };
 
     /// No history axis: fills, orders and income are all unavailable.
@@ -372,8 +375,9 @@ impl Capabilities {
                 .is_some_and(|market| market.is_spot != Some(true))
     }
 
-    /// Three words: boolean flags, four-bit enum fields, then the option record
-    /// (zero without options). Readers ignore words they do not know (layout in wire.mjs).
+    /// Flags, enums, options, then extra flags (bit 0: reduce-only MARKET).
+    /// The fourth word was zero padding, so old frames default to false and
+    /// old readers ignore it. Option layout is documented in wire.mjs.
     pub fn write(&self, w: &mut FrameWriter<'_>) {
         let flags = [
             self.client_order_lookup,
@@ -422,7 +426,7 @@ impl Capabilities {
             | (self.fill_history_time as u32) << 28;
         let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        w.u32s([flags, enums, options]);
+        w.u32s([flags, enums, options, u32::from(self.reduce_only_market)]);
         w.end();
     }
 }
@@ -679,6 +683,29 @@ mod tests {
             6 << 20 | 3 << 24 | 2 << 28
         );
         assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn reduce_only_market_defaults_false_and_uses_the_extension_word() {
+        assert!(!Capabilities::default().reduce_only_market);
+        for enabled in [false, true] {
+            let record = Capabilities {
+                reduce_only_market: enabled,
+                ..Capabilities::BASE
+            };
+            let mut writer = FrameWriter::new(vec![], 0.0);
+            record.write(&mut writer);
+            let frame = writer.finish();
+            let (_, bytes) = sections(&frame).next().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                u32::from(enabled)
+            );
+            assert_eq!(
+                serde_json::to_value(record).unwrap()["reduceOnlyMarket"],
+                enabled
+            );
+        }
     }
 
     #[test]

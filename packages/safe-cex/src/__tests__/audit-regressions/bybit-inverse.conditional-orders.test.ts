@@ -6,6 +6,7 @@ import { OrderSide, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionM
 
 const createStore = () => {
   const market = {
+    reduceOnlyMarket: true,
     id: 'BTCUSD',
     symbol: 'BTCUSD',
     base: 'BTC',

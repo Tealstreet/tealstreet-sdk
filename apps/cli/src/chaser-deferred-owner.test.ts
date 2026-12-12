@@ -66,6 +66,7 @@ const exchange = (name: ExchangeName) => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'FILUSDT',
             symbol: 'FILUSDT',
             base: 'FIL',

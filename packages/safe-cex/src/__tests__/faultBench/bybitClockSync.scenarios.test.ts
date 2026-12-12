@@ -19,6 +19,7 @@ vi.mock('../../utils/runtime', () => ({ isNodeOrBunRuntime: () => runtime.node }
 // before the one retry zeroed the offset in a web worker, so the retry failed too.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

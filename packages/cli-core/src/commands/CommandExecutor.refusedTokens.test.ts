@@ -10,6 +10,7 @@ function exchange() {
     store: {
       markets: [
         {
+          reduceOnlyMarket: false,
           symbol: 'BTCUSDT',
           base: 'BTC',
           quote: 'USDT',
@@ -18,6 +19,7 @@ function exchange() {
           limits: { amount: { min: 0, max: 1e9 } },
         },
         {
+          reduceOnlyMarket: false,
           symbol: 'ETHUSDT',
           base: 'ETH',
           quote: 'USDT',

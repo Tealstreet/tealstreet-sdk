@@ -78,6 +78,7 @@ const createFillFrame = (fills: Array<{ orderId: string; market: number; amount:
 };
 
 const createMarket = (): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

@@ -380,7 +380,7 @@ impl JsNumberOutput for safe_cex_types::ExchangeOptionsExternalPublicData {
 
 impl JsNumberOutput for safe_cex_types::Market {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, isolated_only, taker_fee, maker_fee, runtime } passthrough { info });
+        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, isolated_only, reduce_only_market, taker_fee, maker_fee, runtime } passthrough { info });
     }
 }
 

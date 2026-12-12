@@ -146,6 +146,7 @@ describe('TxFlow production registry through real Wasm', () => {
       positionsComplete: true,
     });
     expect(store.marketsBySymbol['BTC-USDC']).toMatchObject({
+      reduceOnlyMarket: false,
       id: '1',
       symbol: 'BTC-USDC',
       base: 'BTC',

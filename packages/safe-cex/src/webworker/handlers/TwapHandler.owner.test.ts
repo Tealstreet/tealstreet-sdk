@@ -27,6 +27,7 @@ type Restored = { id: string; ownerId: string; options: TwapOptions; state: Twap
 const options: TwapOptions = {
   accountName: 'test-account',
   activeMarket: {
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

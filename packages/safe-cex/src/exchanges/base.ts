@@ -318,7 +318,8 @@ export const CAPABILITY_METHODS = {
 } as const satisfies Record<string, BaseCapabilityMethod>;
 
 /** What this venue can answer. The only supported way to ask; never inspect the methods. */
-export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> & Partial<EngineCapabilities>;
+export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> &
+  Partial<EngineCapabilities> & { reduceOnlyMarket: boolean };
 
 /**
  * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
@@ -327,6 +328,9 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
  */
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
+
+/** Unknown and older market metadata never grants closing credit. */
+export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
 export type OrderBookFrameRejection = { stream: 'orderBook'; symbol: string; error: unknown };
 export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: string; error: unknown };
@@ -845,7 +849,7 @@ export class BaseExchange implements Exchange {
   loadCapabilities = async (): Promise<ExchangeCapabilities> => this.capabilities;
 
   get capabilities(): ExchangeCapabilities {
-    const answers = {} as ExchangeCapabilities;
+    const answers = { reduceOnlyMarket: false } as ExchangeCapabilities;
     for (const [capability, method] of Object.entries(CAPABILITY_METHODS) as Array<
       [keyof typeof CAPABILITY_METHODS, BaseCapabilityMethod]
     >)

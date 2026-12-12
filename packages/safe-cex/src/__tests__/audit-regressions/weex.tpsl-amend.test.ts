@@ -13,6 +13,7 @@ const createExchange = () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTCUSDT',
             symbol: 'BTCUSDT',
             base: 'BTC',

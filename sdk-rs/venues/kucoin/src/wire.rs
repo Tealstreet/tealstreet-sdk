@@ -163,6 +163,7 @@ impl Instrument<'_> {
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: true,
             taker_fee: None,
             maker_fee: None,
         })

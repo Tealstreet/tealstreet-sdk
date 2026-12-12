@@ -108,6 +108,7 @@ describe('MEXC native swarm quantities', () => {
     ex.name = 'mexc';
     ex.store.markets = [
       {
+        reduceOnlyMarket: false,
         symbol: 'DOGEUSDT',
         id: 'DOGE_USDT',
         base: 'DOGE',

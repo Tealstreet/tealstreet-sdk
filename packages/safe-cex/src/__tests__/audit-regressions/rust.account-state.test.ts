@@ -28,6 +28,7 @@ const accounts: BaseExchange[] = [];
 // The mocked engine publishes a whole account: its positions table proves absence.
 const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true, positionsComplete: true };
 const markets: Market[] = ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol.slice(0, 3),

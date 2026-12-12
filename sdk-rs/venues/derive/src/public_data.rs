@@ -101,6 +101,7 @@ impl Instrument<'_> {
             is_perpetual: Some(true),
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: true,
             taker_fee: self.taker_fee_rate.map(|n| n.0),
             maker_fee: self.maker_fee_rate.map(|n| n.0),
         };

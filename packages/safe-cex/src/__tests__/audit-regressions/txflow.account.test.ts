@@ -9,6 +9,7 @@ import { TxflowAccount } from '../reference/txflow/txflow.account';
 const NOW = 1_700_000_000_000;
 const WALLET = '0x0000000000000000000000000000000000000001';
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: '1',
   symbol: 'BTC-USDC',
   base: 'BTC',

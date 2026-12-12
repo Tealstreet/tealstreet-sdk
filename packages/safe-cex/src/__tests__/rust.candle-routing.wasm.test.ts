@@ -76,6 +76,7 @@ it('keyed Bybit candles use a real public WASM source while its frame-fed accoun
   accounts.push(exchange);
   expect(await exchange.frameFedReady).toBe(true);
   const market = {
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

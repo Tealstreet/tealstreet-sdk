@@ -29,7 +29,7 @@ class MemoryRedis implements RedisLikeMarketCacheClient {
   }
 }
 
-const market: Market = { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true,
+const market: Market = { reduceOnlyMarket: false, id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true,
   precision: { amount: 0.001, price: 0.1 },
   limits: { amount: { min: 0, max: 0 }, leverage: { min: 1, max: 1 } } };
 

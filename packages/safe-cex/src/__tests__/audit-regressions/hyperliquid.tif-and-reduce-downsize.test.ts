@@ -27,6 +27,7 @@ describe('hyperliquid core-perp trigger order safety', () => {
   const createExchangeWithBtcMarket = () => {
     const store = new FrameStore();
     const market = {
+      reduceOnlyMarket: true,
       id: 'BTC',
       symbol: 'BTC-PERP',
       base: 'BTC',
@@ -129,6 +130,7 @@ describe('hyperliquid core-perp trigger order safety', () => {
   it('dedupes duplicate frontendOpenOrders rows before mutating the store', async () => {
     const store = new FrameStore();
     const market = {
+      reduceOnlyMarket: true,
       id: 'ARB',
       symbol: 'ARB-PERP',
       base: 'ARB',

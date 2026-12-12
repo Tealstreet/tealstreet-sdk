@@ -15,6 +15,7 @@ import { ReduceOrderLockedError } from './downSizeReduceOrder';
 import { clampReduceOnlyOrder } from './prepareOrder';
 
 const market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

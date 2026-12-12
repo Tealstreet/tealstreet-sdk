@@ -79,6 +79,7 @@ pub mod market_flag {
     pub const EXPIRING: u32 = 1 << 4;
     pub const READ_ONLY: u32 = 1 << 5;
     pub const ISOLATED_ONLY: u32 = 1 << 6;
+    pub const REDUCE_ONLY_MARKET: u32 = 1 << 7;
     /// Bits 8..12 hold the market's `QuantityUnits`.
     pub const UNITS_SHIFT: u32 = 8;
 }
@@ -550,6 +551,7 @@ mod tests {
                     is_perpetual: None,
                     is_read_only: None,
                     isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 })
@@ -673,6 +675,7 @@ mod tests {
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);

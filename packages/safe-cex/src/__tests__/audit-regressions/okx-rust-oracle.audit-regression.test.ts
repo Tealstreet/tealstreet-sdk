@@ -13,6 +13,7 @@ const setup = (publicDataOnly = true) => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC-USDT-SWAP',
             symbol: 'BTCUSDT',
             base: 'BTC',
