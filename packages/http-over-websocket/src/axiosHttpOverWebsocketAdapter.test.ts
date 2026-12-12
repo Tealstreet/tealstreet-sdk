@@ -657,6 +657,51 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
   });
 
   describe.each(['prepare', 'prepareLegacy'] as const)('%s pre-readiness deadlines', (method) => {
+    it.each([500, READINESS_CAP_MS, READINESS_CAP_MS + 1_000])(
+      'checks the readiness cap on an already-authenticated socket after %i ms of setup',
+      async (setupMs) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(Date.parse('2026-12-12T00:00:00Z'));
+        const lookup = vi.fn(async () => 'fixture-token');
+        configureHOW({
+          bindProxyToken: () => {
+            vi.setSystemTime(Date.now() + setupMs);
+            return lookup;
+          },
+        });
+        const adapter = createAxiosHttpOverWebsocketAdapter();
+        const callerConfig = {
+          url: 'https://venue.test/instruments-info',
+          method: 'GET',
+          headers: new AxiosHeaders(),
+          timeout: 90_000,
+        };
+        try {
+          const pending = adapter[method](callerConfig);
+          if (setupMs < READINESS_CAP_MS) {
+            const prepared = await pending;
+            expect(prepared.bind(callerConfig).ready()).toBe(true);
+            prepared.cancel();
+          } else {
+            await expect(pending).rejects.toMatchObject({
+              name: 'TradeTunnelReadinessError',
+              config: callerConfig,
+              budgetMs: 90_000,
+              elapsedMs: setupMs,
+            });
+          }
+          expect(lookup).not.toHaveBeenCalled();
+          expect(mockWs.sendToken).not.toHaveBeenCalled();
+          expect(mockWs.sentMessages).toEqual([]);
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          adapter.dispose();
+          configureHOW({ bindProxyToken: undefined });
+          vi.useRealTimers();
+        }
+      },
+    );
+
     it.each([
       ['connect', 1_000],
       ['connect', 90_000],

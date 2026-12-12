@@ -868,6 +868,8 @@ const createAxiosHttpOverWebsocketAdapter = (
           }
         }
 
+        if (remainingTime() <= 0 || Date.now() >= readinessDeadline)
+          throw readinessDeadline < deadline ? createReadinessError() : createTimeoutError();
         readying = false;
         const epoch = howWebSocket.epoch;
         const connection = howWebSocket.ws;
