@@ -90,7 +90,20 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         const refused = enforceOpeningRisk({ ...book, orders }, candidate, 'cap');
         expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
         if (refused.send) throw new Error('expected refusal');
-        expect('unknownBracketEntries' in refused.decision).toBe(false);
+        // Master's checked advice can cancel a known-bracket blocker too; verify the complete advertised action.
+        if (orders.length === 1) {
+          expect(refused.decision).toMatchObject({ unknownBracketEntries: [{ orderId: knownBeyond.id }] });
+          const ids = new Set(
+            refused.decision.kind === 'refuse'
+              ? refused.decision.unknownBracketEntries?.map((item) => item.orderId)
+              : [],
+          );
+          expect(
+            enforceOpeningRisk({ ...book, orders: orders.filter((order) => !ids.has(order.id)) }, candidate, 'cap'),
+          ).toMatchObject({ send: true });
+        } else {
+          expect('unknownBracketEntries' in refused.decision).toBe(false);
+        }
       }
       expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
     });
@@ -421,7 +434,8 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
               { orderId: 'second', filled: true },
             ],
           },
-          message: `Not sent. The fills ${candidate.side} 1.4 at ${at(85)} and ${candidate.side} 0.8 at ${at(89)}, not in the position yet, have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Retry when the position updates.`,
+          // Master's checked advice reports the candidate's remaining size limit before reconciliation.
+          message: `Not sent. Only 0.454 fits within the max loss. The fills ${candidate.side} 1.4 at ${at(85)} and ${candidate.side} 0.8 at ${at(89)}, not in the position yet, have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Retry when the position updates.`,
         });
       }
     });

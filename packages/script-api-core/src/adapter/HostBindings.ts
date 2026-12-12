@@ -60,6 +60,8 @@ import type { MaybePromise } from './AdapterContext';
  */
 export interface HostExchange {
   readonly name?: ExchangeName;
+  /** Native proof used when an existing batch acknowledgement must split a one-way market flip. */
+  readonly capabilities?: { readonly enforcesReduceOnly?: boolean };
   readonly store?: StoreData;
   readonly fetchOHLCV?: (opts: {
     readonly symbol: string;
@@ -104,13 +106,37 @@ export interface HostWriteEvent {
 /**
  * The host's enforced-risk admission of one `placeOrder` / `placeOrders` call (TEAL-462). `orders` is what to
  * send, one per order asked for and in the same order: an opening order too big for the max loss is sized
- * down, never silently (`sizing` says what and why). The body reserves in the same synchronous step as the
- * send, and settles with the send's outcome.
+ * down, never silently (`sizing` says what and why). The body reserves synchronously before waiting for
+ * an acknowledgement, and settles with the send's outcome.
  */
 export interface HostOpeningAdmission {
   readonly orders: readonly PlaceOrderOpts[];
   readonly sizing?: readonly OpeningOrderSizing[];
+  /** Shared acknowledgement for opening parts only; closes dispatch without waiting for it. */
+  readonly beforeSend?: () => Promise<void>;
   readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
+}
+
+/** Admission of one opening part, independently settled even when another part fails. */
+export interface HostAcknowledgedOpening {
+  readonly order: PlaceOrderOpts;
+  readonly sizing?: OpeningOrderSizing;
+  readonly reserve: HostOpeningAdmission['reserve'];
+  /** Reject to withhold only this opening. No order writes belong in this callback. */
+  readonly beforeSend: (signal: AbortSignal) => Promise<void>;
+}
+
+/** Per-opening admission and settlement, selected synchronously for the captured account. */
+export interface HostOpeningOrderPolicy {
+  /** Proven support for sending a one-way market close as a venue reduce-only order. */
+  readonly reduceOnlyMarket: (symbol: string) => boolean;
+  /** Defaults to 5 seconds. Expiry withholds the opening and aborts its acknowledgement signal. */
+  readonly timeoutMs?: number;
+  /**
+   * One admission per opening part, in order. Closers have already dispatched: these parts must be
+   * priced as openings, never reclassified as closes against a position snapshot that still lags them.
+   */
+  readonly admit: (orders: readonly PlaceOrderOpts[]) => readonly HostAcknowledgedOpening[];
 }
 
 export interface HostBindings {
@@ -179,6 +205,8 @@ export interface HostBindings {
    * orders pass unchanged. A host without the mode omits it (the CLI and mobile keep no risk settings).
    */
   admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
+  /** Select synchronously. Undefined (including mode OFF) retains the existing admission path. */
+  openingOrderPolicy?(account: string): HostOpeningOrderPolicy | undefined;
 
   /**
    * When set, EVERY write refuses with this message and nothing reaches a
