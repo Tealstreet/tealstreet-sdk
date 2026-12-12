@@ -10701,71 +10701,72 @@ describe("Luke's review (TEAL-485)", () => {
         expect(decide(book, isLong ? marketBuy(60_000, 0.001) : marketSell(60_000, 0.001)).kind).toBe('refuse');
       });
 
-      it.each([OrderStopScope.Position, OrderStopScope.Standalone] as const)(
-        `${side}: TEAL-528 respects %s stop cancellation on flat`,
-        (scope) => {
-          const at = (value: number) => (isLong ? value : 200 - value);
-          const world = {
-            isLong,
-            fee: 0,
-            buffer: 0,
-            held: [{ size: 1, price: 100, id: 'held' }],
-            stops: [
-              {
-                price: at(80),
-                size: 'whole' as const,
-                exit: at(80),
-                ...(scope === 'position' ? { position: true as const } : {}),
-              },
-              { price: at(95), size: 1, exit: at(95) },
-            ],
-            entries: [{ id: 'bare', price: at(90), size: 1 }],
-            mode: 'perOrder' as const,
-            dropOnFlat: 'all' as const,
-          };
-          const afterLoss = walkVenue(world).loss;
-          expect(afterLoss).toBe(scope === 'position' ? Infinity : 15);
-          expect(walkVenue({ ...world, dropOnFlat: false }).loss).toBe(afterLoss);
-          const book = {
-            ...enforcedRiskBook({
-              market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
-              bufferBps: 0,
-              referencePrice: 100,
-              maxLoss: { kind: 'amount', value: 100 },
-              positions: [openPosition(side, 1, 100)],
-              orders: [
-                stopOrder(side, at(80), 0, { id: 'full', extra: { stopScope: scope } }),
-                stopOrder(side, at(85), 1, { id: 'sized', extra: { stopScope: OrderStopScope.Standalone } }),
-                limitEntry(side, at(90), 1, { id: 'bare' }),
-              ],
-            }),
-            bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
-          };
-          const decision = decideStopEdit(
-            book,
-            side,
+      it.each([
+        { mode: 'Full', scope: OrderStopScope.Position, size: 0 },
+        { mode: 'Partial', scope: OrderStopScope.Position, size: 1 },
+        { mode: 'standalone', scope: OrderStopScope.Standalone, size: 0 },
+      ] as const)(`${side}: TEAL-528 respects $mode stop cancellation on flat`, ({ scope, size }) => {
+        const at = (value: number) => (isLong ? value : 200 - value);
+        const world = {
+          isLong,
+          fee: 0,
+          buffer: 0,
+          held: [{ size: 1, price: 100, id: 'held' }],
+          stops: [
             {
-              orderId: 'sized',
-              fromPrice: at(85),
-              toPrice: at(95),
-              fromNativeSize: 1,
-              toNativeSize: 1,
-              reduceOnly: true,
+              price: at(80),
+              size: size === 0 ? ('whole' as const) : size,
+              exit: at(80),
+              ...(scope === 'position' ? { position: true as const } : {}),
             },
-            'refuse',
-          );
-          // Full80 disappears when sized95 flattens; a standalone80 survives to close bare90.
-          expect(decision.kind).toBe(scope === 'position' ? 'refuse' : 'allow');
-          if (decision.kind === 'allow') expect(afterLoss).toBeLessThanOrEqual(100);
-          const after = {
-            ...book,
-            orders: book.orders.map((order) => (order.id === 'sized' ? { ...order, price: at(95) } : order)),
-          };
-          expect(readEnforcedRiskBudget(after, side)?.committedLoss).toBe(afterLoss);
-          const flat = { ...after, positions: [], orders: after.orders.filter((order) => order.id !== 'sized') };
-          expect(readEnforcedRiskBudget(flat, side)?.committedLoss).toBe(scope === 'position' ? Infinity : 10);
-        },
-      );
+            { price: at(95), size: 1, exit: at(95) },
+          ],
+          entries: [{ id: 'bare', price: at(90), size: 1 }],
+          mode: 'perOrder' as const,
+          dropOnFlat: 'all' as const,
+        };
+        const afterLoss = walkVenue(world).loss;
+        expect(afterLoss).toBe(scope === 'position' ? Infinity : 15);
+        expect(walkVenue({ ...world, dropOnFlat: false }).loss).toBe(afterLoss);
+        const book = {
+          ...enforcedRiskBook({
+            market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
+            bufferBps: 0,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 100 },
+            positions: [openPosition(side, 1, 100)],
+            orders: [
+              stopOrder(side, at(80), size, { id: 'full', extra: { stopScope: scope } }),
+              stopOrder(side, at(85), 1, { id: 'sized', extra: { stopScope: OrderStopScope.Standalone } }),
+              limitEntry(side, at(90), 1, { id: 'bare' }),
+            ],
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+        };
+        const decision = decideStopEdit(
+          book,
+          side,
+          {
+            orderId: 'sized',
+            fromPrice: at(85),
+            toPrice: at(95),
+            fromNativeSize: 1,
+            toNativeSize: 1,
+            reduceOnly: true,
+          },
+          'refuse',
+        );
+        // Position-linked Full80 and Partial80 disappear on flat; standalone80 survives to close bare90.
+        expect(decision.kind).toBe(scope === 'position' ? 'refuse' : 'allow');
+        if (decision.kind === 'allow') expect(afterLoss).toBeLessThanOrEqual(100);
+        const after = {
+          ...book,
+          orders: book.orders.map((order) => (order.id === 'sized' ? { ...order, price: at(95) } : order)),
+        };
+        expect(readEnforcedRiskBudget(after, side)?.committedLoss).toBe(afterLoss);
+        const flat = { ...after, positions: [], orders: after.orders.filter((order) => order.id !== 'sized') };
+        expect(readEnforcedRiskBudget(flat, side)?.committedLoss).toBe(scope === 'position' ? Infinity : 10);
+      });
 
       it.each([OrderStopScope.Position, OrderStopScope.Standalone] as const)(
         `${side}: TEAL-528 flat %s stop cannot inherit hypothetical market size`,

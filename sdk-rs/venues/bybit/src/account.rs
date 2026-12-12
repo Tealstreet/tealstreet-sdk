@@ -849,8 +849,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         None
     } else {
         match tpsl_mode {
-            Some("Full") => Some(StopScope::Position),
-            Some("Partial") => Some(StopScope::Standalone),
+            Some("Full" | "Partial") => Some(StopScope::Position),
             _ => None,
         }
     };
@@ -4356,7 +4355,7 @@ mod row_class_tests {
         for symbol in ["BTCUSDT", "BTCUSD"] {
             for (mode, scope) in [
                 (Some("Full"), Some(StopScope::Position)),
-                (Some("Partial"), Some(StopScope::Standalone)),
+                (Some("Partial"), Some(StopScope::Position)),
                 (None, None),
                 (Some("Future"), None),
             ] {
@@ -4413,7 +4412,7 @@ mod row_class_tests {
     fn virtual_attached_legs_retain_scope_without_marking_the_entry() {
         for (mode, scope) in [
             ("Full", StopScope::Position),
-            ("Partial", StopScope::Standalone),
+            ("Partial", StopScope::Position),
         ] {
             let json = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
                 "side":"Buy", "orderType":"Limit", "orderStatus":"New",

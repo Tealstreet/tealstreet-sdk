@@ -400,10 +400,12 @@ the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 3
 
 ## Normalized stop scope (TEAL-528)
 
-Protective derivatives orders carry `extra.stopScope`: `Full` TP/SL is `position`
-and cancels when the position goes flat; `Partial` and native standalone stops
-are `standalone`. Virtual attached legs retain their parent's explicit mode.
+Protective derivatives orders carry `extra.stopScope` as their lifetime: both
+`Full` and `Partial` position TP/SL are `position` and cancel when the position
+goes flat. Their quantities stay distinct: Full closes the position, while
+Partial retains its sized quantity. Native standalone conditional stops are
+`standalone`. Virtual attached legs retain their parent's position lifetime.
 A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
-the scope unknown. The order
-frame preserves this field for the enforced-risk walk, so a Full stop cannot
-protect an entry that fills after a sized stop has flattened the position.
+the scope unknown. The order frame preserves this field for the enforced-risk
+walk, so a position stop cannot protect an entry that fills after a sized stop
+has flattened the position. See Bybit's [trading-stop contract](https://bybit-exchange.github.io/docs/v5/position/trading-stop).

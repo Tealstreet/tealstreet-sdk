@@ -600,16 +600,18 @@ entries } }` names every entry the trader can cancel (working rows and
   replacing the whole stops, earlier brackets and any set of the sized stops)
   and what a flat drops (nothing, or position-scoped Full stops), each walked
   in every order at each tied price, a fired stop
-  gone. Standalone stops and per-order Partial brackets survive a flat;
-  unknown scope never supplies evidence for cancelling them. Opening property
-  run 80 is pinned as a master/branch control under this premise. Bybit's
-  normalized `extra.stopScope` carries Full as `position` and Partial or a
-  native standalone stop as `standalone` (TEAL-528). A known position stop
-  cancels on flat in the strict walk, exact worlds and oracle. An observed flat
-  removes it before candidate or reserved market lots can supply any size. Missing scope
-  retains the strict fallback. Full80 / sized85→95 / bare90 and its standalone80
-  control are checked for both sides without an exclusion. The generated
-  baseline stops are standalone.
+  gone. Standalone stops survive a flat; the per-order bracket world models
+  surviving brackets, while whole-position worlds also model cancellation.
+  Unknown scope never supplies evidence for cancelling a normalized stop.
+  Opening property run 80 is pinned as a master/branch control under this premise. Bybit's
+  normalized `extra.stopScope` carries Full and Partial TP/SL as `position`,
+  preserving their whole or sized quantities, and a native standalone stop as
+  `standalone` (TEAL-528). The field names lifetime, not closing quantity. A known
+  position stop cancels on flat in the strict walk, exact worlds and oracle. An
+  observed flat removes it before candidate or reserved market lots can supply
+  any size. Missing scope retains the strict fallback. Full80 / sized85→95 /
+  bare90, its Partial80 variant and the standalone80 control are checked for both
+  sides without an exclusion. The generated baseline stops are standalone.
   Such a book:
   venue stops (one past the market fires first, at the
   market, and only where nothing fills at once), resting limit entries on the
