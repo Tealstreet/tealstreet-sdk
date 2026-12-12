@@ -495,18 +495,18 @@ pub struct Ticker {
     pub quote_volume: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum StopScope {
-    Position,
-    Standalone,
+    Position = 1,
+    Standalone = 2,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderExtra {
-    /// Position stops cancel on flat; standalone stops survive. Absent means unknown.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Native lifetime evidence travels through ORDERS, like native_algo, not JSON.
+    #[serde(skip)]
     pub stop_scope: Option<StopScope>,
     #[serde(skip)]
     pub take_profit_known: bool,
@@ -554,11 +554,7 @@ pub mod order_trigger_word {
     }
 
     pub fn scope_word(scope: Option<super::StopScope>) -> u32 {
-        (match scope {
-            Some(super::StopScope::Position) => 1,
-            Some(super::StopScope::Standalone) => 2,
-            None => 0,
-        }) << STOP_SCOPE_SHIFT
+        scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
     }
 
     /// The word for one order's extra fields.
