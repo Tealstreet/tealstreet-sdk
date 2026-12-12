@@ -19,6 +19,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 const market = (symbol: string): Market => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol,

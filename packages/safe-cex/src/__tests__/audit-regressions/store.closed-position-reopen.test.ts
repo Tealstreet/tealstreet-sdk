@@ -13,6 +13,7 @@ import { BlofinExchange } from '../reference/blofin/blofin.exchange';
 vi.mock('../reference/blofin/blofin.api', () => ({ createAPI: () => ({}) }));
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

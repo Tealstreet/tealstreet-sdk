@@ -35,6 +35,7 @@ function create() {
     nativeFixture(
       {
         markets: Array.from({ length: 78 }, (_, i) => ({
+          reduceOnlyMarket: false,
           id: String(i),
           symbol: `M${i}-USDC`,
           base: `M${i}`,

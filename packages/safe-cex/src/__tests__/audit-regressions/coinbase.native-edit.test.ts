@@ -9,6 +9,7 @@ import { CoinbaseExchange } from '../reference/coinbase/coinbase.exchange';
 import { ENDPOINTS, LIST_ORDERS_RESPONSE, ORDER_EVENT } from '../reference/coinbase/coinbase.types';
 
 const SPOT_MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USD',
   symbol: 'BTC-USD',
   base: 'BTC',

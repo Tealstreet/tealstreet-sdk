@@ -2994,6 +2994,7 @@ fn market_from_wire(m: &Instrument<'_>, variant: Variant, category: Category) ->
         is_perpetual: Some(!variant.is_spot() && category != Category::Option && !expiring),
         is_read_only: None,
         isolated_only: None,
+        reduce_only_market: !variant.is_spot() && !variant.is_hyro(),
         taker_fee: None,
         maker_fee: None,
     }
@@ -3311,6 +3312,7 @@ impl Venue for BybitLinear {
             // cancelled with the position (help-center Reduce-Only-Order; docs/v5/position/trading-stop).
             // Spot has no positions; HyroTrader's own simulator documents nothing (TEAL-486).
             enforces_reduce_only: !self.variant.is_spot() && !self.variant.is_hyro(),
+            reduce_only_market: !self.variant.is_spot() && !self.variant.is_hyro(),
             // Hyro's snapshot replaces every setting, so a flat read would not last.
             leverage_query: if self.variant.is_spot() || self.variant.is_hyro() {
                 safe_cex_engine::LeverageQuery::Settings

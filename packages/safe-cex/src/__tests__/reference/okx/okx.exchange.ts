@@ -436,6 +436,7 @@ export class OKXExchange extends BaseExchange {
           const prettySymbol = this.formatMarketPrettySymbol(m, base, quote);
 
           return {
+            reduceOnlyMarket: true,
             id: m.instId,
             symbol: this.formatMarketSymbol(m),
             ...(prettySymbol ? { prettySymbol } : {}),

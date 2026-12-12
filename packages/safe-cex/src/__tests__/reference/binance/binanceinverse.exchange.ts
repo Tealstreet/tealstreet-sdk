@@ -410,6 +410,7 @@ export class BinanceInverseExchange extends BaseExchange {
           const marginAsset = v(m, 'marginAsset') || baseAsset;
           const contractSize = parseFloat(v(m, 'contractSize') || '1');
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
             symbol: m.symbol,
             base: baseAsset,

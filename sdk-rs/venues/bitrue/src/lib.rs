@@ -1197,6 +1197,7 @@ impl Venue for Bitrue {
                         is_perpetual: None,
                         is_read_only: None,
                         isolated_only: None,
+                        reduce_only_market: false,
                         taker_fee: Some(0.001),
                         maker_fee: Some(0.001),
                     });

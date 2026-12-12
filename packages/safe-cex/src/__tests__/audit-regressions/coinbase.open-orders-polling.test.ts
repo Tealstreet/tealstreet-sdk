@@ -12,6 +12,7 @@ import { ENDPOINTS } from '../reference/coinbase/coinbase.types';
 const OPEN_ORDER_STATUSES = ['PENDING', 'OPEN', 'QUEUED', 'CANCEL_QUEUED', 'EDIT_QUEUED'];
 
 const SPOT_MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USD',
   symbol: 'BTC-USD',
   base: 'BTC',

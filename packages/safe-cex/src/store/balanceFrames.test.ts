@@ -192,6 +192,7 @@ describe('native Balance frames into the generated contract', () => {
     expect(getTotalBalanceFromBalance(readBalanceFrame(frame('zero')))).toBe(0);
     assert.ok(balance.currencies);
     const market: Market = {
+      reduceOnlyMarket: false,
       id: 'BTCUSD',
       symbol: 'BTC/USD',
       base: 'BTC',

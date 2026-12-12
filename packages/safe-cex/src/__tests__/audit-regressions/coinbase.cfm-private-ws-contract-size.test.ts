@@ -8,6 +8,7 @@ import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { CoinbaseExchange } from '../reference/coinbase/coinbase.exchange';
 
 const makeMarket = (overrides: Partial<Market> = {}): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTC-28MAR27',
   symbol: 'BTC-28MAR27',
   base: 'BTC',

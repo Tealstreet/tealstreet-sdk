@@ -57,6 +57,7 @@ export function consumerFrame(
             (m.isExpiring ? 16 : 0) |
             (m.isReadOnly ? 32 : 0) |
             (m.isolatedOnly ? 64 : 0) |
+            (m.reduceOnlyMarket ? 128 : 0) |
             (quantityUnits << 8),
         ),
       ],

@@ -122,6 +122,7 @@ describe('WooX namespaced V3 public REST parity foundation', () => {
 
     expect(markets).toHaveLength(1);
     expect(markets[0]).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'BTC/USDT:USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',

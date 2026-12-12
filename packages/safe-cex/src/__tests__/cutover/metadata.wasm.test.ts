@@ -38,6 +38,7 @@ function pair() {
 }
 
 const market = (symbol: string, flags: Partial<Market> = {}): Market => ({
+  reduceOnlyMarket: false,
   id: `native-${symbol}`,
   symbol,
   base: symbol.startsWith('BTC') ? 'BTC' : 'ETH',

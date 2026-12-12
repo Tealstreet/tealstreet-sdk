@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[test]
 fn market_runtime_fields_are_optional_and_share_the_market_wire_object() {
-    let original = json!({"id":"A","symbol":"A","base":"A","quote":"B","active":true,
+    let original = json!({"id":"A","symbol":"A","base":"A","quote":"B","active":true, "reduceOnlyMarket":false,
         "precision":{"amount":0.1,"price":0.2},
         "limits":{"amount":{"min":0.0,"max":1.0},"leverage":{"min":1.0,"max":2.0}}});
     let mut market: Market = serde_json::from_value(original.clone()).unwrap();

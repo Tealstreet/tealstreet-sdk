@@ -52,6 +52,7 @@ pub(crate) fn write<'a>(markets: &'a [Market], units: u32, w: &mut FrameWriter<'
             (m.is_expiring, market_flag::EXPIRING),
             (m.is_read_only, market_flag::READ_ONLY),
             (m.isolated_only, market_flag::ISOLATED_ONLY),
+            (Some(m.reduce_only_market), market_flag::REDUCE_ONLY_MARKET),
         ]
         .iter()
         .filter(|(set, _)| *set == Some(true))

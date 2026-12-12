@@ -9,6 +9,7 @@ import { BinancePMExchange } from '../reference/binance/binancepm.exchange';
 // with leverage.max = 1. An account reading those markets must overlay its own
 // brackets, or the leverage slider and setLeverage clamp everything to 1x.
 const sharedMarket = () => ({
+  reduceOnlyMarket: true,
   id: 'BTC/USDT:USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

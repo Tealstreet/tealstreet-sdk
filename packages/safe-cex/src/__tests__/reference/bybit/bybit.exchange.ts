@@ -1935,6 +1935,7 @@ export class BybitExchange extends BaseExchange {
       const limitCap = parseFloat(market.lotSizeFilter.maxOrderQty);
       const marketCap = parseFloat(market.lotSizeFilter.maxMktOrderQty);
       return {
+        reduceOnlyMarket: this.name !== 'hyrotrader',
         // old id isn't unique with expiring usdc futs
         // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
         id: market.symbol,

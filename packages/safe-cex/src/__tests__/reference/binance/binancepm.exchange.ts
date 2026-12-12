@@ -392,6 +392,7 @@ export class BinancePMExchange extends BaseExchange {
         const marginAsset = v(m, 'marginAsset');
 
         acc.push({
+          reduceOnlyMarket: true,
           id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
           symbol: m.symbol,
           base: baseAsset,

@@ -14,6 +14,7 @@ import { OKXEUExchange } from '../reference/okx/okxeu.exchange';
 // fields), and the overlay must never mutate the shared market objects.
 const sharedMarket = (symbol: string, id = symbol): Market =>
   ({
+    reduceOnlyMarket: false,
     id,
     symbol,
     base: 'BTC',

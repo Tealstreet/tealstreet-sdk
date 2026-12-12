@@ -724,6 +724,7 @@ impl Venue for Kraken {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
@@ -1018,6 +1019,7 @@ impl Venue for Kraken {
                         is_perpetual: None,
                         is_read_only: None,
                         isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     });

@@ -16,6 +16,7 @@ import { BitrueExchange } from '../reference/bitrue/bitrue.exchange';
 import { ENDPOINTS } from '../reference/bitrue/bitrue.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'E-BTC-USDT',
   symbol: 'E-BTC-USDT',
   base: 'BTC',

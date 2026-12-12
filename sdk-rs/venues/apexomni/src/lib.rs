@@ -356,6 +356,7 @@ impl Venue for ApexOmni {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account: safe_cex_engine::AccountLookup::Query,
             order_history: false,

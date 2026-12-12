@@ -272,6 +272,7 @@ export const mapWooV3Markets = (rows: readonly WooV3Instrument[]): Market[] =>
       if (baseIMR > 1) throw new Error(`${path}.baseIMR must not exceed 1`);
 
       return {
+        reduceOnlyMarket: true,
         id: `${row.baseAsset}/${row.quoteAsset}:${row.quoteAsset}`,
         symbol: `${row.baseAsset}${row.quoteAsset}`,
         base: row.baseAsset,

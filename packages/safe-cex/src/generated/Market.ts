@@ -35,6 +35,10 @@ export type Market = {
      * The venue refuses cross margin on this market; only isolated is offered.
      */
     readonly isolatedOnly?: boolean;
+    /**
+     * Whether this market accepts a reduce-only MARKET order. Unknown is false.
+     */
+    readonly reduceOnlyMarket: boolean;
     readonly info?: any;
     readonly takerFee?: number;
     readonly makerFee?: number;

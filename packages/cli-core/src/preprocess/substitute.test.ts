@@ -296,6 +296,7 @@ describe('preprocessSegment', () => {
       const ctx = makeCtx();
       (ctx.exchange!.store as { markets: unknown[] }).markets = [
         {
+          reduceOnlyMarket: false,
           symbol: 'BTCUSDT',
           base: 'BTC',
           quote: 'USDT',

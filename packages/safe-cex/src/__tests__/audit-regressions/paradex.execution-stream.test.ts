@@ -90,6 +90,7 @@ it('retains identical historical fills with distinct IDs and uses the fill size'
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC-USD-PERP',
             symbol: 'BTC-USD-PERP',
             base: 'BTC',
@@ -128,6 +129,7 @@ it('maps the documented public trades route to the shared quantity and timestamp
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC-USD-PERP',
             symbol: 'BTC-USD-PERP',
             base: 'BTC',

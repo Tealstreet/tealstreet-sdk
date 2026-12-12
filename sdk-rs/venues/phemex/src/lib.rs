@@ -541,6 +541,7 @@ impl Venue for PhemexPerpetuals {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
             account: safe_cex_engine::AccountLookup::Query,

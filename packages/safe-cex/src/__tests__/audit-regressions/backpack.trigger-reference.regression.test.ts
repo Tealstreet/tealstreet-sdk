@@ -18,6 +18,7 @@ describe('Backpack trigger reference audit regression', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: symbol,
               symbol,
               base: 'BTC',

@@ -199,6 +199,7 @@ const result = <TLegacy, TV3>(
 };
 
 const canonicalMarket = (market: Market) => ({
+  reduceOnlyMarket: market.reduceOnlyMarket,
   id: market.id,
   symbol: market.symbol,
   base: market.base,
@@ -215,6 +216,13 @@ export const canonicalizeWooV3Markets = (markets: readonly Market[]): string =>
   canonicalString([...markets].sort((a, b) => a.symbol.localeCompare(b.symbol)).map(canonicalMarket));
 
 const marketFields: readonly FieldComparison<Market, Market>[] = [
+  {
+    path: 'reduceOnlyMarket',
+    legacy: (market) => market.reduceOnlyMarket,
+    v3: (market) => market.reduceOnlyMarket,
+    legacyProvenance: 'v1 perpetual MARKET capability',
+    v3Provenance: 'V3 perpetual MARKET capability',
+  },
   {
     path: 'id',
     legacy: (market) => market.id,

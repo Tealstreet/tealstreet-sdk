@@ -32,6 +32,7 @@ const createExchange = (): HyperliquidExchange => {
 
 const coreMarkets = [
   {
+    reduceOnlyMarket: true,
     id: 'BTC',
     symbol: 'BTC-PERP',
     base: 'BTC',
@@ -654,6 +655,7 @@ describe('HyperliquidExchange startup sequencing', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'xyz:BRENTOIL',
             symbol: 'XYZ|BRENTOIL-PERP',
             base: 'BRENTOIL',

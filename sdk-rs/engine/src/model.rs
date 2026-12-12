@@ -469,6 +469,9 @@ pub struct Market {
     /// The venue refuses cross margin on this market; only isolated is offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolated_only: Option<bool>,
+    /// Whether this market accepts a reduce-only MARKET order. Unknown is false.
+    #[serde(default)]
+    pub reduce_only_market: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taker_fee: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

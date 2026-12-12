@@ -11,6 +11,7 @@ const createStore = () =>
     markets: [],
     marketsBySymbol: {
       BTCUSDT: {
+        reduceOnlyMarket: true,
         id: 'BTCUSDT',
         symbol: 'BTCUSDT',
         base: 'BTC',

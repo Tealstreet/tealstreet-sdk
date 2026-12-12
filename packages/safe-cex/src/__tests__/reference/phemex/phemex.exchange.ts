@@ -274,6 +274,7 @@ export class PhemexExchange extends BaseExchange {
           const marginAsset = v(m, 'settleCurrency');
 
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
             symbol: this.formatSymbolIn(m.symbol),
             base: baseAsset,

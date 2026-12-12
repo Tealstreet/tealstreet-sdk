@@ -969,6 +969,7 @@ impl Venue for Bingx {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
             fresh_positions: true,
@@ -1176,6 +1177,7 @@ impl Venue for Bingx {
                         is_perpetual: None,
                         is_read_only: None,
                         isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     }

@@ -206,6 +206,7 @@ const dogeMarket = mapBinanceOptionMarket(DOGE_ROW, contracts)!;
 describe('binanceoptions mappers', () => {
   it('maps an exchangeInfo row to an option market named by its base asset', () => {
     expect(btcMarket).toMatchObject({
+      reduceOnlyMarket: false,
       id: BTC,
       symbol: BTC,
       base: 'BTC',

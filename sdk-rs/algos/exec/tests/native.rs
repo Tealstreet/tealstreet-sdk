@@ -347,7 +347,7 @@ async fn native_buy_uses_engine_store_and_returns_real_ids_without_replaying_unk
         port.store.borrow_mut().markets.insert("BTCUSDT".into(),Market{
             id:"BTCUSDT".into(),symbol:"BTCUSDT".into(),pretty_symbol:None,base:"BTC".into(),quote:"USDT".into(),active:true,
             precision:Precision{amount:0.001,price:0.1},limits:Limits{amount:MinMax{min:0.001,max:1000.},leverage:MinMax{min:1.,max:20.},price:None},
-            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,taker_fee:None,maker_fee:None,
+            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,reduce_only_market:false,taker_fee:None,maker_fee:None,
         });
         port.store.borrow_mut().tickers.insert("BTCUSDT".into(),Ticker{symbol:"BTCUSDT".into(),last:50000.,..Default::default()});
         let cx=AlgoCx::new(port.clone(),Scope::new());let factory=ExecFactory::default();
@@ -399,7 +399,7 @@ async fn native_swarm_checks_shared_account_credits_before_any_second_payload_sl
         port.store.borrow_mut().markets.insert("BTCUSDT".into(),Market{
             id:"BTCUSDT".into(),symbol:"BTCUSDT".into(),pretty_symbol:None,base:"BTC".into(),quote:"USDT".into(),active:true,
             precision:Precision{amount:0.001,price:0.1},limits:Limits{amount:MinMax{min:0.001,max:1000.},leverage:MinMax{min:1.,max:20.},price:None},
-            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,taker_fee:None,maker_fee:None,
+            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,reduce_only_market:false,taker_fee:None,maker_fee:None,
         });
         port.store.borrow_mut().tickers.insert("BTCUSDT".into(),Ticker{symbol:"BTCUSDT".into(),last:50000.,..Default::default()});
         let cx=AlgoCx::new(port.clone(),Scope::new());let factory=ExecFactory::default();
@@ -422,7 +422,7 @@ async fn cli_twap_starts_exactly_one_real_shared_schedule_and_list_stop_use_it()
         port.store.borrow_mut().markets.insert("BTCUSDT".into(), Market {
             id:"BTCUSDT".into(),symbol:"BTCUSDT".into(),pretty_symbol:None,base:"BTC".into(),quote:"USDT".into(),active:true,
             precision:Precision{amount:0.001,price:0.1},limits:Limits{amount:MinMax{min:0.001,max:1000.},leverage:MinMax{min:1.,max:20.},price:None},
-            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,taker_fee:None,maker_fee:None,
+            contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,reduce_only_market:false,taker_fee:None,maker_fee:None,
         });
         port.store.borrow_mut().tickers.insert("BTCUSDT".into(),Ticker{symbol:"BTCUSDT".into(),last:50000.,bid:49999.,ask:50001.,..Default::default()});
         let cx=AlgoCx::new(port.clone(),Scope::new());let book=ChaserBook::new(cx.clone());
@@ -465,7 +465,7 @@ async fn cli_twap_preserves_owner_change_outcomes_before_and_after_dispatch() {
             port.store.borrow_mut().markets.insert("BTCUSDT".into(), Market {
                 id:"BTCUSDT".into(), symbol:"BTCUSDT".into(), pretty_symbol:None, base:"BTC".into(), quote:"USDT".into(), active:true,
                 precision:Precision{amount:0.001,price:0.1}, limits:Limits{amount:MinMax{min:0.001,max:1000.},leverage:MinMax{min:1.,max:20.},price:None},
-                contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,taker_fee:None,maker_fee:None,
+                contract_size:None,is_expiring:None,is_inverse:None,is_spot:None,is_perpetual:None,is_read_only:None,isolated_only:None,reduce_only_market:false,taker_fee:None,maker_fee:None,
             });
             port.store.borrow_mut().tickers.insert("BTCUSDT".into(),Ticker{symbol:"BTCUSDT".into(),last:50000.,bid:49999.,ask:50001.,..Default::default()});
             let cx = AlgoCx::new(port.clone(), Scope::new());
@@ -624,6 +624,7 @@ fn wait_market(port: &Port) {
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         },

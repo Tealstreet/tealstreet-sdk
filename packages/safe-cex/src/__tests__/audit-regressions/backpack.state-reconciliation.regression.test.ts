@@ -34,6 +34,7 @@ describe('Backpack fill reconciliation audit regression', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC_USDC_PERP',
               symbol: 'BTC_USDC_PERP',
               base: 'BTC',

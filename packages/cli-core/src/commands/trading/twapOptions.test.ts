@@ -16,6 +16,7 @@ import { twapTaskParamsToOptions } from './twapOptions';
 // half was tested on its own before, which is how a merge dropped the seam.
 
 const market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

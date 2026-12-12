@@ -1095,6 +1095,7 @@ export class BitrueExchange extends BaseExchange {
     const markets: Market[] = data.map((market) => {
       const multiplier = market.multiplier;
       return {
+        reduceOnlyMarket: false,
         id: market.symbol,
         symbol: market.symbol,
         base: market.symbol.split('-')[1],

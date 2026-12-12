@@ -34,6 +34,7 @@ const make = () => {
     {
       markets: [
         {
+          reduceOnlyMarket: true,
           id: 'BTC/USDT:USDT',
           symbol: 'BTCUSDT',
           base: 'BTC',

@@ -814,6 +814,7 @@ impl Venue for WeexFutures {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,

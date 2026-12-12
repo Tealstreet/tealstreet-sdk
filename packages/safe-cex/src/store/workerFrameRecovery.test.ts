@@ -262,6 +262,7 @@ function identityFrame(name: string, market = 0, interval = '1m', snapshot = fal
 function identityMirror(snapshot: () => ArrayBuffer) {
   const result = mirror(() => ({ frame: snapshot() }));
   const market = (symbol: string, id: string) => ({
+    reduceOnlyMarket: false,
     symbol,
     id,
     base: id,

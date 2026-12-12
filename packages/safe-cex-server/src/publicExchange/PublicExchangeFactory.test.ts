@@ -41,6 +41,7 @@ class MemoryRedis implements RedisLikeMarketCacheClient {
 }
 
 const market = (id: string): Market => ({
+  reduceOnlyMarket: false,
   id,
   symbol: id,
   base: '',

@@ -26,6 +26,7 @@ const setup = () => {
       markets: ['111', '222'].map(
         (id) =>
           ({
+            reduceOnlyMarket: false,
             id,
             symbol: `cafe-${id}`,
             base: 'cafe',
