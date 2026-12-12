@@ -98,6 +98,9 @@ fn main() {
         exact.client_order_id = Some("client".into());
         exact.close = Some(false);
         exact.kind = OrderType::StopLoss;
+        exact.side = OrderSide::Sell;
+        exact.reduce_only = true;
+        exact.price = 95.;
         exact.trigger_type = Some(StopTriggerType::MarkPrice);
         exact.take_profit = Some(0.);
         exact.stop_loss = Some(0.);

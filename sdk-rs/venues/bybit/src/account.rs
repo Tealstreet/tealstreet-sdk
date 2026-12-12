@@ -901,8 +901,9 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         } else {
             remaining
         },
-        reduce_only: o.reduce_only,
-        close: Some(o.close_on_trigger),
+        // closeOnTrigger prevents opening exposure; Full mode or zero quantity closes the whole position.
+        reduce_only: o.reduce_only || (!hyro && o.close_on_trigger),
+        close: Some(o.close_on_trigger && (hyro || tpsl_mode == Some("Full") || amount == 0.0)),
         client_order_id: present(&o.order_link_id).map(str::to_owned),
         time_in_force: time_in_force(present(&o.time_in_force)),
         last_update: now,
@@ -4380,7 +4381,9 @@ mod row_class_tests {
                     mapped.orders[0].amount,
                     if mode == Some("Full") { 0. } else { 2. }
                 );
+                assert_eq!(mapped.orders[0].close, Some(mode == Some("Full")));
                 let hyro = map_order(&row, &Store::default(), 1., true).unwrap();
+                assert_eq!(hyro.orders[0].close, Some(true));
                 assert_eq!(
                     hyro.orders[0]
                         .extra
@@ -4393,12 +4396,16 @@ mod row_class_tests {
     }
 
     #[test]
-    fn native_reduce_only_stop_is_standalone_without_a_tpsl_mode() {
+    fn close_on_trigger_stop_is_sized_reduce_only_and_standalone() {
         let json = r#"{"orderId":"stop", "symbol":"BTCUSDT", "side":"Sell",
             "orderType":"Market", "orderStatus":"Untriggered", "stopOrderType":"Stop",
-            "qty":"2", "leavesQty":"2", "triggerPrice":"80", "reduceOnly":true}"#;
+            "qty":"2", "leavesQty":"2", "triggerPrice":"80", "reduceOnly":false,
+            "closeOnTrigger":true}"#;
         let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
         let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+        assert!(mapped.orders[0].reduce_only);
+        assert_eq!(mapped.orders[0].close, Some(false));
+        assert_eq!(mapped.orders[0].amount, 2.);
         assert_eq!(
             mapped.orders[0]
                 .extra

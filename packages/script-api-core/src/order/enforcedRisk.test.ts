@@ -10768,6 +10768,39 @@ describe("Luke's review (TEAL-485)", () => {
         expect(readEnforcedRiskBudget(flat, side)?.committedLoss).toBe(scope === 'position' ? Infinity : 10);
       });
 
+      it(`${side}: TEAL-528 a normalized Partial stop keeps its sized coverage`, () => {
+        const at = (value: number) => (isLong ? value : 200 - value);
+        const book = enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 2, 100)],
+          // Bybit closeOnTrigger=true normalizes to reduceOnly=true and close=false for Partial.
+          orders: [stopOrder(side, at(80), 1, { close: false, extra: { stopScope: OrderStopScope.Position } })],
+        });
+        const candidate = isLong ? marketBuy(100, 1) : marketSell(100, 1);
+        expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBe(Infinity);
+        expect(decide(book, candidate).kind).toBe('refuse');
+        const whole = {
+          ...book,
+          orders: [stopOrder(side, at(80), 0, { close: true, extra: { stopScope: OrderStopScope.Position } })],
+        };
+        expect(readEnforcedRiskBudget(whole, side)?.committedLoss).toBe(40);
+        expect(decide(whole, candidate)).toMatchObject({ kind: 'fits', committedLoss: 60 });
+        const covered = {
+          ...book,
+          orders: [
+            stopOrder(side, at(95), 1, { close: false, extra: { stopScope: OrderStopScope.Position } }),
+            stopOrder(side, at(80), 0, { close: true, extra: { stopScope: OrderStopScope.Position } }),
+            limitEntry(side, at(90), 1, { id: 'bare' }),
+          ],
+          bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+        };
+        expect(readEnforcedRiskBudget(covered, side)?.committedLoss).toBe(35);
+        expect(decide(covered, candidate)).toMatchObject({ kind: 'fits', committedLoss: 55 });
+      });
+
       it.each([OrderStopScope.Position, OrderStopScope.Standalone] as const)(
         `${side}: TEAL-528 flat %s stop cannot inherit hypothetical market size`,
         (scope) => {
