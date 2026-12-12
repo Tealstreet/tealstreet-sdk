@@ -2046,13 +2046,44 @@ const walkTrade = (
     return { loss: total, beyondEntries, candidateBeyond, exit: worstExit, beyondUnknown, causes };
   };
   const wide = wholePosition();
-  const wideWorse = wide !== undefined && (wide.beyondEntries > 0 || wide.candidateBeyond || wide.loss > perOrderLoss);
+  // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade.
+  // The whole-position price bounds each lot, including brackets that close size before the first flat.
+  const bracketCoverage =
+    wide !== undefined &&
+    wide.beyondEntries === 0 &&
+    !wide.candidateBeyond &&
+    feeRate <= 1 &&
+    buffer < 1 &&
+    !tiesUnpriced &&
+    variants.length === 0 &&
+    lots.length === position.lots.length &&
+    (options.candidateLegs ?? []).length === 0 &&
+    restingEntries.length > 0 &&
+    restingEntries.every(
+      (leg) =>
+        validPrice(leg.stop) &&
+        !leg.bracketUnread &&
+        !leg.alternateTerms &&
+        !leg.worstFill &&
+        leg.latestRest === undefined &&
+        (leg.knownStops ?? []).every((stop) => stop === leg.stop),
+    ) &&
+    (() => {
+      const stops = walkItems.filter((item): item is WalkStop => item.role === 'stop');
+      if (stops.some((stop) => !stop.marketExit || stop.exitPrice !== stop.price)) return false;
+      const walk = walkOnce(position.nativeSize, stops);
+      return (walk[walk.length - 1]?.sizeAfter ?? position.nativeSize) <= EPSILON;
+    })();
+  const perOrderBound = bracketCoverage ? wide.loss : perOrderLoss;
+  const wideWorse =
+    wide !== undefined &&
+    (bracketCoverage || wide.beyondEntries > 0 || wide.candidateBeyond || wide.loss > perOrderBound);
   const committedLoss =
     wide === undefined
-      ? perOrderLoss
+      ? perOrderBound
       : wide.beyondEntries > 0 || wide.candidateBeyond
         ? Infinity
-        : Math.max(perOrderLoss, wide.loss);
+        : Math.max(perOrderBound, wide.loss);
   const beyondCauses = [...new Set([...perOrderCauses, ...(wide?.causes ?? [])])];
   const conversionPrice =
     wideWorse && Number.isFinite(committedLoss)
@@ -2060,7 +2091,7 @@ const walkTrade = (
       : (lastStopExit ?? attachedExit ?? (validPrice(planned) ? exitFill(planned, true) : reference));
   return {
     side,
-    stopState: tradeStopState,
+    stopState: bracketCoverage && tradeStopState === 'partially' ? 'sizedLadder' : tradeStopState,
     committedLoss,
     maxLoss: resolveMaxLoss(book, side, policy.maxLoss, conversionPrice),
     slices,

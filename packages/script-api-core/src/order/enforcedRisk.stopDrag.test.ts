@@ -114,11 +114,8 @@ const expectCloserAdmitted = (
 
 const hedged = { positionMode: PositionMode.Hedged };
 
-/*
- * Known gaps, both over-reads in `walkTrade` (which #4195, TEAL-504, rewrites); `it.fails` flips once fixed there.
- * GAP_A: beside bracketed entries a sized ladder reads partly unstopped, so a farther drag refuses rather than snaps.
- * GAP_B (closed by TEAL-491's listed venue worlds): over-risked, a closer drag past a bracketed entry was held to the
- * venue floor before, so it snapped short of it.
+/**
+ * Bracket coverage is counted before the first flat (TEAL-512); venue-world pairing keeps rule B safe (TEAL-491).
  */
 
 describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
@@ -180,13 +177,16 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectSnapsToMaxLoss(book([sized(59_500, 0.05, 'partial')]), side, 'partial', at(57_000));
       });
 
-      // known gap, see GAP_A. The book is checked on its own so a broken fixture can't pass as the gap.
+      // Check the book separately from the drag so its coverage and loss stay pinned.
       const ladderBesideScaled = () =>
         book([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
       it('a sized ladder beside scaled entries: the book is within the max loss before and over after', () => {
         expectRuleABook(ladderBesideScaled(), side, 'far', at(57_000));
+        const read = budget(ladderBesideScaled(), side);
+        expect(read.stopState).toBe('sizedLadder');
+        expect(Number.isFinite(read.committedLoss)).toBe(true);
       });
-      it.fails('a sized ladder beside scaled entries', () => {
+      it('a sized ladder beside scaled entries', () => {
         expectSnapsToMaxLoss(ladderBesideScaled(), side, 'far', at(57_000), false);
       });
 
@@ -196,12 +196,13 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expect(budget(hedge, other).overBy).toBe(0);
       });
 
-      // known gap, see GAP_A. The book is checked on its own so a broken fixture can't pass as the gap.
+      // Check the book separately from the drag so its coverage and loss stay pinned.
       const hedgeLadder = () => hedgeBook([sized(59_600, 0.05, 'near'), sized(59_300, 0.05, 'far'), ...scaled(59_400)]);
       it('hedge mode with a sized ladder and entries: the book is within the max loss before and over after', () => {
         expectRuleABook(hedgeLadder(), side, 'far', at(57_000));
+        expect(budget(hedgeLadder(), side).stopState).toBe('sizedLadder');
       });
-      it.fails('hedge mode with a sized ladder and entries', () => {
+      it('hedge mode with a sized ladder and entries', () => {
         expectSnapsToMaxLoss(hedgeLadder(), side, 'far', at(57_000), false);
       });
     });
@@ -215,12 +216,12 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectCloserAdmitted(book([whole(58_500), entry(59_800, 0.02, 59_000, 'entry')]), side, 'stop', at(59_000));
       });
 
-      // GAP_B's book, checked on its own
+      // Check rule B's book separately from the admitted drag.
       const closerPastBracketed = () => book([whole(58_500), entry(58_800, 0.02, 58_000, 'entry')]);
       it('a whole stop moved closer past a resting entry that carries its own stop: the book is over before and after', () => {
         expectRuleBBook(closerPastBracketed(), side, 'stop', at(59_000));
       });
-      // GAP_B, closed by TEAL-491: every venue world loses no more after the drag
+      // Every venue world loses no more after the drag (TEAL-491).
       it('a whole stop moved closer past a resting entry that carries its own stop', () => {
         expectCloserAdmitted(closerPastBracketed(), side, 'stop', at(59_000), false);
       });
