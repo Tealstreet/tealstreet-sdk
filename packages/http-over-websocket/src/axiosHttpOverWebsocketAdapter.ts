@@ -495,6 +495,7 @@ const createAxiosHttpOverWebsocketAdapter = (
   const disposedError = (config: unknown) => new TradeTunnelDisposedError(config, owner);
 
   const prepare = (initialConfig: InternalAxiosRequestConfig, legacy = false): Promise<PreparedTunnelRequest> => {
+    const startedAt = Date.now();
     let config = initialConfig;
     // Bound before any await: token reads below run after the socket and auth waits.
     const getProxyToken = bindProxyToken();
@@ -557,7 +558,6 @@ const createAxiosHttpOverWebsocketAdapter = (
         websocketRequest = packet;
         bound = true;
       };
-      const startedAt = Date.now();
       const kind: RequestClass = requestClass(
         websocketRequest.method,
         websocketRequest.url,
@@ -579,7 +579,7 @@ const createAxiosHttpOverWebsocketAdapter = (
       const timeoutDetail = () => budgetDiagnostic(kind, timeoutMs, Date.now() - startedAt);
       // Socket open, clock sync and authorization are bounded on their own, so a slow
       // reconnect cannot spend the request's time; a long read (discovery) keeps the rest.
-      const readinessDeadline = Math.min(deadline, Date.now() + READINESS_CAP_MS);
+      const readinessDeadline = Math.min(deadline, startedAt + READINESS_CAP_MS);
       let readying = true;
       expiryLateness = () => Date.now() - (readying ? readinessDeadline : deadline);
       const readinessState = (): TradeTunnelReadiness => {
