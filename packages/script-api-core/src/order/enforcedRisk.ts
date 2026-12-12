@@ -4933,6 +4933,10 @@ const projectEntryStopReplacement = (
   });
   return {
     ...book,
+    // Folding this proposal cannot supply a prior bound for unrelated unread entries.
+    farthestBrackets: validPrice(record)
+      ? book.farthestBrackets
+      : { ...book.farthestBrackets, [side === PositionSide.Long ? 'long' : 'short']: undefined },
     bracketStopOf: (order) => (order === row ? stop(oldBracket?.(order)) : oldBracket?.(order)),
     knownStopsOf: (order) => (order === row ? [...new Set([...(oldKnown?.(order) ?? []), toStop])] : oldKnown?.(order)),
     bracketUnreadOf: (order) => (order === row ? false : oldUnread?.(order) === true),

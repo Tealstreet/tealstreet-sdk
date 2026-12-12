@@ -1028,6 +1028,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         opening: 0,
         heard: 0,
         heardConfirmed: 0,
+        foldedFirst: 0,
       };
       for (let run = 0; run < RUNS; run++) {
         const random = seededRandom(seed + run);
@@ -1080,7 +1081,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
               ...entries.map((entry) =>
                 limitEntry(side, entry.price, entry.size, {
                   id: entry.id,
-                  ...(entry === row ? { filled: unabsorbed } : {}),
+                  ...(entry === row ? { filled: unabsorbed, remaining: entry.size - unabsorbed } : {}),
                   ...(entry.reported ? { stopLoss: entry.stop } : {}),
                 }),
               ),
@@ -1108,7 +1109,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           );
           stats.heard++;
         }
-        const gated = () => withReservations(book(), state, ACCOUNT, SYMBOL);
+        const gated = (on = book()) => withReservations(on, state, ACCOUNT, SYMBOL);
         const truth = (opening?: { price: number; size: number; stop: number }) =>
           walkVenue({
             isLong,
@@ -1179,7 +1180,13 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           nativeRemaining: row.size - unabsorbed,
           bracketStop: toStop,
         });
-        const decision = decideEntryStopAmend(before, gated(), side, { orderId: row.id, toStop });
+        const after = book();
+        if (random() < 0.5) {
+          const folded = record === undefined ? toStop : far(record, toStop);
+          after.farthestBrackets = isLong ? { long: folded } : { short: folded };
+          stats.foldedFirst++;
+        }
+        const decision = decideEntryStopAmend(before, gated(after), side, { orderId: row.id, toStop });
         if (decision.kind !== 'allow') {
           state = releaseNotSent(state, 'replace');
           stats.refused++;
@@ -1257,6 +1264,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(stats.revoked).toBeGreaterThan(RUNS / 200);
       expect(stats.heard).toBeGreaterThan(RUNS / 10);
       expect(stats.heardConfirmed).toBeGreaterThan(RUNS / 1000);
+      expect(stats.foldedFirst).toBeGreaterThan(RUNS / 3);
     },
     600_000,
   );
@@ -1406,6 +1414,21 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(
         decideEntryStopAmend(gated(state, two), gated(pending, two), side, { orderId: 'unknown', toStop: at(85) }),
       ).toEqual({ kind: 'allow' });
+      const noRecord = { ...two, farthestBrackets: {} };
+      const newlyFolded = { ...noRecord, farthestBrackets: foldedFirst.farthestBrackets };
+      expect(
+        decideEntryStopAmend(gated(state, noRecord), gated(pending, newlyFolded), side, {
+          orderId: 'unknown',
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse' });
+      const widerRecord = { ...two, farthestBrackets: side === LONG ? { long: at(40) } : { short: at(40) } };
+      expect(
+        decideEntryStopAmend(gated(state, two), gated(pending, widerRecord), side, {
+          orderId: 'unknown',
+          toStop: at(85),
+        }),
+      ).toMatchObject({ kind: 'refuse' });
     });
 
     it(`${side}: an omitted runtime record is handled as unread in admission and advice`, () => {
@@ -1433,7 +1456,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       const filled = recordFill(state, event, side === LONG ? 1 : -1);
       const on = {
         ...book,
-        orders: book.orders.map((order) => (order.id === row.id ? { ...order, filled: 0.25 } : order)),
+        orders: book.orders.map((order) => (order.id === row.id ? { ...order, filled: 0.25, remaining: 0.75 } : order)),
       };
       const amend = (ledger: EnforcedRiskReservations) =>
         reserveAmend(ledger, {

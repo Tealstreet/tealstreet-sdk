@@ -796,7 +796,9 @@ entries } }` names every entry the trader can cancel (working rows and
   an add to an unread entry may pass only if the projected known book is
   independently bounded within the max loss. It cannot pass farther than a
   readable pre-edit `farthestBrackets` record, even when the host folded the
-  proposal into its later book first. Owned unabsorbed fills receive the
+  proposal into its later book first. A newly created record cannot bound
+  unrelated unread entries; an existing record's later widening still counts.
+  Owned unabsorbed fills receive the
   replacement only through their matched venue order identity; unrelated
   fills stay unread. Position-wide, mixed or unknown scope,
   or an older stop that may survive, retains the strict decision.
