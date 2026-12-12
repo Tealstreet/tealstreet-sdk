@@ -155,6 +155,30 @@ describe('actionable risk advice', () => {
         ).send,
       ).toBe(true);
     });
+    it(`${side}: keeps the size refusal when stop repair cannot clear the requested size`, () => {
+      const at = enforcedRiskBook({
+        market,
+        referencePrice: 100,
+        bufferBps: 0,
+        positions: [openPosition(side, 1, 100, market)],
+        maxLoss: { kind: 'amount', value: 100 },
+        orders: [stopOrder(side, price(80)), limitEntry(side, price(90), 1, { id: 'unread' })],
+      });
+      const candidate = {
+        side: buy,
+        attachedStop: price(99),
+        legs: [{ price: 100, nativeSize: 200, marketFilled: true }],
+      };
+      const outcome = enforceOpeningRisk(
+        { ...at, entryStopReplacementOf: () => ({ scope: 'order', replacesPrevious: true }) },
+        candidate,
+        'refuse',
+      );
+      expect(outcome).toMatchObject({
+        send: false,
+        message: `Not sent. Only 80 fits within the max loss. The resting entry ${buy} 1 at ${price(90)} has no stop loss this app can read, so its risk cannot be measured.`,
+      });
+    });
     it(`${side}: gives the order's own refusal before the unread-entry cause`, () => {
       const candidate = {
         side: buy,

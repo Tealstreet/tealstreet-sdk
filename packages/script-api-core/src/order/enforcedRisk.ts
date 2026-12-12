@@ -96,6 +96,15 @@ export interface EnforcedRiskUnknownBracketEntry {
   readonly nativeSize: number;
   /** A heard fill the position does not hold yet: nothing rests to cancel, and it clears once the position does. */
   readonly filled?: true;
+  /** An entry-stop amend at this price is verified to unblock the side if the venue confirms its replacement. */
+  readonly addStopAt?: number;
+}
+
+/** The venue contract for replacing an entry's attached stop, including stops its earlier fills may carry. */
+export interface EnforcedRiskEntryStopReplacement {
+  readonly scope: 'order' | 'position' | 'unknown';
+  /** True only when no earlier attached stop for this entry or its fills can remain live. */
+  readonly replacesPrevious: boolean;
 }
 
 export interface EnforcedRiskCandidate {
@@ -169,6 +178,8 @@ export interface EnforcedRiskBook {
    * without their own `attachedStop`; a resting one refuses `restingNeedsStop`.
    */
   readonly attachedStopOnResting: boolean;
+  /** Proven replacement semantics for this row's entry-stop amend; absent or unknown retains the strict result. */
+  readonly entryStopReplacementOf?: (order: Order) => EnforcedRiskEntryStopReplacement | undefined;
   /**
    * A working row's bracket from its reservation (`withReservations` supplies its send's, and every amend's): the
    * row prices at the farther of this and its own `stopLoss`. Null when an amend may have removed its stop.
@@ -185,8 +196,8 @@ export interface EnforcedRiskBook {
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
   /**
-   * A reserved entry's send, and the row it matched (`withReservations` supplies them): what links the layers of one
-   * order with an unanswered amend, which carry no id of their own.
+   * A reserved entry or owned fill's send, and the row it matched (`withReservations` supplies them): what links
+   * the layers and fills of one order, which carry no id of their own.
    */
   readonly reservationOf?: (
     entry: EnforcedRiskWorkingEntry,
@@ -2132,7 +2143,19 @@ const decideWithBracketOnly = (
   readonly bracketStop?: number | null;
   readonly refusalAdvice?: string;
 } => {
-  const decision = exactOpening(book, candidate, decideOpening(book, candidate));
+  const strict = exactOpening(book, candidate, decideOpening(book, candidate));
+  const decision =
+    strict.kind === 'refuse' && strict.unknownBracketEntries && book.entryStopReplacementOf
+      ? {
+          ...strict,
+          unknownBracketEntries: entryStopAdvice(
+            book,
+            sideOfOrder(candidate.side),
+            strict.unknownBracketEntries,
+            candidate,
+          ),
+        }
+      : strict;
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
   const side = sideOfOrder(candidate.side);
@@ -2486,15 +2509,25 @@ const listed = (named: readonly string[]) =>
   named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
 
 /**
- * How the named entries unblock the side. Adding a stop never makes an unread one readable (the gate keeps it unread
- * until a row reports it, and refuses the amend with no record), so a resting entry must be cancelled; a fill clears
- * once the position holds it.
+ * How the named entries unblock the side: a row reports the stop, or an accepted replacement resolves it. Advice
+ * offers a replacement only after the gate verifies it and the requested opening; a fill clears once held.
  */
 const namedEntriesText = (
   entries: readonly EnforcedRiskUnknownBracketEntry[],
   why: (plural: boolean) => string,
   cancel = true,
-) => {
+): string => {
+  const repairable = cancel ? entries.filter((entry) => !entry.filled && validPrice(entry.addStopAt)) : [];
+  if (repairable.length > 0) {
+    const remaining = entries.filter((entry) => !repairable.includes(entry));
+    return [
+      ...repairable.map(
+        (entry) =>
+          `The resting entry ${describeEntry(entry)} has no stop loss this app can read, ${why(false)} Add a stop loss at ${entry.addStopAt}, or cancel it.`,
+      ),
+      ...(remaining.length > 0 ? [namedEntriesText(remaining, why, cancel)] : []),
+    ].join(' ');
+  }
   const resting = entries.filter((entry) => !entry.filled).map(describeEntry);
   const fills = entries.filter((entry) => entry.filled).map(describeEntry);
   return [
@@ -4937,6 +4970,8 @@ const decideStopEditModelled = (
 export interface EnforcedRiskEntryStopAmend {
   readonly fromStop?: number;
   readonly toStop: number | null;
+  /** The venue order id, needed to resolve only this entry through a proven order-scoped replacement. */
+  readonly orderId?: string;
 }
 
 /** Says what was refused (an add, a move farther), and that moving it closer works only where it has a stop to move. */
@@ -4975,7 +5010,7 @@ const refuseEntryStopMove = (reason: EnforcedRiskStopEditRefusal, why: string): 
  * either book cannot be modelled, it refuses (never snaps), and the host reverts the amend with `releaseNotSent` and
  * does not send it.
  */
-export const decideEntryStopAmend = (
+const decideEntryStopAmendStrict = (
   before: EnforcedRiskBook,
   after: EnforcedRiskBook,
   side: PositionSide,
@@ -5072,4 +5107,93 @@ export const decideEntryStopAmend = (
   if (now.committedLoss <= now.maxLoss + LOSS_EPSILON) return { kind: 'allow' };
   if (!(was.committedLoss <= was.maxLoss + LOSS_EPSILON)) return refuseEntryStop('overRisked', REFUSAL_TEXT.overRisked);
   return refuseEntryStop('exceedsMaxLoss', 'That price risks more than the max loss.');
+};
+
+/** The book after a confirmed replacement; price/size layers and every older known bracket still count. */
+const projectEntryStopReplacement = (
+  before: EnforcedRiskBook,
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  { orderId, toStop }: EnforcedRiskEntryStopAmend,
+): EnforcedRiskBook | undefined => {
+  if (orderId === undefined || !validPrice(toStop)) return undefined;
+  const row = book.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
+  if (!row || !(book.nativeRemaining(row) > 0)) return undefined;
+  const replacement = book.entryStopReplacementOf?.(row);
+  if (replacement?.scope !== 'order' || replacement.replacesPrevious !== true) return undefined;
+  const record = side === PositionSide.Long ? before.farthestBrackets?.long : before.farthestBrackets?.short;
+  if (validPrice(record) && fartherOf(side, record, toStop) !== record) return undefined;
+  const oldBracket = book.bracketStopOf;
+  const oldKnown = book.knownStopsOf;
+  const oldUnread = book.bracketUnreadOf;
+  const stop = (old: number | null | undefined) => fartherOf(side, validOrUndefined(old), toStop) as number;
+  const originals = new Map<EnforcedRiskWorkingEntry, EnforcedRiskWorkingEntry>();
+  const extraEntries = book.extraEntries?.map((entry) => {
+    if (book.reservationOf?.(entry)?.orderId !== orderId) return entry;
+    const { bracketUnread: _unread, ...rest } = entry;
+    const projected = {
+      ...rest,
+      stop: stop(entry.stop),
+      knownStops: [...new Set([...(entry.knownStops ?? []), toStop])],
+    };
+    originals.set(projected, entry);
+    return projected;
+  });
+  return {
+    ...book,
+    // Folding this proposal cannot supply a prior bound for unrelated unread entries.
+    farthestBrackets: validPrice(record)
+      ? book.farthestBrackets
+      : { ...book.farthestBrackets, [side === PositionSide.Long ? 'long' : 'short']: undefined },
+    bracketStopOf: (order) => (order === row ? stop(oldBracket?.(order)) : oldBracket?.(order)),
+    knownStopsOf: (order) => (order === row ? [...new Set([...(oldKnown?.(order) ?? []), toStop])] : oldKnown?.(order)),
+    bracketUnreadOf: (order) => (order === row ? false : oldUnread?.(order) === true),
+    extraEntries,
+    reservationOf: (entry) => book.reservationOf?.(originals.get(entry) ?? entry),
+  };
+};
+
+/** A newly known entry stop may clear a refusal only when its confirmed book is independently bounded by L. */
+export const decideEntryStopAmend = (
+  before: EnforcedRiskBook,
+  after: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskEntryStopAmend,
+): EnforcedRiskStopEditDecision => {
+  const strict = decideEntryStopAmendStrict(before, after, side, edit);
+  if (strict.kind === 'allow' || validPrice(edit.fromStop)) return strict;
+  const projected = projectEntryStopReplacement(before, after, side, edit);
+  const budget = projected && readEnforcedRiskBudget(projected, side);
+  return budget && budget.committedLoss <= budget.maxLoss + LOSS_EPSILON ? { kind: 'allow' } : strict;
+};
+
+/** Advice names a concrete stop only after the same replacement gate admits that amend on this book. */
+const entryStopAdvice = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  entries: readonly EnforcedRiskUnknownBracketEntry[],
+  candidate: EnforcedRiskCandidate,
+): readonly EnforcedRiskUnknownBracketEntry[] => {
+  const tick = book.ctx.market.precision.price;
+  if (!validPrice(tick)) return entries;
+  return entries.map((entry) => {
+    if (entry.filled || entry.orderId === undefined) return entry;
+    const row = book.orders.find((order) => order.id === entry.orderId);
+    if (!row) return entry;
+    const fill = validPrice(row.extra?.conditionalOrderPrice)
+      ? side === PositionSide.Long
+        ? Math.min(row.price, row.extra.conditionalOrderPrice)
+        : Math.max(row.price, row.extra.conditionalOrderPrice)
+      : row.price;
+    const toStop =
+      side === PositionSide.Long ? roundDownToMultiple(fill - tick, tick) : roundUpToMultiple(fill + tick, tick);
+    const decision = decideEntryStopAmend(book, book, side, { orderId: entry.orderId, toStop });
+    if (decision.kind !== 'allow') return entry;
+    const projected = projectEntryStopReplacement(book, book, side, { orderId: entry.orderId, toStop });
+    if (!projected) return entry;
+    const opening = exactOpening(projected, candidate, decideOpening(projected, candidate));
+    return opening.kind === 'fits' || (opening.kind === 'cap' && opening.availableSize > 0)
+      ? { ...entry, addStopAt: toStop }
+      : entry;
+  });
 };

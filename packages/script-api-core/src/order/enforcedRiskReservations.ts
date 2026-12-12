@@ -1,5 +1,5 @@
 import type { Order } from '@tealstreet/safe-cex/src/types';
-import type { EnforcedRiskBook, EnforcedRiskWorkingEntry } from './enforcedRisk';
+import type { EnforcedRiskBook, EnforcedRiskEntryStopReplacement, EnforcedRiskWorkingEntry } from './enforcedRisk';
 
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { isWorkingOpeningOrder } from './enforcedRisk';
@@ -100,6 +100,8 @@ export interface EnforcedRiskReservation extends ReservationTerms {
    * venue not applied it, or lots it filled before may still carry that bracket. Open, it prices at the record too.
    */
   readonly bracketUnread?: true;
+  /** Last accepted order-scoped replacement, retained until a later explicit venue reading contradicts it. */
+  readonly confirmedBracket?: { readonly stop: number; readonly readAfter: number };
   /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
@@ -474,6 +476,8 @@ export interface ReservationAck {
   readonly readAfter: number;
   /** An amend the venue definitively accepted; absent when it timed out or the answer says nothing. */
   readonly accepted?: boolean;
+  /** Exact bracket terms confirmed by the accepted amend, with proven scope and replacement semantics. */
+  readonly confirmedBracket?: EnforcedRiskEntryStopReplacement & { readonly stop: number };
 }
 
 /**
@@ -522,19 +526,41 @@ export const acknowledgeSend = (
     ? rest
     : { ...rest, settledUnaccepted: true as const, ...(olderRest === undefined ? {} : { olderRest }) };
   // a bracket an answered amend set stays beside the older one: lots it filled before may still carry that
-  const bracketStop = pending
-    .slice(0, at + 1)
-    .reduce<number | null | undefined>((wide, a) => widerBracket(holder.side, wide, a.bracketStop), holder.bracketStop);
+  const resolvesUnknown =
+    !validPrice(holder.bracketStop ?? undefined) || holder.bracketUnread || holder.confirmedBracket !== undefined;
+  const confirmedStop =
+    resolvesUnknown &&
+    ack.accepted === true &&
+    ack.confirmedBracket?.scope === 'order' &&
+    ack.confirmedBracket.replacesPrevious === true &&
+    validPrice(ack.confirmedBracket.stop) &&
+    ack.confirmedBracket.stop === pending[at].bracketStop
+      ? ack.confirmedBracket.stop
+      : undefined;
   const knownBrackets = knownBracketsOf([
     ...(holder.knownBrackets ?? []),
     holder.bracketStop,
     ...pending.slice(0, at + 1).map((a) => a.bracketStop),
   ]);
+  const bracketStop =
+    confirmedStop !== undefined
+      ? knownBrackets.reduce(
+          (far, stop) => (holder.side === OrderSide.Buy ? Math.min(far, stop) : Math.max(far, stop)),
+          confirmedStop,
+        )
+      : pending
+          .slice(0, at + 1)
+          .reduce<number | null | undefined>(
+            (wide, a) => widerBracket(holder.side, wide, a.bracketStop),
+            holder.bracketStop,
+          );
+  const { bracketUnread: _unread, ...readable } = applied;
   const bracketed = {
-    ...applied,
+    ...(confirmedStop === undefined ? applied : readable),
     ...(bracketStop === undefined ? {} : { bracketStop }),
+    ...(confirmedStop === undefined ? {} : { confirmedBracket: { stop: confirmedStop, readAfter: ack.readAfter } }),
     ...(knownBrackets.length > 0 ? { knownBrackets } : {}),
-    ...(bracketUnreadOf(holder, bracketStop) ? { bracketUnread: true as const } : {}),
+    ...(confirmedStop === undefined && bracketUnreadOf(holder, bracketStop) ? { bracketUnread: true as const } : {}),
   };
   return replaceSend(state, holder, withTerms({ ...bracketed, priorFill }, settled, pending.slice(at + 1)));
 };
@@ -930,7 +956,7 @@ export interface ReservationVenueRead {
   readonly issuedAt: number;
   /** The venue's answer: its open orders (trigger and algo lists included), and any terminal ones a lookup returned. */
   readonly orders: readonly (Pick<Order, 'id' | 'status' | 'side'> &
-    Partial<Pick<Order, 'clientOrderId' | 'reduceOnly' | 'close'>>)[];
+    Partial<Pick<Order, 'clientOrderId' | 'reduceOnly' | 'close' | 'stopLoss'>>)[];
   /** The positions read issued after it, now in the store. */
   readonly positions: ReservationLegPositions;
 }
@@ -1009,10 +1035,17 @@ export const applyVenueRead = (
     ours(r) && r.readAfter !== undefined && read.issuedAt >= r.readAfter && knownPosition(read.positions[r.leg]);
   // confirmed only where the leg's next move is read from these positions: a resynced or absent journal
   const sends = credited.sends.map((r) => {
+    const contradicted =
+      ours(r) &&
+      r.confirmedBracket !== undefined &&
+      read.issuedAt >= r.confirmedBracket.readAfter &&
+      live.some((order) => isOrderOf(r, order) && Object.hasOwn(order, 'stopLoss') && !validPrice(order.stopLoss));
+    const { bracketStop: _stop, confirmedBracket: _confirmed, ...unread } = r;
+    const readBracket = contradicted ? { ...unread, bracketUnread: true as const } : r;
     const confirmed =
       r.filledUnconfirmed && answered(r) && (resynced.has(r.leg) || !journals.some(onLeg(r)))
-        ? confirmFilled(credited, r)
-        : r;
+        ? confirmFilled(credited, readBracket)
+        : readBracket;
     // lots filled under terms its order held before an accepted amend are in these positions now
     if (!confirmed.priorFill || confirmed.pendingAmends || confirmed.settledUnaccepted || !answered(confirmed)) {
       return confirmed;
@@ -1147,14 +1180,16 @@ export const withReservations = (
     const entryRemaining = entry && validSize(entry.nativeSize) ? entry.nativeSize : 0;
     const fills = ownFills(state, r.sendId);
     for (const fill of fills) {
-      entries.push({
+      const ownedFill: EnforcedRiskWorkingEntry = {
         side: r.side,
         price: validPrice(fill.price) ? fill.price : r.price,
         nativeSize: Math.abs(fill.signedNative),
         marketFilled: true,
         filled: true,
         ...bracket,
-      });
+      };
+      entries.push(ownedFill);
+      reservations.set(ownedFill, { sendId: r.sendId, ...(row === undefined ? {} : { orderId: row.id }) });
     }
     // an unsized close may take the whole position: it consumes every closing credit on its side
     if (r.closeOnly && !(Number.isFinite(r.nativeSize) && r.nativeSize > 0)) {
