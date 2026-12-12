@@ -804,6 +804,21 @@ test('the Rust-only native_algo bit in the ORDERS trigger word leaves both trigg
   assert.deepEqual(before[0], ['mark_price', 'index_price']);
 });
 
+test('stop scope is additive and unknown encodings stay unknown', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  for (const [bits, scope] of [[0, undefined], [1, 'position'], [2, 'standalone'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+    assert.equal(frame.orders().stopScope(0), scope);
+    assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+    assert.equal(frame.orders().slTriggerType(0), 'index_price');
+  }
+});
+
 test('revised table extensions cannot borrow bytes from a later section', () => {
   const readers = new Map([[SECTION.MARKETS, 'markets'], [SECTION.TICKERS, 'tickers'], [SECTION.ORDERS, 'orders'], [SECTION.POSITIONS, 'positions'], [SECTION.SETTINGS, 'settings'], [SECTION.FILLS, 'fills']]);
   for (const [kind, reader] of readers) {

@@ -26,9 +26,9 @@ pub use history::{
 
 pub mod order;
 pub use order::{
-    Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus, OrderStopTriggerType,
-    OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts, UpdateOrderOptsUpdate,
-    UpdateOrderOptsUpdateVariant0, UpdateOrderOptsUpdateVariant1,
+    Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus, OrderStopScope,
+    OrderStopTriggerType, OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts,
+    UpdateOrderOptsUpdate, UpdateOrderOptsUpdateVariant0, UpdateOrderOptsUpdateVariant1,
 };
 
 pub mod market_data;

@@ -1,3 +1,4 @@
+import type { EnforcedRiskMessageInfo } from './enforcedRiskMessages';
 import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
@@ -13,7 +14,12 @@ import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
  * Unsupported: a venue where neither move is possible without a moment with no stop.
  */
 export type AutoStopVenueSupport =
-  { readonly supported: true; readonly stop: 'whole' | 'sized' } | { readonly supported: false; readonly why: string };
+  | { readonly supported: true; readonly stop: 'whole' | 'sized' }
+  | {
+      readonly supported: false;
+      readonly why: string;
+      readonly reason?: 'unknownVenue' | 'noGaplessReplace' | 'locksPositionSize';
+    };
 
 const NO_GAPLESS_REPLACE: Readonly<Partial<Record<ExchangeName, string>>> = {
   // one closePosition stop per side, which the venue makes us cancel before placing its replacement, and a
@@ -27,14 +33,15 @@ const NO_GAPLESS_REPLACE: Readonly<Partial<Record<ExchangeName, string>>> = {
 
 export const autoStopVenueSupport = (exchangeName: string): AutoStopVenueSupport => {
   const metadata = (exchangeMetadata as Partial<Record<string, (typeof exchangeMetadata)[ExchangeName]>>)[exchangeName];
-  if (!metadata) return { supported: false, why: 'it is not a known venue' };
+  if (!metadata) return { supported: false, why: 'it is not a known venue', reason: 'unknownVenue' };
   const refused = NO_GAPLESS_REPLACE[exchangeName as ExchangeName];
-  if (refused) return { supported: false, why: refused };
+  if (refused) return { supported: false, why: refused, reason: 'noGaplessReplace' };
   if (metadata.supportsInfinityStops) return { supported: true, stop: 'whole' };
   // a second sized stop beside the first cannot be placed where resting closes hold the position's size
   if (metadata.reduceOrdersLockPositionSize) {
     return {
       supported: false,
+      reason: 'locksPositionSize',
       why: 'its stops hold the position size, so a replacement cannot rest beside the old one',
     };
   }
@@ -58,3 +65,12 @@ export const autoStopPlacesBeforeCancel = (exchangeName: string): boolean =>
 /** The message a client shows where auto stop loss cannot run. */
 export const autoStopUnavailableMessage = (venueLabel: string, support: AutoStopVenueSupport): string | undefined =>
   support.supported ? undefined : `Auto stop loss isn't available on ${venueLabel} yet: ${support.why}.`;
+
+/** Additive translation metadata; custom support records without a reason keep their English fallback. */
+export const autoStopUnavailableMessageInfo = (
+  venueLabel: string,
+  support: AutoStopVenueSupport,
+): EnforcedRiskMessageInfo | undefined =>
+  support.supported || support.reason === undefined
+    ? undefined
+    : { kind: 'autoStopUnavailable', params: { venueLabel, reason: support.reason } };

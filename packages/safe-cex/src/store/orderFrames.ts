@@ -1,12 +1,13 @@
 import type { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import type { Order } from '../generated/Order';
-import type { Market } from '../types';
 import type { StoreData } from '../generated/StoreData';
+import type { Market } from '../types';
 
 import { orderEnums } from '@tealstreet/safe-cex-wasm/wire';
 import { OrderRejectReason } from '../generated/OrderRejectReason';
 import { OrderSide } from '../generated/OrderSide';
 import { OrderStatus } from '../generated/OrderStatus';
+import { OrderStopScope } from '../generated/OrderStopScope';
 import { OrderStopTriggerType } from '../generated/OrderStopTriggerType';
 import { OrderTimeInForce } from '../generated/OrderTimeInForce';
 import { OrderType } from '../generated/OrderType';
@@ -53,7 +54,11 @@ const optional = (value: number | undefined): number | undefined => {
 };
 
 /** Decode native Order output without deriving quantities or trigger aliases. */
-export function readOrderFrame(frame: Frame, store: Pick<StoreData, 'markets'>, markets?: readonly Market[]): Order[] | undefined {
+export function readOrderFrame(
+  frame: Frame,
+  store: Pick<StoreData, 'markets'>,
+  markets?: readonly Market[],
+): Order[] | undefined {
   const table = frame.orders();
   if (!table) return undefined;
   const rows: Order[] = [];
@@ -71,8 +76,12 @@ export function readOrderFrame(frame: Frame, store: Pick<StoreData, 'markets'>, 
     const filledInPlacementUnits = optional(table.filledInPlacementUnits?.[i]);
     const remainingNotional = optional(table.remainingNotional?.[i]);
     const conditionalOrderPrice = optional(table.conditionalOrderPrice?.[i]);
+    const scope = table.stopScope?.(i);
+    const stopScope =
+      scope === 'position' ? OrderStopScope.Position : scope === 'standalone' ? OrderStopScope.Standalone : undefined;
     const rejectReason = enums.rejectReason === undefined ? undefined : rejects[enums.rejectReason];
     const extra = {
+      ...(stopScope !== undefined && { stopScope }),
       ...(remainingNative !== undefined && { remainingNative }),
       ...(filledInPlacementUnits !== undefined && { filledInPlacementUnits }),
       ...(remainingNotional !== undefined && { remainingNotional }),
@@ -113,7 +122,6 @@ export function readOrderFrame(frame: Frame, store: Pick<StoreData, 'markets'>, 
   return rows;
 }
 
-
 /** Copy native ownership facts; account/algo matching belongs to the Rust producer. */
 export function readManagedOrderFrame(
   orders: StoreData['orders'],
@@ -121,7 +129,15 @@ export function readManagedOrderFrame(
 ): StoreData['orders'] {
   return orders.map((order) => {
     const previous: NonNullable<typeof order.extra> & { isFromTwap?: boolean; twapId?: string } = order.extra ?? {};
-    const { isFromChaser, chaserId: _chaserId, chaserAttempts: _chaserAttempts, chaserMaxAttempts: _chaserMaxAttempts, isFromTwap, twapId: _twapId, ...extra } = previous;
+    const {
+      isFromChaser,
+      chaserId: _chaserId,
+      chaserAttempts: _chaserAttempts,
+      chaserMaxAttempts: _chaserMaxAttempts,
+      isFromTwap,
+      twapId: _twapId,
+      ...extra
+    } = previous;
     const managed = Object.hasOwn(ownership, order.id) ? ownership[order.id] : undefined;
     if (managed) return { ...order, extra: { ...extra, ...managed } };
     if (isFromChaser === undefined && isFromTwap === undefined) return order;
