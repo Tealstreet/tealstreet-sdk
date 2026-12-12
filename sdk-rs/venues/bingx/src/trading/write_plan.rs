@@ -12,6 +12,7 @@ pub(super) struct Journals {
 fn count(call: &Call) -> usize {
     match call {
         Call::Read { .. }
+        | Call::Reprove { .. }
         | Call::Cancel {
             link: Some(cascade::Link::Leg(..)),
             ..
@@ -117,7 +118,7 @@ fn results(
         }
         (Call::Mode { .. }, Ok(_)) => vec![applied(AppliedEffect::Settings, None, None)],
         // Reads have no rows (`count`), so `settle` never asks for them.
-        (Call::Read { .. }, Ok(_)) => Vec::new(),
+        (Call::Read { .. } | Call::Reprove { .. }, Ok(_)) => Vec::new(),
         (Call::Place, Ok(ids)) => vec![ElementResult::Placed {
             order_ids: ids.clone(),
         }],

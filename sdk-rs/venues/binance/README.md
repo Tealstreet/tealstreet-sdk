@@ -109,7 +109,8 @@ The journal adds no filter validation, reallocation, retries or dispatch decisio
 It also reaches engine-owned unproven HTTP seals through the existing read-only
 capture hook. Venue-authored Unknown failures and warnings include exactly
 `We couldn’t confirm this change. Check your open orders before trying again.`; engine-owned seals retain their
-existing canonical wording. Existing cancellation and amendment paths continue
+existing canonical wording. A setting command (leverage, margin type, position or STP mode) ends with
+`Check the setting before trying again.` instead, rewritten by the engine where the command finishes. Existing cancellation and amendment paths continue
 to use their physical lifecycle journal.
 
 | Pinned audit path | Recording-transport tests | Reference evidence |

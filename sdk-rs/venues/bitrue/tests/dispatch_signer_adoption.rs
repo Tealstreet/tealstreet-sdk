@@ -389,8 +389,9 @@ fn assert_unknown_setting_failure(h: &Harness, result: &[Action], provider_posts
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(
                     error.message,
-                    // A 5xx write is the engine's unproven seal; no body is decoded.
-                    "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+                    // A 5xx write is the engine's unproven seal; no body is decoded. A setting's
+                    // guidance names the setting (TEALSTREET-NEXT-ESS).
+                    "The exchange reply didn’t confirm this change. Check the setting before trying again."
                 );
                 Some("failure")
             }

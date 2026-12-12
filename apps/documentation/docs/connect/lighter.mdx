@@ -76,7 +76,7 @@ Lighter's main website may be unavailable in restricted jurisdictions. If you ca
 - Input an API Key Index and click the **Generate** button.
   - Keys 0 through 3 are usually used by Lighter. So you should start with index 4 and up.
   - Lighter supports making **maker-only** keys. For most users this is not recommended.
-  - Leave **ECDSA** unticked. Tealstreet signs with Lighter's standard API key type, so an ECDSA key cannot sign your orders or the builder fee approval.
+  - Either key type works: leave **ECDSA** unticked for Lighter's standard key, or tick it for an ECDSA key. On **Robinhood Chain**, leave ECDSA unticked: that deployment accepts only the standard key.
 
 <div class="text--center">
     <img src={AuthorizeWallet} alt="Authorize Wallet" style={{ width: 600 }} />

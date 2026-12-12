@@ -19,9 +19,6 @@ pub(super) const QUOTE_UNAVAILABLE: &str =
     "a fresh opposing quote is unavailable; load the order book and try again";
 const QUOTE_MAX_AGE_MS: f64 = 5_000.;
 const QUOTE_MAX_FUTURE_SKEW_MS: f64 = 1_000.;
-/// HL pushes bbo only on change, so a quiet book's quote can expire between sizing and
-/// release; one that would not stay fresh this much longer is re-read first (F3N).
-const QUOTE_HEADROOM_MS: f64 = 1_000.;
 
 pub(super) struct Quote {
     symbol: String,
@@ -39,24 +36,29 @@ pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
 }
 
-/// `headroom` ages the quote only; future skew is always judged at `now`.
-fn fresh(time: f64, now: f64, headroom: f64) -> bool {
-    time.is_finite()
-        && time - now <= QUOTE_MAX_FUTURE_SKEW_MS
-        && now + headroom - time <= QUOTE_MAX_AGE_MS
+pub(super) fn quote_refusal(symbol: &str, detail: &str, linked: bool) -> VenueError {
+    if linked && detail == POST_ONLY_CROSSES {
+        safe_cex_engine::protective_amend::refused(Some(protective::LINKED_ENTRY.into()))
+    } else {
+        not_sent(unchanged(symbol, detail))
+    }
+}
+
+fn fresh(time: f64, now: f64) -> bool {
+    time.is_finite() && time - now <= QUOTE_MAX_FUTURE_SKEW_MS && now - time <= QUOTE_MAX_AGE_MS
 }
 
 fn check_quote(
     level: Option<&crate::wire::Level>,
     time: f64,
-    (now, headroom): (f64, f64),
+    now: f64,
     order_side: OrderSide,
     price: f64,
 ) -> Result<(), &'static str> {
     let level = level
         .filter(|l| l.px.is_finite() && l.px > 0. && l.sz.is_finite() && l.sz > 0.)
         .ok_or(QUOTE_UNAVAILABLE)?;
-    if !fresh(time, now, headroom) {
+    if !fresh(time, now) {
         return Err(QUOTE_UNAVAILABLE);
     }
     let crosses = if order_side == OrderSide::Buy {
@@ -78,15 +80,6 @@ impl Hyperliquid {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
     ) -> Result<(), &'static str> {
-        self.amend_quote_check_at(cx, opts, 0.)
-    }
-
-    fn amend_quote_check_at(
-        &self,
-        cx: &Cx<'_, Pending>,
-        opts: &PlaceOrderOpts,
-        headroom: f64,
-    ) -> Result<(), &'static str> {
         let market = cx.store.market(&opts.symbol).ok_or(QUOTE_UNAVAILABLE)?;
         let price: f64 = price_wire(
             opts.price.unwrap_or(0.),
@@ -96,19 +89,18 @@ impl Hyperliquid {
         .map_err(|_| QUOTE_UNAVAILABLE)?
         .parse()
         .map_err(|_| QUOTE_UNAVAILABLE)?;
-        let at = (cx.protocol_now(), headroom);
+        let at = cx.protocol_now();
         self.modify_quote_check(&opts.symbol, opts.side, price, at)
     }
 
-    /// `at` is the venue time and the extra age a quote must still survive.
+    /// `now` is calibrated venue time; no extra quote-age margin gates a write.
     pub(crate) fn modify_quote_check(
         &self,
         symbol: &str,
         order_side: OrderSide,
         price: f64,
-        at: (f64, f64),
+        now: f64,
     ) -> Result<(), &'static str> {
-        let (now, headroom) = at;
         let side = if order_side == OrderSide::Buy { 1 } else { 0 };
         let acquired = self
             .trading
@@ -121,7 +113,7 @@ impl Hyperliquid {
             return check_quote(
                 quote.levels[side].as_ref(),
                 quote.time,
-                at,
+                now,
                 order_side,
                 price,
             );
@@ -143,8 +135,8 @@ impl Hyperliquid {
                 .flatten()
                 .filter(|(other, _)| *other >= time)
             {
-                if fresh(*newer, now, headroom) {
-                    check_quote(levels[side].first(), *newer, at, order_side, price)?;
+                if fresh(*newer, now) {
+                    check_quote(levels[side].first(), *newer, now, order_side, price)?;
                 }
             }
             (time, level)
@@ -169,7 +161,7 @@ impl Hyperliquid {
                 _ => return Err(QUOTE_UNAVAILABLE),
             }
         };
-        check_quote(level, time, at, order_side, price)
+        check_quote(level, time, now, order_side, price)
     }
 
     pub(super) fn read_missing_amend_quote(
@@ -184,9 +176,7 @@ impl Hyperliquid {
         let Some(Step::Modify { opts, .. }) = job.steps.front() else {
             return false;
         };
-        if job.amend_quote_read
-            || self.amend_quote_check_at(cx, opts, QUOTE_HEADROOM_MS) != Err(QUOTE_UNAVAILABLE)
-        {
+        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
             return false;
         }
         let symbol = opts.symbol.clone();
@@ -230,7 +220,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         if let Some(detail) = detail {
-            self.finish_trade(cx, Err(not_sent(unchanged(symbol, detail))));
+            self.finish_trade(cx, Err(quote_refusal(symbol, detail, job.linked_entry)));
         } else {
             self.release_trade_builder(cx);
         }

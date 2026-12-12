@@ -197,13 +197,18 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                     error.message.to_lowercase().contains("confirm"),
                     "{operation} {status}: {error:?}"
                 );
-                assert!(
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let guidance = if operation == "setting" {
+                    error
+                        .message
+                        .contains("Check the setting before trying again.")
+                } else {
                     error
                         .message
                         .replace("Check your open orders", "Check Open Orders")
-                        .contains("Check Open Orders"),
-                    "{operation} {status}: {error:?}"
-                );
+                        .contains("Check Open Orders")
+                };
+                assert!(guidance, "{operation} {status}: {error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(writes(&actions).is_empty(), "no resend or put-back");

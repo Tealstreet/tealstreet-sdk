@@ -489,6 +489,9 @@ pub fn answer_order_status(e: &mut Engine<Hyperliquid>, r: &HttpRequest) {
 
 pub const ENGINE_UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+pub const SETTING_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check the setting before trying again.";
 
 pub fn assert_unknown_publication(
     error: &serde_json::Value,
@@ -503,7 +506,18 @@ pub fn assert_unknown_publication(
         1,
         "Unknown telemetry must be emitted: {events:?}"
     );
-    let standard = ENGINE_UNKNOWN_TEXT;
+    let message = error["message"].as_str().unwrap_or_default();
+    let (standard, http) = if message.contains(SETTING_UNKNOWN_TEXT) {
+        (
+            SETTING_UNKNOWN_TEXT,
+            "The exchange reply didn’t confirm this change. Check the setting before trying again.",
+        )
+    } else {
+        (
+            ENGINE_UNKNOWN_TEXT,
+            safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT,
+        )
+    };
     assert_eq!(error["outcome"], "unknown");
     assert!(
         error["message"]
@@ -522,8 +536,7 @@ pub fn assert_unknown_publication(
         let message = row["error"]["message"].as_str().expect("element message");
         // Engine-sealed HTTP rows keep the engine's unproven-envelope guidance.
         assert!(
-            message.contains(standard)
-                || message.contains(safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT),
+            message.contains(standard) || message.contains(http),
             "{row}"
         );
     }
@@ -546,7 +559,8 @@ pub fn assert_unknown_publication(
     assert_eq!(emitted.len(), 1, "one Unknown telemetry event: {events:?}");
     let event = emitted[0];
     assert_unknown_projection(event);
-    assert!(event.message.contains(standard), "{event:?}");
+    // Telemetry keeps the engine wording; only the user-facing setting text changes.
+    assert!(event.message.contains(ENGINE_UNKNOWN_TEXT), "{event:?}");
     let field = |key| {
         event
             .fields

@@ -52,6 +52,7 @@ impl Hyperliquid {
                 journal: Default::default(),
                 replacement: None,
                 amend_source: None,
+                amend_target: None,
                 amend_filled: false,
                 cancel_missed: false,
                 amend_total: None,
@@ -68,6 +69,7 @@ impl Hyperliquid {
                 stop_note: None,
                 protection: None,
                 linked_entry: false,
+                entry_link: None,
                 batch: None,
             },
         );

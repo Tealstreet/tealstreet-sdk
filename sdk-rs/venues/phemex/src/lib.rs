@@ -729,7 +729,7 @@ impl Venue for PhemexPerpetuals {
                             ..Ticker::default()
                         });
                     }
-                    cx.store.update_ticker(&r.0.to_ascii_uppercase(), |t| {
+                    cx.store.update_ticker(&symbol, |t| {
                         t.last = r.4.0;
                         t.volume = r.5.0;
                         t.quote_volume = r.5.0 * r.4.0;
@@ -745,6 +745,10 @@ impl Venue for PhemexPerpetuals {
                             t.ask = a.0
                         }
                     });
+                    // Every packed row carries last, mark and index: a value that held still
+                    // was observed too, so a quiet mark stays fresh for protective edits (F6S).
+                    cx.store
+                        .observe_ticker_fields(&symbol, (1 << 2) | (1 << 3) | (1 << 4));
                 }
                 if !added.is_empty() {
                     let mut rows = cx.store.tickers().to_vec();

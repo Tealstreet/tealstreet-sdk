@@ -2893,6 +2893,13 @@ impl Job {
                 attempts: 1,
                 ..SERIAL
             },
+            // A late confirmation keeps the warning, so its bound is short.
+            Some(Call::Reprove { .. }) => SerialCall {
+                operation: Operation::Read,
+                attempts: 1,
+                timeout_ms: 5_000,
+                ..SERIAL
+            },
             Some(Call::Cancel { .. }) if self.cascade.is_some() => SERIAL,
             _ => SerialCall {
                 attempts: 1,

@@ -3,3 +3,7 @@
 Bitrue futures has no order modify and publishes no limit-price band, so amends keep
 cancel-then-place with no band check. A documented refusal of the replacement is a proven
 decline; any other answer stays Unknown, unresent (TEAL-240). See `sdk-rs/venues/bitrue/README.md` "Limit amends".
+
+The ticker channel writes `close` as both last and mark, and records both as observed when the frame
+carries it (`update_ticker_at_observed`), so an unchanged close keeps the protective-edit references
+fresh rather than aging past `FRESH_TICKER_MS` into a "price reference is stale" refusal.

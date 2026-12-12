@@ -14,6 +14,34 @@ pub const UNKNOWN_OUTCOME_TEXT: &str =
 pub const UNKNOWN_HTTP_OUTCOME_TEXT: &str =
     "The exchange reply didn’t confirm this change. Check your open orders before trying again.";
 
+/// The order-specific action that Unknown guidance ends with.
+const ORDER_GUIDANCE: &str = "Check your open orders before trying again.";
+/// The same action for a setting (leverage, margin type, position or STP mode), which is no order.
+pub const SETTING_GUIDANCE: &str = "Check the setting before trying again.";
+
+/// A setting command's terminal text, with the order action named as the setting.
+pub(super) fn setting_guidance(message: &str) -> String {
+    message.replace(ORDER_GUIDANCE, SETTING_GUIDANCE)
+}
+
+/// The same rewrite for a setting command's error and every write-plan element error inside it.
+pub(super) fn apply_setting_guidance(error: &mut crate::error::VenueError) {
+    error.message = setting_guidance(&error.message);
+    if let Some(elements) = error.elements.as_deref_mut() {
+        for element in &mut elements.0 {
+            match &mut element.result {
+                crate::write_plan::ElementResult::Unknown { error } => {
+                    apply_setting_guidance(error)
+                }
+                crate::write_plan::ElementResult::NotSent { error: Some(error) } => {
+                    apply_setting_guidance(error)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Immutable facts after the engine sealed a released mutation Unknown.
 /// No request, completion, classification, Store or retry authority is provided.
 #[derive(Debug)]

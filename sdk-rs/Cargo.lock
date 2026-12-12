@@ -4213,6 +4213,8 @@ version = "0.1.0"
 name = "safe-cex-remote-signer"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
+ "alloy-primitives",
  "base64 0.22.1",
  "bs58",
  "getrandom 0.2.17",

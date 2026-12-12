@@ -2144,6 +2144,9 @@ struct IoCore {
     entropy: Option<crate::entropy::Entropy>,
     #[cfg(feature = "order-locks")]
     order_locks: crate::order_locks::OrderLocks,
+    /// Setting commands in flight: a venue may issue its request after the dispatch window,
+    /// so the request registry alone cannot say a command was a setting.
+    setting_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
@@ -2445,6 +2448,7 @@ impl Default for IoCore {
             entropy: None,
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
+            setting_commands: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -4166,7 +4170,11 @@ impl crate::engine::CoreCx<'_> {
     }
 
     pub fn command_error(&mut self, command: CommandId, message: impl Into<String>) {
-        let message = message.into();
+        let mut message = message.into();
+        // A setting's interim warning names the setting, like its terminal (TEALSTREET-NEXT-ESS).
+        if self.io.core.setting_commands.contains(&command) {
+            message = unknown_outcome::setting_guidance(&message);
+        }
         if command == 0 {
             self.notice(Level::Error, log_code::COMMAND_FAILED, message);
         } else {
@@ -4270,6 +4278,15 @@ impl crate::engine::CoreCx<'_> {
             error.message = command_failure_message(&summary, &error.message);
             for report in &mut reports {
                 *report = command_failure_message(&summary, report);
+            }
+        }
+        // A setting is no order: its Unknown guidance names the setting (TEALSTREET-NEXT-ESS).
+        if self.io.core.setting_commands.remove(&command) {
+            if let Err(error) = &mut result {
+                unknown_outcome::apply_setting_guidance(error);
+            }
+            for report in &mut reports {
+                *report = unknown_outcome::setting_guidance(report);
             }
         }
         for message in reports {
@@ -4617,7 +4634,8 @@ mod public_feed_watch_tests {
 #[path = "unknown_outcome.rs"]
 mod unknown_outcome;
 pub use unknown_outcome::{
-    EngineUnknownOutcome, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT, UnknownOutcomeTelemetry,
+    EngineUnknownOutcome, SETTING_GUIDANCE, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT,
+    UnknownOutcomeTelemetry,
 };
 
 pub trait Venue {
@@ -7144,6 +7162,8 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
+                // A venue action is never a setting; a reused id drops an earlier label.
+                cx.io.core.setting_commands.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
@@ -7449,6 +7469,16 @@ impl<V: Venue> Engine<V> {
                 cx.io.core.request_contexts.dispatch = command
                     .completion_id()
                     .map(|id| (id, command.write_intent()));
+                // A reused id never inherits an earlier setting's label.
+                match cx.io.core.request_contexts.dispatch {
+                    Some((id, crate::classify::Intent::Setting)) => {
+                        cx.io.core.setting_commands.insert(id);
+                    }
+                    Some((id, _)) => {
+                        cx.io.core.setting_commands.remove(&id);
+                    }
+                    None => {}
+                }
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::command(&command);
                 self.venue.on_command(&mut cx, command);

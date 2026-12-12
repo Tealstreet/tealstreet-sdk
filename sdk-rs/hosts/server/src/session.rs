@@ -1897,7 +1897,16 @@ impl Session {
             Err(error) => {
                 Log::warn(&format!("init {} refused: {error}", init.account_name));
                 self.drop_early(&init.account_name);
-                out.send(envelope::error(Some(&init.account_name), &error));
+                out.send(if error == crate::admission_fairness::BUSY {
+                    envelope::init_unverified(
+                        &init.account_name,
+                        true,
+                        envelope::InitRefusalReasonClass::Unknown,
+                        ProbeRefusal::CAPACITY.into(),
+                    )
+                } else {
+                    envelope::error(Some(&init.account_name), &error)
+                });
             }
         }
         Ok(())

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 19709952,
+  "combined": 19737600,
   "families": {
     "apexomni": 2359296,
     "asterdex": 2563072,
@@ -17,11 +17,11 @@
     "cryptocom": 2061312,
     "derive": 2170880,
     "grvt": 2381824,
-    "hyperliquid": 2615296,
+    "hyperliquid": 2627584,
     "kraken": 2537472,
     "kucoin": 2131968,
     "kucoinspot": 2848768,
-    "lighter": 2545664,
+    "lighter": 2590720,
     "mexc": 2213888,
     "okx": 2380800,
     "orderly": 2014208,

@@ -1052,7 +1052,14 @@ impl Venue for Bitrue {
                     .get(*index as usize)
                     .and_then(|t| cx.store.market(&t.symbol))
                     .map_or(1.0, |m| m.precision.amount);
-                cx.store.update_ticker_at(*index, |t| {
+                // `close` is both last and mark: when the frame carries it, an unchanged value
+                // was still observed, so a quiet mark stays fresh for protective edits.
+                let observed = if data.close.is_some() {
+                    (1 << 2) | (1 << 3)
+                } else {
+                    0
+                };
+                cx.store.update_ticker_at_observed(*index, observed, |t| {
                     t.last = data.close.unwrap_or_default().0;
                     t.mark = data.close.unwrap_or_default().0;
                     t.percentage = data.rose.0 * 100.0;

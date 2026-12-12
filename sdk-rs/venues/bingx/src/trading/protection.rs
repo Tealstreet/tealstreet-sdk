@@ -327,12 +327,14 @@ impl Trading {
                 ));
             }
         }
-        if job
-            .filter(|job| !job.cancelled)
-            .and_then(|job| job.amend_source.as_ref())
-            .is_some_and(|id| {
-                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
-            })
+        // A replaced order's confirmation read writes nothing (TEAL-510).
+        if !request.confirms_protection()
+            && job
+                .filter(|job| !job.cancelled)
+                .and_then(|job| job.amend_source.as_ref())
+                .is_some_and(|id| {
+                    self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+                })
         {
             return Err(not_sent(
                 "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",

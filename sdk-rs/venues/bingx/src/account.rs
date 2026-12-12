@@ -2281,6 +2281,18 @@ fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta 
     )
 }
 
+/// Whether one REST order row is `id` and, under the open-orders rule, proves it
+/// carried no TP/SL, parent or group.
+pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
+    open_order::protection_evidence(item)
+        .is_some_and(|evidence| !evidence.linked && evidence.id == id)
+        && open_order::parse(item, cx).is_ok_and(|parsed| {
+            parsed.order.id == id
+                && parsed.fields.is_empty()
+                && parsed.metadata.is_some_and(|meta| meta.3 == Some(false))
+        })
+}
+
 fn native_protection(native: &NativeOrder<'_>) -> bool {
     native
         .parent_order_id

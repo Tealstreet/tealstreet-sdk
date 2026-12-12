@@ -5709,6 +5709,10 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
                     });
                 } else {
                     page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+                    // The bare omission is re-read once (TEAL-510); a TP/SL on the
+                    // original keeps the warning.
+                    let read = page.take("/trade/order?");
+                    page.reply(read.id, 200, &query_row(r#""takeProfit":{"type":"TAKE_PROFIT_MARKET","quantity":0.2,"stopPrice":61000,"price":0,"workingType":"MARK_PRICE"}"#));
                 }
                 let error = &page.failures.iter().find(|(id, _)| *id == 89)
                     .unwrap_or_else(|| panic!("warning lost: prior_unknown={prior_unknown} sparse={sparse} lost_reply={lost_reply}: {:?}", page.done)).1;
@@ -5732,6 +5736,116 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
                 }
             }
         }
+    }
+}
+
+/// A BingX Query Order reply for the replaced order, with `extra` fields.
+fn query_row(extra: &str) -> String {
+    format!(
+        r#"{{"code":0,"data":{{"order":{{"orderId":8389765519993909000,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"CANCELLED","origQty":"0.2","executedQty":"0","price":"59000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client"{}{extra}}}}}}}"#,
+        if extra.is_empty() { "" } else { "," }
+    )
+}
+
+/// TEAL-510: a page-engine replace whose source row the stream only omitted is
+/// settled by one read of the original order. Only a clean row clears the warning.
+#[test]
+fn frame_fed_omitted_source_reread_settles_replacement_warning() {
+    enum Read {
+        Clean(&'static str),
+        Linked(&'static str),
+        Other(u16, &'static str),
+        Lost,
+        Late,
+    }
+    let zero = r#""takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
+    for read in [
+        Read::Clean(""),
+        Read::Clean(zero),
+        Read::Linked(
+            r#""stopLoss":{"type":"STOP_MARKET","quantity":0.2,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#,
+        ),
+        Read::Linked(r#""parentOrderId":"8389765519993909001""#),
+        Read::Other(200, r#"{"code":80016,"msg":"order not exist"}"#),
+        Read::Other(
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":1,"symbol":"BTC-USDT"}}}"#,
+        ),
+        Read::Other(500, "{}"),
+        Read::Lost,
+        Read::Late,
+    ] {
+        let mut source = Harness::ready();
+        let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+        page.respond("/quote/contracts", 200, MARKETS);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.requests.clear();
+        page.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut page);
+        let replacement = page.take("/trade/cancelReplace");
+        source.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"replacement"}}"#);
+        assert!(
+            page.failures.is_empty() && page.done.is_empty(),
+            "settled before its read"
+        );
+        let request = page.take("/trade/order?");
+        assert!(
+            request.url.contains("orderId=8389765519993909000")
+                && request.url.contains("signature="),
+            "{}",
+            request.url
+        );
+        match read {
+            Read::Clean(extra) | Read::Linked(extra) => {
+                page.reply(request.id, 200, &query_row(extra))
+            }
+            Read::Other(status, body) => page.reply(request.id, status, body),
+            Read::Lost => page.event(Event::HttpFailed {
+                request: request.id,
+                error: "reply lost",
+            }),
+            Read::Late => {
+                let due = page.now + 5_000.0;
+                page.fire_at(due);
+            }
+        }
+        if let Read::Clean(_) = read {
+            assert!(page.failures.is_empty(), "{:?}", page.failures);
+            assert!(
+                page.done
+                    .iter()
+                    .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["replacement"]"#)),
+                "{:?}",
+                page.done
+            );
+        } else {
+            let error = &page
+                .failures
+                .iter()
+                .find(|(id, _)| *id == 89)
+                .unwrap_or_else(|| panic!("warning lost: {:?}", page.done))
+                .1;
+            assert!(
+                error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+                "{error:?}"
+            );
+        }
+        assert!(
+            page.requests.is_empty(),
+            "{:?}",
+            page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
     }
 }
 

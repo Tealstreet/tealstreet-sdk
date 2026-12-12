@@ -32,7 +32,29 @@ export interface EnforcedRiskModeSettings {
   readonly bufferBps: number;
   /** Keyed by account name, like the per-account max-drawdown map. */
   readonly accountOverrides: Readonly<Record<string, EnforcedRiskAccountOverride>>;
+  /**
+   * Tealstreet places and moves each side's stop loss at the max-loss price (TEAL-517). Absent means off: stored
+   * settings from before it read unchanged.
+   */
+  readonly autoStopLoss?: true;
 }
+
+/**
+ * Auto stop loss's max loss for one side, frozen when the side opened (TEAL-517): `value` in the risk currency, and the
+ * setting it was resolved from. It is used until the side goes flat or that setting changes.
+ */
+export interface EnforcedRiskFrozenMaxLoss {
+  readonly value: number;
+  readonly from: EnforcedRiskMaxLoss;
+}
+
+/** Account name -> symbol -> the frozen max loss per side. Stored as `trade.enforcedRiskAutoStopFrozen`. */
+export type EnforcedRiskAutoStopFrozen = Readonly<
+  Record<
+    string,
+    Readonly<Record<string, { readonly long?: EnforcedRiskFrozenMaxLoss; readonly short?: EnforcedRiskFrozenMaxLoss }>>
+  >
+>;
 
 /** Account name -> symbol -> the planned stop price per side while flat. */
 export type EnforcedRiskPlannedStops = Readonly<
@@ -163,6 +185,7 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
     maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind),
     bufferBps,
     accountOverrides,
+    ...(raw.autoStopLoss === true ? { autoStopLoss: true as const } : {}),
   };
 };
 
@@ -190,4 +213,23 @@ export const plannedStopFor = (
 ): number | undefined => {
   const price = plannedStops?.[account]?.[symbol]?.[side];
   return isPositiveFinite(price) ? price : undefined;
+};
+
+/**
+ * The side's frozen max loss while it still applies: positive, and resolved from the max loss now in force. Undefined
+ * once the setting changed, so the host freezes the new one (TEAL-517).
+ */
+export const frozenMaxLossFor = (
+  frozen: EnforcedRiskAutoStopFrozen | undefined,
+  account: string,
+  symbol: string,
+  side: 'long' | 'short',
+  current: EnforcedRiskMaxLoss,
+): number | undefined => {
+  const record = isRecord(frozen) && Object.hasOwn(frozen, account) ? frozen[account] : undefined;
+  const bySymbol = isRecord(record) && Object.hasOwn(record, symbol) ? record[symbol] : undefined;
+  const entry = isRecord(bySymbol) ? bySymbol[side] : undefined;
+  if (!isRecord(entry) || !isPositiveFinite(entry.value)) return undefined;
+  const from = parseEnforcedRiskMaxLoss(entry.from);
+  return from && from.kind === current.kind && from.value === current.value ? entry.value : undefined;
 };

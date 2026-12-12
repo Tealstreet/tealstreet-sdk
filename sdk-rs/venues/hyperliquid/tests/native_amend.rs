@@ -303,6 +303,49 @@ fn a_modify_lost_to_an_undocumented_placement_refusal_stays_unknown() {
     );
 }
 
+/// TEALSTREET-NEXT-DZG: a cancel the stream reported while the sizing read was in flight
+/// ends the order HL's slightly older read still called open. Nothing is sent, and the
+/// refusal reads as the order having ended, like an unknown oid, so it reports as a warning.
+#[test]
+fn an_order_cancelled_while_its_amend_was_sizing_is_refused_as_ended() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let sizing = fire_timers(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing read");
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":limit("B","90","1","1","Gtc"),"status":"canceled"}]});
+    message(&mut e, socket, 2002.0, &cancelled.to_string());
+    prepared_now(&mut e);
+    assert!(e.store().order("9").is_none());
+    let row = limit("B", "90", "1", "1", "Gtc");
+    reply(
+        &mut e,
+        &sizing,
+        200,
+        &json!({"status":"order","order":{"order":row,"status":"open"}}).to_string(),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: the order is no longer open (it may have filled or been cancelled)",
+        "{error:?}"
+    );
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert!(!unknown_event(&actions), "{actions:?}");
+}
+
 #[test]
 fn a_modify_refused_in_validation_leaves_the_order_unchanged() {
     for refusal in [
@@ -1662,6 +1705,21 @@ fn late_linkage_warning_survives_a_definite_replacement_refusal() {
     );
     let output = prepared_now(&mut e);
     let error = failed(&output).expect("late linkage must remain visible after native refusal");
+    // Cancel applied, placement declined: the known partial keeps its protection warning.
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("cancelled and its replacement was declined"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .venue_message
+            .as_deref()
+            .is_some_and(|text| text.contains("minimum value of $10")),
+        "{error:?}"
+    );
     assert!(
         error.message.contains("Attached protection")
             && error.message.contains("Check open orders"),
@@ -1942,6 +2000,16 @@ fn hip3_alo_amend_refuses_crossing_wire_price_and_missing_or_stale_quotes() {
         );
         let error = failed(&actions).expect("preflight refusal");
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        // Dispatch and post-read refusals alike name a builder-DEX perp limit.
+        assert_eq!(
+            error.amend_target,
+            Some(safe_cex_engine::error::AmendTarget::new(
+                safe_cex_engine::model::OrderType::Limit,
+                false,
+                safe_cex_engine::error::MarketClass::BuilderPerp,
+            )),
+            "{side}/{price}/{quote_at:?}"
+        );
         assert!(
             error
                 .message
@@ -2425,13 +2493,13 @@ fn children_first_seen_by_the_sizing_read_admit_only_a_kept_children_modify() {
 }
 
 #[test]
-fn a_streamed_quote_too_old_to_last_until_release_is_reread_before_the_write() {
+fn a_stale_streamed_quote_is_reread_before_the_write() {
     let (mut e, socket) = ready("disabled");
     let frame = json!({"channel":"orderUpdates","data":[{"order":limit("B", "90", "1", "1", "Gtc"),"status":"open"}]});
     message(&mut e, socket, 1900.0, &frame.to_string());
     prepared_now(&mut e);
-    // HL pushes bbo only on change: a quiet book is still 4.8 s old at sizing.
-    quote(&mut e, socket, "BTC", 2001. - 4_800., 99., 101.);
+    // HL pushes bbo only on change: this quiet book is already stale at sizing.
+    quote(&mut e, socket, "BTC", 2001. - 5_300., 99., 101.);
     amend(&mut e, 85.0, None);
     let issued = fire_timers(&mut e);
     let read = order_status_read(&issued).expect("sizing read");
@@ -2445,7 +2513,7 @@ fn a_streamed_quote_too_old_to_last_until_release_is_reread_before_the_write() {
             Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
             _ => None,
         })
-        .expect("a quote that would expire before release is read again (F3N)");
+        .expect("a stale quote is read again");
     let at = safe_cex_engine::test_support::dispatch_now(&e);
     reply(
         &mut e,
@@ -2461,12 +2529,12 @@ fn a_streamed_quote_too_old_to_last_until_release_is_reread_before_the_write() {
 }
 
 #[test]
-fn a_failed_headroom_read_still_uses_a_streamed_quote_that_is_fresh() {
+fn a_failed_missing_quote_read_still_uses_a_new_streamed_quote() {
     let (mut e, socket) = ready("disabled");
     let frame = json!({"channel":"orderUpdates","data":[{"order":limit("B", "90", "1", "1", "Gtc"),"status":"open"}]});
     message(&mut e, socket, 1900.0, &frame.to_string());
     prepared_now(&mut e);
-    quote(&mut e, socket, "BTC", 2001. - 4_300., 99., 101.);
+    quote(&mut e, socket, "BTC", 2001. - 5_300., 99., 101.);
     amend(&mut e, 85.0, None);
     let issued = fire_timers(&mut e);
     let read = order_status_read(&issued).expect("sizing read");
@@ -2478,11 +2546,137 @@ fn a_failed_headroom_read_still_uses_a_streamed_quote_that_is_fresh() {
             Action::Http(r) if kind(r) == "l2Book" => Some(r.clone()),
             _ => None,
         })
-        .expect("headroom read");
+        .expect("missing quote read");
+    quote(&mut e, socket, "BTC", 2001., 99., 101.);
     reply(&mut e, &depth, 429, "rate limited");
     let output = fire_timers(&mut e);
     assert!(failed(&output).is_none(), "{output:?}");
     assert_eq!(exchange_writes(&output), 1, "{output:?}");
+}
+
+#[test]
+fn a_linked_entry_crossing_the_bbo_but_not_the_mid_is_a_typed_warning() {
+    for (tif, side, price, bid, ask) in [
+        ("Gtc", "B", 85., 79., 80.),
+        ("Alo", "B", 85., 79., 80.),
+        ("Gtc", "A", 115., 120., 121.),
+        ("Alo", "A", 115., 120., 121.),
+    ] {
+        let (mut e, socket) = linked_entry();
+        // Mid stays 100: path selection admits these prices, but the BBO crosses.
+        let mut row = linked_entry_row("1");
+        row["tif"] = json!(tif);
+        row["side"] = json!(side);
+        resting(&mut e, socket, row);
+        quote(&mut e, socket, "BTC", 2000., bid, ask);
+        amend_linked(&mut e, "9", price, None);
+        let actions = fire_timers(&mut e);
+        assert_linked_warning(&failed(&actions).expect("linked BBO crossing refused"));
+        assert_eq!(exchange_writes(&actions), 0);
+        assert!(!unknown_event(&actions));
+        assert_eq!(e.store().order("9").unwrap().price, 90.);
+    }
+}
+
+#[test]
+fn a_linked_entry_crossing_the_bbo_during_sizing_is_a_typed_warning() {
+    let (mut e, socket) = linked_entry();
+    amend_linked(&mut e, "9", 85., None);
+    let issued = prepared_now(&mut e);
+    quote(&mut e, socket, "BTC", 2001., 79., 80.);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let actions = fire_timers(&mut e);
+    assert_linked_warning(&failed(&actions).expect("linked BBO crossing refused"));
+    assert_eq!(exchange_writes(&actions), 0);
+    assert!(!unknown_event(&actions));
+    assert_eq!(e.store().order("9").unwrap().price, 90.);
+}
+
+#[test]
+fn a_linked_entry_crossing_the_bbo_after_signing_is_a_typed_warning() {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    let (mut e, socket) = linked_entry();
+    amend_linked(&mut e, "9", 85., None);
+    let issued = prepared_now(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let (preparation, request) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.ends_with("/exchange") => Some((preparation, request)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("prepared modify");
+    e.http_prepared(
+        2001.,
+        preparation,
+        Prepared {
+            id: request.id.0,
+            expires_at: None,
+        },
+    );
+    let permit = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind { permit, .. } => Some(permit),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("bound modify");
+    quote(&mut e, socket, "BTC", 2001., 79., 80.);
+    assert!(e.claim_http(2200., permit).is_err());
+    let actions = prepared_now(&mut e);
+    assert_eq!(exchange_writes(&actions), 0);
+    let error = failed(&actions).expect("visible veto");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        !unknown_event(&actions),
+        "a refused claim must not report uncertainty"
+    );
+    assert!(
+        rows(&error)
+            .iter()
+            .all(|row| matches!(row, ElementResult::NotSent { .. })),
+        "{error:?}"
+    );
+    assert_linked_warning(&error);
+    assert!(e.store().order("9").is_some());
+}
+
+#[test]
+fn a_fresh_quote_needing_headroom_never_waits_for_an_optional_read() {
+    for age in [4_300., 4_800.] {
+        let (mut e, socket) = ready("disabled");
+        let frame = json!({"channel":"orderUpdates","data":[{
+            "order":limit("B", "90", "1", "1", "Gtc"),"status":"open"
+        }]});
+        message(&mut e, socket, 1900., &frame.to_string());
+        prepared_now(&mut e);
+        quote(&mut e, socket, "BTC", 2001. - age, 99., 101.);
+        amend(&mut e, 85., None);
+        let issued = prepared_now(&mut e);
+        answer_order_status(&mut e, &order_status_read(&issued).expect("sizing"));
+        let actions = prepared_now(&mut e);
+        assert!(failed(&actions).is_none(), "{actions:?}");
+        assert_eq!(
+            exchange_writes(&actions),
+            1,
+            "fresh quote must send: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if kind(r) == "l2Book"))
+        );
+    }
 }
 
 #[test]
@@ -2568,4 +2762,35 @@ fn a_fill_seen_after_admission_withdraws_the_linked_entry_modify_at_final_claim(
     let actions = prepared_now(&mut e);
     assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
     assert_linked_warning(&failed(&actions).unwrap_or_else(|| panic!("{actions:?}")));
+}
+
+#[test]
+fn a_released_amend_failure_keeps_the_closed_shape_of_its_order() {
+    use safe_cex_engine::error::{AmendTarget, MarketClass};
+    let expected = Some(AmendTarget::new(
+        safe_cex_engine::model::OrderType::Limit,
+        false,
+        MarketClass::Perp,
+    ));
+    // A definite venue refusal of the released modify, then a lost reply.
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"error":"Order has invalid price."}])),
+    );
+    let error = failed(&prepared_now(&mut e)).expect("refused");
+    assert_eq!(error.amend_target, expected, "{error:?}");
+    let (mut e, request) = boot_and_modify();
+    e.handle(
+        2400.0,
+        Event::HttpFailed {
+            request: request.id,
+            error: "modify reply lost after dispatch",
+        },
+    );
+    let error = failed(&prepared_now(&mut e)).expect("unknown");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.amend_target, expected, "{error:?}");
 }

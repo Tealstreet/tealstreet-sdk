@@ -127,9 +127,13 @@ attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
 Frame-fed writers cannot infer an absent entry parent from a child's own empty
-`children` list or `isPositionTpsl: false`. They refuse such protective edits
-before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
-consistent position-level `positionTpsl` grouping remains amendable.
+`children` list or `isPositionTpsl: false`, and frames carry no linkage. So a sized
+TP/SL's amend first reads `frontendOpenOrders` (its market's dex) under the amend's
+bound: an entry listing it among `children` refuses as an attached leg, none lets the
+edit proceed, and a failed or unreadable read refuses NotSent before any write
+(TEALSTREET-NEXT-F5Z). The read is per amend, never cached. Without that proof the
+edit still refuses with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping needs no read.
 After a confirmed cancel or supported terminal miss, late linkage cannot veto
 its captured replacement. If a sent cancel's reply is lost, the SDK stops without
 sending a replacement, reports Unknown, and asks the user to check open orders.
@@ -164,7 +168,9 @@ behind a prior write cannot consume that read budget. Sizing retries, mark reads
 and the final first-write claim share the captured bound; none restarts it.
 A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
 caller deadline runs out. Once a write is released, its outcome is retained and
-an uncertain send is never retried.
+an uncertain send is never retried. Amend failures retain the captured order type,
+reduce-only flag and market class in `amendTarget`, including local enqueue
+refusals and caller deadlines that expire while another trade holds the queue.
 
 Native amends obtain their own quote evidence when no UI book is subscribed,
 or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision
@@ -267,14 +273,16 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes trigger the bounded on-demand read above. HL pushes bbo only
-when it changes, so at sizing a quote that would not stay fresh for one more second
-counts as stale too: otherwise a quiet book's quote passes sizing and expires before
-the final release claim (F3N). The headroom only ages the quote; future skew is still
-judged at the current venue time. If the read cannot
-provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
+missing or stale quotes trigger the bounded on-demand read above. A quote still
+fresh at sizing proceeds without an extra headroom refresh: waiting for an optional
+read could consume the amend deadline and refuse an otherwise valid modify (TEAL-498).
+Preparation and the final release claim still check current quote age and future skew.
+If a required read cannot provide evidence, the amend refuses `notSent` with
+fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
-the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+the best ask for a buy or best bid for a sell; equality crosses. A linked entry
+that crosses this quote receives the typed `PROTECTIVE_AMEND_REFUSED` warning,
+including when mid/mark alone would have admitted the modify. No mark fallback
 can authorize a modify. Callers need timestamped venue book evidence; an untimed
 shared book alone remains `notSent`. Standalone spot uses its finest retained depth
 tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale

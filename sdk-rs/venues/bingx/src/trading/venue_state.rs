@@ -219,12 +219,17 @@ impl Trading {
         );
         for run in self.jobs.values_mut() {
             if let Some(source) = run.job.amend_source.as_ref() {
+                let unknown = self.unconfirmed_protection.contains(source);
                 // Omission after source retirement is not REST proof of absent protection.
-                if self.unconfirmed_protection.contains(source)
+                if unknown
                     || !rows
                         .iter()
                         .any(|row| row.0 == *source && row.3 == Some(false))
                 {
+                    // Only a bare omission may be settled by re-reading the source.
+                    run.job.attachment_evidence |= unknown
+                        || self.native_protection.contains(source)
+                        || rows.iter().any(|row| row.0 == *source);
                     self.unconfirmed_protection.insert(source.clone());
                     run.job.attachment_unconfirmed = true;
                 }
