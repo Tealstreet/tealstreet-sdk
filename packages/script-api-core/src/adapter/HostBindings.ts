@@ -104,12 +104,14 @@ export interface HostWriteEvent {
 /**
  * The host's enforced-risk admission of one `placeOrder` / `placeOrders` call (TEAL-462). `orders` is what to
  * send, one per order asked for and in the same order: an opening order too big for the max loss is sized
- * down, never silently (`sizing` says what and why). The body reserves in the same synchronous step as the
- * send, and settles with the send's outcome.
+ * down, never silently (`sizing` says what and why). The body reserves synchronously, awaits an optional
+ * durable-record acknowledgement, and settles with the send's outcome.
  */
 export interface HostOpeningAdmission {
   readonly orders: readonly PlaceOrderOpts[];
   readonly sizing?: readonly OpeningOrderSizing[];
+  /** After reserving, await durable bracket folds; reject to withhold this call before any venue write. */
+  readonly beforeSend?: () => Promise<void>;
   readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
 }
 

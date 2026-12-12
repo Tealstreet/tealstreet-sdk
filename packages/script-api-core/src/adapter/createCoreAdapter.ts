@@ -159,10 +159,24 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   const settled = async <T extends readonly string[] | undefined>(
     send: () => Promise<T>,
     settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
+    beforeSend?: () => Promise<void>,
+    assertReady?: () => void,
   ): Promise<T> => {
+    const intent = capturePlacementIntent();
+    if (beforeSend) {
+      try {
+        await beforeSend();
+        assertReady?.();
+      } catch (error) {
+        settle?.({
+          error: Object.assign(new Error('Opening acknowledgement failed before send'), { outcome: 'notSent' }),
+        });
+        throw error;
+      }
+    }
     let ids: T;
     try {
-      ids = await send();
+      ids = await runWithPlacementIntent(intent?.id, send);
     } catch (error) {
       settle?.({ error });
       throw error;
@@ -343,10 +357,17 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       try {
         const order = toSafeCexPlaceOrder(opts, account);
         const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account));
-        // enforced risk (TEAL-462): no await between the admission, its reservation and the send
+        // TEAL-465: reserve before waiting for the host's durable bracket acknowledgement.
         const admitted = admitOpening(account, [clamped]);
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
+        const ids = await settled(
+          () => placeOrder(admitted?.orders[0] ?? clamped),
+          settle,
+          admitted?.beforeSend,
+          () => {
+            if (requireExchange(account) !== exchange) throw new Error('Account changed before send');
+          },
+        );
         const orderIds = Object.freeze((ids ?? []).slice());
         observe('placeOrder', account, sizedSummary(summary, admitted), true, { orderIds });
         const sizing = admitted?.sizing?.[0];
@@ -372,7 +393,14 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         const admitted = admitOpening(account, payload);
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
+        const ids = await settled(
+          () => placeOrders(admitted ? [...admitted.orders] : payload),
+          settle,
+          admitted?.beforeSend,
+          () => {
+            if (requireExchange(account) !== exchange) throw new Error('Account changed before send');
+          },
+        );
         const orderIds = Object.freeze((ids ?? []).slice());
         observe('placeOrders', account, sizedSummary(summary, admitted), true, { orderIds });
         return { orderIds, ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}) };
