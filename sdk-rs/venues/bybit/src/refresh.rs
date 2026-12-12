@@ -29,6 +29,7 @@ pub(crate) struct State {
     /// When an option listing was last requested, committed or not.
     options_tried_at: Option<f64>,
     option_timer: Option<TimerId>,
+    walk_timer: Option<TimerId>,
 }
 /// What a walk lists: every enabled category (`refreshMarkets`), or only options,
 /// on the schedule and when a chain view opens on a stale listing.
@@ -238,6 +239,14 @@ impl BybitLinear {
 
     /// Whether `timer` was the option refresh's; it then starts the refresh.
     pub(crate) fn on_option_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.market_refresh.walk_timer == Some(timer) {
+            self.market_refresh.walk_timer = None;
+            self.fail_refresh(
+                cx,
+                VenueError::new("Bybit option listing deadline elapsed").kind(ErrorKind::Network),
+            );
+            return true;
+        }
         if self.market_refresh.option_timer != Some(timer) {
             return false;
         }
@@ -282,6 +291,10 @@ impl BybitLinear {
             background,
             lists,
         });
+        if reach == Reach::Options {
+            // Unreleased HTTP legs can retire silently; recover after their engine deadline.
+            self.market_refresh.walk_timer = Some(cx.set_timer(f64::from(DEADLINE_MS) + 1.));
+        }
         let selected = self.category;
         for category in categories {
             self.select_category(category);
@@ -541,6 +554,9 @@ impl BybitLinear {
     }
 
     fn end_walk(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
+        if let Some(timer) = self.market_refresh.walk_timer.take() {
+            cx.clear_timer(timer);
+        }
         if let Some(walk) = self.market_refresh.active.take() {
             // An already-ended execution has no owner left to fail.
             let _ = cx.abort_execution(&walk.execution, error);
@@ -698,6 +714,9 @@ impl BybitLinear {
             self.subscribe(cx, "subscribe", &topics);
         }
         self.select_category(selected);
+        if let Some(timer) = self.market_refresh.walk_timer.take() {
+            cx.clear_timer(timer);
+        }
         let _ = cx.complete_execution(&walk.execution, |_| Ok("null".into()));
         if let Some(background) = walk.background {
             let _ = cx.finish_http_context(&background);

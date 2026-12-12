@@ -534,3 +534,129 @@ fn a_chain_view_waits_a_minute_after_a_failed_listing_before_trying_again() {
         "a minute after the attempt, it tries again"
     );
 }
+
+#[test]
+fn an_unreleased_option_listing_expires_and_retries_without_a_restart() {
+    use safe_cex_engine::Action;
+    use safe_cex_engine::request_context::HttpAction;
+
+    let mut h = ready(false);
+    h.advance(60_000.);
+    h.engine
+        .handle_command(
+            h.now,
+            Command::FetchOptionChain {
+                command: 1,
+                query: serde_json::from_str(r#"{"underlying":"BTC"}"#).unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+    h.engine.prepare_dispatch(h.now);
+    let mut held = None;
+    for action in h.engine.drain_actions() {
+        match action {
+            Action::ManagedHttp(action) => {
+                if let HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } = *action
+                {
+                    assert!(request.url.contains("category=option"));
+                    held = Some(preparation);
+                }
+            }
+            Action::SetTimer { timer, at_ms } => h.timers.push((timer, at_ms)),
+            Action::ClearTimer { timer } => h.timers.retain(|(id, _)| *id != timer),
+            _ => {}
+        }
+    }
+    let held = held.expect("option HTTP preparation deliberately left pending");
+    let before = symbols(&h);
+    h.advance(30_001.);
+    assert!(!h.engine.http_preparation_pending(held));
+    assert_eq!(
+        symbols(&h),
+        before,
+        "a timed out walk cannot edit the catalogue"
+    );
+    assert_eq!(option_listings(&h), 0);
+    h.advance(60_000.);
+    assert_eq!(
+        option_listings(&h),
+        1,
+        "the retired walk no longer blocks discovery"
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
+    );
+    assert!(active(&h, NEW));
+    h.advance(60_000.);
+    assert_eq!(
+        option_listings(&h),
+        0,
+        "successful retry clears its deadline timer"
+    );
+}
+
+#[test]
+fn an_expired_option_book_does_not_resubscribe_after_refresh() {
+    let mut h = ready(false);
+    h.command(Command::SubscribeOrderBook {
+        symbol: SOON.into(),
+    });
+    h.flush_subscriptions();
+    assert!(h.sent_on("public/option").iter().any(|frame| {
+        frame.contains("subscribe") && frame.contains(&format!("orderbook.25.{SOON}"))
+    }));
+    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    h.sent.clear();
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &listing(&[(LATER, "1798185600000")]),
+    );
+    h.flush_subscriptions();
+    assert!(!active(&h, SOON));
+    assert!(
+        h.sent_on("public/option").iter().any(|frame| {
+            frame.starts_with(r#"{"op":"unsubscribe""#)
+                && frame.contains(&format!("orderbook.25.{SOON}"))
+        }),
+        "the committed expiry unsubscribes an already open book"
+    );
+    assert!(!h.sent_on("public/option").iter().any(|frame| {
+        frame.starts_with(r#"{"op":"subscribe""#) && frame.contains(&format!("orderbook.25.{SOON}"))
+    }));
+}
+
+#[test]
+fn a_chain_quote_response_omits_inactive_retained_options() {
+    let mut h = ready(false);
+    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    assert!(!active(&h, SOON));
+    h.command(Command::FetchOptionChain {
+        command: 1,
+        query: serde_json::from_str(r#"{"underlying":"BTC"}"#).unwrap(),
+    });
+    respond(
+        &mut h,
+        "tickers",
+        "option",
+        None,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"symbol":"{SOON}"}},{{"symbol":"{LATER}"}}]}}}}"#
+        ),
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(h.result(1).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["market"]["symbol"], LATER);
+}

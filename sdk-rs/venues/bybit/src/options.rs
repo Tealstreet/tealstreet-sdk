@@ -490,6 +490,9 @@ impl BybitLinear {
                     .filter(|row| option_chains::matches(row, &query))
                     .filter_map(|product| {
                         let market = cx.store.markets().get(product.market as usize)?;
+                        if !market.active {
+                            return None;
+                        }
                         let ticker = quotes
                             .iter()
                             .find(|quote| quote.ticker.symbol == market.symbol)?;

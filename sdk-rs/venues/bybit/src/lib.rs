@@ -1429,7 +1429,12 @@ impl BybitLinear {
         }
         let mut topics: Vec<String> = Vec::new();
         let spot = self.variant.is_spot();
-        let listed = |symbol: &str| cx.store.market(symbol).is_some();
+        // Retained expired options resolve holdings, but cannot restore public streams.
+        let listed = |symbol: &str| {
+            cx.store
+                .market(symbol)
+                .is_some_and(|market| market.active || !self.is_option(symbol))
+        };
         for (symbol, state) in &self.books {
             if (!spot && Category::for_symbol(symbol) != self.category)
                 || matches!(state.sync, Sync::Resubscribing(_))
