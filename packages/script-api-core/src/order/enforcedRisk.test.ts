@@ -10701,6 +10701,92 @@ describe("Luke's review (TEAL-485)", () => {
         expect(decide(book, isLong ? marketBuy(60_000, 0.001) : marketSell(60_000, 0.001)).kind).toBe('refuse');
       });
 
+      it(`${side}: TEAL-528 bounds position-stop cancellation past the term-world limit`, () => {
+        const at = (value: number) => (isLong ? value : 200 - value);
+        const stops = [
+          { price: at(94), size: 0.5, exit: at(94), position: true as const },
+          { price: at(86), size: 1.5, exit: at(86), position: true as const },
+          { price: at(58), size: 1.5, exit: at(58), position: true as const },
+          { price: at(68), size: 2, exit: at(10) },
+          { price: at(52), size: 2, exit: at(52) },
+        ];
+        const entries = [
+          { price: 93.2, latestRest: 65.2, nativeSize: 1 },
+          { price: 98.2, latestRest: 83.2, nativeSize: 0.2 },
+          ...Array.from({ length: 4 }, () => ({ price: 75.4, latestRest: 75.2, nativeSize: 0.001 })),
+        ].map((entry, i) => ({
+          ...entry,
+          id: `terms-${i}`,
+          price: at(entry.price),
+          latestRest: at(entry.latestRest),
+          side: isLong ? OrderSide.Buy : OrderSide.Sell,
+          marketFilled: false,
+          stop: null,
+        }));
+        const book = enforcedRiskBook({
+          market: { ...market, takerFee: 0 },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 80 },
+          positions: [openPosition(side, 0.5, 100)],
+          orders: stops.map((stop) =>
+            stopOrder(side, stop.price, stop.size, {
+              extra: {
+                conditionalOrderPrice: stop.exit,
+                stopScope: stop.position ? OrderStopScope.Position : OrderStopScope.Standalone,
+              },
+            }),
+          ),
+          extraEntries: entries,
+        });
+        const pathLoss = walkVenue({
+          isLong,
+          fee: 0,
+          buffer: 0,
+          held: [{ size: 0.5, price: 100, id: 'held' }],
+          stops,
+          entries: entries.map((entry, i) => ({
+            id: entry.id,
+            price: i === 0 ? entry.price : entry.latestRest,
+            size: entry.nativeSize,
+          })),
+          mode: 'perOrder',
+          dropOnFlat: 'all',
+        }).loss;
+        // The first stop closes the held lot; the surviving stop-limit closes every later fill.
+        const closedLoss = 0.5 * (100 - 94) + (93.2 - 10) + 0.2 * (83.2 - 10) + 0.004 * (75.2 - 10);
+        expect(pathLoss).toBeCloseTo(closedLoss, 8);
+        expect(pathLoss).toBeCloseTo(101.1008, 8);
+        expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeGreaterThanOrEqual(pathLoss - 1e-8);
+        expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBe(Infinity);
+        const candidate = isLong ? marketBuy(100, 0.001) : marketSell(100, 0.001);
+        expect(decide(book, candidate).kind).toBe('refuse');
+        expect(maxLossStopPrice(book, side, book.orders[1].id)).toBeNull();
+
+        const standalone = {
+          ...book,
+          orders: book.orders.map((order) => ({
+            ...order,
+            extra: { ...order.extra, stopScope: OrderStopScope.Standalone },
+          })),
+        };
+        expect(readEnforcedRiskBudget(standalone, side)?.committedLoss).toBeCloseTo(66.0032, 8);
+        expect(decide(standalone, candidate).kind).toBe('fits');
+
+        // Only the first entry has alternate terms: every world fits within the search limit.
+        const exhaustive = {
+          ...book,
+          policy: { ...book.policy, maxLoss: { kind: 'amount' as const, value: 200 } },
+          extraEntries: entries.map((entry, i) =>
+            i === 0 ? entry : { ...entry, price: entry.latestRest, latestRest: undefined },
+          ),
+        };
+        const counted = readEnforcedRiskBudget(exhaustive, side)?.committedLoss as number;
+        expect(counted).toBeGreaterThanOrEqual(pathLoss - 1e-8);
+        expect(counted).toBeLessThan(Infinity);
+        expect(decide(exhaustive, candidate).kind).toBe('fits');
+      });
+
       it.each([
         { mode: 'Full', scope: OrderStopScope.Position, size: 0 },
         { mode: 'Partial', scope: OrderStopScope.Position, size: 1 },

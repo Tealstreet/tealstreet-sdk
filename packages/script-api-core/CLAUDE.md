@@ -1046,7 +1046,11 @@ entries } }` names every entry the trader can cancel (working rows and
     they hold (ties too many to price count as a full group), or where the
     whole placements alone number more than 48, it adds one world holding
     each such entry in full at every place, priced so no lot it holds books a
-    gain: a lot held from the start pays no better than the market, one filled
+    gain. With a live position-scoped stop, extra size can prevent a flat and
+    retain stops a smaller world cancels, so this fallback instead reads
+    unbounded and supplies no stopped-part or prior-loss bound (TEAL-528).
+    Exhaustive worlds keep cancellation on flat. Otherwise, a lot held from
+    the start pays no better than the market, one filled
     on the walk no better than its place, and every stop exits no better than
     the market at its trigger, nor than the reference. Every world's size is no more
     than the bound world's at each step, so it bounds every split (fail closed).
