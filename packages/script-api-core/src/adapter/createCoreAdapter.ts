@@ -28,7 +28,14 @@ import type {
   UpdateOrderPatch,
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
-import type { HostBindings, HostExchange, HostOpeningAdmission, HostWriteEvent } from './HostBindings';
+import type {
+  HostBindings,
+  HostExchange,
+  HostOpeningAdmission,
+  HostOpeningOrderPolicy,
+  HostWriteEvent,
+} from './HostBindings';
+import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
@@ -154,6 +161,53 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       throw new Error(`enforced risk admission returned ${admitted.orders.length} orders for ${orders.length}`);
     return admitted;
   };
+
+  const acknowledged = (
+    orders: readonly PlaceOrderOpts[],
+    account: string,
+    exchange: HostExchange,
+    dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>,
+    policy?: HostOpeningOrderPolicy,
+    batchAdmission?: HostOpeningAdmission,
+  ) =>
+    dispatchAcknowledgedOrders({
+      orders,
+      policy: policy ?? {
+        reduceOnlyMarket: (symbol) =>
+          !requireMarket(symbol, account).isSpot && exchange.capabilities?.enforcesReduceOnly === true,
+        admit: () => {
+          throw new Error('Opening acknowledgement is unavailable');
+        },
+      },
+      ...(batchAdmission ? { batchAdmission } : {}),
+      market: (symbol) => requireMarket(symbol, account),
+      positions: (symbol) =>
+        (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
+          (position) => position.symbol === symbol,
+        ),
+      prepare: (order) =>
+        clampReduceOnly(toSafeCexPlaceOrder(order, account), account, requireMarket(order.symbol, account)),
+      dispatch,
+      assertCurrent: () => {
+        if (requireExchange(account) !== exchange) throw new Error('Account changed before send');
+      },
+    });
+
+  const readAdmission = (account: string, orders: readonly PlaceOrderOpts[]) => {
+    try {
+      return { admitted: admitOpening(account, orders) };
+    } catch (error) {
+      return { refusal: { error } };
+    }
+  };
+
+  const refusalPolicy = (error: unknown, exchange: HostExchange, account: string): HostOpeningOrderPolicy => ({
+    reduceOnlyMarket: (symbol) =>
+      !requireMarket(symbol, account).isSpot && exchange.capabilities?.enforcesReduceOnly === true,
+    admit: () => {
+      throw error;
+    },
+  });
 
   /** Settles an admission's reservation with the send's own outcome, success or failure. */
   const settled = async <T extends readonly string[] | undefined>(
@@ -341,10 +395,49 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrder = requireMethod(exchange, 'placeOrder', account);
       const summary = `placeOrder ${opts.symbol} ${opts.side} ${opts.amount}`;
       try {
+        const policy = host.openingOrderPolicy?.(account);
+        if (policy) {
+          const { result, failure } = await acknowledged([opts], account, exchange, placeOrder, policy);
+          const parts = result.results[0].parts;
+          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
+          observe(
+            'placeOrder',
+            account,
+            summary,
+            parts.every((part) => part.outcome === 'accepted'),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return { orderIds: result.orderIds, parts, ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}) };
+        }
         const order = toSafeCexPlaceOrder(opts, account);
         const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account));
-        // enforced risk (TEAL-462): no await between the admission, its reservation and the send
-        const admitted = admitOpening(account, [clamped]);
+        const { admitted, refusal } = readAdmission(account, [clamped]);
+        if (admitted?.beforeSend || refusal) {
+          const { result, failure } = await acknowledged(
+            [clamped],
+            account,
+            exchange,
+            placeOrder,
+            refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
+            admitted,
+          );
+          const parts = result.results[0].parts;
+          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
+          observe(
+            'placeOrder',
+            account,
+            summary,
+            parts.every((part) => part.outcome === 'accepted'),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return { orderIds: result.orderIds, parts, ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}) };
+        }
         const settle = admitted?.reserve();
         const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
@@ -362,6 +455,27 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrders = requireMethod(exchange, 'placeOrders', account);
       const summary = `placeOrders ${orders.length}x ${orders[0]?.symbol ?? ''}`.trim();
       try {
+        const policy = host.openingOrderPolicy?.(account);
+        if (policy) {
+          const { result, failure } = await acknowledged(
+            orders,
+            account,
+            exchange,
+            (order) => placeOrders([order]),
+            policy,
+          );
+          observe(
+            'placeOrders',
+            account,
+            summary,
+            result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return result;
+        }
         const cache = new Map<string, Market>();
         const payload = orders.map((order) =>
           clampReduceOnly(
@@ -370,7 +484,30 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             requireMarket(order.symbol, account, cache),
           ),
         );
-        const admitted = admitOpening(account, payload);
+        const { admitted, refusal } = readAdmission(account, payload);
+        if (admitted?.beforeSend || refusal) {
+          const { result, failure } = await acknowledged(
+            payload,
+            account,
+            exchange,
+            (order) => placeOrders([order]),
+            refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
+            admitted,
+          );
+          if (refusal && !result.results.some((row) => row.parts.some((part) => part.kind === 'closing')))
+            throw refusal.error;
+          observe(
+            'placeOrders',
+            account,
+            summary,
+            result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return result;
+        }
         const settle = admitted?.reserve();
         const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
         const orderIds = Object.freeze((ids ?? []).slice());

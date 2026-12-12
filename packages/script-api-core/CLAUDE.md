@@ -117,9 +117,29 @@ before editing:
   the host reports requested size, sent size and why (a toast, an Agent
   outcome, and `sizing` on `placeOrder` / `placeOrders` results,
   `OpeningOrderSizing`, Core API 2.1.0). Programs reach the gate through
-  `HostBindings.admitOpeningOrders`, which `createCoreAdapter` calls after
-  the reduce-only clamp, with no await before the send, and settles with the
-  send's outcome. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
+  `HostBindings.admitOpeningOrders` for synchronous native batches. An optional
+  `HostBindings.openingOrderPolicy(account)` selects acknowledged dispatch, returning
+  undefined when OFF. Every close starts immediately, including the reduce-only part
+  of a market flip; only the opening parts reach the policy's `admit` callback.
+  Each returned `HostAcknowledgedOpening` owns its reservation and `beforeSend`
+  acknowledgement. Failure or the bounded timeout withholds only that opening and
+  settles it once as `notSent`. Timeout aborts the callback signal; late resolution
+  never sends. Accepted, rejected, unknown and withheld parts retain separate receipts
+  in `PlaceOrdersResult.results` (Core API 2.2.0), indexed by the original batch.
+  A single flip exposes both receipts in `PlaceOrderResult.parts`; a failed single
+  opening still rejects with its original refusal. Native uncertainty stays unknown.
+  The host must price the callback's parts as openings, even while its position
+  snapshot still shows the close already dispatched. Resting entries earn no closing
+  credit; one-way market splitting requires the policy's proven `reduceOnlyMarket`.
+  Distinct child placement intents retain the caller's timestamp across the wait,
+  and account replacement withholds openings without losing earlier close receipts.
+  The existing admission's optional `beforeSend` also selects partial dispatch:
+  its shared hook runs once for openings, never before closes. Its shared reservation
+  stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
+  per-opening policy supplies independent settlement. Without either acknowledgement
+  contract, native payloads, dispatch timing and receipts remain unchanged.
+  Cancels never consult the policy. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
   survives only for re-checks that must not cap twice. Chase/TWAP still do
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;
@@ -559,8 +579,10 @@ entries } }` names every entry the trader can cancel (working rows and
   sends it attached, reserves it with that `bracketStop` and folds it into
   `farthestBrackets`. The gate prices the candidate as that reservation
   reads on the next book (riding the per-order walk, carrying the bracket
-  on the whole position), so it costs nothing where a single full stop
-  bounds the trade; beside a ladder the whole position now prices at its
+  on the whole position). If that bracket equals the resting limit, the
+  gate moves it one price tick past the limit and re-prices the order; it
+  refuses if no valid lot fits. Venue-valid orders retain admission parity.
+  Otherwise it costs nothing where a single full stop bounds the trade; beside a ladder the whole position now prices at its
   farthest stop. `decideEntryStopAmend` refuses every removal
   (`removesEntryStop`) for the same reason. Host contract: the required
   `attachedStopOnResting` says whether the host can send a gate-named
@@ -1193,7 +1215,11 @@ account, symbol, { at, hedged })` reserves each working opening row no
   max loss under any terms the order may still hold.
 - **Premises the host must keep** (accepted v1 limits). These are not
   sufficient alone; they hold only together with the journal and blinding
-  rules above. A fill of an order no reservation holds reaches `recordFill`
+  rules above. Loaded position lists supply explicit zero for each absent
+  or flat leg (`net`, or `long` and `short`) to `absorbFills`,
+  `applyVenueRead.positions` and `recordFill`'s `positionBefore`. Omission
+  or null means unknown, including before load, and never releases fills.
+  A fill of an order no reservation holds reaches `recordFill`
   before the position frame or venue read that holds it, and so does every
   execution of an order from before a gate reserved it (a resting
   reservation's confirmation sets what it keeps from the fills heard by then:
@@ -1235,9 +1261,12 @@ account, symbol, { at, hedged })` reserves each working opening row no
   loss to about 1e-6 of the risk currency (round 13, review B N5): splitting
   one entry into two moved a committed loss by 1e-6, and a forward model
   differs from an exact walk by at most about 1e-5, so a knife-edge admission
-  can exceed the max loss by that much (`EPSILON` is 1e-9). It is not a hole. Two client-side limits remain (lead-accepted,
+  can exceed the max loss by that much. Loss comparisons tolerate 5e-7 of
+  rounding noise in the risk currency; quantities keep `EPSILON` at 1e-9.
+  Two client-side limits remain (lead-accepted,
   round 11): an add that rides a stop which has already fired unheard (the
-  add opens a position whose stop is gone), and closers sent from other tabs
+  add opens a position whose stop is gone; this also covers a take profit
+  that closed the position unheard), and closers sent from other tabs
   or devices (this gate never sees their credit).
 
 **Auto stop loss (TEAL-517) is the max-loss stop price, not new math.**
@@ -1652,3 +1681,16 @@ executed placements. Custom hotkey scripts omit the hook.
 Id selection does not add venue-side targeting: the send remains a reduce-only
 market order with symbol, side and native amount. Hosts must skip a group with
 a locked sibling when this callback cannot target a venue position by id.
+
+## Enforced-risk message metadata
+
+`enforcedRiskMessages.ts` defines the additive `messageInfo` contract alongside
+opening refusals, stop-edit refusals and close-by-stop warnings. Hosts translate
+its stable `kind` and `params`, falling back to the complete existing `message`
+when metadata is absent or a kind is unknown. Nested reasons/advice retain their
+own kinds; entry lists retain raw sides, sizes, prices and fill status. Optional
+market-alternative sizes are the existing precision-normalized display strings.
+Never select a translation by parsing English or by the broad decision reason
+alone: `stopNotFound`, for example, describes several distinct stop-limit messages.
+`autoStopUnavailableMessageInfo` provides the same contract for known venue
+availability reasons; custom support records retain their existing English.

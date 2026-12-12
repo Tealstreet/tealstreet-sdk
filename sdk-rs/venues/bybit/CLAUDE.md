@@ -3,6 +3,11 @@
 Bybit's sparse ticker freshness contract lives in
 [`sdk-rs/README.md`](../../README.md#bybit-ticker-reference-freshness).
 
+Option tickers stream only for held and working options, open option books or candles,
+and the options named by `SetTickerSymbols`; linear, inverse and spot tickers never read
+that set (TEAL-429, `src/option_stream.rs`). Contract:
+[`docs/plans/callers/option-tickers.md`](../../../docs/plans/callers/option-tickers.md#streaming-by-interest-teal-429).
+
 Bybit REST mutation release budgets and their per-order batch floor
 are documented in [`sdk-rs/venues/bybit/README.md`](README.md#bybit-rest-write-pacing).
 The engine owns the clocks and fences; only a validated native `10006` rejection
@@ -27,3 +32,7 @@ replaying subscriptions; unknown topics produce one grouped warning. See
 Linear and inverse entries send attached legs as `tpslMode: Partial` on every lot, so each
 stop covers only its own order; HyroTrader ignores `tpslMode` and stays Full. See
 [`README.md`](README.md#attached-stops-are-order-scoped-teal-478).
+
+Bybit positional TP/SL uses Set Trading Stop, which has no orderLinkId field. Entry-attached SL/TP has
+no independently selectable child ID; the create-order orderLinkId belongs to the entry. Other adapters'
+protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this adapter is unchanged.
