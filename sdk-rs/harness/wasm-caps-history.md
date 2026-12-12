@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — master `439d4f19` over the combined cap
+
+Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
+Rust SDK run 48816796140), so every SDK PR inherits a red `WASM caps` check. No family check
+fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB: 19734528 for master alone.
+
+The cap is set to 19737600, Rule 17 for #4221's 19726493 B measured at its head `9e6bac2d`
+(job 150130687976 in run 48826710472), which covers master with room for that open PR. #4221
+measures and raises its own caps as it changes (TEALSTREET-NEXT-ESS).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19723547 (master `439d4f19`) / 19726493 (#4221) | 19721216 | 19737600 |
+
 ## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
 
 Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
@@ -4929,3 +4943,16 @@ by the same change; it is raised by the same rule.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19710414 (job 149910379968) | 19709952 | 19721216 |
+
+## 2026-12-11 — #4210 raises caps at 8e8772b8
+
+At #4210 head `8e8772b8`, Rust SDK run 48745001487 measures the module below over
+its cap; every other family's size passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth: lighter 2580379 B against its 2545664 B cap (+34715 B over the cap).
+Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-crypto/secp256k1`, linking the k256 signing arm (`Secp256k1Digest`) that the lighter family did not carry before.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |

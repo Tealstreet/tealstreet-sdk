@@ -112,7 +112,13 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 let error = errors[0];
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(error.protection, None);
-                assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let standard = if operation == "setting" {
+                    SETTING_UNKNOWN_TEXT
+                } else {
+                    ENGINE_UNKNOWN_TEXT
+                };
+                assert!(error.message.contains(standard), "{error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(
@@ -1055,6 +1061,8 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions

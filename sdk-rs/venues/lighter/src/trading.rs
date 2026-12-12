@@ -1272,7 +1272,8 @@ impl Lighter {
                 self.account
                     .api_key_index
                     .ok_or("Invalid Lighter API key index")?,
-            )?;
+            )?
+            .with_scheme(self.account.key_scheme);
             sign::TxRecipe::new(
                 self.account
                     .identity

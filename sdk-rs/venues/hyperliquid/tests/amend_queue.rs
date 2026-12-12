@@ -265,6 +265,9 @@ fn a_queued_amend_still_expires_at_its_shorter_caller_deadline() {
                 if error.outcome == Some(Outcome::NotSent)
                     && error.kind == Some(safe_cex_engine::ErrorKind::Timeout)
                     && error.message.contains("nothing was sent")
+                    && serde_json::to_value(error).unwrap()["amendTarget"] == serde_json::json!({
+                        "orderType": "limit", "reduceOnly": false, "market": "perp"
+                    })
         )));
         reply(&mut e, &leader, 200, ACK);
         let actions = prepared_now(&mut e);

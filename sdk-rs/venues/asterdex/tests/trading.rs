@@ -661,6 +661,27 @@ fn documented_stp_account_read_and_write_use_v3_endpoint() {
 }
 
 #[test]
+fn an_unconfirmed_stp_mode_change_names_the_setting() {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let mut h = Harness::options(v3_options());
+    h.command(Command::SetStpMode {
+        command: 3,
+        mode: StpMode::ExpireBoth,
+    });
+    let write = h.requests.remove(0);
+    assert_eq!(write.method, Method::Post);
+    assert!(write.url.contains("/fapi/v3/stpMode?"));
+    h.reply_status(
+        write,
+        503,
+        r#"{"msg":"Unknown error, please check your request or try again later."}"#,
+    );
+    let error = h.result(3).as_ref().unwrap_err();
+    assert!(error.contains(safe_cex_engine::SETTING_GUIDANCE), "{error}");
+    assert!(!error.contains("open orders"), "{error}");
+}
+
+#[test]
 fn malformed_ack_is_not_success_and_ambiguous_write_is_never_retried() {
     let mut h = Harness::new();
     h.place(limit());

@@ -328,9 +328,18 @@ impl Hyperliquid {
                 &record.order.symbol,
                 record.order.side,
                 record.order.price,
-                (release.time.protocol_ms, 0.),
+                release.time.protocol_ms,
             )
-            .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+            .map_err(|detail| {
+                modify::quote_refusal(
+                    &source.symbol,
+                    detail,
+                    self.trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                )
+            })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
             let admitted = self

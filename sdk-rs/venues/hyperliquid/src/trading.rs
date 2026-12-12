@@ -207,6 +207,12 @@ fn intent_expired() -> VenueError {
         .kind(ErrorKind::Timeout)
 }
 impl Job {
+    fn amend_error(&self, mut error: VenueError) -> VenueError {
+        if error.amend_target.is_none() {
+            error.amend_target = self.amend_target;
+        }
+        error
+    }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
             || self.steps.iter().any(|step| match step {
@@ -722,7 +728,7 @@ impl Hyperliquid {
                 {
                     cx.refuse_command(
                         Operation::Mutation,
-                        not_sent(modify::unchanged(&old.symbol, detail)).amend_target(target),
+                        modify::quote_refusal(&old.symbol, detail, linked).amend_target(target),
                     );
                     return;
                 }
@@ -1227,7 +1233,12 @@ impl Hyperliquid {
         let (action, effect) = match prepared {
             Ok(v) => v,
             Err(error) => {
-                self.finish_trade(cx, Err(not_sent(error)));
+                let error = if error == protective::LINKED_ENTRY {
+                    safe_cex_engine::protective_amend::refused(Some(error))
+                } else {
+                    not_sent(error)
+                };
+                self.finish_trade(cx, Err(error));
                 return;
             }
         };
@@ -1440,8 +1451,19 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
-                self.amend_quote_check(cx, &opts)
-                    .map_err(|detail| modify::unchanged(&source.symbol, detail))?;
+                self.amend_quote_check(cx, &opts).map_err(|detail| {
+                    if self
+                        .trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.linked_entry)
+                        && detail == modify::POST_ONLY_CROSSES
+                    {
+                        protective::LINKED_ENTRY.into()
+                    } else {
+                        modify::unchanged(&source.symbol, detail)
+                    }
+                })?;
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
                     let detail = match post_only(&opts) {
@@ -2141,9 +2163,6 @@ impl Hyperliquid {
             };
             if let Err(mut error) = result {
                 error = error.partial_ids(&job.ids);
-                if error.amend_target.is_none() {
-                    error.amend_target = job.amend_target;
-                }
                 let unknown = error.outcome != Some(Outcome::Rejected)
                     || error.kind == Some(ErrorKind::RateLimited);
                 if job.effective
