@@ -9,7 +9,11 @@ import { mapSeries } from 'p-iteration';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { BaseExchange } from '../../../exchanges/base';
-import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import {
+  inheritClientOrderIdPrefix,
+  isBitrueClientOrderShape,
+  patternClientOrderIdRule,
+} from '../../../exchanges/clientOrderId';
 import { FrameStore } from '../../../store/frameStore';
 import {
   Balance,
@@ -67,7 +71,9 @@ import { BitruePublicWebsocket } from './bitrue.ws-public';
 
 export class BitrueExchange extends BaseExchange {
   // Bitrue documents clientOrderId as shorter than 32 characters.
-  protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/);
+  protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
+    isHonorableShape: isBitrueClientOrderShape,
+  });
 
   xhr: Axios;
   unlimitedXHR: Axios;
@@ -430,6 +436,7 @@ export class BitrueExchange extends BaseExchange {
   updateOrder = async ({ order, update }: UpdateOrderOpts) => {
     const newOrder = {
       ...order,
+      clientOrderId: undefined, // A cancel/replace uses a fresh identity, like the native adapter.
       symbol: order.symbol,
       type: order.type,
       side: order.side,
@@ -1287,7 +1294,7 @@ export class BitrueExchange extends BaseExchange {
         }>;
         if (opts.stopLoss !== undefined) {
           triggerOrderCreateParams.push({
-            clientOrderId: uuid(),
+            clientOrderId: inheritClientOrderIdPrefix(callerClientOrderId, uuid(), 8, false),
             triggerType: 1,
             triggerPriceType: opts.slTriggerType === OrderStopTriggerType.LastPrice ? 1 : 2,
             triggerPrice: opts.stopLoss,
@@ -1297,7 +1304,7 @@ export class BitrueExchange extends BaseExchange {
         }
         if (opts.takeProfit !== undefined) {
           triggerOrderCreateParams.push({
-            clientOrderId: uuid(),
+            clientOrderId: inheritClientOrderIdPrefix(callerClientOrderId, uuid(), 8, true),
             triggerType: 2,
             triggerPriceType: opts.tpTriggerType === OrderStopTriggerType.MarkPrice ? 2 : 1,
             triggerPrice: opts.takeProfit,
