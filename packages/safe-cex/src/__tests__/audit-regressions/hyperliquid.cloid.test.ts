@@ -132,7 +132,9 @@ describe('hyperliquid placement wires carry a cloid on every wire', () => {
     expect(wires).toHaveLength(3);
     expect(wires[0].c).toBe(callerId);
     for (const wire of wires) expect(wire.c).toMatch(CLOID);
+    for (const child of wires.slice(1)) expect(child.c.startsWith(callerId.slice(0, 10))).toBe(true);
     expect(new Set(wires.map((w) => w.c)).size).toBe(3);
+    expect(new Set(wires.map((w) => w.c.slice(-1))).size).toBe(3);
   });
 
   it('standalone partial stop (na) and positional stop (positionTpsl)', async () => {

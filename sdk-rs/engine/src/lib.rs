@@ -6,6 +6,7 @@ pub mod bracket_link;
 pub mod candle_output;
 pub mod capabilities;
 pub mod classify;
+pub mod client_order_id;
 pub mod command;
 mod control_frame;
 pub mod coverage;
