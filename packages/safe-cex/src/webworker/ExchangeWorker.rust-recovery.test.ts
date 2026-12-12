@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { consumerFrame } from '../__tests__/cutover/consumerFrame';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
 import { engineCapabilities } from '../__tests__/fixtures/engineCapabilities';
+import { exchangeRegistry } from '../exchanges/registry';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { OrderSide, OrderType } from '../types';
 import { virtualClock } from '../utils/virtualClock';
@@ -30,6 +31,8 @@ const sources: ControlledEngine[] = [];
 let trapStartup = false;
 let refuseStartup = false;
 let routeRefusedStartup = false;
+/** Runs once inside the next engine's native start, while its worker is still recovering. */
+let duringStart: (() => void) | undefined;
 /** Engines built next link the Rust algos; their `exec` is held, never answered. */
 let algosBuild = false;
 class ControlledEngine implements WasmEngineLike {
@@ -89,6 +92,9 @@ class ControlledEngine implements WasmEngineLike {
   };
   capabilities = () => engineCapabilities(this.venue);
   start = () => {
+    const hook = duringStart;
+    duringStart = undefined;
+    hook?.();
     if (trapStartup) throw new WebAssembly.RuntimeError('startup panic');
     this.started = true;
     if (routeRefusedStartup) {
@@ -262,6 +268,7 @@ beforeEach(() => {
   routeRefusedStartup = false;
   algosBuild = false;
   sources.length = 0;
+  duringStart = undefined;
   vi.spyOn(virtualClock, 'start').mockResolvedValue();
   setMainAcceptsFrames(true);
   setRustEngineTransport(() => transport);
@@ -436,9 +443,33 @@ describe('Rust worker engine ownership', () => {
     const previousUpdateIds = { ...oldStore.updateIds };
     const oldFrameCallback = original.onFrame!;
     worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-a', symbols: ['BTC-25DEC26-100000-C-USDT'] } },
+    });
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-b', symbols: ['BTC-25DEC26-90000-P-USDT'] } },
+    });
     worker.handlePayload({ op: 'subscribeOrderBook', data: { symbol: 'BTCUSDT', subId: 'keep' } });
     worker.handlePayload({ op: 'subscribeOHLCV', data: { symbol: 'BTCUSDT', interval: '1m', subId: 'remove' } });
     await panic(sources[0]);
+    // A view opened mid-recovery, then an unrelated ui:state that becomes the latest one.
+    worker.handlePayload({
+      op: 'ui:state',
+      data: { optionInterest: { viewId: 'chain-c', symbols: ['BTC-25DEC26-110000-C-USDT'] } },
+    });
+    worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    // And one opened while the replacement engine starts, before recovery ends.
+    duringStart = () => {
+      worker.handlePayload({
+        op: 'ui:state',
+        data: { optionInterest: { viewId: 'chain-d', symbols: ['BTC-25DEC26-120000-C-USDT'] } },
+      });
+      // ...and one closed there: the replacement was built with it, so it must close too.
+      worker.handlePayload({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-b', symbols: [] } } });
+      worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
+    };
     const boundary = messages.length;
     oldStore.apply(
       nativeFixture(
@@ -461,6 +492,14 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store).not.toBe(oldStore);
     expect(worker.store.balance.total).toBe(10);
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
+    expect(
+      (worker.exchange as RustEngineExchange).getOptionInterest(),
+      'every open chain view survives, not only the latest, and a closed one stays closed',
+    ).toEqual([
+      ['chain-a', ['BTC-25DEC26-100000-C-USDT']],
+      ['chain-c', ['BTC-25DEC26-110000-C-USDT']],
+      ['chain-d', ['BTC-25DEC26-120000-C-USDT']],
+    ]);
     expect(messages.slice(boundary).some((m) => m.data === 'stale generation')).toBe(false);
     expect(messages.slice(boundary).some((m) => m.op === 'frame' && m.data.byteLength === 1)).toBe(false);
     expect(messages).toContainEqual(
@@ -1301,6 +1340,31 @@ describe('Rust worker engine ownership', () => {
     expect(startup?.data[1].sendToSentry).toBe(true);
     expect(startup?.data[1].classified).toMatchObject({ kind: 'authInvalid' });
     await worker.dispose();
+  });
+
+  it('starts an engine built from the prototype alone, which has no chain-view fields', async () => {
+    // Hosts fake engines this way (NX's stuck-start test); chain-view replay must not throw on one.
+    const registry = exchangeRegistry as Record<string, unknown>;
+    const loader = registry.binance;
+    registry.binance = async () =>
+      function (this: unknown, _name: unknown, _options: unknown, store: unknown) {
+        return Object.defineProperties(Object.create(RustEngineExchange.prototype), {
+          store: { value: store },
+          isDisposed: { value: false },
+          start: { value: async () => undefined },
+          on: { value: () => undefined },
+          startAlgos: { value: () => undefined },
+          dispose: { value: () => undefined },
+        });
+      };
+    try {
+      const { worker, messages } = createWorker();
+      await start(worker);
+      const errors = messages.filter((m) => m.op === 'error').map((m) => `${m.data[0]}`);
+      expect(errors.filter((text) => text.includes('OptionInterest'))).toEqual([]);
+    } finally {
+      registry.binance = loader;
+    }
   });
 
   it('sends startup logs as serialized emitter arguments, not an opaque object', async () => {

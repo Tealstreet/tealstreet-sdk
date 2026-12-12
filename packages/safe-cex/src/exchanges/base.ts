@@ -566,6 +566,8 @@ export interface Exchange {
   fetchPublicTrades: (symbol: string, limit?: number) => Promise<PublicTrade[]>;
   getActiveTickerSymbols: () => string[];
   setActiveTickerSymbols: (symbols: string[]) => void;
+  /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
+  setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

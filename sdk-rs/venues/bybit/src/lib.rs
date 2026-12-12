@@ -8,6 +8,7 @@ pub mod hosted_signing;
 mod hyro;
 mod identity;
 mod leverage;
+mod option_stream;
 mod options;
 mod pacing;
 mod paths;
@@ -401,6 +402,10 @@ pub struct BybitLinear {
     /// Live bar per subscription, extended by trades between native klines.
     live_candles: HashMap<(String, Interval), Candle>,
     trade_subscribers: HashMap<String, u32>,
+    /// The symbols the host last named with `SetTickerSymbols`; only their options stream.
+    option_requests: Vec<String>,
+    /// The option ticker topics the option feed was last synced with (`sync_public_interests`).
+    option_streams: Vec<String>,
     /// Opening order of public books and klines, so a feed capped at Hyro's
     /// per-connection limit keeps the newest rather than HashMap order.
     public_opened: u64,
@@ -672,6 +677,8 @@ impl BybitLinear {
             candles: HashMap::new(),
             live_candles: HashMap::new(),
             trade_subscribers: HashMap::new(),
+            option_requests: Vec::new(),
+            option_streams: Vec::new(),
             public_opened: 0,
             startup: Startup {
                 prelaunch: options.variant.is_spot().then(Vec::new),
@@ -1451,7 +1458,11 @@ impl BybitLinear {
                 .filter(|symbol| self.owns_symbol(symbol) && listed(symbol))
                 .map(|symbol| format!("publicTrade.{symbol}")),
         );
-        let mut tickers = self.ticker_topics(cx);
+        let mut tickers = if self.category == Category::Option {
+            self.option_ticker_topics(cx)
+        } else {
+            self.ticker_topics(cx)
+        };
         topics.retain(|topic| !self.public.refused_topics.contains(topic));
         tickers.retain(|topic| !self.public.refused_topics.contains(topic));
         let room = MAX_INTERESTS.saturating_sub(topics.len());
@@ -1579,6 +1590,11 @@ impl BybitLinear {
 
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         self.drop_delivered_markets(cx);
+        if self.category == Category::Option {
+            // Every option-feed sync records its tickers, so a book or candle change
+            // cannot leave `sync_option_streams` comparing against a stale set.
+            self.option_streams = self.option_ticker_topics(cx);
+        }
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };
@@ -3084,6 +3100,101 @@ impl BybitLinear {
         }
         self.on_account_timer(cx, timer);
     }
+
+    fn respond(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        // Every answer, the auth clock read's included, calibrates here.
+        let answered = Self::observe_answer_time(cx, response.body);
+        if let Then::AuthClock = pending.then {
+            return self.settle_auth_clock(cx, answered);
+        }
+        if matches!(&pending.then, Then::RefreshMarkets(_)) {
+            self.select_category(pending.category);
+            let Then::RefreshMarkets(page) = pending.then else {
+                unreachable!()
+            };
+            self.refresh_response(cx, page, response);
+            return;
+        }
+        if matches!(&pending.then, Then::EnvironmentProbe) {
+            // Only the live probe's own delivery may attribute the key; any
+            // other answer leaves it unconfirmed, never hanging startup.
+            if self
+                .environment_probe
+                .as_ref()
+                .is_none_or(|probe| cx.validate_http_context(&probe.context).is_err())
+            {
+                self.finish_environment_probe(cx, false);
+                return;
+            }
+            let confirmed = (200..300).contains(&response.status)
+                && serde_json::from_str::<EnvironmentProbeStatus>(response.body)
+                    .is_ok_and(|status| status.ret_code == 0);
+            self.finish_environment_probe(cx, confirmed);
+            return;
+        }
+        self.select_category(pending.category);
+        // Ordinary writes resend only on a classified grant, never on text.
+        if let Then::Ordinary(request) = pending.then {
+            self.on_ordinary_response(cx, request, response);
+            return;
+        }
+        if let Then::Candles(read) = pending.then {
+            self.candles_response(cx, read, &response);
+            return;
+        }
+        if let Then::Options(request) = pending.then {
+            self.on_options_response(cx, request, Ok(response));
+            return;
+        }
+        if matches!(pending.then, Then::History(_) | Then::Closed(_)) {
+            // A page answers on its own leg; the owner validates that delivery.
+            let Some(read) = pending.read.clone() else {
+                return;
+            };
+            let mut pending = Some(pending);
+            // A native re-read continues on this leg's retry attempt.
+            if self.reread(cx, &mut pending, &response) {
+                return;
+            }
+            match pending.map(|pending| pending.then) {
+                Some(Then::History(request)) => {
+                    self.on_history_response(cx, request, &read, response);
+                }
+                Some(Then::Closed(request)) => {
+                    self.on_closed_response(cx, *request, &read, response);
+                }
+                _ => {}
+            }
+            // The page is handled; its leg retires so a long walk never fills capacity.
+            let _ = cx.finish_http_context(&read);
+            return;
+        }
+        if let Some(read) = pending.read.clone() {
+            // Only a live Background read may publish; the engine never
+            // delivers an answer for a retired attempt. A discovery read still
+            // fails through, so its in-flight flag clears and it is retried.
+            if cx.validate_http_context(&read).is_err() {
+                if matches!(
+                    pending.then,
+                    Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
+                ) {
+                    self.on_public_response(cx, pending.then, Err("discovery read retired"));
+                }
+                return;
+            }
+            let mut pending = Some(pending);
+            if self.reread(cx, &mut pending, &response) {
+                return;
+            }
+            let Some(pending) = pending else {
+                return;
+            };
+            self.on_public_response(cx, pending.then, Ok(response));
+            let _ = cx.finish_http_context(&read);
+            return;
+        }
+        self.on_public_response(cx, pending.then, Ok(response));
+    }
 }
 
 impl Venue for BybitLinear {
@@ -3455,6 +3566,7 @@ impl Venue for BybitLinear {
                         self.on_private_frame(cx, text);
                     }
                 }
+                self.sync_option_streams(cx);
             }
         }
     }
@@ -3570,98 +3682,9 @@ impl Venue for BybitLinear {
     }
 
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
-        // Every answer, the auth clock read's included, calibrates here.
-        let answered = Self::observe_answer_time(cx, response.body);
-        if let Then::AuthClock = pending.then {
-            return self.settle_auth_clock(cx, answered);
-        }
-        if matches!(&pending.then, Then::RefreshMarkets(_)) {
-            self.select_category(pending.category);
-            let Then::RefreshMarkets(page) = pending.then else {
-                unreachable!()
-            };
-            self.refresh_response(cx, page, response);
-            return;
-        }
-        if matches!(&pending.then, Then::EnvironmentProbe) {
-            // Only the live probe's own delivery may attribute the key; any
-            // other answer leaves it unconfirmed, never hanging startup.
-            if self
-                .environment_probe
-                .as_ref()
-                .is_none_or(|probe| cx.validate_http_context(&probe.context).is_err())
-            {
-                self.finish_environment_probe(cx, false);
-                return;
-            }
-            let confirmed = (200..300).contains(&response.status)
-                && serde_json::from_str::<EnvironmentProbeStatus>(response.body)
-                    .is_ok_and(|status| status.ret_code == 0);
-            self.finish_environment_probe(cx, confirmed);
-            return;
-        }
-        self.select_category(pending.category);
-        // Ordinary writes resend only on a classified grant, never on text.
-        if let Then::Ordinary(request) = pending.then {
-            self.on_ordinary_response(cx, request, response);
-            return;
-        }
-        if let Then::Candles(read) = pending.then {
-            self.candles_response(cx, read, &response);
-            return;
-        }
-        if let Then::Options(request) = pending.then {
-            self.on_options_response(cx, request, Ok(response));
-            return;
-        }
-        if matches!(pending.then, Then::History(_) | Then::Closed(_)) {
-            // A page answers on its own leg; the owner validates that delivery.
-            let Some(read) = pending.read.clone() else {
-                return;
-            };
-            let mut pending = Some(pending);
-            // A native re-read continues on this leg's retry attempt.
-            if self.reread(cx, &mut pending, &response) {
-                return;
-            }
-            match pending.map(|pending| pending.then) {
-                Some(Then::History(request)) => {
-                    self.on_history_response(cx, request, &read, response);
-                }
-                Some(Then::Closed(request)) => {
-                    self.on_closed_response(cx, *request, &read, response);
-                }
-                _ => {}
-            }
-            // The page is handled; its leg retires so a long walk never fills capacity.
-            let _ = cx.finish_http_context(&read);
-            return;
-        }
-        if let Some(read) = pending.read.clone() {
-            // Only a live Background read may publish; the engine never
-            // delivers an answer for a retired attempt. A discovery read still
-            // fails through, so its in-flight flag clears and it is retried.
-            if cx.validate_http_context(&read).is_err() {
-                if matches!(
-                    pending.then,
-                    Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-                ) {
-                    self.on_public_response(cx, pending.then, Err("discovery read retired"));
-                }
-                return;
-            }
-            let mut pending = Some(pending);
-            if self.reread(cx, &mut pending, &response) {
-                return;
-            }
-            let Some(pending) = pending else {
-                return;
-            };
-            self.on_public_response(cx, pending.then, Ok(response));
-            let _ = cx.finish_http_context(&read);
-            return;
-        }
-        self.on_public_response(cx, pending.then, Ok(response));
+        self.respond(cx, pending, response);
+        // A read or write answer can open or close an option position or order.
+        self.sync_option_streams(cx);
     }
 
     fn on_stream_error(
@@ -3924,6 +3947,10 @@ impl Venue for BybitLinear {
         // The engine binds the command when the read is admitted.
         if let Command::FetchAccount { command: _ } = command {
             self.fetch_identity(cx);
+            return;
+        }
+        if let Command::SetTickerSymbols { symbols } = command {
+            self.set_option_requests(cx, symbols);
             return;
         }
         let symbol = match &command {

@@ -147,6 +147,13 @@ export class ExchangeWorker {
   private readonly _pendingRequests = new Map<string, { payload: StoreWorkerPayload; generation: number }>();
   private _pendingFailureTimer: ReturnType<typeof setTimeout> | null = null;
   private _activeTickerSymbols: string[] = [];
+  /**
+   * Every open chain view's option window from `ui:state` (TEAL-429). Each message names
+   * one view, so replaying only the latest `ui:state` would drop the others: every new
+   * exchange (engine recovery, start-timeout retry) registers them all again, at
+   * construction and once recovery ends.
+   */
+  private readonly _optionInterest = new Map<string, string[]>();
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -401,6 +408,7 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
+      this._replayOptionInterest();
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
 
@@ -603,6 +611,7 @@ export class ExchangeWorker {
     this._recoveryTimer = null;
     this._publicDemand.clear();
     this._latestUiState = null;
+    this._optionInterest.clear();
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
@@ -646,7 +655,10 @@ export class ExchangeWorker {
     }
     const isDemand = this._recordPublicDemand(payload);
     const isUiState = payload.op === 'ui:state';
-    if (isUiState) this._latestUiState = { ...payload, data: { ...payload.data } };
+    if (isUiState) {
+      this._latestUiState = { ...payload, data: { ...payload.data } };
+      this._recordOptionInterest(payload.data);
+    }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
       if (!isDemand && !isUiState) this._rejectUndispatched(payload);
@@ -925,6 +937,24 @@ export class ExchangeWorker {
     }, 500);
   }
 
+  /** Makes the exchange's chain views exactly the map: closes the ones it no longer has, too. */
+  private _replayOptionInterest() {
+    const exchange = this._exchange;
+    // Both are instance fields, so an engine faked from the prototype alone lacks them.
+    if (!(exchange instanceof RustEngineExchange) || typeof exchange.getOptionInterest !== 'function') return;
+    for (const [viewId] of exchange.getOptionInterest())
+      if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
+    for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
+  }
+
+  private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    if (symbols.length) this._optionInterest.set(interest.viewId, symbols);
+    else this._optionInterest.delete(interest.viewId);
+  }
+
   /**
    * A Rust start that ran out of time starts over on this worker, keeping its
    * public demand, and answers what it held. False leaves the failure final.
@@ -1002,6 +1032,8 @@ export class ExchangeWorker {
       return;
     }
     this._recovering = false;
+    // Views opened while the replacement started were recorded but never dispatched.
+    this._replayOptionInterest();
     if (this._latestUiState) this.handlePayload(this._latestUiState);
     for (const demand of this._publicDemand.values()) this.handlePayload(demand);
     if (this._stopped || this._exchange?.isDisposed) return;

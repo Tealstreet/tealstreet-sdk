@@ -142,12 +142,18 @@ export class RustPublicFeedProvider {
     this.originalTickerSymbols = [...source.getActiveTickerSymbols()];
   }
 
+  /**
+   * An empty demand wants every ticker, but option tickers stream only by name
+   * (TEAL-429): a demand naming only options still wants every other ticker, and an
+   * "every ticker" demand never drops another account's options.
+   */
   private updateTickerDemand() {
     if (this.source.isDisposed) return;
+    const markets = this.source.store.marketsBySymbol;
     const demands = [this.originalTickerSymbols, ...this.tickerDemands.values()];
-    this.source.setActiveTickerSymbols(
-      demands.some((symbols) => symbols.length === 0) ? [] : [...new Set(demands.flat())],
-    );
+    const options = demands.flat().filter((symbol) => markets[symbol]?.option);
+    const everyTicker = demands.some((symbols) => symbols.every((symbol) => markets[symbol]?.option));
+    this.source.setActiveTickerSymbols([...new Set(everyTicker ? options : demands.flat())]);
   }
 
   attach(port: RustPublicFeedPort): () => void {
