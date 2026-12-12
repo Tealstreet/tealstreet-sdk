@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   LINEAR_BTCUSDT,
@@ -337,6 +337,92 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
             message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${labels}.`,
           });
         }
+      }
+    });
+
+    it('does not publish cancellation metadata that erases possible fills', () => {
+      const worstFill = { price: 100, marketFilled: true };
+      const resting = { id: entry.id, side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      for (const held of [
+        { ...book, worstFillOf: () => worstFill },
+        { ...book, orders: [], extraEntries: [{ ...resting, worstFill }] },
+        { ...book, orders: [], extraEntries: [resting, { ...resting, price: at(94), worstFill }] },
+        { ...book, orders: [], extraEntries: [resting, { ...resting, price: 100, marketFilled: true }] },
+      ]) {
+        expect(decideEnforcedRisk(held, candidate)).not.toHaveProperty('unknownBracketEntries');
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, candidate, mode);
+          expect(outcome).toMatchObject({ send: false, decision: { kind: 'refuse', reason: 'beyondLastStop' } });
+          expect(outcome.decision).not.toHaveProperty('unknownBracketEntries');
+          expect(outcome).toMatchObject({ messageInfo: { params: { why: { kind: 'openingUnreadBlockers' } } } });
+        }
+      }
+    });
+
+    it('publishes cancellation metadata only when the requested gate mode can send', () => {
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 100, marketFilled: true }],
+        attachedStop: at(60),
+      };
+      const reserved = {
+        id: entry.id,
+        side: candidate.side,
+        price: at(95),
+        nativeSize: 1,
+        marketFilled: false,
+        stop: null,
+        bracketUnread: true as const,
+      };
+      for (const held of [book, { ...book, orders: [], extraEntries: [reserved] }]) {
+        expect(enforceOpeningRisk(held, opening, 'refuse').decision).not.toHaveProperty('unknownBracketEntries');
+        expect(enforceOpeningRisk(held, opening, 'cap').decision).toMatchObject({
+          unknownBracketEntries: [{ orderId: entry.id }],
+        });
+      }
+    });
+
+    it('keeps heard-fill reconciliation metadata and its wait advice', () => {
+      const held = {
+        ...book,
+        orders: [],
+        plannedStops: undefined,
+        policy: { kind: 'enforced' as const, bufferBps: 0, maxLoss: { kind: 'amount' as const, value: 10 } },
+        extraEntries: [
+          {
+            id: 'first',
+            side: candidate.side,
+            price: at(85),
+            nativeSize: 1.4,
+            marketFilled: false,
+            filled: true as const,
+          },
+          {
+            id: 'second',
+            side: candidate.side,
+            price: at(89),
+            nativeSize: 0.8,
+            marketFilled: false,
+            filled: true as const,
+          },
+        ],
+      };
+      const opening = {
+        ...candidate,
+        legs: [{ price: 100, nativeSize: 2.1, marketFilled: true }],
+        attachedStop: at(78),
+      };
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(held, opening, mode)).toMatchObject({
+          send: false,
+          decision: {
+            unknownBracketEntries: [
+              { orderId: 'first', filled: true },
+              { orderId: 'second', filled: true },
+            ],
+          },
+          message: `Not sent. The fills ${candidate.side} 1.4 at ${at(85)} and ${candidate.side} 0.8 at ${at(89)}, not in the position yet, have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Retry when the position updates.`,
+        });
       }
     });
 

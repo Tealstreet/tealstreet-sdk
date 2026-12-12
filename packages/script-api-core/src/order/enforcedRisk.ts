@@ -269,6 +269,7 @@ export type EnforcedRiskDecision =
       /**
        * With `unknownBracket`, the entries whose stop loss cannot be read. With `beyondLastStop`, when cancelling them
        * clears it: the entries whose unread stop may close the trade before an entry fills, or that may fill after.
+       * Heard fills instead await reconciliation into the position; they are not cancellation targets.
        */
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     };
@@ -597,7 +598,7 @@ interface TradeModel {
   readonly unknown?: ModelUnknown;
   /** With `unknownBracket`: the entries whose bracket cannot be read. */
   readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
-  /** Entries beyond the last stop only because of unread brackets: cancelling these clears it. */
+  /** Unread blockers: verified resting cancellations, or heard fills awaiting the position update. */
   readonly beyondUnknownEntries?: readonly EnforcedRiskUnknownBracketEntry[];
   /** Every working entry the walk finds beyond the last stop (never the candidate): `entriesToClear` names them. */
   readonly beyondCauses?: readonly BeyondCause[];
@@ -2158,6 +2159,11 @@ const refusal = (
 export const decideEnforcedRisk = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision =>
   decideWithBracket(book, candidate).decision;
 
+const canSendOpening = (decision: EnforcedRiskDecision, mode: EnforcedRiskGateMode) =>
+  decision.kind === 'allow' ||
+  decision.kind === 'fits' ||
+  (mode === 'cap' && decision.kind === 'cap' && decision.availableSize > 0);
+
 /** Every leg executes at once (market, no trigger): it is part of the position before anything can flatten it. */
 const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
   candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
@@ -2169,8 +2175,9 @@ const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
 const decideWithBracket = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
+  mode: EnforcedRiskGateMode = 'cap',
 ): { readonly decision: EnforcedRiskDecision; readonly bracketStop?: number | null } => {
-  const strict = exactOpening(book, candidate, decideOpening(book, candidate));
+  const strict = exactOpening(book, candidate, decideOpening(book, candidate, mode));
   const decision =
     strict.kind === 'refuse' && strict.unknownBracketEntries && book.entryStopReplacementOf
       ? {
@@ -2199,7 +2206,11 @@ const decideWithBracket = (
   return { decision: refusal('noStop', pickSizes(exposureOf(book, candidate))) };
 };
 
-const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
+const decideOpening = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  mode: EnforcedRiskGateMode = 'cap',
+): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (policy.kind === 'off') return { kind: 'allow', why: 'modeOff' };
   if (policy.kind === 'exempt') return { kind: 'allow', why: 'exempt' };
@@ -2234,13 +2245,20 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    // A flat book can also refuse the candidate itself; cancellation advice must clear that refusal.
-    const entries =
-      position.nativeSize <= 0 &&
-      before.beyondUnknownEntries?.length &&
-      decideOpening(withoutEntries(book, before.beyondCauses ?? []), candidate).kind === 'refuse'
-        ? undefined
-        : before.beyondUnknownEntries;
+    let entries = before.beyondUnknownEntries;
+    if (position.nativeSize <= 0 && entries?.length) {
+      if (entries.some((entry) => !entry.filled)) {
+        const projected = withoutCancelledRemainders(book, before.beyondCauses ?? []);
+        // Every recursive recheck must remove an entry; possible fills may leave the projection unchanged.
+        const removed =
+          projected.orders.length < book.orders.length ||
+          (projected.extraEntries?.length ?? 0) < (book.extraEntries?.length ?? 0);
+        if (!removed || !canSendOpening(decideOpening(projected, candidate, mode), mode)) entries = undefined;
+      } else if (decideOpening(withoutEntries(book, before.beyondCauses ?? []), candidate).kind === 'refuse') {
+        // Heard fills carry reconciliation advice, not an instruction to cancel them.
+        entries = undefined;
+      }
+    }
     return refusal('beyondLastStop', exposure, undefined, entries);
   }
   if (before.stopState === 'none') {
@@ -2785,14 +2803,8 @@ const openingBlockerAdvice = (
     (cause) => !cause.filled && (cause.bracketUnread === true || (cause.stop !== null && !validPrice(cause.stop))),
   );
   if (blockers.length === 0) return undefined;
-  const admits = (projected: EnforcedRiskBook) => {
-    const decision = decideWithBracket(projected, candidate).decision;
-    return (
-      decision.kind === 'allow' ||
-      decision.kind === 'fits' ||
-      (mode === 'cap' && decision.kind === 'cap' && decision.availableSize > 0)
-    );
-  };
+  const admits = (projected: EnforcedRiskBook) =>
+    canSendOpening(decideWithBracket(projected, candidate, mode).decision, mode);
   const cancellable = cancellableEntries(book, side);
   const toCancel = blockers.filter(
     (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
@@ -2810,19 +2822,7 @@ const openingBlockerAdvice = (
     return unrepaired;
   });
   if (toCancel.length > 0) {
-    const cancelled = withoutEntries(book, toCancel);
-    // A cancel cannot undo a heard or possible fill, or retract an in-flight market send.
-    const projected = {
-      ...cancelled,
-      orders: book.orders.filter((order) => cancelled.orders.includes(order) || book.worstFillOf?.(order)),
-      extraEntries: book.extraEntries?.filter(
-        (entry) =>
-          cancelled.extraEntries?.includes(entry) ||
-          entry.worstFill ||
-          entry.filled ||
-          (entry.marketFilled && entry.trigger === undefined),
-      ),
-    };
+    const projected = withoutCancelledRemainders(book, toCancel);
     if (admits(projected)) return refusalMessage('beyondLastStop', repairs);
   }
   const repair = repairs.find((entry) => validPrice(entry.addStopAt));
@@ -2855,7 +2855,7 @@ export const enforceOpeningRisk = (
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode,
 ): EnforcedRiskOutcome => {
-  const { decision, bracketStop } = decideWithBracket(book, candidate);
+  const { decision, bracketStop } = decideWithBracket(book, candidate, mode);
   const sent = (opening: number, capped: boolean): EnforcedRiskOutcome => {
     const sends = sendsOf(book, candidate, decision, opening, bracketStop);
     return {
@@ -3604,6 +3604,22 @@ const withoutEntries = (book: EnforcedRiskBook, cancelled: readonly BeyondCause[
     ...book,
     orders: book.orders.filter((order) => !sources.has(order)),
     ...(book.extraEntries ? { extraEntries: book.extraEntries.filter((entry) => !sources.has(entry)) } : {}),
+  };
+};
+
+/** A cancel removes resting remainders, never possible/heard fills or an in-flight market send. */
+const withoutCancelledRemainders = (book: EnforcedRiskBook, entries: readonly BeyondCause[]): EnforcedRiskBook => {
+  const cancelled = withoutEntries(book, entries);
+  return {
+    ...cancelled,
+    orders: book.orders.filter((order) => cancelled.orders.includes(order) || book.worstFillOf?.(order)),
+    extraEntries: book.extraEntries?.filter(
+      (entry) =>
+        cancelled.extraEntries?.includes(entry) ||
+        entry.worstFill ||
+        entry.filled ||
+        (entry.marketFilled && entry.trigger === undefined),
+    ),
   };
 };
 

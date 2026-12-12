@@ -438,7 +438,9 @@ entries } }` names every entry the trader can cancel (working rows and
   a plan or only the candidate's own attached stop. Other flat-book refusals name the
   unread blockers without promising a repair. Any cancellation or confirmed stop replacement
   offered in the message is probed against the requested opening in its gate mode. Cancellation
-  probes retain market sends, heard fills and possible unheard fills (`worstFill`), including shared-id layers. Known
+  probes and flat-book cancellation metadata retain market sends, heard fills and possible unheard fills
+  (`worstFill`), including shared-id layers, and check the requested gate mode. An unchanged projection
+  cannot clear a refusal; recursive metadata probes must remove an entry. Known
   row or reservation brackets and surviving venue-stop coverage still count.
   Known amend alternatives alone do not prove attachment. Heard fills retain
   the explicit Clear override described below; they are not future resting fills.
