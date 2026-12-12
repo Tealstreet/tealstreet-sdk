@@ -2457,6 +2457,11 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token freshness**: browser/worker caches and custom refresh caches
+  renew within 60 seconds of expiry, using the same margin as scheduled refresh.
+  Every lookup rechecks wall time after suspension; a near-expiry token cannot
+  satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
   a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
