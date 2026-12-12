@@ -28,9 +28,9 @@ wire price. Mid/mark eligibility alone does not establish passivity. Missing/sta
 quotes get one bounded on-demand depth read after sizing; unavailable or crossing
 evidence refuses NotSent before release, including HIP-3. A later venue refusal can
 still report a cancelled original. Socket retirement clears retained BBO evidence.
-At sizing, a quote with less than one second of freshness left counts as missing,
-because HL pushes bbo only on change and a quiet book's quote can expire before
-release (F3N).
+A quote still fresh at sizing proceeds without an optional headroom wait (TEAL-498);
+the extra read could exhaust the amend deadline. Preparation and release still check
+freshness. A linked entry crossing the BBO gets the typed protective-amend warning.
 
 A price-only native modify of an unfilled `normalTpsl` entry keeps its children
 (live 2026-12-09), so the sizing read admits it (`Job::linked_entry`). Other linked
