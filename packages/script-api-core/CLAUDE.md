@@ -339,7 +339,14 @@ before editing:
   can be listed, TEAL-491 admits those no world is worse for (below). One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
-  that stranded such an entry for real). Otherwise `'snap'` moves the stop to
+  that stranded such an entry for real). One left beyond only because its own
+  bracket cannot be read is not set aside for the loss check: that bracket may
+  exist, so it is walked carrying it at the record (TEAL-494: long 1 @ 100,
+  whole stop 94, sized stop for 2 at 80.25, a stopless buy for 1 at 97.5 and
+  an unread buy for 1 at 76.5, record 70.75, max loss 20; 94 → 99.5 took the
+  world where the unread buy carries its stop from 15.60 to 23.84 and passed;
+  it now refuses `exceedsMaxLoss`, naming that buy, or snaps to 97.49).
+  Otherwise `'snap'` moves the stop to
   the nearest tick between the old and new price that passes (verified by
   the walk, so one tick past an entry, never at its price: a stop fires on a
   touch, before an entry at its price can fill), and `'refuse'`, or a snap
