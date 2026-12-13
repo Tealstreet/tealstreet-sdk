@@ -2140,7 +2140,7 @@
     "trading": true,
     "openOrders": true,
     "positions": true,
-    "incomeRange": true,
+    "incomeRange": false,
     "closedPnl": false,
     "optionChain": false,
     "optionChains": false,
