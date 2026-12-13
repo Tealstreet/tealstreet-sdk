@@ -870,25 +870,31 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                 "Canceled" | "Rejected" | "Deactivated" => OrderStatus::Canceled,
                 _ => return None,
             };
+            // Mainnet rows of this endpoint carry no `stopPxRp`; only a present one is checked.
             let trigger = match row.stop_px_rp.as_ref() {
-                Some(value) => value.value()?,
+                Some(value) => value.value().filter(|v| v.is_finite() && *v > 0.0)?,
                 None => 0.0,
             };
+            let amount = row.order_qty_rq.value().filter(|v| *v >= 0.0)?;
+            let conditional = matches!(
+                row.ord_type,
+                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched"
+            );
+            // A qty-0 conditional closes the whole position (an entry's attached SL/TP).
+            let reduce_only =
+                row.reduce_only || row.close_on_trigger || conditional && amount == 0.0;
             let mut kind = match row.ord_type {
                 "Limit" => OrderType::Limit,
-                "Market" => OrderType::Market,
-                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched"
-                    if row.reduce_only || row.close_on_trigger =>
-                {
-                    match (row.stop_direction, side) {
-                        ("Rising", "sell") | ("Falling", "buy") => OrderType::TakeProfit,
-                        ("Falling", "sell") | ("Rising", "buy") => OrderType::StopLoss,
-                        _ => return None,
-                    }
-                }
-                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched" => {
-                    OrderType::Conditional
-                }
+                // Venue-initiated closes (liquidation, deleverage) have no order type.
+                "Market" | "UNSPECIFIED" => OrderType::Market,
+                _ if conditional && reduce_only => match (row.stop_direction, side) {
+                    ("Rising", "sell") | ("Falling", "buy") => OrderType::TakeProfit,
+                    ("Falling", "sell") | ("Rising", "buy") => OrderType::StopLoss,
+                    // Refused rows report no direction; any other value still fails closed.
+                    ("UNSPECIFIED", _) => OrderType::Conditional,
+                    _ => return None,
+                },
+                _ if conditional => OrderType::Conditional,
                 _ => return None,
             };
             if row.peg_price_type == "TrailingStopPeg" {
@@ -896,31 +902,12 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
             } else if !matches!(row.peg_price_type, "" | "UNSPECIFIED") {
                 return None;
             }
-            if matches!(
-                kind,
-                OrderType::Conditional
-                    | OrderType::StopLoss
-                    | OrderType::TakeProfit
-                    | OrderType::TrailingStopLoss
-            ) && trigger <= 0.0
-            {
-                return None;
-            }
             let price = row.price_rp.value().filter(|v| *v >= 0.0)?;
-            let amount = row
-                .order_qty_rq
-                .value()
-                .filter(|v| *v > 0.0 || *v == 0.0 && row.close_on_trigger)?;
             let filled = row
                 .cum_qty_rq
                 .value()
                 .filter(|v| *v >= 0.0 && (amount == 0.0 || *v <= amount))?;
-            if row.order_id.is_empty()
-                || row.action_time_ns == 0
-                || row.transact_time_ns == 0
-                || !trigger.is_finite()
-                || trigger < 0.0
-            {
+            if row.order_id.is_empty() || row.action_time_ns == 0 || row.transact_time_ns == 0 {
                 return None;
             }
             let timestamp = milliseconds(row.action_time_ns);
@@ -942,7 +929,7 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                         price: if trigger > 0.0 { trigger } else { price },
                         amount,
                         filled,
-                        reduce_only: row.reduce_only || row.close_on_trigger,
+                        reduce_only,
                         created_time: timestamp,
                         updated_time: milliseconds(row.transact_time_ns),
                     });
