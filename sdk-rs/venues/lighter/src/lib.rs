@@ -1158,12 +1158,14 @@ impl Venue for Lighter {
         (state != venue_state::VenueState::default()).then(|| state.encode())
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, bytes: &[u8]) {
+        // An unreadable state still replaces the rows before it, so nothing it superseded
+        // can keep granting protective provenance (F7X).
+        self.protection.originals.clear();
+        self.protection.frame_originals.clear();
         let Some(state) = venue_state::VenueState::decode(bytes) else {
             cx.venue_state_unreadable("Unreadable Lighter venue state from the data source");
             return;
         };
-        self.protection.originals.clear();
-        self.protection.frame_originals.clear();
         if let Some(account) = state.account_index
             && !self.apply_account_index(cx, account)
         {

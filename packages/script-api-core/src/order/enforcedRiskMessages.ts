@@ -48,6 +48,19 @@ export type EnforcedRiskMessageInfo =
     }
   | { readonly kind: 'stopCloseWarning'; readonly params: { readonly entries: Entries } }
   | {
+      readonly kind: 'unboundedTrade';
+      /** `cancellable: false`: some named resting entry cannot be cancelled now, so only a stop is offered. */
+      readonly params: {
+        readonly entries: Entries;
+        readonly preceding?: EnforcedRiskMessageInfo;
+        readonly cancellable?: false;
+      };
+    }
+  | {
+      readonly kind: 'stopEditUnbounded';
+      readonly params: { readonly refusal?: EnforcedRiskMessageInfo; readonly entries: Entries };
+    }
+  | {
       readonly kind: 'stopEntriesStranded';
       readonly params: {
         readonly action: StopAction;

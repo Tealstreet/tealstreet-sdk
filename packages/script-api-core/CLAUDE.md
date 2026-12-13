@@ -4,6 +4,16 @@ Spec source of truth: [`docs/custom-scripts/SPEC.md`](../../docs/custom-scripts/
 
 ## Review notes
 
+Property tests default to at most about 60 s per test on CI. Root `yarn test`
+fails any default-run test over 120 s through the shared reporter. Preserve
+assertions when lowering a default, document the old count and measured CI
+time beside it, and put full sweeps behind a descriptive `*_RUNS` variable.
+A full sweep needs per-test options `{ meta: { testBudget: { runsEnv, reason } } }`; only
+that variable's positive integer value activates its visible exception. See
+root `CONTRIBUTING.md` for the reporter, duration artifact and commands.
+Default-run tests do not assert wall-clock time; the enforced-risk drag-frame
+bounds run only with `DRAG_FRAME_TIMING=1`.
+
 - **`api.exchange.runCommand` depth is a recursion guard, not a parallelism
   limiter.** The spec describes capping recursive `runCommand` dispatch
   (for example script -> runCommand -> script -> runCommand). Current
@@ -109,6 +119,19 @@ before editing:
   stops beyond, and an entry that opens a position no stop beyond it covers
   makes the loss unbounded (`beyondLastStop`). Sized and laddered stops beyond
   it count. This is gate-only; the chart's walk still ends at the stop.
+- **A flat before a bracket fills remains a start for later phases.** The
+  whole-position bound must retain it even when the phase never reached the
+  bracketed entry. A later partial fill can install a Full bracket, a tied sized
+  stop can flatten it and remove that bracket, and another entry can then fill
+  without protection. Complete-fill walks alone do not bound that path.
+- **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
+  admission, but keep its budget at Infinity. `warning` on the budget and the
+  stop-edit decision names the stranded entries and tells the host to cancel
+  them or add readable protection. Risk-adding sends still refuse; their text
+  and metadata carry the same warning, after TEAL-540's verified flat-book advice.
+  An opening's warning offers cancellation only when every named resting entry
+  is cancellable now at its exact terms; otherwise it offers only a stop
+  (`cancellable: false`), never an anonymous reservation or a market layer.
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too
@@ -1185,7 +1208,7 @@ account, symbol, { at, hedged })` reserves each working opening row no
   journal per trade leg carries `baseline` (null while blind), `baselineAt`
   and the unabsorbed fills (`sendId?`, `clearedSide?`, `signedNative`,
   `price`, `heardAt`). `enforcedRisk.test.ts` checks, over
-  20,000 seeded runs (300 s timeout: CI is far slower than a laptop), that the
+  a bounded seeded sample (`RISK_LEDGER_RUNS=40000` for the full sweep), that the
   gate's book covers what the venue may still put on the trade on each side:
   in size after every step, and in committed loss at a random quarter of them
   (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat), and
@@ -1328,8 +1351,9 @@ outward. Rules worth knowing:
   with the reason it cannot move a stop without a gap.
   `autoStopPlacesBeforeCancel` names the sized-stop venues whose amend is a
   cancel then a new order (Bitrue): the host places the new stop first and
-  cancels the old one after, both reduce-only, falling back to the amend's gap
-  only where the venue refuses the second stop.
+  cancels the old one after, both reduce-only. Where the venue refuses the
+  second stop the host keeps the old one and warns; it never falls back to the
+  amend's cancel-then-place gap.
 - **An opening order no stop fits is sized down, not refused**
   (`autoStopOpening`, the 2026-12-11 "every entry point caps" rule). Where
   `autoStopPrice` answers `noFit` for the whole order, a whole-lot bisection
