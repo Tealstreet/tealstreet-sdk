@@ -37,8 +37,9 @@ export type Market = {
     readonly isolatedOnly?: boolean;
     /**
      * Whether this market accepts a reduce-only MARKET order. Unknown is false.
+     * Optional in TypeScript so callers' older Market literals stay valid.
      */
-    readonly reduceOnlyMarket: boolean;
+    readonly reduceOnlyMarket?: boolean;
     readonly info?: any;
     readonly takerFee?: number;
     readonly makerFee?: number;

@@ -205,7 +205,7 @@ it('reads venue reduce-only enforcement as false until a record says otherwise (
   running.push(unloaded);
   expect(enforcesReduceOnly(unloaded.capabilities)).toBe(false);
   expect(enforcesReduceOnly(undefined)).toBe(false);
-  expect(unloaded.capabilities.reduceOnlyMarket).toBe(false);
+  expect(unloaded.capabilities.reduceOnlyMarket).toBeUndefined();
   expect(make('bybit', { reduceOnlyMarket: true }).exchange.capabilities.reduceOnlyMarket).toBe(true);
   // An older engine's record has no such flag.
   expect(enforcesReduceOnly({ orderReadCovers: true })).toBe(false);

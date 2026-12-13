@@ -965,7 +965,7 @@ export class RustEngineExchange extends BaseExchange {
       answers.optionChains = false;
     }
     if (options?.accountGreeks !== 'venue') answers.accountGreeks = false;
-    return { ...this.capabilityRecord, ...answers, reduceOnlyMarket: this.capabilityRecord?.reduceOnlyMarket === true };
+    return { ...this.capabilityRecord, ...answers };
   }
 
   /** Venue-specific answers wait for the engine rather than guessing from the base contract. */

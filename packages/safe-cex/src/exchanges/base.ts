@@ -318,8 +318,7 @@ export const CAPABILITY_METHODS = {
 } as const satisfies Record<string, BaseCapabilityMethod>;
 
 /** What this venue can answer. The only supported way to ask; never inspect the methods. */
-export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> &
-  Partial<EngineCapabilities> & { reduceOnlyMarket: boolean };
+export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> & Partial<EngineCapabilities>;
 
 /**
  * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
@@ -851,7 +850,7 @@ export class BaseExchange implements Exchange {
   loadCapabilities = async (): Promise<ExchangeCapabilities> => this.capabilities;
 
   get capabilities(): ExchangeCapabilities {
-    const answers = { reduceOnlyMarket: false } as ExchangeCapabilities;
+    const answers = {} as ExchangeCapabilities;
     for (const [capability, method] of Object.entries(CAPABILITY_METHODS) as Array<
       [keyof typeof CAPABILITY_METHODS, BaseCapabilityMethod]
     >)

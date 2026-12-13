@@ -8,5 +8,6 @@ export type Market = { id: string, symbol: string, prettySymbol?: string, base: 
 isolatedOnly?: boolean, 
 /**
  * Whether this market accepts a reduce-only MARKET order. Unknown is false.
+ * Optional in TypeScript so callers' older Market literals stay valid.
  */
-reduceOnlyMarket: boolean, info?: any, takerFee?: number, makerFee?: number, };
+reduceOnlyMarket?: boolean, info?: any, takerFee?: number, makerFee?: number, };

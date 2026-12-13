@@ -34,6 +34,8 @@ const sharedGreeks: OptionGreeks = publicGreeks;
 const minimal: Market = { id: 'native-id', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT',
  active: false, reduceOnlyMarket: false, precision: { amount: 0.01, price: 0.1 },
  limits: { amount: { min: 0, max: 0 }, leverage: { min: 0, max: 0 } } };
+const callerLiteralWithoutCapability: Market = { id: 'x', symbol: 'x', base: 'x', quote: 'x', active: true,
+ precision: minimal.precision, limits: minimal.limits };
 const option: NonNullable<Market['option']> = { underlying: 'BTC', expiry: 0, strike: 0,
  right: 'call', style: 'european', settlement: 'cash', premiumAsset: 'USDT', settleAsset: 'USDT',
  chain: 'BTCUSDT', index: 'BTCUSDT', settlementPrice: null };
@@ -54,17 +56,15 @@ m.limits.amount.max = 1;
 m.reduceOnlyMarket = false;
 const badExpiry: NonNullable<Market['option']> = { ...option, expiry: null };
 const badRight: NonNullable<Market['option']> = { ...option, right: 'CALL' };
-const badMarket: Market = { id: 'x', symbol: 'x', base: 'x', quote: 'x', active: true, reduceOnlyMarket: false, precision: { amount: 1, price: 1 } };
-const missingCapability: Market = { id: 'x', symbol: 'x', base: 'x', quote: 'x', active: true, precision: minimal.precision, limits: minimal.limits };`;
+const badMarket: Market = { id: 'x', symbol: 'x', base: 'x', quote: 'x', active: true, reduceOnlyMarket: false, precision: { amount: 1, price: 1 } };`;
   host.getSourceFile = (file, version, ...args) => file === fixture
     ? ts.createSourceFile(file, invalidSource, version, true) : original(file, version, ...args);
   const invalid = ts.createProgram([fixture], options, host);
   const errors = ts.getPreEmitDiagnostics(invalid);
-  assert.equal(errors.length, 8);
+  assert.equal(errors.length, 7);
   const messages = errors.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
   for (const field of ['id', 'amount', 'max', 'reduceOnlyMarket']) assert(messages.some(message => message.includes(field) && message.includes('read-only')));
   assert(messages.some(message => message.includes('null')));
   assert(messages.some(message => message.includes('CALL')));
   assert(messages.some(message => message.includes('limits') && message.includes('missing')));
-  assert(messages.some(message => message.includes('reduceOnlyMarket') && message.includes('missing')));
 });
