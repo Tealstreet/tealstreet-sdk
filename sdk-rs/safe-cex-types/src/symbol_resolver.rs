@@ -127,6 +127,15 @@ fn thousand_base(market: &MarketFacts<'_>) -> Option<String> {
 
 fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
     let mut bases = vec![base_quote(market.symbol, Some(exchange)).base];
+    // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
+    let quote = alias_base(market.quote);
+    let canonical = canonical_of(market.symbol, exchange);
+    if let Some(base) = canonical
+        .strip_suffix(quote.as_str())
+        .filter(|base| !quote.is_empty() && !base.is_empty() && !bases.iter().any(|b| b == base))
+    {
+        bases.push(base.to_owned());
+    }
     bases.extend(thousand_base(market));
     bases
 }
@@ -283,13 +292,17 @@ fn alnum(s: &str) -> bool {
 pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> Option<String> {
     let config = tradingview_venue(exchange).ok()?;
     let venue_name = name(exchange);
-    let raw_base = market.base.to_ascii_uppercase();
-    let base = if matches!(venue_name, "kraken" | "krakenspot") {
-        to_binance(&raw_base, &ExchangeName::Kraken)
-    } else {
-        raw_base
+    // Kraken reports its XBT code in `base` and `quote` (`AAVE/XBT`); TradingView writes BTC.
+    let asset = |code: &str| {
+        let upper = code.to_ascii_uppercase();
+        if matches!(venue_name, "kraken" | "krakenspot") {
+            to_binance(&upper, &ExchangeName::Kraken)
+        } else {
+            upper
+        }
     };
-    let quote = market.quote.to_ascii_uppercase();
+    let base = asset(market.base);
+    let quote = asset(market.quote);
     if !alnum(&base) || !alnum(&quote) {
         return None;
     }
@@ -584,7 +597,7 @@ pub fn resolve_market(
         let by_base: Vec<usize> = (0..markets.len())
             .filter(|&i| market_bases(&markets[i], exchange).contains(&wanted.base))
             .collect();
-        let quote_of = |i: usize| markets[i].quote.to_ascii_uppercase();
+        let quote_of = |i: usize| alias_base(markets[i].quote);
         let with_quote = |q: &str| -> Vec<usize> {
             by_base
                 .iter()
@@ -592,20 +605,23 @@ pub fn resolve_market(
                 .filter(|&i| quote_of(i) == q)
                 .collect()
         };
+        let defaulted = || {
+            default_quote
+                .map(|d| with_quote(&alias_base(d)))
+                .unwrap_or_default()
+        };
         let usd_family = |i: &usize| USD_QUOTES.contains(&quote_of(*i).as_str());
         let tiers: Vec<Vec<usize>> = match &wanted.quote {
             Some(q) if USD_QUOTES.contains(&q.as_str()) => vec![
                 with_quote(q),
-                default_quote
-                    .map(|d| with_quote(&d.to_ascii_uppercase()))
-                    .unwrap_or_default(),
+                defaulted(),
                 by_base.iter().copied().filter(usd_family).collect(),
             ],
             Some(q) => vec![with_quote(q)],
+            // A bare base never lands on a crypto-quoted pair while a USD one is listed.
             None => vec![
-                default_quote
-                    .map(|d| with_quote(&d.to_ascii_uppercase()))
-                    .unwrap_or_default(),
+                defaulted(),
+                by_base.iter().copied().filter(usd_family).collect(),
                 by_base.clone(),
             ],
         };
@@ -626,28 +642,19 @@ pub fn resolve_market(
     {
         return Some(hit);
     }
-    // TradingView and Hyperliquid's own symbols uppercase its `k` (1000) marker:
-    // `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`. Tried last, so a real K ticker wins.
+    // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`
+    // (1000) marker: `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`, `kpepe`. Tried last, so a
+    // listed real K ticker (`KAITO`) always wins.
     let thousand = wanted
         .base
         .strip_prefix('K')
-        .filter(|rest| !rest.is_empty() && hyperliquid_spelling(&query));
+        .filter(|rest| !rest.is_empty());
     thousand.and_then(|rest| {
         by_base_quote(&BaseQuote {
             base: format!("1000{rest}"),
             quote: wanted.quote.clone(),
         })
     })
-}
-
-/// The query is written in Hyperliquid's spelling: its prefix names Hyperliquid, or it
-/// has Hyperliquid's quote-less `{BASE}-PERP` shape.
-fn hyperliquid_spelling(query: &Query<'_>) -> bool {
-    query.prefix.as_deref().is_some_and(|prefix| {
-        known_exchanges_for(prefix)
-            .iter()
-            .any(|e| matches!(name(e), "hyperliquid" | "hyperliquidspot"))
-    }) || query.ticker.to_ascii_uppercase().ends_with("-PERP")
 }
 
 fn canonical_generic(ticker: &str) -> String {

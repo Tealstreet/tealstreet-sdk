@@ -198,15 +198,20 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             .unwrap_or_else(|| symbol.into()),
         "hyperliquidspot" => symbol.replacen('/', "", 1),
         // Kraken spot's wsname keeps two legacy codes: XBT (BTC) and XDG (DOGE).
-        "krakenspot" => {
-            let clean = symbol.replacen('/', "", 1);
-            KRAKEN_SPOT_BASES
+        // Both sides fold: `AAVE/XBT` is AAVEBTC.
+        "krakenspot" => match symbol.split_once('/') {
+            Some((base, quote)) => {
+                format!("{}{}", kraken_spot_asset(base), kraken_spot_asset(quote))
+            }
+            None => KRAKEN_SPOT_BASES
                 .iter()
                 .find_map(|(code, base)| {
-                    clean.strip_prefix(code).map(|rest| format!("{base}{rest}"))
+                    symbol
+                        .strip_prefix(code)
+                        .map(|rest| format!("{base}{rest}"))
                 })
-                .unwrap_or(clean)
-        }
+                .unwrap_or_else(|| symbol.into()),
+        },
         "kraken" | "kucoin" => {
             let exchange = name(exchange);
             let clean = if exchange == "kraken" {
@@ -256,6 +261,13 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
 }
 /// Kraken spot's wsname keeps two legacy base codes.
 const KRAKEN_SPOT_BASES: [(&str, &str); 2] = [("XBT", "BTC"), ("XDG", "DOGE")];
+
+fn kraken_spot_asset(code: &str) -> &str {
+    KRAKEN_SPOT_BASES
+        .iter()
+        .find(|(kraken, _)| *kraken == code)
+        .map_or(code, |(_, asset)| asset)
+}
 
 pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
     let (base, quote) = parse_binance_symbol(symbol);

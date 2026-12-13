@@ -29,7 +29,10 @@ export function parseBinanceSymbol(symbol: string): { base: string; quote: strin
 // ---------------------------------------------------------------------------
 
 /** Kraken spot's wsname keeps two legacy base codes. */
-const KRAKEN_SPOT_BASES: Record<string, string> = { XBT: 'BTC', XDG: 'DOGE' };
+const KRAKEN_SPOT_BASES = new Map([
+  ['XBT', 'BTC'],
+  ['XDG', 'DOGE'],
+]);
 
 /**
  * Convert a symbol from any exchange to Binance canonical format (e.g., BTCUSDT).
@@ -174,11 +177,17 @@ export function toBinance(symbol: string, from: ExchangeName): string {
       return clean;
     }
 
-    // -- Kraken Spot: XBT/USD → BTCUSD, XDG/USD → DOGEUSD (its two legacy codes)
+    // -- Kraken Spot: XBT/USD → BTCUSD, XDG/USD → DOGEUSD, AAVE/XBT → AAVEBTC (both sides fold)
     case 'krakenspot': {
-      const clean = symbol.replace('/', '');
-      const code = Object.keys(KRAKEN_SPOT_BASES).find((c) => clean.startsWith(c));
-      return code ? KRAKEN_SPOT_BASES[code] + clean.slice(code.length) : clean;
+      const slash = symbol.indexOf('/');
+      if (slash >= 0) {
+        const asset = (code: string) => KRAKEN_SPOT_BASES.get(code) ?? code;
+        return asset(symbol.slice(0, slash)) + asset(symbol.slice(slash + 1));
+      }
+      for (const [code, asset] of KRAKEN_SPOT_BASES) {
+        if (symbol.startsWith(code)) return asset + symbol.slice(code.length);
+      }
+      return symbol;
     }
 
     // -- KuCoin Spot: BTC-USDT → BTCUSDT -----------------------------------
@@ -358,7 +367,7 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     // -- Kraken Spot: BTCUSD → XBT/USD, DOGEUSD → XDG/USD -------------------
     case 'krakenspot': {
       const { base, quote } = parseBinanceSymbol(symbol);
-      const krakenBase = Object.keys(KRAKEN_SPOT_BASES).find((code) => KRAKEN_SPOT_BASES[code] === base);
+      const krakenBase = [...KRAKEN_SPOT_BASES].find(([, asset]) => asset === base)?.[0];
       return `${krakenBase ?? base}/${quote}`;
     }
 

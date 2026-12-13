@@ -207,6 +207,15 @@
         "quote": "USDT",
         "active": false,
         "volume24h": null
+      },
+      {
+        "id": "ETHBTC",
+        "symbol": "ETHBTC",
+        "base": "ETH",
+        "quote": "BTC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 99999999999
       }
     ],
     "binanceinverse": [
@@ -403,6 +412,36 @@
         "isSpot": true,
         "isInverse": false,
         "volume24h": 50000
+      },
+      {
+        "id": "AAVE/XBT",
+        "symbol": "AAVE/XBT",
+        "base": "AAVE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 40000
+      },
+      {
+        "id": "AAVE/GBP",
+        "symbol": "AAVE/GBP",
+        "base": "AAVE",
+        "quote": "GBP",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 30000
+      },
+      {
+        "id": "AAVE/EUR",
+        "symbol": "AAVE/EUR",
+        "base": "AAVE",
+        "quote": "EUR",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 900000
       }
     ],
     "kucoin": [
@@ -969,6 +1008,11 @@
       "exchange": "krakenspot",
       "symbol": "XDG/USD",
       "canonical": "DOGEUSD"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "AAVE/XBT",
+      "canonical": "AAVEBTC"
     }
   ],
   "canonicalToVenue": [
@@ -1548,6 +1592,19 @@
         "active": true,
         "isSpot": true,
         "volume24h": 2000000
+      }
+    },
+    {
+      "exchange": "krakenspot",
+      "tv": "KRAKEN:AAVEBTC",
+      "market": {
+        "id": "AAVE/XBT",
+        "symbol": "AAVE/XBT",
+        "base": "AAVE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 40000
       }
     }
   ],
@@ -2215,6 +2272,69 @@
       "symbol": "KAITO-PERP",
       "step": "tradingView",
       "_why": "a real K ticker wins over the k marker"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:AAVEBTC",
+      "symbol": "AAVE/XBT",
+      "step": "tradingView",
+      "_why": "Kraken spot quotes in XBT; TradingView writes BTC"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AAVE/BTC",
+      "symbol": "AAVE/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AAVE",
+      "defaultQuote": "GBP",
+      "symbol": "AAVE/GBP",
+      "step": "baseQuote",
+      "_why": "a default quote no symbol names still picks its market"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "ETH",
+      "defaultQuote": "BTC",
+      "symbol": "ETHBTC",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "ETH",
+      "symbol": "ETHUSDT",
+      "step": "baseQuote",
+      "_why": "ETHBTC's volume is set high: a bare base takes a USD pair before a crypto-quoted one"
+    },
+    {
+      "exchange": "paradex",
+      "markets": "paradex",
+      "input": "kpepe",
+      "symbol": "kPEPE-USD-PERP",
+      "step": "baseQuote",
+      "_why": "typed input loses the case of the k (1000) marker"
+    },
+    {
+      "exchange": "backpack",
+      "markets": "backpack",
+      "input": "KPEPE",
+      "symbol": "kPEPE_USDC_PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "kpepe",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote"
     }
   ]
 }

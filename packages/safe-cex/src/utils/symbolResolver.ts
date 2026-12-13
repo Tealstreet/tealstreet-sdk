@@ -104,8 +104,16 @@ function thousandBase(market: MarketFacts): string | null {
 }
 
 function marketBases(market: MarketFacts, exchange: ExchangeName): string[] {
+  const bases = [baseQuote(market.symbol, exchange).base];
+  // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
+  const quote = aliasBase(market.quote);
+  const canonical = canonicalOf(market.symbol, exchange);
+  if (quote && canonical.length > quote.length && canonical.endsWith(quote)) {
+    const base = canonical.slice(0, canonical.length - quote.length);
+    if (!bases.includes(base)) bases.push(base);
+  }
   const thousand = thousandBase(market);
-  return [baseQuote(market.symbol, exchange).base, ...(thousand ? [thousand] : [])];
+  return thousand ? [...bases, thousand] : bases;
 }
 
 function marketCanonicals(market: MarketFacts, exchange: ExchangeName): string[] {
@@ -230,9 +238,11 @@ const alnum = (s: string) => /^[A-Z0-9]+$/.test(s);
 export function tradingViewSymbol(exchange: ExchangeName, market: MarketFacts): string | null {
   const config = tradingViewVenue(exchange);
   if (typeof config === 'string') return null;
-  const rawBase = upper(market.base);
-  const base = exchange === 'kraken' || exchange === 'krakenspot' ? toBinance(rawBase, 'kraken') : rawBase;
-  const quote = upper(market.quote);
+  // Kraken reports its XBT code in `base` and `quote` (`AAVE/XBT`); TradingView writes BTC.
+  const asset = (code: string) =>
+    exchange === 'kraken' || exchange === 'krakenspot' ? toBinance(upper(code), 'kraken') : upper(code);
+  const base = asset(market.base);
+  const quote = asset(market.quote);
   if (!alnum(base) || !alnum(quote)) return null;
   const spot = market.isSpot === true || config.spot;
   const inverse = market.isInverse ?? config.inverse ?? false;
@@ -421,12 +431,13 @@ export function resolveMarket(
 
   const byBaseQuote = (wanted: BaseQuote): Resolution | null => {
     const byBase = all.filter((i) => marketBases(markets[i], exchange).includes(wanted.base));
-    const quoteOf = (i: number) => upper(markets[i].quote);
+    const quoteOf = (i: number) => aliasBase(markets[i].quote);
     const withQuote = (q: string) => byBase.filter((i) => quoteOf(i) === q);
-    const defaulted = defaultQuote ? withQuote(upper(defaultQuote)) : [];
+    const defaulted = defaultQuote ? withQuote(aliasBase(defaultQuote)) : [];
     const tiers =
       wanted.quote === null
-        ? [defaulted, byBase]
+        ? // A bare base never lands on a crypto-quoted pair while a USD one is listed.
+          [defaulted, byBase.filter((i) => USD_QUOTES.includes(quoteOf(i))), byBase]
         : USD_QUOTES.includes(wanted.quote)
           ? [withQuote(wanted.quote), defaulted, byBase.filter((i) => USD_QUOTES.includes(quoteOf(i)))]
           : [withQuote(wanted.quote)];
@@ -444,18 +455,11 @@ export function resolveMarket(
     const whole = byBaseQuote({ base: aliasBase(stripDecorations(ticker)), quote: null });
     if (whole) return whole;
   }
-  // TradingView and Hyperliquid's own symbols uppercase its `k` (1000) marker:
-  // `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`. Tried last, so a real K ticker wins.
-  if (wanted.base.length > 1 && wanted.base.startsWith('K') && hyperliquidSpelling(query)) {
+  // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`
+  // (1000) marker: `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`, `kpepe`. Tried last, so a
+  // listed real K ticker (`KAITO`) always wins.
+  if (wanted.base.length > 1 && wanted.base.startsWith('K')) {
     return byBaseQuote({ base: `1000${wanted.base.slice(1)}`, quote: wanted.quote });
   }
   return null;
-}
-
-/** Hyperliquid's spelling: the prefix names Hyperliquid, or the quote-less `{BASE}-PERP` shape. */
-function hyperliquidSpelling(query: Query): boolean {
-  const named =
-    query.prefix !== null &&
-    exchangesFor(query.prefix).some((e) => e === 'hyperliquid' || e === 'hyperliquidspot');
-  return named || upper(query.ticker).endsWith('-PERP');
 }
