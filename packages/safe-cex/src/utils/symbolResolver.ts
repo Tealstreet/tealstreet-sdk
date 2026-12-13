@@ -13,6 +13,9 @@ import { KNOWN_QUOTES, toBinance } from './symbolConverter';
  */
 const USD_QUOTES = ['USDT', 'USDC', 'USDG', 'USD1', 'FDUSD', 'USDY', 'USDD', 'USD'];
 
+/** ASCII-only, like Rust's `to_ascii_uppercase`: `ß` must not become `SS`. */
+const upper = (s: string) => s.replace(/[a-z]+/g, (c) => c.toUpperCase());
+
 export interface BaseQuote {
   base: string;
   /** `null` when the symbol names no recognizable quote (`BTC`, `BTC-PERP`). */
@@ -21,9 +24,11 @@ export interface BaseQuote {
 
 function aliasBase(base: string): string {
   // Hyperliquid's lowercase `k` means 1000 (`kPEPE`); a capital K is a ticker (`KAVA`).
-  if (/^k[A-Z0-9]/.test(base)) return `1000${base.slice(1).toUpperCase()}`;
-  const upper = base.toUpperCase();
-  return upper.startsWith('XBT') ? `BTC${upper.slice(3)}` : upper;
+  if (/^k[A-Z0-9]/.test(base)) return `1000${upper(base.slice(1))}`;
+  const upperBase = upper(base);
+  // Kraken spot's DOGE (`XDG/USD`).
+  if (upperBase === 'XDG') return 'DOGE';
+  return upperBase.startsWith('XBT') ? `BTC${upperBase.slice(3)}` : upperBase;
 }
 
 const joinParts = (s: string) => s.replace(/[-_/ ]/g, '');
@@ -39,7 +44,7 @@ function stripDecorations(symbol: string): string {
       break;
     }
   }
-  const upper = s.toUpperCase();
+  const upperS = upper(s);
   for (const [suffix, impliedQuote] of [
     ['-PERP-INTX', 'USDC'],
     ['-SWAP', ''],
@@ -47,7 +52,7 @@ function stripDecorations(symbol: string): string {
     ['-PERP', ''],
     ['PERP', ''],
   ] as const) {
-    if (upper.length > suffix.length && upper.endsWith(suffix)) {
+    if (upperS.length > suffix.length && upperS.endsWith(suffix)) {
       return joinParts(s.slice(0, s.length - suffix.length)) + impliedQuote;
     }
   }
@@ -55,9 +60,9 @@ function stripDecorations(symbol: string): string {
 }
 
 function splitQuote(joined: string): BaseQuote {
-  const upper = joined.toUpperCase();
+  const upperJoined = upper(joined);
   for (const quote of KNOWN_QUOTES) {
-    if (upper.length > quote.length && upper.endsWith(quote)) {
+    if (upperJoined.length > quote.length && upperJoined.endsWith(quote)) {
       return { base: aliasBase(joined.slice(0, joined.length - quote.length)), quote };
     }
   }
@@ -105,7 +110,7 @@ function marketBases(market: MarketFacts, exchange: ExchangeName): string[] {
 
 function marketCanonicals(market: MarketFacts, exchange: ExchangeName): string[] {
   const thousand = thousandBase(market);
-  return [canonicalOf(market.symbol, exchange), ...(thousand ? [thousand + market.quote.toUpperCase()] : [])];
+  return [canonicalOf(market.symbol, exchange), ...(thousand ? [thousand + upper(market.quote)] : [])];
 }
 
 function canonicalGeneric(ticker: string): string {
@@ -225,16 +230,16 @@ const alnum = (s: string) => /^[A-Z0-9]+$/.test(s);
 export function tradingViewSymbol(exchange: ExchangeName, market: MarketFacts): string | null {
   const config = tradingViewVenue(exchange);
   if (typeof config === 'string') return null;
-  const rawBase = market.base.toUpperCase();
+  const rawBase = upper(market.base);
   const base = exchange === 'kraken' || exchange === 'krakenspot' ? toBinance(rawBase, 'kraken') : rawBase;
-  const quote = market.quote.toUpperCase();
+  const quote = upper(market.quote);
   if (!alnum(base) || !alnum(quote)) return null;
   const spot = market.isSpot === true || config.spot;
   const inverse = market.isInverse ?? config.inverse ?? false;
   if ((spot && inverse) || (config.spot && market.isSpot === false)) return null;
   if (config.inverse === false && inverse) return null;
-  const symbol = market.symbol.toUpperCase();
-  const id = market.id.toUpperCase();
+  const symbol = upper(market.symbol);
+  const id = upper(market.id);
   let venue = config.venue;
   if (exchange === 'hyperliquid' && (id.includes(':') || symbol.includes('|'))) {
     // HIP-3: `XYZ|NFLX-PERP` with id `xyz:NFLX` charts as `HIP3XYZ:NFLXUSDC.P`.
@@ -281,32 +286,47 @@ interface Query {
   spotExplicit: boolean;
 }
 
+/** A ccxt perp id (`BTC/USDT:USDT`) without its settle coin, and whether it had one. */
+function withoutCcxtSettle(raw: string): [string, boolean] {
+  const colon = raw.lastIndexOf(':');
+  if (colon < 0) return [raw, false];
+  const pair = raw.slice(0, colon);
+  const settle = raw.slice(colon + 1);
+  return pair.includes('/') && /^[A-Za-z0-9]+$/.test(settle) ? [pair, true] : [raw, false];
+}
+
 function parseQuery(raw: string): Query {
+  const [body, ccxtPerp] = withoutCcxtSettle(raw);
   let prefix: string | null = null;
-  let rest = raw;
-  const colon = raw.indexOf(':');
-  if (colon > 0 && colon < raw.length - 1 && /^[A-Za-z0-9]+$/.test(raw.slice(0, colon))) {
-    prefix = raw.slice(0, colon).toUpperCase();
+  let rest = body;
+  const colon = body.indexOf(':');
+  if (colon > 0 && colon < body.length - 1 && /^[A-Za-z0-9]+$/.test(body.slice(0, colon))) {
+    prefix = upper(body.slice(0, colon));
     // A TradingView HIP-3 chart writes `DEX:ASSET-PERP` for `DEX|ASSET-PERP`.
-    rest = raw.slice(colon + 1).replace(':', '|');
+    rest = body.slice(colon + 1).replace(':', '|');
   }
   for (const suffix of ['.PM', '.PI', '.P']) {
-    if (rest.toUpperCase().endsWith(suffix)) {
+    if (upper(rest).endsWith(suffix)) {
       rest = rest.slice(0, rest.length - suffix.length);
       break;
     }
   }
-  const upper = rest.toUpperCase();
-  const tvSuffix = raw.length !== rest.length + (prefix === null ? 0 : prefix.length + 1);
-  const perpWritten = upper.includes('PERP') || upper.includes('SWAP') || tvSuffix;
-  return { raw, prefix, ticker: rest, spotExplicit: !perpWritten && (upper.includes('/') || upper.endsWith('SPOT')) };
+  const upperRest = upper(rest);
+  const tvSuffix = body.length !== rest.length + (prefix === null ? 0 : prefix.length + 1);
+  const perpWritten = ccxtPerp || upperRest.includes('PERP') || upperRest.includes('SWAP') || tvSuffix;
+  return {
+    raw,
+    prefix,
+    ticker: rest,
+    spotExplicit: !perpWritten && (upperRest.includes('/') || upperRest.endsWith('SPOT')),
+  };
 }
 
-const eq = (a: string, b: string) => a.toUpperCase() === b.toUpperCase();
+const eq = (a: string, b: string) => upper(a) === upper(b);
 
 function kindRank(market: MarketFacts, spotExplicit: boolean): number {
   const spot = market.isSpot === true;
-  const dated = market.isExpiring === true || isDated(market.symbol.toUpperCase());
+  const dated = market.isExpiring === true || isDated(upper(market.symbol));
   if (spot) return spotExplicit ? 2 : 0;
   if (!dated) return spotExplicit ? 1 : 2;
   return spotExplicit ? 0 : 1;
@@ -399,20 +419,43 @@ export function resolveMarket(
   );
   if (canonical) return canonical;
 
+  const byBaseQuote = (wanted: BaseQuote): Resolution | null => {
+    const byBase = all.filter((i) => marketBases(markets[i], exchange).includes(wanted.base));
+    const quoteOf = (i: number) => upper(markets[i].quote);
+    const withQuote = (q: string) => byBase.filter((i) => quoteOf(i) === q);
+    const defaulted = defaultQuote ? withQuote(upper(defaultQuote)) : [];
+    const tiers =
+      wanted.quote === null
+        ? [defaulted, byBase]
+        : USD_QUOTES.includes(wanted.quote)
+          ? [withQuote(wanted.quote), defaulted, byBase.filter((i) => USD_QUOTES.includes(quoteOf(i)))]
+          : [withQuote(wanted.quote)];
+    for (const tier of tiers) {
+      const hit = found('baseQuote', tier);
+      if (hit) return hit;
+    }
+    return null;
+  };
   const wanted = baseQuote(ticker);
-  const byBase = all.filter((i) => marketBases(markets[i], exchange).includes(wanted.base));
-  const quoteOf = (i: number) => markets[i].quote.toUpperCase();
-  const withQuote = (q: string) => byBase.filter((i) => quoteOf(i) === q);
-  const defaulted = defaultQuote ? withQuote(defaultQuote.toUpperCase()) : [];
-  const tiers =
-    wanted.quote === null
-      ? [defaulted, byBase]
-      : USD_QUOTES.includes(wanted.quote)
-        ? [withQuote(wanted.quote), defaulted, byBase.filter((i) => USD_QUOTES.includes(quoteOf(i)))]
-        : [withQuote(wanted.quote)];
-  for (const tier of tiers) {
-    const hit = found('baseQuote', tier);
-    if (hit) return hit;
+  const hit = byBaseQuote(wanted);
+  if (hit) return hit;
+  // A bare base that ends like a quote (`EURUSD`, `PYUSD`): the whole ticker is the base.
+  if (wanted.quote !== null) {
+    const whole = byBaseQuote({ base: aliasBase(stripDecorations(ticker)), quote: null });
+    if (whole) return whole;
+  }
+  // TradingView and Hyperliquid's own symbols uppercase its `k` (1000) marker:
+  // `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`. Tried last, so a real K ticker wins.
+  if (wanted.base.length > 1 && wanted.base.startsWith('K') && hyperliquidSpelling(query)) {
+    return byBaseQuote({ base: `1000${wanted.base.slice(1)}`, quote: wanted.quote });
   }
   return null;
+}
+
+/** Hyperliquid's spelling: the prefix names Hyperliquid, or the quote-less `{BASE}-PERP` shape. */
+function hyperliquidSpelling(query: Query): boolean {
+  const named =
+    query.prefix !== null &&
+    exchangesFor(query.prefix).some((e) => e === 'hyperliquid' || e === 'hyperliquidspot');
+  return named || upper(query.ticker).endsWith('-PERP');
 }

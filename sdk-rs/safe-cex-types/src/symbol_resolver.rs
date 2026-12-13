@@ -32,6 +32,10 @@ fn alias_base(base: &str) -> String {
         return format!("1000{}", rest.to_ascii_uppercase());
     }
     let upper = base.to_ascii_uppercase();
+    if upper == "XDG" {
+        // Kraken spot's DOGE (`XDG/USD`).
+        return "DOGE".into();
+    }
     match upper.strip_prefix("XBT") {
         Some(rest) => format!("BTC{rest}"),
         None => upper,
@@ -392,10 +396,25 @@ struct Query<'a> {
     spot_explicit: bool,
 }
 
+/// A ccxt perp id (`BTC/USDT:USDT`) without its settle coin, and whether it had one.
+fn without_ccxt_settle(raw: &str) -> (&str, bool) {
+    match raw.rsplit_once(':') {
+        Some((pair, settle))
+            if pair.contains('/')
+                && !settle.is_empty()
+                && settle.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (pair, true)
+        }
+        _ => (raw, false),
+    }
+}
+
 fn parse_query(raw: &str) -> Query<'_> {
+    let (body, ccxt_perp) = without_ccxt_settle(raw);
     let mut prefix = None;
-    let mut rest = raw.to_owned();
-    if let Some((head, tail)) = raw.split_once(':')
+    let mut rest = body.to_owned();
+    if let Some((head, tail)) = body.split_once(':')
         && !head.is_empty()
         && head.bytes().all(|b| b.is_ascii_alphanumeric())
         && !tail.is_empty()
@@ -406,9 +425,10 @@ fn parse_query(raw: &str) -> Query<'_> {
     }
     rest.truncate(without_tv_suffix(&rest).len());
     let upper = rest.to_ascii_uppercase();
-    let perp_written = upper.contains("PERP")
+    let perp_written = ccxt_perp
+        || upper.contains("PERP")
         || upper.contains("SWAP")
-        || raw.len() != rest.len() + prefix.as_ref().map_or(0, |p| p.len() + 1);
+        || body.len() != rest.len() + prefix.as_ref().map_or(0, |p| p.len() + 1);
     Query {
         raw,
         prefix,
@@ -550,7 +570,6 @@ pub fn resolve_market(
         );
     }
     let canonical: Vec<usize> = all
-        .clone()
         .filter(|&i| {
             market_canonicals(&markets[i], exchange)
                 .iter()
@@ -561,38 +580,74 @@ pub fn resolve_market(
         return Some(hit);
     }
 
+    let by_base_quote = |wanted: &BaseQuote| -> Option<Resolution> {
+        let by_base: Vec<usize> = (0..markets.len())
+            .filter(|&i| market_bases(&markets[i], exchange).contains(&wanted.base))
+            .collect();
+        let quote_of = |i: usize| markets[i].quote.to_ascii_uppercase();
+        let with_quote = |q: &str| -> Vec<usize> {
+            by_base
+                .iter()
+                .copied()
+                .filter(|&i| quote_of(i) == q)
+                .collect()
+        };
+        let usd_family = |i: &usize| USD_QUOTES.contains(&quote_of(*i).as_str());
+        let tiers: Vec<Vec<usize>> = match &wanted.quote {
+            Some(q) if USD_QUOTES.contains(&q.as_str()) => vec![
+                with_quote(q),
+                default_quote
+                    .map(|d| with_quote(&d.to_ascii_uppercase()))
+                    .unwrap_or_default(),
+                by_base.iter().copied().filter(usd_family).collect(),
+            ],
+            Some(q) => vec![with_quote(q)],
+            None => vec![
+                default_quote
+                    .map(|d| with_quote(&d.to_ascii_uppercase()))
+                    .unwrap_or_default(),
+                by_base.clone(),
+            ],
+        };
+        tiers
+            .into_iter()
+            .find_map(|tier| found(MatchStep::BaseQuote, tier))
+    };
     let wanted = base_quote(ticker, None);
-    let by_base: Vec<usize> = all
-        .filter(|&i| market_bases(&markets[i], exchange).contains(&wanted.base))
-        .collect();
-    let quote_of = |i: usize| markets[i].quote.to_ascii_uppercase();
-    let with_quote = |q: &str| -> Vec<usize> {
-        by_base
+    if let Some(hit) = by_base_quote(&wanted) {
+        return Some(hit);
+    }
+    // A bare base that ends like a quote (`EURUSD`, `PYUSD`): the whole ticker is the base.
+    if wanted.quote.is_some()
+        && let Some(hit) = by_base_quote(&BaseQuote {
+            base: alias_base(&strip_decorations(ticker)),
+            quote: None,
+        })
+    {
+        return Some(hit);
+    }
+    // TradingView and Hyperliquid's own symbols uppercase its `k` (1000) marker:
+    // `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`. Tried last, so a real K ticker wins.
+    let thousand = wanted
+        .base
+        .strip_prefix('K')
+        .filter(|rest| !rest.is_empty() && hyperliquid_spelling(&query));
+    thousand.and_then(|rest| {
+        by_base_quote(&BaseQuote {
+            base: format!("1000{rest}"),
+            quote: wanted.quote.clone(),
+        })
+    })
+}
+
+/// The query is written in Hyperliquid's spelling: its prefix names Hyperliquid, or it
+/// has Hyperliquid's quote-less `{BASE}-PERP` shape.
+fn hyperliquid_spelling(query: &Query<'_>) -> bool {
+    query.prefix.as_deref().is_some_and(|prefix| {
+        known_exchanges_for(prefix)
             .iter()
-            .copied()
-            .filter(|&i| quote_of(i) == q)
-            .collect()
-    };
-    let usd_family = |i: &usize| USD_QUOTES.contains(&quote_of(*i).as_str());
-    let tiers: Vec<Vec<usize>> = match &wanted.quote {
-        Some(q) if USD_QUOTES.contains(&q.as_str()) => vec![
-            with_quote(q),
-            default_quote
-                .map(|d| with_quote(&d.to_ascii_uppercase()))
-                .unwrap_or_default(),
-            by_base.iter().copied().filter(usd_family).collect(),
-        ],
-        Some(q) => vec![with_quote(q)],
-        None => vec![
-            default_quote
-                .map(|d| with_quote(&d.to_ascii_uppercase()))
-                .unwrap_or_default(),
-            by_base.clone(),
-        ],
-    };
-    tiers
-        .into_iter()
-        .find_map(|tier| found(MatchStep::BaseQuote, tier))
+            .any(|e| matches!(name(e), "hyperliquid" | "hyperliquidspot"))
+    }) || query.ticker.to_ascii_uppercase().ends_with("-PERP")
 }
 
 fn canonical_generic(ticker: &str) -> String {

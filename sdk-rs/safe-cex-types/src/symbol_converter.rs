@@ -197,12 +197,15 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             .map(|base| format!("{base}USDC"))
             .unwrap_or_else(|| symbol.into()),
         "hyperliquidspot" => symbol.replacen('/', "", 1),
+        // Kraken spot's wsname keeps two legacy codes: XBT (BTC) and XDG (DOGE).
         "krakenspot" => {
             let clean = symbol.replacen('/', "", 1);
-            match clean.strip_prefix("XBT") {
-                Some(rest) => format!("BTC{rest}"),
-                None => clean,
-            }
+            KRAKEN_SPOT_BASES
+                .iter()
+                .find_map(|(code, base)| {
+                    clean.strip_prefix(code).map(|rest| format!("{base}{rest}"))
+                })
+                .unwrap_or(clean)
         }
         "kraken" | "kucoin" => {
             let exchange = name(exchange);
@@ -251,6 +254,9 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
         _ => symbol.into(),
     }
 }
+/// Kraken spot's wsname keeps two legacy base codes.
+const KRAKEN_SPOT_BASES: [(&str, &str); 2] = [("XBT", "BTC"), ("XDG", "DOGE")];
+
 pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
     let (base, quote) = parse_binance_symbol(symbol);
     match name(exchange) {
@@ -267,7 +273,13 @@ pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
         "hyperliquid" => format!("{base}-PERP"),
         "derive" => format!("{base}USDC"),
         "hyperliquidspot" => format!("{base}/{quote}"),
-        "krakenspot" => format!("{}/{quote}", if base == "BTC" { "XBT" } else { base }),
+        "krakenspot" => format!(
+            "{}/{quote}",
+            KRAKEN_SPOT_BASES
+                .iter()
+                .find(|(_, canonical)| *canonical == base)
+                .map_or(base, |(code, _)| code)
+        ),
         "kraken" => format!("PF_{}{quote}", if base == "BTC" { "XBT" } else { base }),
         "grvt" | "backpack" => format!("{base}_{quote}_PERP"),
         "cryptocom" => format!("{symbol}-PERP"),

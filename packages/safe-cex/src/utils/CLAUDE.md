@@ -74,6 +74,12 @@ and mobile, position-alerts and the command bar load no wasm engine.
 | Standard | Alias | Used by        |
 | -------- | ----- | -------------- |
 | BTC      | XBT   | kraken, kucoin |
+| DOGE     | XDG   | krakenspot     |
+
+`resolveMarket` refuses only when nothing matches, so after the base/quote step it also
+tries the whole ticker as a bare base (`EURUSD`, `PYUSD`) and, for Hyperliquid spellings,
+an uppercase `K` as the 1000 marker (`HYPERLIQUID:KPEPEUSDC.P`). A ccxt id
+(`BTC/USDT:USDT`) drops its settle coin. Case folding is ASCII-only in both languages.
 
 ## `v()` / `vn()` helpers (`get-key.ts`)
 

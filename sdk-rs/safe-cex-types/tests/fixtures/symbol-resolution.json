@@ -82,6 +82,15 @@
         "active": true,
         "isExpiring": true,
         "volume24h": 5178
+      },
+      {
+        "id": "EURUSDUSDT",
+        "symbol": "EURUSDUSDT",
+        "base": "EURUSD",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 900000
       }
     ],
     "bybitspot": [
@@ -374,6 +383,26 @@
         "isSpot": true,
         "isInverse": false,
         "volume24h": 408
+      },
+      {
+        "id": "DOGE/USD",
+        "symbol": "XDG/USD",
+        "base": "DOGE",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 2000000
+      },
+      {
+        "id": "PYUSD/USD",
+        "symbol": "PYUSD/USD",
+        "base": "PYUSD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 50000
       }
     ],
     "kucoin": [
@@ -935,6 +964,11 @@
       "exchange": "krakenspot",
       "symbol": "AIXBT/USD",
       "canonical": "AIXBTUSD"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "XDG/USD",
+      "canonical": "DOGEUSD"
     }
   ],
   "canonicalToVenue": [
@@ -1044,6 +1078,11 @@
       "exchange": "krakenspot",
       "canonical": "ETHUSD",
       "symbol": "ETH/USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "canonical": "DOGEUSD",
+      "symbol": "XDG/USD"
     }
   ],
   "baseQuote": [
@@ -1249,6 +1288,12 @@
       "exchange": "woofi",
       "base": "AAOI",
       "quote": "USDC"
+    },
+    {
+      "symbol": "XDG/USD",
+      "exchange": "krakenspot",
+      "base": "DOGE",
+      "quote": "USD"
     }
   ],
   "tradingViewSymbol": [
@@ -1490,6 +1535,19 @@
         "quote": "USDT",
         "active": true,
         "volume24h": 74397766
+      }
+    },
+    {
+      "exchange": "krakenspot",
+      "tv": "KRAKEN:DOGEUSD",
+      "market": {
+        "id": "DOGE/USD",
+        "symbol": "XDG/USD",
+        "base": "DOGE",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 2000000
       }
     }
   ],
@@ -2084,6 +2142,79 @@
       "defaultQuote": "USD",
       "symbol": "AIXBT/USD",
       "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:DOGEUSD",
+      "symbol": "XDG/USD",
+      "step": "tradingView",
+      "_why": "Kraken spot lists DOGE as XDG; TradingView writes DOGE"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "DOGE",
+      "defaultQuote": "USD",
+      "symbol": "XDG/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "BINANCE:DOGEUSDT",
+      "symbol": "XDG/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "PYUSD",
+      "defaultQuote": "USD",
+      "symbol": "PYUSD/USD",
+      "step": "baseQuote",
+      "_why": "a bare base ending like a quote: the whole ticker is the base"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "FX:EURUSD",
+      "defaultQuote": "USDT",
+      "symbol": "EURUSDUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "HYPERLIQUID:KPEPEUSDC.P",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote",
+      "_why": "TradingView uppercases Hyperliquid's k (1000) marker"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "KPEPE-PERP",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC/USDT:USDT",
+      "symbol": "BTCUSDT",
+      "step": "canonical",
+      "_why": "ccxt perp id: the settle coin is dropped"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "HYPERLIQUID:KAITOUSDC.P",
+      "symbol": "KAITO-PERP",
+      "step": "tradingView",
+      "_why": "a real K ticker wins over the k marker"
     }
   ]
 }
