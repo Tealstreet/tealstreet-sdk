@@ -8989,8 +8989,23 @@ describe("Luke's review (TEAL-485)", () => {
       it(`${side}: the sized stops flatten the trade before the entry with none fills, whenever the bracketed one fills`, () => {
         // stricter than waiting for the bracketed fill (review A, round 3): a full stop may close the trade first and a
         // bracket replace the rest before the sized stops close it again, so the full stop at 93 is not relied on
-        expect(readEnforcedRiskBudget(book(94), side)?.entriesBeyondLastStop).toBe(1);
-        expect(readEnforcedRiskBudget(book(98), side)?.entriesBeyondLastStop).toBe(1);
+        // TEAL-525: with the bracketed buy at 94 the venue's listed worlds are bounded (about 33), and the gate admits a
+        // market add there: the budget reads what the gate decides, not the strict walk's stranded entry
+        const listed = readEnforcedRiskBudget(book(94), side);
+        expect(listed).toMatchObject({ entriesBeyondLastStop: 0, committedLoss: expect.closeTo(33.4, 0) });
+        expect(listed?.warning).toBeUndefined();
+        expect(decide(book(94), add(1))).toMatchObject({ kind: 'fits' });
+        const beyond = readEnforcedRiskBudget(book(98), side);
+        expect(beyond).toMatchObject({ entriesBeyondLastStop: 1, committedLoss: Infinity });
+        expect(decide(book(98), add(0.01))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+        // outside the listing's scope (both buys' stops unread, at the record) the reading stays the strict walk's
+        const unread = {
+          ...book(94),
+          bracketStopOf: () => undefined,
+          orders: book(94).orders.map((order) => ({ ...order, stopLoss: undefined })),
+        };
+        expect(readEnforcedRiskBudget(unread, side)).toMatchObject({ entriesBeyondLastStop: 2, committedLoss: Infinity });
+        expect(decide(unread, add(0.01))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
       });
 
       it(`${side}: review A: a full stop's flatten, then a bracket replacing the far stop, leaves the stopless buy unbounded`, () => {
@@ -9154,7 +9169,6 @@ describe("Luke's review (TEAL-485)", () => {
 
       it(`${side}: past the entry it reads unbounded; short of it, it passes`, () => {
         expect(Number.isFinite(readEnforcedRiskBudget(book(59_044.25), side)?.committedLoss)).toBe(true);
-        expect(readEnforcedRiskBudget(book(58_220.25), side)?.committedLoss).toBe(Infinity);
         expect(decideStopEdit(book(59_044.25), side, edit(58_800), 'refuse')).toEqual({ kind: 'allow' });
       });
 
@@ -9163,6 +9177,11 @@ describe("Luke's review (TEAL-485)", () => {
         // venue world the buy's bracket closes its size (or, replacing the stops, the whole trade) and the sized stop
         // closes the rest, within the max loss
         expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toEqual({ kind: 'allow' });
+        // TEAL-525: and the budget read right after it says so, rather than unbounded (about 62 of 100)
+        const after = readEnforcedRiskBudget(book(58_220.25), side);
+        expect(after).toMatchObject({ entriesBeyondLastStop: 0, overBy: 0 });
+        expect(after?.committedLoss).toBeCloseTo(side === LONG ? 62.1465 : 62.2905, 3);
+        expect(after?.warning).toBeUndefined();
       });
     }
   });
@@ -10168,7 +10187,10 @@ describe("Luke's review (TEAL-485)", () => {
               ),
             );
           expect(truth(57_955)).toBeLessThan(100);
-          expect(readEnforcedRiskBudget(bookOf(after), side)?.committedLoss).toBeGreaterThan(100);
+          // TEAL-525: the budget reads the listed worst, where the strict walk read it over the max loss
+          const read = readEnforcedRiskBudget(bookOf(after), side);
+          expect(read?.committedLoss).toBeLessThanOrEqual(100);
+          expect(read?.committedLoss).toBeGreaterThanOrEqual(truth(57_955) - 3e-5);
           const edit = { orderId: 'stop', fromPrice: at(59_107), toPrice: at(57_955), reduceOnly: true };
           expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
           expect(truth(55_000)).toBeGreaterThan(100);
@@ -10200,8 +10222,11 @@ describe("Luke's review (TEAL-485)", () => {
             toNativeSize: 'whole' as const,
             reduceOnly: true,
           };
-          // the strict walk still reads it over the max loss
-          expect(readEnforcedRiskBudget(bookOf(moved(book, 'stop', 58_542)), side)?.committedLoss).toBeGreaterThan(100);
+          // TEAL-525: the budget reads the venue's listed worst, not the strict walk's over-read past the max loss
+          expect(readEnforcedRiskBudget(bookOf(moved(book, 'stop', 58_542)), side)?.committedLoss).toBeCloseTo(
+            isLong ? 98.9787 : 99.2239,
+            3,
+          );
           expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
           expect(decideStopEdit(bookOf(book), side, edit, 'snap')).toEqual({ kind: 'allow' });
           // past the venue's own max-loss price it still refuses
@@ -12629,6 +12654,7 @@ describe("Luke's review (TEAL-485)", () => {
       fartherOverRefused: 0,
       comparisonOverRefused: 0,
       newlyAllowed: 0,
+      admittedReadOver: 0,
     };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
@@ -12697,14 +12723,20 @@ describe("Luke's review (TEAL-485)", () => {
         return worst;
       };
       const from = at(trigger);
-      if ((readEnforcedRiskBudget(book(from, 'whole'), side)?.committedLoss ?? Infinity) > MAX + 1e-9) {
+      const reading = (price: number, size: number | 'whole') =>
+        readEnforcedRiskBudget(book(price, size), side)?.committedLoss ?? Infinity;
+      const readBefore = reading(from, 'whole');
+      if (readBefore > MAX + 1e-9) {
         stats.skipped++;
         continue;
       }
       stats.books++;
       const fail = (what: string) =>
         new Error(`run ${run}: ${what}: ${JSON.stringify({ isLong, MAX, heldSize, trigger, limit, entries })}`);
+      const tolerance = 1e-5 * (1 + entries.length);
       const before = venue(from, 'whole');
+      // TEAL-525: the budget never reads below the venue's worst case
+      if (readBefore < before - tolerance) throw fail(`the budget reads ${readBefore} below the venue's ${before}`);
       const roll = random();
       const kind = roll < 0.4 ? 'closer' : roll < 0.8 ? 'farther' : 'smaller';
       stats[kind]++;
@@ -12728,24 +12760,34 @@ describe("Luke's review (TEAL-485)", () => {
       if (original?.kind === 'allow' && decision.kind !== 'allow') throw fail('new refusal against comparison');
       if (original && original.kind !== 'allow' && decision.kind === 'allow') stats.newlyAllowed++;
       const asked = venue(toPrice, toSize);
-      if (original && original.kind !== 'allow' && asked <= Math.max(MAX, before) + 1e-5 * (1 + entries.length)) {
+      const readAsked = reading(toPrice, toSize);
+      if (readAsked < asked - tolerance) throw fail(`the budget reads ${readAsked} below the venue's ${asked}`);
+      if (original && original.kind !== 'allow' && asked <= Math.max(MAX, before) + tolerance) {
         stats.comparisonOverRefused++;
       }
       if (decision.kind === 'allow') {
         stats.allowed++;
         // TEAL-491: what it admits keeps the venue within the larger of the max loss and its loss before
         const admitted = asked;
-        if (admitted > Math.max(MAX, before) + 1e-5 * (1 + entries.length)) {
+        if (admitted > Math.max(MAX, before) + tolerance) {
           throw fail(`${JSON.stringify(edit)} admitted though the venue goes ${before} → ${admitted}`);
+        }
+        // TEAL-525: and the budget read right after it agrees, within the max loss
+        if (readAsked > MAX + tolerance) {
+          if (kind !== 'closer') throw fail(`${JSON.stringify(edit)} admitted, then read at ${readAsked}`);
+          // a closer stop crossing no entry passes whatever the walk reads, and the listing may not reach the book
+          stats.admittedReadOver++;
         }
         continue;
       }
       stats.refused++;
-      if (!(asked > Math.max(MAX, before) + 1e-5 * (1 + entries.length))) {
-        // farther only: the whole-position walk's over-read, accepted and tracked in TEAL-491 (pinned there)
-        if (kind !== 'farther') {
+      if (!(asked > Math.max(MAX, before) + tolerance)) {
+        // farther only, and only where the reading itself is over: the strict walk's over-read where the venue's
+        // worlds cannot be listed (TEAL-491, TEAL-525). A refusal the reading does not back disagrees with it.
+        if (kind !== 'farther' || !(readAsked > Math.max(MAX, readBefore) + tolerance)) {
           throw fail(
-            `${JSON.stringify(edit)} refused (${JSON.stringify(decision)}) though the venue goes ${before} → ${asked}`,
+            `${JSON.stringify(edit)} refused (${JSON.stringify(decision)}) though the venue goes ${before} → ${asked}` +
+              ` and the budget reads ${readBefore} → ${readAsked}`,
           );
         }
         stats.fartherOverRefused++;
@@ -12765,8 +12807,10 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.refused).toBeGreaterThan(RUNS / 50);
     expect(stats.allowed).toBeGreaterThan(RUNS / 10);
     expect(stats.named).toBe(stats.refused);
-    // On these simple books every farther refusal must be justified by a venue world too.
-    expect(stats.fartherOverRefused).toBe(0);
+    // Every farther refusal the venue does not justify is one the budget reads over too (TEAL-525: before it, books the
+    // strict walk over-read were skipped here, and none was refused; seed 5,100,001 refuses 1 in 10,000 runs).
+    expect(stats.fartherOverRefused).toBeLessThan(RUNS / 500);
+    expect(stats.admittedReadOver).toBe(0);
   }, 900_000);
 
   it('property: a refused stop edit closer offers only what the gate admits (round 3b, long and short)', () => {
@@ -13725,6 +13769,8 @@ describe("Luke's review (TEAL-485)", () => {
       overRefused: 0,
       overRefused491: 0,
       overCapped: 0,
+      admittedReadOver: 0,
+      readBelowVenue: 0,
     };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
@@ -14022,6 +14068,24 @@ describe("Luke's review (TEAL-485)", () => {
           `run ${run}: admitted ${admitted} (${decision.kind}) risks ${truth} past ${MAX}: ${JSON.stringify({ isLong, heldSize, stops, entries, reserved, rider, attached, size, farthest })}`,
         );
       }
+      // TEAL-525: the budget read on the next book, the admitted send in flight as its reservation reads, agrees with
+      // the admission (within the max loss) and never reads below the venue's worst case
+      const next = {
+        ...book,
+        extraEntries: [
+          ...(book.extraEntries ?? []),
+          {
+            side: isLong ? OrderSide.Buy : OrderSide.Sell,
+            price: 100,
+            nativeSize: admitted,
+            marketFilled: true,
+            stop: attached ?? null,
+          },
+        ],
+      };
+      const read = readEnforcedRiskBudget(next, side)?.committedLoss ?? Infinity;
+      if (read > MAX + 1e-6 * (1 + entries.length)) stats.admittedReadOver++;
+      if (read < truth - 1e-5 * (1 + entries.length)) stats.readBelowVenue++;
     }
     console.log({ seed: SEED, runs: RUNS, ...stats });
     expect(stats.admitted).toBeGreaterThan(RUNS / 10);
@@ -14050,6 +14114,9 @@ describe("Luke's review (TEAL-485)", () => {
     // Corrected oracle, seed 4,850,001: 93 over-refusals and 25 over-caps per 3,000 books.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 20);
     expect(stats.overCapped).toBeLessThanOrEqual(RUNS / 100);
+    // TEAL-525: on master, 29 of 1,000 runs (seed 4,850,001) read the trade over the max loss right after admitting it
+    expect(stats.admittedReadOver).toBe(0);
+    expect(stats.readBelowVenue).toBe(0);
   });
 
   it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', { timeout: process.env.R6_FLOOR_RUNS ? 1_800_000 : 180_000, meta: { testBudget: { runsEnv: 'R6_FLOOR_RUNS', reason: 'Full venue-floor world enumeration beyond the routine 36-book sample.' } } }, () => {

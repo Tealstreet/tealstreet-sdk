@@ -2265,8 +2265,10 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
 
   const hasAttached = validPrice(candidate.attachedStop);
   let before = modelTrade(book, exposure.openingSide, policy, position);
-  if (before.stopState === 'none' && hasAttached && !before.unknown && !Number.isFinite(before.committedLoss)) {
-    // flat with no stop, resting entries are priced only beside a bracket: the one this order brings
+  // flat with no stop, resting entries are priced only beside a bracket: the one this order brings
+  const attachedBefore =
+    before.stopState === 'none' && hasAttached && !before.unknown && !Number.isFinite(before.committedLoss);
+  if (attachedBefore) {
     before = modelTrade(book, exposure.openingSide, policy, position, { attachedStop: candidate.attachedStop });
   }
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
@@ -2282,7 +2284,13 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
     if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
-  if (before.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, before);
+  if (
+    before.committedLoss > before.maxLoss + LOSS_EPSILON &&
+    (attachedBefore ||
+      listedCommittedLoss(book, exposure.openingSide, policy, position, before) > before.maxLoss + LOSS_EPSILON)
+  ) {
+    return refusal('overRisked', exposure, before);
+  }
   // a resting order with no stop of its own is sent with a bracket the host attaches (flat the planned stop, open
   // the riding bracket); where it cannot attach one, only an at-once order may go without its own
   const carryBracket = !hasAttached && !executesAtOnce(candidate);
@@ -3062,7 +3070,8 @@ export const readEnforcedRiskBudget = (
   const model = modelTrade(book, side, policy, position);
   if (model.unknown) return null;
   const withoutEntries = modelTrade(book, side, policy, position, { withoutWorkingEntries: true });
-  const bounded = Number.isFinite(model.committedLoss);
+  const committedLoss = listedCommittedLoss(book, side, policy, position, model);
+  const bounded = Number.isFinite(committedLoss);
   let available: Pick<EnforcedRiskBudget, 'availableSize' | 'availableSizeIsLowerBound'> = {};
   if (assumedFill && validPrice(assumedFill.price)) {
     const probe = (book.lotStep ?? 1) * 1e9;
@@ -3079,17 +3088,44 @@ export const readEnforcedRiskBudget = (
   return {
     side,
     stopState: model.stopState,
-    committedLoss: model.committedLoss,
+    committedLoss,
     maxLoss: model.maxLoss,
-    remaining: model.maxLoss - model.committedLoss,
-    overBy: bounded ? Math.max(0, model.committedLoss - model.maxLoss) : 0,
+    remaining: model.maxLoss - committedLoss,
+    overBy: bounded ? Math.max(0, committedLoss - model.maxLoss) : 0,
     restingEntriesRisk:
-      bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
-    entriesBeyondLastStop: model.entriesBeyondLastStop,
+      bounded && Number.isFinite(withoutEntries.committedLoss)
+        ? committedLoss === model.committedLoss
+          ? committedLoss - withoutEntries.committedLoss
+          : Math.max(0, committedLoss - withoutEntries.committedLoss)
+        : 0,
+    // bounded in every listed world, no entry fills past the last stop in any
+    entriesBeyondLastStop: bounded ? 0 : model.entriesBeyondLastStop,
     slices: model.slices,
     ...(bounded ? {} : { warning: unboundedTradeWarning(model) }),
     ...available,
   };
+};
+
+/**
+ * The committed loss the gate's decisions act on (TEAL-525). Where the strict walk reads the trade over the max loss
+ * or unbounded, the decisions consult the venue's listed worlds (`exactVenueWorlds`, TEAL-491), so the reading does
+ * too: their worst, where listed and below the strict reading. Otherwise, or outside the listing's scope, the strict.
+ * The budget reads it, and an over-risked refusal needs it over the max loss: no refusal says the trade is already
+ * over while the budget reads it within.
+ */
+const listedCommittedLoss = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  position: SidePosition,
+  model: TradeModel,
+  override?: { readonly orderId: string; readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
+): number => {
+  if (model.committedLoss <= model.maxLoss + LOSS_EPSILON) return model.committedLoss;
+  const exact = exactVenueWorlds(book, side, policy, position, override);
+  if (exact === undefined || exact.worlds.length === 0) return model.committedLoss;
+  const worst = Math.max(...exact.worlds.map((world) => world.loss));
+  return worst < model.committedLoss ? worst : model.committedLoss;
 };
 
 /**
@@ -4917,6 +4953,49 @@ const exactFarthestStop = (
   return lo > 0 ? priceAt(lo) : undefined;
 };
 
+/**
+ * A smaller stop refused over the max loss: the smallest lot multiple from the asked size up, short of the old size
+ * where that is sized, that the venue's listed worlds admit (`exactlyAdmits`, TEAL-525), by bisection with one budget.
+ * The size returned is walked; undefined where none is found, or the strict walk already named one.
+ */
+const exactSmallestStop = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  decision: Extract<EnforcedRiskStopEditDecision, { kind: 'snap' | 'refuse' }>,
+): number | undefined => {
+  if (stopSizeChange(edit) !== 'smaller' || typeof edit.toNativeSize !== 'number') return undefined;
+  if (decision.kind === 'snap' || decision.reason === 'beyondLastStop') return undefined;
+  const lot = book.lotStep;
+  const position = sidePosition(book, side);
+  if (!validSize(lot) || position === null) return undefined;
+  const budget: ExactBudget = { steps: MAX_EXACT_STEPS };
+  const sizeOf = (k: number) => roundToNearestMultiple(k * lot, lot);
+  const admitsAt = (k: number) => exactlyAdmits(book, side, { ...edit, toNativeSize: sizeOf(k) }, budget);
+  // lo: lots known to fall short (the asked size's, below which no snap goes); hi: lots that pass
+  let lo = Math.max(0, Math.ceil(edit.toNativeSize / lot - 1e-9)) - 1;
+  let hi =
+    typeof edit.fromNativeSize === 'number'
+      ? Math.floor(edit.fromNativeSize / lot + 1e-9) - 1
+      : Math.max(lo + 1, Math.ceil(position.nativeSize / lot - 1e-9), 1);
+  if (hi <= lo || !admitsAt(hi)) {
+    if (typeof edit.fromNativeSize === 'number') return undefined;
+    // from a whole-position stop: grow until the stop covers enough, as the strict search does
+    let found = false;
+    for (let i = 0; i < 8 && budget.steps > 0 && !found; i++) {
+      hi *= 2;
+      found = admitsAt(hi);
+    }
+    if (!found) return undefined;
+  }
+  while (hi - lo > 1 && budget.steps > 0) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (admitsAt(mid)) hi = mid;
+    else lo = mid;
+  }
+  return sizeOf(hi);
+};
+
 /** Refusals the venue's listed worlds may clear: the strict walk read the trade's loss, or an entry stranded, too high. */
 const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'exceedsMaxLoss', 'overRisked']);
 
@@ -5019,6 +5098,22 @@ const decideStopEditWithFallback = (
   const decision = decideStopEditModelled(book, side, edit, mode);
   if (decision.kind === 'snap' || (decision.kind === 'refuse' && EXACT_CLEARS.has(decision.reason))) {
     if (exactlyAdmits(book, side, edit)) return { kind: 'allow' };
+    const smallest =
+      decision.kind === 'refuse' &&
+      decision.messageInfo?.kind === 'stopSizeExceedsMaxLoss' &&
+      decision.messageInfo.params.smallest !== null
+        ? undefined
+        : exactSmallestStop(book, side, edit, decision);
+    if (smallest !== undefined && mode === 'snap') return { kind: 'snap', price: edit.toPrice, nativeSize: smallest };
+    if (smallest !== undefined) {
+      return {
+        kind: 'refuse',
+        reason: 'exceedsMaxLoss',
+        maxLossPrice: null,
+        messageInfo: { kind: 'stopSizeExceedsMaxLoss', params: { smallest } },
+        message: `Stop not made smaller: that size risks more than the max loss. The smallest stop within it is ${smallest}.`,
+      };
+    }
     const farthest = exactFarthestStop(book, side, edit, decision);
     if (farthest !== undefined && mode === 'snap') return { kind: 'snap', price: farthest };
     if (farthest !== undefined) {
@@ -5144,6 +5239,12 @@ const decideStopEditModelled = (
     return withEntries(refuse(gap.reason, refusalMessage(gap.reason, gap.entries)), gap.entries);
   }
   const { position, before } = gap;
+  const listedBefore = () =>
+    listedCommittedLoss(book, side, policy, position, before, {
+      orderId: edit.orderId,
+      price: fromPrice,
+      nativeSize: edit.fromNativeSize,
+    });
   const walksAt = new Map<number, (excluded?: ReadonlySet<EntrySource>) => TradeModel>();
   const walkAt = (price: number, excludeEntries?: ReadonlySet<EntrySource>) => {
     let walks = walksAt.get(price);
@@ -5174,12 +5275,24 @@ const decideStopEditModelled = (
     // A stop-limit moved farther past its own limit would never fill there; the edit keeps the limit. Offer the
     // farthest price on its side the gate admits (round 5: every refusal on a simple book names a passing price).
     if (!lowers && validPrice(limit) && (isLong ? limit > toPrice : limit < toPrice)) {
-      const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
-      const passes =
-        fitting !== null &&
+      const strict = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
+      const strictPasses =
+        strict !== null &&
         farther &&
-        (isLong ? fitting < fromPrice : fitting > fromPrice) &&
-        decideStopEditWithFallback(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
+        (isLong ? strict < fromPrice : strict > fromPrice) &&
+        decideStopEditWithFallback(book, side, { ...edit, toPrice: strict }, 'refuse').kind === 'allow';
+      // the strict walk may read the trade over the max loss where the venue's listed worlds do not (TEAL-525)
+      const fitting = strictPasses
+        ? strict
+        : farther
+          ? (exactFarthestStop(
+              book,
+              side,
+              { ...edit, toPrice: limit },
+              { kind: 'refuse', reason: 'exceedsMaxLoss', maxLossPrice: null, message: '' },
+            ) ?? null)
+          : null;
+      const passes = fitting !== null;
       if (passes && mode === 'snap') return { kind: 'snap', price: fitting };
       if (passes) {
         return {
@@ -5235,7 +5348,9 @@ const decideStopEditModelled = (
       model.overrideStopPriced &&
       model.committedLoss <= Math.max(model.maxLoss, bound) + LOSS_EPSILON;
     if (fits(after)) return { kind: 'allow' };
-    if (!(beforeLoss <= before.maxLoss + LOSS_EPSILON)) return refuse('overRisked', refusalMessage('overRisked'));
+    if (!(beforeLoss <= before.maxLoss + LOSS_EPSILON) && listedBefore() > before.maxLoss + LOSS_EPSILON) {
+      return refuse('overRisked', refusalMessage('overRisked'));
+    }
     const nativeSize = smallestStopSize(book, side, policy, position, edit, fits);
     if (mode === 'snap' && nativeSize !== null) return { kind: 'snap', price: toPrice, nativeSize };
     return {
@@ -5262,7 +5377,9 @@ const decideStopEditModelled = (
   ) {
     return { kind: 'allow' };
   }
-  if (beforeLoss > before.maxLoss + LOSS_EPSILON) return refuse('overRisked', refusalMessage('overRisked'));
+  if (beforeLoss > before.maxLoss + LOSS_EPSILON && listedBefore() > before.maxLoss + LOSS_EPSILON) {
+    return refuse('overRisked', refusalMessage('overRisked'));
+  }
   const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   // the max-loss search prices the loss alone: a price that leaves an entry past the last stop is no answer
   const atFitting = fitting === null ? null : walkAt(fitting);

@@ -682,11 +682,22 @@ entries } }` names every entry the trader can cancel (working rows and
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
   a buy for 0.03 at 59,000 stopped at 57,900; a market buy for 0.04 stopped
   at 59,300 fit at a listed worst of 91.17, and with the opening Partial and
-  the buy Full the venue loses 133.13 past a max loss of 100). Decisions only, with one reading: `readEnforcedRiskBudget`'s
-  committed loss, stop state and the venue floor stay the strict walk's, but its
-  `availableSize`, probed through `decideEnforcedRisk` with an assumed market
-  fill, follows the gate, the listing included (beside the TEAL-482 sized
-  ladder with 0.01 to spare it reads 0.01 where it read 0). A stop edit the strict walk refuses (`beyondLastStop`,
+  the buy Full the venue loses 133.13 past a max loss of 100). The budget reads
+  what the decisions act on (TEAL-525): where the strict walk reads the trade
+  over the max loss or unbounded and the book's worlds can be listed,
+  `readEnforcedRiskBudget`'s committed loss is their worst (`listedCommittedLoss`),
+  with `overBy`, `remaining` and `restingEntriesRisk` from it, no entry beyond the
+  last stop and no unbounded warning when it is bounded. Outside that scope it is
+  the strict walk's, as before. Its stop state, slices and the venue floor stay
+  the strict walk's, and its `availableSize`, probed through `decideEnforcedRisk`
+  with an assumed market fill, follows the gate, the listing included (beside
+  the TEAL-482 sized ladder with 0.01 to spare it reads 0.01 where it read 0).
+  The same reading decides `overRisked`: an opening or a farther or smaller stop
+  edit is refused as already over only where it reads over, and otherwise
+  judged as any other (a smaller stop then searches the listing for the smallest
+  size it admits, `exactSmallestStop`, and a stop-limit moved past its own limit
+  the farthest tick short of it, as `exactFarthestStop` does). The entry-stop
+  amend's `overRisked` stays strict: its books carry amends the listing excludes. A stop edit the strict walk refuses (`beyondLastStop`,
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
   world (the same entries kept, order of fills at once, scope and drop), the
   trade after it is bounded and, at every fill size, loses no more than the
@@ -726,10 +737,11 @@ entries } }` names every entry the trader can cancel (working rows and
   subset and cancellation of position-scoped Full stops on flat. It fills
   each entry wholly, one lot or half (the rest
   never, or later at its price), and the opening property walks the opening
-  and the send in flight wholly or in part, its brackets in every order. Known
-  consequence: after an edit or opening admitted this way the strict budget
-  may still read the trade over the max loss, or unbounded, so a later
-  opening or farther edit the listing cannot clear refuses.
+  and the send in flight wholly or in part, its brackets in every order. Both
+  properties also read the budget (TEAL-525): never below the venue's worst
+  case, and within the max loss right after an admission. A farther edit the
+  venue would hold is refused only where the reading of the asked book is over
+  too: the listing cannot reach it (seed 5,100,001: 1 in 10,000 runs).
 - **Open, an entry whose stop is unknown prices at the record too** (round
   15, lead decision closing round 14's open question, fail-closed). Unknown
   means its row shows no `stopLoss`, no reservation holds a bracket for it
