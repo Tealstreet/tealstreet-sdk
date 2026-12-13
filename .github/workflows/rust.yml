@@ -324,7 +324,7 @@ jobs:
           cache-dir: ${{ steps.yarn.outputs.cache-dir }}
           cache-key: ${{ steps.yarn.outputs.cache-key }}
           cache-hit: ${{ steps.yarn.outputs.cache-hit }}
-      - run: corepack yarn -s node --test --test-concurrency=1 sdk-rs/harness/*.test.mjs
+      - run: corepack yarn -s node scripts/node-test.mjs --test-concurrency=1 sdk-rs/harness/*.test.mjs
 
 
   bans:
@@ -394,7 +394,7 @@ jobs:
             command: python3 scripts/test-http-plan-feature-modes.py --shard 3/3
           - check: metadata
             command: |
-              node --test safe-cex-types/tests/metadata-freshness.test.cjs
+              node ../scripts/node-test.mjs safe-cex-types/tests/metadata-freshness.test.cjs
               cargo clippy --locked -p safe-cex-types --test exchange_metadata -- -D warnings
               cargo test --locked --no-fail-fast -p safe-cex-types --test exchange_metadata
           # The restored master candle-cache crates (mono candle-server image) build
@@ -419,7 +419,7 @@ jobs:
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-native --no-default-features --features http-mutation-barriers --lib managed_http
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml --features host-barriers
-              node --test hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
+              node ../scripts/node-test.mjs hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
     steps:
       - uses: actions/checkout@v7
       # Workspace test binaries exhausted runner storage; that row caches sources only.
@@ -501,7 +501,10 @@ jobs:
         env:
           P3B_REDIS_URL: redis://localhost:6379
           P3B_REDIS_SERVER: ${{ runner.temp }}/redis-server
-        run: cargo test --locked --no-fail-fast -p safe-cex-candle-cache --test runtime_backends -- --ignored
+          CHECK_NAME: Rust / candle-cache Redis
+          CHECK_COMMANDS: cargo test --locked --no-fail-fast -p safe-cex-candle-cache --test runtime_backends -- --ignored
+        # The runner enforces the 120 s per-test cap (harness/test-time-cap.mjs).
+        run: node harness/run-all-checks.mjs
 
 
   wasm:
@@ -703,12 +706,12 @@ jobs:
 
       - name: Prove the shipped BingX engine keeps Spot fixture exports absent
         if: matrix.family == 'bingx'
-        run: corepack yarn -s node --test sdk-rs/harness/bingxspot-admission.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/bingxspot-admission.integration.mjs
       - name: Build the nondefault BingX Spot fixture engine after shipped checks
         if: matrix.family == 'bingx'
         run: |
           corepack yarn rust:build-wasm --venue bingx --bingx-spot-replay
-          BINGX_SPOT_FIXTURE=1 corepack yarn -s node --test sdk-rs/harness/bingxspot-admission.integration.mjs
+          BINGX_SPOT_FIXTURE=1 corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/bingxspot-admission.integration.mjs
           corepack yarn -s node sdk-rs/harness/ci-wasm.mjs --venue bingxspot --archive sdk-rs/hosts/wasm/pkg/ci-bingxspot
       - name: Retain the separate BingX Spot fixture engine
         if: matrix.family == 'bingx'
@@ -727,7 +730,7 @@ jobs:
           (cd sdk-rs && cargo build --locked -p safe-cex-wasm --no-default-features --features hosted-operation-proof --target wasm32-unknown-unknown)
           wasm-bindgen --target nodejs --out-dir "$RUNNER_TEMP/hosted-operation-proof" sdk-rs/target/wasm32-unknown-unknown/debug/safe_cex_wasm.wasm
           printf '{"type":"commonjs"}\n' > "$RUNNER_TEMP/hosted-operation-proof/package.json"
-          HOSTED_OPERATION_WASM="$RUNNER_TEMP/hosted-operation-proof/safe_cex_wasm.js" node --test --test-timeout=10000 sdk-rs/hosts/wasm/js/hosted-operation.integration.mjs
+          HOSTED_OPERATION_WASM="$RUNNER_TEMP/hosted-operation-proof/safe_cex_wasm.js" node scripts/node-test.mjs --test-timeout=10000 sdk-rs/hosts/wasm/js/hosted-operation.integration.mjs
 
 
   combined:
@@ -781,7 +784,7 @@ jobs:
       - name: Build the combined wasm engine
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: needs.selection.outputs.sizeRequired == 'true'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -824,7 +827,7 @@ jobs:
           const tests = JSON.parse(process.env.CHANGED_INTEGRATION_TESTS);
           if (!Array.isArray(tests) || tests.some(path => !/^sdk-rs\/harness\/[a-z0-9-]+\.integration\.[cm]?[jt]s$/.test(path))) throw new Error('Invalid integration test selection');
           if (tests.length) {
-            const child = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...tests], { stdio: 'inherit' });
+            const child = spawnSync(process.execPath, ['scripts/node-test.mjs', '--import', 'tsx', ...tests], { stdio: 'inherit' });
             if (child.error || child.signal || child.status !== 0) throw new Error('Changed integration controls failed');
           }
           JS
@@ -995,7 +998,7 @@ jobs:
         run: corepack yarn rust:test-krakenspot-parity
       - name: Backpack selected public-only history contracts
         if: matrix.venue == 'backpack'
-        run: corepack yarn -s node --test sdk-rs/harness/backpack-history.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/backpack-history.integration.mjs
       - name: Aster V3 wallet auth, builder, STP and native query contracts
         if: matrix.venue == 'asterdex'
         run: |
@@ -1193,7 +1196,7 @@ jobs:
       - name: Build the combined wasm engine
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
       - name: Check the shipped combined wasm size budget
         run: corepack yarn -s rust:wasm-budget --combined
       - name: Archive same-run combined browser diagnostic
@@ -1398,7 +1401,7 @@ jobs:
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
         if: inputs.replay_artifact == 'combined'
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: inputs.replay_artifact == 'combined'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -1426,7 +1429,7 @@ jobs:
         if: matrix.venue == 'bingx'
         run: corepack yarn rust:private-tape-bingxspot
       - name: Replay request normalization
-        run: corepack yarn -s node --test --test-concurrency=1 sdk-rs/harness/*.test.mjs
+        run: corepack yarn -s node scripts/node-test.mjs --test-concurrency=1 sdk-rs/harness/*.test.mjs
       - name: Credentialed lifecycle runner (scripted transport only)
         if: matrix.venue == 'binance'
         run: corepack yarn rust:test-live-smoke
@@ -1501,7 +1504,7 @@ jobs:
         run: corepack yarn rust:test-krakenspot-parity
       - name: Backpack selected public-only history contracts
         if: matrix.venue == 'backpack'
-        run: corepack yarn -s node --test sdk-rs/harness/backpack-history.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/backpack-history.integration.mjs
       - name: Aster V3 wallet auth, builder, STP and native query contracts
         if: matrix.venue == 'asterdex'
         run: |

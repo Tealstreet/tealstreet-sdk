@@ -385,7 +385,8 @@ describe('actionable risk advice', () => {
         { orderId: 'b', side: buy, price: price(95), nativeSize: 1 },
         { orderId: 'c', side: buy, price: price(95), nativeSize: 1 },
       ];
-      const cause = `This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`;
+      // TEAL-540 names the blockers without a cancellation the order's own refusal would still meet
+      const cause = `This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)}.`;
       const warning = {
         message: `The trade is still unbounded. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} may fill without a stop loss. To protect the trade, cancel them.`,
         messageInfo: { kind: 'unboundedTrade', params: { entries } },
@@ -398,7 +399,6 @@ describe('actionable risk advice', () => {
           reason: 'beyondLastStop',
           reducingSize: 0,
           openingSize: 1,
-          unknownBracketEntries: entries,
           warning,
         },
         message: `Not sent. ${cause} ${warning.message}`,
@@ -410,7 +410,7 @@ describe('actionable risk advice', () => {
               kind: 'unboundedTrade',
               params: {
                 entries,
-                preceding: { kind: 'checkedAdvice', params: { reason: 'beyondLastStop', entries } },
+                preceding: { kind: 'openingUnreadBlockers', params: { entries } },
               },
             },
           },

@@ -38,3 +38,13 @@ Every `perp_market24h_pack_p` row carries last, mark and index, so the handler r
 observed (`observe_ticker_fields`) even when unchanged. Without it a flat but live mark aged past
 `FRESH_TICKER_MS` and the protective-edit guard refused the edit as "the mark price reference is stale"
 (TEALSTREET-NEXT-F6S).
+
+Order history (`/api-data/g-futures/orders`) decodes rows as mainnet returns them, not as the docs
+describe (2026-12-13, TEALSTREET-NEXT-DQK): no row carries `stopPxRp`, so a conditional's trigger is
+checked only when present (plain orders may send `"0"`); qty may be 0, and a qty-0 conditional is a
+whole-position close that reads reduce-only; a reduce-only conditional with `stopDirection: UNSPECIFIED`
+(seen on refused rows) reads `conditional`; and a venue-initiated close (liquidation,
+deleverage) has `ordType: UNSPECIFIED`, read as market. One row failing decode fails its whole page, and
+ingestion re-asks the same window every hour, so a strict check against a field the venue never sends
+loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
+fail closed.
