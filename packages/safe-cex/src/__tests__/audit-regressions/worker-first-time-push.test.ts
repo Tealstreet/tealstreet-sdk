@@ -7,12 +7,16 @@ vi.mock('../../webworker/ExchangeWorker', () => ({ ExchangeWorker: class {} }));
 vi.mock('../../webworker/TelgramWorker', () => ({ TelegramWorker: class {} }));
 
 const SENT = 1_765_600_000_000;
+const pageWindow = (globalThis as { window?: unknown }).window;
 
 beforeEach(() => {
   vi.resetModules();
+  // The package test setup defines a fixed `window`; a worker has none, so startup waits on the push.
+  (globalThis as { window?: unknown }).window = undefined;
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
 });
 afterEach(() => {
+  (globalThis as { window?: unknown }).window = pageWindow;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -33,6 +37,8 @@ it('starts on a first sync-time push that sat queued past the age cap (F7T)', as
     () => 'started',
     (error: Error) => error.message,
   );
+  // Let startup reach its wait for the host's clock before the push lands.
+  await vi.advanceTimersByTimeAsync(0);
   await push({ timeMs: SENT - 3_000, sentAtMs: SENT });
   await vi.advanceTimersByTimeAsync(30_000);
   await expect(started).resolves.toBe('started');
