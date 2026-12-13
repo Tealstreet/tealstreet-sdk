@@ -1007,6 +1007,7 @@ async fn upgrade(
                 token: Some((token, verified.expires_at_ms)),
                 resume_from: query.resume,
                 resumable: query.resumable.as_deref() == Some("1"),
+                builder_fee_exempt: verified.builder_fee_exempt,
             }
         }
         None => Identity {
@@ -1015,6 +1016,7 @@ async fn upgrade(
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
         },
     };
     let pending_socket = match identity

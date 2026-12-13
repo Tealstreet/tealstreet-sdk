@@ -992,6 +992,7 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 },
                 out,
             );
@@ -1040,6 +1041,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 },
                 out,
             );
@@ -1110,6 +1112,7 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: None,
                     resumable: true,
+                    builder_fee_exempt: false,
                 },
                 out,
             );
