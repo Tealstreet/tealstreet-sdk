@@ -97,8 +97,8 @@ the place call is not enough. No venue has met it, so the function is false ever
 placed while flat stays planned, attached to every opening order on that side.
 
 Probes, mainnet 2026-12-12 with team test keys (NX `apps/web/src/order/CLAUDE.md`, "Real
-full-position stops while flat"). Every symbol was checked flat first, no opening order was sent,
-and no probe left a working order.
+full-position stops while flat"). Every symbol a stop was sent on was checked flat first. No
+opening order was sent, and no probe left a working order.
 
 | Venue | Live result | Status |
 | --- | --- | --- |
