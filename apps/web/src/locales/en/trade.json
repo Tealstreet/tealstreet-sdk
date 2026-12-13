@@ -219,7 +219,6 @@
     "desktopActivityConnectedDetails": "Keep connections and background work active while minimized. Computer sleep is allowed.",
     "desktopActivityPreventSleep": "Prevent idle sleep",
     "desktopActivityPreventSleepDetails": "Keep connections and background work active and prevent idle computer sleep. The screen can turn off. Uses more battery.",
-    "desktopActivityWebhookDetails": "Desktop webhook execution requires the app to be awake and connected. Forced sleep and shutdown still pause execution.",
     "desktopActivityLoading": "Loading desktop activity…",
     "desktopActivityUnavailable": "Desktop activity unavailable",
     "desktopActivitySaving": "Saving desktop activity…",
