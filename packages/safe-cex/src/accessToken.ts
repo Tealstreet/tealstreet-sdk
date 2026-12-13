@@ -105,13 +105,16 @@ export async function refreshProxyToken(): Promise<string> {
   return refreshModuleProxyToken();
 }
 
-async function refreshModuleProxyToken(): Promise<string> {
+async function refreshModuleProxyToken(rejectExpiredFallback = false): Promise<string> {
   const generation = tokenGeneration;
   let token = currentProxyToken;
   const refresh = customRefreshFn;
+  let receivedCustomToken = false;
   try {
-    if (refresh) token = await refresh();
-    else if (isBrowserContext) token = await refreshProxyTokenFromClient();
+    if (refresh) {
+      token = await refresh();
+      receivedCustomToken = Boolean(token);
+    } else if (isBrowserContext) token = await refreshProxyTokenFromClient();
   } catch {
     // Check the generation even on failure; returning the new user's global
     // token to a request started by the old user would also cross sessions.
@@ -120,6 +123,15 @@ async function refreshModuleProxyToken(): Promise<string> {
   if (token || !refresh) {
     currentProxyToken = token;
     setToken(token);
+  }
+  // Custom callbacks own freshly returned tokens, including device clock skew.
+  // A failed refresh must still not hand an expired cache to a waking socket.
+  if (
+    rejectExpiredFallback &&
+    !receivedCustomToken &&
+    isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)
+  ) {
+    return '';
   }
   return currentProxyToken;
 }
@@ -139,8 +151,7 @@ export async function getProxyToken(): Promise<string> {
   // If a custom refresh function is set (CLI), use it when needed
   if (customRefreshFn) {
     if (isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)) {
-      const token = await refreshModuleProxyToken();
-      return isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) ? '' : token;
+      return refreshModuleProxyToken(true);
     }
     return currentProxyToken;
   }
@@ -174,7 +185,9 @@ export function setProxyToken(token: string) {
 
 /**
  * Set a custom token refresh function.
- * Used by CLI to provide its own refresh mechanism.
+ * Used by CLI and mobile to provide their own refresh mechanism. Non-empty
+ * results are authoritative even with local clock skew; empty or throwing
+ * callbacks cannot make getProxyToken reuse a cache within the refresh window.
  */
 export function setTokenRefreshFunction(fn: (() => Promise<string>) | null) {
   customRefreshFn = fn;

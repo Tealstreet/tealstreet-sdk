@@ -257,12 +257,33 @@ export interface OpeningOrderSizing {
 export interface PlaceOrderResult {
   readonly orderIds: readonly string[];
   readonly sizing?: OpeningOrderSizing;
+  /** Present under an acknowledged host policy; a flip reports its close and opening separately. */
+  readonly parts?: readonly OrderPartResult[];
+}
+
+/** A dispatched or withheld native part; a venue failure is never inferred to be notSent. */
+export interface OrderPartResult {
+  readonly kind: 'closing' | 'opening';
+  /** Native size of the attempted or withheld part. */
+  readonly amount: number;
+  readonly outcome: 'accepted' | 'notSent' | 'rejected' | 'unknown';
+  readonly orderIds: readonly string[];
+  readonly error?: string;
+  readonly sizing?: OpeningOrderSizing;
+}
+
+export interface BatchOrderResult {
+  /** Index in the original program batch, including orders with no accepted parts. */
+  readonly index: number;
+  readonly parts: readonly OrderPartResult[];
 }
 
 export interface PlaceOrdersResult {
   readonly orderIds: readonly string[];
   /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
   readonly sizing?: readonly OpeningOrderSizing[];
+  /** Present under an acknowledged host policy. Includes every input in its original order. */
+  readonly results?: readonly BatchOrderResult[];
 }
 
 export interface ClosePositionResult {

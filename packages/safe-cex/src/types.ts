@@ -198,6 +198,7 @@ export { OrderType } from './generated/OrderType';
 export { OrderTimeInForce } from './generated/OrderTimeInForce';
 export { OrderStopTriggerType } from './generated/OrderStopTriggerType';
 export { OrderRejectReason } from './generated/OrderRejectReason';
+export { OrderStopScope } from './generated/OrderStopScope';
 export type { Order } from './generated/Order';
 export type { PlaceOrderOpts } from './generated/PlaceOrderOpts';
 export type { UpdateOrderOpts } from './generated/UpdateOrderOpts';

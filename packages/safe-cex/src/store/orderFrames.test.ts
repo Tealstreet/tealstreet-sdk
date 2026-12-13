@@ -11,9 +11,19 @@ import { describe, expect, it } from 'vitest';
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
 import { formatOrderBaseSize } from '../../../cli-core/src/utils/formatBaseSize';
+import { readEnforcedRiskBudget } from '../../../script-api-core/src/order/enforcedRisk';
+import {
+  enforcedRiskBook,
+  limitEntry,
+  LINEAR_BTCUSDT,
+  openPosition,
+  stopOrder,
+} from '../../../script-api-core/src/order/enforcedRisk.fixtures';
 import { OrderRejectReason } from '../generated/OrderRejectReason';
 import { OrderStatus } from '../generated/OrderStatus';
+import { OrderStopScope } from '../generated/OrderStopScope';
 import { OrderStopTriggerType } from '../generated/OrderStopTriggerType';
+import { PositionSide } from '../generated/PositionSide';
 import { FrameStore } from './frameStore';
 import { readOrderFrame } from './orderFrames';
 
@@ -108,6 +118,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
       triggerType: OrderStopTriggerType.MarkPrice,
       slTriggerType: OrderStopTriggerType.MarkPrice,
       extra: {
+        stopScope: 'position',
         remainingNative: 7,
         filledInPlacementUnits: 3,
         remainingNotional: 700,
@@ -116,6 +127,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
       },
     });
     expect(terminal.status).toBe(OrderStatus.Canceled);
+    expect(terminal.extra?.stopScope).toBe('standalone');
     expect(rows.map((order) => [order.amount, order.filled, order.remaining])).toEqual([
       [10, 0.3, 0.7],
       [10, 0.3, 0.7],
@@ -132,6 +144,28 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
     const transferred = structuredClone(buffer, { transfer: [buffer] });
     expect(buffer.byteLength).toBe(0);
     expect(readOrderFrame(new Frame(transferred), new FrameStore())).toEqual(rows);
+  });
+
+  it('keeps native Partial quantity separate from its position lifetime in the risk walk', () => {
+    const partial = decodedOrders(frame(frames[0]), new FrameStore())[1];
+    expect(partial.close).toBe(false);
+    expect(partial.reduceOnly).toBe(true);
+    const size = required(partial.extra?.remainingNative, 'Partial native quantity');
+    const book = enforcedRiskBook({
+      market: { ...LINEAR_BTCUSDT, takerFee: 0 },
+      bufferBps: 0,
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: 1000 },
+      positions: [openPosition(PositionSide.Long, 2 * size, 100)],
+      orders: [
+        partial,
+        stopOrder(PositionSide.Long, 80, 0, { close: true, extra: { stopScope: OrderStopScope.Position } }),
+        limitEntry(PositionSide.Long, 90, size),
+      ],
+    });
+    expect(readEnforcedRiskBudget({ ...book, bracketStopOf: () => null }, PositionSide.Long)?.committedLoss).toBe(
+      35 * size,
+    );
   });
 
   it('preserves explicit inverse-native remaining without market metadata', () => {

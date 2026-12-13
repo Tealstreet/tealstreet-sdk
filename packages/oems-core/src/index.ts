@@ -8,6 +8,8 @@ export type {
   OemsAccountRef,
   OemsBalanceRef,
   OemsContext,
+  OemsEnforcedRiskBudget,
+  OemsRiskSideBudget,
   OemsMarketRef,
   OemsOrderAddress,
   OemsOrderRef,
@@ -68,3 +70,5 @@ export type { ReadCallRejection, ReadCallResolution, ReadCallSchema, ResolvedRea
 
 export { buildOemsPrompt, OEMS_MAX_HOPS, OEMS_PROMPT_VERSION } from './prompt';
 export type { BuiltOemsPrompt, OemsPromptInput, OemsReadResult, OemsTranscriptTurn } from './prompt';
+
+export { OemsContextError, parseOemsEnforcedRiskBudget } from './enforcedRiskContext';
