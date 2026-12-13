@@ -13703,6 +13703,16 @@ describe("Luke's review (TEAL-485)", () => {
       }
     }
     console.log(JSON.stringify({ seed: SEED, runs: RUNS, ...stats }));
+    if (comparison) {
+      // Against pre-TEAL-551 master: 0 of 58,816 (seed 2,100,001, 12,000 runs) and 0 of 9,786 (seed 22,100,001)
+      // proposals changed. The one intended change is review B's farther same-size move on a book unbounded
+      // before and after, refused `beyondLastStop`; a closer edit may never be newly refused.
+      const intendedNewRefusals = new Set(['farther:sameSize:allow:beyondLastStop', 'farther:sameSize:snap:beyondLastStop']);
+      const { newRefusals, changedSnaps, newlyAllowed } = stats.comparison;
+      expect(Object.keys(newRefusals).filter((key) => !intendedNewRefusals.has(key))).toEqual([]);
+      expect(changedSnaps).toEqual({});
+      expect(newlyAllowed).toEqual({});
+    }
     // Small seed overrides reproduce individual books; distribution coverage needs the broad sample.
     if (RUNS < 2_000) return;
     const contains526 = SEED <= 2_133_840 && SEED + RUNS > 2_133_840;
@@ -13758,7 +13768,7 @@ describe("Luke's review (TEAL-485)", () => {
     // Corrected partial-fill/scope worlds require strict fallback: 213/169 original and 172/174 sized refusals
     // per 2,000 books (seeds 2,100,001/22,100,001), versus master's 261/229 and 198/207 on the same proposals.
     // Every refusal has a classified listing/proof limit. With ENFORCED_RISK_COMPARE_MODULE set, a refusal of a
-    // proposal the comparison core allowed is counted in `comparison.newRefusals` by direction and reason.
+    // proposal the comparison core allowed or snapped is keyed in `comparison.newRefusals` and held to the allowlist above.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 8);
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
   });
