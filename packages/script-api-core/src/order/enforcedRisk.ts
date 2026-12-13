@@ -4187,11 +4187,18 @@ const decideLoweringStopEdit = (
     const setAside = new Set([...stranded, ...cancelled]);
     const rest = restAt(price, setAside);
     const restWas = restFrom(setAside);
-    const known = !all.unknown && !rest.unknown && rest.overrideStopPriced;
+    // the world where each unread bracket is absent, those entries set aside, is judged too: carrying a bracket never
+    // loosens the check (TEAL-494)
+    const absentAside = new Set([...setAside, ...unread]);
+    const worlds: (readonly [TradeModel, TradeModel])[] = [
+      [rest, restWas],
+      ...(unread.size === 0 ? [] : [[walkAt(price, absentAside), walkFrom(absentAside)] as const]),
+    ];
+    const known = !all.unknown && worlds.every(([now]) => !now.unknown && now.overrideStopPriced);
     // unbounded after, only a trade that stays partly stopped passes, and only while its stopped part keeps the bound: an
     // unbounded reading from tied prices or from entries beyond the last stop never does (review B B2, round 4), nor one
     // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that)
-    const lossKept = (now: TradeModel, was: TradeModel) =>
+    const withinLoss = worlds.every(([now, was]) =>
       Number.isFinite(now.committedLoss)
         ? now.committedLoss <= Math.max(now.maxLoss, boundBefore(was, Infinity)) + LOSS_EPSILON
         : now.stopState === 'partially' &&
@@ -4200,18 +4207,18 @@ const decideLoweringStopEdit = (
           coversEveryEntry(now) &&
           Number.isFinite(stoppedLoss(now)) &&
           Number.isFinite(stoppedLoss(was)) &&
-          stoppedLoss(now) <= Math.max(now.maxLoss, stoppedLoss(was)) + LOSS_EPSILON;
-    // the world where an unread bracket is absent holds too: carrying it never loosens the check (TEAL-494)
-    const withinLoss =
-      lossKept(rest, restWas) &&
-      (unread.size === 0 ||
-        lossKept(walkAt(price, new Set([...setAside, ...unread])), walkFrom(new Set([...setAside, ...unread]))));
+          stoppedLoss(now) <= Math.max(now.maxLoss, stoppedLoss(was)) + LOSS_EPSILON,
+    );
     // with those set aside, the old stop left every entry covered and the new one does not, naming none
-    const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
+    const unnamed = worlds.some(([now, was]) => coversEveryEntry(was) && !coversEveryEntry(now));
     const refused = { rest, fresh: [], strands: true, fits: false };
     if (fitsOnly && (!known || !withinLoss || unnamed)) return refused;
     const was = walkFrom(cancelled);
-    const restFresh = known ? newlyBeyond(restWas, rest, already) : [];
+    const restFresh = known
+      ? worlds
+          .flatMap(([now, before]) => newlyBeyond(before, now, already))
+          .filter((cause, k, found) => found.findIndex((other) => other.source === cause.source) === k)
+      : [];
     if (fitsOnly && (restFresh.length > 0 || newlyBeyond(was, all, already).length > 0)) return refused;
     // each entry walked on its own only once the other views pass it, and only where it is not cancelled
     const aloneNow = walkAlone(
