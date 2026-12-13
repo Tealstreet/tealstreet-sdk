@@ -139,6 +139,38 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       }
     });
 
+    /**
+     * Round 2 of #4302: with stops set aside before the edit and none after, the stopped part before read Infinity and
+     * gave a farther edit unlimited headroom. Held 1 @ 100, a position stop for 1 at 90, a position stop at 70 and a
+     * stopless buy at 80: moving the 90 to 75 grows the stopped part, and cancelling the buy then loses 25 past 20.
+     */
+    it.each([
+      ['for 0.5 (review A P2)', 0.5, 0, 20, 75],
+      ['for 1 (review A P1)', 1, 0, 20, 75],
+      ['for 0.5 beside a standalone 90 (review B)', 0.5, 5, 18, 78],
+    ])(`${side}: a farther edit from a set-aside stopped part refuses, the 70 %s`, (_, size70, bps, maxLoss, to) => {
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, takerFee: bps / 10_000, precision: { amount: 0.5, price: 0.01 } },
+          bufferBps: bps,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: maxLoss },
+          positions: [openPosition(side, 1, 100)],
+          orders: [
+            stopOrder(side, at(90), 1, bps > 0 ? { id: 'moved' } : { id: 'moved', ...positionScope }),
+            stopOrder(side, at(70), size70, { id: 'far', ...positionScope }),
+            limitEntry(side, at(80), 1, { id: 'bare80' }),
+          ],
+        }),
+        bracketStopOf: knownStopless,
+      };
+      const edit = { orderId: 'moved', fromPrice: at(90), toPrice: at(to), fromNativeSize: 1, toNativeSize: 1 };
+      for (const mode of ['refuse', 'snap'] as const) {
+        const decision = decideStopEdit(book, side, { ...edit, reduceOnly: true }, mode);
+        expect(decision.kind === 'allow' || (decision.kind === 'snap' && decision.price === at(to))).toBe(false);
+      }
+    });
+
     it(`${side}: with every entry filling before the reachable flat nothing is set aside (review B of #4302)`, () => {
       const book = {
         ...enforcedRiskBook({

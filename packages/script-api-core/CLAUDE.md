@@ -748,8 +748,9 @@ entries } }` names every entry the trader can cancel (working rows and
   100, a stop for 1.5 at 71, two position stops for 1 at 61.5 and stopless buys
   at 82 and 65 read 48.52; cancel the 82 and the 65 fills unstopped). Those
   stops then give no stopped part (`flatDroppedStops`, like `worldsUnpriced`),
-  so a farther edit of one on an unbounded trade still refuses (reviews A and B
-  of #4302). Fail closed: the walk may over-read where only entries before that
+  before or after an edit: a farther edit on an unbounded trade gets no headroom
+  from one, and one moved past that flat still refuses (reviews A and B of
+  #4302, both rounds). Fail closed: the walk may over-read where only entries before that
   flat need them, and the listing can still clear a decision. Missing scope
   retains the strict fallback.
   Full80 / sized85→95 / bare90, its Partial80 variant and the standalone80 control are checked for both

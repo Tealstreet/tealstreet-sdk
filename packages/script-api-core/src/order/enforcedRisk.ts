@@ -5532,7 +5532,8 @@ const decideStopEditModelled = (
   // that bounds it is held to the max loss as usual. A fixed quote max loss converts at the stop's exit, so the proposed
   // exit sets the cap.
   const leftUnbounded = surelyUnboundedBefore && !Number.isFinite(after.committedLoss);
-  const bound = boundBefore(before, beforeLoss);
+  // a stopped part the walk cannot price before (stops set aside past a flat) gives no headroom (round 2 of #4302)
+  const bound = boundBefore(before, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity);
   if (
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&
