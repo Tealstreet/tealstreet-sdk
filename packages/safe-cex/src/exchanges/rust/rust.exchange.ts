@@ -195,11 +195,13 @@ export const isValidOkxBrokerCode = (id: unknown): id is string =>
 const okxClientOrderIdRuleFor = (brokerCode: string) =>
   patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
     // A stop's ID must not look like the engine's own broker-prefixed ones, which it may merge
-    // into another full leg; `tag` still carries attribution. `LK` at 27 marks bracket links.
+    // into another full leg; `tag` still carries attribution. `LK` at 27 marks bracket links,
+    // which the engine refuses as a caller ID, so no mint may carry it.
     mint: (opts) =>
-      isStopOrTakeProfit(opts.type)
-        ? mintTsClientOrderId(32).replace(/^(.{27})LK/, '$1xK')
-        : `${brokerCode}${uuid()}`.slice(0, 32),
+      (isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${brokerCode}${uuid()}`.slice(0, 32)).replace(
+        /^(.{27})LK/,
+        '$1xK',
+      ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
     isHonorableShape: isUnmergedStopClientOrderShape,
   });

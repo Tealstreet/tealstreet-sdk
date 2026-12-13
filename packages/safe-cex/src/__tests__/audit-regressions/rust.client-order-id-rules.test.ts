@@ -259,6 +259,8 @@ it.each([
       // OKX reserves `LK` at offset 27 for bracket links.
       if (name === 'okx') expect(id!.slice(27, 29)).not.toBe('LK');
     }
-    expect(exchange.mintClientOrderId(order())?.startsWith(broker)).toBe(true);
+    const plain = exchange.mintClientOrderId(order());
+    expect(plain?.startsWith(broker)).toBe(true);
+    if (name === 'okx') expect(plain!.slice(27, 29)).not.toBe('LK');
   }
 });
