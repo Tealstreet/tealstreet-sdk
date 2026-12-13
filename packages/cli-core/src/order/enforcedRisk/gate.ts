@@ -9,7 +9,10 @@ import type {
 } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 
+import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
+
 import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   EnforcedRiskReservationError,
@@ -29,7 +32,10 @@ import {
   noteSentBracket,
   releaseCliSend,
   reserveCliSends,
+  resetCliLedgers,
+  scheduleCliVenueReads,
   sentBracketsOf,
+  trackCliExchange,
   unansweredCliSend,
   writeCliLedger,
 } from './ledger';
@@ -103,6 +109,49 @@ interface ReadBook {
   readonly hedged: boolean;
 }
 
+/** A TWAP admitted at its gate that its manager does not show yet: its reservation stands in for it. */
+interface PendingAlgoStart {
+  readonly account: string;
+  readonly exchange: ExchangeLike;
+  readonly symbol: string;
+  readonly side: OrderSide;
+  readonly sendId: string;
+  readonly at: number;
+  /** The TWAP ids running when it was admitted: the new one is the one not among them. */
+  readonly before: ReadonlySet<string>;
+}
+
+const pendingAlgoStarts = new Set<PendingAlgoStart>();
+/** No TWAP by then: its start failed, or it already ended and its fills are in the position (web's bound too). */
+const ALGO_START_WAIT_MS = 15_000;
+
+const runningTwapIds = (exchange: ExchangeLike) =>
+  [...twapManager.runningTwaps.values()].filter((twap) => (twap.exchange as unknown) === exchange).map((t) => t.id);
+
+/** Release each admitted TWAP once its manager shows it (the book then counts it), or once it never appeared. */
+const settleAlgoStarts = (account: string) => {
+  const now = Date.now();
+  for (const pending of pendingAlgoStarts) {
+    if (pending.account !== account) continue;
+    const started = [...twapManager.runningTwaps.values()].some(
+      (twap) =>
+        (twap.exchange as unknown) === pending.exchange &&
+        !pending.before.has(twap.id) &&
+        twap.options.activeMarket.symbol === pending.symbol &&
+        twap.options.side === pending.side,
+    );
+    if (!started && now - pending.at < ALGO_START_WAIT_MS) continue;
+    pendingAlgoStarts.delete(pending);
+    releaseCliSend(account, pending.sendId);
+  }
+};
+
+/** A new sign-in or a test: forget every ledger, admitted algo start, record and timer. */
+export const resetCliEnforcedRiskLedgers = (): void => {
+  pendingAlgoStarts.clear();
+  resetCliLedgers();
+};
+
 /** The core's book with this process's reservations, every resting opening order reserved first (as web does). */
 const readBook = (
   exchange: ExchangeLike,
@@ -111,6 +160,7 @@ const readBook = (
   policy: EnforcedRiskAccountPolicy,
 ): ReadBook => {
   exchange.syncAccountState?.();
+  settleAlgoStarts(account);
   noteCliPositions(account, exchange, market.symbol);
   const base = buildCliEnforcedRiskBook({
     exchange,
@@ -125,6 +175,9 @@ const readBook = (
     account,
     reserveRestingEntries(cliLedgerOf(account), base, account, market.symbol, { at: Date.now(), hedged }),
   );
+  // a resting reservation is released only by a venue read that no longer shows its order
+  trackCliExchange(account, exchange);
+  scheduleCliVenueReads(account);
   return { book: withReservations(base, cliLedgerOf(account), account, market.symbol), hedged };
 };
 
@@ -221,16 +274,21 @@ interface PendingSend {
 const pendingSends = new WeakMap<PlaceOrderOpts, PendingSend>();
 let sendSeq = 0;
 
+interface Admitted {
+  readonly sent: PlaceOrderOpts;
+  readonly account: string;
+  /** Its reservations, already held: the decision and the reservation are one synchronous step. */
+  readonly sendIds: readonly string[];
+}
+
 /**
- * The enforced-risk step of `prepareCliOrder`, on the already rounded and clamped order. Returns the order to send:
- * unchanged when the mode does not govern it, otherwise sized to fit and carrying the stop it was checked against.
- * Throws `EnforcedRiskRefusalError` when nothing may be sent.
+ * One governed opening, decided and reserved. Undefined when the mode does not govern the order (R3: a reduce-only
+ * order or close always passes and reserves nothing). Throws `EnforcedRiskRefusalError` when nothing may be sent.
  */
-export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): PlaceOrderOpts => {
-  // R3: a reduce-only order or close cannot open, so it always passes and reserves nothing
-  if (order.reduceOnly || order.close) return order;
+const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): Admitted | undefined => {
+  if (order.reduceOnly || order.close) return undefined;
   const governed = governedPolicy(exchange, market);
-  if (!governed) return order;
+  if (!governed) return undefined;
   const { account, policy, host } = governed;
   const { book, hedged } = readBook(exchange, account, market, policy);
   const own = positive(order.stopLoss) ? order.stopLoss : undefined;
@@ -287,11 +345,55 @@ export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: Plac
     noteSentBracket(account, order.symbol, order.side, part.bracketStop);
   // past every refusal: the order goes, so say what it was sized down to
   if (sizing) host.report(sizing.reason);
+  return { sent, account, sendIds };
+};
+
+/**
+ * The enforced-risk step of `prepareCliOrder`, on the already rounded and clamped order. Returns the order to send:
+ * unchanged when the mode does not govern it, otherwise sized to fit and carrying the stop it was checked against.
+ * Throws `EnforcedRiskRefusalError` when nothing may be sent. The caller must read `exchange.placeOrder` after
+ * this returns: the first reservation on an exchange installs the settlement wrapper.
+ */
+export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): PlaceOrderOpts => {
+  const admitted = admitGated(exchange, market, order);
+  if (!admitted) return order;
+  const { sent, account, sendIds } = admitted;
   if (sendIds.length > 0) {
     pendingSends.set(sent, { account, sendIds, exchange });
     installCliEnforcedRiskSettlement(exchange);
   }
   return sent;
+};
+
+/**
+ * `HostBindings.admitOpeningOrders` for the CLI's script adapter (TEAL-471): a script's `placeOrder` /
+ * `placeOrders` is gated exactly as a command's order is, each opening reserved before the next is priced. The
+ * adapter re-prepares the orders before dispatch, so the sends settle through `reserve`, not the wrapper.
+ * Undefined when nothing in the call is governed.
+ */
+export const admitCliOpeningOrders = (
+  exchange: ExchangeLike,
+  orders: readonly PlaceOrderOpts[],
+): HostOpeningAdmission | undefined => {
+  const admitted: (Admitted | undefined)[] = [];
+  try {
+    for (const order of orders) {
+      const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
+      admitted.push(market ? admitGated(exchange, market, order) : undefined);
+    }
+  } catch (error) {
+    for (const held of admitted) for (const sendId of held?.sendIds ?? []) releaseCliSend(held!.account, sendId);
+    throw error;
+  }
+  if (admitted.every((held) => held === undefined)) return undefined;
+  const batch = orders.length > 1;
+  return {
+    orders: orders.map((order, index) => admitted[index]?.sent ?? order),
+    reserve: () => (outcome) => {
+      for (const held of admitted)
+        if (held) settle({ account: held.account, sendIds: held.sendIds, exchange }, outcome, batch);
+    },
+  };
 };
 
 /** Release the reservations of prepared orders that will not be sent (a later check refused the command). */
@@ -323,9 +425,10 @@ const settle = (pending: PendingSend, result: { ids?: readonly string[]; error?:
 const installed = new WeakSet<object>();
 
 /**
- * Settle each gated order by the venue's answer. The CLI's commands call `exchange.placeOrder(prepareCliOrder(...))`
- * and never see the reservation, so the exchange's own placement methods are wrapped once, here. Orders the gate
- * never saw (TWAP slices, chase re-prices, closes) pass through untouched.
+ * Settle each gated order by the venue's answer. The CLI's commands send what `prepareCliOrder` returns and never see
+ * the reservation, so the exchange's own placement methods are wrapped once, here, on the first reservation; a
+ * caller reads `exchange.placeOrder` only after preparing. Orders the gate never saw (TWAP slices, chase re-prices,
+ * closes) pass through untouched.
  */
 export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void => {
   if (installed.has(exchange)) return;
@@ -390,7 +493,8 @@ export interface CliAlgoStartInput {
  * gated at start as one opening at its assumed fill (a chase at its side's best price, a TWAP at the reference
  * price), capped to fit, and refused only where an ordinary order would be. No stop can ride an algo's children,
  * so a planned stop does not count for it, and a start the core would send with a bracket refuses. Returns the
- * size to start; the running algo is then counted on the book from its manager, so it holds no reservation.
+ * size to start. A running algo is counted on the book from its manager; a TWAP, which starts after the command
+ * returns, holds a reservation until the manager shows it.
  */
 export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInput): number => {
   if (input.reduceOnly) return input.nativeSize;
@@ -399,7 +503,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const governed = governedPolicy(exchange, market);
   if (!governed) return input.nativeSize;
   const { account, policy, host } = governed;
-  const { book } = readBook(exchange, account, market, policy);
+  const { book, hedged } = readBook(exchange, account, market, policy);
   const sideKey = input.side === OrderSide.Buy ? 'long' : 'short';
   const algoBook: EnforcedRiskBook = { ...book, plannedStops: { ...book.plannedStops, [sideKey]: undefined } };
   const ticker = tickerOf(exchange, input.symbol);
@@ -428,6 +532,33 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   if (typeof part.bracketStop === 'number') return refuse(cliRiskMessages.algoNeedsStop(input.kind));
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
+  // a TWAP starts after the command returns; its reservation stands in for it until its manager shows it
+  if (input.kind === 'TWAP') {
+    const sendId = `cli-algo:${++sendSeq}`;
+    reserveCliSends(account, exchange, [
+      {
+        sendId,
+        clientIds: [],
+        account,
+        symbol: input.symbol,
+        side: input.side,
+        leg: !hedged ? 'net' : input.side === OrderSide.Buy ? 'long' : 'short',
+        price,
+        nativeSize: part.nativeSize,
+        marketFilled: true,
+        bracketStop: null,
+      },
+    ]);
+    pendingAlgoStarts.add({
+      account,
+      exchange,
+      symbol: input.symbol,
+      side: input.side,
+      sendId,
+      at: Date.now(),
+      before: new Set(runningTwapIds(exchange)),
+    });
+  }
   if (sizing) host.report(cliRiskMessages.algoSizedDown(input.kind, sizing.reason));
   return part.nativeSize;
 };

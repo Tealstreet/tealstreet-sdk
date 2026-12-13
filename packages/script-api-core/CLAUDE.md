@@ -159,8 +159,9 @@ before editing:
   only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
-  Cancels never consult the policy. Hosts without the mode (mobile, the CLI's script adapter) omit it; the
-  standalone CLI's commands gate in `prepareCliOrder` instead (TEAL-471, `packages/cli-core/CLAUDE.md`). `'refuse'`
+  Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate
+  in `prepareCliOrder` and its script adapter binds `admitOpeningOrders` to the same CLI gate (TEAL-471,
+  `packages/cli-core/CLAUDE.md`). `'refuse'`
   survives only for re-checks that must not cap twice. Chase/TWAP still do
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;

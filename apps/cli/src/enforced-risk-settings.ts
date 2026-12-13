@@ -38,11 +38,18 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 onStorageOwnerChange(() => {
   cached = null;
   lastAttemptAt = 0;
+  // the previous user's read is discarded when it lands; the next command must start its own
+  inFlight = null;
 });
 
-/** Settings and planned stops from a response body or the stored file; defaults applied field by field. */
+/**
+ * Settings and planned stops from a response body or the stored file; defaults applied field by field. The body
+ * must carry `enforcedRiskMode` (an object, or null for a user who never saved it): anything else, an error body
+ * included, is not a reading and must not overwrite an enabled one.
+ */
 export const parseEnforcedRiskPayload = (raw: unknown): Omit<Stored, 'readAt'> | null => {
-  if (!isRecord(raw)) return null;
+  if (!isRecord(raw) || !('enforcedRiskMode' in raw)) return null;
+  if (raw.enforcedRiskMode !== null && !isRecord(raw.enforcedRiskMode)) return null;
   return {
     settings: withEnforcedRiskDefaults(raw.enforcedRiskMode),
     plannedStops: (isRecord(raw.enforcedRiskPlannedStops)
@@ -88,6 +95,19 @@ export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   return stored ? { status: 'known', settings: stored.settings, plannedStops: stored.plannedStops } : { status: 'off' };
 };
 
+let warnedEpoch: number | null = null;
+
+/**
+ * A failed read keeps the last good one. With none to keep, the mode is not enforced, which the trader is told once
+ * per login rather than only in `cli.log`.
+ */
+const readFailed = (reason: string, epoch: number): void => {
+  logger.warn(`enforced risk: ${reason}; keeping the last read setting`);
+  if (getStorageEpoch() !== epoch || load() || warnedEpoch === epoch) return;
+  warnedEpoch = epoch;
+  console.warn(`Enforced risk mode setting could not be read (${reason}); it is not enforced until a read succeeds.`);
+};
+
 /** One read from the server. A failure keeps the last good read; it never clears it. */
 export function refreshEnforcedRiskSettings(): Promise<void> {
   if (inFlight) return inFlight;
@@ -101,22 +121,19 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
-      if (!response.ok) {
-        logger.warn(`enforced risk: server answered ${response.status}; keeping the last read setting`);
+      // a server that predates the route answers 404: there is no setting to follow, as before it existed
+      if (response.status === 404) {
+        logger.warn('enforced risk: the server does not publish the setting (404)');
         return;
       }
-      const parsed = parseEnforcedRiskPayload(await response.json());
-      if (!parsed) {
-        logger.warn('enforced risk: unreadable answer; keeping the last read setting');
-        return;
-      }
+      if (!response.ok) return readFailed(`the server answered ${response.status}`, epoch);
+      const parsed = parseEnforcedRiskPayload(await response.json().catch(() => null));
+      if (!parsed) return readFailed('the server answer was unreadable', epoch);
       // a login change while the read was out belongs to the previous user
       if (getStorageEpoch() !== epoch) return;
       save({ ...parsed, readAt: Date.now() });
     } catch (error) {
-      logger.warn(
-        `enforced risk: ${error instanceof Error ? error.message : String(error)}; keeping the last read setting`,
-      );
+      readFailed(error instanceof Error ? error.message : String(error), epoch);
     }
   })().finally(() => {
     if (inFlight === pending) inFlight = null;
@@ -125,9 +142,13 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
   return pending;
 }
 
-/** Before a command runs: read again when the last attempt is older than `ENFORCED_RISK_MAX_AGE_MS`. */
+/**
+ * Before a command runs: wait for a read already out (the REPL's first one included, so an early command is not
+ * gated on nothing), else read again when the last attempt is older than `ENFORCED_RISK_MAX_AGE_MS`.
+ */
 export async function refreshEnforcedRiskSettingsIfStale(): Promise<void> {
-  if (Date.now() - lastAttemptAt > ENFORCED_RISK_MAX_AGE_MS) await refreshEnforcedRiskSettings();
+  if (inFlight) await inFlight;
+  else if (Date.now() - lastAttemptAt > ENFORCED_RISK_MAX_AGE_MS) await refreshEnforcedRiskSettings();
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

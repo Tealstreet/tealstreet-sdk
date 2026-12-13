@@ -290,14 +290,19 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 - `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
   planned stop plus brackets this process sent: web's server record is not read.
 - Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
-  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. Callers must read
-  `exchange.placeOrder` after preparing. A prepared order that will not be sent must be released with
+  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. **Callers must read
+  `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
+  so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
   `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, venue reads), never a timer.
+  fills, venue reads, scheduled from every gate), never a timer.
+- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
+  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper.
 - `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
-  reference price (a chase at its side's best price); its children are not gated. The running instance is
-  counted from the chaser/TWAP managers, so the start holds no reservation.
-- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet.
+  reference price (a chase at its side's best price); its children are not gated. A chase instance is created
+  right after its gate. A TWAP starts after the command returns, so its admission is reserved until the TWAP
+  manager shows it (or 15 s pass without it, web's bound); the book then counts the running instance.
+- Overrides and planned stops are keyed by the CLI's saved account name.
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7).
 
 ## Unknown position size refuses a close
 
@@ -664,7 +669,6 @@ The poller is a self-rescheduling `setTimeout` with `unref()`, never
 `setInterval` (root CLAUDE.md). The `unref` is not a nicety: a ref'd timer here
 reproduces the `logger.ts` bug users reported as "the CLI never exits".
 
-
 ## `buy` / `sell`: two parser traps that both routed real orders wrong
 
 **Any leftover bare number refuses, not just one >= 100.** The forgotten-`at`
@@ -702,7 +706,6 @@ This outer-executor contract covers errors that propagate from awaited order
 calls. Commands which aggregate or log errors internally (global close, swarm,
 and fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
-
 
 ## Side words and market aliases
 

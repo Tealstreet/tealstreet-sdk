@@ -67,7 +67,11 @@ export function setupExchangeListeners(
     if (!ownerSession.isCurrent()) return;
     const fill = args[0] as OrderFillEvent;
     // the enforced-risk ledger journals every fill on a governed trade, whatever is shown
-    if (tradable) noteCliEnforcedRiskFill(tradable, fill);
+    try {
+      if (tradable) noteCliEnforcedRiskFill(tradable, fill);
+    } catch (error) {
+      logger.info(`enforced risk: fill not journaled: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const fillMsg = formatFill(fill);
     logger.info(`Fill: ${fillMsg}`, fill);
     // TSBUG-107 slice 4: attribute the fill back to the run/command that

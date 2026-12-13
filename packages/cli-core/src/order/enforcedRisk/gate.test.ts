@@ -16,9 +16,16 @@ import {
 } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
 import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
-import { EnforcedRiskRefusalError, gateCliAlgoStart, installCliEnforcedRiskSettlement } from './gate';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
+import {
+  admitCliOpeningOrders,
+  EnforcedRiskRefusalError,
+  gateCliAlgoStart,
+  installCliEnforcedRiskSettlement,
+  resetCliEnforcedRiskLedgers,
+} from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf, resetCliEnforcedRiskLedgers } from './ledger';
+import { cliLedgerOf } from './ledger';
 
 /**
  * TEAL-471: the CLI gates openings through the shared core, in cap mode, exactly as web does. These pin the
@@ -65,7 +72,31 @@ beforeEach(() => {
   setCliEnforcedRiskHost({ readSettings: () => settings, accountOf: () => ACCOUNT, report });
 });
 
-afterEach(() => setCliEnforcedRiskHost(undefined));
+afterEach(() => {
+  setCliEnforcedRiskHost(undefined);
+  twapManager.runningTwaps.clear();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+/** A TWAP the manager runs on this exchange, `unsent` of it still to send. */
+const runTwap = (exchange: ExchangeLike, id: string, unsent: number) =>
+  twapManager.runningTwaps.set(id, {
+    id,
+    exchange,
+    options: { activeMarket: { symbol: MARKET.symbol }, side: OrderSide.Buy, reduceOnly: false },
+    state: { status: 'running', ordersSizes: [unsent], inFlight: undefined },
+  } as never);
+
+/** The size the gate admits, 0 when it refuses. */
+const admitted = (run: () => number) => {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof EnforcedRiskRefusalError) return 0;
+    throw error;
+  }
+};
 
 describe('the CLI reads the setting before it gates', () => {
   it('sends the order unchanged with no host (web worker, exchange-mcp)', () => {
@@ -199,6 +230,31 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
   });
 
+  it('settles through the placement the command reads after preparing, with no wrapper installed before', async () => {
+    const exchange = exchangeWith();
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
+  });
+
+  it('releases a send with an unknown outcome once a later venue read shows it never landed', async () => {
+    vi.useFakeTimers();
+    const exchange = Object.assign(
+      exchangeWith({
+        placeOrder: vi.fn(async () => {
+          throw Object.assign(new Error('timeout'), { outcome: 'unknown' });
+        }),
+      }),
+      { fetchOrders: vi.fn(async () => []), fetchPositions: vi.fn(async () => []) },
+    );
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await expect(exchange.placeOrder!(sent)).rejects.toThrow('timeout');
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(exchange.fetchOrders).toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
   it('releases every admitted rung when a later rung of the batch refuses', () => {
     const exchange = exchangeWith();
     expect(() => prepareCliOrders(exchange, [marketBuy(0.01), marketBuy(0.0001)])).toThrow();
@@ -273,5 +329,60 @@ describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', (
         kind: 'chase',
       }),
     ).toThrow(EnforcedRiskRefusalError);
+  });
+
+  const algo = (kind: 'chase' | 'TWAP', nativeSize: number) =>
+    ({ symbol: MARKET.symbol, side: OrderSide.Buy, nativeSize, reduceOnly: false, kind }) as const;
+  const holdsAlgoStart = () => cliLedgerOf(ACCOUNT).sends.some((r) => r.sendId.startsWith('cli-algo:'));
+
+  it('counts a running TWAP beside the next opening', () => {
+    const exchange = protectedLong();
+    expect(admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.01)))).toBe(0.01);
+    runTwap(exchange, 'twap-running', 1);
+    expect(admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.01)))).toBeLessThan(0.01);
+  });
+
+  it('holds a started TWAP as a reservation until its manager shows it', () => {
+    const exchange = protectedLong();
+    gateCliAlgoStart(exchange, algo('TWAP', 0.01));
+    expect(holdsAlgoStart()).toBe(true);
+    admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.001)));
+    expect(holdsAlgoStart()).toBe(true);
+    // the manager counts it now, so the stand-in goes
+    runTwap(exchange, 'twap-started', 0.01);
+    admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.001)));
+    expect(holdsAlgoStart()).toBe(false);
+  });
+
+  it('drops the stand-in of a TWAP that never appeared after 15 seconds', () => {
+    const exchange = protectedLong();
+    gateCliAlgoStart(exchange, algo('TWAP', 0.01));
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 15_001);
+    admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.001)));
+    expect(holdsAlgoStart()).toBe(false);
+  });
+});
+
+describe('scripts are gated through the host binding', () => {
+  it('caps a script opening and settles it by the answer reserve receives', () => {
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)]);
+    expect(admission?.orders[0].amount).toBeLessThan(1);
+    expect(admission?.orders[0].stopLoss).toBe(59_000);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    admission!.reserve()({ ids: ['script-1'] });
+    expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['script-1']);
+  });
+
+  it('leaves a script alone where nothing is governed', () => {
+    settings = { status: 'off' };
+    expect(admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])).toBeUndefined();
+  });
+
+  it('releases what it admitted when a later order of the call refuses', () => {
+    // the first takes the whole max loss, so the second has none left
+    expect(() => admitCliOpeningOrders(exchangeWith(), [marketBuy(1), marketBuy(0.01)])).toThrow(
+      EnforcedRiskRefusalError,
+    );
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 });

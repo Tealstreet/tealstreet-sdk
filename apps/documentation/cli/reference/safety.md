@@ -14,13 +14,13 @@ All of these are state that lives in the CLI, not the exchange.
 > refuses to turn them on, and its orders, including webhook alerts, are always
 > live.
 
-| Guard                     | Scope                                         | Persistence                       |
-| ------------------------- | --------------------------------------------- | --------------------------------- |
-| [Simulation](#simulation) | All write-ops on every account                | Persistent (per CLI install)      |
-| [Fatfinger](#fatfinger)   | Single-order size cap, per symbol             | Persistent                        |
-| [Budget](#budget)         | Cumulative notional cap on new exposure       | Cap persistent; spend per-session |
-| [Whitelist](#whitelist)   | Symbols that survive `close longs/shorts/all` | Persistent                        |
-| [Enforced risk mode](#enforced-risk-mode) | Opening orders on perps and futures | Your web app setting, synced |
+| Guard                                     | Scope                                         | Persistence                       |
+| ----------------------------------------- | --------------------------------------------- | --------------------------------- |
+| [Simulation](#simulation)                 | All write-ops on every account                | Persistent (per CLI install)      |
+| [Fatfinger](#fatfinger)                   | Single-order size cap, per symbol             | Persistent                        |
+| [Budget](#budget)                         | Cumulative notional cap on new exposure       | Cap persistent; spend per-session |
+| [Whitelist](#whitelist)                   | Symbols that survive `close longs/shorts/all` | Persistent                        |
+| [Enforced risk mode](#enforced-risk-mode) | Opening orders on perps and futures           | Your web app setting, synced      |
 
 ---
 
@@ -220,9 +220,13 @@ the web app would be:
   why, and nothing is sent.
 - **Reduce-only orders and closes always go through.** So do cancels.
 - **The stop loss the order was checked against is sent with it.** With no
-  position open, a market order is checked against your planned stop for that
-  symbol and side, which is attached to the order as its stop loss. An order
-  that carries a different stop loss of its own is refused.
+  position open, a market order is checked against the farther of your planned
+  stop for that symbol and side and the order's own stop loss, and that stop is
+  attached to the order. An order is refused only when its own stop loss is not
+  the one it was checked against (for example, an add to an open position that
+  carries a stop of its own).
+- **Scripts follow it too.** `api.placeOrder` / `api.placeOrders` in a
+  `script:<name>` are checked the same way as a typed order.
 - **`chase` and `twap` are checked once, when they start.** The whole size is
   checked as one opening at the current price and sized down to fit; the
   orders they send later are not checked one by one. A chase or TWAP can't
@@ -233,7 +237,7 @@ the web app would be:
 buy 1 BTCUSDT           # sized down to what fits, with a warning
 buy 0.01 BTCUSDT        # fits: sent as typed
 buy 1 BTCUSDT reduce    # reduce-only: never checked
-twap buy 1 into 5 over 10   # the whole TWAP sized down at start
+twap buy $100000 into 5 over 10   # the whole TWAP sized down at start
 ```
 
 Two limits compared with the web app, both on the side of refusing:
@@ -247,9 +251,14 @@ Two limits compared with the web app, both on the side of refusing:
 The CLI reads the setting when it starts and again every 20 seconds, and
 before a command when the last read is older than 30 seconds. If a read fails
 or your login has expired, the CLI keeps using the last setting it read, so an
-outage never turns the mode off. Signed out, the CLI does not enforce it.
-Amending an order (`move`, `bump`) is not checked. Spot and options are never
-governed. The last read setting is kept in `enforced-risk.json` (see
+outage never turns the mode off. Signed out, the CLI does not enforce it, and
+if no read has ever succeeded for your login the CLI warns once that the mode
+is not enforced. Per-account settings (a different max loss, an exempt
+account) and planned stops are matched by the account's name, so give the
+account the same name in the CLI as in the web app. Amending an order
+(`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are
+exempt, as in the web app: sizing a copy down would desync it from its leader.
+Spot and options are never governed. The last read setting is kept in `enforced-risk.json` (see
 [Config files](../operations/config-files.md#files)).
 
 ---

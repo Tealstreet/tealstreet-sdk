@@ -157,8 +157,9 @@ export type { CliBrand } from './brand';
 export { setCliEnforcedRiskHost } from './order/enforcedRisk/host';
 export type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './order/enforcedRisk/host';
 export {
+  admitCliOpeningOrders,
   EnforcedRiskRefusalError,
   installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,
 } from './order/enforcedRisk/gate';
-export { resetCliEnforcedRiskLedgers } from './order/enforcedRisk/ledger';
+export { resetCliEnforcedRiskLedgers } from './order/enforcedRisk/gate';

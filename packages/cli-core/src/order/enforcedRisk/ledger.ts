@@ -68,6 +68,11 @@ export const noteSentBracket = (account: string, symbol: string, side: OrderSide
   sentBrackets.set(key, record);
 };
 
+/** The exchange a read for this account goes through: the one its latest gate read. */
+export const trackCliExchange = (account: string, exchange: ExchangeLike): void => {
+  exchanges.set(account, exchange as ReadableExchange);
+};
+
 /** Admission: reserve every row in the same synchronous step as the decision. */
 export const reserveCliSends = (account: string, exchange: ExchangeLike, rows: readonly NewReservation[]): void => {
   let next = cliLedgerOf(account);
@@ -280,7 +285,7 @@ export const scheduleCliVenueReads = (account: string): void => {
 };
 
 /** A new sign-in or a test: forget every ledger, record and timer. */
-export const resetCliEnforcedRiskLedgers = (): void => {
+export const resetCliLedgers = (): void => {
   for (const loop of readLoops.values()) if (loop.timer !== undefined) clearTimeout(loop.timer);
   readLoops.clear();
   ledgers.clear();

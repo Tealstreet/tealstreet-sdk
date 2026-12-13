@@ -2207,6 +2207,8 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
       // undefined and the error below kicks in.
     }
   }
+  // a script's orders are gated by the synced enforced-risk setting too
+  await refreshEnforcedRiskSettingsIfStale();
 
   ownerSession.assertCurrent();
   const record = lookupScript(parsed.name);
