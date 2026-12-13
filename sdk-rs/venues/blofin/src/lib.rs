@@ -699,6 +699,7 @@ impl Venue for Blofin {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Blofin,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Blofin,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
@@ -910,6 +911,7 @@ impl Venue for Blofin {
                             is_perpetual: None,
                             is_read_only: None,
                             isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         })

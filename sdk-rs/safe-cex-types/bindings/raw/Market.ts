@@ -5,4 +5,9 @@ export type Market = { id: string, symbol: string, prettySymbol?: string, base: 
 /**
  * The venue refuses cross margin on this market; only isolated is offered.
  */
-isolatedOnly?: boolean, info?: any, takerFee?: number, makerFee?: number, };
+isolatedOnly?: boolean, 
+/**
+ * Whether this market accepts a reduce-only MARKET order. Unknown is false.
+ * Optional in TypeScript so callers' older Market literals stay valid.
+ */
+reduceOnlyMarket?: boolean, info?: any, takerFee?: number, makerFee?: number, };

@@ -41,6 +41,7 @@ const make = (name: ExchangeName, responses: Record<string, unknown>) => {
 
 const market = (overrides: Partial<Market>): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTC-USDT-SWAP',
     symbol: 'BTCUSDT',
     base: 'BTC',

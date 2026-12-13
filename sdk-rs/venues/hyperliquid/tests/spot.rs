@@ -95,6 +95,7 @@ fn metadata_joins_by_coin_and_uses_token_size_precision() {
     assert_eq!(m.is_spot, Some(true));
     assert_eq!(m.precision.amount, 0.01);
     assert_eq!(m.precision.price, 0.000001);
+    assert!(!m.reduce_only_market);
     let t = e.store().ticker("HFUN/USDC").unwrap();
     assert!((t.volume - 1_000_000.0).abs() < 1e-6);
     assert!(e.store().positions().is_empty());

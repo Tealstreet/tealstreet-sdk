@@ -5,6 +5,7 @@ import { CloseCommand } from './CloseCommand';
 const fixture = (side: PositionSide, unknown = false) => {
   const placeOrder = vi.fn(async () => ['close']);
   const market = {
+    reduceOnlyMarket: false,
     id: 'DOGE_USDT',
     symbol: 'DOGEUSDT',
     base: 'DOGE',

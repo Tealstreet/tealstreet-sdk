@@ -641,6 +641,7 @@ export class ParadexExchange extends BaseExchange {
         }
 
         return {
+          reduceOnlyMarket: true,
           id: symbol,
           symbol: symbol,
           base: m.base_currency,

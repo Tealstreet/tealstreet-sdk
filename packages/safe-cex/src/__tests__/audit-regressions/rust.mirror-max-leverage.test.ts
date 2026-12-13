@@ -24,6 +24,7 @@ function mirror(signingMode: ExchangeOptions['signingMode'], publicDataOnly = fa
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: symbol,
             symbol,
             base: 'BTC',

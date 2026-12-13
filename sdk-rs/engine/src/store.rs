@@ -3327,6 +3327,7 @@ mod tests {
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }
@@ -3793,6 +3794,37 @@ mod tests {
     }
 
     #[test]
+    fn market_flags_carry_reduce_only_market_independently_of_spot_and_quantity_units() {
+        let mut store = Store::default();
+        store.set_quantity_units(crate::QuantityUnits::ContractCount);
+        store.set_markets(vec![
+            market("unknown"),
+            Market {
+                reduce_only_market: true,
+                ..market("perp")
+            },
+        ]);
+        let frame = balance_frame(&mut store);
+        let (_, rows) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::MARKETS)
+            .unwrap();
+        let flags: Vec<_> = rows[36..44]
+            .chunks(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(flags[0] & market_flag::REDUCE_ONLY_MARKET, 0);
+        assert_eq!(
+            flags[1] & market_flag::REDUCE_ONLY_MARKET,
+            market_flag::REDUCE_ONLY_MARKET
+        );
+        assert!(
+            flags
+                .iter()
+                .all(|flags| flags >> market_flag::UNITS_SHIFT & 0xf == 3)
+        );
+    }
+
+    #[test]
     fn market_flags_carry_isolated_only_only_when_set_true() {
         let mut store = Store::default();
         let rows: Vec<_> = [None, Some(false), Some(true)]
@@ -4059,6 +4091,7 @@ mod tests {
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);

@@ -8,6 +8,7 @@ import { nativeFixture } from '../cutover/nativeFixture';
 import { BinanceExchange } from '../reference/binance/binance.exchange';
 
 const market = {
+  reduceOnlyMarket: true,
   id: 'BTC/USDT:USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

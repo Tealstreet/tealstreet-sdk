@@ -676,6 +676,7 @@ impl MexcFutures {
             is_spot: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: true,
         }))
     }
     fn candle(raw: Kline<'_>) -> Candle {
@@ -859,6 +860,7 @@ impl Venue for MexcFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             order_book_query: true,

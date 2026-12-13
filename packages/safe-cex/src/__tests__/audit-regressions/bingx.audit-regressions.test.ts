@@ -114,6 +114,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'PUMP-BTC',
               symbol: 'PUMPBTC',
               base: 'PUMP',
@@ -166,6 +167,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'OG-USDT',
               symbol: 'OGUSDT',
               base: 'OG',
@@ -259,6 +261,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -503,6 +506,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -578,6 +582,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -647,6 +652,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -696,6 +702,7 @@ describe('audit regression: BingX', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
