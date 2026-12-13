@@ -4123,8 +4123,8 @@ const decideLoweringStopEdit = (
   const aloneWas = [...walkAlone(before, walkFrom)];
   const already = strandedAlone(aloneWas);
   // Left beyond only because its bracket cannot be read, an entry may still carry one, strictly past its fill and no
-  // farther than the record. Set aside, the edit went unjudged in that world (TEAL-494): the loss check walks it there
-  // instead, its bracket at the record.
+  // farther than the record. Set aside, the edit went unjudged in that world (TEAL-494): each check walks it there too,
+  // its bracket at the record.
   const recorded = side === PositionSide.Long ? book.farthestBrackets?.long : book.farthestBrackets?.short;
   const mayCarry = (cause: BeyondCause) => {
     const { price, trigger } = cause as BeyondCause & EnforcedRiskLeg;
@@ -4267,6 +4267,9 @@ const decideLoweringStopEdit = (
       const fresh = [
         ...at.fresh,
         ...(entriesToClear((excluded) => restAt(edit.toPrice, excluded), setAside) ?? []),
+        ...(unread.size === 0
+          ? []
+          : (entriesToClear((excluded) => walkAt(edit.toPrice, excluded), new Set([...setAside, ...unread])) ?? [])),
       ].filter(
         (cause, k, all) => !cancelled.has(cause.source) && all.findIndex((c) => c.source === cause.source) === k,
       );
