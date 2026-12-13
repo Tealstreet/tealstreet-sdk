@@ -4930,7 +4930,8 @@ const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'ex
  * a close path does, so it passes (R3, `closeByStop`), naming any entry left resting (TEAL-495). Any other edit beside
  * a stop past the market, or moving one back, is modelled with that stop firing at once. Larger and farther is priced
  * like farther. Farther must also leave every entry covered, and passes while committed loss stays within `max(maxLoss, boundBefore)` (a trade left partly unstopped
- * passes only where the venue is surely unbounded before); past that, UI edits snap to the max-loss price (where it
+ * passes only where the venue is surely unbounded before, its stopped part losing no more than before: TEAL-496); past
+ * that, UI edits snap to the max-loss price (where it
  * covers every entry and keeps the trade stopped) and programmatic amends refuse.
  * A smaller stop can leave part of the position unstopped, so the whole committed loss decides it against the same
  * bound; past it, UI edits snap to the smallest size within it at the new price (rounded up to the lot) and
@@ -5252,17 +5253,21 @@ const decideStopEditModelled = (
   const beforeLoss = stoppedLoss(before);
   // A stop that leaves part of the trade unstopped is priced by its stopped part alone only where the venue is surely
   // unbounded before (round 5: where it may close before, an entry's bracket closing the rest, the edit may raise it)
-  const keepsBound = (model: TradeModel) =>
-    (before.venueFloor === Infinity && !before.worldsUnpriced) || Number.isFinite(model.committedLoss);
-  // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
+  const surelyUnboundedBefore = before.venueFloor === Infinity && !before.worldsUnpriced;
+  const keepsBound = (model: TradeModel) => surelyUnboundedBefore || Number.isFinite(model.committedLoss);
+  // Surely unbounded, the trade already risks more than the max loss: its stopped part may not grow at all (TEAL-496).
+  // A fixed quote max loss converts at the stop's exit, so otherwise the proposed exit sets the cap.
+  const bound = boundBefore(before, beforeLoss);
   if (
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&
-    stoppedLoss(after) <= Math.max(after.maxLoss, boundBefore(before, beforeLoss)) + LOSS_EPSILON
+    stoppedLoss(after) <= (surelyUnboundedBefore ? bound : Math.max(after.maxLoss, bound)) + LOSS_EPSILON
   ) {
     return { kind: 'allow' };
   }
-  if (beforeLoss > before.maxLoss + LOSS_EPSILON) return refuse('overRisked', refusalMessage('overRisked'));
+  if (surelyUnboundedBefore || beforeLoss > before.maxLoss + LOSS_EPSILON) {
+    return refuse('overRisked', refusalMessage('overRisked'));
+  }
   const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   // the max-loss search prices the loss alone: a price that leaves an entry past the last stop is no answer
   const atFitting = fitting === null ? null : walkAt(fitting);

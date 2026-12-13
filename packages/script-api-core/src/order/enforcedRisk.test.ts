@@ -490,12 +490,34 @@ describe('R1 and R5: over-risked', () => {
     expect(
       decideStopEdit(half, LONG, { orderId: 'stop-unknown', fromPrice: 59_000, toPrice: 59_500 }, 'refuse'),
     ).toEqual({ kind: 'allow' });
-    expect(editStop(half, LONG, 'half', 59_200, 'refuse')).toEqual({ kind: 'allow' });
-    const snapped = editStop(half, LONG, 'half', 58_000, 'snap');
-    expect(snapped.kind).toBe('snap');
-    // 6,000 − 0.09995 S′ = 100 with S′ = 0.9995 S  →  S ≈ 59,059.0, rounded toward the market
-    expect(snapped).toEqual({ kind: 'snap', price: 59_059.1 });
   });
+
+  // TEAL-496 (#4183 review B N3): unstopped size makes the venue unbounded with no entry involved, so the trade already
+  // risks more than the max loss. A farther stop adds to that, however small its stopped part, and is refused.
+  for (const [side, stop, farther, closer, stoppedMaxLossPrice] of [
+    [LONG, 59_500, 59_200, 59_800, 59_059.1],
+    [SHORT, 60_500, 60_800, 60_200, 60_939],
+  ] as const) {
+    it(`${side}: partially stopped, a farther stop edit is refused and a closer one passes (TEAL-496)`, () => {
+      const half = enforcedRiskBook({
+        positions: [openPosition(side, 0.2, 60_000)],
+        orders: [stopOrder(side, stop, 0.1, { id: 'half' })],
+      });
+      expect(readEnforcedRiskVenueFloor(half, side)).toBe(Infinity);
+      // the stopped part alone, about 86 at the farther price, is within the $100 max loss
+      expect(maxLossStopPrice(half, side, 'half')).toBe(stoppedMaxLossPrice);
+      for (const mode of ['refuse', 'snap'] as const) {
+        expect(editStop(half, side, 'half', farther, mode)).toMatchObject({
+          kind: 'refuse',
+          reason: 'overRisked',
+          maxLossPrice: null,
+          message: expect.stringContaining('The trade already risks more than the max loss.'),
+        });
+      }
+      expect(editStop(half, side, 'half', stop, 'refuse')).toMatchObject({ kind: 'allow' });
+      expect(editStop(half, side, 'half', closer, 'refuse')).toMatchObject({ kind: 'allow' });
+    });
+  }
 
   it('a stop being cancelled no longer protects the trade', () => {
     const cancelling = enforcedRiskBook({

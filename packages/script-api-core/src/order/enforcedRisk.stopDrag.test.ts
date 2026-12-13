@@ -176,8 +176,19 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectSnapsToMaxLoss(ladder, side, 'full', at(57_000));
       });
 
-      it('a sized stop that leaves part of the position unstopped', () => {
-        expectSnapsToMaxLoss(book([sized(59_500, 0.05, 'partial')]), side, 'partial', at(57_000));
+      // TEAL-496: the unstopped part makes the venue unbounded already, so a farther drag is refused, never snapped,
+      // though its stopped part alone would fit
+      it('a sized stop that leaves part of the position unstopped is refused, not snapped', () => {
+        const partial = book([sized(59_500, 0.05, 'partial')]);
+        expect(readEnforcedRiskVenueFloor(partial, side)).toBe(Infinity);
+        expect(maxLossStopPrice(partial, side, 'partial')).not.toBeNull();
+        for (const mode of ['snap', 'refuse'] as const) {
+          expect(drag(partial, side, 'partial', at(57_000), mode)).toMatchObject({
+            kind: 'refuse',
+            reason: 'overRisked',
+          });
+        }
+        expect(drag(partial, side, 'partial', at(59_800), 'snap')).toMatchObject({ kind: 'allow' });
       });
 
       // known gap, see GAP_A. The book is checked on its own so a broken fixture can't pass as the gap.
