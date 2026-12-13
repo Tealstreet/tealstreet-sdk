@@ -125,8 +125,9 @@ export interface EnforcedRiskCandidate {
    * order) prices at the farther of the position's farthest stop and every bracket, and no worse than per order.
    * As defence in depth, the host still passes it ONLY when the venue places that stop atomically with the entry
    * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
-   * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
-   * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
+   * after the fill, or atomicity or scope is not known (Phemex and HyroTrader scope it to the position; Bybit's
+   * `tpslMode: Partial` is order-scoped, but counts only once every engine sending Bybit orders sends it; TEAL-478),
+   * the host passes none, and a flat order with no planned stop
    * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
    * entry's own stop still matters.
    */
