@@ -751,8 +751,9 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * paid) and firing each stop it reaches, and a fired stop is gone. At one price the venue promises no order, so every
  * order of the events there is walked (round 4: a stop may fire, an entry fill and another stop fire). A filled
  * entry's bracket closes its own size (`perOrder`), replaces the whole stops (`wholeStops`) or replaces every stop
- * (`everyStop`). Once flat, only position-scoped stops can go with the position (`'brackets'` or `'all'`);
- * standalone stops and per-order brackets survive, and unknown scope never invents a cancellation.
+ * (`everyStop`). Once flat, position-scoped stops and brackets can go with the position (`'brackets'`), and per-order
+ * brackets too (`'all'`: Bybit cancels Partial TP/SL with the position, TEAL-587); standalone stops survive, and unknown
+ * scope never invents a cancellation.
  * With `partial` (a lot), an entry may also fill only one lot or half of it, the rest never filling, or filling later
  * at its price, after anything else there (TEAL-491 review: a part can leave a sized stop flattening the trade).
  * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops.
@@ -869,7 +870,7 @@ const walkVenueCore = (
       walk({
         lots: [],
         closed: total,
-        live: live.filter((stop) => !stop.position),
+        live: live.filter((stop) => !stop.position && !(stop.bracket && dropOnFlat === 'all')),
         queue,
         events: events + 1,
         market,
@@ -985,7 +986,9 @@ const walkVenueCore = (
       }
       let rest = live.filter((other) => other !== stop);
       if (next.reduce((total, lot) => total + lot.size, 0) <= 1e-9) {
-        rest = rest.filter((other) => !other.position || (other.bracket && !dropOnFlat));
+        rest = rest.filter((other) =>
+          other.bracket ? !dropOnFlat || (dropOnFlat === 'brackets' && !other.position) : !other.position,
+        );
       }
       walk({ lots: next, closed: total, live: rest, queue, events: events + 1, market: price, flattened });
     }
@@ -1143,7 +1146,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
     return { at, book, row, entrySide, state, pending, gated, confirmation };
   };
 
-  it('the venue oracle cancels only position stops when a separate close flattens the trade', () => {
+  it('the venue oracle cancels position stops, and every bracket only with `all`, when a separate close flattens', () => {
     for (const isLong of [true, false]) {
       const at = (price: number) => (isLong ? price : 200 - price);
       const world: Parameters<typeof walkVenue>[0] = {
@@ -1155,10 +1158,14 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         stops: [],
         entries: [{ id: 'later', price: at(85), size: 1 }],
         mode: 'wholeStops',
-        dropOnFlat: 'all',
+        dropOnFlat: 'brackets',
         flattenAfter: 0,
       };
       expect(walkVenue({ ...world, brackets: [{ price: at(80), size: 1, scope: 'order' }] }).loss).toBe(5);
+      // Bybit cancels a Partial bracket with the position too (TEAL-587)
+      const partial = { ...world, dropOnFlat: 'all' as const, brackets: [{ price: at(80), size: 1, scope: 'order' as const }] };
+      expect(walkVenue(partial).loss).toBe(Infinity);
+      expect(walkVenue({ ...partial, stops: [{ price: at(80), exit: at(80), size: 'whole' }] }).loss).toBe(5);
       expect(walkVenue({ ...world, brackets: [{ price: at(80), size: 1, scope: 'position' }] }).loss).toBe(Infinity);
       expect(walkVenue({ ...world, stops: [{ price: at(80), exit: at(80), size: 'whole' }] }).loss).toBe(5);
       expect(
@@ -10526,7 +10533,7 @@ describe("Luke's review (TEAL-485)", () => {
               ...(stop === null ? {} : { bracket: at(stop) }),
             }));
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-            for (const dropOnFlat of [false, 'brackets'] as const) {
+            for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
               const walked = walkVenue({
                 isLong,
                 fee: 0.0005,
@@ -10684,7 +10691,7 @@ describe("Luke's review (TEAL-485)", () => {
           const after = moved(book, 'stop', 57_955);
           const truth = (price: number) =>
             Math.max(
-              ...([false, 'all'] as const).map(
+              ...([false, 'brackets', 'all'] as const).map(
                 (dropOnFlat) =>
                   walkVenue({
                     isLong,
@@ -11131,7 +11138,7 @@ describe("Luke's review (TEAL-485)", () => {
         let worst = 0;
         for (let mask = 0; mask < 1 << entries.length; mask++) {
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-            for (const dropOnFlat of [false, 'brackets'] as const) {
+            for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
               const walked = walkVenue({
                 isLong,
                 fee: 0.0005,
@@ -11524,7 +11531,7 @@ describe("Luke's review (TEAL-485)", () => {
           for (const chosen of combos) {
             const lots = [...chosen.flatMap((part) => part.lots), ...openingLots];
             for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-              for (const dropOnFlat of [false, 'brackets'] as const) {
+              for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
                 const walked = walkVenue({
                   isLong,
                   fee: 0.0005,
@@ -12132,7 +12139,7 @@ describe("Luke's review (TEAL-485)", () => {
         for (const chosen of combos) {
           const lots = chosen.flatMap((part) => part.lots);
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-            for (const dropOnFlat of [false, 'brackets'] as const) {
+            for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
               const walked = walkVenue({
                 isLong: b.isLong,
                 fee: 0.0005,
@@ -12340,7 +12347,7 @@ describe("Luke's review (TEAL-485)", () => {
         for (let mask = 0; mask < 1 << entries.length; mask++)
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
             for (const order of orderings(brackets))
-              for (const dropOnFlat of [false, 'brackets'] as const)
+              for (const dropOnFlat of [false, 'brackets', 'all'] as const)
                 worst = Math.max(
                   worst,
                   walkVenue({
@@ -12468,7 +12475,7 @@ describe("Luke's review (TEAL-485)", () => {
         for (const terms of reservationWorlds(reservation))
           for (const opened of [0.001, 0.5, 1])
             for (const kept of [false, true])
-              for (const dropOnFlat of [false, 'all'] as const)
+              for (const dropOnFlat of [false, 'brackets', 'all'] as const)
                 loss = Math.max(
                   loss,
                   walkVenue({
@@ -12921,7 +12928,7 @@ describe("Luke's review (TEAL-485)", () => {
         const listedOrder = (size: number) => {
           let worst = 0;
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
-            for (const dropOnFlat of [false, 'brackets'] as const)
+            for (const dropOnFlat of [false, 'brackets', 'all'] as const)
               worst = Math.max(
                 worst,
                 walkVenue({
@@ -13046,7 +13053,7 @@ describe("Luke's review (TEAL-485)", () => {
           for (let mask = 0; mask < 1 << entries.length; mask++)
             for (const mode of ['wholeStops'] as const)
               for (const order of orderings(brackets))
-                for (const dropOnFlat of [false, 'all'] as const)
+                for (const dropOnFlat of [false, 'brackets', 'all'] as const)
                   worst = Math.max(
                     worst,
                     walkVenue({
@@ -13297,7 +13304,7 @@ describe("Luke's review (TEAL-485)", () => {
         }
         let worst = 0;
         for (let mask = 0; mask < 1 << entries.length; mask++) {
-          for (const dropOnFlat of [false, 'all'] as const) {
+          for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
             const walked = walkVenue({
               isLong,
               fee: FEE,
@@ -13426,7 +13433,7 @@ describe("Luke's review (TEAL-485)", () => {
         let worst = 0;
         for (let mask = 0; mask < 1 << entries.length; mask++) {
           for (const mode of ['wholeStops'] as const) {
-            for (const dropOnFlat of [false, 'all'] as const) {
+            for (const dropOnFlat of [false, 'brackets', 'all'] as const) {
               const walked = walkVenue({
                 isLong,
                 fee: FEE,
@@ -13934,8 +13941,8 @@ describe("Luke's review (TEAL-485)", () => {
       };
       /**
        * Every venue world (`walkVenue`), each over every order at a tied price: the entries the trader keeps, how their
-       * brackets apply, and whether position-scoped Full stops go with a flat trade (review A, round 3).
-       * Standalone stops and Partial brackets survive; `dropOnFlat` never cancels an unknown scope.
+       * brackets apply, and whether position-scoped Full stops, or every bracket, go with a flat trade (review A, round 3;
+       * TEAL-587). Standalone stops survive; `dropOnFlat` never cancels an unknown scope.
        */
       const termsWorlds = reservationCombos(reserved);
       // a cancel cannot undo what may have filled unheard: none, half or all of it, held at its worst fill
@@ -13992,7 +13999,7 @@ describe("Luke's review (TEAL-485)", () => {
             .map((e) => ({ ...e, bracket: typeof e.bracket === 'number' ? e.bracket : undefined }));
           for (const terms of bare ? (unheard ? heldTerms : [heldTerms[0]]) : termsWorlds) {
             for (const mode of ['wholeStops'] as const) {
-              for (const drop of [dropOnFlat ? 'all' : 'brackets', false] as const) {
+              for (const drop of dropOnFlat ? (['all', 'brackets', false] as const) : (['brackets', false] as const)) {
                 for (const { riderLots, riderEntry } of riderWorlds) {
                   for (const order of orderings(terms.brackets))
                     all.push(
@@ -14718,7 +14725,7 @@ describe("Luke's review (TEAL-485)", () => {
                     ...(attached !== undefined && opened > 0 ? [{ price: attached, size: opened }] : []),
                     ...(riderBracket !== undefined && ridden > 0 ? [{ price: riderBracket, size: ridden }] : []),
                   ];
-                  for (const dropOnFlat of ['all', false] as const) {
+                  for (const dropOnFlat of ['all', 'brackets', false] as const) {
                     const world = walkVenue({
                       isLong,
                       fee: FEE,
@@ -15048,7 +15055,7 @@ describe("Luke's review (TEAL-485)", () => {
         let worst = 0;
         for (const chosen of combos.reverse()) {
           const lots = chosen.flatMap((world) => world.lots);
-          for (const dropOnFlat of ['all', false] as const) {
+          for (const dropOnFlat of ['all', 'brackets', false] as const) {
             const walked = walkVenue({
               isLong,
               fee: FEE,
@@ -15240,7 +15247,7 @@ describe("Luke's review (TEAL-485)", () => {
           .map((e) => ({ ...e, bracket: typeof e.bracket === 'number' ? e.bracket : undefined }));
         for (const terms of reservationCombos(p.reserved)) {
           for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
-            for (const drop of [false, 'brackets'] as const) {
+            for (const drop of [false, 'brackets', 'all'] as const) {
               const { loss } = walkVenue({
                 isLong,
                 fee: FEE,

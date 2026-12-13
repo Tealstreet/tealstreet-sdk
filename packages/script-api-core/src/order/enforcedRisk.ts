@@ -1362,6 +1362,18 @@ const walkTrade = (
     };
   const walkOrder = ordering(() => false);
   walkItems.sort(walkOrder);
+  // A flat cancels position-scoped stops, and any resting entry may be cancelled or fill in part: the trade may go flat
+  // at the first stop that closes what is surely held. Past it those stops close nothing the per-order walk fills
+  // (TEAL-575: cancelling a buy at 82 lets a stop for 1.5 flatten 1 and strand a buy at 65 below two Partial stops).
+  const sureFlat = walkToFlat<WalkItem>(
+    { size: position.nativeSize + heardSize, entryPrice: reference },
+    walkItems.filter((item) => item.role === 'stop'),
+    (item) => item.remaining,
+  ).at(-1);
+  const perOrderItems =
+    sureFlat === undefined || sureFlat.sizeAfter > EPSILON
+      ? walkItems
+      : walkItems.filter((item) => item.role !== 'stop' || !item.position || walkOrder(sureFlat.order, item) >= 0);
   /** A stop of `size` at `price`, or at `from` where that is past it (a bracket through its fill fires there). */
   const bracketStop = (price: number, size: number, from: number, atOwnFill = false): WalkStop => {
     const at = fartherOf(side, price, from) as number;
@@ -1536,7 +1548,7 @@ const walkTrade = (
     worldCommitted: number,
     bounding = false,
   ) => {
-    const items = [...walkItems, ...entries].sort(walkOrder);
+    const items = [...perOrderItems, ...entries].sort(walkOrder);
     const ownBrackets = ownBracketsOf(items);
     const startSize = worldLots.reduce((total, lot) => total + lot.size, 0);
     const phases = (order: WalkOrder, sorted: readonly WalkItem[] = [...items].sort(order)) =>
@@ -4624,7 +4636,11 @@ type ExactEntry = {
 };
 /** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
 type ExactScope = 'perOrder' | ReadonlySet<string>;
-type ExactDrop = 'none' | 'all';
+/**
+ * What a flat trade drops besides position-scoped venue stops: nothing, its position-scoped (Full) brackets, or every
+ * bracket (Bybit cancels Partial TP/SL with the position too, TEAL-587).
+ */
+type ExactDrop = 'none' | 'position' | 'all';
 /**
  * A quantity in each of a world's fill configurations: first every entry that may fill in part filled wholly, then each
  * such entry alone filled at one lot. With the same flattening branches, total held and each stop's closed size are
@@ -4672,7 +4688,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
  * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
- * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
+ * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
+ * survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
  * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
@@ -4843,7 +4860,7 @@ const exactVenueWorlds = (
       scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
     }
   }
-  const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
+  const drops: readonly ExactDrop[] = bracketed ? ['none', 'position', 'all'] : ['none'];
   function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
     const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
     if (entry === undefined) {
@@ -4955,7 +4972,9 @@ const exactVenueWorlds = (
         });
         let rest = live.filter((other) => other !== stop);
         if (flat) {
-          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
+          rest = rest.filter((other) =>
+            other.bracket ? drop === 'none' || (drop === 'position' && !other.position) : !other.position,
+          );
         }
         walk(
           held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
