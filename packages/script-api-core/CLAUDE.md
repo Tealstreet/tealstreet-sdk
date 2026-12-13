@@ -894,7 +894,14 @@ entries } }` names every entry the trader can cancel (working rows and
   `stop` exactly matching the pending amend. This resolves unknown and null
   brackets, retaining every older known bracket, price/size layer, prior fill
   and `olderRest` rule. Timeout, unanswered and refused amends never supply
-  this evidence. A read issued after acceptance that explicitly reports no
+  this evidence. An answer that arrives after a newer amend's answer already
+  settled the stop amend still counts (`lateConfirmable`): only the newest
+  stop amend so settled, only until a stop amend is reserved after that or
+  settled, a read shows the order with no stop, or its own answer comes (any
+  answer, or a `releaseNotSent`, ends it). A stop amend already pending then
+  keeps layering its own stop, exactly as when the answer is on time. Its id
+  stays taken meanwhile. A stop amend that timed out on its own is final, as
+  before. A read issued after acceptance that explicitly reports no
   stop (`stopLoss` present but invalid/undefined) revokes the confirmation,
   independently of position-read success and later unrelated acknowledgement
   cutoffs. An omitted unread field does not. Hosts must preserve that
