@@ -111,8 +111,10 @@ Watch modes (wa, wp, wo, wm, watch chart, watch chase) need to "take over" the t
 Watch messages remain scrollable for the whole watch. `WatchMessages` drains
 them to stdout in `recreateReadline()` after the alternate screen closes, so
 they stay in session scrollback; login changes clear them before watch cleanup.
-Other terminal output during a watch (`writeAbovePrompt` with its
-`watchMessage`) becomes a watch message too, never a raw alt-screen write. An
+Other terminal output while a watch shows the alternate screen
+(`writeAbovePrompt` with its `watchMessage`, gated on `altScreenWatchShowing`)
+becomes a watch message too, never a raw alt-screen write; without the alternate
+screen it prints directly. An
 exit mid-watch leaves the alternate screen through a `process 'exit'` handler,
 which then prints the REPL's `exitTranscript` (the drained watch messages).
 Empty chart views also render their messages. Wrapping preserves grapheme

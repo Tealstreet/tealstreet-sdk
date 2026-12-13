@@ -45,6 +45,11 @@ const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home'
 
 // One key per token: a CSI/SS3 escape sequence or a single byte. A mouse-wheel
 // notch, or auto-repeat while a frame renders, arrives as several keys in one chunk.
+// Watches currently showing the alternate screen. Output printed meanwhile
+// must become a watch message, or the alternate screen discards it (TEAL-53).
+let altScreenWatches = 0;
+export const altScreenWatchShowing = (): boolean => altScreenWatches > 0;
+
 const KEY_TOKEN_RE = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]/g;
 
 // Shared formatters still prepend clear/home codes; the watch surface owns
@@ -222,6 +227,7 @@ export class WatchMode {
       suspendStatusLine();
       suspendFooter();
       process.stdout.write(ENTER_ALT_SCREEN);
+      altScreenWatches += 1;
       process.on('exit', this.restoreMainScreen);
     }
 
@@ -284,6 +290,7 @@ export class WatchMode {
     // Exit alternate screen buffer
     if (this.config.useAltScreen) {
       process.off('exit', this.restoreMainScreen);
+      altScreenWatches -= 1;
       process.stdout.write(EXIT_ALT_SCREEN);
       // Re-pin the alert bar + footer after returning to the main buffer.
       resumeStatusLine();

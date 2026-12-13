@@ -2478,8 +2478,8 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // Route async terminal output (console.log/warn/error) above the prompt so it
   // doesn't shred in-progress input. The getter returns the *current*
   // rlInstance, so watch-mode readline recreation needs no re-registration; the
-  // monitor-mode gate keeps output printed during a watch screen as a watch
-  // message, so it reaches scrollback on exit instead of the alternate screen.
+  // monitor-mode gate skips the redraw during a watch; output printed while its
+  // alternate screen shows becomes a watch message, so it reaches scrollback.
   setPromptController({
     getReadline: () => rlInstance,
     isMonitorMode: () => isMonitorMode,

@@ -188,12 +188,18 @@ describe('interactive output', () => {
     expect(printed).toEqual([...printed].sort((a, b) => a - b));
   });
 
-  // The alternate screen is discarded on exit, so a line printed during a watch
-  // view must become a watch message: shown in the view, then printed to scrollback.
+  // The alternate screen is discarded on exit, so a line printed while a watch
+  // shows it must become a watch message: shown in the view, then printed to scrollback.
   it('keeps output printed during a watch view as a watch message', async () => {
     const readline = await import('readline');
     const { PassThrough } = await import('stream');
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void printed.push(args.join(' ')));
     const logger = await import('./logger');
+    const { WatchMode } = await import('./utils/watch-mode');
+    vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
     const kept: Array<[string, string]> = [];
     const rl = readline.createInterface({ input: new PassThrough(), output: process.stdout, terminal: true });
     logger.interceptConsole();
@@ -207,15 +213,44 @@ describe('interactive output', () => {
     logger.printOutput('Order placed: buy 0.01 BTCUSDT');
     console.warn('Order may still be open on the venue');
     console.error('venue refused the order');
+    const duringWatch = written + printed.join('\n');
+
+    watch.exit();
+    logger.printOutput('Order cancelled after the watch');
 
     logger.setPromptController(null);
     logger.restoreConsole();
     rl.close();
+    expect(duringWatch).not.toContain('Order');
+    expect(printed).toEqual(['Order cancelled after the watch']);
     expect(kept).toEqual([
       ['info', 'Order placed: buy 0.01 BTCUSDT'],
       ['warning', 'Order may still be open on the venue'],
       ['error', 'venue refused the order'],
     ]);
-    expect(written).not.toContain('Order');
+  });
+
+  // In monitor mode with no alternate screen (redirected output, or before the
+  // view opens) a kept line would only repeat in every frame or be lost on exit.
+  it('prints directly while no watch shows the alternate screen', async () => {
+    const readline = await import('readline');
+    const { PassThrough } = await import('stream');
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void printed.push(args.join(' ')));
+    const logger = await import('./logger');
+    const kept: string[] = [];
+    const rl = readline.createInterface({ input: new PassThrough(), output: process.stdout, terminal: true });
+    logger.setPromptController({
+      getReadline: () => rl,
+      isMonitorMode: () => true,
+      keepWatchMessage: (_type, text) => void kept.push(text),
+    });
+
+    logger.printOutput('Order placed: buy 0.01 BTCUSDT');
+
+    logger.setPromptController(null);
+    rl.close();
+    expect(kept).toEqual([]);
+    expect(printed).toEqual(['Order placed: buy 0.01 BTCUSDT']);
   });
 });
