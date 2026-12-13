@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { createTestClock, overBudgetMessage } from './test-time-cap.mjs';
 
 const ANSI = /\u001b\[[0-9;]*m/g;
 
@@ -61,18 +62,46 @@ export function summarize(results) {
         for (const name of names) lines.push(`    ${name}`);
       }
     }
-    if (!crates.size && !compile.length) lines.push('  (no cargo test failures parsed; see this command\'s log above)');
+    for (const violation of result.overBudget ?? []) lines.push(`  ${overBudgetMessage(violation)}`);
+    if (!crates.size && !compile.length && !result.overBudget?.length) {
+      lines.push('  (no cargo test failures parsed; see this command\'s log above)');
+    }
   }
   return lines.join('\n');
 }
 
-function run(command) {
+const seconds = () => performance.now() / 1000;
+
+export function run(command, clock = createTestClock()) {
   return new Promise((resolve) => {
-    // One pipe keeps cargo's stderr headers ordered with libtest's stdout.
-    const child = spawn('bash', ['-o', 'pipefail', '-ec', `exec 2>&1\n${command}`], { stdio: ['ignore', 'pipe', 'inherit'] });
+    // One pipe keeps cargo's stderr headers ordered with libtest's stdout. Its own
+    // process group lets the time cap kill cargo and the running test binary together.
+    const child = spawn('bash', ['-o', 'pipefail', '-ec', `exec 2>&1\n${command}`], {
+      stdio: ['ignore', 'pipe', 'inherit'], detached: true,
+    });
     const chunks = [];
-    child.stdout.on('data', (chunk) => { process.stdout.write(chunk); chunks.push(chunk); });
-    child.on('close', (code, signal) => resolve({ command, code: code ?? (signal ? 128 : 1), output: Buffer.concat(chunks).toString('utf8') }));
+    const decoder = new TextDecoder();
+    let terminated = false;
+    child.stdout.on('data', (chunk) => {
+      process.stdout.write(chunk);
+      chunks.push(chunk);
+      clock.feed(decoder.decode(chunk, { stream: true }), seconds());
+    });
+    const timer = setInterval(() => {
+      if (terminated || !clock.overdue(seconds()).length) return;
+      terminated = true;
+      clock.terminate(seconds());
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }, 1000);
+    child.on('close', (code, signal) => {
+      clearInterval(timer);
+      const overBudget = clock.violations;
+      // A terminated single-threaded test leaves `test NAME ... ` without a newline.
+      if (terminated) process.stdout.write('\n');
+      for (const violation of overBudget) console.log(`::error title=Test time cap::${overBudgetMessage(violation)}`);
+      const exit = code ?? (signal ? 128 : 1);
+      resolve({ command, code: exit === 0 && overBudget.length ? 1 : exit, output: Buffer.concat(chunks).toString('utf8'), overBudget });
+    });
   });
 }
 

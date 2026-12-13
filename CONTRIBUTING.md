@@ -62,9 +62,27 @@ shared Vitest duration reporter. Any individual default-run Vitest test over
 **120 s** fails the run, including synchronous tests that cannot be interrupted by a
 Vitest timeout. CI uploads each test's name and duration in the `test-durations`
 artifact (`.cache/test-durations/` locally). This is a completed-test duration
-gate, so it does not interrupt an infinite loop. The reporter measures Vitest
-tests only: `packages/safe-cex`'s `node --test` ESLint rule tests are not
-measured, and the workflow guard rejects any other non-Vitest test command.
+gate, so it does not interrupt an infinite loop. The workflow guard rejects any
+other test command in a workspace's `test-ci` or `test-unit`.
+
+CI runs every `node --test` file through `scripts/node-test.mjs`, which keeps the
+spec output and adds a reporter that fails the run on any leaf test over the same
+**120 s** (`.github/scripts/node-test-duration-reporter.mjs`). It times completed
+tests, like the Vitest reporter. `.github/tests/test-duration.test.cjs` rejects a
+bare `node --test` in the mirror's workflows and package scripts; NX's own tests,
+run from `nx-integration.yml` inside the NX checkout, keep NX's budget.
+
+Every CI `cargo test` runs through `sdk-rs/harness/run-all-checks.mjs`, which
+caps each Rust test at the same **120 s** (`sdk-rs/harness/test-time-cap.mjs`).
+Stable libtest reports no per-test durations, so the cap reads libtest's own
+progress lines: its 60 s "has been running" warning on threaded runs and the
+`test NAME ... ` start line on `--test-threads=1` runs. A test still running at
+120 s is killed with its command, which fails; one that finishes over 120 s fails
+too. Either way the log names the test binary, the test and its duration. Keep
+libtest's default output: `-q`, `--quiet`, `--format` and `--nocapture` hide the
+progress lines, and the workflow guard in `test-time-cap.test.mjs` rejects them.
+Lower a slow Rust test's default case count behind a `*_RUNS` env var, or mark it
+`#[ignore = "<reason and how to run it>"]` and run it explicitly.
 
 Property tests should default to at most about **60 s per test on CI**, leaving
 headroom for runner load. Measure against a recent master **SDK checks** job,

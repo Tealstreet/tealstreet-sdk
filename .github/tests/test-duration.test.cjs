@@ -85,10 +85,10 @@ test('every CI workspace test task accepts the shared Vitest reporter and always
     for (const taskName of ['test-ci', 'test-unit']) {
       const command = workspace.scripts?.[taskName];
       if (!command) continue;
-      // Only Vitest tests are measured; a non-Vitest prefix must be listed here and in CONTRIBUTING.md.
-      const unmeasured = { 'packages/safe-cex:test-ci': 'node --test eslint-rules/*.test.mjs && ' };
-      const vitest = command.slice((unmeasured[`${directory}:${taskName}`] ?? '').length);
-      assert.ok(command.startsWith(unmeasured[`${directory}:${taskName}`] ?? ''), `${directory} ${taskName}`);
+      // A node:test prefix runs through scripts/node-test.mjs, which applies the same budget.
+      const nodeTests = { 'packages/safe-cex:test-ci': 'node ../../scripts/node-test.mjs eslint-rules/*.test.mjs && ' };
+      const vitest = command.slice((nodeTests[`${directory}:${taskName}`] ?? '').length);
+      assert.ok(command.startsWith(nodeTests[`${directory}:${taskName}`] ?? ''), `${directory} ${taskName}`);
       assert.match(vitest, /^vitest run(?:\s+--passWithNoTests)?$/,
         `${directory} ${taskName} must be vitest run, so root yarn test measures every test it runs`);
       tasks.push(`${directory}:${taskName}`);
@@ -98,4 +98,67 @@ test('every CI workspace test task accepts the shared Vitest reporter and always
   }
   assert.ok(tasks.length > 0);
   assert.equal(manifest.scripts.test, 'node .github/scripts/test-ci.mjs turbo run test-ci test-unit');
+});
+
+const nodeReporter = import('../scripts/node-test-duration-reporter.mjs');
+const event = (name, durationMs, { nesting = 0, type = 'test', file = '/x.test.mjs' } = {}) =>
+  ({ type: 'test:pass', data: { name, nesting, file, details: { type, duration_ms: durationMs } } });
+
+test('node:test budget: a leaf test over 120 s fails; suites and parent tests are not timed', async () => {
+  const { overBudget, failureMessage } = await nodeReporter;
+  assert.deepEqual(overBudget([event('at cap', 120_000), event('suite', 500_000, { type: 'suite' })]), []);
+  // A parent completes after its subtests, so its duration includes theirs.
+  assert.deepEqual(overBudget([
+    event('child a', 70_000, { nesting: 1 }), event('child b', 70_000, { nesting: 1 }), event('parent', 140_000),
+  ]), []);
+  const failures = overBudget([event('child', 130_000, { nesting: 1 }), event('parent', 131_000), event('sweep', 200_000)]);
+  assert.deepEqual(failures.map(({ name }) => name), ['child', 'sweep']);
+  assert.match(failureMessage(failures[1]), /FAIL \/x\.test\.mjs > sweep: 200\.000 s\..*120 s.*\*_RUNS/);
+});
+
+test('node:test reporter fails the run after reporting an over-budget test', () => {
+  const moduleUrl = pathToFileURL(resolve(root, '.github/scripts/node-test-duration-reporter.mjs')).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import reporter from ${JSON.stringify(moduleUrl)};
+    async function* events() {
+      yield { type: 'test:pass', data: { name: 'sweep', nesting: 0, file: '/x.test.mjs', details: { type: 'test', duration_ms: 200_000 } } };
+    }
+    for await (const text of reporter(events())) process.stderr.write(text);
+  `], { encoding: 'utf8' });
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stderr, /\[test-time-budget\] FAIL \/x\.test\.mjs > sweep: 200\.000 s/);
+});
+
+test('node:test wrapper keeps spec output and the exit status of a passing run', () => {
+  const directory = resolve(root, '.cache/node-test-wrapper');
+  const fixture = resolve(directory, 'pass.test.mjs');
+  require('node:fs').mkdirSync(directory, { recursive: true });
+  require('node:fs').writeFileSync(fixture, "import test from 'node:test';\ntest('fast', () => {});\n");
+  try {
+    // Without NODE_TEST_CONTEXT the nested runner reports for itself instead of to this one.
+    const { NODE_TEST_CONTEXT, ...env } = process.env;
+    const child = spawnSync(process.execPath, [resolve(root, 'scripts/node-test.mjs'), fixture], { encoding: 'utf8', env });
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+    assert.match(child.stdout, /✔ fast/);
+    assert.doesNotMatch(child.stderr, /test-time-budget/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('mirror CI runs every node:test file through the budget wrapper', () => {
+  const offenders = [];
+  const workflows = resolve(root, '.github/workflows');
+  for (const name of readdirSync(workflows)) {
+    readFileSync(resolve(workflows, name), 'utf8').split('\n').forEach((line, index) => {
+      // nx-integration runs NX's own test files inside the NX checkout, under NX's budget.
+      const nxOwned = name === 'nx-integration.yml' && /nx-command\.mjs "\$GITHUB_WORKSPACE\/nx" \S+ node --test /.test(line);
+      if (!nxOwned && /node --test\b|'--test'/.test(line)) offenders.push(`${name}:${index + 1}`);
+    });
+  }
+  const scripts = (path) => Object.entries(JSON.parse(readFileSync(resolve(root, path), 'utf8')).scripts);
+  for (const path of ['package.json', 'packages/safe-cex/package.json']) {
+    for (const [name, command] of scripts(path)) if (/--test\b(?!-)/.test(command)) offenders.push(`${path}:${name}`);
+  }
+  assert.deepEqual(offenders, []);
 });
