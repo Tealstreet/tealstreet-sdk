@@ -391,7 +391,6 @@
     "show-cross-trade-module-description": "Adds the Cross Trade module to the layout dropdown so you can mirror positions from one account to others.",
     "tradingview": "TradingView",
     "colors": "Colors",
-    "tradingview-regenerate": "Regenerate",
     "exchange": "Exchange",
     "account-name": "Name",
     "application-id": "Application ID",
