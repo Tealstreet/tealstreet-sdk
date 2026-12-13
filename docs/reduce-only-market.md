@@ -91,5 +91,9 @@ The remaining checks did not establish live acceptance:
 - No complete usable key was available to this probe for BingX or WOO. No
   corresponding configured account was found for Crypto.com, Derive, Orderly,
   or WEEX. Their true values rely on the API evidence above.
-- Spot, options and demo variants were not separately traded. Market-type
-  exclusions and alias values are pinned by metadata/manifest tests.
+- Spot, options and demo variants were not separately traded. Venue and alias
+  values are pinned by the manifest tests. Per-market values are pinned by the
+  venues' catalogue tests: Hyperliquid spot rows beside its perps, Binance
+  spot, options, USD-M and COIN-M, Bybit spot, HyroTrader, linear, inverse and
+  option, and OKX swap and X-Perp futures. OKX loads no other instrument type,
+  so it has no `false` row.
