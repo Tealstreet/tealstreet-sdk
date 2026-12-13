@@ -17,6 +17,7 @@ import {
   classifyExposure,
   decideEnforcedRisk,
   decideEntryStopAmend,
+  decideOpeningAmend,
   decideStopEdit,
   enforceOpeningRisk,
   isWorkingOpeningOrder,
@@ -10703,6 +10704,26 @@ describe("Luke's review (TEAL-485)", () => {
             kind: 'refuse',
             reason: 'exceedsMaxLoss',
           });
+        });
+
+        it(`${side}: an opening amend is refused as over only where the budget reads the trade over`, () => {
+          // PR #4291 merge reviews A and B: master's TEAL-476 amend read "already over" from the strict walk, so on the
+          // book above (98.98 of 100, short 99.22) enlarging the buy from 0.023 to 0.024 said it already risks more
+          const base: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.06,
+            stops: [['stop', 58_542, 0]],
+            entries: [['e1', 59_190.5, 0.023, 58_931.75]],
+            record: 58_931.75,
+          };
+          const at = mirror(60_000);
+          const book = bookOf(base);
+          expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeLessThanOrEqual(100);
+          const amend = { orderId: 'e1', toPrice: at(59_190.5), toNativeSize: 0.024 };
+          for (const mode of ['snap', 'refuse'] as const) {
+            expect(decideOpeningAmend(book, amend, mode)).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+          }
         });
 
         it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {

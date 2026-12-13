@@ -173,7 +173,12 @@ toPrice, toNativeSize, toLimitPrice? }, mode)` judges only a working opening
 before)`; an unbounded trade bounds nothing, so there only an amend that
   leaves it bounded within the max loss passes, and one that leaves it
   unbounded refuses `overRisked`, unlike v1's NX check); a smaller order at
-  the same terms passes unread. Past that, a
+  the same terms passes unread. The loss before is the budget's reading
+  (TEAL-525): an over-read the venue listing clears is neither headroom nor
+  "already over" (the TEAL-491 book with its stop at 58,542 reads 98.98 of
+  100, so enlarging its buy is held to the max loss and refused
+  `exceedsMaxLoss`, not `overRisked`). The amended book itself is still judged
+  by the strict walk. Past that, a
   larger order is capped at the asked terms, from every source as openings
   are, by the opening's own `solveAvailableSize` seeded from the order at
   size 0, to whole lots within the max loss. Otherwise a price change keeps
@@ -749,8 +754,9 @@ entries } }` names every entry the trader can cancel (working rows and
   the strict walk's, and its `availableSize`, probed through `decideEnforcedRisk`
   with an assumed market fill, follows the gate, the listing included (beside
   the TEAL-482 sized ladder with 0.01 to spare it reads 0.01 where it read 0).
-  The same reading decides `overRisked`: an opening or a farther or smaller stop
-  edit is refused as already over only where it reads over, and otherwise
+  The same reading decides `overRisked`: an opening, an opening amend
+  (`decideOpeningAmend`, which also takes its headroom from it) or a farther or
+  smaller stop edit is refused as already over only where it reads over, and otherwise
   judged as any other (a smaller stop then searches the listing for the smallest
   size it admits, `exactSmallestStop`, and a stop-limit moved past its own limit
   is offered its limit, or the farthest tick short of it, as `exactFarthestStop`

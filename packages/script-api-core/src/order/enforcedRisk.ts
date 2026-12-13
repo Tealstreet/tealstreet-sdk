@@ -6002,7 +6002,9 @@ export const decideOpeningAmend = (
     modelTrade(projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price)), side, policy, position);
   const before = modelTrade(book, side, policy, position);
   if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
-  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? before.committedLoss : 0);
+  // the budget's reading (TEAL-525): an over-read the listing clears is neither headroom nor "already over"
+  const beforeLoss = listedCommittedLoss(book, side, policy, position, before);
+  const ceiling = Math.max(before.maxLoss, Number.isFinite(beforeLoss) ? beforeLoss : 0);
   const fitsAt = (nativeSize: number, price: number) => {
     const model = modelAt(nativeSize, price);
     return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= ceiling + LOSS_EPSILON;
@@ -6011,7 +6013,7 @@ export const decideOpeningAmend = (
   if (asked.unknown) return openingAmendRefusal(asked.unknown, {}, asked.unknownBracketEntries);
   if (Number.isFinite(asked.committedLoss) && asked.committedLoss <= ceiling + LOSS_EPSILON) return { kind: 'allow' };
 
-  const overRisked = before.committedLoss > before.maxLoss + LOSS_EPSILON;
+  const overRisked = beforeLoss > before.maxLoss + LOSS_EPSILON;
   const reason: EnforcedRiskOpeningAmendRefusal = overRisked
     ? 'overRisked'
     : Number.isFinite(asked.committedLoss)
