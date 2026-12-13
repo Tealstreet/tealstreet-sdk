@@ -164,6 +164,29 @@ before editing:
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;
   neither is a size refusal.
+- **Opening amends: a larger order caps, a price change snaps or refuses**
+  (TEAL-476, closing design §10.1). `decideOpeningAmend(book, { orderId,
+toPrice, toNativeSize, toLimitPrice? }, mode)` judges only a working opening
+  row (a stop or close refuses `notOpeningOrder`; mode off allows anything).
+  It projects the row at the new terms, its reservation hooks still answering
+  for it, and admits as v1 did (committed loss within `max(maxLoss, loss
+before)`; an unbounded trade bounds nothing, so there only an amend that
+  leaves it bounded within the max loss passes, and one that leaves it
+  unbounded refuses `overRisked`, unlike v1's NX check); a smaller order at
+  the same terms passes unread. Past that, a
+  larger order is capped at the asked terms, from every source as openings
+  are, by the opening's own `solveAvailableSize` seeded from the order at
+  size 0, to whole lots within the max loss. Otherwise a price change keeps
+  its size: `'snap'` (a person) pulls the price back to the farthest fitting
+  tick (`searchStopTick`), `'refuse'` (a program) refuses as TEAL-464 refuses
+  a program's stop edit. Inside a cancel-and-replace gap a lot may fill at the
+  old terms, so the new ones pay no better than the old (`worstFillOf` on the
+  projected row; review A of #4289: 0.02 @ 59,800 amended to 0.09 @ 59,500
+  read 95 alone and 101 at the venue). That prices every lot at the old terms,
+  not only what the old order held: fail closed. A trigger entry with a limit
+  fills at its limit, so its amend must name `toLimitPrice` (`noPrice`
+  otherwise), and a limit change is capped or refused, never searched. The
+  host sends and `reserveAmend`s the returned terms.
 - **Stop edits: a person's edit snaps, programmatic edits are refused**
   (TEAL-464): the host passes `'snap'` for a drag, a typed price in the UI or
   a configured custom hotkey, and `'refuse'` for any program's amend. Only
