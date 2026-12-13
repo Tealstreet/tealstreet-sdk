@@ -9,6 +9,7 @@ import type {
 } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 
+import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
 import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
@@ -279,6 +280,8 @@ interface Admitted {
   readonly account: string;
   /** Its reservations, already held: the decision and the reservation are one synchronous step. */
   readonly sendIds: readonly string[];
+  /** Present only when it was sized down. */
+  readonly sizing?: OpeningOrderSizing;
 }
 
 /**
@@ -345,7 +348,23 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
     noteSentBracket(account, order.symbol, order.side, part.bracketStop);
   // past every refusal: the order goes, so say what it was sized down to
   if (sizing) host.report(sizing.reason);
-  return { sent, account, sendIds };
+  return {
+    sent,
+    account,
+    sendIds,
+    ...(sizing
+      ? {
+          sizing: {
+            symbol: order.symbol,
+            requestedSize: sizing.requested,
+            sentSize: sizing.sent,
+            ...(sizing.maxLoss !== undefined ? { maxLoss: sizing.maxLoss } : {}),
+            currency: sizing.currency,
+            reason: sizing.reason,
+          },
+        }
+      : {}),
+  };
 };
 
 /**
@@ -387,8 +406,10 @@ export const admitCliOpeningOrders = (
   }
   if (admitted.every((held) => held === undefined)) return undefined;
   const batch = orders.length > 1;
+  const sizing = admitted.flatMap((held) => (held?.sizing ? [held.sizing] : []));
   return {
     orders: orders.map((order, index) => admitted[index]?.sent ?? order),
+    ...(sizing.length > 0 ? { sizing } : {}),
     reserve: () => (outcome) => {
       for (const held of admitted)
         if (held) settle({ account: held.account, sendIds: held.sendIds, exchange }, outcome, batch);

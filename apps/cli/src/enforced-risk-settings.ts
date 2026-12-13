@@ -97,6 +97,13 @@ export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
 
 let warnedEpoch: number | null = null;
 
+export const __resetEnforcedRiskSettingsForTest = (): void => {
+  cached = null;
+  lastAttemptAt = 0;
+  inFlight = null;
+  warnedEpoch = null;
+};
+
 /**
  * A failed read keeps the last good one. With none to keep, the mode is not enforced, which the trader is told once
  * per login rather than only in `cli.log`.
@@ -112,8 +119,13 @@ const readFailed = (reason: string, epoch: number): void => {
 export function refreshEnforcedRiskSettings(): Promise<void> {
   if (inFlight) return inFlight;
   const token = getProxyTokenFromConfig();
-  if (!token || getAuthState().state !== 'signed_in') return Promise.resolve();
+  const auth = getAuthState().state;
+  if (auth === 'not_logged_in') return Promise.resolve();
   const epoch = getStorageEpoch();
+  if (!token || auth !== 'signed_in') {
+    readFailed('your login has expired; run login', epoch);
+    return Promise.resolve();
+  }
   lastAttemptAt = Date.now();
   const pending = (async () => {
     try {
@@ -121,11 +133,8 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
-      // a server that predates the route answers 404: there is no setting to follow, as before it existed
-      if (response.status === 404) {
-        logger.warn('enforced risk: the server does not publish the setting (404)');
-        return;
-      }
+      // a server that predates the route answers 404: nothing is enforced, which the trader is told like any failure
+      if (response.status === 404) return readFailed('the server does not publish it yet', epoch);
       if (!response.ok) return readFailed(`the server answered ${response.status}`, epoch);
       const parsed = parseEnforcedRiskPayload(await response.json().catch(() => null));
       if (!parsed) return readFailed('the server answer was unreadable', epoch);

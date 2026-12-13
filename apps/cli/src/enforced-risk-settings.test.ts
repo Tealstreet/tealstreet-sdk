@@ -9,7 +9,11 @@ vi.mock('./auth', () => ({
 import { rmSync } from 'node:fs';
 
 import { getAuthState, getProxyTokenFromConfig } from './auth';
-import { readEnforcedRiskSettings, refreshEnforcedRiskSettings } from './enforced-risk-settings';
+import {
+  __resetEnforcedRiskSettingsForTest,
+  readEnforcedRiskSettings,
+  refreshEnforcedRiskSettings,
+} from './enforced-risk-settings';
 import { getStoragePath } from './storage-context';
 
 /** TEAL-471: the CLI reads the synced setting through its own login, and an outage never switches it off. */
@@ -25,6 +29,7 @@ const originalFetch = global.fetch;
 beforeEach(() => {
   rmSync(getStoragePath('enforced-risk.json'), { force: true });
   fetchMock.mockReset();
+  __resetEnforcedRiskSettingsForTest();
   global.fetch = fetchMock as unknown as typeof fetch;
   vi.mocked(getAuthState).mockReturnValue({ state: 'signed_in', userId: 'user-1' });
   vi.mocked(getProxyTokenFromConfig).mockReturnValue('proxy-token');
@@ -76,6 +81,26 @@ describe('enforced risk setting', () => {
     await refreshEnforcedRiskSettings();
     const read = readEnforcedRiskSettings();
     expect(read.status === 'known' && read.settings.enabled).toBe(false);
+  });
+
+  it('warns once, not only in the log, while the server does not publish the setting (404)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fetchMock.mockResolvedValue(new Response('not found', { status: 404 }));
+    await refreshEnforcedRiskSettings();
+    await refreshEnforcedRiskSettings();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not enforced until a read succeeds/));
+    expect(readEnforcedRiskSettings()).toEqual({ status: 'off' });
+    warn.mockRestore();
+  });
+
+  it('warns when an expired login has never read the setting', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(getAuthState).mockReturnValue({ state: 'expired', userId: 'user-1' });
+    await refreshEnforcedRiskSettings();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/login has expired/));
+    warn.mockRestore();
   });
 
   it('is off when signed out, and never reads without a login', async () => {

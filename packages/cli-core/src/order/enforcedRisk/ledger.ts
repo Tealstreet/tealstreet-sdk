@@ -27,10 +27,10 @@ import {
  * restart drops the ledger, and the first gate after it reserves the resting orders again.
  */
 
-/** What the read loop needs from an exchange; every CLI venue implements both. */
+/** The fresh reads the release loop needs; the Rust engine exchange implements both. */
 type ReadableExchange = ExchangeLike & {
-  fetchOrders?: (symbols?: string[]) => Promise<Order[]>;
-  fetchPositions?: (symbols?: string[]) => Promise<Position[]>;
+  refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
+  readPositions?: () => Promise<unknown>;
 };
 
 interface Flight {
@@ -94,9 +94,12 @@ export const answerCliSend = (account: string, sendId: string, venueOrderIds: re
   scheduleCliVenueReads(account);
 };
 
-/** No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued after now. */
+/** A timed-out request can still reach the venue inside its receive window; a read must be issued after that. */
+const UNANSWERED_READ_MARGIN_MS = 10_000;
+
+/** No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued past the window. */
 export const unansweredCliSend = (account: string, sendId: string): void => {
-  const at = now();
+  const at = now() + UNANSWERED_READ_MARGIN_MS;
   writeCliLedger(account, acknowledgeSend(cliLedgerOf(account), sendId, { readAfter: at }));
   const flight = flights.get(sendId);
   if (flight) flight.readAfter = at;
@@ -183,7 +186,6 @@ export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol
 };
 
 const READ_BACKOFF_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000];
-const STORE_CATCH_UP_MS = 10_000;
 
 /** A held send a read could release: answered or timed out, and not resting under a live row. */
 const readableSymbols = (account: string, orders: readonly Order[]) => {
@@ -201,39 +203,24 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
   return symbols;
 };
 
-const waitForStore = (
-  exchange: ExchangeLike,
-  symbol: string,
-  market: Market,
-  expect: Record<ReservationLeg, number | null>,
-) =>
-  new Promise<boolean>((resolve) => {
-    const started = now();
-    const check = () => {
-      const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
-      if (legs.long === expect.long && legs.short === expect.short) return resolve(true);
-      if (now() - started > STORE_CATCH_UP_MS) return resolve(false);
-      (setTimeout(check, 250) as { unref?: () => void }).unref?.();
-    };
-    check();
-  });
-
 /**
- * Rule 4. A fresh open-orders read, then a positions read issued after it, applied once the store holds those
- * positions. The CLI's order commands are all non-conditional openings, so a plain open-orders read lists them.
+ * Rule 4. The engine's fresh open-orders read, then its fresh positions read issued after it (nuke's proof): both
+ * ask the venue and land in the store before they resolve. `fetchOrders`/`fetchPositions` only return the engine's
+ * copy, which can predate the send, so they are never release evidence. A venue without fresh reads releases nothing.
  */
 const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   const exchange = exchanges.get(account);
-  if (!exchange?.fetchOrders || !exchange.fetchPositions) return;
+  if (!exchange?.refreshAccountOrders || !exchange.readPositions) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
   const issuedAt = now();
-  const orders = await exchange.fetchOrders([symbol]);
-  const positions = await exchange.fetchPositions([symbol]);
+  await exchange.refreshAccountOrders([symbol]);
+  await exchange.readPositions();
   if (exchanges.get(account) !== exchange) return;
-  const { legs } = legPositions(positions, symbol, market);
+  exchange.syncAccountState?.();
+  const orders = exchange.store?.orders ?? [];
+  const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
   if (legs.long === null || legs.short === null) return;
-  if (!(await waitForStore(exchange, symbol, market, legs)) || exchanges.get(account) !== exchange) return;
   for (const flight of flights.values())
     if (
       flight.account === account &&

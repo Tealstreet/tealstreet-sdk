@@ -260,7 +260,8 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `enforced-risk.json` — the last good read of the user's synced `trade.enforcedRiskMode` and planned stops
   (`src/enforced-risk-settings.ts`, TEAL-471), from `GET /api/cli/enforced-risk` with the proxy token. A failed
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
-  enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
+  enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
+  once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
   cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).

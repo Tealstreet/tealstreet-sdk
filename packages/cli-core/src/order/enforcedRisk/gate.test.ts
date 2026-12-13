@@ -237,22 +237,40 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
   });
 
-  it('releases a send with an unknown outcome once a later venue read shows it never landed', async () => {
-    vi.useFakeTimers();
-    const exchange = Object.assign(
-      exchangeWith({
-        placeOrder: vi.fn(async () => {
-          throw Object.assign(new Error('timeout'), { outcome: 'unknown' });
-        }),
+  const timingOut = () =>
+    exchangeWith({
+      placeOrder: vi.fn(async () => {
+        throw Object.assign(new Error('timeout'), { outcome: 'unknown' });
       }),
-      { fetchOrders: vi.fn(async () => []), fetchPositions: vi.fn(async () => []) },
-    );
+    });
+
+  it('releases a send with an unknown outcome only on a fresh venue read issued past the receive window', async () => {
+    vi.useFakeTimers();
+    const exchange = Object.assign(timingOut(), {
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
+    });
     const sent = prepareCliOrder(exchange, marketBuy(0.05));
     await expect(exchange.placeOrder!(sent)).rejects.toThrow('timeout');
+    await vi.advanceTimersByTimeAsync(5_000);
+    // read, but issued inside the window: the request may still land
+    expect(exchange.readPositions).toHaveBeenCalled();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1_600);
-    expect(exchange.fetchOrders).toHaveBeenCalled();
+    // reads back off at 1.5, 3, 6 and 12 s: the one at 12 s is past the 10 s window
+    await vi.advanceTimersByTimeAsync(7_500);
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it("never releases on the engine's own copy of orders and positions", async () => {
+    vi.useFakeTimers();
+    const exchange = Object.assign(timingOut(), {
+      fetchOrders: vi.fn(async () => []),
+      fetchPositions: vi.fn(async () => []),
+    });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await expect(exchange.placeOrder!(sent)).rejects.toThrow('timeout');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
   });
 
   it('releases every admitted rung when a later rung of the batch refuses', () => {
@@ -368,9 +386,26 @@ describe('scripts are gated through the host binding', () => {
     const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)]);
     expect(admission?.orders[0].amount).toBeLessThan(1);
     expect(admission?.orders[0].stopLoss).toBe(59_000);
+    // the script's result says it was sized down, not only the terminal
+    expect(admission?.sizing).toEqual([
+      {
+        symbol: MARKET.symbol,
+        requestedSize: 1,
+        sentSize: admission?.orders[0].amount,
+        maxLoss: 100,
+        currency: 'USDT',
+        reason: expect.stringMatching(/^Sized down from 1 to /),
+      },
+    ]);
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
     admission!.reserve()({ ids: ['script-1'] });
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['script-1']);
+  });
+
+  it('reports no sizing for a script opening that fits', () => {
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(0.01)]);
+    expect(admission?.orders[0].amount).toBe(0.01);
+    expect(admission?.sizing).toBeUndefined();
   });
 
   it('leaves a script alone where nothing is governed', () => {

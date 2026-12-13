@@ -251,9 +251,15 @@ Two limits compared with the web app, both on the side of refusing:
 The CLI reads the setting when it starts and again every 20 seconds, and
 before a command when the last read is older than 30 seconds. If a read fails
 or your login has expired, the CLI keeps using the last setting it read, so an
-outage never turns the mode off. Signed out, the CLI does not enforce it, and
-if no read has ever succeeded for your login the CLI warns once that the mode
-is not enforced. Per-account settings (a different max loss, an exempt
+outage never turns the mode off. Signed out, the CLI does not enforce it. If no
+read has ever succeeded for your login (your login has expired, or the web app
+does not publish the setting to the CLI yet), the mode is not enforced and the
+CLI warns once:
+`Enforced risk mode setting could not be read (...); it is not enforced until a read succeeds.`
+
+An order whose outcome is not known (the venue did not answer) keeps counting
+toward your max loss until a fresh read from the venue shows it never landed,
+or until you restart the CLI. Per-account settings (a different max loss, an exempt
 account) and planned stops are matched by the account's name, so give the
 account the same name in the CLI as in the web app. Amending an order
 (`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are

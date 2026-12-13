@@ -294,9 +294,12 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
   `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
   so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
   `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, venue reads, scheduled from every gate), never a timer.
+  fills, fresh venue reads through `refreshAccountOrders` + `readPositions`, scheduled from every gate), never a timer.
+  `fetchOrders`/`fetchPositions` return the engine's copy and are never release evidence. A timed-out send needs
+  a read issued 10 s past its timeout (the venue's receive window). The CLI has no Clear: a restart drops the ledger.
 - The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
-  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper.
+  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper. Its
+  `sizing` reaches the script's result and the `[script]` audit row.
 - `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
   reference price (a chase at its side's best price); its children are not gated. A chase instance is created
   right after its gate. A TWAP starts after the command returns, so its admission is reserved until the TWAP
