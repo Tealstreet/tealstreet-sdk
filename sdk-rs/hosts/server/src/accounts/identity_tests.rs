@@ -1538,6 +1538,7 @@ async fn a_live_activity_read_answers_only_while_its_label_names_the_account() {
                 is_perpetual: None,
                 is_read_only: None,
                 isolated_only: None,
+                reduce_only_market: false,
                 taker_fee: None,
                 maker_fee: None,
             }]);

@@ -26,6 +26,7 @@ function fixture(admit?: HostBindings['admitOpeningOrders'], send?: () => Promis
     nativeFixture({
       markets: [
         {
+          reduceOnlyMarket: false,
           id: symbol,
           symbol,
           base: 'BTC',

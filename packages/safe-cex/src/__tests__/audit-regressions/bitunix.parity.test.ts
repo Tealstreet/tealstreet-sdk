@@ -24,6 +24,7 @@ const options: ExchangeOptions = {
 };
 
 const market: Market = {
+  reduceOnlyMarket: true,
   id: 'ETH/USDT',
   symbol: 'ETHUSDT',
   base: 'ETH',

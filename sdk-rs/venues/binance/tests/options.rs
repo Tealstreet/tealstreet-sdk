@@ -48,6 +48,7 @@ fn catalogue_and_tickers_keep_option_terms_and_native_contract_units() {
     assert_eq!(market.contract_size, Some(1.));
     assert_eq!(market.is_expiring, Some(true));
     assert_eq!(market.is_inverse, Some(false));
+    assert!(!market.reduce_only_market);
     let product = &store.derivative_products().unwrap()[0];
     assert_eq!(product.kind, ProductKind::Call);
     assert_eq!(
