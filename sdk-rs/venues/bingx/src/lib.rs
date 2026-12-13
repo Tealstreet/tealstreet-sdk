@@ -395,9 +395,24 @@ impl Bingx {
         {
             references.clear();
         }
-        // The retry keeps its Selection, so account evidence is tagged again.
+        if signed.clock_resend && self.account.clock.reading {
+            self.account.clock.held.push(signed);
+            return;
+        }
+        self.retry_managed(cx, signed);
+    }
+
+    /// The retry keeps its Selection, so account evidence is tagged again.
+    fn retry_managed(&mut self, cx: &mut Cx<'_, Pending>, signed: Signed) {
         if let Err((pending, error)) = managed::retry(cx, signed) {
             self.on_sign_error(cx, *pending, error);
+        }
+    }
+
+    /// Resends the reads held for the clock read, now that it has settled either way.
+    pub(crate) fn release_clock_held(&mut self, cx: &mut Cx<'_, Pending>) {
+        for signed in std::mem::take(&mut self.account.clock.held) {
+            self.retry_managed(cx, signed);
         }
     }
 
