@@ -870,16 +870,19 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                 "Canceled" | "Rejected" | "Deactivated" => OrderStatus::Canceled,
                 _ => return None,
             };
-            // Mainnet rows of this endpoint carry no `stopPxRp`; only a present one is checked.
-            let trigger = match row.stop_px_rp.as_ref() {
-                Some(value) => value.value().filter(|v| v.is_finite() && *v > 0.0)?,
-                None => 0.0,
-            };
-            let amount = row.order_qty_rq.value().filter(|v| *v >= 0.0)?;
             let conditional = matches!(
                 row.ord_type,
                 "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched"
             );
+            // Mainnet rows of this endpoint carry no `stopPxRp`; a present one must be
+            // finite, and positive on a conditional (plain orders may send "0").
+            let trigger = match row.stop_px_rp.as_ref() {
+                Some(value) => value
+                    .value()
+                    .filter(|v| v.is_finite() && *v >= 0.0 && !(conditional && *v == 0.0))?,
+                None => 0.0,
+            };
+            let amount = row.order_qty_rq.value().filter(|v| *v >= 0.0)?;
             // A qty-0 conditional closes the whole position (an entry's attached SL/TP).
             let reduce_only =
                 row.reduce_only || row.close_on_trigger || conditional && amount == 0.0;

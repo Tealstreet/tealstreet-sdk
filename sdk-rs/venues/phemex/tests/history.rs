@@ -302,6 +302,14 @@ fn mainnet_order_history_rows_decode_instead_of_failing_the_page() {
             r#""clOrdId":"","side":"Buy","ordType":"Limit","priceRp":"1.0649","orderQtyRq":"0","cumQtyRq":"0","timeInForce":"GoodTillCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Rejected""#,
         ),
         row(
+            "limit-with-zero-trigger",
+            r#""clOrdId":"","side":"Buy","ordType":"Limit","priceRp":"50000","orderQtyRq":"0.001","cumQtyRq":"0.001","stopPxRp":"0","timeInForce":"GoodTillCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
+        ),
+        row(
+            "market-with-zero-trigger",
+            r#""clOrdId":"","side":"Buy","ordType":"Market","priceRp":"50001","orderQtyRq":"0.001","cumQtyRq":"0.001","stopPxRp":"0","timeInForce":"ImmediateOrCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
+        ),
+        row(
             "venue-close",
             r#""clOrdId":"","side":"Sell","ordType":"UNSPECIFIED","priceRp":"52642","orderQtyRq":"0.013","cumQtyRq":"0.013","timeInForce":"UNSPECIFIED","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
         ),
@@ -365,6 +373,13 @@ fn mainnet_order_history_rows_decode_instead_of_failing_the_page() {
             (zero.kind.as_str(), zero.status.as_str(), zero.amount),
             ("limit", "canceled", 0.0)
         );
+        for (id, kind, price) in [
+            ("limit-with-zero-trigger", "limit", 50000.0),
+            ("market-with-zero-trigger", "market", 50001.0),
+        ] {
+            let order = by_id(id);
+            assert_eq!((order.kind.as_str(), order.price), (kind, price));
+        }
         let close = by_id("venue-close");
         assert_eq!(
             (
