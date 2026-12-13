@@ -451,7 +451,11 @@ partial-success errors visible without string matching or a permanent ledger.
   diagnostics remain logs and do not create duplicate command toasts.
 - Consumer callback failures must not replace known command outcomes or make a
   dispatched write look safely rejected. Preserve native partial-result fields,
-  identity receipts and existing worker/CLI errorReported propagation.
+  identity receipts and existing worker/CLI errorReported propagation. Host-wide
+  observers (event, log, deactivate, startup) are contained the same way: a
+  throwing one is reported once and never drops the batch's later completions,
+  which on a host-owned entry (engine timer, response delivery) stranded a
+  settled write until its caller deadline (TEALSTREET-NEXT-F87).
 - Cover same-frame and deferred native log+done, pure validation rejection,
   partial success, identical independent failures, background errors, timeout
   followed by late error, and throwing diagnostic listeners. Update native and

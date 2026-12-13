@@ -159,6 +159,12 @@ class CommandProgressCallbackError extends Error {
 class AccountAuthCallbackError extends Error {
   constructor(cause) { super('Account authentication callback failed', { cause }); }
 }
+// A host-wide observer (event, log, deactivate, startup) that throws on a host-owned
+// entry (engine timer, response delivery) would otherwise drop the batch's `done` and
+// strand a settled write until its caller deadline (TEALSTREET-NEXT-F87).
+class HostObserverCallbackError extends Error {
+  constructor(cause) { super('Engine observer callback failed', { cause }); }
+}
 let nextReceiptSession = 0;
 
 const entropyFailure = (message) => new ExchangeError(message, { kind: 'invalidInput' });
@@ -1524,11 +1530,12 @@ export class EngineHost {
     }
     for (const action of actions) {
       if (this.disposed) return;
-      // Unknown protocol actions remain errors, but cannot discard the batch's
-      // subsequent command completions. Ordinary callbacks still propagate.
+      // Neither unknown protocol actions nor consumer callbacks can discard the
+      // batch's subsequent command completions; each stays a distinct failure.
       try { this.execute(action); }
       catch (error) {
-        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError || error instanceof AccountAuthCallbackError) { callbackFailure ??= error; continue; }
+        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError
+          || error instanceof AccountAuthCallbackError || error instanceof HostObserverCallbackError) { callbackFailure ??= error; continue; }
         if (!(error instanceof UnknownEngineActionError)) throw error;
         unknown ??= error;
       }
@@ -1746,7 +1753,8 @@ export class EngineHost {
         this.timers.delete(action.timer);
         break;
       case 'deactivate':
-        this.handlers.onDeactivate?.();
+        try { this.handlers.onDeactivate?.(); }
+        catch (cause) { throw new HostObserverCallbackError(cause); }
         break;
       case 'accountAuth': {
         if (!['primary', 'secondary'].includes(action.credential)
@@ -1761,7 +1769,8 @@ export class EngineHost {
         break;
       }
       case 'startupFailed':
-        this.handlers.onStartupFailed?.(action.detail);
+        try { this.handlers.onStartupFailed?.(action.detail); }
+        catch (cause) { throw new HostObserverCallbackError(cause); }
         break;
       case 'event': {
         const { level, code, message, fields = {} } = action;
@@ -1780,9 +1789,11 @@ export class EngineHost {
         let callbackFailure;
         try { pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        if (this.handlers.onEvent) this.handlers.onEvent(event);
-        else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
-        // A broken per-command observer cannot skip a later native completion.
+        try {
+          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
+        } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause); }
+        // A broken observer cannot skip a later native completion.
         if (callbackFailure) throw callbackFailure;
         break;
       }

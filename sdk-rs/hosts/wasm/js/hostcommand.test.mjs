@@ -616,25 +616,42 @@ test('malformed write success retains identity and unknown outcome rather than c
   assert.equal(r.host.dead, false);
 });
 
-test('an ordinary callback throwing undefined still rejects the pending command', async () => {
+// A broken observer can neither reject a command (a write would look safely
+// refused) nor skip the batch's `done` (TEALSTREET-NEXT-F87).
+test('a log consumer throwing undefined neither rejects nor strands the pending command', async () => {
   const r = rig({}, { command: () => '[{"op":"event","code":"test.diagnostic","level":"info","message":"notice"}]' }, { onLog() { throw undefined; } });
-  const result = await Promise.allSettled([r.host.command({ op: 'getAccount' })]);
-  assert.equal(result[0].status, 'rejected');
-  assert.equal(result[0].reason, undefined);
+  const result = r.host.command({ op: 'getAccount' });
+  assert.equal(r.host.commands.size, 1);
+  done(r.host, 1);
+  assert.equal(await result, 'done');
   assert.equal(r.timers.size, 0);
+  assert.equal(r.host.dead, false);
+});
+
+test('observer failures are not reclassified as unknown actions or engine death, and keep the batch', async () => {
+  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
+  const result = r.host.command({ op: 'getAccount' });
+  r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]');
+  assert.equal(await result, 1);
   assert.equal(r.host.commands.size, 0);
   assert.equal(r.host.dead, false);
 });
 
-test('ordinary callback failures are not reclassified as unknown actions or engine death', async () => {
-  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
-  const result = r.host.command({ op: 'getAccount' });
-  assert.throws(() => r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]'), /consumer log failure/);
-  assert.equal(r.host.commands.size, 1);
-  done(r.host, 1);
-  assert.equal(await result, 'done');
-  assert.equal(r.host.dead, false);
-});
+for (const [name, action, handlers] of [
+  ['event', { op: 'event', code: 'test.diagnostic', level: 'warn', message: 'notice' }, { onEvent() { throw new Error('listener'); } }],
+  ['deactivate', { op: 'deactivate' }, { onDeactivate() { throw new Error('listener'); } }],
+  ['startupFailed', { op: 'startupFailed', detail: {} }, { onStartupFailed() { throw new Error('listener'); } }],
+]) {
+  test(`a throwing ${name} observer is reported once and cannot skip a later completion`, async () => {
+    const logs = [];
+    const r = rig({}, {}, { ...handlers, onLog(level, message) { logs.push([level, message]); } });
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    r.host.run(JSON.stringify([action, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.deepEqual(logs, [['warning', 'Engine observer callback failed']]);
+    assert.equal(r.host.dead, false);
+  });
+}
 
 test('native trap retains EngineDeadError and clears pending command deadlines', async () => {
   let deaths = 0;

@@ -33,7 +33,8 @@ command need not own a request it re-prepares.
   command is pending) was handed to the transport, counted before the synchronous
   dispatch so one that throws still counts. Ownership survives re-preparation.
 - `stage`: `accepted`, then `sent` on an owned send, then `response` when an owned
-  request was answered.
+  request's answer was handed to the engine. A fetch the engine had already cancelled
+  that resolves anyway (a queued fetch on thaw) is not a response (TEALSTREET-NEXT-F87).
 - `unattributedSend`: a legacy request (the engine names no owner for one) or an
   ownerless managed request was handed to the transport while it was pending.
 - `socketSend`: any frame was handed to a socket while it was pending.
