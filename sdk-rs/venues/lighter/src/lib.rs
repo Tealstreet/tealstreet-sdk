@@ -783,6 +783,13 @@ impl Lighter {
                 t.percentage = v;
             }
         });
+        // A carried value that held still was observed too, so a quiet mark stays fresh.
+        let carried = |field: Option<f64>, bit: u16| if field.is_some() { 1 << bit } else { 0 };
+        let mark = stats.mark_price.or(stats.index_price.filter(|_| !is_stats));
+        cx.store.observe_ticker_fields(
+            &symbol,
+            carried(stats.last_trade_price, 2) | carried(mark, 3) | carried(stats.index_price, 4),
+        );
         if !is_stats {
             let reference = stats
                 .mark_price

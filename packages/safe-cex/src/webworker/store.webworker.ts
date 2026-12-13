@@ -2,6 +2,7 @@ import { setConnectionVisibility } from '@tealstreet/http-over-websocket/src/con
 import { ExchangeName } from '../types';
 import { diagnosticConsole, redactDiagnosticData } from '../utils/diagnosticRedaction';
 import { setTickIntervalMultipliers } from '../utils/tickIntervalOverride';
+import { syncTimePushTimeMs } from '../utils/syncTimePush';
 import { virtualClock } from '../utils/virtualClock';
 import { setWsDiagnosticsEnabled } from '../utils/wsDiagnostics';
 import { ExchangeWorker } from './ExchangeWorker';
@@ -456,10 +457,8 @@ const start = (ctx: Worker, shared = false) => {
     // result out to every local exchange worker. This keeps the request rate
     // per tab, rather than per open account.
     if (payload?.op === 'sync-time') {
-      const timeMs = payload.data?.timeMs;
-      if (typeof timeMs === 'number' && Number.isFinite(timeMs)) {
-        virtualClock.syncFromServerTime(timeMs);
-      }
+      const timeMs = syncTimePushTimeMs(payload.data);
+      if (timeMs !== undefined) virtualClock.syncFromServerTime(timeMs);
       return;
     }
 

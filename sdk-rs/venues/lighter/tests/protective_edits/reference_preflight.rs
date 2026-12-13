@@ -788,3 +788,169 @@ fn address_receiver_foreign_frame_after_handoff_retains_the_accepted_write_fact(
         "{out:?}"
     );
 }
+
+fn frame_mark(e: &mut Engine<Lighter>, now: f64, mark: f64) {
+    let mut source = safe_cex_engine::Store::default();
+    let mut ticker = e.store().ticker("ETH").unwrap().clone();
+    ticker.mark = mark;
+    source.set_tickers(vec![ticker]);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), now);
+    source.write(&pending, &mut writer);
+    e.apply_frame(now, &writer.finish(), false).unwrap();
+}
+
+#[test]
+fn a_safe_mark_tick_after_the_native_proof_still_sends_the_edit() {
+    // TEALSTREET-NEXT-F7M: a frame or shared quote moving the mark to a value the new
+    // trigger is still safe against must not read as a stale reference.
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 100.5);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 1., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.5);
+}
+
+#[test]
+fn a_crossed_mark_tick_after_the_native_proof_still_refuses_before_any_write() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 85.);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+        if error.outcome == Some(Outcome::NotSent) && error.message.contains("trigger crossed"))
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_safe_mark_move_during_the_public_read_is_kept_and_still_sends() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let r = read(&mut e, NOW);
+    e.handle(
+        NOW,
+        Event::HttpStart {
+            request: r.id,
+            status: 200,
+            headers: "",
+        },
+    );
+    e.handle(
+        NOW,
+        Event::HttpChunk {
+            request: r.id,
+            data: MARK.as_bytes(),
+        },
+    );
+    frame_mark(&mut e, NOW + 1., 90.);
+    e.handle(NOW + 2., Event::HttpEnd { request: r.id });
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 90.);
+}
+
+#[test]
+fn a_fresh_receipt_with_a_different_stored_mark_skips_the_read_and_checks_both() {
+    for (stored, sends) in [("95", true), ("84", false)] {
+        let (mut e, feeds, _) = boot();
+        // An index-only ticker row moves the stored mark without granting a receipt.
+        message(
+            &mut e,
+            feeds.public,
+            NOW + 1.,
+            &json!({"channel":"ticker/1","ticker":{"index_price":stored}}).to_string(),
+        );
+        assert_ne!(e.store().ticker("ETH").unwrap().mark, 100.);
+        amend(&mut e, NOW + 1.);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("orderBookDetails"))),
+            "{stored}: {out:?}"
+        );
+        assert_eq!(
+            out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+            sends,
+            "{stored}: {out:?}"
+        );
+        if !sends {
+            assert!(
+                out.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.outcome == Some(Outcome::NotSent))
+                ),
+                "{out:?}"
+            );
+            assert_eq!(
+                e.store().order("42").unwrap().status,
+                safe_cex_engine::model::OrderStatus::Open
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unknown_stored_mark_refuses_even_with_a_fresh_receipt() {
+    for stored in [0., f64::NAN] {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let reference = read(&mut e, NOW);
+        reply(&mut e, &reference, 200, MARK);
+        frame_mark(&mut e, NOW + 1., stored);
+        let nonce = request(&mut e, NOW + 1., "nextNonce");
+        reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+            "{stored}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.outcome == Some(Outcome::NotSent) && error.message.contains("reference stale"))
+            ),
+            "{stored}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_stored_mark_with_a_fresh_receipt_reads_the_reference_first() {
+    let (mut e, feeds, _) = boot();
+    message(
+        &mut e,
+        feeds.public,
+        NOW + 1.,
+        &json!({"channel":"ticker/1","ticker":{"index_price":"0"}}).to_string(),
+    );
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 0.);
+    amend(&mut e, NOW + 2.);
+    let r = read(&mut e, NOW + 2.);
+    reply_at(&mut e, NOW + 2., &r, 200, MARK);
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.);
+}

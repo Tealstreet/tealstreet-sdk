@@ -90,7 +90,8 @@ Writes are sequenced and never retried after transport failures. A refusal
 BingX makes before processing, a bad signature (100001) or a stale timestamp
 (109400 or 100421 naming it), is re-signed and resent once on the initial write; later
 ordered writes never resend after an accepted prefix. A timestamp resend reads
-BingX server time and recalibrates this account's signing clock. Batch inputs
+BingX server time and recalibrates this account's signing clock; a refused managed
+read's one resend waits for that read to settle, so it signs on BingX's clock (F7T). Batch inputs
 are formatted before the first write, retaining the existing input rules. Caller IDs are honored verbatim on
 one ordinary order or rejected before writes. Leverage changes without a side
 update both hedge sides sequentially, matching the engine's symbol-level API.

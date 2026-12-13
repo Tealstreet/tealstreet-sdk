@@ -890,7 +890,12 @@ protocol UTC fallback; small corrections preserve venue calibration, while a
 > EngineHost drains it outside HTTP handoffs before the next Rust call. A detected
 > step also defers a shared server-time resync to refresh the cached wall-clock
 > offset. This permits a one-off request in browser workers; ordinary worker sync
-> still uses page pushes. Resync notifications run after the current handoff. Journal
+> still uses page pushes. Resync notifications run after the current handoff.
+> A host sync is advisory: a disposed host, or one whose algo owner moved to a
+> replacement worker, ignores it, and only the engine's explicit `false` is a
+> refusal. The exchange's clock listener logs a refused sync as a warning and keeps
+> the previous clock; it never kills the engine or escapes the shared listeners
+> (TEALSTREET-NEXT-DYX). Journal
 > UTC bounds and scheduled-cancel validation still use synchronized wall time.
 > Explicit host/recording transports retain their own clock; native servers supply
 > their OS clock and own its synchronization. See `docs/plans/callers/engine-monotonic-deadlines.md`. There is no per-venue
@@ -2481,6 +2486,10 @@ Is requiresCors true?
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  A custom callback's non-empty result is authoritative even when locally expired
+  (device clock skew); empty/throwing callbacks still cannot reuse a cache in the
+  refresh window. A caller pacing its route must explicitly return any token it
+  intends to keep handing on during backoff.
   Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
