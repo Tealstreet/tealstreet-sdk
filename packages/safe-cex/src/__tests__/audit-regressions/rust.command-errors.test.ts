@@ -929,3 +929,84 @@ it.each([false, true])('OKX applied cancel keeps Unknown counts without created 
   ]);
   expect(r.errors).toHaveBeenCalledTimes(1);
 });
+
+// TEALSTREET-NEXT-F87: a throw inside this exchange's own event handling (here the
+// telemetry sink an error event reports to) must not strand an answered cancel. Its
+// report is a closed host diagnostic on its own event, never the error/log path that
+// failed, the telemetry sink, nor a toast.
+const CHUNK = '/_next/static/chunks/turbopack-0f8a1b2c3d4e5.js';
+it('an answered cancel settles when its error event reporting throws, and the failure is a host diagnostic', async () => {
+  const r = await fixture();
+  const event = vi.fn();
+  setTelemetrySink({
+    captureException() {
+      // A browser stack: the hashed chunk name reads as a credential to the diagnostic redactor.
+      throw Object.assign(new Error('telemetry sink PRIVATE'), {
+        stack: `Error: telemetry sink PRIVATE\n    at t (https://v3.tealstreet.io${CHUNK}:1:23456)`,
+      });
+    },
+    event,
+  });
+  const diagnostics = vi.fn();
+  r.exchange.on('host-diagnostic', diagnostics);
+  r.onCommand(() => []);
+  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+  const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
+  r.deliver([
+    { op: 'event', level: 'error', code: 'orders.refresh', message: 'PRIVATE', fields: {} },
+    { op: 'done', command, result: '[]' },
+  ]);
+  expect(await cancel).not.toBeInstanceOf(Error);
+  expect(diagnostics).toHaveBeenCalledTimes(1);
+  const [record] = diagnostics.mock.calls[0];
+  expect(record).toMatchObject({ code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh', errorName: 'Error' });
+  // The chunk name survives: object redaction keeps it, and it is what names the thrower.
+  expect(record.frame).toBe(`t (https://v3.tealstreet.io${CHUNK}:1:23456)`);
+  expect(JSON.stringify(record)).not.toMatch(/PRIVATE/);
+  expect(event).not.toHaveBeenCalled();
+  expect(JSON.stringify([...r.errors.mock.calls, ...r.logs.mock.calls])).not.toMatch(/Engine observer/);
+});
+
+it('with no host-diagnostic listener the failure is a log warning, never lost and never an error', async () => {
+  const r = await fixture();
+  setTelemetrySink({
+    captureException() {
+      throw new Error('telemetry sink PRIVATE');
+    },
+  });
+  r.onCommand(() => []);
+  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+  const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
+  r.deliver([
+    { op: 'event', level: 'error', code: 'orders.refresh', message: 'PRIVATE', fields: {} },
+    { op: 'done', command, result: '[]' },
+  ]);
+  expect(await cancel).not.toBeInstanceOf(Error);
+  const warnings = r.logs.mock.calls.filter(([message]) => /Engine observer callback failed/.test(String(message)));
+  expect(warnings).toEqual([[expect.stringContaining('onEvent orders.refresh threw Error'), LogSeverity.Warning]]);
+  expect(JSON.stringify(warnings)).not.toMatch(/PRIVATE/);
+  expect(JSON.stringify(r.errors.mock.calls)).not.toMatch(/Engine observer/);
+});
+
+it('a throwing log listener still gets the host diagnostic out on its own event', async () => {
+  const r = await fixture();
+  const diagnostics = vi.fn();
+  r.exchange.on('host-diagnostic', diagnostics);
+  vi.spyOn(r.exchange, 'log').mockImplementation(() => {
+    throw new Error('log listener');
+  });
+  r.onCommand(() => []);
+  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+  const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
+  r.deliver([
+    { op: 'event', level: 'warn', code: 'orders.refresh', message: 'refresh', fields: {} },
+    { op: 'done', command, result: '[]' },
+  ]);
+  expect(await cancel).not.toBeInstanceOf(Error);
+  expect(diagnostics).toHaveBeenCalledTimes(1);
+  expect(diagnostics.mock.calls[0][0]).toMatchObject({ code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh' });
+  expect(JSON.stringify(r.errors.mock.calls)).not.toMatch(/Engine observer/);
+});

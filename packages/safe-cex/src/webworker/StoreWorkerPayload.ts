@@ -97,6 +97,8 @@ export type StoreWorkerOutgoingOp =
   | 'grafana-http-request'
   | 'grafana-http-response'
   | 'ws-diagnostic'
+  // One closed `HostObserverDiagnostic` record (TEALSTREET-NEXT-F87), at most once per engine host.
+  | 'host-diagnostic'
   // Infrastructure (ExchangeServerWorker only)
   | 'connection-state'
   | 'session-lost'

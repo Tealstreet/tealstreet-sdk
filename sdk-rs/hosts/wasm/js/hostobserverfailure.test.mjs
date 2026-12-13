@@ -81,10 +81,10 @@ function rig({ settleOnTimer, settleOnResponse, settleOnEnd }) {
   return { host, advance, answer, uncaught, engineSettled, logs };
 }
 
-// Once per host, as an error naming the listener: handler, engine event code, class and first frame.
+// Once per host, without a diagnostic sink a warning naming the listener: handler, event code, class and frame.
 const assertReported = (logs, listener) => {
   assert.equal(logs.length, 1, JSON.stringify(logs));
-  assert.equal(logs[0][0], 'error');
+  assert.equal(logs[0][0], 'warning');
   assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${listener.replace('.', '\\.')} threw Error at .*hostobserverfailure\\.test\\.mjs:\\d+:\\d+`));
   assert.doesNotMatch(logs[0][1], /listener failed/, 'never the error message');
 };

@@ -649,7 +649,7 @@ for (const [name, action, handlers] of [
     r.host.run(JSON.stringify([action, { op: 'done', command: 1, result: '[]' }]));
     assert.deepEqual(await result, []);
     assert.equal(logs.length, 1);
-    assert.equal(logs[0][0], 'error');
+    assert.equal(logs[0][0], 'warning');
     assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${name === 'event' ? 'onEvent test\\.diagnostic' : `on${name[0].toUpperCase()}${name.slice(1)}`} threw Error at `));
     assert.equal(r.host.dead, false);
   });
@@ -670,7 +670,7 @@ for (const [label, stack, frame] of [
     const thrown = Object.assign(new Error('PRIVATE'), { stack });
     const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
     r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
-    assert.deepEqual(logs, [['error', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
+    assert.deepEqual(logs, [['warning', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
     assert.doesNotMatch(logs[0][1], /PRIVATE|trader|AKIA/);
   });
 }
@@ -710,10 +710,48 @@ test('an observer failure summary stays linear on pathological stack lines', () 
   const started = performance.now();
   r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
   assert.ok(performance.now() - started < 500, `took ${performance.now() - started} ms`);
-  assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at no frame']]);
+  assert.deepEqual(logs, [['warning', 'Engine observer callback failed: onEvent orders.refresh threw Error at no frame']]);
 });
 
-test('an observer failure report is closed, and an error only once per host', async () => {
+// The report must not depend on the listener that may be broken, nor toast the trader:
+// with a diagnostic sink it never reaches onLog, even when every onLog listener throws.
+test('the first observer failure reaches onHostDiagnostic as a closed record even when the log listener throws', async () => {
+  const diagnostics = [];
+  const logged = [];
+  const r = rig({}, {}, {
+    onEvent() { throw Object.assign(new Error('PRIVATE'), { stack: 'Error: PRIVATE\n    at receiveEvent (https://app.test/chunk.js?k=PRIVATE:12:34)' }); },
+    onLog(level, message) { logged.push([level, message]); throw new Error('error listener'); },
+    onHostDiagnostic(diagnostic) { diagnostics.push(diagnostic); },
+  });
+  const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+  const event = { op: 'event', code: 'orders.refresh', level: 'error', message: 'PRIVATE' };
+  r.host.run(JSON.stringify([event, { op: 'done', command: 1, result: '[]' }]));
+  assert.deepEqual(await result, []);
+  assert.deepEqual(diagnostics, [{
+    code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh', errorName: 'Error',
+    frame: 'receiveEvent (https://app.test/chunk.js:12:34)',
+  }]);
+  assert.equal(Object.isFrozen(diagnostics[0]), true);
+  assert.deepEqual(logged, [], 'the report never goes through onLog, at any level');
+  r.host.run(JSON.stringify([event]));
+  assert.equal(diagnostics.length, 1, 'once per host');
+  assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE/);
+});
+
+test('a throwing onHostDiagnostic falls back to an onLog warning, never an error', () => {
+  const logs = [];
+  const r = rig({}, {}, {
+    onDeactivate() { throw new TypeError('listener'); },
+    onLog(level, message) { logs.push([level, message]); },
+    onHostDiagnostic() { throw new Error('sink'); },
+  });
+  r.host.run('[{"op":"deactivate"}]');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0][0], 'warning');
+  assert.match(logs[0][1], /^Engine observer callback failed: onDeactivate threw TypeError at /);
+});
+
+test('an observer failure report is closed, and reported only once per host', async () => {
   const logs = [];
   const warned = [];
   const original = console.warn;
@@ -726,7 +764,7 @@ test('an observer failure report is closed, and an error only once per host', as
     const r = rig({}, {}, { onEvent() { throw throws; }, onLog(level, message) { logs.push([level, message]); } });
     const event = '{"op":"event","code":"orders.refresh","level":"warn","message":"PRIVATE"}';
     r.host.run(`[${event}]`);
-    assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at receiveEvent (https://app.test/chunk.js:12:34)']]);
+    assert.deepEqual(logs, [['warning', 'Engine observer callback failed: onEvent orders.refresh threw Error at receiveEvent (https://app.test/chunk.js:12:34)']]);
     throws = 'PRIVATE';
     r.host.run(`[${event}]`);
     assert.equal(logs.length, 1, 'repeats reach only the console');
