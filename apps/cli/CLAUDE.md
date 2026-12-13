@@ -192,7 +192,7 @@ src/
 
 `runSingleCommand` ends at `teardownOneShot`, and that function calls
 `process.exit`. **This is load-bearing, not belt-and-braces.** `stopExchange`
-alone leaves the process alive: `virtualClock` re-arms a 5-minute sync timer
+alone leaves the process alive: `virtualClock` re-arms a 15-minute sync timer
 that nothing else clears, and the HoW tunnel sockets hold a ping timer —
 `disposeHOWWebSockets` exists and had zero callers. The REPL never showed this
 because every REPL exit path already calls `process.exit`. Shipped 0.10.5 hung

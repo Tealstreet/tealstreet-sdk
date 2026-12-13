@@ -2234,7 +2234,15 @@ export class RustEngineExchange extends BaseExchange {
       this.adoptEngineCapabilities(capabilities);
       if (!transportFactory) {
         host.syncHostTime(virtualClock.getCurrentTimeMs());
-        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => host.syncHostTime(utc));
+        // A refused sync keeps the engine on its previous clock; it must not escape the
+        // shared clock listener loop as an unhandled rejection (TEALSTREET-NEXT-DYX).
+        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => {
+          try {
+            host.syncHostTime(utc);
+          } catch (error) {
+            this.log(`Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`, LogSeverity.Warning);
+          }
+        });
       }
     } catch (error) {
       host.dispose();
