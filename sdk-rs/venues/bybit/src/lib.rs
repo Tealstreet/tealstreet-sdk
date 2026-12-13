@@ -993,9 +993,9 @@ impl BybitLinear {
 
     /// Bybit's broker attribution header for unsigned reads. Hyro is not Bybit:
     /// its CORS allowlist omits `X-Referer`, so a browser refuses any Hyro
-    /// request that carries it (TEAL-22).
+    /// request that carries it (TEAL-22). The paper venue carries no broker id.
     pub(crate) fn public_headers(&self) -> &'static [(&'static str, &'static str)] {
-        if self.variant.is_hyro() {
+        if self.variant.is_hyro() || self.variant.is_paper() {
             &[]
         } else {
             &[("X-Referer", sign::BROKER_ID)]
@@ -1006,7 +1006,7 @@ impl BybitLinear {
     pub(crate) fn http_signer(&self, credentials: Credentials, payload: String) -> sign::Http {
         let signer = sign::Http::new(credentials, payload, self.recv_window)
             .with_header_policy(self.signing_policy.header_policy());
-        if self.variant.is_hyro() {
+        if self.variant.is_hyro() || self.variant.is_paper() {
             signer.without_broker_referer()
         } else {
             signer
@@ -3202,6 +3202,8 @@ impl Venue for BybitLinear {
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"
+        } else if self.variant.is_paper() {
+            "Tealstreet Demo"
         } else {
             "Bybit"
         })
@@ -3387,7 +3389,11 @@ impl Venue for BybitLinear {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
-            position_history: if self.variant.is_spot() || self.variant == Variant::Inverse {
+            // The paper service keeps no closed-PnL ledger.
+            position_history: if self.variant.is_spot()
+                || self.variant == Variant::Inverse
+                || self.variant.is_paper()
+            {
                 safe_cex_engine::PositionHistory::Unsupported
             } else {
                 safe_cex_engine::PositionHistory::Bybit
@@ -3403,14 +3409,16 @@ impl Venue for BybitLinear {
             options: self
                 .category_enabled(Category::Option)
                 .then_some(options::OPTION_CAPABILITIES),
-            // HyroTrader exposes no identity endpoint; `fetch_identity` refuses it.
-            account: if self.variant.is_hyro() {
+            // HyroTrader and the paper venue expose no identity endpoint; `fetch_identity` refuses them.
+            account: if self.variant.is_hyro() || self.variant.is_paper() {
                 safe_cex_engine::AccountLookup::Unsupported
             } else {
                 safe_cex_engine::AccountLookup::Query
             },
-            income_history: !self.variant.is_spot() && !self.variant.is_hyro(),
-            closed_positions: !self.variant.is_spot(),
+            income_history: !self.variant.is_spot()
+                && !self.variant.is_hyro()
+                && !self.variant.is_paper(),
+            closed_positions: !self.variant.is_spot() && !self.variant.is_paper(),
             balance_info: true,
             market_refresh: true,
             fresh_positions: !self.variant.is_spot(),
