@@ -738,7 +738,7 @@ pub fn supported(venue: &str) -> bool {
         #[cfg(feature = "woo")]
         "woo" => true,
         #[cfg(feature = "bybit")]
-        "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => true,
+        "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" | "paper" => true,
         #[cfg(feature = "bitget")]
         "bitget" | "bitgetusdc" | "bitgetinverse" => true,
         #[cfg(feature = "cryptocom")]
@@ -2661,7 +2661,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             finish(visitor, policy, startup, engine)
         }
         #[cfg(feature = "bybit")]
-        "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => {
+        "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" | "paper" => {
             if options.key.as_ref().is_some_and(|s| !s.is_empty())
                 || options.secret.as_ref().is_some_and(|s| !s.is_empty())
                 || options.read_credentials.is_some()
@@ -2692,6 +2692,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     "bybitspot" => BybitVariant::Spot,
                     "bybitdemo" => BybitVariant::Demo,
                     "hyrotrader" => BybitVariant::Hyrotrader,
+                    "paper" => BybitVariant::Paper,
                     _ => BybitVariant::Linear,
                 },
                 testnet: options.testnet,

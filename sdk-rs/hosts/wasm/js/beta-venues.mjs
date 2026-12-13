@@ -35,6 +35,7 @@ const betaVenues = Object.freeze({
   hyperliquid: { family: 'hyperliquid' },
   hyperliquidspot: { family: 'hyperliquid' },
   hyrotrader: { family: 'bybit' },
+  paper: { family: 'bybit' },
   kodiakfi: { family: 'orderly' },
   kraken: { family: 'kraken' },
   krakenspot: { family: 'kraken' },

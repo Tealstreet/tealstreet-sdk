@@ -49,6 +49,7 @@
     "hyperliquidspot": {"canSign": [["secret", "remoteSigner"]], "remoteSigning": {"enabled": true, "payloadSupported": false, "protectedHeaders": []}, "bridge": {"spot": true, "dispatchSigning": true}, "setupMapping": "hyperliquid", "signerSetup": {"primary": {"source": "scalarOnly", "signingAlgorithm": "secp256k1Digest", "secretEncoding": "hex", "trimSigning": false}}},
     "krakenspot": {"bridge": {"spot": true}},
     "bybitdemo": {"bridge": {"demo": "always", "dispatchSigning": true}, "remoteSigning": {"wire": {"exchangeName": "bybit", "extraData": "bybitExpiry"}, "enabled": true, "payloadSupported": true, "payloadRestOnly": true, "protectedHeaders": ["X-BAPI-SIGN", "X-BAPI-API-KEY", "X-BAPI-TIMESTAMP"]}},
+    "paper": {"bridge": {"dispatchSigning": true}},
     "hyrotrader": {"bridge": {"demo": "hyroMode", "dispatchSigning": true}, "remoteSigning": {"wire": {"exchangeName": "bybit", "extraData": "bybitExpiry"}, "enabled": true, "payloadSupported": false, "payloadRestOnly": true, "protectedHeaders": ["X-BAPI-SIGN", "X-BAPI-API-KEY", "X-BAPI-TIMESTAMP"]}}
   }
 }

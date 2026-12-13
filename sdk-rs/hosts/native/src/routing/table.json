@@ -508,6 +508,23 @@
       "supportsTunnel": false,
       "privateProxyRegions": []
     },
+    "paper": {
+      "routing": {
+        "restPool": "asia",
+        "howEgress": "sg",
+        "ws": {
+          "public": {
+            "kind": "direct",
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear",
+            "mainnetOnly": true
+          }
+        }
+      },
+      "requiresCors": false,
+      "enforceWsTunnel": false,
+      "supportsTunnel": false,
+      "privateProxyRegions": []
+    },
     "kodiakfi": {
       "routing": {
         "restPool": "asia",

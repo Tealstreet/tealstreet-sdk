@@ -19,6 +19,7 @@ export const BETA_VENUES = Object.freeze([
   'bybitinverse',
   'bybitdemo',
   'hyrotrader',
+  'paper',
   'okx',
   'okxdemo',
   'okxeu',

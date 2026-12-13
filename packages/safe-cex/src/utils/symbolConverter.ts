@@ -83,7 +83,8 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BTCUSDT passthrough, BCHPERP → BCHUSDC -
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       // Strip expiry date: MNTUSDT-03APR26 → MNTUSDT
       const dashIdx = symbol.indexOf('-');
       const clean = dashIdx > 0 ? symbol.slice(0, dashIdx) : symbol;
@@ -266,7 +267,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BCHUSDC → BCHPERP, BTCUSDT stays -------
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       if (symbol.endsWith('USDC')) {
         return symbol.slice(0, -4) + 'PERP';
       }

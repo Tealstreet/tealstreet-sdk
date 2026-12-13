@@ -81,6 +81,7 @@ export type ExchangeName =
   | 'bybitinverse'
   | 'bybitspot'
   | 'hyrotrader'
+  | 'paper'
   | 'coinbase'
   | 'coinbasespot'
   | 'cryptocom'
