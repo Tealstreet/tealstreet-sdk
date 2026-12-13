@@ -183,6 +183,9 @@ class VirtualClock {
   // `dayjs.utc().valueOf()` minus the per-call dayjs allocation.
   getCurrentTimeMs = () => Date.now() + this.offsetMs;
 
+  /** Whether this realm has applied a time synchronization yet. */
+  hasTimeSync = () => this.receivedTimeSync;
+
   public syncClientServerTime = ({ afterClockStep = false } = {}) => {
     if (this.syncInFlight) {
       // A step during sampling can invalidate the result already being fetched.
