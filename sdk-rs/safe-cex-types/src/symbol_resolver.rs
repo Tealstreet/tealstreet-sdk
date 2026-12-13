@@ -639,18 +639,26 @@ pub fn resolve_market(
             .into_iter()
             .find_map(|tier| found(MatchStep::BaseQuote, tier))
     };
-    // A ticker that is itself a listed base (`TUSD`, `PYUSD`, `EURUSD`) is read whole
-    // before it is split (`T`/`USD`). A TradingView ticker (`AUSD` for Kraken's A/USD)
-    // has already matched above.
+    // A bare ticker that is itself a listed base (`TUSD`, `PYUSD`) is read whole before
+    // it is split (`T`/`USD`). A separator or `EXCHANGE:` prefix names a pair (`T/USD`,
+    // `KRAKEN:TUSD`), so those read whole only when the split finds nothing (`FX:EURUSD`).
+    // A TradingView ticker (`AUSD` for Kraken's A/USD) has already matched above.
     let whole = BaseQuote {
         base: alias_base(&strip_decorations(ticker)),
         quote: None,
     };
-    if let Some(hit) = by_base_quote(&whole) {
+    let bare = *ticker == query.raw && ticker.bytes().all(|b| b.is_ascii_alphanumeric());
+    if bare && let Some(hit) = by_base_quote(&whole) {
         return Some(hit);
     }
     let wanted = base_quote(ticker, None);
     if let Some(hit) = by_base_quote(&wanted) {
+        return Some(hit);
+    }
+    if !bare
+        && wanted.quote.is_some()
+        && let Some(hit) = by_base_quote(&whole)
+    {
         return Some(hit);
     }
     // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`

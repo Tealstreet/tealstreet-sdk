@@ -2475,6 +2475,30 @@
       "input": "DOGEXBT",
       "symbol": "XDG/XBT",
       "step": "canonical"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "T/USD",
+      "symbol": "TUSDT",
+      "step": "baseQuote",
+      "_why": "a separator names a pair: T/USD is Threshold, never TrueUSD"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "T-USD",
+      "defaultQuote": "USDT",
+      "symbol": "TUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "KRAKEN:TUSD",
+      "symbol": "TUSDT",
+      "step": "baseQuote",
+      "_why": "an EXCHANGE: prefix names a pair: KRAKEN:TUSD is Kraken's T/USD"
     }
   ]
 }

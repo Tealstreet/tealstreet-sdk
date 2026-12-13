@@ -77,8 +77,10 @@ and mobile, position-alerts and the command bar load no wasm engine.
 | DOGE     | XDG   | krakenspot     |
 
 `resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
-ticker that is itself a listed base whole (`TUSD` is TrueUSD, not `T`/`USD`); a TradingView
-ticker (`AUSD` for Kraken's A/USD) has matched before that. Last, it reads an uppercase `K`
+bare ticker that is itself a listed base whole (`TUSD` is TrueUSD, not `T`/`USD`); a
+separator or `EXCHANGE:` prefix names a pair (`T/USD`, `KRAKEN:TUSD`), so those split first
+and read whole only as a fallback (`FX:EURUSD`). A TradingView ticker (`AUSD` for Kraken's
+A/USD) matches before either. Last, it reads an uppercase `K`
 as the 1000 marker (`HYPERLIQUID:KPEPEUSDC.P`, `kpepe`), so a listed real K ticker wins.
 A market's base also comes from its own `quote` (`ETHBTC`, `AAVE/GBP`), so any default
 quote works; a bare base with no default takes a USD pair before a crypto-quoted one.

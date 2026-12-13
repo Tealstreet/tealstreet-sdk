@@ -454,13 +454,21 @@ export function resolveMarket(
     }
     return null;
   };
-  // A ticker that is itself a listed base (`TUSD`, `PYUSD`, `EURUSD`) is read whole before it is
-  // split (`T`/`USD`). A TradingView ticker (`AUSD` for Kraken's A/USD) has already matched above.
-  const whole = byBaseQuote({ base: aliasBase(stripDecorations(ticker)), quote: null });
-  if (whole) return whole;
+  // A bare ticker that is itself a listed base (`TUSD`, `PYUSD`) is read whole before it is split
+  // (`T`/`USD`). A separator or `EXCHANGE:` prefix names a pair (`T/USD`, `KRAKEN:TUSD`), so those
+  // read whole only when the split finds nothing (`FX:EURUSD`). A TradingView ticker (`AUSD` for
+  // Kraken's A/USD) has already matched above.
+  const whole: BaseQuote = { base: aliasBase(stripDecorations(ticker)), quote: null };
+  const bare = ticker === query.raw && /^[A-Za-z0-9]+$/.test(ticker);
+  const wholeHit = bare ? byBaseQuote(whole) : null;
+  if (wholeHit) return wholeHit;
   const wanted = baseQuote(ticker);
   const hit = byBaseQuote(wanted);
   if (hit) return hit;
+  if (!bare && wanted.quote !== null) {
+    const fallback = byBaseQuote(whole);
+    if (fallback) return fallback;
+  }
   // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`
   // (1000) marker: `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`, `kpepe`. Tried last, so a
   // listed real K ticker (`KAITO`) always wins.
