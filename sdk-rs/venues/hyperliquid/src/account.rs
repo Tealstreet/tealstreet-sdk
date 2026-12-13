@@ -955,7 +955,8 @@ impl Hyperliquid {
         self.request_builder(cx, false);
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) {
-        let Some(user) = self.options.application_id.as_deref() else {
+        let user = self.options.application_id.as_deref();
+        let Some(user) = user.filter(|_| !self.options.builder_fee_exempt) else {
             self.account.builder_approved = Some(false);
             return;
         };

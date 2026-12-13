@@ -875,6 +875,7 @@ impl Grvt {
             sign::signer_address(secret.ok_or("GRVT private key is required for signing")?)?
         };
         match self.account.builder {
+            _ if self.options.builder_fee_exempt => {}
             BuilderState::Authorized => {}
             BuilderState::CapTooLow(raw) => {
                 return Err(VenueError::new(
@@ -1008,11 +1009,11 @@ impl Grvt {
             return Err("Invalid GRVT signing clock".into());
         }
         let expiry = sign::expiration(cx.protocol_now() as u64)?;
-        let builder = if self.options.testnet {
+        let builder = (!self.options.builder_fee_exempt).then_some(if self.options.testnet {
             BUILDER_TESTNET
         } else {
             BUILDER_MAINNET
-        };
+        });
         let signed_legs = [sign::OrderLeg {
             asset_id: sign::parse_asset_id(&info.hash)?,
             contract_size: native_amount,
@@ -1028,10 +1029,14 @@ impl Grvt {
                     post_only,
                     reduce_only: opts.reduce_only.unwrap_or(false),
                     legs: &signed_legs,
-                    builder: Some(sign::BuilderFee {
-                        address: sign::parse_address(builder)?,
-                        fee: sign::builder_fee("0.03")?,
-                    }),
+                    builder: builder
+                        .map(|address| {
+                            Ok::<_, String>(sign::BuilderFee {
+                                address: sign::parse_address(address)?,
+                                fee: sign::builder_fee("0.03")?,
+                            })
+                        })
+                        .transpose()?,
                     nonce: n,
                     expiration: expiry,
                 },
@@ -1099,6 +1104,7 @@ impl Grvt {
                         trigger: trigger.clone(),
                     },
                     self.options.testnet,
+                    self.options.builder_fee_exempt,
                 )
                 .map_err(|_| "Invalid GRVT frozen order")?,
             ))
@@ -1134,7 +1140,7 @@ impl Grvt {
                         t: trigger,
                     },
                     b: builder,
-                    bf: "0.03",
+                    bf: builder.map(|_| "0.03"),
                 },
             })
             .map_err(|e| e.to_string())?
@@ -1552,6 +1558,7 @@ impl Grvt {
             self.account.builder,
             BuilderState::Unknown | BuilderState::Checking
         ) && self.account.trading_account_id.is_some()
+            && !self.options.builder_fee_exempt
     }
     pub(crate) fn builder_checked(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.builder_checked = !self.trading.queue.is_empty();

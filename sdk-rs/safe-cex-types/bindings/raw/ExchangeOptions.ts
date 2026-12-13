@@ -20,7 +20,12 @@ privateKey?: string, }, paradexAddress?: string, subkeyAddress?: string, grvtSig
 /**
  * Hosted CDP key algorithm; local custody infers it from key material.
  */
-coinbaseJwtAlgorithm?: "es256" | "edDsa", starkPrivateKey?: string, vault?: string, applicationId?: string, apiKeyIndex?: string, hyperliquidBuilder?: { address: string, feeTenthsBps: number, }, testnet?: boolean, enableSpotMarkets?: boolean, enableOptionMarkets?: boolean, enableInverseMarkets?: boolean, bybitSiteId?: "BRA_BTL", publicDataOnly?: boolean, privateOnly?: boolean, tealstreetProxy?: boolean, tealstreetTunnel?: boolean, tealstreetWsRoute?: boolean, overrideProxyUrl?: string, proxyRegion?: string, omniKeySeed?: string, subaccount?: string, orderlyExchangeId?: string, tuning?: { activeTickerSymbols?: Array<string>, calculateUpnlFromRealtimeLastPrice?: boolean, dataUpdateThrottleMultiplier?: number, skipRendersWhenWindowIsHidden?: boolean, consoleLogging?: boolean, }, extra?: { 
+coinbaseJwtAlgorithm?: "es256" | "edDsa", starkPrivateKey?: string, vault?: string, applicationId?: string, apiKeyIndex?: string, hyperliquidBuilder?: { address: string, feeTenthsBps: number, }, 
+/**
+ * Builder-fee exempt: venues that attach a builder or integrator fee omit it.
+ * Hosted servers ignore this field and take the value from the verified session token.
+ */
+builderFeeExempt?: boolean, testnet?: boolean, enableSpotMarkets?: boolean, enableOptionMarkets?: boolean, enableInverseMarkets?: boolean, bybitSiteId?: "BRA_BTL", publicDataOnly?: boolean, privateOnly?: boolean, tealstreetProxy?: boolean, tealstreetTunnel?: boolean, tealstreetWsRoute?: boolean, overrideProxyUrl?: string, proxyRegion?: string, omniKeySeed?: string, subaccount?: string, orderlyExchangeId?: string, tuning?: { activeTickerSymbols?: Array<string>, calculateUpnlFromRealtimeLastPrice?: boolean, dataUpdateThrottleMultiplier?: number, skipRendersWhenWindowIsHidden?: boolean, consoleLogging?: boolean, }, extra?: { 
 /**
  * @ts-mutable
  */

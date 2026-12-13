@@ -7,6 +7,7 @@ import { CoinbaseExchange } from '../reference/coinbase/coinbase.exchange';
 import { ENDPOINTS } from '../reference/coinbase/coinbase.types';
 
 const SPOT_MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'ARB-USDC',
   symbol: 'ARB-USDC',
   base: 'ARB',

@@ -46,7 +46,8 @@ export interface EngineCapabilities {
   closedPositions: boolean;
   balanceInfo: boolean;
   marketRefresh: boolean;
-  positionHistory: 'unsupported' | 'fillsAccount' | 'fillsSymbol' | 'bybit' | 'okx' | 'blofin' | 'wooOrders' | 'bitunix';
+  positionHistory:
+    'unsupported' | 'fillsAccount' | 'fillsSymbol' | 'bybit' | 'okx' | 'blofin' | 'wooOrders' | 'bitunix';
   closedPositionFormat: 'unsupported' | 'bybit' | 'okx' | 'blofin' | 'bitunix';
   fillHistoryTime: 'asProvided' | 'secondsOrMilliseconds' | 'nonnegativeSecondsOrMilliseconds';
   stpControls: boolean;
@@ -74,4 +75,6 @@ export interface EngineCapabilities {
    * also lists spot markets, rely on each order's own recorded `reduceOnly` (false there).
    */
   enforcesReduceOnly: boolean;
+  /** Conservative default for reduce-only MARKET support; individual Market records take precedence. */
+  reduceOnlyMarket: boolean;
 }
