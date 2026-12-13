@@ -624,6 +624,11 @@ interface TradeModel {
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
   /**
+   * With `stopOverride`: the walk dropped that stop because its limit is on the wrong side, so it protects nothing. The
+   * walk without it is the venue's own world, unlike a stop it cannot find or read (TEAL-493).
+   */
+  readonly overrideStopProtectsNothing?: true;
+  /**
    * Unbounded through unpriced term worlds or tied prices (unlisted orders, or one leaving the trade open).
    * This is not evidence of an unbounded venue path, so it supplies no stopped-part or prior-loss bound.
    */
@@ -976,6 +981,7 @@ const walkTrade = (
   /** A stop at or past the market: it fires at once, so the walk takes it at the reference (TEAL-495). */
   let firesAtOnce = false;
   let overrideStopPriced = false;
+  let overrideStopProtectsNothing = false;
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
@@ -1048,7 +1054,10 @@ const walkTrade = (
     // once, rests past the market once it fires and never fills as protection. It protects nothing: walked without it,
     // what it would close is unstopped (TEAL-485). An edit leaving it there is not priced, so moving it farther or
     // smaller refuses.
-    if (validPrice(limit) && (isLong ? limit > trigger : limit < trigger)) continue;
+    if (validPrice(limit) && (isLong ? limit > trigger : limit < trigger)) {
+      if (overridden) overrideStopProtectsNothing = true;
+      continue;
+    }
     const bufferedExit = exitFill(trigger, true);
     // fired at once, a limit short of the market is marketable: it fills there, as a market stop does
     const limitExit = !firesNow && validPrice(limit) && (isLong ? limit < bufferedExit : limit > bufferedExit);
@@ -1230,6 +1239,7 @@ const walkTrade = (
       entriesBeyondLastStop: beyondEntries,
       candidateBeyondLastStop: candidateBeyond,
       overrideStopPriced,
+      ...(overrideStopProtectsNothing ? { overrideStopProtectsNothing: true as const } : {}),
       ...unknownOutput(),
       ...(beyondCauses.length > 0 ? { beyondCauses } : {}),
       ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
@@ -2112,6 +2122,7 @@ const walkTrade = (
     entriesBeyondLastStop: Math.max(perOrderBeyond, wide?.beyondEntries ?? 0),
     candidateBeyondLastStop: perOrderCandidateBeyond || (wide?.candidateBeyond ?? false),
     overrideStopPriced,
+    ...(overrideStopProtectsNothing ? { overrideStopProtectsNothing: true as const } : {}),
     ...unknownOutput(),
     // cancelling the named entries clears it only when the per-order walk finds nothing beyond as well
     ...(wide?.beyondUnknown.length && perOrderBeyond === 0 && !perOrderCandidateBeyond
@@ -3120,12 +3131,12 @@ const stoppedLoss = (model: TradeModel) =>
  * What an edit is held to besides the max loss: the venue's loss before it, never more than its floor (round 5: the
  * committed loss may read the venue high, and an edit within it may raise the venue). Where the venue is surely
  * unbounded before, `unbounded`. Unpriced term worlds or ties bound nothing (review B B2), nor a reading that
- * does not price the edited stop.
+ * cannot find or read the edited stop.
  */
 const boundBefore = (model: TradeModel, unbounded: number) =>
-  // a stop the walk does not price before (one it cannot find, or a stop-limit left on the wrong side) is no part of
-  // the floor's world
-  model.worldsUnpriced || !model.overrideStopPriced
+  // a stop the walk cannot find or read before is no part of the floor's world; a stop-limit left on the wrong side
+  // protects nothing there, so the walk without it is that world (TEAL-493)
+  model.worldsUnpriced || !(model.overrideStopPriced || model.overrideStopProtectsNothing)
     ? -Infinity
     : model.venueFloor === Infinity
       ? unbounded
@@ -4136,11 +4147,13 @@ const decideLoweringStopEdit = (
     const known = !all.unknown && !rest.unknown && rest.overrideStopPriced;
     // unbounded after, only a trade that stays partly stopped passes, and only while its stopped part keeps the bound: an
     // unbounded reading from tied prices or from entries beyond the last stop never does (review B B2, round 4), nor one
-    // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that)
+    // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that). Unstopped
+    // before only because this stop-limit's limit was on the wrong side counts as stopped in no part (TEAL-493).
     const withinLoss = Number.isFinite(rest.committedLoss)
       ? rest.committedLoss <= Math.max(rest.maxLoss, boundBefore(restWas, Infinity)) + LOSS_EPSILON
       : rest.stopState === 'partially' &&
-        restWas.stopState === 'partially' &&
+        (restWas.stopState === 'partially' ||
+          (restWas.stopState === 'none' && restWas.overrideStopProtectsNothing === true)) &&
         restWas.venueFloor === Infinity &&
         coversEveryEntry(rest) &&
         Number.isFinite(stoppedLoss(rest)) &&

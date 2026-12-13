@@ -9494,6 +9494,70 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'stopNotFound',
         });
       });
+
+      it(`${side}: TEAL-493: moved closer across its limit, it is judged against the trade's loss without it`, () => {
+        // long 1 @ 100, max loss 20: the stop-limit at 92 limited at 93 protects nothing, a whole stop at 80 and a buy
+        // for 1 at 95 stopped at 90. Both lots exit at 80 before (35.21) and in the walk's worst reading after; moved to
+        // 97 it exits at 93. The edit only adds a stop: judged against the max loss alone, it was refused
+        const crossed = (trigger: number) => ({
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(trigger), 0, {
+                id: 'stop',
+                reduceOnly: true,
+                extra: { conditionalOrderPrice: at(93) },
+              }),
+              stopOrder(side, at(80), 0, { id: 'far' }),
+              limitEntry(side, at(95), 1, { id: 'entry', stopLoss: at(90) }),
+            ],
+            farthestBrackets: record(side, at(80)),
+          }),
+          bracketStopOf: () => null,
+        });
+        const before = readEnforcedRiskBudget(crossed(92), side);
+        // a wrong-side stop-limit still protects nothing: the trade reads as it does without it
+        expect(before?.slices).toEqual([expect.objectContaining({ orderId: 'far', closedSize: 2 })]);
+        expect(before?.committedLoss).toBeGreaterThan(20);
+        expect(readEnforcedRiskBudget(crossed(97), side)?.committedLoss).toBeLessThanOrEqual(
+          (before?.committedLoss as number) + 1e-9,
+        );
+        expect(editStop(crossed(92), side, 'stop', at(97), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(crossed(92), side, 'stop', at(97), 'snap')).toEqual({ kind: 'allow' });
+        // still wrong-side after a closer move, it still prices nothing
+        expect(editStop(crossed(92), side, 'stop', at(92.5), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'stopNotFound',
+        });
+      });
+
+      it(`${side}: TEAL-493: as the only stop, sized, moved across its limit it stops part of an unstopped trade`, () => {
+        // long 1 @ 100, max loss 20: a stop-limit for 0.5 at 92 limited at 93 leaves the trade unstopped; at 97 it
+        // closes 0.5 at 93 and the rest stays unstopped, as before
+        const sized = (trigger: number) =>
+          enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 1, 100, market)],
+            orders: [
+              stopOrder(side, at(trigger), 0.5, {
+                id: 'stop',
+                reduceOnly: true,
+                extra: { conditionalOrderPrice: at(93) },
+              }),
+            ],
+          });
+        expect(readEnforcedRiskBudget(sized(92), side)).toMatchObject({ stopState: 'none', committedLoss: Infinity });
+        expect(readEnforcedRiskBudget(sized(97), side)).toMatchObject({
+          stopState: 'partially',
+          slices: [expect.objectContaining({ orderId: 'stop', closedSize: 0.5 })],
+        });
+        expect(editStop(sized(92), side, 'stop', at(97), 'refuse')).toMatchObject({ kind: 'allow' });
+      });
     }
   });
 
@@ -12603,6 +12667,136 @@ describe("Luke's review (TEAL-485)", () => {
       ),
     ).toMatchObject({ kind: 'allow' });
   });
+
+  it('property: a wrong-side stop-limit moved closer across its own limit is refused only where the venue gets worse (TEAL-493)', () => {
+    // An open position (long or short) with a whole market stop `far`, a stop-limit `near` (whole or sized) whose limit
+    // is on the wrong side of its trigger, so it protects nothing, and up to three resting entries, each with its own
+    // bracket or known to carry none. The trader moves `near` closer, across its limit, which the edit keeps: it now exits there. A refusal is
+    // true only where the venue, over every world `walkVenue` walks, would go past the larger of the max loss and its own
+    // loss before, or leave an entry with nothing to close it; every edit admitted keeps the venue within that bound.
+    const RUNS = Number(process.env.TEAL_493_RUNS ?? 1_500);
+    const SEED = Number(process.env.TEAL_493_SEED ?? 4_930_001);
+    const BUFFER = 0.0005;
+    const FEE = 0.0005;
+    const market = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
+    const stats = { allowed: 0, refused: 0, trueRefusals: 0, modelRefusals: 0, floorRounding: 0 };
+    for (let run = 0; run < RUNS; run++) {
+      const random = seededRandom(run + SEED);
+      const pick = (n: number) => Math.floor(random() * n);
+      const isLong = random() < 0.5;
+      const side = isLong ? LONG : SHORT;
+      const MAX = [50, 100, 200][pick(3)];
+      // long-space prices: stops on integers, entries on halves, brackets on three quarters
+      const at = (x: number) => (isLong ? x : 120_000 - x);
+      const after = (a: number, b: number) => (isLong ? a < b : a > b);
+      const exitAt = (price: number) => price * (isLong ? 1 - BUFFER : 1 + BUFFER);
+      const heldSize = (5 + pick(60)) * 0.001;
+      const far = 57_000 + pick(1_000);
+      const trigger = 58_000 + pick(1_500);
+      const limit = trigger + 1 + pick(20);
+      const nearSize = random() < 0.5 ? ('whole' as const) : (1 + pick(heldSize * 1_000 + 20)) * 0.001;
+      const entries: { id: string; price: number; size: number; bracket?: number }[] = [];
+      const taken = new Set<number>();
+      for (let i = pick(4); i > 0; i--) {
+        const price = 57_000 + pick(2_950) + 0.5;
+        if (taken.has(price)) continue;
+        taken.add(price);
+        const bracket = 55_500 + pick(Math.floor(price) - 55_500) + 0.75;
+        const size = (1 + pick(30)) * 0.001;
+        entries.push({ id: `e${i}`, price: at(price), size, ...(random() < 0.5 ? { bracket: at(bracket) } : {}) });
+      }
+      const brackets = entries.flatMap((e) => (e.bracket === undefined ? [] : [e.bracket]));
+      const book = {
+        ...enforcedRiskBook({
+          market,
+          maxLoss: { kind: 'amount', value: MAX },
+          positions: [openPosition(side, heldSize, 60_000, market)],
+          orders: [
+            stopOrder(side, at(trigger), nearSize === 'whole' ? 0 : nearSize, {
+              id: 'near',
+              reduceOnly: true,
+              extra: { conditionalOrderPrice: at(limit) },
+            }),
+            stopOrder(side, at(far), 0, { id: 'far' }),
+            ...entries.map((e) => limitEntry(side, e.price, e.size, { id: e.id, stopLoss: e.bracket })),
+          ],
+          farthestBrackets: isLong
+            ? { long: Math.min(...brackets, at(far)) }
+            : { short: Math.max(...brackets, at(far)) },
+        }),
+        // an entry with no stop loss is known to carry none
+        bracketStopOf: () => null,
+      };
+      const venue = (near: number | undefined) => {
+        const stops: VenueStop[] = [{ price: at(far), size: 'whole', exit: exitAt(at(far)) }];
+        if (near !== undefined) {
+          const fill = exitAt(near);
+          stops.push({ price: near, size: nearSize, exit: after(at(limit), fill) ? at(limit) : fill });
+        }
+        let worst = 0;
+        for (let mask = 0; mask < 1 << entries.length; mask++) {
+          for (const dropOnFlat of [false, 'all'] as const) {
+            const walked = walkVenue({
+              isLong,
+              fee: FEE,
+              buffer: BUFFER,
+              held: [{ size: heldSize, price: 60_000, id: 'held' }],
+              stops,
+              entries: entries.filter((_, i) => mask & (1 << i)),
+              mode: 'wholeStops',
+              dropOnFlat,
+              partial: 0.001,
+              mixed: true,
+            });
+            worst = Math.max(worst, walked.loss);
+          }
+        }
+        return worst;
+      };
+      const toPrice = at(Math.min(59_990, limit + 1 + pick(1_000)));
+      const edit = { orderId: 'near', fromPrice: at(trigger), toPrice, reduceOnly: true };
+      const decision = decideStopEdit(book, side, edit, 'refuse');
+      // before the edit `near` rests past the market once fired and closes nothing
+      const bound = Math.max(MAX, venue(undefined)) + 1e-5 * (1 + entries.length);
+      const asked = venue(toPrice);
+      const fail = (what: string) =>
+        new Error(
+          `run ${run}: ${what}: ${JSON.stringify({ isLong, MAX, heldSize, far, trigger, limit, nearSize, entries, toPrice })}`,
+        );
+      if (decision.kind === 'allow') {
+        stats.allowed++;
+        if (asked > bound) throw fail(`admitted though the venue goes past ${bound} to ${asked}`);
+        continue;
+      }
+      stats.refused++;
+      if (asked > bound) {
+        stats.trueRefusals++;
+        continue;
+      }
+      // The gate's own model past its bound (round 5: the venue floor before, never the committed loss before), or
+      // leaving an entry beyond the last stop (round 4: such an unbounded reading never passes): the walk's over-read or
+      // Luke's rule, both fail-closed and outside this family. Within both, refusing is this family's over-refusal.
+      const moved = { ...book, orders: book.orders.map((o) => (o.id === 'near' ? { ...o, price: toPrice } : o)) };
+      const was = readEnforcedRiskBudget(book, side);
+      const now = readEnforcedRiskBudget(moved, side);
+      const floor = readEnforcedRiskVenueFloor(book, side) ?? -Infinity;
+      const modelBound = Math.max(MAX, Math.min(floor, was?.committedLoss ?? Infinity)) + 1e-6;
+      if (!was || !now || now.committedLoss > modelBound || now.entriesBeyondLastStop > 0) {
+        stats.modelRefusals++;
+        continue;
+      }
+      // A bracketed entry's count reads 5e-7 over the floor of the same world: unchanged by the edit and over the max
+      // loss, the count after can sit past the floor by that much (a rounding gap between the two, not this family).
+      if (was.committedLoss > MAX && now.committedLoss <= was.committedLoss + 1e-6 && now.committedLoss > floor) {
+        stats.floorRounding++;
+        continue;
+      }
+      throw fail(`refused (${JSON.stringify(decision)}) though the venue goes ${venue(undefined)} → ${asked}`);
+    }
+    if (process.env.TEAL_493_RUNS) console.log({ seed: SEED, runs: RUNS, ...stats });
+    expect(stats.allowed).toBeGreaterThan(RUNS / 2);
+    expect(stats.refused).toBeGreaterThan(RUNS / 50);
+  }, 300_000);
 
   it('property: on simple books every stop edit refused is a true refusal and names a price that passes (round 5)', () => {
     // An open position (long or short) with one whole stop, a stop-market or a stop-limit with its limit at most 20
