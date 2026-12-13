@@ -115,6 +115,7 @@ describe('Binance Spot REST contract', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'BTC/USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -164,6 +165,7 @@ describe('Binance Spot REST contract', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'BTC/USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -202,6 +204,7 @@ describe('Binance Spot REST contract', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'BTC/USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -237,6 +240,7 @@ describe('Binance Spot REST contract', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'BTC/USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
@@ -282,6 +286,7 @@ describe('Binance Spot REST contract', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'BTC/USDT',
               symbol: 'BTCUSDT',
               base: 'BTC',
