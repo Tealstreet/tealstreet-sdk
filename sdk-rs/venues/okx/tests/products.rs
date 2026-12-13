@@ -168,6 +168,13 @@ fn mixed_catalog_keeps_inverse_and_strict_eea_xperp_products() {
     assert_eq!(future.id, "BTC-USD-261225");
     assert_eq!(future.pretty_symbol.as_deref(), Some("BTC/USD XPERP"));
     assert!(e.store().market("BTCUSD261231").is_none());
+    // The catalogue reads only SWAP and FUTURES, so every loaded row claims reduce-only MARKET.
+    for symbol in ["BTCUSDT", "BTCUSD", "BTCUSD261225", "BTCUSDT261225"] {
+        assert!(
+            e.store().market(symbol).unwrap().reduce_only_market,
+            "{symbol}"
+        );
+    }
     assert_eq!(e.store().tickers().len(), 4);
     let (global, _) = catalog(Options::default());
     assert_eq!(global.store().markets().len(), 2);

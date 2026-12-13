@@ -18,3 +18,7 @@ remote signers and hosted wallets stay Schnorr-only. Vectors:
 does not make that receipt stale. The trigger must be safe against both prices.
 Every stats row records the last, mark and index it carries as observed, even when
 a value is unchanged.
+
+`Options::builder_fee_exempt` (set only by the registry's `builderFeeExempt`, TEAL-571)
+drops the integrator `L2TxAttributes` and skips the fee gate's tier and approval reads.
+The signed `lbx1.` token path it replaced was removed. See `README.md` "Builder-fee exemptions".

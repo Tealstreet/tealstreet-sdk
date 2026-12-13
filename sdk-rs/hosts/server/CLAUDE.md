@@ -5,6 +5,12 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Builder-fee exemption
+
+`builderFeeExempt` comes only from the verified proxy-token claim, per building session,
+never from init fields or the fingerprint. Contract and shared-account semantics:
+`DESIGN.md` Authentication.
+
 ## Diagnostic formatting
 
 Native journal text, order-audit error text, hosted notices and Sentry use the

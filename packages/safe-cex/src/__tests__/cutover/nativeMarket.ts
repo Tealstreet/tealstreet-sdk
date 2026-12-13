@@ -17,6 +17,7 @@ export function nativeMarket(
     quote: 'QUOTE',
     active: true,
     ...row,
+    reduceOnlyMarket: row.reduceOnlyMarket ?? false,
     precision: { amount: 0.001, price: 0.1, ...row.precision },
     limits: {
       ...row.limits,

@@ -746,6 +746,7 @@ impl Venue for Orderly {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             reject_order_history_filters: true,
             cancel_all: safe_cex_engine::CancelAll::Native,
             account: safe_cex_engine::AccountLookup::AfterLoad,
@@ -935,6 +936,7 @@ impl Venue for Orderly {
                         is_perpetual: None,
                         is_read_only: None,
                         isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     });

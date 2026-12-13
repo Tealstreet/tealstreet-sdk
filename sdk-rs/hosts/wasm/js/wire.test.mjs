@@ -1164,6 +1164,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     symbolCancelMissesUnseen: false,
     orderReadCovers: false,
     enforcesReduceOnly: false,
+    reduceOnlyMarket: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1649,4 +1650,21 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.ok(Number.isNaN(older.rho[0]));
   assert.equal(older.convention(0), 'unmeasured');
   assert.equal(older.units(0), 'units');
+});
+
+test('reduce-only MARKET capability uses the fourth word and defaults false on older frames', () => {
+  for (const length of [8, 12, 16]) {
+    for (const enabled of [false, true]) {
+      const frame = numericFrame([
+        {
+          kind: SECTION.CAPABILITIES,
+          length,
+          write: (view, at) => {
+            if (length >= 16) view.setUint32(at + 12, enabled ? 1 : 0, true);
+          },
+        },
+      ]);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && enabled);
+    }
+  }
 });

@@ -35,6 +35,7 @@ const tickSizeOrder = (symbol = 'BTCUSDT'): BybitTickSizeMarketOrderOpts => ({
 
 const createStore = (symbol: string, quote: string, isInverse = false) => {
   const market = {
+    reduceOnlyMarket: true,
     id: symbol,
     symbol,
     base: 'BTC',

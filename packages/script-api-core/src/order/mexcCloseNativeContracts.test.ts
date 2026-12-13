@@ -12,6 +12,7 @@ import { clampReduceOnlyOrder, prepareOrder } from './prepareOrder';
 // https://contract.mexc.com/api/v1/contract/detail?symbol=DOGE_USDT (2026-11-10).
 // Native MEXC publishes precision and amount limits in base units (lib.rs::market).
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'DOGE_USDT',
   symbol: 'DOGEUSDT',
   base: 'DOGE',

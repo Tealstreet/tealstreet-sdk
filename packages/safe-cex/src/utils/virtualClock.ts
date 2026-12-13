@@ -18,6 +18,8 @@ const bybitTimeUrl = async (): Promise<string> =>
 // 15-minute gap moves the clock by tens of milliseconds against a 1 s threshold.
 export const TIME_SYNC_INTERVAL_MS = 900_000;
 const CLOCK_STEP_SYNC_INTERVAL_MS = 15_000;
+// How late a scheduled sync may fire before the cached offset is treated as stale.
+const SLEEP_LATENESS_MS = 90_000;
 
 type TimeSyncListener = (timeMs: number) => void;
 
@@ -146,12 +148,16 @@ class VirtualClock {
   private scheduleNextSync = () => {
     if (!this.started) return;
 
-    const scheduledAt = Date.now();
+    const scheduledWallMs = Date.now();
+    const scheduledMonotonicMs = performance.now();
 
     this.timeoutId = setTimeout(async () => {
-      // Sleep detection: if the timer fired much later than expected,
-      // the device likely slept. Clear stale cached time before re-syncing.
-      if (Date.now() - scheduledAt > 90_000) {
+      // Lateness past the timer's own interval, on either clock, means the device
+      // slept or the thread froze (sleep can pause the monotonic clock, a wall
+      // step can hide a freeze). Clear stale cached time before re-syncing.
+      const lateMs =
+        Math.max(Date.now() - scheduledWallMs, performance.now() - scheduledMonotonicMs) - TIME_SYNC_INTERVAL_MS;
+      if (lateMs > SLEEP_LATENESS_MS) {
         this.server = null;
         this.client = null;
         this.offsetMs = 0;

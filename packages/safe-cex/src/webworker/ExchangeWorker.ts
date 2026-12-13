@@ -1120,6 +1120,8 @@ export class ExchangeWorker {
       'grafana-http-request',
       'grafana-http-response',
       'ws-diagnostic',
+      // Not `error`: a closed record the main thread reports without a toast (F87).
+      'host-diagnostic',
     ];
     logEvents.forEach((event) => {
       this._exchange!.on(event, (...args: any[]) => {

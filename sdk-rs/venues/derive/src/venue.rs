@@ -648,6 +648,7 @@ impl Venue for Derive {
     /// rather than ignore them.
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             reject_order_history_filters: true,
             ..safe_cex_engine::Capabilities::BASE
         }

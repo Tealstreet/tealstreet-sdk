@@ -623,6 +623,7 @@ export class BitunixExchange extends BaseExchange {
           const quoteAsset = v(m, 'quote');
 
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}`,
             symbol: m.symbol,
             base: baseAsset,

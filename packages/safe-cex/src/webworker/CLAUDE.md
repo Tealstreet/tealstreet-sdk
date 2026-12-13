@@ -381,9 +381,11 @@ phase tag and never ship it. Counts from this tag are a floor, not a census.
   postMessaging `{op: '<event>', data: [...args]}` for a fixed
   set (`error`, `warning`, `log`, `exec-log`, `exec-result`,
   `chaser:complete`, `grafana-info`, `grafana-error`, `grafana-pws`, `grafana-pws-sub`,
-  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`). The latter
-  carries one sanitized `WsDiagnosticEvent` object and remains default-off via
-  `__workerConfig.wsDiagnosticsEnabled`. Adding a new
+  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`,
+  `host-diagnostic`). `ws-diagnostic` carries one sanitized `WsDiagnosticEvent`
+  object and remains default-off via `__workerConfig.wsDiagnosticsEnabled`.
+  `host-diagnostic` carries the wasm host's closed `host.observer_failed` record;
+  it is deliberately not `error`, which the page toasts. Adding a new
   bridged event requires adding it both to the worker-side
   forwarder in `_setupExchangeEventListeners` and the main-side
   `workerListener` switch in `exchangeAccountController.ts`, plus
