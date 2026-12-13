@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CLISession, ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
@@ -23,6 +23,19 @@ vi.mock('../../../packages/safe-cex/src/health/ExchangeHealthMonitor', () => ({
     dispose() {}
   },
 }));
+// Each case re-imports after vi.resetModules and parses repl.ts; warm both once
+// so the first case's 5 s budget does not pay the cold compile (3-6 s on CI).
+beforeAll(async () => {
+  evaluate(`${sourceFunction('repl.ts', 'processSingleCommand')}\nprocessSingleCommand;`, {});
+  await Promise.all([
+    import('./config'),
+    import('./storage-context'),
+    import('./platform-adapter'),
+    import('./exchange-manager'),
+    import('@tealstreet/cli-core/src/commands/account/AccountCommand'),
+    import('./audit-log'),
+  ]);
+});
 beforeEach(() => {
   vi.resetModules();
   const root = tempConfigRoot('cli-owner-deferred-');
