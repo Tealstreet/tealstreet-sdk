@@ -2243,7 +2243,15 @@ const decideWithBracket = (
     decision.reason === 'beyondLastStop'
       ? openingBlockerAdvice(book, candidate, mode, !!decision.unknownBracketEntries?.length)
       : undefined;
-  if (blockerAdvice) return { ...outcome, decision, blockerAdvice };
+  if (blockerAdvice) {
+    // A verified cancellation in the message names the same entries in the decision.
+    const { message, cancel } = blockerAdvice;
+    return {
+      ...outcome,
+      decision: cancel ? { ...decision, unknownBracketEntries: cancel } : decision,
+      blockerAdvice: message,
+    };
+  }
   const advice = checkedOpeningAdvice(book, candidate, decision);
   return advice
     ? {
@@ -2967,7 +2975,7 @@ const openingBlockerAdvice = (
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode,
   hasCancellationMetadata: boolean,
-): EnforcedRiskMessage | undefined => {
+): { message: EnforcedRiskMessage; cancel?: readonly EnforcedRiskUnknownBracketEntry[] } | undefined => {
   if (book.policy.kind !== 'enforced') return undefined;
   const side = sideOfOrder(candidate.side);
   const position = sidePosition(book, side);
@@ -2987,10 +2995,12 @@ const openingBlockerAdvice = (
   if (blockers.length === 0) {
     const entries = model.beyondUnknownEntries;
     if (hasCancellationMetadata || !entries?.some((entry) => !entry.filled)) return undefined;
-    return riskMessage(
-      { kind: 'openingUnreadBlockers', params: { entries } },
-      `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${listed(entries.map(describeEntry))}.`,
-    );
+    return {
+      message: riskMessage(
+        { kind: 'openingUnreadBlockers', params: { entries } },
+        `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${listed(entries.map(describeEntry))}.`,
+      ),
+    };
   }
   const admits = (projected: EnforcedRiskBook) =>
     canSendOpening(decideWithBracketOnly(projected, candidate, mode).decision, mode);
@@ -3012,20 +3022,24 @@ const openingBlockerAdvice = (
   });
   if (toCancel.length > 0) {
     const projected = withoutCancelledRemainders(book, toCancel);
-    if (admits(projected)) return refusalMessage('beyondLastStop', repairs);
+    if (admits(projected)) return { message: refusalMessage('beyondLastStop', repairs), cancel: repairs };
   }
   const repair = repairs.find((entry) => validPrice(entry.addStopAt));
   if (repair) {
-    return riskMessage(
-      { kind: 'openingEntryStopRepair', params: { entry: repair, stopPrice: repair.addStopAt as number } },
-      `The entry ${describeEntry(repair)} has no stop loss this app can read. Add a stop loss at ${repair.addStopAt} to it.`,
-    );
+    return {
+      message: riskMessage(
+        { kind: 'openingEntryStopRepair', params: { entry: repair, stopPrice: repair.addStopAt as number } },
+        `The entry ${describeEntry(repair)} has no stop loss this app can read. Add a stop loss at ${repair.addStopAt} to it.`,
+      ),
+    };
   }
   const entries = listed(blockers.map((cause) => describeEntry(cause.named)));
-  return riskMessage(
-    { kind: 'openingUnreadBlockers', params: { entries: blockers.map((cause) => cause.named) } },
-    `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`,
-  );
+  return {
+    message: riskMessage(
+      { kind: 'openingUnreadBlockers', params: { entries: blockers.map((cause) => cause.named) } },
+      `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`,
+    ),
+  };
 };
 
 /**

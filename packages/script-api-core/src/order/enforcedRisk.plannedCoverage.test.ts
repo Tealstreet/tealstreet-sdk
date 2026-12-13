@@ -395,6 +395,34 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
+    it('names the entries in the decision when flat-book advice offers a verified cancellation', () => {
+      // Advice property seed 483001 run 0: only the listed-world cap clears the refusal once the entry is cancelled.
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 1 } };
+      const unread = limitEntry(side, at(85), 1, { id: 'unread' });
+      const held = enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 30 },
+        plannedStops: { [key]: at(90) },
+        farthestBrackets: { [key]: at(80) },
+        orders: [stopOrder(side, at(90), 0, { id: 'stop' }), unread],
+      });
+      const opening = { ...candidate, legs: [{ price: 100, nativeSize: 2, marketFilled: true }], attachedStop: at(80) };
+      const cancelled = { ...held, orders: held.orders.filter((order) => order.id !== unread.id) };
+      expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
+        send: false,
+        message: expect.stringMatching(/Cancel it\.$/),
+        decision: { reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'unread' }] },
+      });
+      expect(enforceOpeningRisk(cancelled, opening, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
+      const strict = enforceOpeningRisk(held, opening, 'refuse');
+      expect(strict).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+      expect(strict.decision).not.toHaveProperty('unknownBracketEntries');
+      expect(strict.send ? '' : strict.message).not.toMatch(/Cancel/);
+      expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
+    });
+
     it('keeps heard-fill reconciliation metadata and its wait advice', () => {
       const held = {
         ...book,

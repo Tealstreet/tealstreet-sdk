@@ -1719,4 +1719,5 @@ The public opening boundary chooses this flat-book advice before the general che
 fallback. Both probe through the decision-only bracket path, keeping the requested gate mode
 for flat-book cancellation checks without recursively building more advice. General checked
 cancellation advice uses the same fill-preserving projection, including when every blocker
-has a readable bracket; cancelling a remainder cannot erase its possible fill.
+has a readable bracket; cancelling a remainder cannot erase its possible fill. A flat-book
+cancellation the message verifies also names its entries in `unknownBracketEntries`.
