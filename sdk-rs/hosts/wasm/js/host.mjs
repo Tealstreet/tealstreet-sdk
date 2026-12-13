@@ -163,7 +163,11 @@ class AccountAuthCallbackError extends Error {
 // entry (engine timer, response delivery) would otherwise drop the batch's `done` and
 // strand a settled write until its caller deadline (TEALSTREET-NEXT-F87).
 class HostObserverCallbackError extends Error {
-  constructor(cause, handler, code) { super(`Engine observer callback failed: ${observerFailureSummary(cause, handler, code)}`, { cause }); }
+  constructor(cause, handler, code) {
+    const diagnostic = observerFailureDiagnostic(cause, handler, code);
+    super(`Engine observer callback failed: ${diagnostic.handler}${diagnostic.eventCode ? ` ${diagnostic.eventCode}` : ''} threw ${diagnostic.errorName} at ${diagnostic.frame}`, { cause });
+    this.diagnostic = diagnostic;
+  }
 }
 // Names the failing listener from closed parts only: never the error's message or payload.
 // A frame is a real stack line (V8 `    at fn (url:l:c)`, Gecko `fn@url:l:c`) reduced to
@@ -190,18 +194,19 @@ const stackFrameOf = (stack) => {
   }
   return 'no frame';
 };
-const observerFailureSummary = (cause, handler, code) => {
-  let name = 'unknown', frame = 'no frame';
+/** The closed `host.observer_failed` record `onHostDiagnostic` receives. */
+const observerFailureDiagnostic = (cause, handler, code) => {
+  let errorName = 'unknown', frame = 'no frame';
   try {
     // Each property is read once: a getter cannot pass the check and then return other text.
     const causeName = cause?.name;
-    if (typeof causeName === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(causeName)) name = causeName;
-    else if (cause === null || typeof cause !== 'object') name = typeof cause;
+    if (typeof causeName === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(causeName)) errorName = causeName;
+    else if (cause === null || typeof cause !== 'object') errorName = typeof cause;
     const stack = cause?.stack;
     if (typeof stack === 'string') frame = stackFrameOf(stack);
   } catch { /* A hostile error still gets a closed summary. */ }
-  const event = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? ` ${code}` : '';
-  return `${handler}${event} threw ${name} at ${frame}`;
+  const eventCode = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? code : null;
+  return Object.freeze({ code: 'host.observer_failed', handler, eventCode, errorName, frame });
 };
 let nextReceiptSession = 0;
 
@@ -1589,15 +1594,11 @@ export class EngineHost {
       // ordinary rejection that a caller could mistake for a safe retry.
       // Diagnostic listeners may have already displayed the command error
       // before throwing. Reporting their own failure must not add another toast.
-      // A host-wide observer failure is an error once per host, so it reaches error reporting
-      // naming the broken listener; repeats only reach the console.
-      const observer = callbackFailure instanceof HostObserverCallbackError;
-      const level = callbackFailure instanceof CommandProgressCallbackError || (observer && !this.observerFailureReported) ? 'error' : 'warning';
-      const repeat = observer && this.observerFailureReported;
-      if (observer) this.observerFailureReported = true;
+      const level = callbackFailure instanceof CommandProgressCallbackError ? 'error' : 'warning';
       let reported = false;
       try {
-        if (this.handlers.onLog && !repeat) {
+        if (callbackFailure instanceof HostObserverCallbackError) reported = this.reportObserverFailure(callbackFailure);
+        else if (this.handlers.onLog) {
           this.handlers.onLog(level, callbackFailure.message);
           reported = true;
         }
@@ -1610,6 +1611,24 @@ export class EngineHost {
       }
     }
     if (unknown) throw unknown;
+  }
+
+  /**
+   * Once per host, through `onHostDiagnostic`: a channel apart from the observers that may
+   * be broken, and never a user-facing error. Without one it is a warning; repeats, console.
+   */
+  reportObserverFailure(failure) {
+    if (this.observerFailureReported) return false;
+    this.observerFailureReported = true;
+    try {
+      if (this.handlers.onHostDiagnostic) {
+        this.handlers.onHostDiagnostic(failure.diagnostic);
+        return true;
+      }
+    } catch { /* The ordinary log is the fallback. */ }
+    if (!this.handlers.onLog) return false;
+    this.handlers.onLog('warning', failure.message);
+    return true;
   }
 
   execute(action) {
