@@ -169,12 +169,12 @@ describe('Bybit conditional orders', () => {
     },
   );
 
-  it.each(['Stop', 'StopOrder'])('maps a mode-less native %s stop as standalone (TEAL-528)', (stopOrderType) => {
+  it('maps a mode-less native Stop as standalone (TEAL-528)', () => {
     const { exchange } = createExchange();
-    const [stop] = exchange.mapOrder(rawOrder({ side: 'Sell', stopOrderType, reduceOnly: true, closeOnTrigger: true }));
+    const [stop] = exchange.mapOrder(rawOrder({ side: 'Sell', reduceOnly: true, closeOnTrigger: true }));
     expect(stop.extra?.stopScope).toBe(OrderStopScope.Standalone);
     // An opening trigger is no stop and has no scope.
-    const [opening] = exchange.mapOrder(rawOrder({ stopOrderType }));
+    const [opening] = exchange.mapOrder(rawOrder());
     expect(opening.type).toBe(OrderType.Conditional);
     expect(opening.extra?.stopScope).toBeUndefined();
   });

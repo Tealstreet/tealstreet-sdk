@@ -308,7 +308,8 @@ export const bybitStopScopes = (
 ) => {
   const tpslMode = v(o, 'tpslMode');
   const leg = !isHyro && isBybitPositionTpslMode(tpslMode) ? OrderStopScope.Position : undefined;
-  const standalone = !tpslMode && ['Stop', 'StopOrder'].includes(v(o, 'stopOrderType'));
+  // Rust maps no `StopOrder` row (no order type), so only a native `Stop` is standalone.
+  const standalone = !tpslMode && v(o, 'stopOrderType') === 'Stop';
   const own =
     isStop && isProtective && !isHyro ? (leg ?? (standalone ? OrderStopScope.Standalone : undefined)) : undefined;
   return { own, leg };
