@@ -909,3 +909,29 @@ fn a_fresh_receipt_with_a_different_stored_mark_skips_the_read_and_checks_both()
         }
     }
 }
+
+#[test]
+fn an_unknown_stored_mark_refuses_even_with_a_fresh_receipt() {
+    for stored in [0., f64::NAN] {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let reference = read(&mut e, NOW);
+        reply(&mut e, &reference, 200, MARK);
+        frame_mark(&mut e, NOW + 1., stored);
+        let nonce = request(&mut e, NOW + 1., "nextNonce");
+        reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+            "{stored}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.outcome == Some(Outcome::NotSent) && error.message.contains("reference stale"))
+            ),
+            "{stored}: {out:?}"
+        );
+    }
+}

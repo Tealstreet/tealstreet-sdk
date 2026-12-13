@@ -279,4 +279,16 @@ fn an_unchanged_ticker_last_keeps_its_references_fresh() {
             Some(7_000.0)
         );
     }
+    // A funding row carries no price, so it observes none.
+    h.now = 8_000.0;
+    h.event(Event::WsMessage {
+        socket,
+        text: r#"{"arg":{"channel":"funding-rate","instId":"BTC-USDT"},"data":[{"instId":"BTC-USDT","fundingRate":"0.01","fundingTime":"12345"}]}"#,
+    });
+    for reference in [LastPrice, MarkPrice, IndexPrice] {
+        assert_eq!(
+            h.engine.store().reference_seen_at("BTCUSDT", reference),
+            Some(7_000.0)
+        );
+    }
 }

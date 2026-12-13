@@ -1296,3 +1296,28 @@ fn an_unchanged_stats_row_keeps_its_references_fresh() {
         );
     }
 }
+
+#[test]
+fn only_the_references_a_row_carries_are_observed() {
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+    let seen = |e: &Engine<Lighter>| {
+        [LastPrice, MarkPrice, IndexPrice].map(|r| e.store().reference_seen_at("ETH", r).unwrap())
+    };
+    let (mut e, feeds, _) = boot();
+    let row = json!({"mark_price":"100","index_price":"99","last_trade_price":"99.5"});
+    mark(&mut e, &feeds, NOW + 1.0, row);
+    // A sparse stats row observes only its own field.
+    mark(&mut e, &feeds, NOW + 2.0, json!({"mark_price":"100"}));
+    assert_eq!(seen(&e), [NOW + 1.0, NOW + 2.0, NOW + 1.0]);
+    // An index-only stats row never stands in for the mark.
+    mark(&mut e, &feeds, NOW + 3.0, json!({"index_price":"99"}));
+    assert_eq!(seen(&e), [NOW + 1.0, NOW + 2.0, NOW + 3.0]);
+    // An index-only ticker row writes the index as the mark, so it observes both.
+    message(
+        &mut e,
+        feeds.public,
+        NOW + 4.0,
+        &json!({"channel":"ticker/1","ticker":{"index_price":"99"}}).to_string(),
+    );
+    assert_eq!(seen(&e), [NOW + 1.0, NOW + 4.0, NOW + 4.0]);
+}

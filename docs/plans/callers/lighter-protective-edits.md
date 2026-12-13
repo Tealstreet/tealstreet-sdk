@@ -31,7 +31,8 @@ index-substituted marks do not refresh it. A rounded SL/TP trigger must remain o
 the non-triggering side of MARK, with equality crossed and age at most 5000 ms.
 Freshness comes only from that receipt. A different stored mark, written later by
 a frame or shared quote, does not make the receipt stale. The trigger must be on
-the non-triggering side of both prices (TEALSTREET-NEXT-F7M).
+the non-triggering side of both prices (TEALSTREET-NEXT-F7M). A stored mark that is
+missing, zero or not finite refuses as stale.
 At every managed final Claim, the pure venue veto rechecks that evidence, the
 unchanged unfilled source and the protected position side for closing orders.
 Nonce-21104 retry, re-signing and deferred releases use that same veto. No Store
