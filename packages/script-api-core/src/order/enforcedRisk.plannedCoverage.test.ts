@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import type { EnforcedRiskBook, EnforcedRiskCandidate } from './enforcedRisk';
 import { decideEnforcedRisk, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
@@ -420,6 +421,107 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       expect(strict.decision).not.toHaveProperty('unknownBracketEntries');
       expect(strict.send ? '' : strict.message).not.toMatch(/Cancel/);
       expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
+    });
+
+    it('keeps flat-book metadata to the cancellation its message offers (PR #4245 reviews C and D)', () => {
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.1, price: 1 } };
+      const flat = (over: Parameters<typeof enforcedRiskBook>[0]) =>
+        enforcedRiskBook({ market, bufferBps: 0, referencePrice: 100, ...over });
+      const fill = (price: number) => ({ price: at(price), marketFilled: true });
+      const refusedConsistently = (held: EnforcedRiskBook, opening: EnforcedRiskCandidate) => {
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, opening, mode);
+          if (outcome.send) throw new Error('expected refusal');
+          const named = outcome.decision.kind === 'refuse' ? outcome.decision.unknownBracketEntries : undefined;
+          if (named?.some((item) => !item.filled)) expect(outcome.message).toMatch(/Cancel|cancel it/);
+        }
+      };
+      // Review C, C1: only the candidate's bracket strands the entry; its possible fill survives a cancel.
+      const c1 = {
+        ...flat({
+          maxLoss: { kind: 'amount', value: 150 },
+          plannedStops: { [key]: at(88) },
+          farthestBrackets: { [key]: at(80) },
+          orders: [stopOrder(side, at(85), 0, { id: 'stop' }), limitEntry(side, at(88), 1, { id: 'r1' })],
+        }),
+        worstFillOf: (order: { id: string }) => (order.id === 'r1' ? fill(90) : undefined),
+      };
+      const c1Opening = { ...limitBuy(at(101), 2, { attachedStop: at(92) }), side: candidate.side };
+      refusedConsistently(c1, c1Opening);
+      expect(enforceOpeningRisk(c1, c1Opening, 'cap').decision).not.toHaveProperty('unknownBracketEntries');
+      // Review C, C2: refuse-mode metadata whose cancel only caps.
+      const c2 = {
+        ...flat({
+          maxLoss: { kind: 'amount', value: 50 },
+          farthestBrackets: { [key]: at(75) },
+          orders: [stopOrder(side, at(85), 0, { id: 'stop' }), limitEntry(side, at(88), 0.5, { id: 'r0' })],
+          extraEntries: [
+            {
+              id: 'x0',
+              side: candidate.side,
+              price: at(93),
+              nativeSize: 1,
+              marketFilled: false,
+              stop: at(80),
+              worstFill: fill(100),
+            },
+          ],
+        }),
+        bracketStopOf: (order: { id: string }) => (order.id === 'r0' ? null : undefined),
+        bracketUnreadOf: (order: { id: string }) => order.id === 'r0',
+      };
+      const ladder = {
+        side: candidate.side,
+        legs: [97, 96, 95].map((price) => ({ price: at(price), nativeSize: 1, marketFilled: false })),
+        attachedStop: at(92),
+      };
+      refusedConsistently(c2, ladder);
+      expect(enforceOpeningRisk(c2, ladder, 'refuse').decision).not.toHaveProperty('unknownBracketEntries');
+      // Review D, finding 1: the unread entry flattens the trade rather than being stranded itself.
+      const d1 = {
+        ...flat({
+          maxLoss: { kind: 'amount', value: 100 },
+          farthestBrackets: { [key]: at(80) },
+          orders: [
+            stopOrder(side, at(88), 0, { id: 'stop' }),
+            limitEntry(side, at(95), 0.5, { id: 'a', stopLoss: at(80) }),
+            limitEntry(side, at(94), 1, { id: 'b' }),
+          ],
+          extraEntries: [
+            {
+              id: 'x0',
+              side: candidate.side,
+              price: at(100),
+              nativeSize: 0.5,
+              marketFilled: false,
+              stop: null,
+              bracketUnread: true,
+            },
+          ],
+        }),
+        bracketStopOf: (order: { id: string }) => (order.id === 'a' ? null : order.id === 'b' ? at(80) : undefined),
+        worstFillOf: (order: { id: string }) => (order.id === 'b' ? fill(96) : undefined),
+      };
+      refusedConsistently(d1, long ? marketBuy(100, 6) : marketSell(100, 6));
+      // Review D, finding 2: an in-flight market send or heard fill keeps master's wait advice.
+      for (const [waiting, text] of [
+        [{ marketFilled: true }, 'an order is still pending; retry once its outcome arrives.'],
+        [
+          { marketFilled: true, filled: true as const },
+          'a fill is waiting for the position to update; retry once it does.',
+        ],
+      ] as const) {
+        const held = {
+          ...book,
+          extraEntries: [{ id: 'm', side: candidate.side, price: 100, nativeSize: 1, stop: null, ...waiting }],
+        };
+        for (const mode of ['cap', 'refuse'] as const) {
+          expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
+            send: false,
+            message: expect.stringContaining(text),
+          });
+        }
+      }
     });
 
     it('names only a verified cancellation when flat-book advice offers none (PR #4245 reviews)', () => {

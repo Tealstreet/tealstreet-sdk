@@ -2245,24 +2245,21 @@ const decideWithBracket = (
       : undefined;
   const advice =
     blockerAdvice?.cancel || blockerAdvice?.repair ? undefined : checkedOpeningAdvice(book, candidate, decision);
-  if (blockerAdvice && !advice?.entries) {
-    // Metadata names only a cancellation the advice verified; the walk's own set is checked against other causes.
-    const { unknownBracketEntries: _unverified, ...rest } = decision;
-    const unnamed: EnforcedRiskDecision = rest;
-    const { message, cancel } = blockerAdvice;
-    return {
-      ...outcome,
-      decision: cancel ? { ...decision, unknownBracketEntries: cancel } : unnamed,
-      blockerAdvice: message,
-    };
+  const waiting = advice?.message === WAITING_FILL_TEXT || advice?.message === WAITING_ORDER_TEXT;
+  const side = sideOfOrder(candidate.side);
+  const flat = (sidePosition(book, side)?.nativeSize ?? 1) <= 0;
+  // Flat, the decision names only the cancellation its message offers; heard-fill wait metadata stays.
+  const unverified =
+    flat && decision.reason === 'beyondLastStop' && !!decision.unknownBracketEntries?.some((entry) => !entry.filled);
+  const named = blockerAdvice?.cancel ?? advice?.entries ?? (unverified ? undefined : decision.unknownBracketEntries);
+  const { unknownBracketEntries: _walked, ...rest } = decision;
+  const published: EnforcedRiskDecision = named ? { ...rest, unknownBracketEntries: named } : rest;
+  if (blockerAdvice && !advice?.entries && !waiting) {
+    return { ...outcome, decision: published, blockerAdvice: blockerAdvice.message };
   }
   return advice
-    ? {
-        ...outcome,
-        refusalAdvice: advice.message,
-        decision: { ...decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
-      }
-    : { ...outcome, decision };
+    ? { ...outcome, refusalAdvice: advice.message, decision: published }
+    : { ...outcome, decision: published };
 };
 
 const decideOpening = (

@@ -1722,5 +1722,7 @@ cancellation advice uses the same fill-preserving projection, including when eve
 has a readable bracket; cancelling a remainder cannot erase its possible fill. A flat-book
 cancellation the message verifies also names its entries in `unknownBracketEntries`. Where the
 flat-book advice verifies none, master's checked advice offers any cancellation that admits the
-whole order; otherwise the decision names nothing. The walk's own flat metadata is rechecked on
-exactly the named orders (every layer of each), all of them cancellable now.
+whole order, and its wait advice for an in-flight market send or heard fill still applies. On a flat
+side a `beyondLastStop` decision names unfilled entries only when its message offers that cancel;
+heard-fill wait metadata stays. The walk's own flat metadata is rechecked on exactly the named
+orders (every layer of each), all of them cancellable now.
