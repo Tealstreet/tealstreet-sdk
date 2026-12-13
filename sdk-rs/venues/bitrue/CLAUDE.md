@@ -7,3 +7,12 @@ decline; any other answer stays Unknown, unresent (TEAL-240). See `sdk-rs/venues
 The ticker channel writes `close` as both last and mark, and records both as observed when the frame
 carries it (`update_ticker_at_observed`), so an unchanged close keeps the protective-edit references
 fresh rather than aging past `FRESH_TICKER_MS` into a "price reference is stale" refusal.
+
+Caller client-order IDs are honored verbatim on one unsplit ordinary or protective order, including an entry
+with attached protection. Embedded children inherit the caller's ASCII namespace (up to eight characters)
+with fresh random suffixes; no ID, limit, or charset rule changes. See `packages/safe-cex/CLIENT_ORDER_IDS.md`.
+
+A leg-specific final character differs from the caller and sibling even if minted randomness repeats;
+native length and charset limits are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
+not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
+within those limits before the full namespace and leg marker are applied.

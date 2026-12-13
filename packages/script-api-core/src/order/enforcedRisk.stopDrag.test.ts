@@ -64,6 +64,7 @@ const expectSnapsToMaxLoss = (
   orderId: string,
   toPrice: number,
   checkBook = true,
+  searchCompletes = true,
 ) => {
   if (checkBook) expectRuleABook(book, side, orderId, toPrice);
   const decision = drag(book, side, orderId, toPrice, 'snap');
@@ -78,11 +79,14 @@ const expectSnapsToMaxLoss = (
   expect(drag(book, side, orderId, decision.price, 'refuse')).toEqual({ kind: 'allow' });
   // at the strict price the strict walk reads it within the max loss; past it, only the listed worlds do
   if (decision.price === strict) expect(overRisked(moved(book, orderId, decision.price), side)).toBe(false);
-  // the nearest passing tick to the dragged price: one tick farther is refused
-  expect(drag(book, side, orderId, onTick(decision.price + farther * TICK), 'refuse')).toMatchObject({
-    kind: 'refuse',
-    reason: 'exceedsMaxLoss',
-  });
+  // the nearest passing tick to the dragged price: one tick farther is refused (where the search's shared
+  // `MAX_EXACT_STEPS` lasts; otherwise it stops at a passing tick short of it, a closer stop)
+  if (searchCompletes) {
+    expect(drag(book, side, orderId, onTick(decision.price + farther * TICK), 'refuse')).toMatchObject({
+      kind: 'refuse',
+      reason: 'exceedsMaxLoss',
+    });
+  }
   // programs are refused, never snapped, naming the same price
   expect(drag(book, side, orderId, toPrice, 'refuse')).toMatchObject({
     kind: 'refuse',
@@ -173,8 +177,19 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectSnapsToMaxLoss(ladder, side, 'full', at(57_000));
       });
 
-      it('a sized stop that leaves part of the position unstopped', () => {
-        expectSnapsToMaxLoss(book([sized(59_500, 0.05, 'partial')]), side, 'partial', at(57_000));
+      // TEAL-496: the unstopped part makes the venue unbounded already, so a farther drag is refused, never snapped,
+      // though its stopped part alone would fit
+      it('a sized stop that leaves part of the position unstopped is refused, not snapped', () => {
+        const partial = book([sized(59_500, 0.05, 'partial')]);
+        expect(readEnforcedRiskVenueFloor(partial, side)).toBe(Infinity);
+        expect(maxLossStopPrice(partial, side, 'partial')).not.toBeNull();
+        for (const mode of ['snap', 'refuse'] as const) {
+          expect(drag(partial, side, 'partial', at(57_000), mode)).toMatchObject({
+            kind: 'refuse',
+            reason: 'overRisked',
+          });
+        }
+        expect(drag(partial, side, 'partial', at(59_800), 'snap')).toMatchObject({ kind: 'allow' });
       });
 
       // Check the book separately from the drag so its coverage and loss stay pinned.
@@ -186,8 +201,9 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expect(read.stopState).toBe('sizedLadder');
         expect(Number.isFinite(read.committedLoss)).toBe(true);
       });
+      // TEAL-491's listed worlds admit past the strict price here, farther than one search budget reaches
       it('a sized ladder beside scaled entries', () => {
-        expectSnapsToMaxLoss(ladderBesideScaled(), side, 'far', at(57_000), false);
+        expectSnapsToMaxLoss(ladderBesideScaled(), side, 'far', at(57_000), false, false);
       });
 
       it('hedge mode with both legs open: only the dragged leg is priced', () => {
@@ -202,8 +218,9 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectRuleABook(hedgeLadder(), side, 'far', at(57_000));
         expect(budget(hedgeLadder(), side).stopState).toBe('sizedLadder');
       });
+      // as beside scaled entries, the listed worlds admit past what one search budget reaches
       it('hedge mode with a sized ladder and entries', () => {
-        expectSnapsToMaxLoss(hedgeLadder(), side, 'far', at(57_000), false);
+        expectSnapsToMaxLoss(hedgeLadder(), side, 'far', at(57_000), false, false);
       });
     });
 

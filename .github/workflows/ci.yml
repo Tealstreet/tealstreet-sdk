@@ -56,6 +56,13 @@ jobs:
           corepack yarn -s global bin >> "$GITHUB_PATH"
       - if: ${{ !cancelled() }}
         run: corepack yarn test --continue=always
+      - name: Upload per-test durations
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-durations
+          path: .cache/test-durations/*.json
+          if-no-files-found: error
   ci:
     name: ci
     needs: [checks, nx-integration]

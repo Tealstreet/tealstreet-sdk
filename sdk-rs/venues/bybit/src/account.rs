@@ -4321,6 +4321,7 @@ mod tests {
             is_perpetual: Some(true),
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         };
@@ -4417,11 +4418,14 @@ mod row_class_tests {
 
     #[test]
     fn virtual_attached_legs_retain_scope_without_marking_the_entry() {
-        for (mode, scope) in [
-            ("Full", StopScope::Position),
-            ("Partial", StopScope::Position),
+        for (symbol, mode, scope) in [
+            ("BTCUSDT", "Full", StopScope::Position),
+            ("BTCUSDT", "Partial", StopScope::Position),
+            ("BTCUSD", "Full", StopScope::Position),
+            ("BTCUSD", "Partial", StopScope::Position),
         ] {
-            let json = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+            let inverse = symbol == "BTCUSD";
+            let json = serde_json::json!({"orderId":"entry", "symbol":symbol,
                 "side":"Buy", "orderType":"Limit", "orderStatus":"New",
                 "qty":"2", "leavesQty":"2", "price":"100", "stopLoss":"80",
                 "takeProfit":"120", "tpslMode":mode})
@@ -4437,8 +4441,9 @@ mod row_class_tests {
                 None
             );
             for leg in &mapped.orders[1..] {
-                assert_eq!(leg.extra.as_ref().unwrap().remaining_native, None);
-                assert_eq!(leg.extra.as_ref().unwrap().remaining_notional, None);
+                let native = inverse.then_some(2.);
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_native, native);
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_notional, native);
                 assert_eq!(
                     leg.extra.as_ref().and_then(|extra| extra.stop_scope),
                     Some(scope)

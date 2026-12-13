@@ -100,6 +100,7 @@ const ACCOUNT_FIELDS = [
   'apiKeyIndex',
   'subaccount',
   'hyperliquidBuilder',
+  'builderFeeExempt',
   'tuning',
   'callerReportsPlacementFailures',
 ] as const;

@@ -14,6 +14,7 @@ import { createFaultAdapter } from './faultAdapter';
 // a later phase of docs/plans/BAD_LINK_RESILIENCE.md fixes it — flip them to `it`.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USDT-SWAP',
   symbol: 'BTCUSDT',
   base: 'BTC',

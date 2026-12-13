@@ -111,6 +111,7 @@ const loadedMarkets =
     markets: symbols.map(
       (symbol) =>
         ({
+          reduceOnlyMarket: false,
           id: symbol,
           symbol,
           base: 'BTC',
@@ -443,6 +444,7 @@ describe('Rust bridge routes from the engine capability record', () => {
       perSymbol.exchange.store,
       {
         markets: ['BTC', 'ETH'].map((symbol) => ({
+          reduceOnlyMarket: false,
           id: symbol,
           symbol,
           base: symbol,

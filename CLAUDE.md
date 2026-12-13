@@ -78,6 +78,14 @@ DELEGATED receipts carry it too (`DELEGATED_LEG_ROLES` on since the router accep
 Hosted `callMethod:done` errors already forward the engine error with roles, so readers of
 those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
+`Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
+callers' existing Market literals stay valid; absent reads false. Read it per market with
+`reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and
+conservative defaults are documented in `docs/reduce-only-market.md`.
+
+`builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
+and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
+
 ## Shared artifact census
 
 Shared WASM budget and construction-policy memberships are checked against
@@ -154,3 +162,7 @@ action (`safe_cex_engine::error::with_detail`), never after it.
 "Chase on X ended without a result: "**: NX `isPageEngineLostChaseNotice`
 (`apps/web/src/order/hostedAlgoInterruption.ts`) matches that prefix to drop it on
 Hosted accounts, whose own notice replaces it.
+
+Bracket identity namespace continuity is shared by `sdk-rs/engine/src/client_order_id.rs` and
+`packages/safe-cex/src/exchanges/clientOrderId.ts`; per-venue caller-ID support and limits live in
+`packages/safe-cex/CLIENT_ORDER_IDS.md`.

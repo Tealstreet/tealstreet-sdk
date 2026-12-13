@@ -19,3 +19,7 @@ OKX ordinary historical orders retain native gross close PnL and signed aggregat
 fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in
 [`sdk-rs/venues/okx/README.md`](README.md#order-history-financial-projection).
+
+OKX's native algoClOrdId and attachAlgoClOrdId permit up to 32 alphanumerics. The SDK's existing
+regular-order-only caller-ID guard is unchanged; protective/child caller IDs need a separate adapter
+follow-up. See packages/safe-cex/CLIENT_ORDER_IDS.md for the survey and official API link.

@@ -26,6 +26,7 @@ function fixture(admit?: HostBindings['admitOpeningOrders'], send?: () => Promis
     nativeFixture({
       markets: [
         {
+          reduceOnlyMarket: false,
           id: symbol,
           symbol,
           base: 'BTC',
@@ -59,7 +60,7 @@ function fixture(admit?: HostBindings['admitOpeningOrders'], send?: () => Promis
     readOrderbook: () => undefined,
     ...(admit ? { admitOpeningOrders: admit } : {}),
   };
-  return { adapter: createCoreAdapter(host), sent };
+  return { adapter: createCoreAdapter(host), sent, host, exchange };
 }
 
 const limit = (amount: number) => ({ symbol, side: OrderSide.Buy, type: OrderType.Limit, amount, price: 100 });

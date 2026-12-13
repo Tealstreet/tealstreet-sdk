@@ -57,6 +57,7 @@ fn spot_uses_filter_increments_and_daily_bid_ask_without_futures_requests() {
     let m = &h.engine.store().markets()[0];
     assert_eq!(m.id, "BTC/USDT");
     assert_eq!(m.is_spot, Some(true));
+    assert!(!m.reduce_only_market);
     assert_eq!(m.precision.amount, 0.00001);
     assert_eq!(m.precision.price, 0.01);
     assert_eq!(m.limits.amount.max, 9000.0);
@@ -123,6 +124,7 @@ fn coin_m_uses_contract_status_size_and_base_volume() {
     assert_eq!(m.id, "BTC/USD:BTC");
     assert_eq!(m.contract_size, Some(100.0));
     assert_eq!(m.is_inverse, Some(true));
+    assert!(m.reduce_only_market);
     assert_eq!(m.precision.amount, 1.0);
     assert_eq!(m.limits.amount.max, 120.0);
     let t = &h.engine.store().tickers()[0];

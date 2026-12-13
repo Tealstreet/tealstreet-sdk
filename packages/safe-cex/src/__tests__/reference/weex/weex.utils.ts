@@ -77,6 +77,7 @@ export const normalizeMarket = (raw: Record<string, any>): Market => {
   const contractVal = toNumber(raw.contractVal, 1);
 
   return {
+    reduceOnlyMarket: true,
     id: raw.symbol,
     symbol: raw.symbol,
     base: raw.baseAsset,

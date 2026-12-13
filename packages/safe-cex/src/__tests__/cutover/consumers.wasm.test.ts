@@ -67,6 +67,7 @@ function state(name: ExchangeName): Partial<StoreData> {
   return {
     markets: [
       {
+        reduceOnlyMarket: false,
         id: marketId,
         symbol: 'BTCUSDT',
         base: 'BTC',

@@ -122,4 +122,21 @@ describe('proxy token freshness after suspension', () => {
     expect(await getProxyToken()).toBe(fails ? '' : fresh);
     expect(refresh).toHaveBeenCalledOnce();
   });
+
+  it.each(['empty', 'throw'] as const)(
+    'does not hand on a cached custom token after wake when refresh is %s',
+    async (failure) => {
+      const original = token(Date.now() + 3_600_000);
+      setProxyToken(original);
+      const refresh =
+        failure === 'empty' ? vi.fn().mockResolvedValue('') : vi.fn().mockRejectedValue(new Error('offline'));
+      setTokenRefreshFunction(refresh);
+      expect(await getProxyToken()).toBe(original);
+      expect(refresh).not.toHaveBeenCalled();
+
+      vi.setSystemTime(Date.now() + 7_200_000);
+      expect(await getProxyToken()).toBe('');
+      expect(refresh).toHaveBeenCalledOnce();
+    },
+  );
 });

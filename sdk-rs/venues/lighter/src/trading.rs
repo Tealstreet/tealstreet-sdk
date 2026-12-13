@@ -904,8 +904,10 @@ impl Lighter {
             .any(|job| job.group_legs.iter().any(|leg| leg == id))
     }
 
-    fn builder(&self, now_ms: f64) -> Option<sign::Builder> {
-        if self.builder_exempt(now_ms) {
+    /// None for a builder-fee exempt account: no integrator attributes, and the
+    /// fee gate's tier check and approval read are skipped with them.
+    fn builder(&self) -> Option<sign::Builder> {
+        if self.options.builder_fee_exempt {
             return None;
         }
         self.options
@@ -931,24 +933,6 @@ impl Lighter {
             .as_ref()
             .and_then(|job| job.builder)
             .expect("builder decided at the fee gate")
-    }
-
-    /// True only for a valid Tealstreet-signed exemption naming this account on
-    /// this network, before its expiry. Never on testnet: no exemption domain names it.
-    fn builder_exempt(&self, now_ms: f64) -> bool {
-        let Some(token) = self.options.builder_exemption.as_deref() else {
-            return false;
-        };
-        if self.options.testnet {
-            return false;
-        }
-        let network = if self.options.robinhood {
-            "robinhood"
-        } else {
-            "mainnet"
-        };
-        crate::builder_exemption::verify_accepted(token, network)
-            .is_ok_and(|exemption| exemption.covers(self.account.account_index, now_ms))
     }
 
     pub(crate) fn invalidate_protective_account(&mut self) {
@@ -1179,7 +1163,7 @@ impl Lighter {
         let builder = match self.trading.active.as_ref().unwrap().builder {
             Some(decided) => decided,
             None => {
-                let decided = self.builder(cx.now);
+                let decided = self.builder();
                 self.trading.active.as_mut().unwrap().builder = Some(decided);
                 decided
             }
@@ -1894,7 +1878,8 @@ impl Lighter {
                         }
                     }
                     Step::Modify(order) => {
-                        self.record_modify(&order.index.to_string());
+                        let captured = self.active_protective_original();
+                        self.record_modify(&order.index.to_string(), captured.as_ref());
                     }
                     Step::Cancel(order) => {
                         if let Some(job) = self.trading.active.as_mut()
@@ -2072,6 +2057,13 @@ impl Lighter {
         }
     }
 
+    fn active_protective_original(&self) -> Option<protection::Original> {
+        self.trading
+            .active
+            .as_ref()
+            .and_then(|job| job.protection.as_ref())
+            .map(|edit| edit.original.clone())
+    }
     fn submission_uncertain(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
         self.trading.next_nonce.invalidate();
         if matches!(effect, Effect::Modify) {
@@ -2085,7 +2077,8 @@ impl Lighter {
                 .unwrap()
                 .id
                 .clone();
-            self.record_modify(&id);
+            let captured = self.active_protective_original();
+            self.record_modify(&id, captured.as_ref());
         }
         // Frame-fed settings come from the data source, which reconciles them.
         if let Effect::Setting { symbol, .. } = effect
@@ -3085,7 +3078,8 @@ impl Lighter {
                 if matches!(effect, Effect::Modify)
                     && let Some(old) = job.amend.as_ref()
                 {
-                    self.record_modify(&old.id);
+                    let captured = job.protection.as_ref().map(|edit| &edit.original);
+                    self.record_modify(&old.id, captured);
                 }
                 self.trading.retired_effects.push(effect);
             }

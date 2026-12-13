@@ -7,6 +7,7 @@ import { chaserOrderManagerInstance } from '../chaserOrder/ChaserOrderManager';
 import type { ChaserOrderInstance } from '../chaserOrder/ChaserOrderInstance';
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

@@ -25,6 +25,7 @@ fn resumable(
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: from,
                 resumable: true,
+                builder_fee_exempt: false,
             },
             out,
         ),
