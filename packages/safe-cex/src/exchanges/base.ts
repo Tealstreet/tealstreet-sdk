@@ -1719,6 +1719,7 @@ export class BaseExchange implements Exchange {
     this.off('grafana-pws');
     this.off('grafana-pws-sub');
     this.off('ws-diagnostic');
+    this.off('host-diagnostic');
 
     this.store.reset();
   }
