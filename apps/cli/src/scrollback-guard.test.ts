@@ -7,11 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // emit the escapes that take it away, and none may do so on redirected output.
 const SRC = join(__dirname);
 const CLI_CORE = join(__dirname, '../../../packages/cli-core/src');
-const ALT_SCREEN = /\\x1b\[\?(1049|1047|47)h|\x1b\[\?(1049|1047|47)h/;
+const ALT_SCREEN = /\\(x1b|u001b|033)\[\?(1049|1047|47)h|\x1b\[\?(1049|1047|47)h/i;
 // A DECSTBM with margins, written either literally or as a template.
-const SCROLL_REGION = /\[\$\{[^}]+\};\$\{[^}]+\}r|\\x1b\[\d+;\d+r/;
+const SCROLL_REGION = /\[\$\{[^}]+\};\$\{[^}]+\}r|\\(x1b|u001b|033)\[\d+;\d+r/i;
 // Erase the whole screen or the scrollback, or reset the terminal.
-const SCREEN_CLEAR = /\\(x1b|u001b)(\[[23]J|c)|console\.clear\(/;
+const SCREEN_CLEAR = /\\(x1b|u001b|033)(\[[23]J|c)|console\.clear\(/i;
 
 const sources = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {

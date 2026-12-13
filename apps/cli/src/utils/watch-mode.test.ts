@@ -184,6 +184,18 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     expect(exitListeners()).toBe(before);
   });
 
+  it('exits through the restore on SIGTERM while the alternate screen shows', () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const before = process.listeners('SIGTERM').length;
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
+    expect(process.listeners('SIGTERM')).toHaveLength(before + 1);
+    process.listeners('SIGTERM').at(-1)!.call(process, 'SIGTERM');
+    expect(exit).toHaveBeenCalledWith(143);
+    watch.exit();
+    expect(process.listeners('SIGTERM')).toHaveLength(before);
+  });
+
   it('prints the kept watch messages after leaving the alternate screen on a mid-watch exit', () => {
     const watch = new WatchMode({ mode: 'repl', exitTranscript: () => '\n--- Watch messages ---\nboom\n' });
     watch.enter();

@@ -19,13 +19,15 @@ import {
 import { listAccounts } from '../config';
 import { getProxyTokenFromConfig } from '../auth';
 import { getCurrentVersion } from '../updater';
-import { originalConsoleLog } from '../logger';
+import { originalConsoleLog, writeAbovePrompt } from '../logger';
+import { watchMessageTypeFor } from '../watch-messages';
 import { isListenerEnabled, isRemoteExecEnabled } from './config';
 import { getListenerId } from './state';
 
-const mirrorToTerminal = (_kind: WebhookPrintKind, text: string) => {
+const mirrorToTerminal = (kind: WebhookPrintKind, text: string) => {
   try {
-    originalConsoleLog(`[webhook] ${text}`);
+    const line = `[webhook] ${text}`;
+    writeAbovePrompt(() => originalConsoleLog(line), { type: watchMessageTypeFor(kind), text: line });
   } catch {
     /* ignore local mirror failures */
   }
