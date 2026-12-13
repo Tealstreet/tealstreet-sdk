@@ -1030,3 +1030,23 @@ fn a_retained_row_cannot_regrant_retired_provenance_through_an_order_only_frame(
         );
     }
 }
+
+#[test]
+fn an_unreadable_venue_state_retires_the_rows_it_replaced() {
+    let (mut e, _) = page(false, false);
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
+    writer.venue_state(&[0xff, 0xff, 0xff]);
+    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    let order = e.store().order("42").unwrap().clone();
+    order_frame(&mut e, NOW + 2., order, NOW + 500.);
+    edit(&mut e, NOW + 3., false);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 3.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.message.contains("exact standalone original unavailable"))
+        ),
+        "{out:?}"
+    );
+}
