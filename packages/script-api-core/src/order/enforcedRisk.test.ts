@@ -1085,6 +1085,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         heard: 0,
         heardConfirmed: 0,
         foldedFirst: 0,
+        late: 0,
+        lateConfirmed: 0,
       };
       for (let run = 0; run < RUNS; run++) {
         const random = seededRandom(seed + run);
@@ -1262,6 +1264,25 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
             heardOrderScoped = true;
           }
         }
+        // a price-unchanged follow-up amend answered first settles the stop amend before its own answer
+        const late = answer !== 2 && random() < 0.4;
+        if (late) {
+          state = reserveAmend(state, {
+            amendId: 'follow',
+            venueOrderId: row.id,
+            account: ACCOUNT,
+            symbol: SYMBOL,
+            side: entrySide,
+            leg: 'net',
+            price: row.price,
+            marketFilled: false,
+            nativeFilled: unabsorbed,
+            nativeRemaining: row.size - unabsorbed,
+          });
+          state = acknowledgeSend(state, 'follow', { readAfter: 2, ...(random() < 0.5 ? { accepted: true } : {}) });
+          checkCount();
+          stats.late++;
+        }
         if (answer === 2) {
           state = releaseNotSent(state, 'replace');
           stats.rejected++;
@@ -1275,6 +1296,11 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           if (confirmed) {
             stats.confirmed++;
             if (unabsorbed > 0) stats.heardConfirmed++;
+            if (late) {
+              if (state.sends.find((entry) => entry.venueOrderIds.includes(row.id))?.confirmedBracket === undefined)
+                throw fail('late accepted confirmation was dropped');
+              stats.lateConfirmed++;
+            }
           }
         }
         checkCount();
@@ -1321,6 +1347,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(stats.heard).toBeGreaterThan(RUNS / 10);
       expect(stats.heardConfirmed).toBeGreaterThan(RUNS / 1000);
       expect(stats.foldedFirst).toBeGreaterThan(RUNS / 3);
+      expect(stats.late).toBeGreaterThan(RUNS / 20);
+      expect(stats.lateConfirmed).toBeGreaterThan(RUNS / 500);
     },
   );
 
@@ -1707,6 +1735,19 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           confirmedBracket: confirmation,
         });
         expect(late.sends[0].confirmedBracket).toBeUndefined();
+        expect(readEnforcedRiskBudget(gated(late), side)).toBeNull();
+      });
+
+      it('a refusal reported for it stops a later accepting answer', () => {
+        const { moved, gated, confirmation } = lateSetup();
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        const refused = releaseNotSent(settled, 'add-stop');
+        expect(refused.sends[0].lateConfirmable).toBeUndefined();
+        const late = acknowledgeSend(refused, 'add-stop', {
+          readAfter: 2,
+          accepted: true,
+          confirmedBracket: confirmation,
+        });
         expect(readEnforcedRiskBudget(gated(late), side)).toBeNull();
       });
 

@@ -103,6 +103,12 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   /** Last accepted order-scoped replacement, retained until a later explicit venue reading contradicts it. */
   readonly confirmedBracket?: { readonly stop: number; readonly readAfter: number };
   /**
+   * The newest stop amend a newer amend's answer settled before its own answer came: an accepted, exact
+   * order-scoped replacement answered for it later still resolves the bracket (TEAL-479). Dropped once a
+   * later amend may move the stop, a read shows none, or its own answer arrives.
+   */
+  readonly lateConfirmable?: { readonly amendId: string; readonly stop: number };
+  /**
    * A one-way reduce-only order or close path that executes at once (`reserve: 'close'`): it opens nothing,
    * so the walk never prices it, but until its evidence releases it a later plain order on its side gets no
    * closing credit for what it may close. Unsized (`nativeSize` 0 or unreadable, a close with no quantity), it
@@ -445,6 +451,7 @@ export type NewReservation = Omit<
   | 'priorFill'
   | 'settledUnaccepted'
   | 'olderRest'
+  | 'lateConfirmable'
 > & { readonly venueOrderIds?: readonly string[] };
 
 /**
@@ -494,7 +501,10 @@ export const acknowledgeSend = (
   ack: ReservationAck,
 ): EnforcedRiskReservations => {
   const holder = amendHolder(state, id) ?? state.sends.find((r) => r.sendId === id);
-  if (!holder) return state;
+  if (!holder) {
+    const late = state.sends.find((r) => r.lateConfirmable?.amendId === id);
+    return late ? replaceSend(state, late, confirmLate(late, ack)) : state;
+  }
   const answered = {
     ...holder,
     venueOrderIds: union(holder.venueOrderIds, ack.venueOrderIds ?? []),
@@ -542,27 +552,77 @@ export const acknowledgeSend = (
     holder.bracketStop,
     ...pending.slice(0, at + 1).map((a) => a.bracketStop),
   ]);
+  // the newest stop amend settled here: answered later, its own accepted confirmation still counts
+  const lastStopAmend = pending
+    .slice(0, at + 1)
+    .reduce<number>((last, a, i) => (a.bracketStop === undefined ? last : i), -1);
+  const stopAmend = pending[lastStopAmend];
+  const lateConfirmable =
+    confirmedStop !== undefined
+      ? undefined
+      : lastStopAmend < 0
+        ? holder.lateConfirmable
+        : lastStopAmend < at && resolvesUnknown && validPrice(stopAmend.bracketStop ?? undefined)
+          ? { amendId: stopAmend.amendId, stop: stopAmend.bracketStop as number }
+          : undefined;
   const bracketStop =
     confirmedStop !== undefined
-      ? knownBrackets.reduce(
-          (far, stop) => (holder.side === OrderSide.Buy ? Math.min(far, stop) : Math.max(far, stop)),
-          confirmedStop,
-        )
+      ? farthestOf(holder.side, knownBrackets, confirmedStop)
       : pending
           .slice(0, at + 1)
           .reduce<number | null | undefined>(
             (wide, a) => widerBracket(holder.side, wide, a.bracketStop),
             holder.bracketStop,
           );
-  const { bracketUnread: _unread, ...readable } = applied;
+  const { bracketUnread: _unread, lateConfirmable: _late, ...readable } = applied;
+  const { lateConfirmable: _held, ...unconfirmed } = applied;
   const bracketed = {
-    ...(confirmedStop === undefined ? applied : readable),
+    ...(confirmedStop === undefined ? unconfirmed : readable),
+    ...(lateConfirmable === undefined ? {} : { lateConfirmable }),
     ...(bracketStop === undefined ? {} : { bracketStop }),
     ...(confirmedStop === undefined ? {} : { confirmedBracket: { stop: confirmedStop, readAfter: ack.readAfter } }),
     ...(knownBrackets.length > 0 ? { knownBrackets } : {}),
     ...(confirmedStop === undefined && bracketUnreadOf(holder, bracketStop) ? { bracketUnread: true as const } : {}),
   };
   return replaceSend(state, holder, withTerms({ ...bracketed, priorFill }, settled, pending.slice(at + 1)));
+};
+
+const farthestOf = (side: OrderSide, brackets: readonly number[], from: number) =>
+  brackets.reduce((far, stop) => (side === OrderSide.Buy ? Math.min(far, stop) : Math.max(far, stop)), from);
+
+/**
+ * The answer of a stop amend a newer amend's answer already settled. Only an accepted, exact, order-scoped
+ * replacement resolves its unknown bracket, keeping every older known one; any answer is its last.
+ */
+const confirmLate = (holder: EnforcedRiskReservation, ack: ReservationAck): EnforcedRiskReservation => {
+  const { lateConfirmable, ...rest } = holder;
+  const answered = {
+    ...rest,
+    venueOrderIds: union(holder.venueOrderIds, ack.venueOrderIds ?? []),
+    readAfter: Math.max(holder.readAfter ?? -Infinity, ack.readAfter),
+  };
+  const confirmed = ack.confirmedBracket;
+  const unresolved =
+    !validPrice(holder.bracketStop ?? undefined) || holder.bracketUnread || holder.confirmedBracket !== undefined;
+  if (
+    !lateConfirmable ||
+    !unresolved ||
+    ack.accepted !== true ||
+    confirmed?.scope !== 'order' ||
+    confirmed.replacesPrevious !== true ||
+    !validPrice(confirmed.stop) ||
+    confirmed.stop !== lateConfirmable.stop
+  ) {
+    return answered;
+  }
+  const knownBrackets = knownBracketsOf([...(holder.knownBrackets ?? []), holder.bracketStop, confirmed.stop]);
+  const { bracketUnread: _unread, ...readable } = answered;
+  return {
+    ...readable,
+    bracketStop: farthestOf(holder.side, knownBrackets, confirmed.stop),
+    confirmedBracket: { stop: confirmed.stop, readAfter: ack.readAfter },
+    knownBrackets,
+  };
 };
 
 /**
@@ -575,6 +635,12 @@ export const releaseNotSent = (state: EnforcedRiskReservations, id: string): Enf
   if (holder) {
     const pending = (holder.pendingAmends ?? []).filter((a) => a.amendId !== id);
     return replaceSend(state, holder, withTerms(holder, settledTerms(holder), pending));
+  }
+  const late = state.sends.find((o) => o.lateConfirmable?.amendId === id);
+  if (late) {
+    // refused, the late answer can no longer confirm it
+    const { lateConfirmable: _late, ...refused } = late;
+    return replaceSend(state, late, refused);
   }
   const r = state.sends.find((o) => o.sendId === id);
   if (!r || r.absorbedNative > 0 || ownFills(state, id).length > 0) return state;
@@ -716,8 +782,10 @@ export const reserveAmend = (state: EnforcedRiskReservations, amend: Reservation
         ...(bracketStop === undefined ? {} : { bracketStop }),
       },
     ];
+    // a later stop amend may move the stop the late answer would confirm
+    const { lateConfirmable: _late, ...unmoved } = held;
     const bound = {
-      ...held,
+      ...(bracketStop === undefined ? held : unmoved),
       venueOrderIds: union(held.venueOrderIds, [venueOrderId]),
       clientIds: union(held.clientIds, [clientOrderId]),
     };
@@ -1040,8 +1108,14 @@ export const applyVenueRead = (
       r.confirmedBracket !== undefined &&
       read.issuedAt >= r.confirmedBracket.readAfter &&
       live.some((order) => isOrderOf(r, order) && Object.hasOwn(order, 'stopLoss') && !validPrice(order.stopLoss));
-    const { bracketStop: _stop, confirmedBracket: _confirmed, ...unread } = r;
-    const readBracket = contradicted ? { ...unread, bracketUnread: true as const } : r;
+    const { bracketStop: _stop, confirmedBracket: _confirmed, lateConfirmable: _late, ...unread } = r;
+    const { lateConfirmable: _seen, ...unconfirmable } = r;
+    // any read showing the order with no stop outweighs a confirmation still to come
+    const showsNoStop =
+      ours(r) &&
+      r.lateConfirmable !== undefined &&
+      live.some((order) => isOrderOf(r, order) && Object.hasOwn(order, 'stopLoss') && !validPrice(order.stopLoss));
+    const readBracket = contradicted ? { ...unread, bracketUnread: true as const } : showsNoStop ? unconfirmable : r;
     const confirmed =
       r.filledUnconfirmed && answered(r) && (resynced.has(r.leg) || !journals.some(onLeg(r)))
         ? confirmFilled(credited, readBracket)
