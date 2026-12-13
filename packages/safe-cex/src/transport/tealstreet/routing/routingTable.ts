@@ -226,8 +226,9 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
     // socket is stream-demo, which no passthrough serves.
     bybitdemo: { public: { kind: 'direct', fallback: WS.bybitJaPublicLinear, mainnetOnly: true } },
     // The paper venue (TEAL-553) streams the same mainnet public data; its private
-    // socket is the paper service, reached directly.
-    paper: { public: { kind: 'direct', fallback: WS.bybitJaPublicLinear, mainnetOnly: true } },
+    // socket is the paper service, reached directly. It has no testnet (the venue
+    // ignores the flag), so the fallback is never mainnet-only.
+    paper: { public: { kind: 'direct', fallback: WS.bybitJaPublicLinear } },
   };
 
   // The set of exchanges is enumerated exactly once, at the type level (ExchangeName)
