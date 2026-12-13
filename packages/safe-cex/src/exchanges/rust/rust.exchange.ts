@@ -6,6 +6,7 @@ import type {
   EngineCapabilities,
   EngineConstruction,
   EngineEvent,
+  HostObserverDiagnostic,
   EngineHealth,
   EngineHelperCapabilities,
   EngineHost as EngineHostType,
@@ -2185,6 +2186,7 @@ export class RustEngineExchange extends BaseExchange {
           onFrame: this.receiveFrame,
           onLog: this.receiveLog,
           onEvent: this.receiveEvent,
+          onHostDiagnostic: this.receiveHostDiagnostic,
           onSocketChange: this.syncSocketHealthToStore,
           onDead: this.receiveEngineFailure,
           onCommandProgress: this.receiveCommandProgress,
@@ -3120,6 +3122,15 @@ export class RustEngineExchange extends BaseExchange {
       this.frameRecoveryPending = false;
     }
   }
+
+  /**
+   * A host-wide observer threw (TEALSTREET-NEXT-F87). Emitted as its own event, apart from this
+   * exchange's log/error path, which may be what failed, and never as a toast: the order outcome is
+   * unaffected. A worker bridges it as the `host-diagnostic` op.
+   */
+  private receiveHostDiagnostic = (diagnostic: HostObserverDiagnostic) => {
+    this.emitter.emit('host-diagnostic', diagnostic);
+  };
 
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
