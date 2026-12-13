@@ -74,15 +74,25 @@ A longer full sweep must opt out per test, with an explicit reason and its
 specific env var; setting an unrelated env var never exempts a test:
 
 ```ts
-it('checks generated books', ({ task }) => {
-  task.meta.testBudget = {
-    runsEnv: 'BOOK_CHECK_RUNS',
-    reason: 'Exhaustive book enumeration for an explicit full sweep.',
-  };
-  const runs = Number(process.env.BOOK_CHECK_RUNS ?? 100);
-  // Generate books and keep all correctness and coverage assertions.
-});
+it(
+  'checks generated books',
+  {
+    meta: {
+      testBudget: {
+        runsEnv: 'BOOK_CHECK_RUNS',
+        reason: 'Exhaustive book enumeration for an explicit full sweep.',
+      },
+    },
+  },
+  () => {
+    const runs = Number(process.env.BOOK_CHECK_RUNS ?? 100);
+    // Generate books and keep all correctness and coverage assertions.
+  },
+);
 ```
+
+Declare `testBudget` in the test options, not by assigning `task.meta` inside
+the body: `it.each` passes no test context, so the body form throws there.
 
 Only a positive integer value of that test's env var activates the exception.
 The reporter prints `FULL SWEEP`, its reason and duration, and records the

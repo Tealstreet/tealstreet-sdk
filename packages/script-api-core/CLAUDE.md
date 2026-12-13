@@ -8,7 +8,7 @@ Property tests default to at most about 60 s per test on CI. Root `yarn test`
 fails any default-run test over 120 s through the shared reporter. Preserve
 assertions when lowering a default, document the old count and measured CI
 time beside it, and put full sweeps behind a descriptive `*_RUNS` variable.
-A full sweep needs per-test `task.meta.testBudget = { runsEnv, reason }`; only
+A full sweep needs per-test options `{ meta: { testBudget: { runsEnv, reason } } }`; only
 that variable's positive integer value activates its visible exception. See
 root `CONTRIBUTING.md` for the reporter, duration artifact and commands.
 
