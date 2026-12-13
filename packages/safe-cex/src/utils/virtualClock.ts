@@ -12,7 +12,11 @@ dayjs.extend(utc);
 const bybitTimeUrl = async (): Promise<string> =>
   (await import('../transport/registry')).withPublicCorsProxy('https://api.bybit.com/v5/market/time');
 
-export const TIME_SYNC_INTERVAL_MS = 300_000;
+// 15 minutes. Each sync costs three /api/time requests (tealstreetTimeSource
+// keeps the shortest of three round trips), and at the previous 5 minutes that
+// was ~61k edge invocations every 12 hours. Quartz drift is tens of ppm, so a
+// 15-minute gap moves the clock by tens of milliseconds against a 1 s threshold.
+export const TIME_SYNC_INTERVAL_MS = 900_000;
 const CLOCK_STEP_SYNC_INTERVAL_MS = 15_000;
 
 type TimeSyncListener = (timeMs: number) => void;
@@ -178,6 +182,9 @@ class VirtualClock {
   // When unsynced, `offsetMs` is 0. Equivalent to the prior
   // `dayjs.utc().valueOf()` minus the per-call dayjs allocation.
   getCurrentTimeMs = () => Date.now() + this.offsetMs;
+
+  /** Whether this realm has applied a time synchronization yet. */
+  hasTimeSync = () => this.receivedTimeSync;
 
   public syncClientServerTime = ({ afterClockStep = false } = {}) => {
     if (this.syncInFlight) {

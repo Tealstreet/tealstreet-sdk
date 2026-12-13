@@ -13,6 +13,7 @@ const isCredentialKey = (key: string): boolean => {
     .toLowerCase();
   return (
     /sign|hmac|proof|auth|jwt|token|key|passphrase|session|challenge|cookie|secret|password|seed|mnemonic/.test(normalized) ||
+    /^(?:sub)?accountid$/.test(normalized) ||
     /^(?:sig$|kcapi|okaccess|xbapi|xmbx|accesssign)/.test(normalized)
   );
 };
@@ -247,6 +248,11 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
           // Preserve the original ordered limits and shared candidate budget.
           if (serializedDepth >= 4) throw parserDepthOmission;
           if (candidate.length > 65_536) throw parserSizeOmission;
+          // Bracketed prose is not JSON; still scan inside it for later records.
+          const tail = candidate.slice(start + 1).trimStart();
+          if (tail && !(candidate[start] === '{'
+            ? /^(?:"|})/.test(tail)
+            : /^(?:["\[\]{}0-9-]|true\b|false\b|null\b)/.test(tail))) continue;
           if (parserStringBudget-- <= 0) throw parserBudgetOmission;
           const end = serializedFragmentEnd(candidate, start);
           if (end === undefined) continue;

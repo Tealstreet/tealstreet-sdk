@@ -1760,6 +1760,11 @@ impl Registry {
         }
     }
 
+    pub fn with_resident_limits(mut self, limits: crate::config::ResidentLimits) -> Self {
+        self.resident_budget = resident_budget::Budget::new(limits);
+        self
+    }
+
     pub fn with_router_lease(mut self, config: crate::router_lease::Config) -> Self {
         self.interruptions = Arc::new(crate::interruption::Notices::with_box(
             config.box_id.clone(),

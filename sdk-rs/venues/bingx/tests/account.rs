@@ -2003,10 +2003,15 @@ fn timestamp_refused_reads_resend_once_and_share_one_clock_read() {
     // A streamed read refused the same way joins the in-flight clock read.
     h.reply(orders.id, 200, TIMESTAMP_REFUSED);
     assert_eq!(count(&h, RESENT), 2);
+    // Both resends wait for BingX's clock, then sign on it (TEALSTREET-NEXT-F7T).
+    assert_eq!(sends(&h, MODE) + sends(&h, ORDERS), 0);
+    answer_server_time(&mut h);
     let mode = h.take(MODE);
     let orders = h.take(ORDERS);
-    assert_eq!((stamp(&mode), stamp(&orders)), (h.now, h.now));
-    answer_server_time(&mut h);
+    assert_eq!(
+        (stamp(&mode), stamp(&orders)),
+        (h.now + 3_005.0, h.now + 3_005.0)
+    );
 
     // A second refusal surfaces as today: no third send, no further clock read.
     h.reply(mode.id, 200, TIMESTAMP_REFUSED);
@@ -2061,11 +2066,12 @@ fn a_timestamp_mismatch_refused_read_resends_once_and_resyncs_the_clock() {
     let mut h = Harness::new();
     let mode = h.take(MODE);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
-    let mode = h.take(MODE);
-    assert_eq!(stamp(&mode), h.now, "re-signed on a fresh stamp");
     assert_eq!(count(&h, RESENT), 1);
+    assert_eq!(sends(&h, MODE), 0, "the resend waits for BingX's clock");
     answer_server_time(&mut h);
     assert_eq!(count(&h, RESYNCED), 1);
+    let mode = h.take(MODE);
+    assert_eq!(stamp(&mode), h.now + 3_005.0, "re-signed on BingX's clock");
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
     assert_eq!(sends(&h, MODE), 0, "no third send");
     assert!(h.logs.iter().any(|l| l.contains("private request failed")));
@@ -2094,6 +2100,63 @@ fn a_timestamp_mismatch_refused_order_resends_once_and_recalibrates_later_stamps
     // Later requests stamp on BingX's clock, so recurring refusals stop.
     let next = place_one(&mut h, 805);
     assert_eq!(stamp(&next), h.now + 3_005.0);
+}
+
+#[test]
+fn a_final_timestamp_refusal_names_the_clock_its_resend_was_signed_on() {
+    let failed = |h: &Harness| {
+        h.events
+            .iter()
+            .filter(|e| e.message.contains("private request failed"))
+            .map(|e| (e.level, e.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut h = Harness::new();
+    let mode = h.take(MODE);
+    let orders = h.take(ORDERS);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    // The resend waits for BingX's clock, so it signs on the measured offset.
+    answer_server_time(&mut h);
+    let mode = h.take(MODE);
+    h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert_eq!(reported.len(), 1, "{:?}", h.logs);
+    assert!(
+        reported[0]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
+        "{}",
+        reported[0].1
+    );
+
+    // A failed clock read releases the held resend on the offset it had.
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    assert_eq!(sends(&h, ORDERS), 0);
+    let read = h.take(SERVER_TIME);
+    h.reply(read.id, 503, "unavailable");
+    let orders = h.take(ORDERS);
+    h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    let reported = failed(&h);
+    assert!(
+        reported[1]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
+        "{}",
+        reported[1].1
+    );
+
+    // Other refusals keep their message unchanged.
+    let balance = h.take(BALANCE);
+    h.reply(
+        balance.id,
+        200,
+        r#"{"code":100004,"msg":"denied","data":[]}"#,
+    );
+    assert_eq!(
+        failed(&h).last().unwrap().1,
+        "BingX private request failed: denied (100004) (balance read)"
+    );
+    answer_server_time(&mut h);
 }
 
 #[test]

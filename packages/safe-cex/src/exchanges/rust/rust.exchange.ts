@@ -92,7 +92,7 @@ import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimit
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
-import { LogSeverity, OrderSide, OrderType, PositionSide } from '../../types';
+import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
 import { algoActionLabel } from '../../utils/algoActionLabel';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
@@ -128,6 +128,7 @@ import {
 } from '../bybit/bybit.types';
 import {
   decodeWorkerOrderIds,
+  isBitrueClientOrderShape,
   isRegularClientOrderShape,
   patternClientOrderIdRule,
   withReplacementClientOrderId,
@@ -247,7 +248,7 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
     isValid: (id) => id.length >= 1 && id.length <= 40 && id === id.toLowerCase(),
   },
   bitunix: patternClientOrderIdRule('Bitunix', /^\S+$/),
-  bitrue: patternClientOrderIdRule('Bitrue', /^.{1,31}$/),
+  bitrue: patternClientOrderIdRule('Bitrue', /^.{1,31}$/, { isHonorableShape: isBitrueClientOrderShape }),
   grvt: {
     label: 'GRVT',
     requirement: 'be a canonical decimal integer between 1 and 9223372036854775807',
@@ -465,6 +466,12 @@ const notReadOnPublicData = (what: string): ExchangeError => {
   return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
 };
 
+/** One chain view's option window, its on-screen rows plus a margin of strikes (TEAL-429). */
+export const OPTION_VIEW_WINDOW = 1024;
+
+const sameSymbols = (a: readonly string[] | undefined, b: readonly string[]) =>
+  a !== undefined && a.length === b.length && a.every((symbol, index) => symbol === b[index]);
+
 /** Rust-only engine methods (not on BaseExchange) a mirror forwards whole. */
 const RUST_FORWARDED_METHODS = ['fetchStpMode', 'changeStpMode', 'fetchOrderBook', 'readPositions'] as const;
 
@@ -617,6 +624,9 @@ const SOURCE_CLOCK_STEP_MS = 25;
 const NUKE_ALGO_STOP_MS = 10_000;
 /** Past the engine's bound, a host that stopped advancing no longer holds the nuke. */
 const NUKE_ALGO_STOP_GRACE_MS = 1_000;
+// A host that failed before consuming its signer setup is rebuilt on a later call, after this backoff.
+const HOST_RETRY_BASE_MS = 1_000;
+const HOST_RETRY_MAX_MS = 30_000;
 /** Algo ops held while the engine host starts; past this they are refused. */
 const MAX_QUEUED_ALGO_OPS = 100;
 
@@ -697,6 +707,11 @@ export class RustEngineExchange extends BaseExchange {
     this.publicFeedDisabled = true;
   }
   private sharedPublicFeed?: RustPublicFeedClient;
+  /** Each chain view's option window, by view (TEAL-429). */
+  private readonly optionViews = new Map<string, readonly string[]>();
+  /** The held and working options last named to the shared public feed. */
+  private sharedHeldOptions: readonly string[] = [];
+  private stopSharedHeldOptions?: () => void;
   private signingHost = (): Pick<
     EngineHostType,
     'hostedSigning' | 'hostedJoinProof' | 'hostedWalletSigning' | 'hostedSigningClock' | 'coinbaseSigningMetadata'
@@ -816,6 +831,9 @@ export class RustEngineExchange extends BaseExchange {
     };
   }
   private hostInitialization?: Promise<void>;
+  /** Set while createHost awaits the engine module and the clock, before any signer setup is consumed. */
+  private hostLoading = false;
+  private hostRetry?: { attempts: number; notBefore: number; error: unknown };
   private startup?: Promise<void>;
   private stopTimeSync?: () => void;
   private startupState: 'idle' | 'pending' | 'ready' | 'failed' = 'idle';
@@ -1368,10 +1386,66 @@ export class RustEngineExchange extends BaseExchange {
       derivePublicMode(this.name, this.options, this.constructionRecord?.asterdexApiVersion).canSign
     );
   }
-  private updateTickerSymbols = () => {
-    this.sharedPublicFeed?.send({ op: 'tickerSymbols', symbols: this.getActiveTickerSymbols() });
-    this.subscriptionCommand({ op: 'setTickerSymbols', symbols: this.getActiveTickerSymbols() });
+  /**
+   * Streams the option rows one chain view shows (TEAL-429); an empty list closes the
+   * view. Views count apart, so closing one never stops another's rows. A window keeps
+   * its first {@link OPTION_VIEW_WINDOW} symbols. Held and working options stream
+   * without a view; the rest of a chain is `fetchOptionChain`, never streamed.
+   */
+  setOptionInterest = (viewId: string, symbols: readonly string[]) => {
+    const window = [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].slice(
+      0,
+      OPTION_VIEW_WINDOW,
+    );
+    if (window.length ? sameSymbols(this.optionViews.get(viewId), window) : !this.optionViews.has(viewId)) return;
+    if (window.length) this.optionViews.set(viewId, window);
+    else this.optionViews.delete(viewId);
+    this.updateTickerSymbols();
   };
+
+  /** Every open chain view's window, so a recovering worker can register them again. */
+  getOptionInterest = (): Array<[viewId: string, symbols: readonly string[]]> => [...this.optionViews];
+
+  /** The active ticker symbols plus every view's option window; empty still means every ticker. */
+  private tickerInterest(): string[] {
+    const symbols = new Set(this.getActiveTickerSymbols());
+    for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
+    return [...symbols];
+  }
+
+  /** Options with a position or a live order: an account on the shared feed names them itself. */
+  private heldOptions(): string[] {
+    const markets = this.store.marketsBySymbol;
+    const held = new Set<string>();
+    for (const position of this.store.positions)
+      if (position.contracts !== 0 && markets[position.symbol]?.option) held.add(position.symbol);
+    for (const order of this.store.orders)
+      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled && markets[order.symbol]?.option)
+        held.add(order.symbol);
+    return [...held].sort();
+  }
+
+  private updateTickerSymbols = () => {
+    const symbols = this.tickerInterest();
+    this.sharedPublicFeed?.send({
+      op: 'tickerSymbols',
+      symbols: [...new Set([...symbols, ...this.sharedHeldOptions])],
+    });
+    this.subscriptionCommand({ op: 'setTickerSymbols', symbols });
+  };
+
+  /** The shared feed's engine holds no positions, so this account names its own held options. */
+  private watchSharedHeldOptions() {
+    if (!this.sharedPublicFeed || !this.options.enableOptionMarkets || this.stopSharedHeldOptions) return;
+    const sync = () => {
+      const held = this.heldOptions();
+      if (sameSymbols(this.sharedHeldOptions, held)) return;
+      this.sharedHeldOptions = held;
+      this.updateTickerSymbols();
+    };
+    this.stopSharedHeldOptions = this.store.subscribe(sync);
+    sync();
+  }
 
   override recordAuthFailure(): void {
     this.receiveAccountAuth({ credential: 'primary', scope: 'account', outcome: 'rejected' });
@@ -1886,10 +1960,31 @@ export class RustEngineExchange extends BaseExchange {
   private ensureSigningHost = (): Promise<void> => {
     if (this.isDelegatedMirror) return Promise.reject(this.pageWriterUnavailable('signing'));
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    return (this.hostInitialization ??= this.createHost().catch((error: unknown) => {
-      this.signerSetup?.dispose();
-      throw error;
-    }));
+    if (this.hostInitialization) return this.hostInitialization;
+    const retry = this.hostRetry;
+    if (retry && performance.now() < retry.notBefore) return Promise.reject(retry.error);
+    const initialization: Promise<void> = this.createHost().then(
+      () => {
+        this.hostRetry = undefined;
+      },
+      (error: unknown) => {
+        // A failed clock or module wait consumed nothing: the next call builds the host again,
+        // rather than this account never signing until it re-registers.
+        if (this.hostLoading && !this.isDisposed && this.hostInitialization === initialization) {
+          this.hostLoading = false;
+          this.hostInitialization = undefined;
+          const attempts = (retry?.attempts ?? 0) + 1;
+          const delay = Math.min(HOST_RETRY_BASE_MS * 2 ** (attempts - 1), HOST_RETRY_MAX_MS);
+          this.hostRetry = { attempts, notBefore: performance.now() + delay, error };
+        } else {
+          this.hostLoading = false;
+          this.signerSetup?.dispose();
+        }
+        throw error;
+      },
+    );
+    this.hostInitialization = initialization;
+    return initialization;
   };
 
   private createHost = async () => {
@@ -1934,6 +2029,7 @@ export class RustEngineExchange extends BaseExchange {
       });
     }
     const transportFactory = engineTransport;
+    this.hostLoading = true;
     const wasm = await new Promise<WasmEngineModule>((resolve, reject) => {
       const disposed = () => {
         if (!this.isDisposed) return;
@@ -1955,6 +2051,7 @@ export class RustEngineExchange extends BaseExchange {
         reject(error);
       }
     });
+    this.hostLoading = false;
     if (this.isDisposed) throw new Error('Exchange disposed during startup');
     if (this.isDelegatedMirror) throw this.pageWriterUnavailable('startup');
     const { WasmEngine } = wasm;
@@ -2166,7 +2263,15 @@ export class RustEngineExchange extends BaseExchange {
       this.adoptEngineCapabilities(capabilities);
       if (!transportFactory) {
         host.syncHostTime(virtualClock.getCurrentTimeMs());
-        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => host.syncHostTime(utc));
+        // A refused sync keeps the engine on its previous clock; it must not escape the
+        // shared clock listener loop as an unhandled rejection (TEALSTREET-NEXT-DYX).
+        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => {
+          try {
+            host.syncHostTime(utc);
+          } catch (error) {
+            this.log(`Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`, LogSeverity.Warning);
+          }
+        });
       }
     } catch (error) {
       host.dispose();
@@ -2716,6 +2821,7 @@ export class RustEngineExchange extends BaseExchange {
         throw error;
       }
       if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
+      this.watchSharedHeldOptions();
       if (!this.sharedPublicFeed.isReady)
         this.log('In-process public data has not loaded; continuing private startup', LogSeverity.Warning);
     }
@@ -4819,6 +4925,8 @@ export class RustEngineExchange extends BaseExchange {
     this.signerSetup?.dispose();
     this.stopWorkerCapabilitySync?.();
     this.stopWorkerCapabilitySync = undefined;
+    this.stopSharedHeldOptions?.();
+    this.stopSharedHeldOptions = undefined;
     this.sharedPublicFeed?.dispose();
     this.sharedPublicFeed = undefined;
     this.stopInProcessFeed?.();

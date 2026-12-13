@@ -8,6 +8,7 @@ export type {
   AccountInfo,
   AccountOpts,
   Balance,
+  BatchOrderResult,
   Candle,
   CandleOpts,
   CancelFilter,
@@ -32,6 +33,7 @@ export type {
   Market,
   OpeningOrderSizing,
   Order,
+  OrderPartResult,
   OrderBook,
   OrderQueryOpts,
   OrderbookOpts,
@@ -142,9 +144,11 @@ export { ownerChangedDuringRun, ScriptOwnerChangedError } from './adapter/Script
 export { bySymbol } from './adapter/HostBindings';
 export type {
   HostAccount,
+  HostAcknowledgedOpening,
   HostBindings,
   HostExchange,
   HostOpeningAdmission,
+  HostOpeningOrderPolicy,
   HostWriteEvent,
 } from './adapter/HostBindings';
 export { ScriptValidationError } from './order/ScriptValidationError';

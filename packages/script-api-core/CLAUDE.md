@@ -4,6 +4,16 @@ Spec source of truth: [`docs/custom-scripts/SPEC.md`](../../docs/custom-scripts/
 
 ## Review notes
 
+Property tests default to at most about 60 s per test on CI. Root `yarn test`
+fails any default-run test over 120 s through the shared reporter. Preserve
+assertions when lowering a default, document the old count and measured CI
+time beside it, and put full sweeps behind a descriptive `*_RUNS` variable.
+A full sweep needs per-test options `{ meta: { testBudget: { runsEnv, reason } } }`; only
+that variable's positive integer value activates its visible exception. See
+root `CONTRIBUTING.md` for the reporter, duration artifact and commands.
+Default-run tests do not assert wall-clock time; the enforced-risk drag-frame
+bounds run only with `DRAG_FRAME_TIMING=1`.
+
 - **`api.exchange.runCommand` depth is a recursion guard, not a parallelism
   limiter.** The spec describes capping recursive `runCommand` dispatch
   (for example script -> runCommand -> script -> runCommand). Current
@@ -109,6 +119,16 @@ before editing:
   stops beyond, and an entry that opens a position no stop beyond it covers
   makes the loss unbounded (`beyondLastStop`). Sized and laddered stops beyond
   it count. This is gate-only; the chart's walk still ends at the stop.
+- **A flat before a bracket fills remains a start for later phases.** The
+  whole-position bound must retain it even when the phase never reached the
+  bracketed entry. A later partial fill can install a Full bracket, a tied sized
+  stop can flatten it and remove that bracket, and another entry can then fill
+  without protection. Complete-fill walks alone do not bound that path.
+- **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
+  admission, but keep its budget at Infinity. `warning` on the budget and the
+  stop-edit decision names the stranded entries and tells the host to cancel
+  them or add readable protection. Risk-adding sends still refuse; their text
+  and metadata carry the same warning.
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too
@@ -117,9 +137,29 @@ before editing:
   the host reports requested size, sent size and why (a toast, an Agent
   outcome, and `sizing` on `placeOrder` / `placeOrders` results,
   `OpeningOrderSizing`, Core API 2.1.0). Programs reach the gate through
-  `HostBindings.admitOpeningOrders`, which `createCoreAdapter` calls after
-  the reduce-only clamp, with no await before the send, and settles with the
-  send's outcome. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
+  `HostBindings.admitOpeningOrders` for synchronous native batches. An optional
+  `HostBindings.openingOrderPolicy(account)` selects acknowledged dispatch, returning
+  undefined when OFF. Every close starts immediately, including the reduce-only part
+  of a market flip; only the opening parts reach the policy's `admit` callback.
+  Each returned `HostAcknowledgedOpening` owns its reservation and `beforeSend`
+  acknowledgement. Failure or the bounded timeout withholds only that opening and
+  settles it once as `notSent`. Timeout aborts the callback signal; late resolution
+  never sends. Accepted, rejected, unknown and withheld parts retain separate receipts
+  in `PlaceOrdersResult.results` (Core API 2.2.0), indexed by the original batch.
+  A single flip exposes both receipts in `PlaceOrderResult.parts`; a failed single
+  opening still rejects with its original refusal. Native uncertainty stays unknown.
+  The host must price the callback's parts as openings, even while its position
+  snapshot still shows the close already dispatched. Resting entries earn no closing
+  credit; one-way market splitting requires the policy's proven `reduceOnlyMarket`.
+  Distinct child placement intents retain the caller's timestamp across the wait,
+  and account replacement withholds openings without losing earlier close receipts.
+  The existing admission's optional `beforeSend` also selects partial dispatch:
+  its shared hook runs once for openings, never before closes. Its shared reservation
+  stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
+  per-opening policy supplies independent settlement. Without either acknowledgement
+  contract, native payloads, dispatch timing and receipts remain unchanged.
+  Cancels never consult the policy. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
   survives only for re-checks that must not cap twice. Chase/TWAP still do
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;
@@ -295,8 +335,8 @@ before editing:
   0.02 @ 60,000, whole stops at 59,100 and 58,300, a sized stop for 0.02 at
   59,200, a buy for 0.02 at 59,300 stopped at 58,400 and a stopless buy for
   0.01 at 59,050; 59,100 → 59,800 left the venue unbounded and passed). Such
-  edits now refuse, failing closed; the over-refusals this adds (about 1 run
-  in 170 of the stop-edit property) are accepted and tracked in TEAL-491. One found
+  edits refuse in the strict walk, failing closed; where the venue's worlds
+  can be listed, TEAL-491 admits those no world is worse for (below). One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
   that stranded such an entry for real). Otherwise `'snap'` moves the stop to
@@ -453,14 +493,24 @@ entries } }` names every entry the trader can cancel (working rows and
   whole-position bracket replaces is venue-specific and unmeasured, so every
   lot is priced at the farthest stop of any size (Q6's sized ladder now
   refuses an add with its own nearer stop when the held position at the last
-  sized stop is over the max loss). An entry with no bracket of its own
+  sized stop is over the max loss, unless the venue's listed worlds fit it,
+  TEAL-491 below). An entry with no bracket of its own
   (riding, unknown, or one an amend may have removed) that fills only after
   another entry's nearest possible bracket may have flattened the trade has
   nothing to close it: `beyondLastStop`, also when the candidate's bracket is
   the one that may flatten it. Once any bracket is in play it may have
   replaced the full stops, so a sized venue stop that flattens the trade
   alone, from the start or again from any flat, is such a point too,
-  wherever the bracketed entries rest. From the start it closes only what is
+  even when every visible stop is sized: an entry can install the Full stop
+  itself (TEAL-491, edit run 1,292). In that case the flattening witness
+  includes the fill that installs Full and its added size; a flat before
+  that fill cannot cancel a bracket that does not exist yet. This holds
+  wherever the bracketed entries rest. From each flat, a bracketed resting entry is walked both
+  wholly and at its minimum fill (one lot when known), even at one set of terms:
+  cancelling the rest can let a sized stop flatten it before a later stopless
+  entry (TEAL-491 B2, edit run 1,250: the strict budget read 69.49 while that
+  later entry was unbounded). This bounds the budget and the exact walk's
+  fallback alike. From the start it closes only what is
   surely held there, the position and the fills heard: an at-once entry, a
   reserved rider or the candidate's at-once legs may fill in part or not at
   all (round 6, review B: short 0.015 beside a sized stop for 0.025 and
@@ -549,8 +599,10 @@ entries } }` names every entry the trader can cancel (working rows and
   sends it attached, reserves it with that `bracketStop` and folds it into
   `farthestBrackets`. The gate prices the candidate as that reservation
   reads on the next book (riding the per-order walk, carrying the bracket
-  on the whole position), so it costs nothing where a single full stop
-  bounds the trade; beside a ladder the whole position now prices at its
+  on the whole position). If that bracket equals the resting limit, the
+  gate moves it one price tick past the limit and re-prices the order; it
+  refuses if no valid lot fits. Venue-valid orders retain admission parity.
+  Otherwise it costs nothing where a single full stop bounds the trade; beside a ladder the whole position now prices at its
   farthest stop. `decideEntryStopAmend` refuses every removal
   (`removesEntryStop`) for the same reason. Host contract: the required
   `attachedStopOnResting` says whether the host can send a gate-named
@@ -575,6 +627,109 @@ entries } }` names every entry the trader can cancel (working rows and
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
+- **The venue's listed worlds may clear what the strict walk refuses**
+  (TEAL-491). The strict walk is an upper bound: the whole-position view
+  prices every lot at the farthest stop or bracket and lets sized stops
+  flatten the trade wherever a bracket may have replaced the full stops, and
+  the per-order walk walks no entry's own bracket before the trade first goes
+  flat. Where a book is simple enough, `exactVenueWorlds` lists every world
+  the venue may play instead: every set of entries the trader keeps (a send
+  in flight may never fill), each kept entry but a heard fill filling wholly
+  or only in part (a send in flight, the opening, or a resting entry the trader
+  cancels once part has filled), every order of what fills at once (the last
+  one's bracket can govern every lot; `withReservations` gives reservation
+  order, not execution order), each bracket scope (closing its own size, or
+  replacing the whole stops, earlier brackets and any set of the sized stops)
+  and what a flat drops (nothing, or position-scoped Full stops), each walked
+  in every order at each tied price, a fired stop
+  gone. Standalone stops survive a flat; the per-order bracket world models
+  surviving brackets, while whole-position worlds also model cancellation.
+  Unknown scope never supplies evidence for cancelling a normalized stop.
+  Opening property run 80 is pinned as a master/branch control under this premise. Bybit's
+  normalized `extra.stopScope` carries Full and Partial TP/SL as `position`,
+  preserving their whole or sized quantities, and a native standalone stop as
+  `standalone` (TEAL-528). The field names lifetime, not closing quantity. A known
+  position stop cancels on flat in the strict walk, exact worlds and oracle. An
+  observed flat removes it before candidate or reserved market lots can supply
+  any size. Missing scope retains the strict fallback. Full80 / sized85→95 /
+  bare90, its Partial80 variant and the standalone80 control are checked for both
+  sides without an exclusion. The generated baseline stops are standalone.
+  Such a book:
+  venue stops (one past the market fires first, at the
+  market, and only where nothing fills at once), resting limit entries on the
+  loss side and market sends in flight, each entry's bracket known or known
+  to be none and strictly beyond its fill; no reservation at other terms, no
+  unanswered amend, unheard fill, unread bracket, trigger or chase entry. At
+  most 4 entries (opening legs and heard fills included), 3 sized stops and
+  60,000 walk steps per admission check or search (`MAX_EXACT_*`, a step
+  counted once per fill configuration). A stop edit may check its requested
+  price and then search with a separate budget; past any
+  of them the strict walk decides alone. Fills in part (TEAL-491 review): each
+  world is walked in every fill configuration at once, every entry that may
+  fill in part filled wholly, then each alone at one lot. Where every branch
+  agrees across them at every fill size, each order's loss is affine in the
+  fills, so its worst is at a corner and these bound it. Where one may go
+  either way (a sized stop, or a bracket left standing once flat, flattens
+  some fills and not others), where a resting entry that may fill in part
+  rests at a stop's or bracket's own price (a part may fill before it fires
+  and the rest after), or on an inverse market valued in quote (the loss then
+  depends on which lots a stop closes), the listing is undefined and the strict
+  walk decides alone. Every bracket independently chooses its scope (the
+  opening's attached stop included): Bybit's `tpslMode` is per order, and a
+  Full position stop set elsewhere may sit beside our Partial brackets.
+  The listing includes every combination within the same work budget; a world
+  mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
+  long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
+  a buy for 0.03 at 59,000 stopped at 57,900; a market buy for 0.04 stopped
+  at 59,300 fit at a listed worst of 91.17, and with the opening Partial and
+  the buy Full the venue loses 133.13 past a max loss of 100). Decisions only, with one reading: `readEnforcedRiskBudget`'s
+  committed loss, stop state and the venue floor stay the strict walk's, but its
+  `availableSize`, probed through `decideEnforcedRisk` with an assumed market
+  fill, follows the gate, the listing included (beside the TEAL-482 sized
+  ladder with 0.01 to spare it reads 0.01 where it read 0). A stop edit the strict walk refuses (`beyondLastStop`,
+  `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
+  world (the same entries kept, order of fills at once, scope and drop), the
+  trade after it is bounded and, at every fill size, loses no more than the
+  max loss, or no more than that world before (some order before at least
+  every order after, at each configuration's corner); a stop moved closer at
+  its size (or larger and not farther) may also leave a world unbounded that
+  already was, where no kept entry may fill in part, leaving no lot more open and its stops realizing no more than the
+  larger of the max loss and what they realized before. A stop resized
+  between sized and whole pairs with both of that world's scopes before, held
+  to the less. A farther edit it cannot admit as asked snaps to, or names as
+  `maxLossPrice`, the farthest tick past the strict walk's max-loss price
+  that the listing admits (a bisection, the tick it returns walked).
+  `maxLossStopPrice` stays the strict walk's. An opening that fills at once and the strict walk refuses
+  (`beyondLastStop`, `overRisked`, `exceedsMaxLoss`, `notFullyStopped`,
+  `needsAttachedStop`) or caps fits where every world with it held from the
+  start (its attached stop its bracket), it and every send in flight filling
+  wholly or in part in either order, is bounded within the max loss;
+  otherwise it caps by bisection, each size it admits walked (the worst need
+  not grow with size, so the cap may stop short of the most that fits).
+  Soundness: the listed worlds include every world the gate's premises name
+  (and every world of the properties' oracle, `walkVenue`), so a
+  world-by-world bound holds in whichever world is real; nothing is inferred
+  between sizes or prices. Both counterexamples stay refused: review A's opening
+  (long 1 @ 100, full stops at 95 and 70, a buy at 93 stopped at 80, a sized
+  stop for 2 at 92, a stopless buy at 90) and round 3b's stop edit (above);
+  the opening and stop-edit properties generate both families. The TEAL-491
+  review's three are pinned as refusals, long and short, each admitted past the max loss before fills in part and
+  execution orders were listed (no fee or buffer, long 1 @ 100): beside a sized
+  stop for 1.5 at 98, a whole stop at 90 and a stopless buy for 1 at 95, a
+  market buy for 1 stopped at 90 (max loss 100) is safe filled wholly (25) and
+  unbounded filled 0.5; beside a whole stop at 90 and a buy for 1 in flight
+  stopped at 80, a market buy for 1 stopped at 95 (max loss 45) loses 60 if it
+  executes first; and beside a whole stop at 90, a sized stop for 1 at 92 and
+  buys for 1 in flight stopped at 80 and 95, moving the sized stop to 85 takes
+  the world where the one stopped at 80 executes last from 48 to 55. The
+  oracle's `walkVenue` independently varies each bracket's replaced sized-stop
+  subset and cancellation of position-scoped Full stops on flat. It fills
+  each entry wholly, one lot or half (the rest
+  never, or later at its price), and the opening property walks the opening
+  and the send in flight wholly or in part, its brackets in every order. Known
+  consequence: after an edit or opening admitted this way the strict budget
+  may still read the trade over the max loss, or unbounded, so a later
+  opening or farther edit the listing cannot clear refuses.
 - **Open, an entry whose stop is unknown prices at the record too** (round
   15, lead decision closing round 14's open question, fail-closed). Unknown
   means its row shows no `stopLoss`, no reservation holds a bracket for it
@@ -590,19 +745,21 @@ entries } }` names every entry the trader can cancel (working rows and
   record for the side, every opening on the side refuses `unknownBracket`, as
   when flat; reduce-only orders and closes always pass. The refusal names
   each entry (`unknownBracketEntries`: order id when known, side, price,
-  native size) and its message says how to unblock: cancel it
-  (`unknownBracketMessage`). Adding a stop never unblocks it (round 16,
-  review A N2): with no record `decideEntryStopAmend` refuses the amend, and
-  an accepted one leaves the stop unread until a row reports it. A heard
+  native size). Its message offers an entry-stop replacement only when the
+  host proves order scope and replacement, the amend is admitted, and the
+  projected book admits at least part of the requested opening (TEAL-479).
+  Otherwise it offers cancellation (`unknownBracketMessage`). A heard
   fill the position does not hold yet is named with `filled: true` and
   worded as a fill to wait out, not an entry to cancel (review A N4). Known
   v1 limits (lead-accepted): with a position open, a resting entry whose stop
   the gate cannot read prices the whole position at the farthest bracket on
   record; with no record, openings on that side refuse until the trader
-  cancels it. An entry with no readable bracket of its own that fills after
+  cancels it or a confirmed replacement makes its bracket known. An entry
+  with no readable bracket of its own that fills after
   such an entry, so two such entries (riders reloaded on a venue whose rows
   do not report the attached stop), read as unbounded until one is
-  cancelled; the `beyondLastStop` refusal names them (below). Venues refuse a
+  cancelled or resolved by a confirmed replacement; the `beyondLastStop`
+  refusal names them (below). Venues refuse a
   stop at or through a limit entry's price, so an entry filling at the same
   price as an unread one fills first and is not beyond (review B F3: pricing
   it as beyond would lock same-price ladders).
@@ -621,11 +778,17 @@ entries } }` names every entry the trader can cancel (working rows and
   together) and scopes it to the order. Where the venue sends the bracket as
   separate orders after the fill, or where atomicity or scope is not known,
   the host passes no `attachedStop`, and a flat order with no planned stop
-  refuses `noStop`. Bybit's builder sends `stopLoss` with no `tpslMode`
-  (`sdk-rs/venues/bybit/src/trading.rs`), which Bybit documents as defaulting
-  to Full (position-level, replacing the position's stop), so Bybit and
-  Phemex are out of the atomic list until they are measured (TEAL-478 owns the
-  `tpslMode: Partial` builder work).
+  refuses `noStop`. TEAL-478 measured each venue on mainnet: the per-venue
+  matrix (atomic and order-scoped) is
+  `docs/plans/callers/teal-478-attached-stop-scope.md`. Only Hyperliquid was
+  measured through a partial fill and a position flatten; the resting remainder
+  did not fill during observation. These behaviours were not measured on the
+  other venues. Bybit now sends
+  `tpslMode: Partial`, so its attached stop is the order's own (without it
+  one Full stop covered the position); Phemex and HyroTrader stay
+  position-scoped. The host lists the admitted venues and resting kinds in
+  `attachedStopOnResting` (NX `ATTACHED_STOP_ON_RESTING`), resting limits only:
+  no venue is measured with a stop on a stop entry.
 - **Brackets: the row, its reservation and the record.** A row's bracket is
   the farther of its own `stopLoss` and its reservation's (`withReservations`
   hands a deduplicated row its send's through `bracketStopOf`). An entry with
@@ -678,6 +841,32 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
+- **An accepted replacement can resolve an unread entry stop (TEAL-479).**
+  The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and
+  `replacesPrevious: true` only when no older attached stop, including one
+  belonging to earlier fills, can remain live. `decideEntryStopAmend` receives
+  the exact venue `orderId`. Its existing allows remain unchanged; otherwise,
+  an add to an unread entry may pass only if the projected known book is
+  independently bounded within the max loss. It cannot pass farther than a
+  readable pre-edit `farthestBrackets` record, even when the host folded the
+  proposal into its later book first. A newly created record cannot bound
+  unrelated unread entries; an existing record's later widening still counts.
+  Owned unabsorbed fills receive the
+  replacement only through their matched venue order identity; unrelated
+  fills stay unread. Position-wide, mixed or unknown scope,
+  or an older stop that may survive, retains the strict decision.
+  After the venue accepts, `acknowledgeSend` also needs `accepted: true` and
+  `confirmedBracket: { stop, scope: 'order', replacesPrevious: true }`, with
+  `stop` exactly matching the pending amend. This resolves unknown and null
+  brackets, retaining every older known bracket, price/size layer, prior fill
+  and `olderRest` rule. Timeout, unanswered and refused amends never supply
+  this evidence. A read issued after acceptance that explicitly reports no
+  stop (`stopLoss` present but invalid/undefined) revokes the confirmation,
+  independently of position-read success and later unrelated acknowledgement
+  cutoffs. An omitted unread field does not. Hosts must preserve that
+  distinction: a complete stop-aware order listing with no stop must report
+  absence explicitly.
+  The host still folds every sent bracket into its durable record.
 - **Host contract (TEAL-458): a stop with no readable trigger refuses every
   opening.** A reduce-only trailing stop or take profit the walk reads as a
   stop with `price` 0 or unreadable gives `noPrice` on every opening, and a
@@ -927,7 +1116,11 @@ entries } }` names every entry the trader can cancel (working rows and
     they hold (ties too many to price count as a full group), or where the
     whole placements alone number more than 48, it adds one world holding
     each such entry in full at every place, priced so no lot it holds books a
-    gain: a lot held from the start pays no better than the market, one filled
+    gain. With a live position-scoped stop, extra size can prevent a flat and
+    retain stops a smaller world cancels, so this fallback instead reads
+    unbounded and supplies no stopped-part or prior-loss bound (TEAL-528).
+    Exhaustive worlds keep cancellation on flat. Otherwise, a lot held from
+    the start pays no better than the market, one filled
     on the walk no better than its place, and every stop exits no better than
     the market at its trigger, nor than the reference. Every world's size is no more
     than the bound world's at each step, so it bounds every split (fail closed).
@@ -993,7 +1186,7 @@ account, symbol, { at, hedged })` reserves each working opening row no
   journal per trade leg carries `baseline` (null while blind), `baselineAt`
   and the unabsorbed fills (`sendId?`, `clearedSide?`, `signedNative`,
   `price`, `heardAt`). `enforcedRisk.test.ts` checks, over
-  20,000 seeded runs (300 s timeout: CI is far slower than a laptop), that the
+  a bounded seeded sample (`RISK_LEDGER_RUNS=40000` for the full sweep), that the
   gate's book covers what the venue may still put on the trade on each side:
   in size after every step, and in committed loss at a random quarter of them
   (not for its 1e-10-lot runs: the walk reads sizes under 1e-9 as flat), and
@@ -1042,7 +1235,11 @@ account, symbol, { at, hedged })` reserves each working opening row no
   max loss under any terms the order may still hold.
 - **Premises the host must keep** (accepted v1 limits). These are not
   sufficient alone; they hold only together with the journal and blinding
-  rules above. A fill of an order no reservation holds reaches `recordFill`
+  rules above. Loaded position lists supply explicit zero for each absent
+  or flat leg (`net`, or `long` and `short`) to `absorbFills`,
+  `applyVenueRead.positions` and `recordFill`'s `positionBefore`. Omission
+  or null means unknown, including before load, and never releases fills.
+  A fill of an order no reservation holds reaches `recordFill`
   before the position frame or venue read that holds it, and so does every
   execution of an order from before a gate reserved it (a resting
   reservation's confirmation sets what it keeps from the fills heard by then:
@@ -1084,9 +1281,12 @@ account, symbol, { at, hedged })` reserves each working opening row no
   loss to about 1e-6 of the risk currency (round 13, review B N5): splitting
   one entry into two moved a committed loss by 1e-6, and a forward model
   differs from an exact walk by at most about 1e-5, so a knife-edge admission
-  can exceed the max loss by that much (`EPSILON` is 1e-9). It is not a hole. Two client-side limits remain (lead-accepted,
+  can exceed the max loss by that much. Loss comparisons tolerate 5e-7 of
+  rounding noise in the risk currency; quantities keep `EPSILON` at 1e-9.
+  Two client-side limits remain (lead-accepted,
   round 11): an add that rides a stop which has already fired unheard (the
-  add opens a position whose stop is gone), and closers sent from other tabs
+  add opens a position whose stop is gone; this also covers a take profit
+  that closed the position unheard), and closers sent from other tabs
   or devices (this gate never sees their credit).
 
 **Auto stop loss (TEAL-517) is the max-loss stop price, not new math.**
@@ -1127,8 +1327,9 @@ outward. Rules worth knowing:
   with the reason it cannot move a stop without a gap.
   `autoStopPlacesBeforeCancel` names the sized-stop venues whose amend is a
   cancel then a new order (Bitrue): the host places the new stop first and
-  cancels the old one after, both reduce-only, falling back to the amend's gap
-  only where the venue refuses the second stop.
+  cancels the old one after, both reduce-only. Where the venue refuses the
+  second stop the host keeps the old one and warns; it never falls back to the
+  amend's cancel-then-place gap.
 - **An opening order no stop fits is sized down, not refused**
   (`autoStopOpening`, the 2026-12-11 "every entry point caps" rule). Where
   `autoStopPrice` answers `noFit` for the whole order, a whole-lot bisection
@@ -1501,3 +1702,16 @@ executed placements. Custom hotkey scripts omit the hook.
 Id selection does not add venue-side targeting: the send remains a reduce-only
 market order with symbol, side and native amount. Hosts must skip a group with
 a locked sibling when this callback cannot target a venue position by id.
+
+## Enforced-risk message metadata
+
+`enforcedRiskMessages.ts` defines the additive `messageInfo` contract alongside
+opening refusals, stop-edit refusals and close-by-stop warnings. Hosts translate
+its stable `kind` and `params`, falling back to the complete existing `message`
+when metadata is absent or a kind is unknown. Nested reasons/advice retain their
+own kinds; entry lists retain raw sides, sizes, prices and fill status. Optional
+market-alternative sizes are the existing precision-normalized display strings.
+Never select a translation by parsing English or by the broad decision reason
+alone: `stopNotFound`, for example, describes several distinct stop-limit messages.
+`autoStopUnavailableMessageInfo` provides the same contract for known venue
+availability reasons; custom support records retain their existing English.

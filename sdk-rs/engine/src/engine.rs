@@ -3341,6 +3341,17 @@ impl<P> Cx<'_, P> {
         self.core().notice(level, log_code::REQUEST_FAILED, message);
     }
 
+    /// [`Self::retried_failure`] with a diagnostic `detail` appended after the
+    /// level is chosen from `message` alone, so varying detail never escalates.
+    pub fn retried_failure_detail(&mut self, site: &'static str, message: &str, detail: &str) {
+        let level = self.retried_failure_level(site, message);
+        self.core().notice(
+            level,
+            log_code::REQUEST_FAILED,
+            format!("{message} ({detail})"),
+        );
+    }
+
     /// [`Self::retried_failure`] for a classified read failure, carrying the
     /// error's fields ([`Self::notice_error`]). A private read the venue refused
     /// for the key itself (an auth kind, such as a Bybit 10010 IP mismatch) is

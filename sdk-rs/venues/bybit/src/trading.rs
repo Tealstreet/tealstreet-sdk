@@ -919,7 +919,8 @@ impl BybitLinear {
 
     /// Split entries with each product's legacy allocation and protection rules.
     /// Derivatives validate the complete lot plan before dispatch; Spot preserves
-    /// its venue-first validation and protects the first main lot and remainder.
+    /// its venue-first validation. Bybit derivatives protect every lot (Partial legs);
+    /// Spot and HyroTrader protect the first main lot and remainder.
     pub(crate) fn format_lots(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1082,8 +1083,12 @@ impl BybitLinear {
                 );
             }
         }
+        // TEAL-478: without tpslMode Bybit applies an attached stop Full, to the whole position,
+        // replacing the stop an earlier entry set. Partial scopes it to this lot's own qty, so
+        // every lot carries its own legs. Hyro ignores tpslMode (live 2026-12-09) and keeps Full.
+        let partial_legs = !self.variant.is_spot() && !self.variant.is_hyro();
         let lot = |qty: f64, first: bool, category: bool| {
-            let brackets = first;
+            let brackets = first || partial_legs;
             let mut body = Body::new();
             if category {
                 body = body.str("category", self.category_for(&opts.symbol).as_str());
@@ -1143,6 +1148,13 @@ impl BybitLinear {
             } else {
                 body.bool("closeOnTrigger", stop)
                     .int("positionIdx", position_idx)
+            };
+            let body = if partial_legs && (sl.is_some() || tp.is_some()) {
+                body.str("tpslMode", "Partial")
+                    .opt_str("slOrderType", sl.map(|_| "Market"))
+                    .opt_str("tpOrderType", tp.map(|_| "Market"))
+            } else {
+                body
             };
             body.opt_str("orderLinkId", opts.client_order_id.as_deref())
         };

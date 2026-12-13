@@ -783,6 +783,13 @@ impl Lighter {
                 t.percentage = v;
             }
         });
+        // A carried value that held still was observed too, so a quiet mark stays fresh.
+        let carried = |field: Option<f64>, bit: u16| if field.is_some() { 1 << bit } else { 0 };
+        let mark = stats.mark_price.or(stats.index_price.filter(|_| !is_stats));
+        cx.store.observe_ticker_fields(
+            &symbol,
+            carried(stats.last_trade_price, 2) | carried(mark, 3) | carried(stats.index_price, 4),
+        );
         if !is_stats {
             let reference = stats
                 .mark_price
@@ -1151,12 +1158,14 @@ impl Venue for Lighter {
         (state != venue_state::VenueState::default()).then(|| state.encode())
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, bytes: &[u8]) {
+        // An unreadable state still replaces the rows before it, so nothing it superseded
+        // can keep granting protective provenance (F7X).
+        self.protection.originals.clear();
+        self.protection.frame_originals.clear();
         let Some(state) = venue_state::VenueState::decode(bytes) else {
             cx.venue_state_unreadable("Unreadable Lighter venue state from the data source");
             return;
         };
-        self.protection.originals.clear();
-        self.protection.frame_originals.clear();
         if let Some(account) = state.account_index
             && !self.apply_account_index(cx, account)
         {

@@ -626,8 +626,8 @@ impl History {
                 read.from = read.to.map(|to| to - WEEK);
             }
         }
-        // Store the same floored bounds `Params::time` encodes, so paging and the
-        // returned-window check judge the window BingX actually served.
+        // Store the same floored bounds `Params::time` encodes, so paging walks
+        // the window BingX actually served.
         read.from = read.from.map(safe_cex_engine::time::wire_stamp_ms);
         read.to = read.to.map(safe_cex_engine::time::wire_stamp_ms);
         if let (Some(from), Some(to)) = (read.from, read.to) {
@@ -1173,17 +1173,8 @@ impl History {
             .map_err(Error::read_venue_error)?;
         let result = if let Some(fills) = &mut read.native.fills {
             let full = request.rows.len() >= read.native.limit as usize;
-            if request
-                .rows
-                .iter()
-                .any(|row| row.timestamp() < fills.from || row.timestamp() > fills.to)
-            {
-                return Err(VenueError::new(
-                    "fill history returned executions outside its requested window",
-                )
-                .kind(ErrorKind::Internal)
-                .cause_code(ErrorCause::HistoryWindowMismatch));
-            }
+            // A fill reported outside the window is still this account's: BingX picked
+            // it by its own execution time, and no other window returns it (F71).
             let before = fills.seen.len();
             for row in request.rows.drain(..) {
                 if fills.seen.insert(row.identity()) {

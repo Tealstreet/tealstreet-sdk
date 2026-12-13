@@ -146,6 +146,8 @@ pub struct Account {
     source_orders_owed: bool,
     /// A streamed open order lacked attachment proof while a read older than it was in flight.
     attachment_proof_owed: bool,
+    /// This account's signing clock against BingX (`crate::clock`).
+    pub(crate) clock: crate::clock::State,
     positions_in_flight: Option<u64>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
@@ -1670,6 +1672,8 @@ impl Account {
         typed: Option<&VenueError>,
         credentials: &Credentials,
     ) {
+        // Only this failure may carry the resend clock note; never a later one.
+        let clock_detail = self.clock.detail.take();
         if matches!(&request,Request::ListenKey{epoch}|Request::Keepalive{epoch} if *epoch!=self.epoch)
         {
             return;
@@ -1702,10 +1706,13 @@ impl Account {
         if let Some(error) = typed.filter(|error| error.kind == Some(ErrorKind::RateLimited)) {
             cx.retried_failure_error("bingx.account:private", error);
         } else {
-            cx.retried_failure(
-                "bingx.account:private",
-                format!("BingX private request failed: {error}"),
-            );
+            let message = format!("BingX private request failed: {error}");
+            match clock_detail {
+                Some(detail) => {
+                    cx.retried_failure_detail("bingx.account:private", &message, &detail)
+                }
+                None => cx.retried_failure("bingx.account:private", message),
+            }
         }
         match request {
             Request::ListenKey { .. } => {

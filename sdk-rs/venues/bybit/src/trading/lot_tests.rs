@@ -12,6 +12,7 @@ struct CreateLot {
     stop_loss: Option<String>,
     tp_order_type: Option<String>,
     sl_order_type: Option<String>,
+    tpsl_mode: Option<String>,
 }
 
 fn check_lots(variant: Variant, single: bool) {
@@ -84,7 +85,9 @@ fn check_lots(variant: Variant, single: bool) {
                             sent.category.as_deref(),
                             single.then_some(venue.category_for(symbol).as_str()),
                         );
-                        let protected = index == 0 || index == quantities.len() - 1;
+                        // TEAL-478: Bybit derivative legs are Partial, so every lot carries its own.
+                        let partial = !variant.is_spot() && !variant.is_hyro();
+                        let protected = partial || index == 0 || index == quantities.len() - 1;
                         assert_eq!(
                             sent.take_profit,
                             take_profit.filter(|_| protected).map(number),
@@ -97,14 +100,15 @@ fn check_lots(variant: Variant, single: bool) {
                         );
                         assert_eq!(
                             sent.tp_order_type.as_deref(),
-                            (variant.is_spot() && protected && take_profit.is_some())
+                            ((variant.is_spot() || partial) && protected && take_profit.is_some())
                                 .then_some("Market")
                         );
                         assert_eq!(
                             sent.sl_order_type.as_deref(),
-                            (variant.is_spot() && protected && stop_loss.is_some())
+                            ((variant.is_spot() || partial) && protected && stop_loss.is_some())
                                 .then_some("Market")
                         );
+                        assert_eq!(sent.tpsl_mode.as_deref(), partial.then_some("Partial"));
                     }
                     assert_eq!(total, if variant.is_inverse() { 2. } else { 4. });
                 },
@@ -125,13 +129,17 @@ fn split_spot_limit_protects_first_main_and_remainder_batch_bodies() {
 }
 
 #[test]
-fn split_derivative_limits_keep_ts_first_and_remainder_protection() {
-    for variant in [
-        Variant::Linear,
-        Variant::Inverse,
-        Variant::Demo,
-        Variant::Hyrotrader,
-    ] {
+fn split_derivative_limits_protect_every_lot_with_partial_legs() {
+    for variant in [Variant::Linear, Variant::Inverse, Variant::Demo] {
+        for single in [false, true] {
+            check_lots(variant, single);
+        }
+    }
+}
+
+#[test]
+fn split_hyrotrader_limits_keep_ts_first_and_remainder_protection() {
+    for variant in [Variant::Hyrotrader] {
         for single in [false, true] {
             check_lots(variant, single);
         }

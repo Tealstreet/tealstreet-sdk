@@ -57,7 +57,7 @@ describe('diagnostic copies', () => {
   });
 
   it('counts every prefixed JSON candidate against the shared discovery budget', () => {
-    const error = '[worker] '.repeat(65) + JSON.stringify({ name: 'SyntaxError', message: 'fake parser input' });
+    const error = '[0] '.repeat(65) + JSON.stringify({ name: 'SyntaxError', message: 'fake parser input' });
     expect(redactDiagnosticData({ reason: 'fake parser input', error })).toBe('[unserializable diagnostic]');
   });
 

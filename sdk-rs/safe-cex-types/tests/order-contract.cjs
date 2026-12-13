@@ -7,7 +7,7 @@ const { normalized } = require('./parity.cjs');
 const root = path.resolve(__dirname, '../../..');
 const generated = path.join(root, 'packages/safe-cex/src/generated');
 const names = ['Order', 'PlaceOrderOpts', 'UpdateOrderOpts', 'OrderSide', 'OrderStatus', 'OrderType',
-  'OrderTimeInForce', 'OrderStopTriggerType', 'OrderRejectReason'];
+  'OrderTimeInForce', 'OrderStopTriggerType', 'OrderRejectReason', 'OrderStopScope'];
 
 test('Order slice exports the exact Rust-generated declarations and runtime enums', () => {
   for (const name of names) {

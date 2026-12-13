@@ -1,6 +1,47 @@
 //! The environment surface; see DESIGN.md "Environment".
 use std::time::Duration;
 
+/// Startup-only resident limits, including retained and pending accounts.
+#[derive(Clone, Copy, Debug)]
+pub struct ResidentLimits {
+    pub(crate) per_user: usize,
+    pub(crate) per_box: usize,
+}
+
+impl Default for ResidentLimits {
+    fn default() -> Self {
+        Self {
+            per_user: 64,
+            per_box: 4096,
+        }
+    }
+}
+
+impl ResidentLimits {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let defaults = Self::default();
+        let limit = |name, default| {
+            var(name)
+                .filter(|value| !value.is_empty())
+                .map_or(Ok(default), |value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| format!("{name} must be a positive integer"))
+                })
+        };
+        Ok(Self {
+            per_user: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_USER", defaults.per_user)?,
+            per_box: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_BOX", defaults.per_box)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
@@ -106,7 +147,37 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_delegated_order_frames, release_label};
+    use super::{ResidentLimits, parse_delegated_order_frames, release_label};
+
+    #[test]
+    fn resident_limits_use_defaults_or_strict_positive_overrides() {
+        let defaults = ResidentLimits::from_vars(|_| None).unwrap();
+        assert_eq!((defaults.per_user, defaults.per_box), (64, 4096));
+        let empty = ResidentLimits::from_vars(|_| Some(String::new())).unwrap();
+        assert_eq!((empty.per_user, empty.per_box), (64, 4096));
+        let configured = ResidentLimits::from_vars(|name| {
+            Some(
+                if name.ends_with("PER_USER") {
+                    "3"
+                } else {
+                    "12"
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!((configured.per_user, configured.per_box), (3, 12));
+        for name in [
+            "TEALSTREET_DELEGATED_RESIDENTS_PER_USER",
+            "TEALSTREET_DELEGATED_RESIDENTS_PER_BOX",
+        ] {
+            for value in ["0", "-1", "1.5", " 2", "2 ", "18446744073709551616"] {
+                let error = ResidentLimits::from_vars(|key| (key == name).then(|| value.into()))
+                    .unwrap_err();
+                assert_eq!(error, format!("{name} must be a positive integer"));
+            }
+        }
+    }
 
     #[test]
     fn order_frame_runtime_control_is_default_off_and_strict() {

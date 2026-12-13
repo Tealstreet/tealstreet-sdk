@@ -1,0 +1,118 @@
+# Attached-stop scope per venue (TEAL-478)
+
+An entry carrying `stopLoss` (or `takeProfit`) may get a stop that covers only that order, or one
+that covers the whole position and replaces the stop an earlier entry set. On a whole-position
+venue, a tight-stop add moves a wide-stop entry's stop.
+
+## Change
+
+Bybit linear and inverse entries now send `tpslMode: Partial` (with `slOrderType`/`tpOrderType:
+Market`) and put the legs on every split lot. Before, no `tpslMode` was sent and Bybit applied the
+leg Full. See `sdk-rs/venues/bybit/README.md` (Attached stops are order-scoped).
+
+## Callers
+
+Enforced-risk host (NX): `ATTACHED_STOP_ON_RESTING` in `apps/web/src/order/enforcedRiskGate.ts`
+lists, per venue and resting kind (limit or trigger), where the gate may send its named stop
+attached to a resting entry (the book's `attachedStopOnResting`). A venue is listed only when it is
+measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
+Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
+mexc, lighter. Bybit and bybitinverse join only once this change ships in all three engines that send
+Bybit orders: the NX wasm pin, the hosted box and mobile; until then one Full stop covers the position. No trigger (stop-entry) kind is
+admitted: Bitget, Bitunix, Hyperliquid, Lighter, MEXC and KuCoin refuse a stop on a stop entry
+(`stop_entry_legs_refusal`, KuCoin's own refusal), and no venue was measured with one.
+
+Not admitted although order-scoped: Bitget (one venue name for UTA and classic accounts; classic
+`presetStopLossPrice` is untested), ApexOmni (`GET /v3/open-orders`, which the SDK reads, does not
+list untriggered attached stops, so the gate would see the filled position as unstopped), Backpack
+limits (split bracket), bybitdemo and lighter-robinhood (no live run).
+
+## Per-venue results
+
+Live on mainnet 2026-12-09 with team test keys, each run cleaned up to no position and no orders.
+Protocol: entry with SL1, add with a different SL2, then read every open stop. "Order-scoped" means
+two stops remained (Q1 at SL1, Q2 at SL2); "position" means one stop for Q1+Q2 at SL2. In every
+tested venue a resting limit entry had no live stop before it filled. Partial fills were not tested.
+
+| Venue | Atomic | Order-scoped | Evidence |
+| --- | --- | --- | --- |
+| Bybit linear/inverse (after this change) | yes | yes | DOGEUSDT 150@0.044 + 150@0.046: two `PartialStopLoss`, 150 each; BTCUSD 5+5 alike |
+| Bybit linear (before, no `tpslMode`) | yes | no | one `StopLoss` 300@0.046, same order id resized; position `tpslMode` Full |
+| HyroTrader | yes | no | `tpslMode: Partial` ignored: one `StopLoss` 300@0.046 either way |
+| Phemex | yes | no | one `<acct>_DOGEUSDT_1_SL`, qty 0 (whole position), moved 0.044 to 0.046; no per-order field documented |
+| Bitget (UTA) | yes | yes | DOGEUSDT 120@0.0438 + 130@0.0457: two `tpsl` rows, first id unchanged |
+| Bitunix | yes | yes | 120@0.0438 + 130@0.0457: two TP/SL rows on the position, slQty 120 and 130 |
+| BloFin | yes | yes | DOGE-USDT 0.2@0.04381 + 0.1@0.04573: two tpsl orders |
+| KuCoin futures | yes | yes | DOGEUSDTM 2@0.04374 + 1@0.04566: two stop orders |
+| MEXC futures | yes | yes | DOGE_USDC 20@0.04358 + 10@0.04553: two stops, `profitLossVolType` SEPARATE |
+| Hyperliquid (`normalTpsl`) | yes | yes | DOGE 260@0.043846 + 240@0.045721: two Stop Market, `isPositionTpsl` false |
+| Backpack (market entries) | yes | yes | DOGE_USDC_PERP 250@0.04365 + 230@0.04560: two triggers, each `relatedOrderId` its entry |
+| ApexOmni | yes | yes | DOGE-USDT 150@0.0437 + 100@0.0457: two STOP_MARKET legs (`isPositionTpsl` true, own sizes) |
+| Lighter (limit entries, OTO) | yes | yes | DOGE 250@0.043501 + 250@0.045479: two stop children; an amount-0 child takes its parent's fill |
+
+Not live-tested:
+
+- Bitget classic accounts (`presetStopLossPrice`): no classic test key.
+- Bitrue, WEEX, Coinbase perpetuals: no test key.
+- Split-bracket venues (AsterDEX, Backpack limit, Binance, BingX, GRVT, Kraken, Lighter market,
+  OKX, Paradex) are not atomic: the SDK places reduce-only legs sized to the entry after it.
+- Orderly and WOO send a `POSITIONAL_TP_SL` pair (`CLOSE_POSITION` children), which is
+  whole-position and, on Orderly, rebuilds the existing pair. Not atomic, not order-scoped.
+- Crypto.com, Derive, Polymarket, TxFlow refuse attached stops.
+
+## A resting entry after a take profit flattens the position (round 16)
+
+The gate needs a resting entry to keep its own stop even when a take profit or close flattens the
+position first and the venue drops the position's stops. On every venue above a resting entry had
+no live stop before it filled, which suggests a flatten cannot remove its stop first; only
+Hyperliquid was measured through a partial fill and a flatten:
+
+Hyperliquid, mainnet 2026-12-11 (MEGA, `normalTpsl`, team account), each run cleaned up to no
+position and no orders.
+
+- **Partial fill:** a limit buy of 1323 at the best ask (962 resting there) filled 962 at once and
+  rested 361. The SL child went live immediately as a reduce-only Stop Market of **1323** (the
+  order's full size, not the filled part), still listed as the resting remainder's child.
+- **Flatten, then the remainder:** after the remainder was moved below the bid (price-only modify,
+  child kept) and the 962 position closed with a reduce-only IOC, the child stayed live (1323,
+  reduce-only) and stayed linked to the remainder. No seller filled the remainder in the next 5
+  minutes, so its fill was not observed.
+- **Unfilled entry, then a flatten:** an unrelated 310 position was closed reduce-only while a 373
+  limit with its SL rested below; the entry and its child were both still resting afterwards.
+- A reduce-only trigger larger than the position (1323 against 962) is accepted.
+- HL refuses a crossing `modify` of a `normalTpsl` parent ("Post only order would have immediately
+  matched") and cancels the parent with its child; the test could not cross the remainder that way.
+
+Not run on the other admitted venues: partial fills need a book thin enough to fill part of one
+order, and the Bybit/BloFin keys need the Tealstreet proxy (its CLI token had expired).
+
+## Stop capabilities per venue (for TEAL-517 auto stop loss)
+
+What a venue offers for protecting resting adds. L = live result, D = venue docs or SDK code,
+? = not verified. "Skip" marks a venue where a stop is capped at the current position size and no
+per-order stop exists to cover resting adds.
+
+| Venue | Attached stop | (a) close-position / full stop | (b) reduce-only stop larger than position | (c) position-level TP/SL endpoint | (d) amend a stop in place | TEAL-517 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Bybit linear/inverse | per order, Partial (L) | yes, `tpslMode: Full` trading-stop (D) | ? | yes, `/v5/position/trading-stop` (D) | price-only edit of a Market Partial stop on linear: `/v5/order/amend` (L, TEAL-159); other edits cancel and replace (D) | attached stop per entry |
+| Hyperliquid | per order, `normalTpsl` (L) | yes, `positionTpsl` size 0 (D) | yes (L: 1323 against 962) | yes, `positionTpsl` grouping (D) | no for TP/SL: modify needs `always_place`, so cancel-and-place (D) | attached stop per entry |
+| Bitget UTA | per order (L) | yes, `pos_loss` / `tpslMode: full` (D) | ? | yes (D) | yes, modify-tpsl (D) | attached (UTA); classic ? |
+| Bitunix | per order (L) | yes, position TP/SL (D) | ? | yes, one per position (D) | ? | attached stop per entry |
+| BloFin | per order (L) | yes, position TP/SL (D) | ? | yes (D) | yes, `amend-order` moves an attached leg (D) | attached stop per entry |
+| KuCoin futures | per order (L) | yes, `closeOrder` stop (D) | ? | ? | no, cancel-and-place (D) | attached stop per entry |
+| MEXC futures | per order, SEPARATE (L) | yes, full-position stop (D) | ? | yes, plan / TP-SL orders (D) | yes, native TP/SL modify (D) | attached stop per entry |
+| Lighter | per order, OTO on limits (L) | ? | ? | ? | ? | attached on limits |
+| ApexOmni | per order (L) | ? | ? | `isPositionTpsl` (D) | no modify, cancel-and-place (D) | attached; SDK must read its stops first |
+| Backpack | per order on market entries (L); split on limits | ? | ? | ? | cancel-and-replace (D) | separate stop orders |
+| Phemex | **position** (L) | yes, position `stopLossRp` (L) | ? | yes, whole position only (L) | yes, amend (D) | **skip if (b) is no** |
+| HyroTrader | **position** (L, ignores Partial) | yes (D) | ? | yes (D) | ? | **skip if (b) is no** |
+| OKX | SDK sends a split bracket, not atomic (D) | yes, entire-position algo (D) | ? | yes, one entire-position algo per position (D) | yes, `amend-algos` (D) | separate stop orders |
+| Binance USD-M | split bracket (D) | yes, `closePosition` STOP_MARKET (D) | ? | no (D) | no, stops are cancel-and-place (D) | separate stop orders |
+| BingX, AsterDEX, GRVT, Kraken, Paradex | split bracket (D) | ? | ? | ? | ? | separate stop orders |
+| Orderly, WOO | `POSITIONAL_TP_SL` pair, position (D) | yes (D) | ? | yes (D) | ? | separate stop orders |
+| Crypto.com, Derive, Polymarket, TxFlow | refused | ? | ? | ? | ? | none |
+
+Column (b) decides the skip rule: where a sized reduce-only stop may exceed the position, one stop
+per resting add can be placed up front; where it may not and no attached stop exists, adds cannot
+be covered before they fill.
+

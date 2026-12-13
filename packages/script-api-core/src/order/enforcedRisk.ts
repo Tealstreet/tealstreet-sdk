@@ -1,5 +1,6 @@
 import type { Order, Position } from '@tealstreet/safe-cex/src/types';
 import type { LossWalkOrder, LossWalkStep } from '@tealstreet/safe-cex/src/utils/risk';
+import type { EnforcedRiskMessage, EnforcedRiskMessageInfo } from './enforcedRiskMessages';
 import type { EnforcedRiskAccountPolicy, EnforcedRiskMaxLoss } from './enforcedRiskSettings';
 import type { RiskCurrencyContext } from './riskCurrency';
 
@@ -9,6 +10,7 @@ import { roundUpToMultiple } from '@tealstreet/math/src/roundUpToMultiple';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
+import { riskMessage } from './enforcedRiskMessages';
 import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
 
 /**
@@ -96,6 +98,15 @@ export interface EnforcedRiskUnknownBracketEntry {
   readonly nativeSize: number;
   /** A heard fill the position does not hold yet: nothing rests to cancel, and it clears once the position does. */
   readonly filled?: true;
+  /** An entry-stop amend at this price is verified to unblock the side if the venue confirms its replacement. */
+  readonly addStopAt?: number;
+}
+
+/** The venue contract for replacing an entry's attached stop, including stops its earlier fills may carry. */
+export interface EnforcedRiskEntryStopReplacement {
+  readonly scope: 'order' | 'position' | 'unknown';
+  /** True only when no earlier attached stop for this entry or its fills can remain live. */
+  readonly replacesPrevious: boolean;
 }
 
 export interface EnforcedRiskCandidate {
@@ -114,8 +125,9 @@ export interface EnforcedRiskCandidate {
    * order) prices at the farther of the position's farthest stop and every bracket, and no worse than per order.
    * As defence in depth, the host still passes it ONLY when the venue places that stop atomically with the entry
    * (accepted or refused together) and scopes it to the order. Where the venue sends the bracket as separate orders
-   * after the fill, or atomicity or scope is not known (Bybit's builder sends `stopLoss` with no `tpslMode`,
-   * documented to default to Full; Phemex; TEAL-478), the host passes none, and a flat order with no planned stop
+   * after the fill, or atomicity or scope is not known (Phemex and HyroTrader scope it to the position; Bybit's
+   * `tpslMode: Partial` is order-scoped, but counts only once every engine sending Bybit orders sends it; TEAL-478),
+   * the host passes none, and a flat order with no planned stop
    * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
    * entry's own stop still matters.
    */
@@ -169,6 +181,8 @@ export interface EnforcedRiskBook {
    * without their own `attachedStop`; a resting one refuses `restingNeedsStop`.
    */
   readonly attachedStopOnResting: boolean;
+  /** Proven replacement semantics for this row's entry-stop amend; absent or unknown retains the strict result. */
+  readonly entryStopReplacementOf?: (order: Order) => EnforcedRiskEntryStopReplacement | undefined;
   /**
    * A working row's bracket from its reservation (`withReservations` supplies its send's, and every amend's): the
    * row prices at the farther of this and its own `stopLoss`. Null when an amend may have removed its stop.
@@ -185,8 +199,8 @@ export interface EnforcedRiskBook {
   readonly worstFillOf?: (order: Order) => EnforcedRiskFill | undefined;
   readonly extraEntries?: readonly EnforcedRiskWorkingEntry[];
   /**
-   * A reserved entry's send, and the row it matched (`withReservations` supplies them): what links the layers of one
-   * order with an unanswered amend, which carry no id of their own.
+   * A reserved entry or owned fill's send, and the row it matched (`withReservations` supplies them): what links
+   * the layers and fills of one order, which carry no id of their own.
    */
   readonly reservationOf?: (
     entry: EnforcedRiskWorkingEntry,
@@ -223,6 +237,13 @@ export type EnforcedRiskRefusal =
    */
   | 'restingNeedsStop';
 
+/** Shared entry-level context for an unbounded budget or stop-edit warning. */
+export interface EnforcedRiskWarning {
+  readonly message: string;
+  readonly messageInfo?: EnforcedRiskMessageInfo;
+  readonly entries: readonly EnforcedRiskUnknownBracketEntry[];
+}
+
 /**
  * Sizes are native. `reducingSize` always goes through (R3); only `openingSize` is checked.
  * `availableSize` is the whole opening part: a capped multi-leg order scales each leg by
@@ -252,9 +273,10 @@ export type EnforcedRiskDecision =
       readonly openingSize: number;
       readonly committedLoss?: number;
       readonly maxLoss?: number;
+      readonly warning?: EnforcedRiskWarning;
       /**
-       * With `unknownBracket`, the entries whose stop loss cannot be read. With `beyondLastStop`, when cancelling them
-       * clears it: the entries whose unread stop may close the trade before an entry fills, or that may fill after.
+       * Entries contributing to an unread-bracket or beyond-stop refusal. A cancel action is offered only after
+       * cancelling the complete named set admits this order; another refusal cause is reported first otherwise.
        */
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     };
@@ -286,6 +308,8 @@ const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, Or
 const LOSS_SIDE_STOP = new Set<string>([OrderType.StopLoss, OrderType.TrailingStopLoss]);
 
 const EPSILON = 1e-9;
+/** Risk-currency helpers round to six decimals; this tolerance never applies to native quantities. */
+const LOSS_EPSILON = 5e-7;
 
 /**
  * Tied prices (an entry and a stop that may fire before it) whose every order the walk prices, and the orders it walks
@@ -498,6 +522,8 @@ type WalkEntry = LossWalkOrder & {
 };
 type WalkStop = LossWalkOrder & {
   role: 'stop';
+  /** A venue-proven position stop is cancelled when the position goes flat. */
+  position?: true;
   orderId?: string;
   exitPrice: number;
   marketExit: boolean;
@@ -528,7 +554,7 @@ const ordersAtTie = (
       key =
         item.role === 'entry'
           ? `e${item.fillPrice}:${item.remaining}:${item.bracket ?? ''}:${item.candidate}`
-          : `s${exitOf(item)}:${item.remaining}`;
+          : `s${exitOf(item)}:${item.remaining}:${item.position ?? false}`;
       keys.set(item, key);
     }
     return key;
@@ -598,10 +624,10 @@ interface TradeModel {
   /** With `stopOverride`: whether the walk priced that stop at the override's price and size. */
   readonly overrideStopPriced: boolean;
   /**
-   * The loss reads unbounded because of tied prices, naming no entry: an order there the walk does not price (past
-   * `MAX_TIE_PRICES` or `MAX_TIE_ORDERS`), or one that leaves the trade open. Nothing bounds it, so no bound passes.
+   * Unbounded through unpriced term worlds or tied prices (unlisted orders, or one leaving the trade open).
+   * This is not evidence of an unbounded venue path, so it supplies no stopped-part or prior-loss bound.
    */
-  readonly tiesUnpriced?: true;
+  readonly worldsUnpriced?: true;
   /**
    * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
    * record), the candidate's excepted. A resting part riding the position is sent with it attached.
@@ -1000,6 +1026,8 @@ const walkTrade = (
     const overriddenSize = override?.nativeSize;
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
+    // The observed flat cancelled these stops before any candidate or reserved market fill.
+    if (flat && order.extra?.stopScope === 'position') continue;
     const overridden = override !== undefined;
     const ownTrigger = override ? override.price : order.price;
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
@@ -1040,6 +1068,7 @@ const walkTrade = (
     if (firesNow) firesAtOnce = true;
     walkItems.push({
       role: 'stop',
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
       orderId: order.id,
       exitPrice: limitExit ? limit : trigger,
       marketExit: !limitExit,
@@ -1374,14 +1403,16 @@ const walkTrade = (
     order: WalkOrder,
     brackets?: ReadonlyMap<WalkItem, WalkStop>,
   ) => {
-    const firstPhase = walkOnce(start, sorted);
+    const live = start <= EPSILON ? sorted.filter((item) => item.role !== 'stop' || !item.position) : sorted;
+    const firstPhase = walkOnce(start, live);
     const phases = [firstPhase];
     const steps = [...firstPhase];
     let laterPhase: typeof firstPhase = [];
-    let pending = sorted;
+    let pending = live;
     let bracketed = brackets === undefined;
     for (let phase = firstPhase; phase.length > 0 && phase[phase.length - 1].sizeAfter <= EPSILON;) {
       pending = pending.slice(pending.indexOf(phase[phase.length - 1].order) + 1);
+      pending = pending.filter((item) => item.role !== 'stop' || !item.position);
       // flat, a stop closes nothing until the next entry fills
       const nextEntry = pending.findIndex((item) => item.role === 'entry');
       if (nextEntry < 0) break;
@@ -1522,7 +1553,7 @@ const walkTrade = (
             return tieBlocks.every((block) => block.ranked) ? phases(order, sorted) : phases(order);
           });
     // an order at a tie the walk does not price, or one that leaves the trade open: unbounded, naming no entry
-    const tiesUnpriced =
+    const worldsUnpriced =
       remaining <= EPSILON && (tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON));
     const walkedLoss =
       tieWalks === undefined || tieWalks.some((walk) => walk.remaining > EPSILON)
@@ -1567,7 +1598,7 @@ const walkTrade = (
       tieWalks,
       slices,
       lastStopExit,
-      tiesUnpriced,
+      worldsUnpriced,
       tradeStopState,
       loss: unbounded ? Infinity : walkedLoss + attachedLoss,
       beyondCount: strandedRows.length,
@@ -1658,8 +1689,8 @@ const walkTrade = (
    * each. Between those the loss is linear in the split, so its worst is at one of them. The first world is the base:
    * each such entry wholly at its latest place. Past `MAX_TERM_WORLDS` worlds, or `MAX_TIE_WORK` walks over the orders
    * they hold, it adds one world holding each such entry in full at every place, priced so no lot books a gain
-   * (`worldOf`'s `bounding`): every world's size is no more than its at each step, so that bounds every split (fail
-   * closed). Unpriced, a lot held from the start below the market gained at the stops that closed it (review A B1).
+   * (`worldOf`'s `bounding`): every world's size is no more than its at each step, so that bounds every split unless
+   * position-stop cancellation depends on that size; then the loss is unpriced. Unpriced lots never book a gain.
    */
   const searchWorlds = (): World[] => {
     const whole = (k: number, p: number) =>
@@ -1757,6 +1788,11 @@ const walkTrade = (
     }
     const walked = [...evaluated.values()];
     if (!over) return walked;
+    // Extra size can prevent a flat and retain position stops that a smaller world cancels.
+    // Without every world, neither a finite loss nor a stopped-part bound is established.
+    if (walkItems.some((item) => item.role === 'stop' && item.position)) {
+      return [...walked, { ...walked[0], loss: Infinity, worldsUnpriced: true }];
+    }
     return [
       ...walked,
       worldOf(
@@ -1771,7 +1807,7 @@ const walkTrade = (
   const { slices, tradeStopState } = baseWorld;
   const { lastStopExit } = worstWorld;
   const perOrderLoss = worstWorld.loss;
-  const tiesUnpriced = worlds.some((world) => world.tiesUnpriced);
+  const worldsUnpriced = worlds.some((world) => world.worldsUnpriced);
   const perOrderBeyond = Math.max(...worlds.map((world) => world.beyondCount));
   const perOrderCandidateBeyond = worlds.some((world) => world.candidateBeyond);
   const perOrderCauses = [...new Set(worlds.flatMap((world) => world.causes))];
@@ -1909,15 +1945,10 @@ const walkTrade = (
         return { item, point: after(nearest, fill) ? nearest : fill, tieStrands: true };
       });
     });
-    // A bracket may have replaced every full stop, and a flattened trade keeps no stop: the sized ones alone may then
-    // flatten the trade, from the start with every resting entry cancelled, or again from any flat once one bracketed
-    // entry fills, in either order at a tie. A full stop may close the trade first, a bracket then replace the rest, and
-    // the sized ones close it again (review A, round 3). From the start they close only what is surely held there: the
-    // position and the fills heard. An at-once entry, a reserved rider or this order's at-once legs may fill in part or
-    // not at all (review B, round 5), and an entry that may have filled unheard may already hold part of its size, its
-    // bracket with it (round 6). Where nothing is held or may be, the start is a flat like any other, from which one
-    // bracketed entry fills first (review A B1, round 6: no position beside resting stops).
-    if (venueStops.some((stop) => stop.remaining === 0)) {
+    // A Full bracket can appear even when every venue stop is sized; surviving sized stops may flatten it and cancel it.
+    // Walk from the surely held size and every flat, allowing optional at-once and unheard fills.
+    if (venueStops.length > 0) {
+      const hasFullStop = venueStops.some((stop) => stop.remaining === 0);
       const sureSize = position.nativeSize + heardSize;
       const heldAtStart =
         sureSize > EPSILON ||
@@ -1925,18 +1956,18 @@ const walkTrade = (
         attachedAtOnce ||
         placed.some((item) => item.places.length > 1 && item.places.includes(undefined));
       const sizedStops = walkItems.filter((item) => item.role === 'stop' && item.remaining > 0);
-      // a bracketed entry filling at each place on the walk; one with more than one place may fill only part of its
-      // size there, the rest elsewhere, and the least part is the one the sized stops flatten soonest (TEAL-504)
+      const minimumFill = (item: (typeof placed)[number]) =>
+        item.places.length > 1 || !validPrice(book.lotStep)
+          ? item.leg.nativeSize * 1e-6
+          : Math.min(item.leg.nativeSize, book.lotStep);
+      // A bracketed resting entry may fill only one lot, the rest cancelled; that part flattens soonest at a sized stop.
       const bracketedFills = placed.flatMap((item): WalkEntry[] =>
         item.known.length === 0
           ? []
           : item.places.flatMap((place) =>
               place === undefined
                 ? []
-                : (item.places.length > 1
-                    ? [item.leg.nativeSize, item.leg.nativeSize * 1e-6]
-                    : [item.leg.nativeSize]
-                  ).map((size): WalkEntry => ({
+                : [...new Set([item.leg.nativeSize, minimumFill(item)])].map((size): WalkEntry => ({
                     role: 'entry',
                     candidate: item.candidate,
                     type: OrderType.Limit,
@@ -1957,26 +1988,54 @@ const walkTrade = (
       }
       const flats = [...flatSet];
       const points = new Set<number>();
+      // both orders are weak orders and sort stably, so every phase takes its stops in order from one sort
+      const phaseOrders = [walkOrder, ordering(() => true)].map((order) => ({
+        order,
+        stops: [...sizedStops].sort(order),
+      }));
       for (let i = 0; i < flats.length; i++) {
         const flat = flats[i];
         // a stop at the flat's own trigger may fire after it, once an entry there has filled (review A B2, round 4)
         const later = (item: WalkItem) =>
           flat === undefined || (item !== flat && item.price === flat.price) || walkOrder(flat, item) < 0;
         const fromHeld = flat === undefined && heldAtStart;
-        const fills = fromHeld ? [[]] : bracketedFills.filter(later).map((fill) => [fill]);
-        for (const filled of fills) {
-          for (const order of [walkOrder, ordering(() => true)]) {
-            const items = [...sizedStops.filter(later), ...filled].sort(order);
-            const phase = walkToFlat<WalkItem>(
-              { size: fromHeld ? sureSize : 0, entryPrice: reference },
-              fromHeld ? items : items.slice(items.findIndex((item) => item.role === 'entry')),
-              (item) => item.remaining,
-            );
+        const laterOrders = phaseOrders.map(({ order, stops }) => ({ order, stops: stops.filter(later) }));
+        // Without a visible Full stop, a witness must include the fill that installs one, including its added size.
+        const starts = fromHeld
+          ? hasFullStop
+            ? [{ size: sureSize, filled: [] as WalkEntry[] }]
+            : [
+                ...bracketedFills.map((fill) => ({ size: sureSize, filled: [fill] })),
+                ...placed
+                  .filter((item) => item.known.length > 0 && item.places.includes(undefined))
+                  .map((item) => ({
+                    size: sureSize + ('filled' in item.leg && item.leg.filled ? 0 : minimumFill(item)),
+                    filled: [] as WalkEntry[],
+                  })),
+              ]
+          : bracketedFills.filter(later).map((fill) => ({ size: 0, filled: [fill] }));
+        for (const { size, filled } of starts) {
+          for (const { order, stops } of laterOrders) {
+            // a phase from a fill starts at it; a stop tied with the fill sorts before it, as it is listed first
+            const from = fromHeld ? 0 : stops.findIndex((stop) => order(stop, filled[0]) > 0);
+            const items = fromHeld
+              ? [...stops, ...filled].sort(order)
+              : [filled[0], ...(from === -1 ? [] : stops.slice(from))];
+            const phase = walkToFlat<WalkItem>({ size, entryPrice: reference }, items, (item) => item.remaining);
             const end = phase[phase.length - 1];
-            if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop' && !points.has(end.order.price)) {
-              points.add(end.order.price);
-              flattens.push({ point: end.order.price, tieStrands: true });
-              flats.push(end.order);
+            if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop') {
+              // A flat before the bracket's fill still starts a later phase that can install and lose it.
+              if (!flatSet.has(end.order)) {
+                flatSet.add(end.order);
+                flats.push(end.order);
+              }
+              if (
+                (filled.length === 0 || phase.some((step) => step.order === filled[0])) &&
+                !points.has(end.order.price)
+              ) {
+                points.add(end.order.price);
+                flattens.push({ point: end.order.price, tieStrands: true });
+              }
             }
           }
         }
@@ -2063,7 +2122,7 @@ const walkTrade = (
     ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
     beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
-    ...(tiesUnpriced ? { tiesUnpriced } : {}),
+    ...(worldsUnpriced ? { worldsUnpriced } : {}),
     venueFloor,
     ...(entryFills.length > 0 ? { entryFills } : {}),
   };
@@ -2077,7 +2136,7 @@ const refusal = (
   exposure: Pick<EnforcedRiskExposure, 'reducingSize' | 'openingSize'>,
   model?: Pick<TradeModel, 'committedLoss' | 'maxLoss'>,
   unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[],
-): EnforcedRiskDecision => ({
+): Extract<EnforcedRiskDecision, { kind: 'refuse' }> => ({
   kind: 'refuse',
   reason,
   reducingSize: exposure.reducingSize,
@@ -2108,11 +2167,15 @@ const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
  * The decision, and an admitted opening part's own bracket: its attached stop, flat the planned stop, open beside a
  * venue stop the riding bracket for a resting part, or null for an at-once part riding an open position's stops.
  */
-const decideWithBracket = (
+const decideWithBracketOnly = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
-): { readonly decision: EnforcedRiskDecision; readonly bracketStop?: number | null } => {
-  const decision = decideOpening(book, candidate);
+): {
+  readonly decision: EnforcedRiskDecision;
+  readonly bracketStop?: number | null;
+  readonly refusalAdvice?: string;
+} => {
+  const decision = exactOpening(book, candidate, decideOpening(book, candidate));
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
   const side = sideOfOrder(candidate.side);
@@ -2120,13 +2183,58 @@ const decideWithBracket = (
   if (book.policy.kind !== 'enforced' || position === null) return { decision };
   const planned = side === PositionSide.Long ? book.plannedStops?.long : book.plannedStops?.short;
   const model = modelTrade(book, side, book.policy, position);
-  if (model.stopState === 'planned' && validPrice(planned)) return { decision, bracketStop: planned };
+  const plannedBracket = model.stopState === 'planned' && validPrice(planned) ? planned : undefined;
   if (model.stopState === 'none') return { decision };
   // an at-once rider is part of the position before anything can flatten it; a resting one carries the riding bracket
-  if (executesAtOnce(candidate)) return { decision, bracketStop: null };
-  if (validPrice(model.ridingBracket)) return { decision, bracketStop: model.ridingBracket };
+  if (executesAtOnce(candidate)) return { decision, bracketStop: plannedBracket ?? null };
+  const carried = plannedBracket ?? model.ridingBracket;
+  if (validPrice(carried)) {
+    const deepest = candidate.legs.reduce(
+      (price, leg) => (side === PositionSide.Long ? Math.min(price, leg.price) : Math.max(price, leg.price)),
+      candidate.legs[0].price,
+    );
+    if (side === PositionSide.Long ? carried >= deepest : carried <= deepest) {
+      const bracket = firstTickPast(deepest, book.ctx.market.precision.price, side === PositionSide.Long);
+      if (!validPrice(bracket)) return { decision: refusal('noPrice', pickSizes(exposureOf(book, candidate))) };
+      const priced = { ...candidate, attachedStop: bracket };
+      const corrected = decideWithBracketOnly(book, priced);
+      if (corrected.decision.kind !== 'refuse') return corrected;
+      return {
+        ...corrected,
+        refusalAdvice: `A resting entry needs a stop loss strictly past its limit. ${refusalText(corrected.decision.reason, corrected.decision.unknownBracketEntries)}`,
+      };
+    }
+    return { decision, bracketStop: carried };
+  }
   // unreachable (a rider rides a venue stop, which sets the bracket); never send a resting entry with no stop
   return { decision: refusal('noStop', pickSizes(exposureOf(book, candidate))) };
+};
+
+const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate) => {
+  const outcome = decideWithBracketOnly(book, candidate);
+  if (outcome.refusalAdvice !== undefined || outcome.decision.kind !== 'refuse') return outcome;
+  const strict = outcome.decision;
+  // Add advice only at the public boundary; repair and cancel probes run the same decision without re-entering advice.
+  const decision =
+    strict.unknownBracketEntries && book.entryStopReplacementOf
+      ? {
+          ...strict,
+          unknownBracketEntries: entryStopAdvice(
+            book,
+            sideOfOrder(candidate.side),
+            strict.unknownBracketEntries,
+            candidate,
+          ),
+        }
+      : strict;
+  const advice = checkedOpeningAdvice(book, candidate, decision);
+  return advice
+    ? {
+        ...outcome,
+        refusalAdvice: advice.message,
+        decision: { ...decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
+      }
+    : { ...outcome, decision };
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -2164,14 +2272,17 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.unknown) return refusal(before.unknown, exposure, undefined, before.unknownBracketEntries);
   // a resting entry no stop covers makes the trade's loss unbounded, as if it had no stop
   if (before.entriesBeyondLastStop > 0) {
-    return refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries);
+    return {
+      ...refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries),
+      warning: unboundedTradeWarning(before),
+    };
   }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
-  if (before.committedLoss > before.maxLoss + EPSILON) return refusal('overRisked', exposure, before);
+  if (before.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, before);
   // a resting order with no stop of its own is sent with a bracket the host attaches (flat the planned stop, open
   // the riding bracket); where it cannot attach one, only an at-once order may go without its own
   const carryBracket = !hasAttached && !executesAtOnce(candidate);
@@ -2194,7 +2305,7 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (!Number.isFinite(after.committedLoss)) {
     return refusal(before.stopState === 'sizedLadder' ? 'needsAttachedStop' : 'notFullyStopped', exposure, before);
   }
-  if (after.committedLoss <= after.maxLoss + EPSILON) {
+  if (after.committedLoss <= after.maxLoss + LOSS_EPSILON) {
     return { kind: 'fits', ...pickSizes(exposure), committedLoss: after.committedLoss, maxLoss: after.maxLoss };
   }
 
@@ -2211,6 +2322,96 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
     committedLoss: before.committedLoss,
     maxLoss: after.maxLoss,
   };
+};
+
+/** Opening refusals the venue's listed worlds may clear: the strict walk read the loss, or an entry stranded, too high. */
+const EXACT_OPENING_CLEARS = new Set<EnforcedRiskRefusal>([
+  'beyondLastStop',
+  'overRisked',
+  'exceedsMaxLoss',
+  'notFullyStopped',
+  'needsAttachedStop',
+]);
+
+/**
+ * An opening that fills at once, which the strict walk refuses or caps, fits where the venue's worlds can be listed
+ * (`exactVenueWorlds`) and every one with it held from the start is bounded within the max loss (TEAL-491): it and every
+ * send in flight filling wholly or only in part, in either order. Otherwise the cap is the most lots that fit in either
+ * reading. Each size it admits is walked: the venue's worst loss need not grow with the size, so no size is inferred
+ * from another.
+ */
+const exactOpening = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  decision: EnforcedRiskDecision,
+): EnforcedRiskDecision => {
+  const { policy, ctx } = book;
+  if (decision.kind !== 'cap' && !(decision.kind === 'refuse' && EXACT_OPENING_CLEARS.has(decision.reason))) {
+    return decision;
+  }
+  if (policy.kind !== 'enforced' || !executesAtOnce(candidate) || !book.positionsLoaded) return decision;
+  if (!validPrice(book.referencePrice) || !conversionReady(ctx) || !costsReady(ctx, policy)) return decision;
+  const exposure = exposureOf(book, candidate);
+  if (exposure.unknown || !(exposure.openingSize > 0)) return decision;
+  const position = sidePosition(book, exposure.openingSide);
+  if (position === null) return decision;
+  const openingLegs = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
+  const budget: ExactBudget = { steps: MAX_EXACT_STEPS };
+  const worstWith = (legs: readonly EnforcedRiskLeg[]) => {
+    const exact = exactVenueWorlds(
+      book,
+      exposure.openingSide,
+      policy,
+      position,
+      undefined,
+      { legs, attachedStop: candidate.attachedStop },
+      budget,
+    );
+    if (exact === undefined) return undefined;
+    return { loss: Math.max(...exact.worlds.map((world) => world.loss)), maxLoss: exact.maxLoss };
+  };
+  const whole = worstWith(openingLegs);
+  if (whole && whole.loss <= whole.maxLoss + LOSS_EPSILON) {
+    return { kind: 'fits', ...pickSizes(exposure), committedLoss: whole.loss, maxLoss: whole.maxLoss };
+  }
+  if (budget.steps <= 0) return decision;
+  const lotStep = book.lotStep;
+  if (!validPrice(lotStep)) return decision;
+  const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
+  let maxLoss = whole?.maxLoss;
+  // A full size whose partial fills cross a flattening branch may have smaller sizes whose worlds can be listed.
+  /** Undefined once the budget is spent: no size past `lo` is then walked. */
+  const fitsAt = (lots: number) => {
+    const at = worstWith(scaleLegs(openingLegs, sizeOf(lots) / exposure.openingSize));
+    if (at && at.loss <= at.maxLoss + LOSS_EPSILON) {
+      maxLoss = at.maxLoss;
+      return true;
+    }
+    return budget.steps <= 0 ? undefined : false;
+  };
+  // lo: the most lots known to fit, the strict cap's included; hi: the most that might
+  let lo =
+    decision.kind === 'cap' ? Math.round(roundToNearestMultipleDown(decision.availableSize, lotStep) / lotStep) : 0;
+  let hi = Math.round(roundToNearestMultipleDown(exposure.openingSize, lotStep) / lotStep);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const fits = fitsAt(mid);
+    if (fits === undefined) break;
+    if (fits) lo = mid;
+    else hi = mid - 1;
+  }
+  const availableSize = lo > 0 ? sizeOf(lo) : 0;
+  if (
+    maxLoss === undefined ||
+    availableSize < lotStep - EPSILON ||
+    (decision.kind === 'cap' && availableSize <= decision.availableSize)
+  ) {
+    return decision;
+  }
+  const before = exactVenueWorlds(book, exposure.openingSide, policy, position, undefined, undefined, budget);
+  const committedLoss =
+    before === undefined ? (decision.committedLoss ?? Infinity) : Math.max(...before.worlds.map((world) => world.loss));
+  return { kind: 'cap', ...pickSizes(exposure), availableSize, committedLoss, maxLoss };
 };
 
 /**
@@ -2241,12 +2442,15 @@ const solveAvailableSize = (
   const lotsOf = (size: number) => Math.round(roundToNearestMultipleDown(size, lotStep) / lotStep);
   const fitsAt = (lots: number) => {
     const model = evaluate(sizeOf(lots));
-    return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON;
+    return (
+      !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + LOSS_EPSILON
+    );
   };
   const budget = maxLoss - committedBefore;
   const cost = evaluate(requested).committedLoss - committedBefore;
-  if (!(budget > 0) || !(cost > 0)) return 0;
-  const seed = lotsOf(Math.min(requested, (requested * budget) / cost));
+  if (!(cost > 0)) return 0;
+  // A zero raw budget can still fit whole lots within LOSS_EPSILON; only fitsAt decides.
+  const seed = lotsOf(Math.min(requested, (requested * Math.max(0, budget)) / cost));
   // lo: the most lots known to fit (0 for none); hi: the most that might
   let lo = 0;
   let hi = lotsOf(requested);
@@ -2316,6 +2520,8 @@ export type EnforcedRiskOutcome =
       readonly decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>;
       /** What the host shows the trader; shared so every client says the same thing. */
       readonly message: string;
+      /** Additive localization metadata; unknown kinds fall back to `message`. */
+      readonly messageInfo?: EnforcedRiskMessageInfo;
     };
 
 const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
@@ -2341,19 +2547,64 @@ const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEn
 const listed = (named: readonly string[]) =>
   named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
 
+/** A truthful warning for a known unbounded book, shared by budget displays and admission messages. */
+const unboundedTradeWarning = (model: TradeModel): EnforcedRiskWarning | undefined => {
+  if (model.committedLoss !== Infinity || model.unknown) return undefined;
+  const entries = [...new Set((model.beyondCauses ?? []).map((cause) => cause.named))];
+  if (entries.length === 0) return undefined;
+  const resting = entries.filter((entry) => !entry.filled);
+  const fills = entries.filter((entry) => entry.filled);
+  const descriptions = [
+    ...(resting.length
+      ? [
+          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting.map(describeEntry))} may fill without a stop loss.`,
+        ]
+      : []),
+    ...(fills.length
+      ? [
+          `The ${fills.length === 1 ? 'fill' : 'fills'} ${listed(fills.map(describeEntry))} may be left without a stop loss.`,
+        ]
+      : []),
+  ];
+  const recovery = fills.length
+    ? 'To protect the trade, add a readable stop loss for the unprotected size; cancel any unprotected resting entries.'
+    : `To protect the trade, cancel ${resting.length === 1 ? 'it' : 'them'} or add a readable stop loss.`;
+  return {
+    ...riskMessage(
+      { kind: 'unboundedTrade', params: { entries } },
+      `The trade is still unbounded. ${descriptions.join(' ')} ${recovery}`,
+    ),
+    entries,
+  };
+};
+
 /**
- * How the named entries unblock the side. Adding a stop never makes an unread one readable (the gate keeps it unread
- * until a row reports it, and refuses the amend with no record), so a resting entry must be cancelled; a fill clears
- * once the position holds it.
+ * How the named entries unblock the side: a row reports the stop, or an accepted replacement resolves it. Advice
+ * offers a replacement only after the gate verifies it and the requested opening; a fill clears once held.
  */
-const namedEntriesText = (entries: readonly EnforcedRiskUnknownBracketEntry[], why: (plural: boolean) => string) => {
+const namedEntriesText = (
+  entries: readonly EnforcedRiskUnknownBracketEntry[],
+  why: (plural: boolean) => string,
+  cancel = true,
+): string => {
+  const repairable = cancel ? entries.filter((entry) => !entry.filled && validPrice(entry.addStopAt)) : [];
+  if (repairable.length > 0) {
+    const remaining = entries.filter((entry) => !repairable.includes(entry));
+    return [
+      ...repairable.map(
+        (entry) =>
+          `The resting entry ${describeEntry(entry)} has no stop loss this app can read, ${why(false)} Add a stop loss at ${entry.addStopAt}, or cancel it.`,
+      ),
+      ...(remaining.length > 0 ? [namedEntriesText(remaining, why, cancel)] : []),
+    ].join(' ');
+  }
   const resting = entries.filter((entry) => !entry.filled).map(describeEntry);
   const fills = entries.filter((entry) => entry.filled).map(describeEntry);
   return [
     ...(resting.length === 0
       ? []
       : [
-          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting)} ${resting.length === 1 ? 'has' : 'have'} no stop loss this app can read, ${why(resting.length > 1)} Cancel ${resting.length === 1 ? 'it' : 'them'}.`,
+          `The resting ${resting.length === 1 ? 'entry' : 'entries'} ${listed(resting)} ${resting.length === 1 ? 'has' : 'have'} no stop loss this app can read, ${why(resting.length > 1)}${cancel ? ` Cancel ${resting.length === 1 ? 'it' : 'them'}.` : ''}`,
         ]),
     ...(fills.length === 0
       ? []
@@ -2375,15 +2626,23 @@ export const beyondUnknownMessage = (entries?: readonly EnforcedRiskUnknownBrack
     ? namedEntriesText(entries, () => 'so an entry may fill after the trade has closed, with no stop to close it.')
     : REFUSAL_TEXT.beyondLastStop;
 
+const refusalMessage = (
+  reason: ModelUnknown | EnforcedRiskRefusal,
+  entries?: readonly EnforcedRiskUnknownBracketEntry[],
+): EnforcedRiskMessage =>
+  riskMessage(
+    { kind: 'riskReason', params: { reason, ...(entries?.length ? { entries } : {}) } },
+    reason === 'unknownBracket'
+      ? unknownBracketMessage(entries)
+      : reason === 'beyondLastStop'
+        ? beyondUnknownMessage(entries)
+        : REFUSAL_TEXT[reason],
+  );
+
 const refusalText = (
   reason: ModelUnknown | EnforcedRiskRefusal,
   entries?: readonly EnforcedRiskUnknownBracketEntry[],
-) =>
-  reason === 'unknownBracket'
-    ? unknownBracketMessage(entries)
-    : reason === 'beyondLastStop'
-      ? beyondUnknownMessage(entries)
-      : REFUSAL_TEXT[reason];
+) => refusalMessage(reason, entries).message;
 
 type ClosingDenied = 'taken' | 'resting' | 'noReduceOnly';
 
@@ -2418,58 +2677,232 @@ const coveringWholeStop = (book: EnforcedRiskBook, side: PositionSide): Order | 
  * size at the market rides no stop, a whole-position stop at the farthest stop already priced (a reduce-only stop is
  * never gated); otherwise the market order's own refusal.
  */
-const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): string => {
+const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskMessage => {
   const size = sumSizes(candidate.legs);
   const atMarket = (on: EnforcedRiskBook) =>
     decideWithBracket(on, {
       ...candidate,
       legs: [{ price: book.referencePrice as number, nativeSize: size, marketFilled: true }],
-    }).decision;
+    });
   /** Of an admitted decision: undefined when all of it fits, else the part that does. */
   const fitting = (decision: Exclude<EnforcedRiskDecision, { kind: 'refuse' }>) =>
     decision.kind === 'cap' ? sizeText(decision.reducingSize + decision.availableSize) : undefined;
-  const market = atMarket(book);
+  const marketResult = atMarket(book);
+  const market = marketResult.decision;
   if (market.kind !== 'refuse') {
     const fits = fitting(market);
-    return fits === undefined
-      ? 'Send it as a market order instead.'
-      : `Only ${fits} fits within the max loss as a market order. Send a market order of ${fits} instead.`;
+    return riskMessage(
+      { kind: 'marketAlternative', params: fits === undefined ? {} : { size: fits } },
+      fits === undefined
+        ? 'Send it as a market order instead.'
+        : `Send a market order of ${fits} instead; that size fits within the max loss.`,
+    );
   }
   const stop = market.reason === 'needsAttachedStop' ? coveringWholeStop(book, sideOfOrder(candidate.side)) : undefined;
-  const covered = stop && atMarket({ ...book, orders: [...book.orders, stop] });
+  const covered = stop && atMarket({ ...book, orders: [...book.orders, stop] }).decision;
   if (stop && covered && covered.kind !== 'refuse') {
     const fits = fitting(covered);
     const send = fits === undefined ? 'it as a market order' : `a market order of ${fits}`;
-    return `A market order needs a stop loss for the whole position: add one at ${stop.price}, then send ${send}.`;
+    return riskMessage(
+      {
+        kind: 'marketAlternativeWithStop',
+        params: { stopPrice: stop.price, ...(fits === undefined ? {} : { size: fits }) },
+      },
+      `A market order needs a stop loss for the whole position: add one at ${stop.price}, then send ${send}.`,
+    );
   }
-  return `A market order would not be sent either. ${refusalText(market.reason, market.unknownBracketEntries)}`;
+  const why =
+    marketResult.refusalAdvice === undefined
+      ? refusalMessage(market.reason, market.unknownBracketEntries)
+      : riskMessage({ kind: 'checkedAdvice', params: {} }, marketResult.refusalAdvice);
+  return riskMessage(
+    { kind: 'marketAlternativeRefused', params: { why: why.messageInfo } },
+    `A market order would not be sent either. ${why.message}`,
+  );
 };
 
 const openingRefusalMessage = (
   decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
   closingDenied: ClosingDenied | undefined,
-  restingAdvice?: string,
+  restingAdvice?: EnforcedRiskMessage,
+  checkedAdvice?: string,
 ) => {
-  const why =
+  const standard =
     decision.kind === 'cap'
-      ? `Only ${decision.availableSize} fits within the max loss.`
+      ? riskMessage(
+          { kind: 'openingSizeCap', params: { availableSize: decision.availableSize } },
+          `Only ${decision.availableSize} fits within the max loss.`,
+        )
       : decision.reason === 'restingNeedsStop' && restingAdvice
-        ? `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice}`
-        : refusalText(decision.reason, decision.unknownBracketEntries);
+        ? riskMessage(
+            { kind: 'restingOrderUnsupported', params: { advice: restingAdvice.messageInfo } },
+            `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice.message}`,
+          )
+        : refusalMessage(decision.reason, decision.unknownBracketEntries);
+  const checked =
+    checkedAdvice === undefined || checkedAdvice === standard.message
+      ? standard
+      : riskMessage(
+          {
+            kind: 'checkedAdvice',
+            params:
+              decision.kind === 'refuse'
+                ? {
+                    reason: decision.reason,
+                    ...(decision.unknownBracketEntries?.length ? { entries: decision.unknownBracketEntries } : {}),
+                  }
+                : {},
+          },
+          checkedAdvice,
+        );
+  const warning = decision.kind === 'refuse' ? decision.warning : undefined;
+  const why = warning
+    ? riskMessage(
+        { kind: 'unboundedTrade', params: { entries: warning.entries, preceding: checked.messageInfo } },
+        `${checked.message} ${warning.message}`,
+      )
+    : checked;
   // refuse mode sends no part of a flip; the close on its own is never refused (R3)
   if (decision.reducingSize > 0) {
-    return `Not sent: this order would flip the position, and its opening part is refused. ${why} A reduce-only close of the existing position goes through.`;
+    return riskMessage(
+      { kind: 'openingRefused', params: { closing: 'flip', why: why.messageInfo } },
+      `Not sent: this order would flip the position, and its opening part is refused. ${why.message} A reduce-only close of the existing position goes through.`,
+    );
   }
   if (closingDenied === 'taken') {
-    return `Not sent: orders already working close the position first, so this order would open. ${why} A reduce-only close goes through.`;
+    return riskMessage(
+      { kind: 'openingRefused', params: { closing: 'taken', why: why.messageInfo } },
+      `Not sent: orders already working close the position first, so this order would open. ${why.message} A reduce-only close goes through.`,
+    );
   }
   if (closingDenied === 'resting') {
-    return `Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ${why} A reduce-only order goes through.`;
+    return riskMessage(
+      { kind: 'openingRefused', params: { closing: 'resting', why: why.messageInfo } },
+      `Not sent: an order that rests and is not reduce-only opens if anything else closes the position first. ${why.message} A reduce-only order goes through.`,
+    );
   }
   if (closingDenied === 'noReduceOnly') {
-    return `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why} Closing the position goes through.`;
+    return riskMessage(
+      { kind: 'openingRefused', params: { closing: 'noReduceOnly', why: why.messageInfo } },
+      `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why.message} Closing the position goes through.`,
+    );
   }
-  return `Not sent. ${why}`;
+  return riskMessage(
+    { kind: 'openingRefused', params: { closing: 'none', why: why.messageInfo } },
+    checked.message === WAITING_FILL_TEXT || checked.message === WAITING_ORDER_TEXT
+      ? `Not sent: ${why.message}`
+      : `Not sent. ${why.message}`,
+  );
+};
+
+const WAITING_FILL_TEXT = 'a fill is waiting for the position to update; retry once it does.';
+const WAITING_ORDER_TEXT = 'an order is still pending; retry once its outcome arrives.';
+
+/** Check an opening's proposed cancel against the whole gate, including the order's own refusal. */
+const checkedOpeningAdvice = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  decision: Extract<EnforcedRiskDecision, { kind: 'cap' | 'refuse' }>,
+): { message: string; entries?: readonly EnforcedRiskUnknownBracketEntry[] } | undefined => {
+  if (decision.kind !== 'refuse' || !['beyondLastStop', 'unknownBracket'].includes(decision.reason)) return undefined;
+  const side = sideOfOrder(candidate.side);
+  const position = sidePosition(book, side);
+  if (position?.nativeSize === 0) {
+    const waiting = (book.extraEntries ?? []).filter(
+      (entry) => entry.side === candidate.side && !entry.closeOnly && entry.nativeSize > 0 && entry.stop === null,
+    );
+    if (waiting.some((entry) => entry.filled)) return { message: WAITING_FILL_TEXT };
+    if (waiting.some((entry) => entry.marketFilled && entry.trigger === undefined))
+      return { message: WAITING_ORDER_TEXT };
+  }
+  const entries = decision.unknownBracketEntries ?? [];
+  const sources: BeyondCause[] = [
+    ...book.orders
+      .filter((order) => isWorkingOpeningOrder(order, candidate.side))
+      .map((source) => ({
+        source,
+        named: { orderId: source.id, side: source.side, price: source.price, nativeSize: book.nativeRemaining(source) },
+      })),
+    ...(book.extraEntries ?? [])
+      .filter((entry) => entry.side === candidate.side && !entry.closeOnly)
+      .map((source) => ({
+        source,
+        named: {
+          orderId: source.id ?? book.reservationOf?.(source)?.orderId,
+          side: source.side,
+          price: source.trigger ?? source.price,
+          nativeSize: source.nativeSize,
+          ...(source.filled ? { filled: true as const } : {}),
+        },
+      })),
+  ];
+  const named = sources.filter((cause) => entries.some((entry) => sameEntry(entry, cause.named)));
+  const canCancel = (cause: BeyondCause) =>
+    cause.named.orderId !== undefined &&
+    mayRest(book, cause) &&
+    !book.orders.some((order) => order.id === cause.named.orderId && order.status === OrderStatus.Canceling);
+  const at = (cancelled: readonly BeyondCause[]) => {
+    const resting = cancelled.filter(canCancel);
+    const ids = new Set(resting.map((cause) => cause.named.orderId));
+    const removed = new Set(
+      sources
+        .filter((cause) => canCancel(cause) && (resting.includes(cause) || ids.has(cause.named.orderId)))
+        .map((cause) => cause.source),
+    );
+    // Cancel all resting layers of the order, preserving heard fills and market sends even with the same id.
+    return decideWithBracketOnly(
+      {
+        ...book,
+        orders: book.orders.filter((order) => !removed.has(order)),
+        extraEntries: book.extraEntries?.filter((entry) => !removed.has(entry)),
+      },
+      candidate,
+    ).decision;
+  };
+  const passes = (result: EnforcedRiskDecision) => result.kind === 'allow' || result.kind === 'fits';
+  const cleared = at(named);
+  if (entries.length > 0 && named.every((cause) => cause.named.filled || canCancel(cause)) && passes(cleared)) {
+    const checked = [
+      ...cancellableEntries(book, side)
+        .filter((entry) => named.some((cause) => canCancel(cause) && sameEntry(entry, cause.named)))
+        .map((entry) => ({ ...entries.find((own) => !own.filled && sameEntry(own, entry)), ...entry })),
+      ...entries.filter((entry) => entry.filled),
+    ];
+    return { message: refusalText(decision.reason, checked), entries: checked };
+  }
+  const cancellable = sources.filter(canCancel);
+  if (passes(at(cancellable))) {
+    const trimmed = minimalCancel(cancellable, new Set(), (excluded) =>
+      passes(at(cancellable.filter((cause) => excluded.has(cause.source)))),
+    );
+    const cancel = trimmed
+      .map((cause) => cause.named)
+      .filter((entry, i, all) => all.findIndex((other) => sameEntry(entry, other)) === i);
+    return {
+      message: `Cancel the resting ${cancel.length === 1 ? 'entry' : 'entries'} ${listed(cancel.map(describeEntry))}, then retry this order.`,
+      entries: cancel,
+    };
+  }
+  if (entries.length === 0) return undefined;
+  const withoutAll = decideWithBracketOnly(withoutEntries(book, sources), candidate).decision;
+  const own =
+    withoutAll.kind === 'cap'
+      ? `Only ${withoutAll.availableSize} fits within the max loss.`
+      : withoutAll.kind === 'refuse'
+        ? refusalText(withoutAll.reason)
+        : '';
+  const cause = namedEntriesText(
+    entries,
+    (plural) =>
+      decision.reason === 'unknownBracket'
+        ? `so ${plural ? 'their' : 'its'} risk cannot be measured.`
+        : 'so an entry may fill after the trade has closed, with no stop to close it.',
+    false,
+  );
+  const pending = named.some((entry) => !entry.named.filled && !canCancel(entry))
+    ? ' An order update is pending; retry once it arrives.'
+    : '';
+  return { message: `${own} ${cause}${pending}`.trim() };
 };
 
 /** Why a one-way order gets less closing credit than the position offers, for its message. */
@@ -2556,7 +2989,8 @@ export const enforceOpeningRisk = (
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode,
 ): EnforcedRiskOutcome => {
-  const { decision, bracketStop } = decideWithBracket(book, candidate);
+  const result = decideWithBracket(book, candidate);
+  const { decision, bracketStop } = result;
   const sent = (opening: number, capped: boolean): EnforcedRiskOutcome => {
     const sends = sendsOf(book, candidate, decision, opening, bracketStop);
     return {
@@ -2572,12 +3006,13 @@ export const enforceOpeningRisk = (
   const refused = () => ({
     send: false as const,
     decision,
-    message: openingRefusalMessage(
+    ...openingRefusalMessage(
       decision,
       closingDeniedOf(book, candidate, decision.reducingSize),
       decision.kind === 'refuse' && decision.reason === 'restingNeedsStop'
         ? restingNeedsStopAdvice(book, candidate)
         : undefined,
+      'refusalAdvice' in result ? result.refusalAdvice : undefined,
     ),
   });
   if (mode === 'refuse') return refused();
@@ -2598,6 +3033,8 @@ export interface EnforcedRiskBudget {
   readonly restingEntriesRisk: number;
   readonly entriesBeyondLastStop: number;
   readonly slices: readonly EnforcedRiskStopSlice[];
+  /** Present when named entries leave the trade unbounded; hosts show this beside the budget. */
+  readonly warning?: EnforcedRiskWarning;
   /** The largest new opening order at `assumedFill`, when one was given and the policy is enforced. */
   readonly availableSize?: number;
   /**
@@ -2650,6 +3087,7 @@ export const readEnforcedRiskBudget = (
       bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
     entriesBeyondLastStop: model.entriesBeyondLastStop,
     slices: model.slices,
+    ...(bounded ? {} : { warning: unboundedTradeWarning(model) }),
     ...available,
   };
 };
@@ -2671,23 +3109,23 @@ export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: Positio
 
 /**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
- * the walk does not price, nothing is: Infinity.
+ * the walk does not price, or term worlds that exceed the search without a bound, nothing is: Infinity.
  */
 const stoppedLoss = (model: TradeModel) =>
-  Number.isFinite(model.committedLoss) || model.tiesUnpriced
+  Number.isFinite(model.committedLoss) || model.worldsUnpriced
     ? model.committedLoss
     : model.slices.reduce((total, s) => total + s.loss, 0);
 
 /**
  * What an edit is held to besides the max loss: the venue's loss before it, never more than its floor (round 5: the
  * committed loss may read the venue high, and an edit within it may raise the venue). Where the venue is surely
- * unbounded before, `unbounded`. A reading unbounded through unpriced ties bounds nothing (review B B2), nor one that
+ * unbounded before, `unbounded`. Unpriced term worlds or ties bound nothing (review B B2), nor a reading that
  * does not price the edited stop.
  */
 const boundBefore = (model: TradeModel, unbounded: number) =>
   // a stop the walk does not price before (one it cannot find, or a stop-limit left on the wrong side) is no part of
   // the floor's world
-  model.tiesUnpriced || !model.overrideStopPriced
+  model.worldsUnpriced || !model.overrideStopPriced
     ? -Infinity
     : model.venueFloor === Infinity
       ? unbounded
@@ -2720,7 +3158,7 @@ export const maxLossStopPrice = (
     const model = modelTrade(book, side, policy, position, {
       stopOverride: { orderId: stopOrderId, price, nativeSize },
     });
-    return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + EPSILON;
+    return !model.unknown && model.overrideStopPriced && stoppedLoss(model) <= model.maxLoss + LOSS_EPSILON;
   };
   const near = firstTickPast(reference, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
@@ -2900,7 +3338,9 @@ export const autoStopPrice = (
     });
     if (model.unknown) unknown = true;
     return (
-      coversEveryEntry(model) && Number.isFinite(model.committedLoss) && model.committedLoss <= model.maxLoss + EPSILON
+      coversEveryEntry(model) &&
+      Number.isFinite(model.committedLoss) &&
+      model.committedLoss <= model.maxLoss + LOSS_EPSILON
     );
   };
   const near = firstTickPast(deepest, tick, isLong);
@@ -3043,19 +3483,27 @@ export type EnforcedRiskStopEditDecision =
   | {
       readonly kind: 'allow';
       /**
-       * A close by stop with entries resting (TEAL-495): the stop moved past the market fires at once and closes the
-       * trade, and each entry named may then reopen it, with that stop gone. The host shows `message` with the edit.
+       * A close may leave entries able to reopen the trade; a risk-reducing edit may leave it unbounded.
+       * The host shows `message` with the edit and names the entries needing protection.
        */
-      readonly warning?: { readonly message: string; readonly entries: readonly EnforcedRiskUnknownBracketEntry[] };
+      readonly warning?: EnforcedRiskWarning;
     }
   /** UI edits: the farthest price, or with a smaller size the smallest size, that keeps the max loss. */
-  | { readonly kind: 'snap'; readonly price: number; readonly nativeSize?: number }
+  | {
+      readonly kind: 'snap';
+      readonly price: number;
+      readonly nativeSize?: number;
+      readonly warning?: EnforcedRiskWarning;
+    }
   | {
       readonly kind: 'refuse';
       readonly reason: EnforcedRiskStopEditRefusal;
       readonly maxLossPrice: number | null;
       /** What the host shows the trader; shared so every client says the same thing. */
       readonly message: string;
+      readonly warning?: EnforcedRiskWarning;
+      /** Additive localization metadata; unknown kinds fall back to `message`. */
+      readonly messageInfo?: EnforcedRiskMessageInfo;
       /**
        * With `unknownBracket`: the entries whose stop loss cannot be read. With `beyondLastStop`: the entries that
        * would fill after the stops close the trade, to cancel first. With `exceedsMaxLoss` from a stop moved closer: the
@@ -3078,26 +3526,40 @@ const STOP_NOT_FOUND_TEXT = 'That stop is not a working stop loss on this trade,
 /** `closerWorks` false: with entries on the side a closer stop is modelled too, and the same gap refuses it. */
 const refuseFarther = (
   reason: EnforcedRiskStopEditRefusal,
-  why: string,
+  why: EnforcedRiskMessage,
   closerWorks = true,
 ): EnforcedRiskStopEditDecision => ({
   kind: 'refuse',
   reason,
   maxLossPrice: null,
-  message: closerWorks ? `Stop not moved farther. ${why} ${STOP_CLOSER_STILL_WORKS}` : `Stop not moved farther. ${why}`,
+  ...riskMessage(
+    {
+      kind: 'stopEditRefused',
+      params: { action: 'moveFarther', why: why.messageInfo, recovery: closerWorks ? 'closer' : 'none' },
+    },
+    closerWorks
+      ? `Stop not moved farther. ${why.message} ${STOP_CLOSER_STILL_WORKS}`
+      : `Stop not moved farther. ${why.message}`,
+  ),
 });
 
 const refuseSmaller = (
   reason: EnforcedRiskStopEditRefusal,
-  why: string,
+  why: EnforcedRiskMessage,
   closerWorks = true,
 ): EnforcedRiskStopEditDecision => ({
   kind: 'refuse',
   reason,
   maxLossPrice: null,
-  message: closerWorks
-    ? `Stop not made smaller. ${why} A larger stop, or moving it closer, still works.`
-    : `Stop not made smaller. ${why}`,
+  ...riskMessage(
+    {
+      kind: 'stopEditRefused',
+      params: { action: 'makeSmaller', why: why.messageInfo, recovery: closerWorks ? 'largerOrCloser' : 'none' },
+    },
+    closerWorks
+      ? `Stop not made smaller. ${why.message} A larger stop, or moving it closer, still works.`
+      : `Stop not made smaller. ${why.message}`,
+  ),
 });
 
 /** With entries resting, a lowering edit is modelled; cancelling them, or a stop past the market, needs no model. */
@@ -3106,13 +3568,23 @@ const LOWERING_WAY_OUT = "Cancel this side's resting entries first, or move the 
 /** A stop edit closer, or larger and not farther, refused. */
 const refuseLowering =
   (larger: boolean) =>
-  (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
+  (reason: EnforcedRiskStopEditRefusal, why: EnforcedRiskMessage): EnforcedRiskStopEditDecision => ({
     kind: 'refuse',
     reason,
     maxLossPrice: null,
-    message: `${larger ? 'Stop not made larger.' : 'Stop not moved.'} ${why}${
-      reason === 'invalidFeeOrBuffer' || reason === 'stopNotFound' ? ` ${LOWERING_WAY_OUT}` : ''
-    }`,
+    ...riskMessage(
+      {
+        kind: 'stopEditRefused',
+        params: {
+          action: larger ? 'makeLarger' : 'move',
+          why: why.messageInfo,
+          recovery: reason === 'invalidFeeOrBuffer' || reason === 'stopNotFound' ? 'cancelOrPastMarket' : 'none',
+        },
+      },
+      `${larger ? 'Stop not made larger.' : 'Stop not moved.'} ${why.message}${
+        reason === 'invalidFeeOrBuffer' || reason === 'stopNotFound' ? ` ${LOWERING_WAY_OUT}` : ''
+      }`,
+    ),
   });
 
 /**
@@ -3170,6 +3642,7 @@ const closeByStop = (book: EnforcedRiskBook, side: PositionSide): EnforcedRiskSt
   return {
     kind: 'allow',
     warning: {
+      messageInfo: { kind: 'stopCloseWarning', params: { entries } },
       message: `Past the market this stop fires at once. The resting ${plural ? 'entries' : 'entry'} ${listed(entries.map(describeEntry))} may then fill without it. Cancel ${plural ? 'them' : 'it'} if the trade is done.`,
       entries,
     },
@@ -3338,30 +3811,72 @@ const strandedEntriesText = (
 
 /**
  * A closer stop edit refused at the requested price: the price nearest it, on the tick and between it and the old
- * price, that `coveredAt` passes (a bisection, so the nearest wherever those prices are contiguous; the one returned
- * always passes). Null when none is closer than the old price.
+ * price, that `coveredAt` passes. Search each event interval independently: an unpriced old trigger or a failed
+ * interval never hides a later passing interval. Every returned tick is checked by the same forward decision.
  */
 const coveringStopPrice = (
   edit: EnforcedRiskStopEdit,
   side: PositionSide,
   tick: number,
   coveredAt: (price: number) => boolean,
+  book: EnforcedRiskBook,
 ): number | null => {
   const isLong = side === PositionSide.Long;
-  if (!validPrice(tick) || !coveredAt(edit.fromPrice)) return null;
-  let far = edit.fromPrice;
-  let near = edit.toPrice;
-  for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
-    const mid = (near + far) / 2;
-    if (coveredAt(mid)) far = mid;
-    else near = mid;
+  if (!validPrice(tick)) return null;
+  const low = Math.min(edit.fromPrice, edit.toPrice);
+  const high = Math.max(edit.fromPrice, edit.toPrice);
+  const events: number[] = [low, high, book.referencePrice ?? NaN];
+  for (const order of book.orders) {
+    events.push(order.price, order.stopLoss ?? NaN, order.extra?.conditionalOrderPrice ?? NaN);
+    const worst = book.worstFillOf?.(order);
+    if (worst) events.push(worst.price);
+    const reserved = book.bracketStopOf?.(order);
+    if (typeof reserved === 'number') events.push(reserved);
+    events.push(...(book.knownStopsOf?.(order) ?? []));
   }
-  // rounded away from the market onto the tick, then one tick nearer where that is covered too
-  let price = isLong ? roundDownToMultiple(far, tick) : roundUpToMultiple(far, tick);
-  const nearer = roundToNearestMultiple(isLong ? price + tick : price - tick, tick);
-  if ((isLong ? nearer < edit.toPrice : nearer > edit.toPrice) && coveredAt(nearer)) price = nearer;
-  const closerThanOld = isLong ? price > edit.fromPrice : price < edit.fromPrice;
-  return closerThanOld && coveredAt(price) ? price : null;
+  for (const entry of book.extraEntries ?? []) {
+    events.push(
+      entry.price,
+      entry.trigger ?? NaN,
+      entry.stop ?? NaN,
+      entry.latestRest ?? NaN,
+      entry.worstFill?.price ?? NaN,
+      ...(entry.knownStops ?? []),
+    );
+  }
+  events.push(...Object.values(book.plannedStops ?? {}), ...Object.values(book.farthestBrackets ?? {}));
+  const limit = book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice;
+  if (validPrice(limit) && book.policy.kind === 'enforced') {
+    events.push(limit / (1 + ((isLong ? -1 : 1) * book.policy.bufferBps) / 10_000));
+  }
+  const first = Math.floor(low / tick + EPSILON) + 1;
+  const last = Math.ceil(high / tick - EPSILON) - 1;
+  if (first > last) return null;
+  const cuts = new Set([first, last]);
+  for (const event of events) {
+    if (!Number.isFinite(event) || event < low || event > high) continue;
+    for (const k of [Math.floor(event / tick), Math.ceil(event / tick)]) {
+      for (const at of [k - 1, k, k + 1]) if (at >= first && at <= last) cuts.add(at);
+    }
+  }
+  const ticks = [...cuts].sort((a, b) => (isLong ? b - a : a - b));
+  const fits = (k: number) => coveredAt(roundToNearestMultiple(k * tick, tick));
+  for (let i = 0; i < ticks.length; i++) {
+    const near = ticks[i];
+    if (fits(near)) return roundToNearestMultiple(near * tick, tick);
+    const far = ticks[i + 1];
+    if (far === undefined || Math.abs(far - near) <= 1 || !fits(far)) continue;
+    let failed = near;
+    let passed = far;
+    while (Math.abs(failed - passed) > 1) {
+      const mid = Math.floor((failed + passed) / 2);
+      if (fits(mid)) passed = mid;
+      else failed = mid;
+    }
+    const price = roundToNearestMultiple(passed * tick, tick);
+    if (coveredAt(price)) return price;
+  }
+  return null;
 };
 
 /** How the edit changes the stop's size; unknown when it is not provably larger and cannot be read. */
@@ -3623,14 +4138,14 @@ const decideLoweringStopEdit = (
     // unbounded reading from tied prices or from entries beyond the last stop never does (review B B2, round 4), nor one
     // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that)
     const withinLoss = Number.isFinite(rest.committedLoss)
-      ? rest.committedLoss <= Math.max(rest.maxLoss, boundBefore(restWas, Infinity)) + EPSILON
+      ? rest.committedLoss <= Math.max(rest.maxLoss, boundBefore(restWas, Infinity)) + LOSS_EPSILON
       : rest.stopState === 'partially' &&
         restWas.stopState === 'partially' &&
         restWas.venueFloor === Infinity &&
         coversEveryEntry(rest) &&
         Number.isFinite(stoppedLoss(rest)) &&
         Number.isFinite(stoppedLoss(restWas)) &&
-        stoppedLoss(rest) <= Math.max(rest.maxLoss, stoppedLoss(restWas)) + EPSILON;
+        stoppedLoss(rest) <= Math.max(rest.maxLoss, stoppedLoss(restWas)) + LOSS_EPSILON;
     // with those set aside, the old stop left every entry covered and the new one does not, naming none
     const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
     const refused = { rest, fresh: [], strands: true, fits: false };
@@ -3653,14 +4168,24 @@ const decideLoweringStopEdit = (
   const after = judge(edit.toPrice);
   if (after.rest.unknown) {
     const entries = after.rest.unknownBracketEntries;
-    return withEntries(refuseLowering(larger)(after.rest.unknown, refusalText(after.rest.unknown, entries)), entries);
+    return withEntries(
+      refuseLowering(larger)(after.rest.unknown, refusalMessage(after.rest.unknown, entries)),
+      entries,
+    );
   }
   if (after.fits) return { kind: 'allow' };
+  const searchBudget: ExactBudget = { steps: MAX_EXACT_STEPS };
   const nearest = coveringStopPrice(
     edit,
     side,
     book.ctx.market.precision.price,
-    (price) => judge(price, undefined, true).fits,
+    (price) => {
+      const at = walkAt(price);
+      // Exact loss alone cannot clear a stop the public gate cannot price or an unread bracket.
+      if (!at.overrideStopPriced || at.unknown) return false;
+      return judge(price, undefined, true).fits || exactlyAdmits(book, side, { ...edit, toPrice: price }, searchBudget);
+    },
+    book,
   );
   if (mode === 'snap' && nearest !== null) return { kind: 'snap', price: nearest };
   const prefix = larger ? 'Stop not made larger' : 'Stop not moved';
@@ -3691,6 +4216,16 @@ const decideLoweringStopEdit = (
       kind: 'refuse',
       reason: 'beyondLastStop',
       maxLossPrice: null,
+      messageInfo: {
+        kind: 'stopEntriesStranded',
+        params: {
+          action: larger ? 'makeLarger' : 'move',
+          entries,
+          ...(nearest === null ? {} : { covering: nearest }),
+          cancel,
+          pastMarket: !cancel && nearest === null,
+        },
+      },
       message: `${prefix}. ${strandedEntriesText(entries, nearest ?? undefined, cancel)}${
         cancel || nearest !== null ? '' : ` ${PAST_MARKET_TEXT}`
       }`,
@@ -3708,6 +4243,10 @@ const decideLoweringStopEdit = (
     kind: 'refuse',
     reason: 'exceedsMaxLoss',
     maxLossPrice: nearest,
+    messageInfo: {
+      kind: 'stopLoweringExceedsMaxLoss',
+      params: { action: larger ? 'makeLarger' : 'move', entries: late, nearest },
+    },
     message: `${prefix}: that price risks more than the max loss. ${
       late.length > 0 || nearest !== null ? lateEntriesText(late, nearest) : PAST_MARKET_TEXT
     }`,
@@ -3815,6 +4354,572 @@ const isStopCloser = (
   );
 };
 
+/** Entries, and sized stops a bracket may replace, past which the venue's worlds are not listed (TEAL-491). */
+const MAX_EXACT_ENTRIES = 4;
+const MAX_EXACT_SIZED_STOPS = 3;
+/**
+ * Walk steps one decision spends listing worlds, past which they are not priced: each world is walked in every order at
+ * its ties and of its fills at once, each step once per fill configuration, and an opening's cap walks every size it
+ * tries.
+ */
+const MAX_EXACT_STEPS = 60_000;
+/** What is left of an admission check or search's `MAX_EXACT_STEPS`, shared by its listings. */
+type ExactBudget = { steps: number };
+
+type ExactStop = {
+  readonly id: string;
+  readonly price: number;
+  readonly exit: number;
+  readonly size: number | 'whole';
+  readonly bracket: boolean;
+  readonly position?: true;
+};
+/**
+ * `price`: where it fills on the walk, undefined for what fills at once (held from the start where it fills at all).
+ * `index`: its bit in a world's `kept` mask, undefined where it surely fills (a heard fill). `partial`: it may fill
+ * anything from one lot to its size, the rest never filling (a send in flight, the opening, or a resting entry the
+ * trader cancels once part has filled).
+ */
+type ExactEntry = {
+  readonly id: string;
+  readonly index?: number;
+  readonly price?: number;
+  readonly fillPrice: number;
+  readonly size: number;
+  readonly partial: boolean;
+  readonly bracket?: number;
+};
+/** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
+type ExactScope = 'perOrder' | ReadonlySet<string>;
+type ExactDrop = 'none' | 'all';
+/**
+ * A quantity in each of a world's fill configurations: first every entry that may fill in part filled wholly, then each
+ * such entry alone filled at one lot. With the same flattening branches, total held and each stop's closed size are
+ * affine. A fully closed trade realizes every entry's cost basis, so its loss is affine too (`affineMost`).
+ */
+type ExactConfigs = readonly number[];
+/**
+ * One venue world: the entries kept (`kept`, a mask over the book's entries), the order its fills at once execute in
+ * (`order`), each bracket's scope and what a flat trade drops. `loss`: its worst over every order at its ties and every
+ * fill size, Infinity where one leaves size open. `leaves`: each bounded order's loss in each fill configuration.
+ * `partial`: some kept entry may fill in part. `stranded`: the most of each lot (`position`, or an entry's) any order
+ * leaves open, and `closed` the most its stops realize in any order, both with every entry filled wholly.
+ */
+interface ExactWorld {
+  readonly kept: number;
+  readonly order: string;
+  readonly scopes: ReadonlyMap<string, ExactScope>;
+  readonly drop: ExactDrop;
+  readonly loss: number;
+  readonly leaves: readonly ExactConfigs[];
+  readonly partial: boolean;
+  readonly closed: number;
+  readonly stranded: ReadonlyMap<string, number>;
+}
+
+/** The most an affine quantity reaches over the fill box, from its value in each configuration (`ExactConfigs`). */
+const affineMost = (values: ExactConfigs): number =>
+  values.reduce((most, value, c) => (c === 0 ? most : most + Math.max(0, value - values[0])), values[0]);
+/** The least, likewise. */
+const affineLeast = (values: ExactConfigs): number =>
+  values.reduce((least, value, c) => (c === 0 ? least : least + Math.min(0, value - values[0])), values[0]);
+
+/** Every order of `items`. */
+const orderings = <T>(items: readonly T[]): T[][] =>
+  items.length <= 1
+    ? [[...items]]
+    : items.flatMap((item, i) =>
+        orderings([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+      );
+
+/**
+ * The venue's worlds (TEAL-491), on a book whose every order the venue holds as the book shows it: venue stops, resting
+ * limit entries on the loss side and market sends in flight, each entry's own bracket known (or known to be none),
+ * nothing reserved at other terms, amended unanswered or filled unheard. A world is the entries the trader keeps (any
+ * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
+ * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
+ * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
+ * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
+ * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
+ * where nothing fills at once. At a tied price every order of the events there is walked.
+ * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
+ *
+ * Each kept entry but a heard fill may fill only in part, the rest never filling: a sized stop (or a bracket left
+ * standing once flat) then closes the trade where the whole fill would not, and drops what a flat drops. Each world is
+ * walked in every fill configuration (`ExactConfigs`) at once. Where every branch agrees across the configurations at
+ * every fill between one lot and the whole, each order's loss is affine in the fills and its worst is at a corner;
+ * where one may branch either way (a sized stop flattens some fills and not others), the listing is undefined. A
+ * resting entry that may fill in part at a stop's or bracket's own price, the rest after it, is not listed either, nor
+ * a book whose independent bracket scopes exceed the work budget. Undefined too where the book is not such a book or
+ * its worlds are past the bounds above: the strict walk then decides alone.
+ */
+const exactVenueWorlds = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  position: SidePosition,
+  override?: { readonly orderId: string; readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
+  /** An opening that fills at once, held from the start with its own attached stop as its bracket, if any. */
+  opening?: { readonly legs: readonly EnforcedRiskLeg[]; readonly attachedStop?: number },
+  budget: ExactBudget = { steps: MAX_EXACT_STEPS },
+):
+  | { readonly worlds: readonly ExactWorld[]; readonly sized: ReadonlySet<string>; readonly maxLoss: number }
+  | undefined => {
+  const { ctx } = book;
+  const reference = book.referencePrice;
+  if (!validPrice(reference)) return undefined;
+  const isLong = side === PositionSide.Long;
+  const entrySide = entrySideOf(side);
+  const buffer = policy.bufferBps / 10_000;
+  const feeRate = takerFeeOf(ctx);
+  /** The least a fill may be; an entry no larger fills wholly or not at all. */
+  const lot = book.lotStep;
+  const mayPart = (size: number) => !validPrice(lot) || size > lot + EPSILON;
+  /** `a` is reached after `b` as price walks toward the stops. */
+  const after = (a: number, b: number) => (isLong ? a < b : a > b);
+  const marketExit = (price: number) => price * (isLong ? 1 - buffer : 1 + buffer);
+  const fee = (size: number, price: number) => Math.abs(positionValueInRiskCurrency(ctx, size, price)) * feeRate;
+  const loss = (size: number, entry: number, exit: number) => -pnlInRiskCurrency(ctx, size, entry, exit, isLong);
+  const stops: ExactStop[] = [];
+  const entries: ExactEntry[] = [];
+  let optional = 0;
+  let overridden = false;
+  let firesAtOnce = false;
+  for (const order of book.orders) {
+    if (order.side === entrySide) {
+      if (order.reduceOnly || order.close || !WORKING_ENTRY.has(order.status)) continue;
+      const size = book.nativeRemaining(order);
+      if (size === 0) continue;
+      if (order.type !== OrderType.Limit || !validPrice(order.price) || !after(order.price, reference))
+        return undefined;
+      if (!validSize(size) || book.worstFillOf?.(order) || book.bracketUnreadOf?.(order)) return undefined;
+      if ((book.knownStopsOf?.(order) ?? []).length > 0) return undefined;
+      const reserved = book.bracketStopOf?.(order);
+      const rowStop = validOrUndefined(order.stopLoss);
+      // the venue holds one bracket the gate can name, or surely none
+      let bracket: number | undefined;
+      if (reserved === null) {
+        if (rowStop !== undefined) return undefined;
+      } else if (reserved === undefined) {
+        if (rowStop === undefined) return undefined;
+        bracket = rowStop;
+      } else {
+        if (!validPrice(reserved) || (rowStop !== undefined && rowStop !== reserved)) return undefined;
+        bracket = reserved;
+      }
+      if (bracket !== undefined && !after(bracket, order.price)) return undefined;
+      entries.push({
+        id: `entry:${entries.length}`,
+        index: optional++,
+        price: order.price,
+        fillPrice: order.price,
+        size,
+        partial: mayPart(size),
+        ...(bracket === undefined ? {} : { bracket }),
+      });
+      continue;
+    }
+    if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
+    const own = override?.orderId === order.id ? override : undefined;
+    const full =
+      own?.nativeSize === undefined ? order.close === true || order.amount === 0 : own.nativeSize === 'whole';
+    if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
+    const ownTrigger = own ? own.price : order.price;
+    if (!validPrice(ownTrigger)) return undefined;
+    // past the market a stop fires at once, first, at the market (TEAL-495); a take profit there is no stop
+    const firesNow = !after(ownTrigger, reference);
+    if (firesNow && (own || !LOSS_SIDE_STOP.has(order.type))) {
+      if (own) return undefined;
+      continue;
+    }
+    const trigger = firesNow ? reference : ownTrigger;
+    const limit = order.extra?.conditionalOrderPrice;
+    // a limit on the wrong side of its trigger never fills as protection
+    if (validPrice(limit) && (isLong ? limit > trigger : limit < trigger)) {
+      if (own) overridden = true;
+      continue;
+    }
+    const size = full ? 'whole' : typeof own?.nativeSize === 'number' ? own.nativeSize : book.nativeRemaining(order);
+    if (own) overridden = true;
+    if (size === 0) continue;
+    if (size !== 'whole' && !validSize(size)) return undefined;
+    if (firesNow) firesAtOnce = true;
+    const buffered = marketExit(trigger);
+    // fired at once, a limit short of the market is marketable and fills there
+    const exit = !firesNow && validPrice(limit) && (isLong ? limit < buffered : limit > buffered) ? limit : buffered;
+    stops.push({
+      id: order.id,
+      price: trigger,
+      exit,
+      size,
+      bracket: false,
+      ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
+    });
+  }
+  // a market send in flight fills at once, if at all, at the market less the buffer; a heard one surely does
+  for (const entry of book.extraEntries ?? []) {
+    if (entry.side !== entrySide || entry.closeOnly || entry.nativeSize === 0) continue;
+    if (!validSize(entry.nativeSize) || !entry.marketFilled || entry.trigger !== undefined) return undefined;
+    if (entry.worstFill || entry.latestRest !== undefined || entry.alternateTerms || entry.bracketUnread)
+      return undefined;
+    if (entry.stop === undefined) return undefined;
+    const bracket = entry.stop ?? undefined;
+    if (bracket !== undefined && !(validPrice(bracket) && after(bracket, reference))) return undefined;
+    if ((entry.knownStops ?? []).some((known) => known !== bracket)) return undefined;
+    const fillPrice = (validPrice(entry.price) ? entry.price : reference) * (isLong ? 1 + buffer : 1 - buffer);
+    entries.push({
+      id: `entry:${entries.length}`,
+      ...(entry.filled ? {} : { index: optional++ }),
+      fillPrice,
+      size: entry.nativeSize,
+      partial: !entry.filled && mayPart(entry.nativeSize),
+      ...(bracket === undefined ? {} : { bracket }),
+    });
+  }
+  if (opening) {
+    const bracket = opening.attachedStop;
+    if (bracket !== undefined && !(validPrice(bracket) && after(bracket, reference))) return undefined;
+    for (const leg of opening.legs) {
+      if (leg.nativeSize === 0) continue;
+      if (!validSize(leg.nativeSize) || !leg.marketFilled || leg.trigger !== undefined) return undefined;
+      entries.push({
+        id: `opening:${entries.length}`,
+        fillPrice: (validPrice(leg.price) ? leg.price : reference) * (isLong ? 1 + buffer : 1 - buffer),
+        size: leg.nativeSize,
+        partial: mayPart(leg.nativeSize),
+        ...(bracket === undefined ? {} : { bracket }),
+      });
+    }
+  }
+  if ((override && !overridden) || stops.length === 0 || entries.length > MAX_EXACT_ENTRIES) return undefined;
+  // what fills at once may fill before a stop that fires at once or after it: the gate prices neither order (TEAL-495)
+  if (firesAtOnce && entries.some((entry) => entry.price === undefined)) return undefined;
+  // a part filling at a stop's price before it fires and the rest after it is no world listed here
+  const triggers = new Set([...stops.map((stop) => stop.price), ...entries.flatMap((entry) => entry.bracket ?? [])]);
+  if (entries.some((entry) => entry.partial && entry.price !== undefined && triggers.has(entry.price)))
+    return undefined;
+  if (!validPrice(lot) && entries.some((entry) => entry.partial)) return undefined;
+  // an inverse trade valued in quote realizes a loss that depends on which lots each stop closes: not affine in the fills
+  if (ctx.balanceInQuote && ctx.market.isInverse && entries.some((entry) => entry.partial)) return undefined;
+  const sizedIds = stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.id]));
+  if (sizedIds.length > MAX_EXACT_SIZED_STOPS) return undefined;
+  const bracketed = entries.some((entry) => entry.bracket !== undefined);
+  const scopeChoices: ExactScope[] = ['perOrder'];
+  if (bracketed) {
+    for (let set = 0; set < 1 << sizedIds.length; set++) {
+      scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
+    }
+  }
+  const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
+  function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
+    const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
+    if (entry === undefined) {
+      yield new Map();
+      return;
+    }
+    for (const remaining of bracketScopes(rest)) {
+      for (const scope of scopeChoices) yield new Map([...remaining, [entry.id, scope]]);
+    }
+  }
+  const maxLoss = [
+    reference,
+    ...stops.map((stop) => stop.exit),
+    ...entries.flatMap((entry) => (entry.bracket === undefined ? [] : [marketExit(entry.bracket)])),
+  ]
+    .map((price) => resolveMaxLoss(book, side, policy.maxLoss, price))
+    .reduce((least, value) => Math.min(least, value));
+  type WalkStop = Omit<ExactStop, 'size'> & { readonly size: ExactConfigs | 'whole' };
+  type WalkLot = { readonly sizes: number[]; readonly price: number; readonly id: string };
+  const walkWorld = (
+    kept: number,
+    order: readonly ExactEntry[],
+    filled: readonly ExactEntry[],
+    scopes: ReadonlyMap<string, ExactScope>,
+    drop: ExactDrop,
+  ): ExactWorld => {
+    const parts = filled.filter((entry) => entry.partial);
+    const configs = parts.length + 1;
+    /** An entry's fill in each configuration: whole, but one lot where it alone fills in part. */
+    const sizesOf = (entry: ExactEntry): number[] =>
+      Array.from({ length: configs }, (_, c) => (c > 0 && parts[c - 1] === entry ? (lot as number) : entry.size));
+    const sum = (lots: readonly WalkLot[]) =>
+      Array.from({ length: configs }, (_, c) => lots.reduce((total, held) => total + held.sizes[c], 0));
+    /** Whether an affine quantity is at most nothing at every fill; it may not vary. */
+    const surelyNone = (values: ExactConfigs): boolean => {
+      if (affineMost(values) <= EPSILON) return true;
+      if (affineLeast(values) > EPSILON) return false;
+      throw new RangeError('exact venue walk branches within a fill');
+    };
+    /** A filled entry's bracket joins the stops: its own size, or the whole trade in place of the stops it replaces. */
+    const bracketOn = (live: readonly WalkStop[], entry: ExactEntry): readonly WalkStop[] => {
+      if (entry.bracket === undefined) return live;
+      const scope = scopes.get(entry.id)!;
+      const own = { id: `bracket:${entry.id}`, price: entry.bracket, exit: marketExit(entry.bracket), bracket: true };
+      return scope === 'perOrder'
+        ? [...live, { ...own, size: sizesOf(entry) }]
+        : [
+            ...live.filter((stop) => !stop.bracket && stop.size !== 'whole' && !scope.has(stop.id)),
+            { ...own, size: 'whole' as const, position: true },
+          ];
+    };
+    let worst = -Infinity;
+    let closedMost = 0;
+    const stranded = new Map<string, number>();
+    const leaves = new Map<string, ExactConfigs>();
+    const walk = (
+      lots: readonly WalkLot[],
+      total: ExactConfigs,
+      live: readonly WalkStop[],
+      queue: readonly ExactEntry[],
+    ) => {
+      budget.steps -= configs;
+      if (budget.steps < 0) throw new RangeError('exact venue walk past its bound');
+      let price: number | undefined;
+      for (const item of [...queue, ...live]) {
+        if (item.price !== undefined && (price === undefined || after(price, item.price))) price = item.price;
+      }
+      if (price === undefined) {
+        closedMost = Math.max(closedMost, total[0]);
+        if (!surelyNone(sum(lots))) {
+          for (const held of lots) {
+            if (held.sizes[0] > EPSILON) stranded.set(held.id, Math.max(stranded.get(held.id) ?? 0, held.sizes[0]));
+          }
+          worst = Infinity;
+          return;
+        }
+        leaves.set(total.join(), total);
+        worst = Math.max(worst, affineMost(total));
+        return;
+      }
+      for (const entry of queue) {
+        if (entry.price !== price) continue;
+        const sizes = sizesOf(entry);
+        walk(
+          [...lots, { sizes, price: entry.fillPrice, id: entry.id }],
+          total.map((value, c) => value + fee(sizes[c], entry.fillPrice)),
+          bracketOn(live, entry),
+          queue.filter((other) => other !== entry),
+        );
+      }
+      for (const stop of live) {
+        if (stop.price !== price) continue;
+        const heldSizes = sum(lots);
+        // closing all it holds flattens the trade; the stop's size decides that alike at every fill
+        const flat =
+          stop.size === 'whole' || surelyNone(heldSizes.map((size, c) => size - (stop.size as ExactConfigs)[c]));
+        const held = lots.map((lot) => ({ ...lot, sizes: [...lot.sizes] }));
+        const closed = total.map((value, c) => {
+          let left = flat ? heldSizes[c] : (stop.size as ExactConfigs)[c];
+          let sum = value + fee(left, stop.exit);
+          for (const lot of held) {
+            if (left <= EPSILON) break;
+            const take = Math.min(lot.sizes[c], left);
+            sum += loss(take, lot.price, stop.exit);
+            lot.sizes[c] -= take;
+            left -= take;
+          }
+          return sum;
+        });
+        let rest = live.filter((other) => other !== stop);
+        if (flat) {
+          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
+        }
+        walk(
+          held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
+          closed,
+          rest,
+          queue,
+        );
+      }
+    };
+    walk(
+      [
+        ...position.lots.map((lot) => ({
+          sizes: Array<number>(configs).fill(lot.size),
+          price: lot.price,
+          id: 'position',
+        })),
+        ...order.map((entry) => ({ sizes: sizesOf(entry), price: entry.fillPrice, id: entry.id })),
+      ],
+      order.reduce((total, entry) => {
+        const sizes = sizesOf(entry);
+        return total.map((value, c) => value + fee(sizes[c], entry.fillPrice));
+      }, Array<number>(configs).fill(0)),
+      order.reduce<readonly WalkStop[]>(
+        bracketOn,
+        stops
+          .filter((stop) => !stop.position || position.nativeSize > EPSILON)
+          .map((stop) => ({
+            ...stop,
+            size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
+          })),
+      ),
+      filled.filter((entry) => entry.price !== undefined),
+    );
+    return {
+      kept,
+      order: order.map((entry) => entry.id).join(),
+      scopes,
+      drop,
+      loss: worst,
+      leaves: [...leaves.values()],
+      partial: configs > 1,
+      closed: closedMost,
+      stranded,
+    };
+  };
+  const worlds: ExactWorld[] = [];
+  try {
+    for (let kept = 0; kept < 1 << optional; kept++) {
+      const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
+      for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
+        for (const scopes of bracketScopes(filled)) {
+          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+  return { worlds, sized: new Set(sizedIds), maxLoss };
+};
+
+/**
+ * A stop edit the strict walk refuses passes where the venue's worlds can be listed (`exactVenueWorlds`) and none is
+ * worse for it (TEAL-491). Each world after the edit is held to the same world before it (the same entries kept, order
+ * of fills at once, scope and drop), at every fill size. Bounded, it loses no more than the max loss at any fill, or no
+ * more than that world before at every fill: some order before loses at least as much as every order after, at each
+ * fill configuration's corner. Unbounded (only for a stop moved closer at its size, or made larger and not farther,
+ * and only where no kept entry may fill in part), it was unbounded before, leaves no more of any lot open than that
+ * world did, and its stops realize no more than the larger of the max loss and what they realized before. A stop
+ * resized between sized and whole is the same world whichever way a bracket would have treated it, held to the less of
+ * the two before. The strict walk over-reads where it assumes a bracket replaced the stops before any bracketed entry
+ * filled; listing every world reads the venue itself.
+ */
+const exactlyAdmits = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  budget: ExactBudget = { steps: MAX_EXACT_STEPS },
+): boolean => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || !book.positionsLoaded || !validPrice(book.referencePrice)) return false;
+  if (!conversionReady(ctx) || !costsReady(ctx, policy) || !validPrice(edit.toPrice) || !validPrice(edit.fromPrice)) {
+    return false;
+  }
+  const position = sidePosition(book, side);
+  if (position === null) return false;
+  const was = exactVenueWorlds(
+    book,
+    side,
+    policy,
+    position,
+    {
+      orderId: edit.orderId,
+      price: edit.fromPrice,
+      nativeSize: edit.fromNativeSize,
+    },
+    undefined,
+    budget,
+  );
+  if (was === undefined) return false;
+  const now = exactVenueWorlds(
+    book,
+    side,
+    policy,
+    position,
+    {
+      orderId: edit.orderId,
+      price: edit.toPrice,
+      nativeSize: edit.toNativeSize,
+    },
+    undefined,
+    budget,
+  );
+  if (now === undefined) return false;
+  // only a stop moved closer at its size, or made larger and not farther, may leave a world unbounded that already was
+  const size = stopSizeChange(edit);
+  const lowers =
+    size === 'larger'
+      ? !(side === PositionSide.Long ? edit.toPrice < edit.fromPrice : edit.toPrice > edit.fromPrice)
+      : size === 'same' && (side === PositionSide.Long ? edit.toPrice > edit.fromPrice : edit.toPrice < edit.fromPrice);
+  const keyOf = ({ kept, order, scopes, drop }: ExactWorld) =>
+    JSON.stringify([
+      kept,
+      order,
+      [...scopes].map(([entry, scope]) => [
+        entry,
+        scope === 'perOrder' ? scope : [...scope].filter((id) => was.sized.has(id) && now.sized.has(id)).sort(),
+      ]),
+      drop,
+    ]);
+  const before = new Map<string, ExactWorld[]>();
+  for (const world of was.worlds) before.set(keyOf(world), [...(before.get(keyOf(world)) ?? []), world]);
+  const maxLoss = Math.min(was.maxLoss, now.maxLoss);
+  return now.worlds.every((world) => {
+    const paired = before.get(keyOf(world));
+    if (paired === undefined) return false;
+    if (Number.isFinite(world.loss)) {
+      if (world.loss <= maxLoss + LOSS_EPSILON) return true;
+      // no worse than before at any fill: the configurations line up, the same entries filling in part in both
+      return paired.every(
+        (old) =>
+          old.loss === Infinity ||
+          old.leaves.some((was) =>
+            world.leaves.every((leaf) => affineMost(leaf.map((value, c) => value - was[c])) <= LOSS_EPSILON),
+          ),
+      );
+    }
+    return (
+      lowers &&
+      !world.partial &&
+      paired.every(
+        (old) =>
+          old.loss === Infinity &&
+          !old.partial &&
+          [...world.stranded].every(([lot, size]) => size <= (old.stranded.get(lot) ?? 0) + EPSILON),
+      ) &&
+      world.closed <= Math.max(maxLoss, Math.min(...paired.map((old) => old.closed))) + LOSS_EPSILON
+    );
+  });
+};
+
+/**
+ * A stop moved farther at its size, refused over the max loss or snapped: the farthest tick toward the asked price,
+ * past what the strict walk names, that the venue's listed worlds admit (`exactlyAdmits`), by bisection over the ticks
+ * with one budget. The price returned is walked; undefined where none past the strict walk's is found.
+ */
+const exactFarthestStop = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  decision: Extract<EnforcedRiskStopEditDecision, { kind: 'snap' | 'refuse' }>,
+): number | undefined => {
+  if (stopSizeChange(edit) !== 'same' || !validPrice(edit.fromPrice) || !validPrice(edit.toPrice)) return undefined;
+  if (decision.kind === 'refuse' && decision.reason === 'beyondLastStop') return undefined;
+  const isLong = side === PositionSide.Long;
+  if (!(isLong ? edit.toPrice < edit.fromPrice : edit.toPrice > edit.fromPrice)) return undefined;
+  const tick = book.ctx.market.precision.price;
+  if (!validPrice(tick)) return undefined;
+  const strict = decision.kind === 'snap' ? decision.price : (decision.maxLossPrice ?? edit.fromPrice);
+  const direction = isLong ? -1 : 1;
+  const priceAt = (ticks: number) => roundToNearestMultiple(strict + direction * ticks * tick, tick);
+  const budget: ExactBudget = { steps: MAX_EXACT_STEPS };
+  // lo: ticks past the strict price known to pass (0: the strict price); hi: the most that might
+  let lo = 0;
+  let hi = Math.floor(Math.abs(edit.toPrice - strict) / tick - EPSILON);
+  while (lo < hi && budget.steps > 0) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (exactlyAdmits(book, side, { ...edit, toPrice: priceAt(mid) }, budget)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? priceAt(lo) : undefined;
+};
+
+/** Refusals the venue's listed worlds may clear: the strict walk read the trade's loss, or an entry stranded, too high. */
+const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'exceedsMaxLoss', 'overRisked']);
+
 /**
  * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, once a larger stop is reduce-only or a
  * close (`notReduceOnly` otherwise: its extra size could open a position), still asks the model (TEAL-485, Luke's
@@ -3840,7 +4945,92 @@ export const decideStopEdit = (
   edit: EnforcedRiskStopEdit,
   mode: 'snap' | 'refuse',
 ): EnforcedRiskStopEditDecision => {
+  const decision = decideStopEditWithFallback(book, side, edit, mode);
+  if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return decision;
+  if (
+    !book.positionsLoaded ||
+    !validPrice(book.referencePrice) ||
+    !conversionReady(book.ctx) ||
+    !costsReady(book.ctx, book.policy)
+  )
+    return decision;
+  const position = sidePosition(book, side);
+  if (position === null) return decision;
+  const warning = unboundedTradeWarning(
+    modelTrade(book, side, book.policy, position, {
+      stopOverride: {
+        orderId: edit.orderId,
+        price: decision.kind === 'refuse' ? edit.fromPrice : decision.kind === 'snap' ? decision.price : edit.toPrice,
+        nativeSize:
+          decision.kind === 'refuse'
+            ? edit.fromNativeSize
+            : decision.kind === 'snap'
+              ? (decision.nativeSize ?? edit.toNativeSize)
+              : edit.toNativeSize,
+      },
+    }),
+  );
+  if (!warning) return decision;
+  if (decision.kind !== 'refuse') {
+    if (!decision.warning) return { ...decision, warning };
+    return {
+      ...decision,
+      warning: {
+        ...warning,
+        entries: [
+          ...decision.warning.entries,
+          ...warning.entries.filter(
+            (entry) =>
+              !decision.warning?.entries.some(
+                (prior) =>
+                  prior.orderId === entry.orderId &&
+                  prior.side === entry.side &&
+                  prior.price === entry.price &&
+                  prior.nativeSize === entry.nativeSize &&
+                  prior.filled === entry.filled,
+              ),
+          ),
+        ],
+        message: `${decision.warning.message} ${warning.message}`,
+        messageInfo: {
+          kind: 'unboundedTrade',
+          params: { entries: warning.entries, preceding: decision.warning.messageInfo },
+        },
+      },
+    };
+  }
+  return {
+    ...decision,
+    warning,
+    message: `${decision.message} ${warning.message}`,
+    messageInfo: {
+      kind: 'stopEditUnbounded',
+      params: { refusal: decision.messageInfo, entries: warning.entries },
+    },
+  };
+};
+
+const decideStopEditWithFallback = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskStopEditDecision => {
   const decision = decideStopEditModelled(book, side, edit, mode);
+  if (decision.kind === 'snap' || (decision.kind === 'refuse' && EXACT_CLEARS.has(decision.reason))) {
+    if (exactlyAdmits(book, side, edit)) return { kind: 'allow' };
+    const farthest = exactFarthestStop(book, side, edit, decision);
+    if (farthest !== undefined && mode === 'snap') return { kind: 'snap', price: farthest };
+    if (farthest !== undefined) {
+      return {
+        kind: 'refuse',
+        reason: 'exceedsMaxLoss',
+        maxLossPrice: farthest,
+        messageInfo: { kind: 'stopPriceExceedsMaxLoss', params: { farthest } },
+        message: `Stop not moved: that price risks more than the max loss. The farthest stop within it is ${farthest}.`,
+      };
+    }
+  }
   // Rule B: where the model cannot judge it (a data gap, or a stop past the market beside an at-once fill), a stop moved
   // closer that crosses no entry's fill is admitted as-is. A known model's refusals stand (TEAL-485).
   return decision.kind === 'refuse' &&
@@ -3875,6 +5065,7 @@ const decideStopEditModelled = (
       kind: 'refuse',
       reason: 'noPrice',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopNewPriceUnreadable', params: {} },
       message: 'Stop not moved: the new stop price cannot be read.',
     };
   }
@@ -3884,6 +5075,7 @@ const decideStopEditModelled = (
       kind: 'refuse',
       reason: 'unknownSize',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopSizeUnreadable', params: {} },
       message: 'Stop not resized: its size cannot be read. A larger stop, or moving it closer, still works.',
     };
   }
@@ -3892,6 +5084,7 @@ const decideStopEditModelled = (
       kind: 'refuse',
       reason: 'notReduceOnly',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopLargerNotReduceOnly', params: {} },
       message:
         'Stop not made larger: it is not reduce-only, so the extra size could open a position. Moving it closer still works.',
     };
@@ -3917,6 +5110,7 @@ const decideStopEditModelled = (
       kind: 'refuse',
       reason: 'noPrice',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopCurrentPriceUnreadable', params: {} },
       message: "Stop not moved: the stop's current price cannot be read.",
     };
   }
@@ -3932,13 +5126,14 @@ const decideStopEditModelled = (
   const limitOnly = lowers && !entriesOnSide;
   const refuse = lowers
     ? refuseLowering(sizeChange === 'larger')
-    : (reason: EnforcedRiskStopEditRefusal, why: string) =>
+    : (reason: EnforcedRiskStopEditRefusal, why: EnforcedRiskMessage) =>
         (sizeChange === 'smaller' ? refuseSmaller : refuseFarther)(reason, why, !entriesOnSide);
   if (sizeChange === 'smaller' && validPrice(reference) && (isLong ? toPrice >= reference : toPrice <= reference)) {
     return {
       kind: 'refuse',
       reason: 'pastMarket',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopSmallerPastMarket', params: {} },
       message:
         'Stop not made smaller: past the market it fires at once, and what it would leave unstopped cannot be measured. Keep its size there, or make it smaller on the loss side of the market.',
     };
@@ -3946,7 +5141,7 @@ const decideStopEditModelled = (
   const gap = stopEditDataGap(book, side, policy, edit);
   if ('reason' in gap) {
     if (limitOnly) return { kind: 'allow' };
-    return withEntries(refuse(gap.reason, refusalText(gap.reason, gap.entries)), gap.entries);
+    return withEntries(refuse(gap.reason, refusalMessage(gap.reason, gap.entries)), gap.entries);
   }
   const { position, before } = gap;
   const walksAt = new Map<number, (excluded?: ReadonlySet<EntrySource>) => TradeModel>();
@@ -3972,6 +5167,7 @@ const decideStopEditModelled = (
         kind: 'refuse',
         reason: 'stopNotFound',
         maxLossPrice: null,
+        messageInfo: { kind: 'stopLimitPastMarket', params: { limit: limit as number } },
         message: `Stop not moved. Its limit at ${limit} is past the market: fired, it would rest unfilled and close nothing.`,
       };
     }
@@ -3983,26 +5179,30 @@ const decideStopEditModelled = (
         fitting !== null &&
         farther &&
         (isLong ? fitting < fromPrice : fitting > fromPrice) &&
-        decideStopEdit(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
+        decideStopEditWithFallback(book, side, { ...edit, toPrice: fitting }, 'refuse').kind === 'allow';
       if (passes && mode === 'snap') return { kind: 'snap', price: fitting };
       if (passes) {
         return {
           kind: 'refuse',
           reason: 'stopNotFound',
           maxLossPrice: fitting,
+          messageInfo: { kind: 'stopLimitExceeded', params: { limit, farthest: fitting } },
           message: `Stop not moved farther: past its limit at ${limit} it would never fill. The farthest stop within the max loss is ${fitting}.`,
         };
       }
     }
     // past its limit no price beyond the old one passes: say so rather than call it no working stop (review A N3)
     if (!lowers && validPrice(limit) && (isLong ? limit > toPrice : limit < toPrice)) {
-      return refuse('stopNotFound', `Past its limit at ${limit} it would never fill.`);
+      return refuse(
+        'stopNotFound',
+        riskMessage({ kind: 'stopPastLimit', params: { limit } }, `Past its limit at ${limit} it would never fill.`),
+      );
     }
-    return refuse('stopNotFound', STOP_NOT_FOUND_TEXT);
+    return refuse('stopNotFound', riskMessage({ kind: 'stopMissing', params: {} }, STOP_NOT_FOUND_TEXT));
   }
   if (after.unknown && sizeChange !== 'smaller') {
     const entries = after.unknownBracketEntries;
-    return withEntries(refuse(after.unknown, refusalText(after.unknown, entries)), entries);
+    return withEntries(refuse(after.unknown, refusalMessage(after.unknown, entries)), entries);
   }
   if (lowers) return decideLoweringStopEdit(book, side, policy, position, before, edit, mode, walkAt);
   if (sizeChange !== 'smaller' && !coversEveryEntry(after)) {
@@ -4013,11 +5213,15 @@ const decideStopEditModelled = (
       causes !== undefined &&
       causes.length > 0 &&
       causes.every((cause) => !cause.named.filled) &&
-      decideStopEdit(withoutEntries(book, causes), side, edit, 'refuse').kind === 'allow';
+      decideStopEditWithFallback(withoutEntries(book, causes), side, edit, 'refuse').kind === 'allow';
     return {
       kind: 'refuse',
       reason: 'beyondLastStop',
       maxLossPrice: null,
+      messageInfo: {
+        kind: 'stopEntriesStranded',
+        params: { action: 'moveFarther', ...(entries === undefined ? {} : { entries }), cancel, pastMarket: false },
+      },
       message: `Stop not moved farther. ${strandedEntriesText(entries, undefined, cancel)}`,
       ...(entries?.length ? { unknownBracketEntries: entries } : {}),
     };
@@ -4027,15 +5231,18 @@ const decideStopEditModelled = (
     const beforeLoss = before.committedLoss;
     const bound = boundBefore(before, -Infinity);
     const fits = (model: TradeModel) =>
-      !model.unknown && model.overrideStopPriced && model.committedLoss <= Math.max(model.maxLoss, bound) + EPSILON;
+      !model.unknown &&
+      model.overrideStopPriced &&
+      model.committedLoss <= Math.max(model.maxLoss, bound) + LOSS_EPSILON;
     if (fits(after)) return { kind: 'allow' };
-    if (!(beforeLoss <= before.maxLoss + EPSILON)) return refuse('overRisked', REFUSAL_TEXT.overRisked);
+    if (!(beforeLoss <= before.maxLoss + LOSS_EPSILON)) return refuse('overRisked', refusalMessage('overRisked'));
     const nativeSize = smallestStopSize(book, side, policy, position, edit, fits);
     if (mode === 'snap' && nativeSize !== null) return { kind: 'snap', price: toPrice, nativeSize };
     return {
       kind: 'refuse',
       reason: 'exceedsMaxLoss',
       maxLossPrice: null,
+      messageInfo: { kind: 'stopSizeExceedsMaxLoss', params: { smallest: nativeSize } },
       message:
         nativeSize === null
           ? 'Stop not made smaller: that size risks more than the max loss.'
@@ -4046,16 +5253,16 @@ const decideStopEditModelled = (
   // A stop that leaves part of the trade unstopped is priced by its stopped part alone only where the venue is surely
   // unbounded before (round 5: where it may close before, an entry's bracket closing the rest, the edit may raise it)
   const keepsBound = (model: TradeModel) =>
-    (before.venueFloor === Infinity && !before.tiesUnpriced) || Number.isFinite(model.committedLoss);
+    (before.venueFloor === Infinity && !before.worldsUnpriced) || Number.isFinite(model.committedLoss);
   // a fixed quote max loss converts at the stop's exit, so the proposed exit sets the cap
   if (
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&
-    stoppedLoss(after) <= Math.max(after.maxLoss, boundBefore(before, beforeLoss)) + EPSILON
+    stoppedLoss(after) <= Math.max(after.maxLoss, boundBefore(before, beforeLoss)) + LOSS_EPSILON
   ) {
     return { kind: 'allow' };
   }
-  if (beforeLoss > before.maxLoss + EPSILON) return refuse('overRisked', REFUSAL_TEXT.overRisked);
+  if (beforeLoss > before.maxLoss + LOSS_EPSILON) return refuse('overRisked', refusalMessage('overRisked'));
   const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   // the max-loss search prices the loss alone: a price that leaves an entry past the last stop is no answer
   const atFitting = fitting === null ? null : walkAt(fitting);
@@ -4065,6 +5272,7 @@ const decideStopEditModelled = (
     kind: 'refuse',
     reason: 'exceedsMaxLoss',
     maxLossPrice,
+    messageInfo: { kind: 'stopPriceExceedsMaxLoss', params: { farthest: maxLossPrice } },
     message:
       maxLossPrice === null
         ? 'Stop not moved: that price risks more than the max loss.'
@@ -4076,26 +5284,40 @@ const decideStopEditModelled = (
 export interface EnforcedRiskEntryStopAmend {
   readonly fromStop?: number;
   readonly toStop: number | null;
+  /** The venue order id, needed to resolve only this entry through a proven order-scoped replacement. */
+  readonly orderId?: string;
 }
 
 /** Says what was refused (an add, a move farther), and that moving it closer works only where it has a stop to move. */
 const entryStopRefuser =
   ({ fromStop }: EnforcedRiskEntryStopAmend) =>
-  (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
+  (reason: EnforcedRiskStopEditRefusal, why: EnforcedRiskMessage): EnforcedRiskStopEditDecision => ({
     kind: 'refuse',
     reason,
     maxLossPrice: null,
-    message: validPrice(fromStop)
-      ? `Entry's stop loss not moved farther. ${why} ${STOP_CLOSER_STILL_WORKS}`
-      : `Entry's stop loss not added. ${why}`,
+    ...riskMessage(
+      {
+        kind: 'entryStopRefused',
+        params: { action: validPrice(fromStop) ? 'moveFarther' : 'add', why: why.messageInfo },
+      },
+      validPrice(fromStop)
+        ? `Entry's stop loss not moved farther. ${why.message} ${STOP_CLOSER_STILL_WORKS}`
+        : `Entry's stop loss not added. ${why.message}`,
+    ),
   });
 
 /** An entry's stop moved closer, refused. */
-const refuseEntryStopMove = (reason: EnforcedRiskStopEditRefusal, why: string): EnforcedRiskStopEditDecision => ({
+const refuseEntryStopMove = (
+  reason: EnforcedRiskStopEditRefusal,
+  why: EnforcedRiskMessage,
+): EnforcedRiskStopEditDecision => ({
   kind: 'refuse',
   reason,
   maxLossPrice: null,
-  message: `Entry's stop loss not moved. ${why}`,
+  ...riskMessage(
+    { kind: 'entryStopRefused', params: { action: 'move', why: why.messageInfo } },
+    `Entry's stop loss not moved. ${why.message}`,
+  ),
 });
 
 /**
@@ -4114,7 +5336,7 @@ const refuseEntryStopMove = (reason: EnforcedRiskStopEditRefusal, why: string): 
  * either book cannot be modelled, it refuses (never snaps), and the host reverts the amend with `releaseNotSent` and
  * does not send it.
  */
-export const decideEntryStopAmend = (
+const decideEntryStopAmendStrict = (
   before: EnforcedRiskBook,
   after: EnforcedRiskBook,
   side: PositionSide,
@@ -4126,11 +5348,72 @@ export const decideEntryStopAmend = (
   const isLong = side === PositionSide.Long;
   const closer = validPrice(fromStop) && validPrice(toStop) && (isLong ? toStop >= fromStop : toStop <= fromStop);
   if (toStop === null) {
+    const tick = before.ctx.market.precision.price;
+    const nearer = validPrice(fromStop) && validPrice(tick) ? firstTickPast(fromStop, tick, !isLong) : NaN;
+    const rows = before.orders.filter(
+      (order) =>
+        isWorkingOpeningOrder(order, entrySideOf(side)) &&
+        (edit.orderId !== undefined
+          ? order.id === edit.orderId
+          : fartherOf(side, validOrUndefined(order.stopLoss), validOrUndefined(before.bracketStopOf?.(order))) ===
+            fromStop),
+    );
+    const extras = (before.extraEntries ?? []).filter(
+      (entry) =>
+        entry.side === entrySideOf(side) &&
+        !entry.filled &&
+        !entry.closeOnly &&
+        !(entry.marketFilled && entry.trigger === undefined) &&
+        (edit.orderId !== undefined
+          ? (entry.id ?? before.reservationOf?.(entry)?.orderId) === edit.orderId
+          : entry.stop === fromStop),
+    );
+    const originals = new Map<Order, Order>();
+    const originalExtras = new Map<EnforcedRiskWorkingEntry, EnforcedRiskWorkingEntry>();
+    const original = (order: Order) => originals.get(order) ?? order;
+    const projected: EnforcedRiskBook = {
+      ...before,
+      orders: before.orders.map((order) => {
+        if (!rows.includes(order)) return order;
+        const changed = { ...order, stopLoss: nearer };
+        originals.set(changed, order);
+        return changed;
+      }),
+      extraEntries: before.extraEntries?.map((entry) => {
+        if (!extras.includes(entry)) return entry;
+        const changed = { ...entry, stop: nearer };
+        originalExtras.set(changed, entry);
+        return changed;
+      }),
+      nativeRemaining: (order) => before.nativeRemaining(original(order)),
+      bracketStopOf: (order) => (originals.has(order) ? nearer : before.bracketStopOf?.(original(order))),
+      knownStopsOf: (order) => before.knownStopsOf?.(original(order)),
+      bracketUnreadOf: (order) => before.bracketUnreadOf?.(original(order)) === true,
+      worstFillOf: (order) => before.worstFillOf?.(original(order)),
+      entryStopReplacementOf: (order) => before.entryStopReplacementOf?.(original(order)),
+      reservationOf: (entry) => before.reservationOf?.(originalExtras.get(entry) ?? entry),
+    };
+    const past = (price: number) => (isLong ? nearer < price : nearer > price);
+    const closerWorks =
+      (edit.orderId !== undefined ? rows.length + extras.length > 0 : rows.length + extras.length === 1) &&
+      validPrice(nearer) &&
+      rows.every((order) =>
+        past(
+          validPrice(order.extra?.conditionalOrderPrice)
+            ? isLong
+              ? Math.min(order.price, order.extra.conditionalOrderPrice)
+              : Math.max(order.price, order.extra.conditionalOrderPrice)
+            : order.price,
+        ),
+      ) &&
+      extras.every((entry) => past(entry.price)) &&
+      decideEntryStopAmend(before, projected, side, { ...edit, toStop: nearer }).kind === 'allow';
     return {
       kind: 'refuse',
       reason: 'removesEntryStop',
       maxLossPrice: null,
-      message: `Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. ${validPrice(fromStop) ? 'Move it instead, or cancel the entry.' : 'Cancel the entry instead.'}`,
+      messageInfo: { kind: 'checkedAdvice', params: {} },
+      message: `Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. ${closerWorks ? 'Move it closer.' : 'Cancel the entry instead.'}`,
     };
   }
   const refuseEntryStop = closer ? refuseEntryStopMove : entryStopRefuser(edit);
@@ -4143,17 +5426,18 @@ export const decideEntryStopAmend = (
       : { ...after, farthestBrackets: { ...after.farthestBrackets, [isLong ? 'long' : 'short']: folded } };
   const models: TradeModel[] = [];
   for (const book of [before, afterFolded]) {
-    if (!book.positionsLoaded) return refuseEntryStop('unknownSize', REFUSAL_TEXT.positionsNotLoaded);
+    if (!book.positionsLoaded) return refuseEntryStop('unknownSize', refusalMessage('positionsNotLoaded'));
     if (!validPrice(book.referencePrice) || !conversionReady(book.ctx)) {
-      return refuseEntryStop('noPrice', REFUSAL_TEXT.noPrice);
+      return refuseEntryStop('noPrice', refusalMessage('noPrice'));
     }
-    if (!costsReady(book.ctx, policy)) return refuseEntryStop('invalidFeeOrBuffer', REFUSAL_TEXT.invalidFeeOrBuffer);
+    if (!costsReady(book.ctx, policy))
+      return refuseEntryStop('invalidFeeOrBuffer', refusalMessage('invalidFeeOrBuffer'));
     const position = sidePosition(book, side);
-    if (position === null) return refuseEntryStop('unknownSize', REFUSAL_TEXT.unknownSize);
+    if (position === null) return refuseEntryStop('unknownSize', refusalMessage('unknownSize'));
     const model = modelTrade(book, side, policy, position);
     if (model.unknown) {
       const entries = model.unknownBracketEntries;
-      return withEntries(refuseEntryStop(model.unknown, refusalText(model.unknown, entries)), entries);
+      return withEntries(refuseEntryStop(model.unknown, refusalMessage(model.unknown, entries)), entries);
     }
     models.push(model);
   }
@@ -4186,12 +5470,106 @@ export const decideEntryStopAmend = (
       ),
     ].map((cause) => cause.named);
     return {
-      ...refuseEntryStopMove('beyondLastStop', strandedEntriesText(entries)),
+      ...refuseEntryStopMove(
+        'beyondLastStop',
+        riskMessage({ kind: 'entryStopEntriesStranded', params: { entries } }, strandedEntriesText(entries)),
+      ),
       ...(entries.length > 0 ? { unknownBracketEntries: entries } : {}),
     };
   }
   // the book may count more than the venue holds (an unknown bracket at the record): only the max loss bounds it
-  if (now.committedLoss <= now.maxLoss + EPSILON) return { kind: 'allow' };
-  if (!(was.committedLoss <= was.maxLoss + EPSILON)) return refuseEntryStop('overRisked', REFUSAL_TEXT.overRisked);
-  return refuseEntryStop('exceedsMaxLoss', 'That price risks more than the max loss.');
+  if (now.committedLoss <= now.maxLoss + LOSS_EPSILON) return { kind: 'allow' };
+  if (!(was.committedLoss <= was.maxLoss + LOSS_EPSILON))
+    return refuseEntryStop('overRisked', refusalMessage('overRisked'));
+  return refuseEntryStop(
+    'exceedsMaxLoss',
+    riskMessage({ kind: 'entryStopExceedsMaxLoss', params: {} }, 'That price risks more than the max loss.'),
+  );
+};
+
+/** The book after a confirmed replacement; price/size layers and every older known bracket still count. */
+const projectEntryStopReplacement = (
+  before: EnforcedRiskBook,
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  { orderId, toStop }: EnforcedRiskEntryStopAmend,
+): EnforcedRiskBook | undefined => {
+  if (orderId === undefined || !validPrice(toStop)) return undefined;
+  const row = book.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
+  if (!row || !(book.nativeRemaining(row) > 0)) return undefined;
+  const replacement = book.entryStopReplacementOf?.(row);
+  if (replacement?.scope !== 'order' || replacement.replacesPrevious !== true) return undefined;
+  const record = side === PositionSide.Long ? before.farthestBrackets?.long : before.farthestBrackets?.short;
+  if (validPrice(record) && fartherOf(side, record, toStop) !== record) return undefined;
+  const oldBracket = book.bracketStopOf;
+  const oldKnown = book.knownStopsOf;
+  const oldUnread = book.bracketUnreadOf;
+  const stop = (old: number | null | undefined) => fartherOf(side, validOrUndefined(old), toStop) as number;
+  const originals = new Map<EnforcedRiskWorkingEntry, EnforcedRiskWorkingEntry>();
+  const extraEntries = book.extraEntries?.map((entry) => {
+    if (book.reservationOf?.(entry)?.orderId !== orderId) return entry;
+    const { bracketUnread: _unread, ...rest } = entry;
+    const projected = {
+      ...rest,
+      stop: stop(entry.stop),
+      knownStops: [...new Set([...(entry.knownStops ?? []), toStop])],
+    };
+    originals.set(projected, entry);
+    return projected;
+  });
+  return {
+    ...book,
+    // Folding this proposal cannot supply a prior bound for unrelated unread entries.
+    farthestBrackets: validPrice(record)
+      ? book.farthestBrackets
+      : { ...book.farthestBrackets, [side === PositionSide.Long ? 'long' : 'short']: undefined },
+    bracketStopOf: (order) => (order === row ? stop(oldBracket?.(order)) : oldBracket?.(order)),
+    knownStopsOf: (order) => (order === row ? [...new Set([...(oldKnown?.(order) ?? []), toStop])] : oldKnown?.(order)),
+    bracketUnreadOf: (order) => (order === row ? false : oldUnread?.(order) === true),
+    extraEntries,
+    reservationOf: (entry) => book.reservationOf?.(originals.get(entry) ?? entry),
+  };
+};
+
+/** A newly known entry stop may clear a refusal only when its confirmed book is independently bounded by L. */
+export const decideEntryStopAmend = (
+  before: EnforcedRiskBook,
+  after: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskEntryStopAmend,
+): EnforcedRiskStopEditDecision => {
+  const strict = decideEntryStopAmendStrict(before, after, side, edit);
+  if (strict.kind === 'allow' || validPrice(edit.fromStop)) return strict;
+  const projected = projectEntryStopReplacement(before, after, side, edit);
+  const budget = projected && readEnforcedRiskBudget(projected, side);
+  return budget && budget.committedLoss <= budget.maxLoss + LOSS_EPSILON ? { kind: 'allow' } : strict;
+};
+
+/** Advice names a stop only after the replacement and the full requested opening pass their gates. */
+const entryStopAdvice = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  entries: readonly EnforcedRiskUnknownBracketEntry[],
+  candidate: EnforcedRiskCandidate,
+): readonly EnforcedRiskUnknownBracketEntry[] => {
+  const tick = book.ctx.market.precision.price;
+  if (!validPrice(tick)) return entries;
+  return entries.map((entry) => {
+    if (entry.filled || entry.orderId === undefined) return entry;
+    const row = book.orders.find((order) => order.id === entry.orderId);
+    if (!row) return entry;
+    const fill = validPrice(row.extra?.conditionalOrderPrice)
+      ? side === PositionSide.Long
+        ? Math.min(row.price, row.extra.conditionalOrderPrice)
+        : Math.max(row.price, row.extra.conditionalOrderPrice)
+      : row.price;
+    const toStop =
+      side === PositionSide.Long ? roundDownToMultiple(fill - tick, tick) : roundUpToMultiple(fill + tick, tick);
+    const decision = decideEntryStopAmend(book, book, side, { orderId: entry.orderId, toStop });
+    if (decision.kind !== 'allow') return entry;
+    const projected = projectEntryStopReplacement(book, book, side, { orderId: entry.orderId, toStop });
+    if (!projected) return entry;
+    const opening = decideWithBracketOnly(projected, candidate).decision;
+    return opening.kind === 'fits' ? { ...entry, addStopAt: toStop } : entry;
+  });
 };

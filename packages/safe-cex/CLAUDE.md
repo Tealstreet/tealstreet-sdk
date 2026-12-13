@@ -890,7 +890,12 @@ protocol UTC fallback; small corrections preserve venue calibration, while a
 > EngineHost drains it outside HTTP handoffs before the next Rust call. A detected
 > step also defers a shared server-time resync to refresh the cached wall-clock
 > offset. This permits a one-off request in browser workers; ordinary worker sync
-> still uses page pushes. Resync notifications run after the current handoff. Journal
+> still uses page pushes. Resync notifications run after the current handoff.
+> A host sync is advisory: a disposed host, or one whose algo owner moved to a
+> replacement worker, ignores it, and only the engine's explicit `false` is a
+> refusal. The exchange's clock listener logs a refused sync as a warning and keeps
+> the previous clock; it never kills the engine or escapes the shared listeners
+> (TEALSTREET-NEXT-DYX). Journal
 > UTC bounds and scheduled-cancel validation still use synchronized wall time.
 > Explicit host/recording transports retain their own clock; native servers supply
 > their OS clock and own its synchronization. See `docs/plans/callers/engine-monotonic-deadlines.md`. There is no per-venue
@@ -1103,6 +1108,11 @@ the mirror, and the tier methods forward to the worker
 capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
+
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
 
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
@@ -1448,7 +1458,13 @@ SDK.
   Hyperliquid (+spot), TxFlow (testnet plain Limit/Market). **Hyperliquid honors every shape**, stops and brackets
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
-  cloid. It also mints a cloid for every order it places, caller ID or not.
+  cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
+  ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
+  native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling
+  distinctness within an ASCII caller bracket even if randomness repeats. Unrelated user-selected IDs are
+  not globally reserved. Short minted output is padded before prefix/marker application, within native limits. Hyperliquid also mints a cloid for every order it places,
+  caller ID or not.
   **Rejecting venues**: AsterDEX, HyroTrader, Kraken (+spot),
   Lighter, MEXC, Polymarket.
 - **No broker prefix is composed onto a caller ID.** The generated paths keep
@@ -2362,8 +2378,22 @@ derivatives, so balance, margin and positions stay one view. A venue with a sepa
 options account gets its own exchange name instead. Option markets carry
 `Market.option`; the chain list, one chain's quotes and account greeks come from
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
-perp ticker path is unchanged when options are on.
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
+
+**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+A chain is about 1,000 options per underlying, so an option ticker enters the store's
+ticker table only for an option the account holds or has a live order on (the engine
+adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
+or one a chain view registered with `RustEngineExchange.setOptionInterest(viewId, symbols)`
+(worker: `ui:state` with `optionInterest: { viewId, symbols }`). Each view's window is
+capped at `OPTION_VIEW_WINDOW` (1,024); views count apart, so closing one (`symbols: []`)
+never stops another's rows. Views merge into the `setTickerSymbols` set without changing
+`getActiveTickerSymbols()`. The rest of a chain is `fetchOptionChain` when a view opens or
+the expiry changes, never polled. A venue's non-option tickers ignore option symbols in
+that set, and the shared public feed never lets an "every ticker" demand (empty) drop
+another account's options; an account on the shared feed names its own held options there.
+Hosted connections' upstream option interest is a separate server change (TEAL-439).
+Venue contract: `docs/plans/callers/option-tickers.md`.
 
 **A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
 IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.
@@ -2461,6 +2491,12 @@ Is requiresCors true?
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  A custom callback's result that reads expired locally triggers one shared,
+  rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
+  true })`, never the local clock) and is handed on only if the measured offset
+  makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
+  a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
+  cache in the refresh window.
   Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
