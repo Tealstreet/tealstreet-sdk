@@ -1848,7 +1848,7 @@ impl Trading {
         }
         // The stream drops a replaced order's row before our reply, which proves
         // nothing about its TP/SL; one signed read of that order settles it. A
-        // cancel-then-place move (closing limits) loses the row the same way (F8G).
+        // cancel-then-place move (closing limit or stop) loses it the same way (F8G).
         let replaced = match &request.call {
             Call::Replace { old_id } => Some(old_id),
             Call::Place if run.job.cancelled => run.job.amend_source.as_ref(),
