@@ -655,6 +655,24 @@ for (const [name, action, handlers] of [
   });
 }
 
+// Review A on #4274: a V8 stack starts `Name: message`, which can look like a frame.
+for (const [label, stack, frame] of [
+  ['a V8 message line that ends like a frame', 'Error: trader@example.com apiKey=AKIAPRIVATE at 12:57:51\n    at Object.onEvent (https://app.test/a.js:3:4)', 'Object.onEvent (https://app.test/a.js:3:4)'],
+  ['a message-only V8 stack', 'Error: secret@PRIVATE:1:2', 'no frame'],
+  ['URL userinfo and a query holding colons', '    at fn (https://user:PRIVATE@app.test/b.js?sig=PRIVATE:x:9#PRIVATE:5:6)', 'fn (https://app.test/b.js:5:6)'],
+  ['a Gecko frame', 'receiveEvent@https://app.test/c.js?v=PRIVATE:7:8\nnext@https://app.test/d.js:1:1', 'receiveEvent (https://app.test/c.js:7:8)'],
+  ['a Gecko-shaped line that is no URL', 'PRIVATE@PRIVATE:1:2', 'no frame'],
+]) {
+  test(`an observer failure report keeps only a real frame's origin and path: ${label}`, () => {
+    const logs = [];
+    const thrown = Object.assign(new Error('PRIVATE'), { stack });
+    const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+    r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+    assert.deepEqual(logs, [['error', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
+    assert.doesNotMatch(logs[0][1], /PRIVATE|trader|AKIA/);
+  });
+}
+
 test('an observer failure report is closed, and an error only once per host', async () => {
   const logs = [];
   const warned = [];

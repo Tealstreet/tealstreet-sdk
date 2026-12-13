@@ -166,13 +166,31 @@ class HostObserverCallbackError extends Error {
   constructor(cause, handler, code) { super(`Engine observer callback failed: ${observerFailureSummary(cause, handler, code)}`, { cause }); }
 }
 // Names the failing listener from closed parts only: never the error's message or payload.
+// A frame is a real stack line (V8 `    at fn (url:l:c)`, Gecko `fn@url:l:c`) reduced to
+// the function name and the location's origin and path; anything else is no frame.
+const V8_FRAME = /^\s+at\s+(?:(.{1,120}?)\s+\()?(\S+):(\d{1,7}):(\d{1,7})\)?\s*$/;
+const GECKO_FRAME = /^([^\s@]{0,120})@(\S+):(\d{1,7}):(\d{1,7})$/;
+const stackFrameOf = (stack) => {
+  for (const text of stack.slice(0, 8192).split('\n', 64)) {
+    const match = V8_FRAME.exec(text) ?? GECKO_FRAME.exec(text);
+    if (!match) continue;
+    let location;
+    try {
+      const url = new URL(match[2]);
+      location = `${url.origin === 'null' ? `${url.protocol}//` : url.origin}${url.pathname}`;
+    } catch { if (match[2] === '<anonymous>') location = match[2]; }
+    if (!location) continue;
+    const fn = /^[\w$.<>[\] ]{1,120}$/.test(match[1] ?? '') ? `${match[1]} ` : '';
+    return `${fn}(${location}:${match[3]}:${match[4]})`.replace(/[^\x20-\x7e]/g, '').slice(0, 240);
+  }
+  return 'no frame';
+};
 const observerFailureSummary = (cause, handler, code) => {
   let name = 'unknown', frame = 'no frame';
   try {
     if (typeof cause?.name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(cause.name)) name = cause.name;
     else if (cause === null || typeof cause !== 'object') name = typeof cause;
-    const line = String(cause?.stack ?? '').split('\n').find((text) => /(^\s*at\s|@).*:\d+:\d+\)?\s*$/.test(text));
-    if (line) frame = line.trim().replace(/^at\s+/, '').replace(/[?#][^\s:)]*/g, '').replace(/[^\x20-\x7e]/g, '').slice(0, 200);
+    if (typeof cause?.stack === 'string') frame = stackFrameOf(cause.stack);
   } catch { /* A hostile error still gets a closed summary. */ }
   const event = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? ` ${code}` : '';
   return `${handler}${event} threw ${name} at ${frame}`;
