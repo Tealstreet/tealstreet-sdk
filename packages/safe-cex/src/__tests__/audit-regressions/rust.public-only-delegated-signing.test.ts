@@ -684,7 +684,8 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
     // derive left when its hosted statement signing enabled remote signing (TEAL-229).
-    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // paper is LOCAL only: its construction rule declares no remote signing (TEAL-590).
+    ['kodiakfi', 'krakenspot', 'mode', 'paper', 'what', 'woofi'].sort(),
   );
 });
 
