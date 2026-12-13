@@ -62,6 +62,7 @@ mod tests {
             base: "BTC".into(),
             quote: "USDT".into(),
             active,
+            reduce_only_market: false,
             precision: Precision {
                 amount: 0.01,
                 price: 0.1,

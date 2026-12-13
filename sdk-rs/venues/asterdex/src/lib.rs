@@ -954,6 +954,7 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
         is_perpetual: None,
         is_read_only: None,
         isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     };
@@ -1016,6 +1017,7 @@ impl Venue for AsterDex {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             stp_controls: self.version == Version::V3,
             isolated_book_subscriptions: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,

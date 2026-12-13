@@ -1109,6 +1109,11 @@ capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
 
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
+
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
 must not coerce resource IDs to 32 bits. WASM rejects malformed numeric IDs before

@@ -19,6 +19,7 @@ const createBalance = (overrides?: Partial<Balance>): Balance => ({
 // Helper to create mock Market
 const createLinearMarket = (quote = 'USDT'): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',
@@ -31,6 +32,7 @@ const createLinearMarket = (quote = 'USDT'): Market =>
 
 const createInverseMarket = (base = 'BTC'): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTCUSD',
     symbol: 'BTCUSD',
     base,

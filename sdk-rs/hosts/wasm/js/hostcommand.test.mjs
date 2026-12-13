@@ -616,24 +616,126 @@ test('malformed write success retains identity and unknown outcome rather than c
   assert.equal(r.host.dead, false);
 });
 
-test('an ordinary callback throwing undefined still rejects the pending command', async () => {
+// A broken observer can neither reject a command (a write would look safely
+// refused) nor skip the batch's `done` (TEALSTREET-NEXT-F87).
+test('a log consumer throwing undefined neither rejects nor strands the pending command', async () => {
   const r = rig({}, { command: () => '[{"op":"event","code":"test.diagnostic","level":"info","message":"notice"}]' }, { onLog() { throw undefined; } });
-  const result = await Promise.allSettled([r.host.command({ op: 'getAccount' })]);
-  assert.equal(result[0].status, 'rejected');
-  assert.equal(result[0].reason, undefined);
+  const result = r.host.command({ op: 'getAccount' });
+  assert.equal(r.host.commands.size, 1);
+  done(r.host, 1);
+  assert.equal(await result, 'done');
   assert.equal(r.timers.size, 0);
+  assert.equal(r.host.dead, false);
+});
+
+test('observer failures are not reclassified as unknown actions or engine death, and keep the batch', async () => {
+  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
+  const result = r.host.command({ op: 'getAccount' });
+  r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]');
+  assert.equal(await result, 1);
   assert.equal(r.host.commands.size, 0);
   assert.equal(r.host.dead, false);
 });
 
-test('ordinary callback failures are not reclassified as unknown actions or engine death', async () => {
-  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
-  const result = r.host.command({ op: 'getAccount' });
-  assert.throws(() => r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]'), /consumer log failure/);
-  assert.equal(r.host.commands.size, 1);
-  done(r.host, 1);
-  assert.equal(await result, 'done');
-  assert.equal(r.host.dead, false);
+for (const [name, action, handlers] of [
+  ['event', { op: 'event', code: 'test.diagnostic', level: 'warn', message: 'notice' }, { onEvent() { throw new Error('listener'); } }],
+  ['deactivate', { op: 'deactivate' }, { onDeactivate() { throw new Error('listener'); } }],
+  ['startupFailed', { op: 'startupFailed', detail: {} }, { onStartupFailed() { throw new Error('listener'); } }],
+]) {
+  test(`a throwing ${name} observer is reported once and cannot skip a later completion`, async () => {
+    const logs = [];
+    const r = rig({}, {}, { ...handlers, onLog(level, message) { logs.push([level, message]); } });
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    r.host.run(JSON.stringify([action, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0][0], 'error');
+    assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${name === 'event' ? 'onEvent test\\.diagnostic' : `on${name[0].toUpperCase()}${name.slice(1)}`} threw Error at `));
+    assert.equal(r.host.dead, false);
+  });
+}
+
+// Review A on #4274: a V8 stack starts `Name: message`, which can look like a frame.
+for (const [label, stack, frame] of [
+  ['a V8 message line that ends like a frame', 'Error: trader@example.com apiKey=AKIAPRIVATE at 12:57:51\n    at Object.onEvent (https://app.test/a.js:3:4)', 'Object.onEvent (https://app.test/a.js:3:4)'],
+  ['a message-only V8 stack', 'Error: secret@PRIVATE:1:2', 'no frame'],
+  ['URL userinfo and a query holding colons', '    at fn (https://user:PRIVATE@app.test/b.js?sig=PRIVATE:x:9#PRIVATE:5:6)', 'fn (https://app.test/b.js:5:6)'],
+  ['a Gecko frame', 'receiveEvent@https://app.test/c.js?v=PRIVATE:7:8\nnext@https://app.test/d.js:1:1', 'receiveEvent (https://app.test/c.js:7:8)'],
+  ['a Gecko-shaped line that is no URL', 'PRIVATE@PRIVATE:1:2', 'no frame'],
+  ['a data: frame', '    at x (data:text/javascript,PRIVATE:1:2)', 'x (data::1:2)'],
+  ['a blob: frame', '    at y (blob:https://app.test/0b6e-PRIVATE:3:4)', 'y (blob:https://app.test:3:4)'],
+]) {
+  test(`an observer failure report keeps only a real frame's origin and path: ${label}`, () => {
+    const logs = [];
+    const thrown = Object.assign(new Error('PRIVATE'), { stack });
+    const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+    r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+    assert.deepEqual(logs, [['error', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
+    assert.doesNotMatch(logs[0][1], /PRIVATE|trader|AKIA/);
+  });
+}
+
+// Review A on #4274: socket failures log through onLog inside the batch too.
+for (const [label, connect, batch] of [
+  ['a connect that throws', () => { throw new Error('dial'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]],
+  ['a send that throws', () => ({ send() { throw new Error('send'); }, close() {} }),
+    [{ op: 'wsSend', socket: 1, text: 'cancel' }]],
+  ['upgrade headers the transport cannot send', () => { throw new Error('unreachable'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private', headers: [['x-api-key', 'k']] }]],
+]) {
+  test(`a throwing log consumer on ${label} cannot skip the batch's done, and the socket still closes`, async () => {
+    const closed = [];
+    const logs = [];
+    const r = rig({}, { wsClose(id, code) { closed.push([id, code]); return '[]'; } }, {
+      onLog(level, message) { logs.push([level, message]); if (!message.startsWith('Engine observer')) throw new Error('listener'); },
+    });
+    r.transport.connect = connect;
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    if (batch[0].op === 'wsSend') r.host.run(JSON.stringify([{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]));
+    r.host.run(JSON.stringify([...batch, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.match(logs.at(-1)[1], /^Engine observer callback failed: onLog threw Error at /);
+    r.advance(1_000);
+    assert.deepEqual(closed, [[1, 1006]]);
+    assert.equal(r.host.dead, false);
+  });
+}
+
+// Review A on #4274 (bee2f1d7): an 8 KiB `at` + whitespace line took 6 s on the write path.
+test('an observer failure summary stays linear on pathological stack lines', () => {
+  const logs = [];
+  const thrown = Object.assign(new Error('x'), { stack: `    at${' '.repeat(8_000)}(` });
+  const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+  const started = performance.now();
+  r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+  assert.ok(performance.now() - started < 500, `took ${performance.now() - started} ms`);
+  assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at no frame']]);
+});
+
+test('an observer failure report is closed, and an error only once per host', async () => {
+  const logs = [];
+  const warned = [];
+  const original = console.warn;
+  console.warn = (value) => warned.push(value);
+  try {
+    const leaky = Object.assign(new Error('secret=PRIVATE body {"key":"PRIVATE"}'), {
+      stack: 'Error: secret=PRIVATE\n    at receiveEvent (https://app.test/chunk.js?token=PRIVATE#frag:12:34)\n    at next (https://app.test/other.js:1:2)',
+    });
+    let throws = leaky;
+    const r = rig({}, {}, { onEvent() { throw throws; }, onLog(level, message) { logs.push([level, message]); } });
+    const event = '{"op":"event","code":"orders.refresh","level":"warn","message":"PRIVATE"}';
+    r.host.run(`[${event}]`);
+    assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at receiveEvent (https://app.test/chunk.js:12:34)']]);
+    throws = 'PRIVATE';
+    r.host.run(`[${event}]`);
+    assert.equal(logs.length, 1, 'repeats reach only the console');
+    assert.equal(warned.length, 1);
+    assert.match(warned[0].message, /onEvent orders\.refresh threw string at no frame$/);
+    assert.doesNotMatch(JSON.stringify(logs) + warned[0].message, /PRIVATE/);
+  } finally {
+    console.warn = original;
+  }
 });
 
 test('native trap retains EngineDeadError and clears pending command deadlines', async () => {

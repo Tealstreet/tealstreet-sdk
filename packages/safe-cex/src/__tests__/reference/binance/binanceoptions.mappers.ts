@@ -78,6 +78,7 @@ export const mapBinanceOptionMarket = (
   const lot = filterOf(raw, 'LOT_SIZE');
   const price = filterOf(raw, 'PRICE_FILTER');
   return {
+    reduceOnlyMarket: false,
     id: raw.symbol,
     symbol: raw.symbol,
     base: contract.baseAsset,

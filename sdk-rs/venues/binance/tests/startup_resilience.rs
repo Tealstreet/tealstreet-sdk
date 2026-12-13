@@ -340,7 +340,8 @@ fn a_market_without_a_positive_step_is_skipped_as_malformed() {
                 },
             },
         );
-        assert!(engine.store().market("BTCUSDT").is_some());
+        // A USD-M perpetual row claims reduce-only MARKET; spot rows never do.
+        assert!(engine.store().market("BTCUSDT").unwrap().reduce_only_market);
         assert!(engine.store().market("ETHUSDT").is_none(), "{bad}");
         assert!(prepared_actions(&mut engine, 0.0).into_iter().any(|action| matches!(action,
             Action::Notice(Notice::Event(safe_cex_engine::LogEvent { message, ..})) if message.contains("Skipped malformed public discovery row"))));
