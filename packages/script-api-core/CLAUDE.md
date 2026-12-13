@@ -11,6 +11,8 @@ time beside it, and put full sweeps behind a descriptive `*_RUNS` variable.
 A full sweep needs per-test options `{ meta: { testBudget: { runsEnv, reason } } }`; only
 that variable's positive integer value activates its visible exception. See
 root `CONTRIBUTING.md` for the reporter, duration artifact and commands.
+Default-run tests do not assert wall-clock time; the enforced-risk drag-frame
+bounds run only with `DRAG_FRAME_TIMING=1`.
 
 - **`api.exchange.runCommand` depth is a recursion guard, not a parallelism
   limiter.** The spec describes capping recursive `runCommand` dispatch

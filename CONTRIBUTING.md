@@ -94,6 +94,11 @@ it(
 Declare `testBudget` in the test options, not by assigning `task.meta` inside
 the body: `it.each` passes no test context, so the body form throws there.
 
+Default-run tests must not assert wall-clock time: a loaded CI runner can make
+a 300 ms call take several times longer. Put performance bounds behind an
+opt-in env var (for example, `DRAG_FRAME_TIMING=1` in script-api-core's
+enforced-risk tests) or assert work done, such as call or iteration counts.
+
 Only a positive integer value of that test's env var activates the exception.
 The reporter prints `FULL SWEEP`, its reason and duration, and records the
 exception in the artifact. Turbo forwards `*_RUNS` and `*_SEED`; test tasks
