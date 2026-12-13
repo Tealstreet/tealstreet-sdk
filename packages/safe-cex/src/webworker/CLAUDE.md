@@ -79,7 +79,8 @@ tab, then sends the `sync-time` payload with the measured epoch milliseconds
 to every local worker; `store.webworker.ts` applies it before exchange routing.
 Senders stamp `sentAtMs` (`utils/syncTimePush.ts`) and the receiver ages the
 reading by its queue time, since a throttled tab once delivered it 12 s late
-(F7T). A negative age counts as 0; a push over 60 s old is dropped.
+(F7T). A negative age counts as 0. A push over 60 s old is dropped once the
+worker has a clock; the first one is applied aged, since startup waits on it.
 Do not make each exchange worker call the public endpoint: one tab may have
 many accounts, and foreground/page-show handling already forces a fresh
 main-thread sync after sleep.
