@@ -4,8 +4,11 @@ import type { ExchangeName } from '../types';
 // parseBinanceSymbol — the only parser needed
 // ---------------------------------------------------------------------------
 
-/** Known quote currencies, ordered longest-first for greedy matching */
-const KNOWN_QUOTES = ['USDT', 'USDC', 'USDG', 'BUSD', 'FDUSD', 'USDY', 'USDD', 'USDP', 'USD', 'EUR'];
+/**
+ * Known quote currencies, matched in order. BUSD is left out: it is delisted everywhere, and as a
+ * suffix it split BNBUSD into BN/BUSD.
+ */
+export const KNOWN_QUOTES = ['USDT', 'USDC', 'USDG', 'USD1', 'FDUSD', 'USDY', 'USDD', 'USDP', 'USD', 'EUR'];
 
 /**
  * Extract base/quote from a Binance-format symbol (concatenated, e.g., BTCUSDT).
@@ -33,7 +36,6 @@ export function toBinance(symbol: string, from: ExchangeName): string {
   switch (from) {
     // -- Passthrough: already Binance format --------------------------------
     case 'binance':
-    case 'binanceinverse':
     case 'binancepm':
     case 'binancespot':
     case 'bitget':
@@ -44,12 +46,19 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'blofin':
     case 'bitgetinverse':
     case 'bybitspot':
+    case 'weex':
+      return symbol;
+
+    // -- Orderly family: AAOIUSDC_mythos (a builder-scoped listing) → AAOIUSDC
     case 'woofi':
     case 'kodiakfi':
     case 'mode':
     case 'what':
-    case 'weex':
-      return symbol;
+      return symbol.replace(/(?<=.)_[a-z0-9]+$/, '');
+
+    // -- Binance COIN-M: BTCUSD_PERP / BTCUSD_260626 → BTCUSD ----------------
+    case 'binanceinverse':
+      return symbol.replace(/_(?:PERP|\d{6})$/, '');
 
     // -- BingX: symbol is concat (BTCUSDT) ----------------------------------
     case 'bingx':
@@ -108,8 +117,11 @@ export function toBinance(symbol: string, from: ExchangeName): string {
       return stripped.replace(/-/g, '');
     }
 
-    // -- Coinbase perp: ETH-PERP-INTX → ETHUSDC -----------------------------
+    // -- Coinbase perp: ETH_USDC-PERPETUAL (or the older ETH-PERP-INTX) → ETHUSDC
     case 'coinbase': {
+      if (symbol.endsWith('_USDC-PERPETUAL') && symbol.length > 15) {
+        return symbol.slice(0, -15) + 'USDC';
+      }
       const perpIdx = symbol.indexOf('-PERP-INTX');
       if (perpIdx > 0) {
         return symbol.slice(0, perpIdx) + 'USDC';
@@ -141,9 +153,9 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'hyperliquidspot':
       return symbol.replace('/', '');
 
-    // -- Derive: ETH-PERP → ETHUSDC (USDC-settled perps) --------------------
+    // -- Derive: markets are ETHUSDC (id ETH-PERP); the id form maps to the same pair
     case 'derive':
-      return (symbol.endsWith('-PERP') ? symbol.slice(0, -5) : symbol) + 'USDC';
+      return symbol.endsWith('-PERP') ? symbol.slice(0, -5) + 'USDC' : symbol;
 
     // -- TxFlow: BTC-USDC / BTC-USDT → BTCUSDC / BTCUSDT -------------------
     case 'txflow':
@@ -159,9 +171,11 @@ export function toBinance(symbol: string, from: ExchangeName): string {
       return clean;
     }
 
-    // -- Kraken Spot: BTC/USD → BTCUSD --------------------------------------
-    case 'krakenspot':
-      return symbol.replace('/', '');
+    // -- Kraken Spot: XBT/USD → BTCUSD --------------------------------------
+    case 'krakenspot': {
+      const clean = symbol.replace('/', '');
+      return clean.startsWith('XBT') ? 'BTC' + clean.slice(3) : clean;
+    }
 
     // -- KuCoin Spot: BTC-USDT → BTCUSDT -----------------------------------
     case 'kucoinspot':
@@ -234,7 +248,6 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
   switch (to) {
     // -- Passthrough: Binance format is the native format -------------------
     case 'binance':
-    case 'binanceinverse':
     case 'binancepm':
     case 'binancespot':
     case 'bitget':
@@ -258,6 +271,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     case 'what':
     case 'weex':
       return symbol;
+
+    // -- Binance COIN-M: BTCUSD → BTCUSD_PERP ------------------------------
+    case 'binanceinverse':
+      return `${symbol}_PERP`;
 
     // -- Phemex: passthrough (U prefix only exists on API side, not in our format)
     case 'phemex':
@@ -285,10 +302,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `E-${base}-${quote}`;
     }
 
-    // -- Coinbase perp: ETHUSDC → ETH-PERP-INTX ----------------------------
+    // -- Coinbase perp: ETHUSDC → ETH_USDC-PERPETUAL (every perp is USDC-margined)
     case 'coinbase': {
       const { base } = parseBinanceSymbol(symbol);
-      return `${base}-PERP-INTX`;
+      return `${base}_USDC-PERPETUAL`;
     }
 
     // -- Coinbase spot: BTCUSD → BTC-USD ------------------------------------
@@ -309,10 +326,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `${base}-PERP`;
     }
 
-    // -- Derive: ETHUSDC → ETH-PERP ----------------------------------------
+    // -- Derive: ETHUSDC → ETHUSDC (every perp is USDC-settled) -------------
     case 'derive': {
       const { base } = parseBinanceSymbol(symbol);
-      return `${base}-PERP`;
+      return `${base}USDC`;
     }
 
     // -- Hyperliquid spot: PURRUSDC → PURR/USDC ----------------------------
@@ -334,10 +351,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `PF_${krakenBase}${quote}`;
     }
 
-    // -- Kraken Spot: BTCUSD → BTC/USD -------------------------------------
+    // -- Kraken Spot: BTCUSD → XBT/USD -------------------------------------
     case 'krakenspot': {
       const { base, quote } = parseBinanceSymbol(symbol);
-      return `${base}/${quote}`;
+      return `${base === 'BTC' ? 'XBT' : base}/${quote}`;
     }
 
     // -- KuCoin Spot: BTCUSDT → BTC-USDT -----------------------------------
@@ -346,12 +363,9 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `${base}-${quote}`;
     }
 
-    // -- KuCoin: BTCUSDT → XBTUSDTM ----------------------------------------
-    case 'kucoin': {
-      const { base, quote } = parseBinanceSymbol(symbol);
-      const kucoinBase = base === 'BTC' ? 'XBT' : base;
-      return `${kucoinBase}${quote}M`;
-    }
+    // -- KuCoin futures: the store keys markets by BTCUSDT; XBTUSDTM is only the venue id
+    case 'kucoin':
+      return symbol;
 
     // -- GRVT/Backpack: BTCUSDT → BTC_USDT_PERP ----------------------------
     case 'grvt':

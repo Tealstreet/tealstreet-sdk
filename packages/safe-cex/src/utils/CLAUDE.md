@@ -8,50 +8,71 @@ Each exchange normalizes market symbols differently. The `symbol` field on marke
 
 ### Symbol Formats by Exchange
 
-| Exchange                              | Format             | Example          | Default Quote | Notes                                                    |
-| ------------------------------------- | ------------------ | ---------------- | ------------- | -------------------------------------------------------- |
-| binance, binancepm, binancespot       | `{B}{Q}`           | `BTCUSDT`        | USDT          | Concatenated, from API                                   |
-| bybit, bybitdemo, bybitspot           | `{B}{Q}`           | `BTCUSDT`        | USDT          | USDC perps: `BCHPERP`                                    |
-| bitget                                | `{B}{Q}`           | `BTCUSDT`        | USDT          | From API `m.symbol`                                      |
-| bitgetusdc                            | `{B}PERP`          | `BTCPERP`        | USDC          | NOT `{B}{Q}` — uses PERP suffix                          |
-| bitgetinverse                         | `{B}USD`           | `BTCUSD`         | USD           | Filters quoteCoin==='USD'                                |
-| asterdex, bitunix, phemex, weex       | `{B}{Q}`           | `BTCUSDT`        | USDT          | Concatenated, WEEX Contract V3 `symbol`                  |
-| bingx                                 | `{B}{Q}`           | `BTCUSDT`        | USDT          | API id is `BTC-USDT` but symbol is concat                |
-| apexomni                              | `{B}{Q}`           | `BTCUSDT`        | USDT          | API id is `BTC-USDT`                                     |
-| blofin                                | `{B}{Q}`           | `BTCUSDC`        | USDC          | API id is `BTC-USDC`                                     |
-| okx                                   | `{B}{Q}`           | `ACTUSDT`        | USDT          | API id `ACT-USDT-SWAP`, normalized                       |
-| woo                                   | `{B}{Q}`           | `BCHUSDT`        | USDT          |                                                          |
-| bitrue                                | `E-{B}-{Q}`        | `E-BTC-USDT`     | USDT          | E- prefix, dash-separated                                |
-| coinbase                              | `{B}-PERP-INTX`    | `ETH-PERP-INTX`  | USDC          | Perp suffix `-PERP-INTX`                                 |
-| coinbasespot                          | `{B}-{Q}`          | `BTC-USD`        | USD           | Dash-separated, from product_id                          |
-| paradex                               | `{B}-{Q}-PERP`     | `AAVE-USD-PERP`  | USD           | Dash-separated with PERP suffix                          |
-| hyperliquid                           | `{B}-PERP`         | `BTC-PERP`       | USDC          | Quote omitted, also `PREFIX\|{B}-PERP`                   |
-| hyperliquidspot                       | `{B}/USDC`         | `PURR/USDC`      | USDC          | Slash-separated                                          |
-| kraken                                | `PF_{B}{Q}`        | `PF_XBTUSD`      | USD           | PF\_ prefix, XBT alias for BTC                           |
-| krakenspot                            | `{B}/{Q}`          | `BTC/USD`        | USD           | Slash-separated wsname format                            |
-| kucoin                                | `{B}{Q}M`          | `XBTUSDTM`       | USDT          | M suffix, XBT alias for BTC                              |
-| grvt                                  | `{B}_{Q}_PERP`     | `AAVE_USDT_PERP` | USDT          | Underscore-sep with PERP                                 |
-| backpack                              | `{B}_{Q}_PERP`     | `BTC_USDC_PERP`  | USDC          | Underscore-sep, spot: `{B}_{Q}`                          |
-| cryptocom                             | `{B}{Q}-PERP`      | `BTCUSD-PERP`    | USD           | Concat base+quote then `-PERP`                           |
-| lighter                               | `{B}`              | `APT`            | USDT          | Just base, some have `{B}/USDC`                          |
-| orderly variants                      | `{B}{Q}`           | `BTCUSDC`        | USDC          | woofi, kodiakfi, mode, what, |
-| polymarket                            | `{slug}-{outcome}` | `slug-Yes`       | USDC          | Non-standard, not convertible                            |
+| Exchange                        | Format               | Example              | Default Quote | Notes                                                         |
+| ------------------------------- | -------------------- | -------------------- | ------------- | ------------------------------------------------------------- |
+| binance, binancepm, binancespot | `{B}{Q}`             | `BTCUSDT`            | USDT          | Concatenated, from API                                        |
+| bybit, bybitdemo, bybitspot     | `{B}{Q}`             | `BTCUSDT`            | USDT          | USDC perps: `BCHPERP`                                         |
+| bitget                          | `{B}{Q}`             | `BTCUSDT`            | USDT          | From API `m.symbol`                                           |
+| bitgetusdc                      | `{B}PERP`            | `BTCPERP`            | USDC          | NOT `{B}{Q}` — uses PERP suffix                               |
+| bitgetinverse                   | `{B}USD`             | `BTCUSD`             | USD           | Filters quoteCoin==='USD'                                     |
+| asterdex, bitunix, phemex, weex | `{B}{Q}`             | `BTCUSDT`            | USDT          | Concatenated, WEEX Contract V3 `symbol`                       |
+| bingx                           | `{B}{Q}`             | `BTCUSDT`            | USDT          | API id is `BTC-USDT` but symbol is concat                     |
+| apexomni                        | `{B}{Q}`             | `BTCUSDT`            | USDT          | API id is `BTC-USDT`                                          |
+| blofin                          | `{B}{Q}`             | `BTCUSDC`            | USDC          | API id is `BTC-USDC`                                          |
+| okx                             | `{B}{Q}`             | `ACTUSDT`            | USDT          | API id `ACT-USDT-SWAP`, normalized                            |
+| woo                             | `{B}{Q}`             | `BCHUSDT`            | USDT          |                                                               |
+| bitrue                          | `E-{B}-{Q}`          | `E-BTC-USDT`         | USDT          | E- prefix, dash-separated                                     |
+| coinbase                        | `{B}_USDC-PERPETUAL` | `BTC_USDC-PERPETUAL` | USDC          | Live DRB symbol; older `{B}-PERP-INTX` still converts         |
+| coinbasespot                    | `{B}-{Q}`            | `BTC-USD`            | USD           | Dash-separated, from product_id                               |
+| paradex                         | `{B}-{Q}-PERP`       | `AAVE-USD-PERP`      | USD           | Dash-separated with PERP suffix                               |
+| hyperliquid                     | `{B}-PERP`           | `BTC-PERP`           | USDC          | Quote omitted, also `PREFIX\|{B}-PERP`                        |
+| hyperliquidspot                 | `{B}/USDC`           | `PURR/USDC`          | USDC          | Slash-separated                                               |
+| kraken                          | `PF_{B}{Q}`          | `PF_XBTUSD`          | USD           | PF\_ prefix, XBT alias for BTC                                |
+| krakenspot                      | `{B}/{Q}`            | `BTC/USD`            | USD           | Slash-separated wsname format                                 |
+| kucoin                          | `{B}{Q}`             | `BTCUSDT`            | USDT          | id is `XBTUSDTM` (M suffix, XBT alias)                        |
+| grvt                            | `{B}_{Q}_PERP`       | `AAVE_USDT_PERP`     | USDT          | Underscore-sep with PERP                                      |
+| backpack                        | `{B}_{Q}_PERP`       | `BTC_USDC_PERP`      | USDC          | Underscore-sep, spot: `{B}_{Q}`                               |
+| cryptocom                       | `{B}{Q}-PERP`        | `BTCUSD-PERP`        | USD           | Concat base+quote then `-PERP`                                |
+| lighter                         | `{B}`                | `APT`                | USDC          | Just base, some have `{B}/USDC`                               |
+| orderly variants                | `{B}{Q}`             | `BTCUSDC`            | USDC          | woofi, kodiakfi, mode, what; builder listings `{B}{Q}_mythos` |
+| binanceinverse                  | `{B}USD_PERP`        | `BTCUSD_PERP`        | USD           | Dated: `{B}USD_260626`                                        |
+| derive                          | `{B}{Q}`             | `BTCUSDC`            | USDC          | id is `{B}-PERP`                                              |
+| polymarket                      | `{slug}-{outcome}`   | `slug-Yes`           | USDC          | Non-standard, not convertible                                 |
 
 ### Key Gotchas
 
 - **bitgetusdc** uses `BTCPERP` format (NOT `BTCUSDC`) — confirmed via API
-- **KuCoin** symbols have `M` suffix (`XBTUSDTM`) and use XBT for BTC — code does `split('_')[0]` which is a noop since no underscore exists
+- **KuCoin** futures symbols are `BTCUSDT`; the venue id keeps the `M` suffix and XBT (`XBTUSDTM`). `toBinance` accepts both, `fromBinance` returns the symbol
 - **KuCoin** prefers `m.baseCurrency` for the base asset and only falls back to
   `m.rootSymbol`; do not reverse that order because `rootSymbol` can be the
   margin coin (`USDT`).
-- **Coinbase** perps use `-PERP-INTX` suffix, NOT `-USD` — very different from coinbasespot
+- **Coinbase** perps are `BTC_USDC-PERPETUAL` (DRB), NOT `-USD` — very different from coinbasespot. The older `-PERP-INTX` spelling still converts
 - **Lighter** has no separator or quote in many symbols — just the base asset
 - **Hyperliquid** has vendor-prefixed symbols: `XYZ|NFLX-PERP`, `FLX|USA500-PERP`
+- **Hyperliquid** uppercases `kPEPE` to `KPEPE-PERP` in the symbol; only `base`/`id` keep the lowercase `k` that means 1000. Backpack and Paradex keep `kPEPE` in the symbol
+
+## Symbol resolution (`symbolResolver.ts`, TEAL-569)
+
+`symbolResolver.ts` is the TS parity copy of `sdk-rs/safe-cex-types/src/symbol_resolver.rs`:
+`baseQuote`, the TradingView venue table (`tradingViewVenue`, `tradingViewSymbol`) and
+`resolveMarket`, which maps any written symbol (app symbol, venue id, `EXCHANGE:TICKER.P`,
+another venue's spelling, a bare base) onto one of an account's own markets, success first.
+Canonical is the Binance spelling from `toBinance`. Both languages run
+`sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
+and the fixture together. A copy rather than wasm, because these are synchronous hot-path helpers
+and mobile, position-alerts and the command bar load no wasm engine.
+
+- Multipliers are instruments, not aliases: `1000PEPE` never matches `PEPE` (a 1000x price).
+  A venue `base` is trusted over its symbol only for the `k` marker (Bitunix lists `1000PEPEUSDT`
+  with base `PEPE`).
+- Crypto quotes (`ETHBTC`) are never guessed from a symbol; `KNOWN_QUOTES` is stablecoins and
+  EUR, without BUSD (delisted; it split `BNBUSD` into `BN`/`BUSD`).
+- USD stablecoins stand in for each other only when the written quote is not listed.
 
 ### Base Asset Aliases
 
-| Standard | Alias | Used by                             |
-| -------- | ----- | ----------------------------------- |
+| Standard | Alias | Used by        |
+| -------- | ----- | -------------- |
 | BTC      | XBT   | kraken, kucoin |
 
 ## `v()` / `vn()` helpers (`get-key.ts`)

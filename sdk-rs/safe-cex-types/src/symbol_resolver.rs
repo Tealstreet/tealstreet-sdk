@@ -1,0 +1,601 @@
+//! One home for symbol normalization (TEAL-569). Venue ↔ canonical is
+//! `symbol_converter::{to_binance, from_binance}` (canonical = Binance spelling);
+//! this module adds base/quote extraction, the TradingView venue table and the
+//! success-first resolver from any written symbol to one of an account's markets.
+//! TS parity: `packages/safe-cex/src/utils/symbolResolver.ts`. Both run
+//! `tests/fixtures/symbol-resolution.json`; change the three together.
+use crate::ExchangeName;
+use crate::symbol_converter::{KNOWN_QUOTES, name, to_binance};
+
+/// Quotes a trader means interchangeably when the exact one is not listed.
+/// Crypto quotes (`ETHBTC`) are only known from a market's own `quote`, never
+/// guessed from a symbol: `WBTC` is not `W`/`BTC`.
+const USD_QUOTES: [&str; 8] = [
+    "USDT", "USDC", "USDG", "USD1", "FDUSD", "USDY", "USDD", "USD",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseQuote {
+    pub base: String,
+    /// `None` when the symbol names no recognizable quote (`BTC`, `BTC-PERP`).
+    pub quote: Option<String>,
+}
+
+fn alias_base(base: &str) -> String {
+    // Hyperliquid's lowercase `k` means 1000 (`kPEPE`); a capital K is a ticker (`KAVA`).
+    if let Some(rest) = base.strip_prefix('k')
+        && rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return format!("1000{}", rest.to_ascii_uppercase());
+    }
+    let upper = base.to_ascii_uppercase();
+    match upper.strip_prefix("XBT") {
+        Some(rest) => format!("BTC{rest}"),
+        None => upper,
+    }
+}
+
+/// Venue spelling noise no market symbol keeps: vendor scope, Kraken/Bitrue prefixes,
+/// perp tags and separators. Case is kept only for the Hyperliquid `k` marker.
+fn strip_decorations(symbol: &str) -> String {
+    let mut s = symbol.trim();
+    if let Some(i) = s.find('|') {
+        s = &s[i + 1..];
+    }
+    for prefix in ["PF_", "PI_", "pf_", "pi_", "E-"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let upper = s.to_ascii_uppercase();
+    let join = |part: &str| -> String { part.chars().filter(|c| !"-_/ ".contains(*c)).collect() };
+    for (suffix, implied_quote) in [
+        ("-PERP-INTX", "USDC"),
+        ("-SWAP", ""),
+        ("_PERP", ""),
+        ("-PERP", ""),
+        ("PERP", ""),
+    ] {
+        if upper.len() > suffix.len() && upper.ends_with(suffix) {
+            return join(&s[..s.len() - suffix.len()]) + implied_quote;
+        }
+    }
+    join(s)
+}
+
+fn split_quote(joined: &str) -> BaseQuote {
+    let upper = joined.to_ascii_uppercase();
+    for quote in KNOWN_QUOTES {
+        if upper.len() > quote.len() && upper.ends_with(quote) {
+            return BaseQuote {
+                base: alias_base(&joined[..joined.len() - quote.len()]),
+                quote: Some(quote.into()),
+            };
+        }
+    }
+    BaseQuote {
+        base: alias_base(joined),
+        quote: None,
+    }
+}
+
+/// Base and quote of a written symbol. With `exchange`, the symbol is first read
+/// in that venue's spelling (`PF_XBTUSD` on Kraken → BTC/USD). Multipliers stay in
+/// the base (`1000PEPE`): they are different instruments, not aliases.
+pub fn base_quote(symbol: &str, exchange: Option<&ExchangeName>) -> BaseQuote {
+    let trimmed = symbol.trim();
+    if let Some(exchange) = exchange {
+        // Base-only venues (Hyperliquid, Lighter) append their quote; keep a written one.
+        if split_quote(&strip_decorations(trimmed)).quote.is_none() || !appends_quote(exchange) {
+            return split_quote(&strip_decorations(&to_binance(trimmed, exchange)));
+        }
+    }
+    split_quote(&strip_decorations(trimmed))
+}
+
+fn appends_quote(exchange: &ExchangeName) -> bool {
+    matches!(
+        name(exchange),
+        "hyperliquid" | "lighter" | "lighter-robinhood"
+    )
+}
+
+/// A venue symbol's canonical (Binance) spelling, uppercased with aliases folded.
+fn canonical_of(symbol: &str, exchange: &ExchangeName) -> String {
+    let bq = split_quote(&strip_decorations(&to_binance(symbol.trim(), exchange)));
+    format!("{}{}", bq.base, bq.quote.unwrap_or_default())
+}
+
+/// `kPEPE` in a market's own `base` means 1000PEPE even where its symbol is
+/// uppercased (`KPEPE-PERP`). Other venue `base` values are not trusted over the
+/// symbol: Bitunix lists `1000PEPEUSDT` with base `PEPE`, a 1000x price unit.
+fn thousand_base(market: &MarketFacts<'_>) -> Option<String> {
+    market
+        .base
+        .starts_with('k')
+        .then(|| alias_base(market.base))
+        .filter(|b| b.starts_with("1000"))
+}
+
+fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
+    let mut bases = vec![base_quote(market.symbol, Some(exchange)).base];
+    bases.extend(thousand_base(market));
+    bases
+}
+
+fn market_canonicals(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
+    let mut spellings = vec![canonical_of(market.symbol, exchange)];
+    spellings
+        .extend(thousand_base(market).map(|b| format!("{b}{}", market.quote.to_ascii_uppercase())));
+    spellings
+}
+
+// ---------------------------------------------------------------------------
+// TradingView venue table (ported from NX hostedMarketProduct.ts)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradingViewUnmapped {
+    /// No verified TradingView feed for this venue.
+    UnverifiedFeed,
+    /// The feed exists but this venue's product convention is unverified.
+    UnverifiedProduct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradingViewVenue {
+    /// The `EXCHANGE` in `EXCHANGE:TICKER`.
+    pub venue: &'static str,
+    pub spot: bool,
+    /// `Some(false)`: linear only; `Some(true)`: inverse only; `None`: per market.
+    pub inverse: Option<bool>,
+    pub perpetual_only: bool,
+    /// Linear perp quotes TradingView lists; `None` means USDT and USDC.
+    pub linear_quotes: Option<&'static [&'static str]>,
+}
+
+const fn tv(venue: &'static str) -> TradingViewVenue {
+    TradingViewVenue {
+        venue,
+        spot: false,
+        inverse: None,
+        perpetual_only: false,
+        linear_quotes: None,
+    }
+}
+const fn tv_spot(venue: &'static str) -> TradingViewVenue {
+    TradingViewVenue {
+        spot: true,
+        ..tv(venue)
+    }
+}
+const fn tv_inverse(venue: &'static str) -> TradingViewVenue {
+    TradingViewVenue {
+        inverse: Some(true),
+        ..tv(venue)
+    }
+}
+const fn tv_linear(
+    venue: &'static str,
+    quotes: Option<&'static [&'static str]>,
+) -> TradingViewVenue {
+    TradingViewVenue {
+        linear_quotes: quotes,
+        ..tv(venue)
+    }
+}
+const fn tv_perp(venue: &'static str, quotes: Option<&'static [&'static str]>) -> TradingViewVenue {
+    TradingViewVenue {
+        inverse: Some(false),
+        perpetual_only: true,
+        linear_quotes: quotes,
+        ..tv(venue)
+    }
+}
+const USDT: Option<&[&str]> = Some(&["USDT"]);
+
+/// The TradingView feed and product convention for one Tealstreet venue.
+pub fn tradingview_venue(exchange: &ExchangeName) -> Result<TradingViewVenue, TradingViewUnmapped> {
+    use TradingViewUnmapped::*;
+    Ok(match name(exchange) {
+        "bybit" | "bybitdemo" | "hyrotrader" => tv("BYBIT"),
+        "bybitinverse" => tv_inverse("BYBIT"),
+        "bybitspot" => tv_spot("BYBIT"),
+        "binance" | "binancepm" => tv("BINANCE"),
+        "binanceinverse" => tv_inverse("BINANCE"),
+        "binancespot" => tv_spot("BINANCE"),
+        "bitget" | "bitgetusdc" => tv("BITGET"),
+        "bitgetinverse" => tv_inverse("BITGET"),
+        "okx" | "okxdemo" | "okxeu" | "okxeudemo" => tv_linear("OKX", USDT),
+        "coinbasespot" => tv_spot("COINBASE"),
+        "krakenspot" => tv_spot("KRAKEN"),
+        "kucoinspot" => tv_spot("KUCOIN"),
+        "woo" => tv_perp("WOONETWORK", USDT),
+        "kucoin" => tv_perp("KUCOIN", USDT),
+        "mexc" => tv_perp("MEXC", None),
+        "bingx" => tv_perp("BINGX", None),
+        "blofin" => tv_perp("BLOFIN", None),
+        "bitunix" => tv_perp("BITUNIX", USDT),
+        "weex" => tv_perp("WEEX", USDT),
+        "coinbase" => TradingViewVenue {
+            inverse: Some(false),
+            ..tv_linear("COINBASE", Some(&["USDC"]))
+        },
+        "cryptocom" => tv_perp("CRYPTOCOM", Some(&["USD"])),
+        "hyperliquid" => tv_perp("HYPERLIQUID", Some(&["USDC"])),
+        "hyperliquidspot" => TradingViewVenue {
+            inverse: Some(false),
+            ..tv_spot("HYPERLIQUID")
+        },
+        "kraken" => tv_perp("KRAKEN", Some(&["USD"])),
+        "phemex" => tv_perp("PHEMEX", USDT),
+        "binanceoptions" | "bingxspot" | "bitrue" => return Err(UnverifiedProduct),
+        _ => return Err(UnverifiedFeed),
+    })
+}
+
+/// What the resolver and TradingView mapping read from a market. Hosts fill it
+/// from their own `Market` plus the ticker's 24h quote volume.
+#[derive(Debug, Clone, Default)]
+pub struct MarketFacts<'a> {
+    pub id: &'a str,
+    pub symbol: &'a str,
+    pub base: &'a str,
+    pub quote: &'a str,
+    pub active: bool,
+    pub read_only: bool,
+    pub spot: Option<bool>,
+    pub inverse: Option<bool>,
+    pub expiring: Option<bool>,
+    pub volume_24h: Option<f64>,
+}
+
+fn is_dated(symbol: &str) -> bool {
+    let b = symbol.as_bytes();
+    let n = b.len();
+    // `-27DEC26` (Bybit/OKX dated) or a futures month code `U26`.
+    let dash_date = n >= 8
+        && b[n - 8] == b'-'
+        && b[n - 7..n - 5].iter().all(u8::is_ascii_digit)
+        && b[n - 5..n - 2].iter().all(u8::is_ascii_uppercase)
+        && b[n - 2..].iter().all(u8::is_ascii_digit);
+    let month_code =
+        n >= 3 && b"FGHJKMNQUVXZ".contains(&b[n - 3]) && b[n - 2..].iter().all(u8::is_ascii_digit);
+    dash_date || month_code
+}
+
+fn alnum(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// The market's TradingView symbol (`BYBIT:BTCUSDT.P`), or `None` when its venue
+/// or product has no verified TradingView convention. Dated contracts never map.
+pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> Option<String> {
+    let config = tradingview_venue(exchange).ok()?;
+    let venue_name = name(exchange);
+    let raw_base = market.base.to_ascii_uppercase();
+    let base = if matches!(venue_name, "kraken" | "krakenspot") {
+        to_binance(&raw_base, &ExchangeName::Kraken)
+    } else {
+        raw_base
+    };
+    let quote = market.quote.to_ascii_uppercase();
+    if !alnum(&base) || !alnum(&quote) {
+        return None;
+    }
+    let spot = market.spot == Some(true) || config.spot;
+    let inverse = market.inverse.or(config.inverse).unwrap_or(false);
+    if spot && inverse || config.spot && market.spot == Some(false) {
+        return None;
+    }
+    if config.inverse == Some(false) && inverse {
+        return None;
+    }
+    let symbol = market.symbol.to_ascii_uppercase();
+    let id = market.id.to_ascii_uppercase();
+    let mut venue = config.venue;
+    if venue_name == "hyperliquid" && (id.contains(':') || symbol.contains('|')) {
+        // HIP-3: `XYZ|NFLX-PERP` with id `xyz:NFLX` charts as `HIP3XYZ:NFLXUSDC.P`.
+        let (dex, rest) = symbol.split_once('|')?;
+        let asset = rest.strip_suffix("-PERP")?;
+        let (id_dex, id_asset) = id.split_once(':')?;
+        if id_dex != dex || id_asset != base || asset != base {
+            return None;
+        }
+        venue = match dex {
+            "XYZ" => "HIP3XYZ",
+            "PARA" => "HIP3PARA",
+            _ => return None,
+        };
+    } else if symbol.contains('|') {
+        return None;
+    }
+    if config.perpetual_only && spot {
+        return None;
+    }
+    if venue_name == "kraken" && !symbol.starts_with("PF_") {
+        return None;
+    }
+    let dated = market.expiring == Some(true) || is_dated(&symbol);
+    if dated {
+        return None;
+    }
+    if !spot {
+        let quote_listed = if inverse {
+            quote == "USD"
+        } else {
+            config
+                .linear_quotes
+                .unwrap_or(&["USDT", "USDC"])
+                .contains(&quote.as_str())
+        };
+        // A ccxt-style id names its settlement coin (`BTC/USDT:USDT`).
+        let settle_ok = id
+            .split_once(':')
+            .filter(|(pair, _)| pair.contains('/'))
+            .is_none_or(|(_, settle)| settle == if inverse { &base } else { &quote });
+        if !quote_listed || !settle_ok {
+            return None;
+        }
+    }
+    let mut ticker = to_binance(&symbol, exchange);
+    if venue_name == "krakenspot" && base == "BTC" {
+        ticker = to_binance(&ticker, &ExchangeName::Kraken);
+    }
+    if ticker != format!("{base}{quote}") || !alnum(&ticker) {
+        return None;
+    }
+    let suffix = match (spot, venue_name) {
+        (true, _) => "",
+        (false, "kraken") => ".PM",
+        _ => ".P",
+    };
+    Some(format!("{venue}:{ticker}{suffix}"))
+}
+
+// ---------------------------------------------------------------------------
+// Resolver
+// ---------------------------------------------------------------------------
+
+/// Which rule found the market. Every trigger records input → market and this step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchStep {
+    /// The account's own market `symbol` or venue `id`.
+    Exact,
+    /// TradingView `EXCHANGE:TICKER.P`, the prefix used only as a hint.
+    TradingView,
+    /// The input's canonical (Binance) spelling equals the market's.
+    Canonical,
+    /// Base and quote, or a bare base on the account's default quote.
+    BaseQuote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolution {
+    /// Index into the `markets` slice passed in.
+    pub index: usize,
+    pub step: MatchStep,
+}
+
+struct Query<'a> {
+    raw: &'a str,
+    /// The `EXCHANGE` before the first `:`, uppercased.
+    prefix: Option<String>,
+    /// The ticker after the prefix, without a TradingView `.P`/`.PM`/`.PI` suffix.
+    ticker: String,
+    spot_explicit: bool,
+}
+
+fn parse_query(raw: &str) -> Query<'_> {
+    let mut prefix = None;
+    let mut rest = raw.to_owned();
+    if let Some((head, tail)) = raw.split_once(':')
+        && !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !tail.is_empty()
+    {
+        prefix = Some(head.to_ascii_uppercase());
+        // A TradingView HIP-3 chart writes `DEX:ASSET-PERP` for `DEX|ASSET-PERP`.
+        rest = tail.replacen(':', "|", 1);
+    }
+    rest.truncate(without_tv_suffix(&rest).len());
+    let upper = rest.to_ascii_uppercase();
+    let perp_written = upper.contains("PERP")
+        || upper.contains("SWAP")
+        || raw.len() != rest.len() + prefix.as_ref().map_or(0, |p| p.len() + 1);
+    Query {
+        raw,
+        prefix,
+        spot_explicit: !perp_written && (upper.contains('/') || upper.ends_with("SPOT")),
+        ticker: rest,
+    }
+}
+
+/// The ticker without one TradingView perp suffix (`.P`, `.PM` or `.PI`).
+fn without_tv_suffix(ticker: &str) -> &str {
+    let upper = ticker.to_ascii_uppercase();
+    [".PM", ".PI", ".P"]
+        .iter()
+        .find(|suffix| upper.ends_with(*suffix))
+        .map_or(ticker, |suffix| &ticker[..ticker.len() - suffix.len()])
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn kind_rank(market: &MarketFacts<'_>, spot_explicit: bool) -> u8 {
+    let spot = market.spot == Some(true);
+    let dated = market.expiring == Some(true) || is_dated(&market.symbol.to_ascii_uppercase());
+    match (spot, dated) {
+        (true, _) if spot_explicit => 2,
+        (true, _) => 0,
+        (false, false) if spot_explicit => 1,
+        (false, false) => 2,
+        (false, true) if spot_explicit => 0,
+        (false, true) => 1,
+    }
+}
+
+/// Picks among junk duplicates: tradable first, then perp (spot when written),
+/// then 24h volume, then the earliest listed. Never refuses a non-empty set.
+fn pick(
+    markets: &[MarketFacts<'_>],
+    candidates: &[usize],
+    query: &Query<'_>,
+    exchange: &ExchangeName,
+) -> Option<usize> {
+    let hinted: Vec<usize> = match &query.prefix {
+        Some(prefix) => candidates
+            .iter()
+            .copied()
+            .filter(|&i| {
+                eq(prefix, name(exchange))
+                    || tradingview_symbol(exchange, &markets[i])
+                        .is_some_and(|tv| tv.split(':').next() == Some(prefix.as_str()))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let pool = if hinted.is_empty() {
+        candidates
+    } else {
+        &hinted
+    };
+    pool.iter().copied().max_by(|&a, &b| {
+        let key = |i: usize| {
+            let m = &markets[i];
+            (m.active && !m.read_only, kind_rank(m, query.spot_explicit))
+        };
+        let volume = |i: usize| {
+            markets[i]
+                .volume_24h
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        };
+        key(a)
+            .cmp(&key(b))
+            .then(volume(a).total_cmp(&volume(b)))
+            .then(b.cmp(&a))
+    })
+}
+
+fn known_exchanges_for(prefix: &str) -> Vec<ExchangeName> {
+    crate::symbol_converter::ALL_EXCHANGES
+        .iter()
+        .filter(|e| eq(prefix, name(e)) || tradingview_venue(e).is_ok_and(|tv| tv.venue == prefix))
+        .cloned()
+        .collect()
+}
+
+/// Resolves any written symbol to one of the account's own markets, success first
+/// (TEAL-566): exact `symbol`/`id`; TradingView form (prefix is a hint, never a
+/// filter); canonical spelling; then base + quote, a bare base on `default_quote`.
+/// `None` only when nothing matches.
+pub fn resolve_market(
+    input: &str,
+    exchange: &ExchangeName,
+    markets: &[MarketFacts<'_>],
+    default_quote: Option<&str>,
+) -> Option<Resolution> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let query = parse_query(raw);
+    let found = |step, candidates: Vec<usize>| {
+        pick(markets, &candidates, &query, exchange).map(|index| Resolution { index, step })
+    };
+    let all = 0..markets.len();
+
+    let exact: Vec<usize> = all
+        .clone()
+        .filter(|&i| eq(markets[i].symbol, query.raw) || eq(markets[i].id, query.raw))
+        .collect();
+    if let Some(hit) = found(MatchStep::Exact, exact) {
+        return Some(hit);
+    }
+
+    let ticker = &query.ticker;
+    let tradingview: Vec<usize> = all
+        .clone()
+        .filter(|&i| {
+            let m = &markets[i];
+            eq(m.symbol, ticker)
+                || eq(m.id, ticker)
+                || tradingview_symbol(exchange, m).is_some_and(|tv| {
+                    eq(
+                        without_tv_suffix(&tv[tv.find(':').map_or(0, |p| p + 1)..]),
+                        ticker,
+                    )
+                })
+        })
+        .collect();
+    if let Some(hit) = found(MatchStep::TradingView, tradingview) {
+        return Some(hit);
+    }
+
+    let mut spellings = vec![canonical_generic(ticker), canonical_of(ticker, exchange)];
+    if let Some(prefix) = &query.prefix {
+        spellings.extend(
+            known_exchanges_for(prefix)
+                .iter()
+                .map(|e| canonical_of(ticker, e)),
+        );
+    }
+    let canonical: Vec<usize> = all
+        .clone()
+        .filter(|&i| {
+            market_canonicals(&markets[i], exchange)
+                .iter()
+                .any(|c| spellings.contains(c))
+        })
+        .collect();
+    if let Some(hit) = found(MatchStep::Canonical, canonical) {
+        return Some(hit);
+    }
+
+    let wanted = base_quote(ticker, None);
+    let by_base: Vec<usize> = all
+        .filter(|&i| market_bases(&markets[i], exchange).contains(&wanted.base))
+        .collect();
+    let quote_of = |i: usize| markets[i].quote.to_ascii_uppercase();
+    let with_quote = |q: &str| -> Vec<usize> {
+        by_base
+            .iter()
+            .copied()
+            .filter(|&i| quote_of(i) == q)
+            .collect()
+    };
+    let usd_family = |i: &usize| USD_QUOTES.contains(&quote_of(*i).as_str());
+    let tiers: Vec<Vec<usize>> = match &wanted.quote {
+        Some(q) if USD_QUOTES.contains(&q.as_str()) => vec![
+            with_quote(q),
+            default_quote
+                .map(|d| with_quote(&d.to_ascii_uppercase()))
+                .unwrap_or_default(),
+            by_base.iter().copied().filter(usd_family).collect(),
+        ],
+        Some(q) => vec![with_quote(q)],
+        None => vec![
+            default_quote
+                .map(|d| with_quote(&d.to_ascii_uppercase()))
+                .unwrap_or_default(),
+            by_base.clone(),
+        ],
+    };
+    tiers
+        .into_iter()
+        .find_map(|tier| found(MatchStep::BaseQuote, tier))
+}
+
+fn canonical_generic(ticker: &str) -> String {
+    let bq = split_quote(&strip_decorations(ticker));
+    format!("{}{}", bq.base, bq.quote.unwrap_or_default())
+}
