@@ -178,14 +178,19 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   "already over", and an amended book the strict walk over-reads passes where
   its listed worst fits (the TEAL-491 book with its stop at 58,542 reads 98.98
   of 100, and its buy enlarged to 0.024 reads 99.33, so it passes). The
-  headroom is never above the strict walk's: where that reads the trade
-  unbounded, a finite listing bounds nothing (review B of #4291: 62.15 listed
-  past 50, the amend leaving the venue at 59.42, refuses). Accepted
+  headroom is what the venue surely lost before: the listing's worst where it
+  read the book, else the strict walk's venue floor (a lower bound, as stop
+  edits take it), never its over-read (round 5 of #4291: spending a strict
+  146.39 as headroom let the venue go 67.08 → 118.83 past 94). Where the strict
+  walk reads the trade unbounded, a finite listing bounds nothing (62.15
+  listed past 50, the amend leaving the venue at 59.42, refuses). The
+  `R525_AMEND_RUNS` property holds every admission, as asked or capped, to
+  the venue at the new terms within `max(maxLoss, venue before)`. Accepted
   over-refusal: a price moved to a better fill keeps a gap fill at the old
   terms, which the listing does not model, so the strict walk alone judges it
   (budget 10.00 of 50, venue after 9.60, strict 73.37: refused). Master's
   strict headroom admitted those, and with them amends that took the venue past
-  the max loss (442 in that review's 9,000 books). Past that, a
+  the max loss (442 in round 4's 9,000 books). Past that, a
   larger order is capped at the asked terms, from every source as openings
   are, by the opening's own `solveAvailableSize` seeded from the order at
   size 0, to whole lots within the max loss. Otherwise a price change keeps

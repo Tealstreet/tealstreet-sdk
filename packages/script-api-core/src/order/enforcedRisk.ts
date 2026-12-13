@@ -6004,10 +6004,18 @@ export const decideOpeningAmend = (
     modelTrade(projectAt(nativeSize, price), side, policy, position);
   const before = modelTrade(book, side, policy, position);
   if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
-  // the budget's reading (TEAL-525): an over-read the listing clears is neither headroom nor "already over". Where the
-  // strict walk reads the trade unbounded it bounds nothing, so the headroom is never above the strict walk's.
+  // the budget's reading (TEAL-525): an over-read the listing clears is neither headroom nor "already over". The
+  // headroom is what the venue surely lost before: the listing's worst where it read the book, else the strict walk's
+  // venue floor, as stop edits take it (review B, round 5: a strict over-read let the venue go 72.76 → 112.95 past 105).
+  // A trade the strict walk reads unbounded bounds nothing.
   const beforeLoss = listedCommittedLoss(book, side, policy, position, before);
-  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? beforeLoss : 0);
+  const venueBefore =
+    beforeLoss < before.committedLoss
+      ? beforeLoss
+      : before.worldsUnpriced
+        ? -Infinity
+        : Math.min(before.venueFloor, before.committedLoss);
+  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? venueBefore : 0);
   const fitsAt = (nativeSize: number, price: number) => {
     const model = modelAt(nativeSize, price);
     return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= ceiling + LOSS_EPSILON;

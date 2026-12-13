@@ -10770,6 +10770,140 @@ describe("Luke's review (TEAL-485)", () => {
           });
         });
 
+        it(`${side}: an opening amend's listed reading spends only headroom the listing read`, () => {
+          // PR #4291 review A, round 5: where the book before cannot be listed its budget is the strict over-read, and
+          // an amend the listing reads exactly must not spend it. Book A: the venue goes 67.08 → 118.83 past 94 (strict
+          // 146.39 → 150.05, listed after 118.83); book B, a buy tied with the whole stop: 57.95 → 62.86 past 58
+          const bookA: Book5 = {
+            center: 60_000,
+            maxLoss: 94,
+            held: 0.01,
+            stops: [
+              ['sized', 57_749, 0.001],
+              ['whole', 57_393.25, 0],
+            ],
+            entries: [
+              ['e0', 59_152.5, 0.028, 58_589.25],
+              ['e1', 57_995.5, 0.006, 56_870.25],
+              ['e2', 58_358.5, 0.026, 58_072.25],
+            ],
+            record: 56_870.25,
+          };
+          const bookB: Book5 = {
+            center: 60_000,
+            maxLoss: 58,
+            held: 0.036,
+            stops: [
+              ['sized', 57_935.25, 0.001],
+              ['whole', 58_480.25, 0],
+            ],
+            entries: [['e0', 58_480.25, 0.007, 58_468.25]],
+            record: 58_468.25,
+          };
+          const at = mirror(60_000);
+          for (const mode of ['snap', 'refuse'] as const) {
+            const a = { orderId: 'e1', toPrice: at(58_606), toNativeSize: 0.006 };
+            expect(decideOpeningAmend(bookOf(bookA), a, mode).kind).not.toBe('allow');
+            const b = { orderId: 'e0', toPrice: at(59_783.75), toNativeSize: 0.004 };
+            expect(decideOpeningAmend(bookOf(bookB), b, mode).kind).not.toBe('allow');
+          }
+        });
+
+        it(`${side}: property: an admitted opening amend keeps the venue within the larger of the max loss and its loss before`, { timeout: process.env.R525_AMEND_RUNS ? 1_800_000 : 60_000, meta: { testBudget: { runsEnv: 'R525_AMEND_RUNS', reason: 'Opening-amend venue-world sweep beyond the routine 300 books.' } } }, () => {
+          // PR #4291 review A, round 5: opening amends had no property against the venue. Simple books: a position, a
+          // whole stop and maybe a sized one, one to three bracketed buys; one amend each (larger, a worse or better
+          // price, or both). What either mode admits, as asked or capped, keeps the venue at the new terms within the
+          // larger of the max loss and its loss before. A necessary check: the gate also prices a gap fill at the old
+          // terms.
+          const RUNS = Number(process.env.R525_AMEND_RUNS ?? 300);
+          const SEED = Number(process.env.R525_AMEND_SEED ?? 5_250_001);
+          const at = mirror(60_000);
+          const exitAt = (price: number) => price * (isLong ? 1 - 0.0005 : 1 + 0.0005);
+          const venue = ({ center, held, stops, entries }: Book5) => {
+            const live = stops.map(([, price, size]) => ({
+              price: at(price),
+              size: size === 0 ? ('whole' as const) : size,
+              exit: exitAt(at(price)),
+            }));
+            let worst = 0;
+            for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const) {
+              for (const dropOnFlat of [false, 'all'] as const) {
+                const walked = walkVenue({
+                  isLong,
+                  fee: 0.0005,
+                  buffer: 0.0005,
+                  held: [{ size: held, price: center, id: 'held' }],
+                  stops: live,
+                  entries: entries.map(([id, price, size, stop]) => ({
+                    id,
+                    price: at(price),
+                    size,
+                    ...(stop === null ? {} : { bracket: at(stop) }),
+                  })),
+                  mode,
+                  mixed: true,
+                  partial: 0.001,
+                  cancellable: true,
+                  dropOnFlat,
+                });
+                worst = Math.max(worst, walked.loss);
+              }
+            }
+            return worst;
+          };
+          const stats = { admitted: 0, capped: 0, refused: 0 };
+          for (let run = 0; run < RUNS; run++) {
+            const random = seededRandom(run + SEED + (isLong ? 0 : 7_919));
+            const pick = (n: number) => Math.floor(random() * n);
+            const lots = (n: number) => (1 + pick(n)) / 1_000;
+            const price = (from: number, span: number) => from - pick(span * 4) / 4;
+            const held = lots(50);
+            const whole = price(59_700, 2_500);
+            const stops: Stop5[] = [['whole', whole, 0]];
+            if (random() < 0.5) stops.push(['sized', price(59_800, 2_000), lots(Math.round(held * 1_000))]);
+            const entries: Entry5[] = [];
+            for (let i = 1 + pick(3); i > 0; i--) {
+              const entry = price(59_800, 2_000);
+              entries.push([`e${i}`, entry, lots(30), entry - 100 - pick(1_400 * 4) / 4]);
+            }
+            const record = Math.min(...entries.map(([, , , stop]) => stop as number), whole);
+            const base: Book5 = { center: 60_000, maxLoss: 30 + pick(120), held, stops, entries, record };
+            const [id, from, size, bracket] = entries[pick(entries.length)];
+            const roll = random();
+            const toSize = roll < 0.25 ? size : size + lots(10);
+            const worse = Math.min(59_990, from + 100 + pick(1_400 * 4) / 4);
+            const toPrice = roll < 0.5 ? worse : roll < 0.75 ? from - 100 - pick(800) : from;
+            const amended = (nativeSize: number, to: number): Book5 => ({
+              ...base,
+              entries: entries.map((e): Entry5 => (e[0] === id ? [id, to, nativeSize, bracket] : e)),
+            });
+            const before = venue(base);
+            const tolerance = 1e-5 * (1 + entries.length);
+            for (const mode of ['snap', 'refuse'] as const) {
+              const amend = { orderId: id, toPrice: at(toPrice), toNativeSize: toSize };
+              const decision = decideOpeningAmend(bookOf(base), amend, mode);
+              if (decision.kind === 'refuse') {
+                stats.refused++;
+                continue;
+              }
+              const terms =
+                decision.kind === 'cap'
+                  ? amended(decision.nativeSize, isLong ? decision.price : 120_000 - decision.price)
+                  : amended(toSize, toPrice);
+              stats[decision.kind === 'cap' ? 'capped' : 'admitted']++;
+              const after = venue(terms);
+              if (after > Math.max(base.maxLoss, before) + tolerance) {
+                throw new Error(
+                  `run ${run} (${mode}): ${JSON.stringify(decision)} takes the venue ${before} → ${after}` +
+                    ` past ${base.maxLoss}: ${JSON.stringify({ base, id, toSize, toPrice })}`,
+                );
+              }
+            }
+          }
+          expect(stats.admitted + stats.capped).toBeGreaterThan(RUNS / 5);
+          expect(stats.refused).toBeGreaterThan(RUNS / 5);
+        });
+
         it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {
           // PR #4291 review A: long 0.03 @ 60,000, a stop at 59,000 limited at 58,990, a whole stop at 57,000 and a buy for
           // 0.01 at 59,500.5 stopped at 58,000.75, max loss 100; moving the stop to 58,900 named a tick short of the limit
