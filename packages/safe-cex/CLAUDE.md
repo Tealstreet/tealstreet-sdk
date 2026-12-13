@@ -3049,3 +3049,20 @@ resumes held reads in place, while network/wake socket recovery keeps the hold.
 Worker startup also retains this held engine and finishes its startup pipeline
 after explicit reconnect succeeds, without reconstructing the account.
 Other startup failures retain their existing disposal and single-use behavior.
+
+## Venue account claims (`src/venueAccounts/`, TEAL-573)
+
+Affiliate attribution joins a fill to its trader through `venue_accounts`, which
+only a client running in the user's own session can write (`POST
+/api/historical-ingest/venue-account`, cookie or Bearer). Every client claims
+through ONE implementation, `createVenueAccountClaimer`: web (NX
+`claimVenueAccounts.ts`, mobile through its sync) and the CLI
+(`apps/cli/src/venue-claims.ts`) supply only how to send the request with their
+session and where their one telemetry line goes. `venueAccounts.ts` resolves the
+venue-side id (Hyperliquid wallet, `mainnet:`/`robinhood:` Lighter index); a
+Lighter account configured by L1 address names its index only through the
+engine's `getAccount`, which the claimer asks once per engine. Never infer a
+link server-side (from `l1_address` or anything else). A report never carries
+the venue account id: a wallet or account index is customer data. After the
+Copybara import, NX `venue-data` re-exports `venueAccounts.ts` under its revenue
+names and web's `claimVenueAccounts.ts` becomes a thin host over the claimer.
