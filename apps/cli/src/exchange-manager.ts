@@ -1,6 +1,7 @@
 import { getStorageOwner, getStorageEpoch, assertStorageSession, onStorageOwnerChange } from './storage-context';
 import type { ExchangeLike, CLIPlatformAdapter, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import { ExchangeHealthMonitor, type HealthState } from '../../../packages/safe-cex/src/health/ExchangeHealthMonitor';
+import { claimVenueAccountInBackground } from './venue-claims';
 
 /**
  * Running exchange instance with metadata
@@ -140,6 +141,7 @@ export class ExchangeManager {
 
     // Update the active state in config
     this.adapter.updateAccount(account.name, { active: true });
+    this.claimVenueAccount(account.name, account.exchange, exchange);
 
     return exchange;
   }
@@ -194,6 +196,12 @@ export class ExchangeManager {
 
     // Update the active state in config
     this.adapter.updateAccount(accountName, { active: true });
+    this.claimVenueAccount(accountName, accountConfig.exchange, exchange);
+  }
+
+  /** Links the account's venue id to this login, so its fills pay their affiliate (TEAL-573). */
+  private claimVenueAccount(accountName: string, exchangeName: string, exchange: ExchangeLike): void {
+    claimVenueAccountInBackground(accountName, exchangeName, exchange, () => this.getExchange(accountName) === exchange);
   }
 
   /**

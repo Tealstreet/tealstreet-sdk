@@ -125,6 +125,7 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
             meta: "{}",
             hold_orders: None,
         },
+        false,
     );
     // The jittered startup backoff (~1 s) is the earliest timer armed.
     let retry = timers.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -150,11 +151,28 @@ fn ready_identity_policy(
     (Vec<String>, Vec<HttpRequest>),
 ) {
     let (engine, socket, reads, _) =
-        ready_identity_timers(mode, hip, builder, approval, vault, policy, hip3);
+        ready_identity_timers(mode, hip, builder, approval, vault, policy, hip3, false);
     (engine, socket, reads)
 }
+/// A started perp account built builder-fee exempt; its startup must never read `maxBuilderFee`.
+pub fn ready_builder_fee_exempt() -> (Engine<Hyperliquid>, SocketId) {
+    let (engine, socket, _, _) = ready_identity_timers(
+        "disabled",
+        false,
+        None,
+        "30",
+        None,
+        safe_cex_engine::PublicFeedPolicy::Direct,
+        Hip3 {
+            meta: HIP3_META,
+            hold_orders: None,
+        },
+        true,
+    );
+    (engine, socket)
+}
 /// `ready_identity_policy`, plus the timers armed after the start instant, unfired.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn ready_identity_timers(
     mode: &str,
     hip: bool,
@@ -163,6 +181,7 @@ fn ready_identity_timers(
     vault: Option<String>,
     policy: safe_cex_engine::PublicFeedPolicy,
     hip3: Hip3<'_>,
+    builder_fee_exempt: bool,
 ) -> (
     Engine<Hyperliquid>,
     SocketId,
@@ -181,6 +200,7 @@ fn ready_identity_timers(
         application_id: Some("0x14791697260e4c9a71f18484c9f997b308e59325".into()),
         builder,
         vault,
+        builder_fee_exempt,
         ..Options::default()
     }));
     e.set_signer(Some(signer)).unwrap();
@@ -212,6 +232,10 @@ fn ready_identity_timers(
                         held.push(r);
                         continue;
                     }
+                    assert!(
+                        !(builder_fee_exempt && kind(&r) == "maxBuilderFee"),
+                        "a builder-fee exempt account read its approval"
+                    );
                     let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }

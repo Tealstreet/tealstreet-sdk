@@ -8,6 +8,7 @@ import { nativeFixture } from '../cutover/nativeFixture';
 import { LighterExchange } from '../reference/lighter/lighter.exchange';
 
 const market: Market = {
+  reduceOnlyMarket: true,
   id: '77',
   symbol: 'BTC',
   base: 'BTC',

@@ -52,6 +52,7 @@ const createExchange = () => {
     {
       markets: [
         {
+          reduceOnlyMarket: true,
           id: 'BTC',
           symbol: 'BTC-PERP',
           base: 'BTC',

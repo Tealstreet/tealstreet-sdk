@@ -4651,3 +4651,66 @@ fn budget_refused_post_cancel_read_does_not_claim_protection_is_gone() {
     assert!(error.protection.is_none());
     assert!(!error.message.contains("no longer open"));
 }
+
+// A non-200 write answer keeps MEXC's numeric code and the request family, never its free
+// text, so an HTTP 400 names its cause (TEALSTREET-NEXT-E4W).
+#[test]
+fn http_write_refusal_keeps_the_venue_code_and_request_class() {
+    use safe_cex_engine::{ErrorKind, Outcome};
+    for (status, body, text, code) in [
+        (
+            400,
+            r#"{"success":false,"code":2005,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 400 requestClass=trade venueCode=2005",
+            Some("2005"),
+        ),
+        (400, "<html>PRIVATE-CANARY</html>", "MEXC HTTP 400", None),
+        (400, r#"{"code":0.5}"#, "MEXC HTTP 400", None),
+        (
+            429,
+            r#"{"success":false,"code":510,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 429 requestClass=trade venueCode=510",
+            Some("510"),
+        ),
+        (
+            503,
+            r#"{"success":false,"code":2005,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 503 requestClass=trade venueCode=2005",
+            Some("2005"),
+        ),
+    ] {
+        let mut e = ready();
+        e.handle(
+            200.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order()],
+            }),
+        );
+        let r = requests(&mut e).remove(0);
+        e.handle(
+            300.0,
+            Event::HttpResponse {
+                request: r.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let [error] = failures(&mut e)
+            .try_into()
+            .unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(error.message, text, "{body}");
+        assert_eq!(error.venue_code.as_deref(), code, "{body}");
+        assert_eq!(error.venue_message, None, "{body}");
+        // The HTTP status alone still decides kind and outcome.
+        let by_status = match status {
+            429 => (Some(ErrorKind::RateLimited), Some(Outcome::Rejected)),
+            503 => (None, Some(Outcome::Unknown)),
+            _ => (Some(ErrorKind::Rejected), Some(Outcome::Rejected)),
+        };
+        assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
+    }
+}

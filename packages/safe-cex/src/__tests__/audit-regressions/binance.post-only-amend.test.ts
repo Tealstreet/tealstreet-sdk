@@ -28,6 +28,7 @@ const subject = () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC/USDT:USDT',
             symbol: 'BTCUSDT',
             base: 'BTC',
