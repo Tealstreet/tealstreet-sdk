@@ -6,6 +6,7 @@ const fixture = (side: PositionSide, global: boolean) => {
   const placeOrder = vi.fn(async () => ['close']);
   const printError = vi.fn();
   const market = {
+    reduceOnlyMarket: false,
     id: 'DOGE_USDT',
     symbol: 'DOGEUSDT',
     base: 'DOGE',

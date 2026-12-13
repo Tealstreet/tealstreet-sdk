@@ -36,6 +36,7 @@ fn market(symbol: &str, cfm: bool) -> Market {
         is_perpetual: None,
         is_read_only: None,
         isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }

@@ -24,6 +24,7 @@ const connectedHealth = (
 });
 
 const btcMarket: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTC/USDT',
   base: 'BTC',

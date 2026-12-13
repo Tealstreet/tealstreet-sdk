@@ -176,7 +176,10 @@ describe('opening advice and stop searches against venue outcomes', () => {
           }
         } else if (
           /Cancel|cancel the resting/.test(
-            outcome.message.replace(outcome.decision.kind === 'refuse' ? (outcome.decision.warning?.message ?? '') : '', ''),
+            outcome.message.replace(
+              outcome.decision.kind === 'refuse' ? (outcome.decision.warning?.message ?? '') : '',
+              '',
+            ),
           )
         ) {
           cancels++;

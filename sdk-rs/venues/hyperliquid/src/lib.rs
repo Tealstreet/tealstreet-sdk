@@ -33,6 +33,9 @@ pub struct Options {
     pub application_id: Option<String>,
     pub vault: Option<String>,
     pub builder: Option<Builder>,
+    /// Builder-fee exempt: no builder on any action and no `maxBuilderFee` read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub builder_fee_exempt: bool,
     /// TS `enableSpotMarkets`: spot pairs, holdings and orders in the perp account.
     pub enable_spot_markets: bool,
     /// Extra fast depth topic per book; callers must budget aggregate per-IP subscriptions.
@@ -229,8 +232,15 @@ pub struct Hyperliquid {
     info_successors: VecDeque<InfoSuccessor>,
 }
 impl Hyperliquid {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn builder_fee_exempt(&self) -> bool {
+        self.options.builder_fee_exempt
+    }
     pub fn new(options: Options) -> Self {
         let spot_markets = options.enable_spot_markets;
+        // An exempt account is settled as builder-refused, so nothing waits on an approval.
+        let mut account = account::Account::default();
+        account.builder_approved = options.builder_fee_exempt.then_some(false);
         let credentials = safe_cex_engine::credential_selection::Slots::new(
             options.credentials.clone(),
             None,
@@ -246,7 +256,7 @@ impl Hyperliquid {
             spot_committed: false,
             underlying: HashMap::new(),
             spot_tokens: HashMap::new(),
-            account: account::Account::default(),
+            account,
             trading: trading::Trading::default(),
             credentials,
             connection: Connection::default(),
@@ -1204,6 +1214,7 @@ fn market_rows(
             is_perpetual: None,
             is_read_only: None,
             isolated_only: meta.isolated_only().then_some(true),
+            reduce_only_market: true,
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1342,6 +1353,7 @@ fn spot_rows(
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         });
@@ -1462,6 +1474,7 @@ impl Venue for Hyperliquid {
                 // `wires` sends `r` on perp orders and legs; statuses reduceOnlyRejected and
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
+                reduce_only_market: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }
@@ -1664,6 +1677,9 @@ impl Venue for Hyperliquid {
                 return;
             }
         };
+        if self.options.builder_fee_exempt {
+            return;
+        }
         // A held approval (this engine's own read) wins until the source agrees.
         if cx.setting_held(&BUILDER_HOLD) {
             if source != self.account.builder_approved {

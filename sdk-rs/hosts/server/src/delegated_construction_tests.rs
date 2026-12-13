@@ -112,6 +112,7 @@ fn authenticated(registry: &Arc<Registry>, user: &str) -> (Session, crate::out::
         token: Some((token, verified.expires_at_ms)),
         resume_from: None,
         resumable: false,
+        builder_fee_exempt: false,
     };
     let (out, received, _) = Out::channel(32);
     (

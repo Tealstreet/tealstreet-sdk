@@ -406,6 +406,7 @@ export class OrderlyExchange extends BaseExchange {
         };
 
         return {
+          reduceOnlyMarket: true,
           id: `${baseAsset}/${quoteAsset}:USDC${brokerSuffix}`,
           symbol: `${baseAsset}${quoteAsset}${brokerSuffix}`,
           base: baseAsset,

@@ -122,6 +122,7 @@ describe('GRVT instrument metadata cache audit regression', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC_USDT_Perp',
             symbol: 'BTC_USDT_PERP',
             base: 'BTC',
