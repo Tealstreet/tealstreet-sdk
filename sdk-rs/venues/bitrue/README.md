@@ -118,9 +118,10 @@ and 44 empty), so the band was not measured live; the tests use synthetic replie
 ## Auto stop loss replacement
 
 NX auto stop loss (TEAL-547) tags its stops by rewriting a minted ID's `ts` prefix to `tsasl`, keeping
-its length. Bitrue's mint is a fixed `ts` plus 29 alphanumerics, so every auto stop carries the tag
-within the 31-character limit, and the stop's `clientOrderId` comes back on the conditional row in
-`openOrders` after a reload. Bitrue has no modify, so auto stop loss places the new stop first and
+its length. Bitrue's mint is a fixed `ts` plus 29 alphanumerics, so every auto stop placed as one
+native order carries the tag within the 31-character limit, and the stop's `clientOrderId` comes back
+on the conditional row in `openOrders` after a reload. A stop above the market's maximum size splits,
+mints no ID and goes out untagged, as any split order does. Bitrue has no modify, so auto stop loss places the new stop first and
 cancels the old one after (`autoStopPlacesBeforeCancel`). Placing a stop never touches another
 stop: a refused or lost replacement leaves the old stop resting, uncancelled and unresent
 (`tests/auto_stop_replacement.rs`).
