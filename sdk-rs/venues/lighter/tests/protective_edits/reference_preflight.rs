@@ -960,14 +960,8 @@ fn a_later_order_frame_with_the_same_native_row_keeps_the_exact_original() {
     // TEALSTREET-NEXT-F7X: venue state is resent only when its rows change, so a frame
     // that only re-dates the order must not strand the original captured before it.
     let (mut e, _) = page(false, false);
-    let mut order = e.store().order("42").unwrap().clone();
-    order.last_update = NOW + 500.;
-    let mut source = safe_cex_engine::Store::default();
-    source.upsert_order(order);
-    let pending = source.take_pending();
-    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
-    source.write(&pending, &mut writer);
-    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    let order = e.store().order("42").unwrap().clone();
+    order_frame(&mut e, NOW + 1., order, NOW + 500.);
     assert_eq!(e.store().order("42").unwrap().last_update, NOW + 500.);
     edit(&mut e, NOW + 2., false);
     let reference = read(&mut e, NOW + 2.);
@@ -976,4 +970,63 @@ fn a_later_order_frame_with_the_same_native_row_keeps_the_exact_original() {
     reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
     let write = request(&mut e, NOW + 2., "sendTx");
     assert_eq!(tx(&write)["TriggerPrice"], 8500);
+}
+
+/// An order-only frame, no venue state: the source's rows are not resent.
+fn order_frame(
+    e: &mut Engine<Lighter>,
+    now: f64,
+    mut order: safe_cex_engine::model::Order,
+    at: f64,
+) {
+    order.last_update = at;
+    let mut source = safe_cex_engine::Store::default();
+    source.upsert_order(order);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), now);
+    source.write(&pending, &mut writer);
+    e.apply_frame(now, &writer.finish(), false).unwrap();
+}
+
+#[test]
+fn a_retained_row_cannot_regrant_retired_provenance_through_an_order_only_frame() {
+    for unknown in [false, true] {
+        let (mut e, _) = page(false, false);
+        let before = e.store().order("42").unwrap().clone();
+        edit(&mut e, NOW, false);
+        let r = read(&mut e, NOW);
+        reply(&mut e, &r, 200, MARK);
+        let nonce = request(&mut e, NOW, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let modify = request(&mut e, NOW, "sendTx");
+        if unknown {
+            reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#);
+        } else {
+            ack(&mut e, &modify, NOW);
+        }
+        safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        // The pre-modify order, re-dated, matches the retained pre-modify row exactly.
+        order_frame(&mut e, NOW + 1., before, NOW + 500.);
+        e.handle(
+            NOW + 2.,
+            Event::Command(Command::AmendOrder {
+                command: 9,
+                id: "42".into(),
+                price: Some(84.),
+                amount: None,
+            }),
+        );
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::Http(_))),
+            "{unknown}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+                if error.outcome == Some(Outcome::NotSent))
+            ),
+            "{unknown}: {out:?}"
+        );
+    }
 }

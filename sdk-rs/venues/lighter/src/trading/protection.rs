@@ -359,7 +359,6 @@ impl Lighter {
                     .get(&id)
                     .is_some_and(|retired| native_same(&retired.native, &original.native))
                 {
-                    kept.push(raw);
                     continue;
                 }
                 self.protection.retired_frame_originals.remove(&id);
