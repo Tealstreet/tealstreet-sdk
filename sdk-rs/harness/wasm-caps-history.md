@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-14 — #4300 raises the bingx cap at fb9a52fd
+
+The Tealstreet Demo venue (`paper`, TEAL-590) adds an `ExchangeName` arm with its generated
+metadata and account-policy rows, which every family module links. At #4300 head `fb9a52fd`,
+Rust SDK run 49174456863 measures the bingx family 68 B over its cap (job 151273146343, web and
+Node identical); every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2585668 (job 151273146343) | 2585600 | 2596864 |
+
 ## 2026-12-11 — master `439d4f19` over the combined cap
 
 Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
