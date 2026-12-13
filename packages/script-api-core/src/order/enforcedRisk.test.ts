@@ -13719,6 +13719,15 @@ describe("Luke's review (TEAL-485)", () => {
         stats.modelRefusals++;
         continue;
       }
+      // TEAL-525 (PR #4291's merge): the budget reads the venue's listed worst, not the strict over-read that excused
+      // these here. Where the budget reads the asked book past the max loss, the edit improves a trade already over
+      // and still leaves it over, and the listing refuses it world by world, as master does (run 814: 96.45 → 76.83
+      // past 50; seed 9,930,001 run 1,249: 377.85 → 220.09, refused beyondLastStop)
+      const stillOver = now.committedLoss > MAX + 1e-6;
+      if ((decision.reason === 'exceedsMaxLoss' || decision.reason === 'beyondLastStop') && stillOver) {
+        stats.modelRefusals++;
+        continue;
+      }
       throw fail(`refused (${JSON.stringify(decision)}) though the venue goes ${venue(undefined)} → ${asked}`);
     }
     if (process.env.TEAL_493_RUNS) console.log({ seed: SEED, runs: RUNS, ...stats });
