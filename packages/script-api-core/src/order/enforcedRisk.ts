@@ -272,6 +272,7 @@ export type EnforcedRiskDecision =
       readonly openingSize: number;
       readonly committedLoss?: number;
       readonly maxLoss?: number;
+      /** How to protect an unbounded trade; absent where a checked cancel is what sends this order. */
       readonly warning?: EnforcedRiskWarning;
       /**
        * Entries contributing to an unread-bracket or beyond-stop refusal. A cancel action is offered only after
@@ -2227,13 +2228,16 @@ const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandid
         }
       : strict;
   const advice = checkedOpeningAdvice(book, candidate, decision);
-  return advice
-    ? {
-        ...outcome,
-        refusalAdvice: advice.message,
-        decision: { ...decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
-      }
-    : { ...outcome, decision };
+  if (!advice) return { ...outcome, decision };
+  // a checked cancel is the one instruction that sends this order; the trade's warning names another path
+  const { warning: _warning, ...withoutWarning } = decision;
+  return {
+    ...outcome,
+    refusalAdvice: advice.message,
+    decision: advice.entries?.length
+      ? { ...withoutWarning, unknownBracketEntries: advice.entries }
+      : { ...decision, ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}) },
+  };
 };
 
 const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskDecision => {
@@ -5478,12 +5482,37 @@ const decideEntryStopAmendStrict = (
   }
   // the book may count more than the venue holds (an unknown bracket at the record): only the max loss bounds it
   if (now.committedLoss <= now.maxLoss + LOSS_EPSILON) return { kind: 'allow' };
+  // a stop added to an entry the unbounded warning names, known to have none, bounds the trade it advises (TEAL-551)
+  if (Number.isFinite(now.committedLoss) && addsWarnedEntryStop(before, side, edit, was)) return { kind: 'allow' };
   if (!(was.committedLoss <= was.maxLoss + LOSS_EPSILON))
     return refuseEntryStop('overRisked', refusalMessage('overRisked'));
   return refuseEntryStop(
     'exceedsMaxLoss',
     riskMessage({ kind: 'entryStopExceedsMaxLoss', params: {} }, 'That price risks more than the max loss.'),
   );
+};
+
+/**
+ * An add to a resting entry the unbounded warning names, whose stop is known absent: never unread, so the count's
+ * Infinity is not a stop this app cannot see. An unread entry may already hold a farther stop (planned-stop property).
+ */
+const addsWarnedEntryStop = (
+  before: EnforcedRiskBook,
+  side: PositionSide,
+  { fromStop, orderId }: EnforcedRiskEntryStopAmend,
+  was: TradeModel,
+): boolean => {
+  if (validPrice(fromStop) || orderId === undefined || was.committedLoss !== Infinity) return false;
+  const row = before.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
+  if (
+    !row ||
+    validPrice(row.stopLoss) ||
+    before.bracketStopOf?.(row) !== null ||
+    before.bracketUnreadOf?.(row) === true ||
+    (before.knownStopsOf?.(row)?.length ?? 0) > 0
+  )
+    return false;
+  return unboundedTradeWarning(was)?.entries.some((entry) => !entry.filled && entry.orderId === orderId) === true;
 };
 
 /** The book after a confirmed replacement; price/size layers and every older known bracket still count. */

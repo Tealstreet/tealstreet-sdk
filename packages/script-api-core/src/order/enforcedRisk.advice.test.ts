@@ -293,7 +293,9 @@ describe('actionable risk advice', () => {
       const outcome = enforceOpeningRisk(book(50), candidate, 'refuse');
       expect(outcome).toMatchObject({
         send: false,
-        message: expect.stringContaining(`Not sent. Cancel the resting entries ${buy} 1 at ${price(98)} and ${buy} 1 at ${price(95)}, then retry this order.`),
+        message: expect.stringContaining(
+          `Not sent. Cancel the resting entries ${buy} 1 at ${price(98)} and ${buy} 1 at ${price(95)}, then retry this order.`,
+        ),
       });
       if (outcome.send || outcome.decision.kind !== 'refuse') throw new Error('expected refusal');
       const ids = new Set(outcome.decision.unknownBracketEntries?.map((entry) => entry.orderId));
@@ -383,7 +385,9 @@ describe('actionable risk advice', () => {
       const outcome = enforceOpeningRisk(at, candidate, 'refuse');
       expect(outcome).toMatchObject({
         send: false,
-        message: expect.stringContaining(`Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`),
+        message: expect.stringContaining(
+          `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`,
+        ),
         messageInfo: {
           kind: 'openingRefused',
           params: { why: { kind: 'unboundedTrade', params: { preceding: { kind: 'checkedAdvice' } } } },
