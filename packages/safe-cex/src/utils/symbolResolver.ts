@@ -118,7 +118,14 @@ function marketBases(market: MarketFacts, exchange: ExchangeName): string[] {
 
 function marketCanonicals(market: MarketFacts, exchange: ExchangeName): string[] {
   const thousand = thousandBase(market);
-  return [canonicalOf(market.symbol, exchange), ...(thousand ? [thousand + upper(market.quote)] : [])];
+  const spellings = [canonicalOf(market.symbol, exchange), ...(thousand ? [thousand + upper(market.quote)] : [])];
+  // A quote kept in its venue code (Kraken `ETH/XBT`) also reads in that code: `ETHXBT`.
+  const venueQuote = upper(market.quote);
+  if (aliasBase(market.quote) !== venueQuote) {
+    spellings.push(upper(stripDecorations(market.symbol)));
+    spellings.push(...marketBases(market, exchange).map((b) => b + venueQuote));
+  }
+  return spellings;
 }
 
 function canonicalGeneric(ticker: string): string {
@@ -447,14 +454,13 @@ export function resolveMarket(
     }
     return null;
   };
+  // A ticker that is itself a listed base (`TUSD`, `PYUSD`, `EURUSD`) is read whole before it is
+  // split (`T`/`USD`). A TradingView ticker (`AUSD` for Kraken's A/USD) has already matched above.
+  const whole = byBaseQuote({ base: aliasBase(stripDecorations(ticker)), quote: null });
+  if (whole) return whole;
   const wanted = baseQuote(ticker);
   const hit = byBaseQuote(wanted);
   if (hit) return hit;
-  // A bare base that ends like a quote (`EURUSD`, `PYUSD`): the whole ticker is the base.
-  if (wanted.quote !== null) {
-    const whole = byBaseQuote({ base: aliasBase(stripDecorations(ticker)), quote: null });
-    if (whole) return whole;
-  }
   // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`
   // (1000) marker: `HYPERLIQUID:KPEPEUSDC.P`, `KPEPE-PERP`, `kpepe`. Tried last, so a
   // listed real K ticker (`KAITO`) always wins.

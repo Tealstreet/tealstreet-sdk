@@ -76,9 +76,10 @@ and mobile, position-alerts and the command bar load no wasm engine.
 | BTC      | XBT   | kraken, kucoin |
 | DOGE     | XDG   | krakenspot     |
 
-`resolveMarket` refuses only when nothing matches, so after the base/quote step it also
-tries the whole ticker as a bare base (`EURUSD`, `PYUSD`), then an uppercase `K` as the
-1000 marker (`HYPERLIQUID:KPEPEUSDC.P`, `kpepe`), so a listed real K ticker always wins.
+`resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
+ticker that is itself a listed base whole (`TUSD` is TrueUSD, not `T`/`USD`); a TradingView
+ticker (`AUSD` for Kraken's A/USD) has matched before that. Last, it reads an uppercase `K`
+as the 1000 marker (`HYPERLIQUID:KPEPEUSDC.P`, `kpepe`), so a listed real K ticker wins.
 A market's base also comes from its own `quote` (`ETHBTC`, `AAVE/GBP`), so any default
 quote works; a bare base with no default takes a USD pair before a crypto-quoted one.
 Kraken spot folds XBT/XDG on both sides (`AAVE/XBT` is `KRAKEN:AAVEBTC`). A ccxt id

@@ -442,6 +442,46 @@
         "isSpot": true,
         "isInverse": false,
         "volume24h": 900000
+      },
+      {
+        "id": "A/USD",
+        "symbol": "A/USD",
+        "base": "A",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 70000
+      },
+      {
+        "id": "AUSD/USD",
+        "symbol": "AUSD/USD",
+        "base": "AUSD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 20000
+      },
+      {
+        "id": "ETH/XBT",
+        "symbol": "ETH/XBT",
+        "base": "ETH",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 600000
+      },
+      {
+        "id": "DOGE/XBT",
+        "symbol": "XDG/XBT",
+        "base": "DOGE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 30000
       }
     ],
     "kucoin": [
@@ -825,6 +865,38 @@
         "quote": "USDT",
         "active": true,
         "volume24h": 5000000000.0
+      }
+    ],
+    "binancespot": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 1500000000
+      },
+      {
+        "id": "TUSDT",
+        "symbol": "TUSDT",
+        "base": "T",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 9000000
+      },
+      {
+        "id": "TUSDUSDT",
+        "symbol": "TUSDUSDT",
+        "base": "TUSD",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 800000
       }
     ]
   },
@@ -2335,6 +2407,74 @@
       "defaultQuote": "USDT",
       "symbol": "1000PEPEUSDT",
       "step": "baseQuote"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "TUSD",
+      "defaultQuote": "USDT",
+      "symbol": "TUSDUSDT",
+      "step": "baseQuote",
+      "_why": "a ticker that is itself a listed base (TrueUSD) is read whole before T/USD"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "TUSD",
+      "symbol": "TUSDUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AUSD",
+      "defaultQuote": "USD",
+      "symbol": "A/USD",
+      "step": "tradingView",
+      "_why": "TradingView's {{ticker}} for KRAKEN:AUSD is A/USD; that reading wins over the AUSD base"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AUSD/USD",
+      "symbol": "AUSD/USD",
+      "step": "exact"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:ETHXBT",
+      "symbol": "ETH/XBT",
+      "step": "canonical",
+      "_why": "Kraken's own XBT quote spelling still reads"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "ETHXBT",
+      "symbol": "ETH/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:ETHBTC",
+      "symbol": "ETH/XBT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "XDGXBT",
+      "symbol": "XDG/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "DOGEXBT",
+      "symbol": "XDG/XBT",
+      "step": "canonical"
     }
   ]
 }

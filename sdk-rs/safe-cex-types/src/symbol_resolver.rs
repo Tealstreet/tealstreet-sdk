@@ -144,6 +144,16 @@ fn market_canonicals(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<S
     let mut spellings = vec![canonical_of(market.symbol, exchange)];
     spellings
         .extend(thousand_base(market).map(|b| format!("{b}{}", market.quote.to_ascii_uppercase())));
+    // A quote kept in its venue code (Kraken `ETH/XBT`) also reads in that code: `ETHXBT`.
+    let venue_quote = market.quote.to_ascii_uppercase();
+    if alias_base(market.quote) != venue_quote {
+        spellings.push(strip_decorations(market.symbol).to_ascii_uppercase());
+        spellings.extend(
+            market_bases(market, exchange)
+                .into_iter()
+                .map(|b| format!("{b}{venue_quote}")),
+        );
+    }
     spellings
 }
 
@@ -629,17 +639,18 @@ pub fn resolve_market(
             .into_iter()
             .find_map(|tier| found(MatchStep::BaseQuote, tier))
     };
-    let wanted = base_quote(ticker, None);
-    if let Some(hit) = by_base_quote(&wanted) {
+    // A ticker that is itself a listed base (`TUSD`, `PYUSD`, `EURUSD`) is read whole
+    // before it is split (`T`/`USD`). A TradingView ticker (`AUSD` for Kraken's A/USD)
+    // has already matched above.
+    let whole = BaseQuote {
+        base: alias_base(&strip_decorations(ticker)),
+        quote: None,
+    };
+    if let Some(hit) = by_base_quote(&whole) {
         return Some(hit);
     }
-    // A bare base that ends like a quote (`EURUSD`, `PYUSD`): the whole ticker is the base.
-    if wanted.quote.is_some()
-        && let Some(hit) = by_base_quote(&BaseQuote {
-            base: alias_base(&strip_decorations(ticker)),
-            quote: None,
-        })
-    {
+    let wanted = base_quote(ticker, None);
+    if let Some(hit) = by_base_quote(&wanted) {
         return Some(hit);
     }
     // TradingView, Hyperliquid's own symbols and typed input lose the case of the `k`
