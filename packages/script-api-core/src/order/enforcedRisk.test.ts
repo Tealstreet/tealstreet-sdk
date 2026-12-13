@@ -90,6 +90,8 @@ const editStop = (
 
 // Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so the default run only
 // executes each decision; DRAG_FRAME_TIMING=1 also asserts it completes within 500 ms.
+// Up to 18 decisions per test took 3.1-3.6 s on CI, so the default 5 s Vitest timeout is too close under load.
+const DRAG_FRAME_TEST_TIMEOUT_MS = 30_000;
 const withinDragFrame = (run: () => unknown) => {
   const started = performance.now();
   run();
@@ -10138,7 +10140,7 @@ describe("Luke's review (TEAL-485)", () => {
         });
       });
 
-      it(`${side}: TEAL-491: listing the venue's worlds at its bounds decides within a drag frame`, () => {
+      it(`${side}: TEAL-491: listing the venue's worlds at its bounds decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
         // four cancellable entries (one bracketed, each filling wholly or in part, off every stop's price) and three sized
         // stops, two tied, are the most a decision lists; a stop edit (both of its listings) and the budget's billion-lot
         // probe (an opening's cap search) each stay within 500 ms
@@ -10175,7 +10177,7 @@ describe("Luke's review (TEAL-485)", () => {
         withinDragFrame(() => readEnforcedRiskBudget(book, side, { price: 100, marketFilled: true }));
       });
 
-      it(`${side}: a refused stop edit closer beside ten entries and tied stop-limits decides within a drag frame`, () => {
+      it(`${side}: a refused stop edit closer beside ten entries and tied stop-limits decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
         // review A (round 5): two tied prices, each with four sized stop-limits and a bracketed buy, and eight mixed
         // buys, the last a tick inside the far stop so every price closer crosses it, took a second or more per decision
         // in snap mode; the bound is generous so a slow CI host still passes
@@ -10411,7 +10413,7 @@ describe("Luke's review (TEAL-485)", () => {
         );
       });
 
-      it(`${side}: a stop edit beside forty resting entries and a full tie group decides within a drag frame`, () => {
+      it(`${side}: a stop edit beside forty resting entries and a full tie group decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
         // review B (round 5): one price holding a bracketed buy and seven stop-limits, beside forty buys, half of them
         // stopless, took 0.4 s per decision on a loaded host; the bound is generous so a slow CI host still passes
         const orders: Order[] = [stopOrder(side, at(95), 0, { id: 'full' }), stopOrder(side, at(80), 0, { id: 'far' })];
@@ -10912,7 +10914,7 @@ describe("Luke's review (TEAL-485)", () => {
         admitsWithin(book, 0.2, 1, venue);
       });
 
-      it(`${side}: a stop edit beside reservations at several terms and a full tie group decides within a drag frame`, () => {
+      it(`${side}: a stop edit beside reservations at several terms and a full tie group decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
         // the round-6 perf book (a full tie group beside forty buys) with three reservations that each stand at more than
         // one set of terms: every world the count walks is a whole walk with its ties, so the bound is the same 500 ms
         const orders: Order[] = [stopOrder(side, at(95), 0, { id: 'full' }), stopOrder(side, at(80), 0, { id: 'far' })];
