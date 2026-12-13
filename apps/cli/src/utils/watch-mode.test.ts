@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CLEAR_SCREEN, CURSOR_HOME, ENTER_ALT_SCREEN, viewportFrame, WatchMode } from './watch-mode';
+import { CLEAR_SCREEN, CURSOR_HOME, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN, viewportFrame, WatchMode } from './watch-mode';
 
 vi.mock('../footer', () => ({ suspendFooter() {}, resumeFooter() {} }));
 vi.mock('../status-line', () => ({ suspendStatusLine() {}, resumeStatusLine() {} }));
@@ -169,6 +169,19 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     watch.enter();
     press('\x1b');
     expect(watch.isActive).toBe(false);
+  });
+
+  it('leaves the alternate screen when the process exits mid-watch, and only then', () => {
+    const exitListeners = () => process.listeners('exit').length;
+    const before = exitListeners();
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
+    expect(exitListeners()).toBe(before + 1);
+    written = '';
+    process.listeners('exit').at(-1)!.call(process, 1);
+    expect(written).toBe(EXIT_ALT_SCREEN);
+    watch.exit();
+    expect(exitListeners()).toBe(before);
   });
 
   it('never switches redirected output to the alternate screen', () => {

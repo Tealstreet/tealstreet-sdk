@@ -495,6 +495,8 @@ async function startWatchChart(
   } catch (error) {
     originalConsoleLog(`Error fetching candles: ${error instanceof Error ? error.message : String(error)}`);
     isMonitorMode = false;
+    const transcript = watchMessages.drain();
+    if (transcript) originalConsoleLog(terminalText(transcript));
     rl.resume();
     rl.prompt();
     return;
@@ -2470,9 +2472,13 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // Route async terminal output (console.log/warn/error) above the prompt so it
   // doesn't shred in-progress input. The getter returns the *current*
   // rlInstance, so watch-mode readline recreation needs no re-registration; the
-  // monitor-mode gate skips the redraw while a raw-mode watch screen owns the
-  // terminal.
-  setPromptController({ getReadline: () => rlInstance, isMonitorMode: () => isMonitorMode });
+  // monitor-mode gate keeps output printed during a watch screen as a watch
+  // message, so it reaches scrollback on exit instead of the alternate screen.
+  setPromptController({
+    getReadline: () => rlInstance,
+    isMonitorMode: () => isMonitorMode,
+    keepWatchMessage: addWatchMessage,
+  });
 
   // Setup connection monitor for background health checks and real-time prompt updates
   if (session.currentExchange) {

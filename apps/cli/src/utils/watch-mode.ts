@@ -137,6 +137,12 @@ export class WatchMode {
   private exitResolvers: Array<() => void> = [];
   private scrollOffset = 0;
   private lastContent: string | null = null;
+  // An exit mid-watch (an uncaught error ends in process.exit) must not leave
+  // the shell on the alternate screen, which has no scrollback (TEAL-53).
+  private readonly restoreMainScreen = (): void => {
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdout.write(EXIT_ALT_SCREEN);
+  };
 
   constructor(config: WatchModeConfig) {
     this.config = {
@@ -211,6 +217,7 @@ export class WatchMode {
       suspendStatusLine();
       suspendFooter();
       process.stdout.write(ENTER_ALT_SCREEN);
+      process.on('exit', this.restoreMainScreen);
     }
 
     this.scrollOffset = 0;
@@ -271,6 +278,7 @@ export class WatchMode {
 
     // Exit alternate screen buffer
     if (this.config.useAltScreen) {
+      process.off('exit', this.restoreMainScreen);
       process.stdout.write(EXIT_ALT_SCREEN);
       // Re-pin the alert bar + footer after returning to the main buffer.
       resumeStatusLine();

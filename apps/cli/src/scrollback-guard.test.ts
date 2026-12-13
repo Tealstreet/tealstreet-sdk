@@ -3,12 +3,15 @@ import { join, relative } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// TEAL-53: output must stay in the terminal's scrollback. Only two modules may
-// emit the escapes that take it away, and neither may do so on redirected output.
+// TEAL-53: output must stay in the terminal's scrollback. Only a few modules may
+// emit the escapes that take it away, and none may do so on redirected output.
 const SRC = join(__dirname);
+const CLI_CORE = join(__dirname, '../../../packages/cli-core/src');
 const ALT_SCREEN = /\\x1b\[\?(1049|1047|47)h|\x1b\[\?(1049|1047|47)h/;
 // A DECSTBM with margins, written either literally or as a template.
 const SCROLL_REGION = /\[\$\{[^}]+\};\$\{[^}]+\}r|\\x1b\[\d+;\d+r/;
+// Erase the whole screen or the scrollback, or reset the terminal.
+const SCREEN_CLEAR = /\\(x1b|u001b)(\[[23]J|c)|console\.clear\(/;
 
 const sources = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {
@@ -26,6 +29,26 @@ describe('scrollback guard', () => {
   it('sets a scroll region only in scroll-region.ts', () => {
     const offenders = sources(SRC).filter((f) => SCROLL_REGION.test(readFileSync(f, 'utf8')));
     expect(offenders.map((f) => relative(SRC, f))).toEqual(['scroll-region.ts']);
+  });
+
+  it('switches screens and sets regions nowhere in the shared commands', () => {
+    const offenders = sources(CLI_CORE).filter((f) => {
+      const text = readFileSync(f, 'utf8');
+      return ALT_SCREEN.test(text) || SCROLL_REGION.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
+
+  // The `clear` command clears on request. The watch formatters' clears are
+  // removed by WatchMode.render, the only place their output is printed.
+  it('clears the screen only in the clear command and watch views', () => {
+    const offenders = [...sources(SRC), ...sources(CLI_CORE)].filter((f) => SCREEN_CLEAR.test(readFileSync(f, 'utf8')));
+    expect(offenders.map((f) => relative(join(SRC, '../../..'), f)).sort()).toEqual([
+      'apps/cli/src/utils/watch-mode.ts',
+      'packages/cli-core/src/commands/trading/ChaseCommand.ts',
+      'packages/cli-core/src/commands/trading/colors.ts',
+      'packages/cli-core/src/commands/utility/ClearCommand.ts',
+    ]);
   });
 });
 
@@ -95,15 +118,9 @@ describe('interactive output', () => {
     vi.stubEnv('STY', '');
     vi.stubEnv('TERM', 'xterm-256color');
     vi.stubEnv('TEALSTREET_PINNED_SURFACES', '');
-    vi.doMock('fs', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('fs')>()),
-      appendFileSync: () => undefined,
-      mkdirSync: () => undefined,
-    }));
   });
 
   afterEach(() => {
-    vi.doUnmock('fs');
     vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
@@ -125,7 +142,9 @@ describe('interactive output', () => {
     /^\x1b\[1;\d+r$/,
     /^\x1b\[r$/,
   ];
-  const escapes = (s: string) => [...s.matchAll(/\x1b(?:\[[?0-9;]*[@-~]|[^[])/g)].map((m) => m[0]);
+  // Any CSI (private markers and intermediates included), OSC, or other escape.
+  const ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0-~])/g;
+  const escapes = (s: string) => [...s.matchAll(ESCAPE)].map((m) => m[0]);
 
   it('keeps every printed line and emits only scrollback-safe escapes', async () => {
     const readline = await import('readline');
@@ -163,9 +182,40 @@ describe('interactive output', () => {
     expect(used.filter((seq) => !ALLOWED.some((re) => re.test(seq)))).toEqual([]);
     expect(used).toContain('\x1b[1;9r');
     expect(used).toContain('\x1b[r');
-    const plain = written.replace(/\x1b(?:\[[?0-9;]*[@-~]|[^[])/g, '');
+    const plain = written.replace(ESCAPE, '');
     const printed = lines.map((line) => plain.indexOf(`${line}\n`));
     expect(printed.every((at) => at >= 0)).toBe(true);
     expect(printed).toEqual([...printed].sort((a, b) => a - b));
+  });
+
+  // The alternate screen is discarded on exit, so a line printed during a watch
+  // view must become a watch message: shown in the view, then printed to scrollback.
+  it('keeps output printed during a watch view as a watch message', async () => {
+    const readline = await import('readline');
+    const { PassThrough } = await import('stream');
+    const logger = await import('./logger');
+    const kept: Array<[string, string]> = [];
+    const rl = readline.createInterface({ input: new PassThrough(), output: process.stdout, terminal: true });
+    logger.interceptConsole();
+    logger.setPromptController({
+      getReadline: () => rl,
+      isMonitorMode: () => true,
+      keepWatchMessage: (type, text) => void kept.push([type, text]),
+    });
+    written = '';
+
+    logger.printOutput('Order placed: buy 0.01 BTCUSDT');
+    console.warn('Order may still be open on the venue');
+    console.error('venue refused the order');
+
+    logger.setPromptController(null);
+    logger.restoreConsole();
+    rl.close();
+    expect(kept).toEqual([
+      ['info', 'Order placed: buy 0.01 BTCUSDT'],
+      ['warning', 'Order may still be open on the venue'],
+      ['error', 'venue refused the order'],
+    ]);
+    expect(written).not.toContain('Order');
   });
 });
