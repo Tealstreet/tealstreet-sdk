@@ -5071,3 +5071,17 @@ separate cap commit; no other ceiling or profile changes.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 19738075 | 19737600 | 19748864 |
+
+## 2026-12-14 — #4173 raises the bybit cap at d34eddbb
+
+Merging master (TEAL-429's option ticker interest, #4175) into #4173 kept the higher cap on each
+line: master's bybit 2920448 B and #4173's combined 19753984 B. Neither covers both changes
+together. At #4173 head `d34eddbb`, Rust SDK run 49177570013 measures bybit over its cap
+(`web bybit: venue wasm 2920898 exceeds 2920448 bytes`). Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+Cause: TEAL-425 option listing refresh (option-only walk, in-place merge, expired options kept
+inactive, refresh schedule) on top of TEAL-429's option-interest synchronization.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2920898 (job 151283147796) | 2920448 | 2931712 |
