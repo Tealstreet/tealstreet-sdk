@@ -5574,20 +5574,29 @@ const entryStopAdvice = (
   });
 };
 
-/** An amend of a resting opening order's price or size (TEAL-476): its price (a trigger order's trigger) and native remaining after it. */
+/**
+ * An amend of a resting opening order (TEAL-476): its price (a trigger order's trigger) and native remaining after it,
+ * and for a trigger entry with a limit (`extra.conditionalOrderPrice`, where it fills) its limit after it, required there.
+ */
 export interface EnforcedRiskOpeningAmend {
   readonly orderId: string;
   readonly toPrice: number;
   readonly toNativeSize: number;
+  readonly toLimitPrice?: number;
 }
 
-export type EnforcedRiskOpeningAmendRefusal = EnforcedRiskRefusal | 'orderNotFound';
+export type EnforcedRiskOpeningAmendRefusal =
+  | EnforcedRiskRefusal
+  | 'orderNotFound'
+  /** A reduce-only, close or stop row: stop edits go to `decideStopEdit`, never here. */
+  | 'notOpeningOrder';
 
 export type EnforcedRiskOpeningAmendDecision =
   | { readonly kind: 'allow' }
   /** Send the amend at these terms instead: a size capped to what fits, or a person's price pulled back to what fits. */
   | ({
       readonly kind: 'cap';
+      readonly adjusted: 'size' | 'price';
       readonly price: number;
       readonly nativeSize: number;
       readonly committedLoss: number;
@@ -5598,7 +5607,7 @@ export type EnforcedRiskOpeningAmendDecision =
       readonly reason: EnforcedRiskOpeningAmendRefusal;
       /** The farthest price toward the asked one that fits at the asked size; null where none does or it was not searched. */
       readonly fittingPrice: number | null;
-      /** The most whole lots that fit at the asked price; null where not one lot does or it was not searched. */
+      /** The most whole lots that fit at the asked price, more than the order holds; null where none does or it was not searched. */
       readonly fittingNativeSize: number | null;
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     } & EnforcedRiskMessage);
@@ -5612,8 +5621,13 @@ const projectOpeningAmend = (
   row: Order,
   nativeSize: number,
   price: number,
+  limitPrice: number | undefined,
+  oldFill: EnforcedRiskFill | undefined,
 ): EnforcedRiskBook => {
-  const projected: Order = { ...row, price };
+  const projected: Order =
+    limitPrice === undefined
+      ? { ...row, price }
+      : { ...row, price, extra: { ...row.extra, conditionalOrderPrice: limitPrice } };
   const of = (order: Order) => (order === projected ? row : order);
   const { entryStopReplacementOf, bracketStopOf, knownStopsOf, bracketUnreadOf, worstFillOf } = book;
   return {
@@ -5624,8 +5638,27 @@ const projectOpeningAmend = (
     ...(bracketStopOf && { bracketStopOf: (order: Order) => bracketStopOf(of(order)) }),
     ...(knownStopsOf && { knownStopsOf: (order: Order) => knownStopsOf(of(order)) }),
     ...(bracketUnreadOf && { bracketUnreadOf: (order: Order) => bracketUnreadOf(of(order)) }),
-    ...(worstFillOf && { worstFillOf: (order: Order) => worstFillOf(of(order)) }),
+    ...((worstFillOf || oldFill) && {
+      worstFillOf: (order: Order) => (order === projected && oldFill ? oldFill : worstFillOf?.(of(order))),
+    }),
   };
+};
+
+/** Where an entry row fills at its terms: its limit, or a trigger with no limit at its trigger, as the walk places it. */
+const entryFillOf = (order: Order): EnforcedRiskFill => {
+  const limit =
+    order.type !== OrderType.Limit && order.type !== OrderType.Market ? order.extra?.conditionalOrderPrice : undefined;
+  return validPrice(limit)
+    ? { price: limit, marketFilled: false }
+    : { price: order.price, marketFilled: order.type !== OrderType.Limit };
+};
+
+/** The fill that costs a `side` entry more, a market fill paying its buffer: ties keep `a`. */
+const worseFillOf = (side: PositionSide, bufferBps: number, a: EnforcedRiskFill, b: EnforcedRiskFill) => {
+  const sign = side === PositionSide.Long ? 1 : -1;
+  const cost = (fill: EnforcedRiskFill) =>
+    sign * fill.price * (1 + (fill.marketFilled ? (sign * bufferBps) / 10_000 : 0));
+  return cost(b) > cost(a) ? b : a;
 };
 
 const openingAmendRefusal = (
@@ -5636,16 +5669,21 @@ const openingAmendRefusal = (
   const fittingPrice = found.fittingPrice ?? null;
   const fittingNativeSize = found.fittingNativeSize ?? null;
   const why =
-    reason === 'orderNotFound'
+    reason === 'notOpeningOrder'
       ? riskMessage(
-          { kind: 'openingAmendOrderNotFound', params: {} },
-          'The order is not in the book. Refresh the orders and retry.',
+          { kind: 'openingAmendNotOpening', params: {} },
+          'Only an opening order is checked as an entry; a stop or close is checked as a stop edit.',
         )
-      : reason === 'exceedsMaxLoss'
-        ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
-        : refusalMessage(reason, entries);
+      : reason === 'orderNotFound'
+        ? riskMessage(
+            { kind: 'openingAmendOrderNotFound', params: {} },
+            'The order is not in the book. Refresh the orders and retry.',
+          )
+        : reason === 'exceedsMaxLoss'
+          ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
+          : refusalMessage(reason, entries);
   const fitting = [
-    ...(fittingPrice === null ? [] : [`The farthest price that fits is ${fittingPrice}.`]),
+    ...(fittingPrice === null ? [] : [`The farthest price that fits is ${sizeText(fittingPrice)}.`]),
     ...(fittingNativeSize === null ? [] : [`At the new price, ${sizeText(fittingNativeSize)} fits.`]),
   ];
   return {
@@ -5664,18 +5702,18 @@ const openingAmendRefusal = (
 /**
  * Enforced risk for an amend of a resting opening order's price or size (TEAL-476, closing design §10.1). The row in
  * `book` holds the order before the amend; the book is the one the gate reads (`withReservations`, after
- * `reserveRestingEntries`). A smaller order at the same price passes unread. Otherwise the amend passes as asked where
+ * `reserveRestingEntries`). A smaller order at the same terms passes unread. Otherwise the amend passes as asked where
  * the trade's committed loss stays within the larger of the max loss and the loss before it (v1's rule), and where it
  * does not:
- * - A larger order at the same price is capped, from every source as an opening is, to the most whole lots that fit
- *   within the max loss: the opening's own solve (`solveAvailableSize`) seeded from the order at size 0, so it is
- *   sized against the budget without its own contribution. Refused where that adds no lot (`exceedsMaxLoss`), or
- *   over-risked (`overRisked`).
- * - A price change keeps its size: a person's (`'snap'`) pulls the price back to the farthest tick toward the asked
- *   one that fits (`searchStopTick`); a program's (`'refuse'`) is refused, as a program's stop edit is (TEAL-464).
- *   Either refusal names that price and the most lots that fit at the asked price, where there are any.
+ * - A larger order is capped at the asked terms, from every source as an opening is, to the most whole lots that fit
+ *   within the max loss: the opening's own solve (`solveAvailableSize`) seeded from the order at size 0, so it is sized
+ *   against the budget without its own contribution. Only a cap above the order's current size counts.
+ * - Otherwise a price change keeps its size: a person's (`'snap'`) pulls the price back to the farthest tick toward the
+ *   asked one that fits (`searchStopTick`); a program's (`'refuse'`) is refused, as a program's stop edit is (TEAL-464).
+ *   A stop-limit's limit change is never searched. Refusals name that price where there is one.
  * The host sends and reserves (`reserveAmend`) the returned terms. Amends send a new total quantity, so inside a
- * cancel-and-replace gap a lot fills at the old or the new terms, never both.
+ * cancel-and-replace gap a lot fills at the old or the new terms, never both, so the new terms pay no better than the
+ * old (fail closed: every lot, not only what the old order held). Only a working opening row is judged here.
  */
 export const decideOpeningAmend = (
   book: EnforcedRiskBook,
@@ -5683,18 +5721,29 @@ export const decideOpeningAmend = (
   mode: 'snap' | 'refuse',
 ): EnforcedRiskOpeningAmendDecision => {
   const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return { kind: 'allow' };
   const row = book.orders.find((order) => order.id === amend.orderId);
   if (!row) return openingAmendRefusal('orderNotFound');
+  if (!isWorkingOpeningOrder(row, row.side)) return openingAmendRefusal('notOpeningOrder');
   const { toPrice, toNativeSize } = amend;
   if (!(Number.isFinite(toNativeSize) && toNativeSize >= 0)) return openingAmendRefusal('unknownSize');
   const fromSize = book.nativeRemaining(row);
-  const samePrice = toPrice === row.price;
-  // a smaller order at the same price can only lower the trade's loss
+  const fromLimit = entryFillOf(row).price === row.price ? undefined : row.extra?.conditionalOrderPrice;
+  // the walk fills such an entry at its limit: an amend that does not say where it goes cannot be priced
+  if (fromLimit !== undefined && amend.toLimitPrice === undefined) return openingAmendRefusal('noPrice');
+  const limitPrice = fromLimit === undefined || amend.toLimitPrice === fromLimit ? undefined : amend.toLimitPrice;
+  const samePrice = toPrice === row.price && limitPrice === undefined;
+  // a smaller order at the same terms can only lower the trade's loss
   if (samePrice && Number.isFinite(fromSize) && toNativeSize <= fromSize) return { kind: 'allow' };
-  if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return { kind: 'allow' };
   if (!book.positionsLoaded) return openingAmendRefusal('positionsNotLoaded');
   if (!validSize(fromSize) && fromSize !== 0) return openingAmendRefusal('unknownSize');
-  if (!validPrice(toPrice) || !validPrice(row.price) || !validPrice(book.referencePrice) || !conversionReady(ctx)) {
+  if (
+    !validPrice(toPrice) ||
+    !validPrice(row.price) ||
+    (limitPrice !== undefined && !validPrice(limitPrice)) ||
+    !validPrice(book.referencePrice) ||
+    !conversionReady(ctx)
+  ) {
     return openingAmendRefusal('noPrice');
   }
   if (!costsReady(ctx, policy)) return openingAmendRefusal('invalidFeeOrBuffer');
@@ -5702,8 +5751,20 @@ export const decideOpeningAmend = (
   const position = sidePosition(book, side);
   if (position === null) return openingAmendRefusal('unknownSize');
 
+  // inside a cancel-and-replace gap a lot may fill at the old terms: the new ones pay no better than they would
+  const fromFill = entryFillOf(row);
+  const priorWorst = book.worstFillOf?.(row);
+  const gapFill = (price: number) => {
+    const to = entryFillOf({ ...row, price, extra: { ...row.extra, conditionalOrderPrice: limitPrice ?? fromLimit } });
+    const worse = worseFillOf(side, policy.bufferBps, to, fromFill);
+    return fromSize > 0 && worse !== to
+      ? priorWorst
+        ? worseFillOf(side, policy.bufferBps, priorWorst, worse)
+        : worse
+      : priorWorst;
+  };
   const modelAt = (nativeSize: number, price: number) =>
-    modelTrade(projectOpeningAmend(book, row, nativeSize, price), side, policy, position);
+    modelTrade(projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price)), side, policy, position);
   const before = modelTrade(book, side, policy, position);
   if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
   const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? before.committedLoss : 0);
@@ -5724,33 +5785,41 @@ export const decideOpeningAmend = (
         ? 'beyondLastStop'
         : 'notFullyStopped';
   const lotStep = book.lotStep;
-  /** The most whole lots at `price` that fit within the max loss, sized without the order's own contribution. */
-  const sizeAt = (price: number): number | null => {
-    if (overRisked || !validPrice(lotStep)) return null;
-    const without = modelAt(0, price);
+  /** The most whole lots at the asked terms that fit within the max loss, above the order's size; null otherwise. */
+  const capped = ((): number | null => {
+    if (overRisked || !validPrice(lotStep) || !(toNativeSize > fromSize)) return null;
+    const without = modelAt(0, toPrice);
     if (without.unknown || !Number.isFinite(without.committedLoss)) return null;
     const size = solveAvailableSize(toNativeSize, lotStep, without.maxLoss, without.committedLoss, (nativeSize) =>
-      modelAt(nativeSize, price),
+      modelAt(nativeSize, toPrice),
     );
-    return size >= lotStep - EPSILON ? size : null;
-  };
-
-  if (samePrice) {
-    const capped = sizeAt(toPrice);
-    if (capped === null || capped <= fromSize + EPSILON) return openingAmendRefusal(reason);
+    return size >= lotStep - EPSILON && size > fromSize + EPSILON ? size : null;
+  })();
+  if (capped !== null) {
     const model = modelAt(capped, toPrice);
     return {
       kind: 'cap',
+      adjusted: 'size',
       price: toPrice,
       nativeSize: capped,
       committedLoss: model.committedLoss,
       maxLoss: model.maxLoss,
       ...riskMessage(
-        { kind: 'openingAmendCapped', params: { nativeSize: capped, price: toPrice } },
+        {
+          kind: 'openingAmendCapped',
+          params: {
+            adjusted: 'size',
+            nativeSize: capped,
+            price: toPrice,
+            requestedNativeSize: toNativeSize,
+            requestedPrice: toPrice,
+          },
+        },
         `Size capped from ${sizeText(toNativeSize)} to ${sizeText(capped)} to stay within the max loss.`,
       ),
     };
   }
+  if (samePrice || limitPrice !== undefined || overRisked) return openingAmendRefusal(reason);
 
   const tick = ctx.market.precision.price;
   const down = toPrice < row.price;
@@ -5763,15 +5832,25 @@ export const decideOpeningAmend = (
     const model = modelAt(toNativeSize, fittingPrice);
     return {
       kind: 'cap',
+      adjusted: 'price',
       price: fittingPrice,
       nativeSize: toNativeSize,
       committedLoss: model.committedLoss,
       maxLoss: model.maxLoss,
       ...riskMessage(
-        { kind: 'openingAmendCapped', params: { nativeSize: toNativeSize, price: fittingPrice } },
-        `Price moved to ${fittingPrice}, the farthest that stays within the max loss.`,
+        {
+          kind: 'openingAmendCapped',
+          params: {
+            adjusted: 'price',
+            nativeSize: toNativeSize,
+            price: fittingPrice,
+            requestedNativeSize: toNativeSize,
+            requestedPrice: toPrice,
+          },
+        },
+        `Price moved to ${sizeText(fittingPrice)}, the farthest that stays within the max loss.`,
       ),
     };
   }
-  return openingAmendRefusal(reason, { fittingPrice, fittingNativeSize: sizeAt(toPrice) });
+  return openingAmendRefusal(reason, { fittingPrice });
 };
