@@ -91,19 +91,15 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
         if (refused.send) throw new Error('expected refusal');
         // Master's checked advice can cancel a known-bracket blocker too; verify the complete advertised action.
-        if (orders.length === 1) {
-          expect(refused.decision).toMatchObject({ unknownBracketEntries: [{ orderId: knownBeyond.id }] });
-          const ids = new Set(
-            refused.decision.kind === 'refuse'
-              ? refused.decision.unknownBracketEntries?.map((item) => item.orderId)
-              : [],
-          );
-          expect(
-            enforceOpeningRisk({ ...book, orders: orders.filter((order) => !ids.has(order.id)) }, candidate, 'cap'),
-          ).toMatchObject({ send: true });
-        } else {
-          expect('unknownBracketEntries' in refused.decision).toBe(false);
-        }
+        expect(refused.decision).toMatchObject({
+          unknownBracketEntries: orders.map((order) => ({ orderId: order.id })),
+        });
+        const ids = new Set(
+          refused.decision.kind === 'refuse' ? refused.decision.unknownBracketEntries?.map((item) => item.orderId) : [],
+        );
+        expect(
+          enforceOpeningRisk({ ...book, orders: orders.filter((order) => !ids.has(order.id)) }, candidate, 'cap'),
+        ).toMatchObject({ send: true });
       }
       expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
     });
@@ -193,10 +189,13 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
     it('names every unread blocker beside a separate known-stop cause', () => {
       const second = limitEntry(side, at(94), 0.5, { id: 'second' });
       const known = limitEntry(side, at(85), 1, { id: 'known', stopLoss: at(88) });
+      // The checked cancellation of every blocker admits the order, so it is offered and named in the decision.
       expect(enforceOpeningRisk({ ...book, orders: [entry, second, known] }, candidate, 'cap')).toMatchObject({
         send: false,
-        message: `Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. Blocking entries with no readable stop loss: ${candidate.side} 1 at ${at(95)} and ${candidate.side} 0.5 at ${at(94)}.`,
+        message: `Not sent. Cancel the resting entries ${candidate.side} 1 at ${at(95)}, ${candidate.side} 0.5 at ${at(94)} and ${candidate.side} 1 at ${at(85)}, then retry this order.`,
+        decision: { unknownBracketEntries: [{ orderId: entry.id }, { orderId: second.id }, { orderId: known.id }] },
       });
+      expect(enforceOpeningRisk({ ...book, orders: [] }, candidate, 'cap')).toMatchObject({ send: true });
       expect(enforceOpeningRisk({ ...book, orders: [known] }, candidate, 'cap')).toMatchObject({ send: false });
     });
 
@@ -423,6 +422,88 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
     });
 
+    it('names only a verified cancellation when flat-book advice offers none (PR #4245 reviews)', () => {
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 1 } };
+      const flat = (over: Parameters<typeof enforcedRiskBook>[0]) =>
+        enforcedRiskBook({ market, bufferBps: 0, referencePrice: 100, ...over });
+      const extra = (id: string, price: number, nativeSize: number) => ({
+        id,
+        side: candidate.side,
+        price: at(price),
+        nativeSize,
+        marketFilled: false,
+      });
+      // Review B, repro 1: the walk's recheck cancelled r0 and r1 while its metadata named r0 and x0.
+      const r0 = limitEntry(side, at(92), 0.5, { id: 'r0' });
+      const r1 = limitEntry(side, at(92), 2, { id: 'r1', stopLoss: at(80) });
+      const mixed = {
+        ...flat({
+          maxLoss: { kind: 'amount', value: 50 },
+          farthestBrackets: { [key]: at(80) },
+          orders: [r0, r1, stopOrder(side, at(88), 1, { id: 'vs' })],
+          extraEntries: [extra('x0', 93, 1)],
+        }),
+        bracketStopOf: (order: { id: string }) => (order.id === 'r1' ? null : undefined),
+      };
+      const limitOpening = { ...limitBuy(at(99), 1, { attachedStop: at(90) }), side: candidate.side };
+      for (const mode of ['cap', 'refuse'] as const) {
+        const outcome = enforceOpeningRisk(mixed, limitOpening, mode);
+        expect(outcome.send).toBe(false);
+        const named = new Set(
+          outcome.decision.kind === 'refuse'
+            ? (outcome.decision.unknownBracketEntries ?? []).map((e) => e.orderId)
+            : [],
+        );
+        if (named.size > 0) {
+          const cancelled = {
+            ...mixed,
+            orders: mixed.orders.filter((order) => !named.has(order.id)),
+            extraEntries: mixed.extraEntries?.filter((entry) => !named.has(entry.id)),
+          };
+          expect(enforceOpeningRisk(cancelled, limitOpening, mode).send).toBe(true);
+        }
+      }
+      // Review A, 1a: a row already cancelling is never the metadata; the actionable extra is.
+      const cancelling = flat({
+        maxLoss: { kind: 'amount', value: 150 },
+        plannedStops: { [key]: at(90) },
+        farthestBrackets: { [key]: at(75) },
+        orders: [
+          stopOrder(side, at(90), 0, { id: 'stop' }),
+          limitEntry(side, at(95), 2, { id: 'r1', status: OrderStatus.Canceling }),
+        ],
+        extraEntries: [{ ...extra('x0', 100, 2), price: 100 }],
+      });
+      for (const mode of ['cap', 'refuse'] as const) {
+        expect(enforceOpeningRisk(cancelling, candidate, mode)).toMatchObject({
+          send: false,
+          message: `Not sent. Cancel the resting entry ${candidate.side} 2 at 100, then retry this order.`,
+          decision: { unknownBracketEntries: [{ orderId: 'x0' }] },
+        });
+        expect(enforceOpeningRisk({ ...cancelling, extraEntries: [] }, candidate, mode)).toMatchObject({
+          send: true,
+          nativeSize: 1,
+        });
+      }
+      // Review A, 2: refuse mode keeps the wider cancellation that admits the whole order.
+      const wide = flat({
+        maxLoss: { kind: 'amount', value: 80 },
+        farthestBrackets: { [key]: at(75) },
+        orders: [stopOrder(side, at(90), 0, { id: 'stop' })],
+        extraEntries: [extra('x0', 94, 1), extra('x1', 90, 1)],
+      });
+      const six = { ...limitBuy(at(98), 6, { attachedStop: at(90) }), side: candidate.side };
+      expect(enforceOpeningRisk(wide, six, 'refuse')).toMatchObject({
+        send: false,
+        message: `Not sent. Cancel the resting entries ${candidate.side} 1 at ${at(94)} and ${candidate.side} 1 at ${at(90)}, then retry this order.`,
+        decision: { unknownBracketEntries: [{ orderId: 'x0' }, { orderId: 'x1' }] },
+      });
+      expect(enforceOpeningRisk({ ...wide, extraEntries: [] }, six, 'refuse')).toMatchObject({
+        send: true,
+        nativeSize: 6,
+      });
+    });
+
     it('keeps heard-fill reconciliation metadata and its wait advice', () => {
       const held = {
         ...book,
@@ -468,7 +549,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
-    it('keeps blocker names when whole-position cancellation metadata is withheld', () => {
+    it('offers the checked cancellation when whole-position cancellation metadata is withheld', () => {
       const held = {
         ...book,
         ctx: { ...book.ctx, market: { ...book.ctx.market, precision: { price: 0.01, amount: 0.1 } } },
@@ -496,14 +577,12 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         attachedStop: at(76),
       };
       const outcome = enforceOpeningRisk(held, opening, 'refuse');
-      expect(outcome.decision).not.toHaveProperty('unknownBracketEntries');
-      expect(outcome).toMatchObject({
-        send: false,
-        messageInfo: { params: { why: { kind: 'openingUnreadBlockers' } } },
-      });
+      expect(outcome).toMatchObject({ send: false, decision: { unknownBracketEntries: [{ orderId: 'unread' }] } });
       if (outcome.send) throw new Error('expected refusal');
-      expect(outcome.message).toContain(`${candidate.side} 0.1 at ${at(94)}`);
-      expect(outcome.message).not.toContain('Cancel ');
+      expect(outcome.message).toContain(`The resting entry ${candidate.side} 0.1 at ${at(94)} has no stop loss`);
+      expect(outcome.message).toContain('Cancel it.');
+      const cancelled = { ...held, extraEntries: held.extraEntries.filter((item) => item.id !== 'unread') };
+      expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: true, nativeSize: 2.1 });
     });
 
     it('keeps valid cancellation beside readable possible-fill protection', () => {
