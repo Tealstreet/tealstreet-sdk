@@ -14,7 +14,7 @@ const permit = 'r2:1:7:18446744073709551615:1:1';
 const packet = { request: 7, method: 'DELETE', url: 'https://venue.test/g-orders/cancel?orderID=1', headers: [], timeoutMs: 20_000, body: '' };
 const unknown = { message: 'Cancel not confirmed', kind: 'network', outcome: 'unknown' };
 
-function rig({ settleOnTimer, settleOnResponse }) {
+function rig({ settleOnTimer, settleOnResponse, settleOnEnd }) {
   const timers = new Map();
   const uncaught = [];
   const engineSettled = [];
@@ -43,7 +43,13 @@ function rig({ settleOnTimer, settleOnResponse }) {
     prepareDispatch: () => '',
     timer: () => JSON.stringify(settleOnTimer && !engineSettled.length ? settle('timer') : []),
     httpStart: () => JSON.stringify(settleOnResponse && !engineSettled.length ? settle('response') : []),
-    httpChunk: () => '', httpEnd: () => '', httpFailed: () => '',
+    httpChunk: () => '',
+    // An answered cancel completes on its body's end, its batch led by a frame-fed refresh event.
+    httpEnd: () => JSON.stringify(settleOnEnd && !engineSettled.length ? (engineSettled.push('end'), [
+      { op: 'event', level: 'warn', code: 'orders.refresh', message: 'Refresh orders', fields: { command, symbols: 'BTCUSDT' } },
+      { op: 'done', command, result: '[]' },
+    ]) : []),
+    httpFailed: () => '',
   };
   const transport = {
     now: () => now,
@@ -57,7 +63,7 @@ function rig({ settleOnTimer, settleOnResponse }) {
   const logs = [];
   const host = new EngineHost(engine, transport, {
     // Any throwing consumer of engine events (rust.exchange.ts receiveEvent -> emitter listeners).
-    onEvent(event) { if (event.code === 'http.request_timeout') throw new Error('engine-event listener failed'); },
+    onEvent(event) { if (event.code === 'http.request_timeout' || event.code === 'orders.refresh') throw new Error('engine-event listener failed'); },
     onLog(level, message) { logs.push([level, message]); },
   }, { commandTimeoutMs: COMMAND_MS });
   const advance = (ms) => {
@@ -113,5 +119,23 @@ test('a late response that settles a dispatched cancel settles the caller, despi
   assert.ok(!(settled.error instanceof CommandTimeoutError),
     `engine settled the cancel on its response but the caller got ${settled.error?.name}: ${JSON.stringify(settled.error?.timeoutEvidence)}`);
   assert.equal(settled.error?.outcome, 'unknown');
+  r.host.dispose();
+});
+
+// TEALSTREET-NEXT-F87's later events had no sleep or freeze: a hidden, throttled tab on
+// live sockets, where Phemex answered in time. The completion batch must still land.
+test('an on-time answer settles the caller in a throttled hidden tab, despite a throwing observer', async () => {
+  const r = rig({ settleOnEnd: true });
+  const settled = await outcome(r, async () => {
+    r.advance(6_700);                // One throttled timer slice; the engine deadline is still ahead.
+    r.answer(); await tick();        // Phemex answers in time; the engine completes the cancel.
+    r.advance(COMMAND_MS);
+  });
+  assert.deepEqual(r.engineSettled, ['end']);
+  assert.deepEqual(r.uncaught, []);
+  assert.deepEqual(r.logs, [['warning', 'Engine observer callback failed']]);
+  assert.ok(!(settled.error instanceof CommandTimeoutError),
+    `Phemex answered the cancel in time but the caller got ${settled.error?.name}: ${JSON.stringify(settled.error?.timeoutEvidence)}`);
+  assert.deepEqual(settled.value, []);
   r.host.dispose();
 });
