@@ -92,14 +92,36 @@ const editStop = (
   );
 
 
-// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so the default run only
-// executes each decision; DRAG_FRAME_TIMING=1 also asserts it completes within 500 ms.
 // Up to 18 decisions per test took 3.1-3.6 s on CI, so the default 5 s Vitest timeout is too close under load.
 const DRAG_FRAME_TEST_TIMEOUT_MS = 30_000;
-const withinDragFrame = (run: () => unknown) => {
+// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so CI bounds counted work:
+// remaining-size reads grow with every world and walk, market reads with every price. The heaviest decision makes
+// 28,056 and 313,243 (about 300 ms unloaded); DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
+const DRAG_FRAME_REMAINING_READS = 40_000;
+const DRAG_FRAME_MARKET_READS = 450_000;
+const withinDragFrame = <B extends EnforcedRiskBook>(book: B, run: (counted: B) => unknown) => {
+  let remainingReads = 0;
+  let marketReads = 0;
+  const market = new Proxy(book.ctx.market, {
+    get: (target, key, receiver) => {
+      marketReads += 1;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const counted = {
+    ...book,
+    ctx: { ...book.ctx, market },
+    nativeRemaining: (order: Order) => {
+      remainingReads += 1;
+      return book.nativeRemaining(order);
+    },
+  };
   const started = performance.now();
-  run();
+  const decision = run(counted);
   if (process.env.DRAG_FRAME_TIMING === '1') expect(performance.now() - started).toBeLessThan(500);
+  expect(remainingReads).toBeLessThan(DRAG_FRAME_REMAINING_READS);
+  expect(marketReads).toBeLessThan(DRAG_FRAME_MARKET_READS);
+  expect(decision).toEqual(run(book));
 };
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {
@@ -10405,9 +10427,9 @@ describe("Luke's review (TEAL-485)", () => {
         ];
         for (const edit of edits)
           for (const mode of ['snap', 'refuse'] as const) {
-            withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+            withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           }
-        withinDragFrame(() => readEnforcedRiskBudget(book, side, { price: 100, marketFilled: true }));
+        withinDragFrame(book, (counted) => readEnforcedRiskBudget(counted, side, { price: 100, marketFilled: true }));
       });
 
       it(`${side}: a refused stop edit closer beside ten entries and tied stop-limits decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
@@ -10449,7 +10471,7 @@ describe("Luke's review (TEAL-485)", () => {
         };
         const edit = { orderId: 'far', fromPrice: at(80), toPrice: at(96), reduceOnly: true };
         for (const mode of ['snap', 'refuse'] as const) {
-          withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+          withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           const decision = decideStopEdit(book, side, edit, mode);
           expect(decision).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
         }
@@ -10680,7 +10702,7 @@ describe("Luke's review (TEAL-485)", () => {
           { orderId: 'far', fromPrice: at(80), toPrice: at(75), reduceOnly: true },
         ]) {
           for (const mode of ['snap', 'refuse'] as const) {
-            withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+            withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           }
         }
       });
@@ -11198,10 +11220,10 @@ describe("Luke's review (TEAL-485)", () => {
             { orderId: 'sized', fromPrice: at(92.25), toPrice: at(96.5), reduceOnly: true },
           ]) {
             for (const mode of ['snap', 'refuse'] as const) {
-              withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+              withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
             }
           }
-          withinDragFrame(() => decide(book, marketOpening(0.01)));
+          withinDragFrame(book, (counted) => decide(counted, marketOpening(0.01)));
         }
       });
 
