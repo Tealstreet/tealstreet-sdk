@@ -1517,6 +1517,17 @@ stale or unsafe amends after id resolution. Hosts without browser lifetime
 state retain the existing direct SDK send. The binding is a send boundary,
 not another CoreAdapter implementation or a second sizing policy.
 
+### `amendEntryStop` is an amend of the stop's own row (TEAL-541)
+
+A stop attached to a resting entry is a separate order row (Bybit's
+`<entry>__stop_loss`), recognised by `order/attachedLegs.ts`, whose rule the web
+host's `enforcedRiskAttachedLegs.ts` repeats. `amendEntryStop` finds that row and
+runs the same body as `updateOrder`, so `submitOrderAmend` and the host's
+enforced-risk checks judge it like any amend. It adds no send path. An entry
+with no attached stop is refused: adding one is a different write. The body
+writes directly rather than calling `updateOrder` on the returned adapter, so a
+host wrapping adapter methods by name (web's `countOrderWrites`) must list it.
+
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 
 `toSafeCexPlaceOrder` and `clampReduceOnly` used to live inside

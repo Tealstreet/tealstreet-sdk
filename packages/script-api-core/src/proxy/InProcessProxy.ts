@@ -151,6 +151,14 @@ export class InProcessProxy implements ApiProxy {
         const [orderId, patch, opts] = args as WriteMethodArgs<'updateOrder'>;
         return (await this.adapter.updateOrder(orderId, patch, this.requireAccount(opts))) as WriteMethodResult<M>;
       }
+      case 'amendEntryStop': {
+        const [entryOrderId, stopPrice, opts] = args as WriteMethodArgs<'amendEntryStop'>;
+        return (await this.adapter.amendEntryStop(
+          entryOrderId,
+          stopPrice,
+          this.requireAccount(opts),
+        )) as WriteMethodResult<M>;
+      }
       case 'closePosition': {
         const [opts] = args as WriteMethodArgs<'closePosition'>;
         const { account: _drop, ...rest } = opts;

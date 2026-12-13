@@ -408,6 +408,10 @@ export interface CoreExchange {
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
+  /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
+   *  row, so the host's amend checks apply; refused when the entry carries no attached stop (adding one is not
+   *  supported). */
+  amendEntryStop(entryOrderId: string, stopPrice: number, opts?: { account?: string }): Promise<void>;
   closePosition(opts: ClosePositionOpts): Promise<ClosePositionResult>;
   /** `side` targets one leg of a hedge-mode position; omitted means the
    *  venue's default, which on one-way accounts is the only leg there is. */

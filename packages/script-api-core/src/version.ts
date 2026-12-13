@@ -49,5 +49,9 @@
  * 2.2.0 — Acknowledged host policies dispatch closes immediately and report
  *         per-order parts on partial program batches. Only openings await
  *         their own acknowledgement; absent policies retain native batches.
+ * 2.3.0 — `exchange.amendEntryStop(entryOrderId, stopPrice)` moves the stop
+ *         loss attached to a resting entry by amending that stop's own row
+ *         through `updateOrder`'s path (TEAL-541). An entry with no attached
+ *         stop is refused; adding one is not supported.
  */
-export const CORE_API_VERSION = '2.2.0';
+export const CORE_API_VERSION = '2.3.0';
