@@ -129,7 +129,7 @@ import {
 } from '../bybit/bybit.types';
 import {
   decodeWorkerOrderIds,
-  isBitrueClientOrderShape,
+  bitrueClientOrderIdRule,
   isRegularClientOrderShape,
   patternClientOrderIdRule,
   withReplacementClientOrderId,
@@ -249,7 +249,7 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
     isValid: (id) => id.length >= 1 && id.length <= 40 && id === id.toLowerCase(),
   },
   bitunix: patternClientOrderIdRule('Bitunix', /^\S+$/),
-  bitrue: patternClientOrderIdRule('Bitrue', /^.{1,31}$/, { isHonorableShape: isBitrueClientOrderShape }),
+  bitrue: bitrueClientOrderIdRule,
   grvt: {
     label: 'GRVT',
     requirement: 'be a canonical decimal integer between 1 and 9223372036854775807',
