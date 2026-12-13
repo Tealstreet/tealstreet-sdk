@@ -289,7 +289,7 @@ messages.
 
 Watch modes use the alt screen + raw mode. If the CLI exits during a watch,
 even on a crash, it switches your terminal back to the main screen and its
-scrollback. On exit the CLI runs
+scrollback, then prints the watch's messages, including the error. On exit the CLI runs
 `recreateReadline()` because readline state can corrupt across raw-mode
 toggles. There's a 200 ms cooldown (`MONITOR_EXIT_COOLDOWN_MS`) where prompt
 updates are skipped — that's intentional, not a freeze. Source:

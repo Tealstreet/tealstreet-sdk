@@ -438,6 +438,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (monitorInterval) {
         clearInterval(monitorInterval);
@@ -513,6 +514,7 @@ async function startWatchChart(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chartRenderInterval) {
         clearInterval(chartRenderInterval);
@@ -644,6 +646,7 @@ function startWatchChase(rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chaseInterval) {
         clearInterval(chaseInterval);
@@ -758,6 +761,7 @@ function startWatchTableMultiAccount(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -823,6 +827,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -868,6 +873,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);

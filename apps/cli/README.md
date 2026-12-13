@@ -113,7 +113,8 @@ them to stdout in `recreateReadline()` after the alternate screen closes, so
 they stay in session scrollback; login changes clear them before watch cleanup.
 Other terminal output during a watch (`writeAbovePrompt` with its
 `watchMessage`) becomes a watch message too, never a raw alt-screen write. An
-exit mid-watch leaves the alternate screen through a `process 'exit'` handler.
+exit mid-watch leaves the alternate screen through a `process 'exit'` handler,
+which then prints the REPL's `exitTranscript` (the drained watch messages).
 Empty chart views also render their messages. Wrapping preserves grapheme
 clusters and strips redundant formatter clear/home controls before paging or
 redirecting output.

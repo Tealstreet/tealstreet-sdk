@@ -184,6 +184,15 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     expect(exitListeners()).toBe(before);
   });
 
+  it('prints the kept watch messages after leaving the alternate screen on a mid-watch exit', () => {
+    const watch = new WatchMode({ mode: 'repl', exitTranscript: () => '\n--- Watch messages ---\nboom\n' });
+    watch.enter();
+    written = '';
+    process.listeners('exit').at(-1)!.call(process, 1);
+    expect(written).toBe(EXIT_ALT_SCREEN + '\n--- Watch messages ---\nboom\n');
+    watch.exit();
+  });
+
   it('never switches redirected output to the alternate screen', () => {
     Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
     const watch = new WatchMode({ mode: 'cli' });

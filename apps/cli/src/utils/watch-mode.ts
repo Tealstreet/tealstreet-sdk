@@ -104,6 +104,9 @@ export interface WatchModeConfig {
 
   /** Called before cleanup starts (for custom cleanup like clearing intervals) */
   onBeforeCleanup?: () => void;
+
+  /** Messages kept during the watch, printed to the main screen if the process exits mid-watch */
+  exitTranscript?: () => string;
 }
 
 /**
@@ -131,17 +134,19 @@ export interface WatchModeConfig {
  * ```
  */
 export class WatchMode {
-  private config: Required<Omit<WatchModeConfig, 'onBeforeCleanup'>> & { onBeforeCleanup?: () => void };
+  private config: Required<Omit<WatchModeConfig, 'onBeforeCleanup' | 'exitTranscript'>> &
+    Pick<WatchModeConfig, 'onBeforeCleanup' | 'exitTranscript'>;
   private _isActive = false;
   private onRawKey: ((data: Buffer) => void) | null = null;
   private exitResolvers: Array<() => void> = [];
   private scrollOffset = 0;
   private lastContent: string | null = null;
   // An exit mid-watch (an uncaught error ends in process.exit) must not leave
-  // the shell on the alternate screen, which has no scrollback (TEAL-53).
+  // the shell on the alternate screen, which has no scrollback, or drop the
+  // messages kept during the watch, the error among them (TEAL-53).
   private readonly restoreMainScreen = (): void => {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    process.stdout.write(EXIT_ALT_SCREEN);
+    process.stdout.write(EXIT_ALT_SCREEN + terminalText(this.config.exitTranscript?.() ?? ''));
   };
 
   constructor(config: WatchModeConfig) {
