@@ -104,8 +104,8 @@ export interface EnforcedRiskReservation extends ReservationTerms {
   readonly confirmedBracket?: { readonly stop: number; readonly readAfter: number };
   /**
    * The newest stop amend a newer amend's answer settled before its own answer came: an accepted, exact
-   * order-scoped replacement answered for it later still resolves the bracket (TEAL-479). Dropped once a
-   * later amend may move the stop, a read shows none, or its own answer arrives.
+   * order-scoped replacement answered for it later still resolves the bracket (TEAL-479). Dropped once a stop
+   * amend is reserved after it or settled, a read shows none, or its own answer arrives.
    */
   readonly lateConfirmable?: { readonly amendId: string; readonly stop: number };
   /**
@@ -328,7 +328,9 @@ const termsOf = ({ price, nativeSize, marketFilled, trigger, amended }: Reservat
 });
 
 const idTaken = (state: EnforcedRiskReservations, id: string) =>
-  state.sends.some((r) => r.sendId === id || r.pendingAmends?.some((a) => a.amendId === id));
+  state.sends.some(
+    (r) => r.sendId === id || r.pendingAmends?.some((a) => a.amendId === id) || r.lateConfirmable?.amendId === id,
+  );
 
 const assertOpening = (id: string, side: OrderSide, leg: ReservationLeg) => {
   if (closesLeg(side, leg)) {
