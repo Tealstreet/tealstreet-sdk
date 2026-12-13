@@ -1987,12 +1987,18 @@ const walkTrade = (
       }
       const flats = [...flatSet];
       const points = new Set<number>();
+      // both orders are weak orders and sort stably, so every phase takes its stops in order from one sort
+      const phaseOrders = [walkOrder, ordering(() => true)].map((order) => ({
+        order,
+        stops: [...sizedStops].sort(order),
+      }));
       for (let i = 0; i < flats.length; i++) {
         const flat = flats[i];
         // a stop at the flat's own trigger may fire after it, once an entry there has filled (review A B2, round 4)
         const later = (item: WalkItem) =>
           flat === undefined || (item !== flat && item.price === flat.price) || walkOrder(flat, item) < 0;
         const fromHeld = flat === undefined && heldAtStart;
+        const laterOrders = phaseOrders.map(({ order, stops }) => ({ order, stops: stops.filter(later) }));
         // Without a visible Full stop, a witness must include the fill that installs one, including its added size.
         const starts = fromHeld
           ? hasFullStop
@@ -2008,13 +2014,13 @@ const walkTrade = (
               ]
           : bracketedFills.filter(later).map((fill) => ({ size: 0, filled: [fill] }));
         for (const { size, filled } of starts) {
-          for (const order of [walkOrder, ordering(() => true)]) {
-            const items = [...sizedStops.filter(later), ...filled].sort(order);
-            const phase = walkToFlat<WalkItem>(
-              { size, entryPrice: reference },
-              fromHeld ? items : items.slice(items.findIndex((item) => item.role === 'entry')),
-              (item) => item.remaining,
-            );
+          for (const { order, stops } of laterOrders) {
+            // a phase from a fill starts at it; a stop tied with the fill sorts before it, as it is listed first
+            const from = fromHeld ? 0 : stops.findIndex((stop) => order(stop, filled[0]) > 0);
+            const items = fromHeld
+              ? [...stops, ...filled].sort(order)
+              : [filled[0], ...(from === -1 ? [] : stops.slice(from))];
+            const phase = walkToFlat<WalkItem>({ size, entryPrice: reference }, items, (item) => item.remaining);
             const end = phase[phase.length - 1];
             if (end && end.sizeAfter <= EPSILON && end.order.role === 'stop') {
               // A flat before the bracket's fill still starts a later phase that can install and lose it.
