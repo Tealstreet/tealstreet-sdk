@@ -1307,8 +1307,9 @@ outward. Rules worth knowing:
   with the reason it cannot move a stop without a gap.
   `autoStopPlacesBeforeCancel` names the sized-stop venues whose amend is a
   cancel then a new order (Bitrue): the host places the new stop first and
-  cancels the old one after, both reduce-only, falling back to the amend's gap
-  only where the venue refuses the second stop.
+  cancels the old one after, both reduce-only. Where the venue refuses the
+  second stop the host keeps the old one and warns; it never falls back to the
+  amend's cancel-then-place gap.
 - **An opening order no stop fits is sized down, not refused**
   (`autoStopOpening`, the 2026-12-11 "every entry point caps" rule). Where
   `autoStopPrice` answers `noFit` for the whole order, a whole-lot bisection

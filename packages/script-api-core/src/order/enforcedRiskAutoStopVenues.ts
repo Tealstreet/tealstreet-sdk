@@ -51,8 +51,8 @@ export const autoStopVenueSupport = (exchangeName: string): AutoStopVenueSupport
 /**
  * Venues whose stop amend is a cancel and then a new order (no modify endpoint), so an amend leaves a moment with no
  * stop. Auto stop loss moves a stop there by placing the new one first and cancelling the old one after: both are
- * reduce-only, so two at once cannot open anything. Where the venue refuses the second stop, the host falls back to the
- * amend and its gap (Bitrue: not yet measured live).
+ * reduce-only, so two at once cannot open anything. Where the venue refuses the second stop, the host keeps the old
+ * stop and warns: the amend's cancel-then-place is never a fallback.
  */
 const PLACE_BEFORE_CANCEL: Readonly<Partial<Record<ExchangeName, string>>> = {
   bitrue: 'no modify endpoint: an amend cancels the stop, then places its replacement',
