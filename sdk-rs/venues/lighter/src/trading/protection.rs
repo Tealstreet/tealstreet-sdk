@@ -328,7 +328,10 @@ impl Lighter {
             }
         }
     }
+    // The source resends its rows only when they change, so they stay until the next
+    // venue state: a later frame that re-dates an order re-derives its original (F7X).
     pub(crate) fn ingest_frame_originals(&mut self, store: &Store) {
+        let mut kept = Vec::new();
         for raw in std::mem::take(&mut self.protection.frame_originals) {
             let Ok(row) = serde_json::from_str::<NativeRow>(&raw) else {
                 continue;
@@ -340,10 +343,15 @@ impl Lighter {
                 continue;
             }
             let Some(order) = store.order(&id) else {
-                self.protection.frame_originals.push(raw);
+                kept.push(raw);
                 continue;
             };
-            if let Some(original) = Original::from_row(store, &row, order) {
+            let current = self
+                .protection
+                .originals
+                .get(&id)
+                .is_some_and(|original| &original.observed == order);
+            if !current && let Some(original) = Original::from_row(store, &row, order) {
                 // A replay cannot regrant native parameters retired by a local modify.
                 if self
                     .protection
@@ -351,13 +359,16 @@ impl Lighter {
                     .get(&id)
                     .is_some_and(|retired| native_same(&retired.native, &original.native))
                 {
+                    kept.push(raw);
                     continue;
                 }
                 self.protection.retired_frame_originals.remove(&id);
                 self.protection.complex.remove(&id);
                 self.protection.originals.insert(id, original);
             }
+            kept.push(raw);
         }
+        self.protection.frame_originals = kept;
     }
     pub(crate) fn observe_mark(&mut self, symbol: &str, field: Option<f64>, now: f64) {
         if let Some(value) = field {

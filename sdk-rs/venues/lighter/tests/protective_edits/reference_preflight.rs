@@ -954,3 +954,26 @@ fn an_unknown_stored_mark_with_a_fresh_receipt_reads_the_reference_first() {
     request(&mut e, NOW + 2., "sendTx");
     assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.);
 }
+
+#[test]
+fn a_later_order_frame_with_the_same_native_row_keeps_the_exact_original() {
+    // TEALSTREET-NEXT-F7X: venue state is resent only when its rows change, so a frame
+    // that only re-dates the order must not strand the original captured before it.
+    let (mut e, _) = page(false, false);
+    let mut order = e.store().order("42").unwrap().clone();
+    order.last_update = NOW + 500.;
+    let mut source = safe_cex_engine::Store::default();
+    source.upsert_order(order);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
+    source.write(&pending, &mut writer);
+    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    assert_eq!(e.store().order("42").unwrap().last_update, NOW + 500.);
+    edit(&mut e, NOW + 2., false);
+    let reference = read(&mut e, NOW + 2.);
+    reply_at(&mut e, NOW + 2., &reference, 200, MARK);
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+}

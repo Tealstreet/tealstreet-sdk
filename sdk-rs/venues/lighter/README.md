@@ -38,7 +38,10 @@ loss or uncertainty remains unchanged.
 
 Frame state v2 adds the source's exact validated standalone native parameters;
 receivers validate them against the ingested order without importing any MARK
-receipt. Empty provenance still exports the existing 11-byte v1 form; new readers
+receipt. Receivers keep those rows until the next venue state, because the source
+resends them only when they change. A later frame that changes the order without
+changing its row re-derives the original against the order it now holds
+(TEALSTREET-NEXT-F7X). Empty provenance still exports the existing 11-byte v1 form; new readers
 accept both versions. A v1 source grants no protective-edit provenance. Deploy
 matching source and receiver builds to use v2; older readers reject the new
 version. See [protective edits](../../../../docs/plans/callers/lighter-protective-edits.md).
