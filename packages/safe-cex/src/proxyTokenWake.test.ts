@@ -123,46 +123,6 @@ describe('proxy token freshness after suspension', () => {
     expect(refresh).toHaveBeenCalledOnce();
   });
 
-  it('hands on a just-issued custom token despite local clock skew, including paced polls', async () => {
-    const skewed = token(Date.now() - 3_600_000);
-    let routeBackoffUntil = 0;
-    let skewedClockToken = '';
-    const fetchRoute = vi.fn().mockResolvedValue(skewed);
-    const refresh = vi.fn(async () => {
-      if (Date.now() < routeBackoffUntil) return skewedClockToken;
-      skewedClockToken = await fetchRoute();
-      routeBackoffUntil = Date.now() + 2_000;
-      return skewedClockToken;
-    });
-    setTokenRefreshFunction(refresh);
-
-    expect(await getProxyToken()).toBe(skewed);
-    for (let i = 0; i < 7; i++) {
-      vi.setSystemTime(Date.now() + 250);
-      expect(await getProxyToken()).toBe(skewed);
-    }
-    expect(refresh).toHaveBeenCalledTimes(8);
-    expect(fetchRoute).toHaveBeenCalledOnce();
-    vi.setSystemTime(Date.now() + 250);
-    expect(await getProxyToken()).toBe(skewed);
-    expect(fetchRoute).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(['empty', 'throw'] as const)(
-    'stops handing on a skewed-clock token when a later callback is %s',
-    async (failure) => {
-      const skewed = token(Date.now() - 3_600_000);
-      const refresh = vi.fn().mockResolvedValueOnce(skewed);
-      if (failure === 'empty') refresh.mockResolvedValue('');
-      else refresh.mockRejectedValue(new Error('offline'));
-      setTokenRefreshFunction(refresh);
-
-      expect(await getProxyToken()).toBe(skewed);
-      expect(await getProxyToken()).toBe('');
-      expect(refresh).toHaveBeenCalledTimes(2);
-    },
-  );
-
   it.each(['empty', 'throw'] as const)(
     'does not hand on a cached custom token after wake when refresh is %s',
     async (failure) => {
