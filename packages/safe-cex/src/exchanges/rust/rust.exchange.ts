@@ -3158,6 +3158,8 @@ export class RustEngineExchange extends BaseExchange {
    * unaffected. A worker bridges it as the `host-diagnostic` op.
    */
   private receiveHostDiagnostic = (diagnostic: HostObserverDiagnostic) => {
+    // With no listener (CLI, MCP) the host's own fallback reports it: a warning through onLog.
+    if (!this.emitter.hasListeners('host-diagnostic')) throw new Error('No host-diagnostic listener');
     this.emitter.emit('host-diagnostic', diagnostic);
   };
 

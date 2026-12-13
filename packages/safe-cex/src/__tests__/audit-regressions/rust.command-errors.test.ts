@@ -968,6 +968,28 @@ it('an answered cancel settles when its error event reporting throws, and the fa
   expect(JSON.stringify([...r.errors.mock.calls, ...r.logs.mock.calls])).not.toMatch(/Engine observer/);
 });
 
+it('with no host-diagnostic listener the failure is a log warning, never lost and never an error', async () => {
+  const r = await fixture();
+  setTelemetrySink({
+    captureException() {
+      throw new Error('telemetry sink PRIVATE');
+    },
+  });
+  r.onCommand(() => []);
+  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+  const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
+  r.deliver([
+    { op: 'event', level: 'error', code: 'orders.refresh', message: 'PRIVATE', fields: {} },
+    { op: 'done', command, result: '[]' },
+  ]);
+  expect(await cancel).not.toBeInstanceOf(Error);
+  const warnings = r.logs.mock.calls.filter(([message]) => /Engine observer callback failed/.test(String(message)));
+  expect(warnings).toEqual([[expect.stringContaining('onEvent orders.refresh threw Error'), LogSeverity.Warning]]);
+  expect(JSON.stringify(warnings)).not.toMatch(/PRIVATE/);
+  expect(JSON.stringify(r.errors.mock.calls)).not.toMatch(/Engine observer/);
+});
+
 it('a throwing log listener still gets the host diagnostic out on its own event', async () => {
   const r = await fixture();
   const diagnostics = vi.fn();
