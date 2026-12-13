@@ -5912,6 +5912,101 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
     }
 }
 
+/// TEALSTREET-NEXT-F8G: a closing limit moves by cancel then place, not
+/// `cancelReplace`; its bare source omission earns the same one read (TEAL-510).
+#[test]
+fn frame_fed_closing_limit_omitted_source_reread_settles_replacement_warning() {
+    const CLOSING: &str = r#"{"code":0,"data":{"orders":[{"orderId":8389765519993909000,"symbol":"BTC-USDT","type":"LIMIT","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client","reduceOnly":true}]}}"#;
+    let closing_row = |extra: &str| {
+        query_row(extra)
+            .replace(r#""side":"BUY""#, r#""side":"SELL""#)
+            .replace(r#""origQty":"0.2""#, r#""origQty":"0.1""#)
+            .replace(r#""price":"59000""#, r#""price":"61000","reduceOnly":true"#)
+    };
+    let linked = r#""stopLoss":{"type":"STOP_MARKET","quantity":0.1,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+    for protected in [false, true] {
+        let mut source = Harness::ready_with_orders(CLOSING);
+        let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+        page.respond("/quote/contracts", 200, MARKETS);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.requests.clear();
+        page.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(61500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut page);
+        assert!(page.failures.is_empty(), "{:?}", page.failures);
+        let cancel = page
+            .requests
+            .iter()
+            .position(|request| request.method == Method::Delete)
+            .map(|i| page.requests.remove(i))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{:?}",
+                    page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+                )
+            });
+        source.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"SELL","X":"CANCELED","q":"0.1","z":"0","p":"61000","ps":"BOTH","f":"GTC","R":true}}"#);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.reply(cancel.id, 200, &closing_row(""));
+        let place = page.take("/trade/order");
+        assert_eq!(place.method, Method::Post);
+        page.reply(place.id, 200, r#"{"code":0,"data":{"order":{"orderId":"777","symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"NEW"}}}"#);
+        assert!(
+            page.failures.is_empty() && page.done.is_empty(),
+            "settled before its read: {:?}",
+            page.failures
+                .iter()
+                .map(|(_, e)| &e.message)
+                .collect::<Vec<_>>()
+        );
+        let request = page.take("/trade/order?");
+        assert!(
+            request.method == Method::Get && request.url.contains("orderId=8389765519993909000"),
+            "{}",
+            request.url
+        );
+        page.reply(
+            request.id,
+            200,
+            &closing_row(if protected { linked } else { "" }),
+        );
+        if protected {
+            let error = &page
+                .failures
+                .iter()
+                .find(|(id, _)| *id == 89)
+                .unwrap_or_else(|| panic!("warning lost: {:?}", page.done))
+                .1;
+            assert!(
+                error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+                "{error:?}"
+            );
+        } else {
+            assert!(page.failures.is_empty(), "{:?}", page.failures);
+            assert!(
+                page.done
+                    .iter()
+                    .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["777"]"#)),
+                "{:?}",
+                page.done
+            );
+        }
+        assert!(
+            page.requests.is_empty(),
+            "{:?}",
+            page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn malformed_stream_linkage_survives_fresh_rest_omission_before_replacement() {
     for field in ["li", "parentOrderId", "groupId", "takeProfit", "stopLoss"] {

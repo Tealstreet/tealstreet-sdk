@@ -48,7 +48,8 @@ An active frame-fed amend retains its uncertainty and TP/SL warning when its
 independent data source retires the original row; omission is not absence proof.
 When that bare omission is the only evidence and `cancelReplace` succeeded, the
 command signs one Query Order read of the ORIGINAL order (5 s bound) before it
-settles (TEAL-510). Only a row that meets the open-orders absence rule (same id,
+settles (TEAL-510). A closing limit moved by cancel then place earns the same
+read after its placement succeeds (TEALSTREET-NEXT-F8G). Only a row that meets the open-orders absence rule (same id,
 complete metadata, no parent, group or non-zero TP/SL) clears the warning; a
 refusal, foreign or partial row, failure or late reply keeps it. Price amends
 declare the read role for this, so their mark and band prerequisites use
