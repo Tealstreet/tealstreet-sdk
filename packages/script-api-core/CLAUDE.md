@@ -178,11 +178,14 @@ before editing:
   only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
-  Cancels never consult the policy. Hosts without the mode (CLI, mobile) omit it. `'refuse'`
-  survives only for re-checks that must not cap twice. Chase/TWAP still do
-  not START opening while the mode governs (TEAL-461: no per-child gate),
+  Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate
+  in `prepareCliOrder` and its script adapter binds `admitOpeningOrders` to the same CLI gate (TEAL-471,
+  `packages/cli-core/CLAUDE.md`). `'refuse'`
+  survives only for re-checks that must not cap twice. On web, Chase/TWAP still
+  do not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;
-  neither is a size refusal.
+  neither is a size refusal. The standalone CLI follows Sam's 2026-12-13 rule
+  instead: the whole algo is gated once at start, capped (`gateCliAlgoStart`).
 - **Opening amends: a larger order caps, a price change snaps or refuses**
   (TEAL-476, closing design §10.1). `decideOpeningAmend(book, { orderId,
 toPrice, toNativeSize, toLimitPrice? }, mode)` judges only a working opening
@@ -967,8 +970,9 @@ entries } }` names every entry the trader can cancel (working rows and
   deliberate fail-closed behaviour; each host must put the trigger (or a
   trailing stop's current trigger) in `price`, or venues that report trailing
   stops at 0 until activated lock openings on those accounts.
-- **Host contract (TEAL-461, TEAL-469): every TWAP slice and chase re-price is
-  its own candidate.** Every TWAP slice and chase re-price is its own
+- **Host contract (TEAL-461, TEAL-469), web: every TWAP slice and chase re-price is
+  its own candidate.** The standalone CLI gates the whole algo once at start
+  instead (Sam, 2026-12-13; `packages/cli-core/CLAUDE.md`). Every TWAP slice and chase re-price is its own
   candidate, gated and reserved when sent; a slice that cannot carry a stop
   refuses `restingNeedsStop`. Why: a TWAP or chase gated once could fire a
   later slice after a take profit flattens the position, and that slice would
