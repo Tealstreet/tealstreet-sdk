@@ -531,6 +531,9 @@ struct Builder {
     taker: String,
 }
 fn builder(options: &Options) -> Result<Option<Builder>, String> {
+    if options.builder_fee_exempt {
+        return Ok(None);
+    }
     let maker = fee_rate(
         options
             .builder_fee_rate_maker

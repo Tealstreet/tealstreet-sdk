@@ -167,6 +167,38 @@ fn a_source_snapshot_carries_builder_approval_so_a_placement_is_one_request() {
     assert!(body["action"]["builder"].is_object(), "{body}");
 }
 
+/// Off case: `a_source_snapshot_carries_builder_approval_so_a_placement_is_one_request`.
+#[test]
+fn a_builder_fee_exempt_page_engine_ignores_a_source_approval_and_never_reads_one() {
+    // Before any source state: no approval read, no 8 s wait.
+    let (mut e, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        builder_fee_exempt: true,
+        ..Options::default()
+    });
+    let sent = place(&mut e);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].url.ends_with("/exchange"));
+    let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert!(body["action"].get("builder").is_none(), "{body}");
+
+    // A source that read an approval (VENUE_STATE builder = 2) does not attach one.
+    let (mut source, _) = ready("disabled");
+    let frame = source.snapshot_frame(1500.0).to_vec();
+    let (mut e, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        builder_fee_exempt: true,
+        ..Options::default()
+    });
+    e.apply_frame(1500.0, &frame, true).unwrap();
+    let sent = place(&mut e);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert!(body["action"].get("builder").is_none(), "{body}");
+}
+
 #[test]
 fn a_cancel_of_a_source_order_is_one_request_and_no_read() {
     let (mut source, socket) = ready("disabled");
