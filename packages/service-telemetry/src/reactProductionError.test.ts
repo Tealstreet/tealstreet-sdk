@@ -46,6 +46,8 @@ describe('React production error messages keep their closed-set arguments (TEAL-
     ['a base64 secret', react('137', `?args[]=${base64}`), base64],
     ['an extra argument', react('137', `?args[]=input&args[]=${apiKey}`), apiKey],
     ['an extra query parameter', react('137', `?args[]=input&apiKey=${apiKey}`), apiKey],
+    ['a filled empty slot on #130', react('130', `?args[]=undefined&args[]=${apiKey}`), apiKey],
+    ['a filled empty slot on #418', react('418', `?args[]=HTML&args[]=${apiKey}`), apiKey],
     ['a mismatched code', react('137', `?args[]=${apiKey}`, '138'), apiKey],
     [
       'an unlisted code with object keys',
