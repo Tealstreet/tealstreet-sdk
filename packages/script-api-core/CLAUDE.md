@@ -126,15 +126,20 @@ before editing:
   without protection. Complete-fill walks alone do not bound that path.
 - **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
   admission, but keep its budget at Infinity. `warning` on the budget and the
-  stop-edit decision names the stranded entries and tells the host to cancel
-  them or add readable protection. Risk-adding sends still refuse; their text
-  and metadata carry the same warning, except where a checked cancel is the
-  refusal's advice: that cancel is the one instruction that sends the order, so
-  the decision and message omit the warning. `decideEntryStopAmend` admits
-  that advice: a stop added to an entry the warning names, whose stop is known
-  absent (never unread), passes wherever the trade's count goes from Infinity to
-  finite, even above the max loss. An unread entry may already hold a farther
-  stop, so its add keeps the max-loss rule (planned-stop property run 1,798).
+  stop-edit decision names the stranded entries. It offers only what the gate
+  admits (TEAL-551 review): a resting entry is to be cancelled, and gets a stop
+  (`addStopAt`, one tick past its fill) only where `decideEntryStopAmend`
+  admits that add under its normal max-loss rule; with two stopless entries no
+  single add passes, so the advice is the cancel alone. A market send in flight
+  is waited on, never named to cancel; a heard fill needs a readable stop for the
+  unprotected size. Stop edits offer no add, as their book may not show the edit.
+  The check runs only at the budget and public opening boundary, never in the
+  gate's internal probes. Risk-adding sends still refuse; their text and
+  metadata carry the warning, except where a checked cancel or a waiting text
+  is the refusal's advice: that is the one instruction for the order, so the
+  decision and message omit the warning. An entry-stop add has no Infinity
+  exception: one admitted past the max loss raised the venue from 1.80 to 5.39
+  where the count's Infinity was an over-read (review A of #4281).
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too
@@ -838,8 +843,7 @@ entries } }` names every entry the trader can cancel (working rows and
   a removal always refuses (`removesEntryStop`, round 16: a resting entry
   needs a stop of its own); farther, or added where no stop was read, passes
   only within the max loss (an over-risked book may count more than the venue
-  holds, so it bounds nothing; TEAL-551's warned, known-stopless add above is
-  the exception), and otherwise it refuses (never snaps), and
+  holds, so it bounds nothing), and otherwise it refuses (never snaps), and
   the host reverts the amend and does not send it. Its message says what was
   refused ("not added" where `fromStop` is unknown, "not moved farther"
   otherwise) and offers moving it closer only where there is a stop to move. It
