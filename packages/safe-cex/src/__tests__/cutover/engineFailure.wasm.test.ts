@@ -193,6 +193,7 @@ it('starts a new forwarded stream with a native empty snapshot, clearing old boo
   setWasmEngineLoader(loadNodeEngine);
   setRustEngineTransport(() => input.transport);
   const market: Market = {
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

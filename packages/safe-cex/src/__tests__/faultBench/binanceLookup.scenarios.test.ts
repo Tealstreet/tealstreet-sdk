@@ -10,6 +10,7 @@ import { createFakeVenue } from './fakeVenue';
 import { createFaultAdapter } from './faultAdapter';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   // Binance's real shape: the id is NOT what orders are placed with.
   id: 'BTC/USDT:USDT',
   symbol: 'BTCUSDT',

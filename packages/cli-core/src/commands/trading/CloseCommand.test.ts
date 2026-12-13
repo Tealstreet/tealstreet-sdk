@@ -85,6 +85,7 @@ describe('MEXC close sizing before shared order preparation', () => {
     ['$1300', 130],
   ] as const)('preserves 130 native contracts from %s', async (size, full) => {
     const market = {
+      reduceOnlyMarket: false,
       id: 'DOGE_USDT',
       symbol: 'DOGEUSDT',
       base: 'DOGE',
@@ -111,6 +112,7 @@ describe('MEXC close sizing before shared order preparation', () => {
 
   it('floors a partial percent close to the native step per policy option (a)', async () => {
     const market = {
+      reduceOnlyMarket: false,
       id: 'DOGE_USDT',
       symbol: 'DOGEUSDT',
       base: 'DOGE',

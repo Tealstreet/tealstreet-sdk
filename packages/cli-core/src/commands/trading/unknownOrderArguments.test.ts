@@ -52,6 +52,7 @@ function position(symbol = 'BTCUSDT', side = PositionSide.Long): Position {
 
 function market(symbol: string): Market {
   return {
+    reduceOnlyMarket: false,
     id: symbol,
     symbol,
     base: symbol.slice(0, -4),

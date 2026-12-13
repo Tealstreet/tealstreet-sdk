@@ -438,6 +438,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (monitorInterval) {
         clearInterval(monitorInterval);
@@ -495,6 +496,8 @@ async function startWatchChart(
   } catch (error) {
     originalConsoleLog(`Error fetching candles: ${error instanceof Error ? error.message : String(error)}`);
     isMonitorMode = false;
+    const transcript = watchMessages.drain();
+    if (transcript) originalConsoleLog(terminalText(transcript));
     rl.resume();
     rl.prompt();
     return;
@@ -511,6 +514,7 @@ async function startWatchChart(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chartRenderInterval) {
         clearInterval(chartRenderInterval);
@@ -642,6 +646,7 @@ function startWatchChase(rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chaseInterval) {
         clearInterval(chaseInterval);
@@ -756,6 +761,7 @@ function startWatchTableMultiAccount(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -821,6 +827,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -866,6 +873,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -2470,9 +2478,13 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // Route async terminal output (console.log/warn/error) above the prompt so it
   // doesn't shred in-progress input. The getter returns the *current*
   // rlInstance, so watch-mode readline recreation needs no re-registration; the
-  // monitor-mode gate skips the redraw while a raw-mode watch screen owns the
-  // terminal.
-  setPromptController({ getReadline: () => rlInstance, isMonitorMode: () => isMonitorMode });
+  // monitor-mode gate skips the redraw during a watch; output printed while its
+  // alternate screen shows becomes a watch message, so it reaches scrollback.
+  setPromptController({
+    getReadline: () => rlInstance,
+    isMonitorMode: () => isMonitorMode,
+    keepWatchMessage: addWatchMessage,
+  });
 
   // Setup connection monitor for background health checks and real-time prompt updates
   if (session.currentExchange) {

@@ -46,6 +46,7 @@ describe('WEEX normalizers', () => {
     const market = normalizeMarket(rawMarket);
 
     expect(market).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',

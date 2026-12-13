@@ -54,7 +54,7 @@ fn model_fields_preserve_units_zero_values_and_optional_absence() {
     let position = json!({"id":"p", "symbol":"BTCUSDT", "side":"long", "entryPrice":0,
         "notional":0, "leverage":0, "unrealizedPnl":0, "contracts":0, "liquidationPrice":0});
     let market = json!({"id":"m", "symbol":"BTCUSDT", "base":"BTC", "quote":"USDT",
-        "active":true, "precision":{"amount":0.001, "price":0.1},
+        "active":true, "reduceOnlyMarket":false, "precision":{"amount":0.001, "price":0.1},
         "limits":{"amount":{"min":0, "max":0}, "leverage":{"min":0, "max":0}}});
     roundtrip::<Order>(order.clone());
     roundtrip::<Position>(position.clone());
