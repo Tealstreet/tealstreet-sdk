@@ -695,6 +695,11 @@ interface ModelOptions {
    * stop loss sends and amends toward, where each entry's attached stop sits at the side's one stop price (TEAL-517).
    */
   readonly entryBracketsAt?: number;
+  /**
+   * These working entries, whose bracket cannot be read, carry it at the side's record, the farthest it may be: the
+   * world where that bracket exists (TEAL-494). Without a readable record they stay unread.
+   */
+  readonly unreadBracketsAt?: ReadonlySet<EntrySource>;
 }
 
 const resolveMaxLoss = (
@@ -993,6 +998,10 @@ const walkTrade = (
   /** A stop at or past the market: it fires at once, so the walk takes it at the reference (TEAL-495). */
   let firesAtOnce = false;
   let overrideStopPriced = false;
+  // the host's record: the farthest an unread bracket may be
+  const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
+  const unreadAt = (source: EntrySource) =>
+    options.unreadBracketsAt?.has(source) && validPrice(recorded) ? recorded : undefined;
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
@@ -1018,6 +1027,7 @@ const walkTrade = (
       const worstFill = book.worstFillOf?.(order);
       const nativeSize = book.nativeRemaining(order);
       const { entryBracketsAt } = options;
+      const readAt = unreadAt(order);
       restingEntries.push({
         price: validPrice(limit) ? limit : order.price,
         marketFilled: order.type !== OrderType.Limit && !validPrice(limit),
@@ -1025,11 +1035,13 @@ const walkTrade = (
         nativeSize,
         ...(entryBracketsAt !== undefined
           ? { stop: entryBracketsAt, knownStops: [entryBracketsAt] }
-          : {
-              ...(stop === null || validPrice(stop) ? { stop } : {}),
-              ...(knownStops.length > 0 ? { knownStops } : {}),
-              ...(book.bracketUnreadOf?.(order) ? { bracketUnread: true as const } : {}),
-            }),
+          : readAt !== undefined
+            ? { stop: readAt, knownStops: [...knownStops, readAt] }
+            : {
+                ...(stop === null || validPrice(stop) ? { stop } : {}),
+                ...(knownStops.length > 0 ? { knownStops } : {}),
+                ...(book.bracketUnreadOf?.(order) ? { bracketUnread: true as const } : {}),
+              }),
         ...(worstFill ? { worstFill } : {}),
         named: { orderId: order.id, side: order.side, price: order.price, nativeSize },
         source: order,
@@ -1109,8 +1121,13 @@ const walkTrade = (
       };
       const { entryBracketsAt } = options;
       const { bracketUnread: _unread, ...known } = entry;
+      const readAt = unreadAt(entry);
       restingEntries.push({
-        ...(entryBracketsAt === undefined ? entry : { ...known, stop: entryBracketsAt, knownStops: [entryBracketsAt] }),
+        ...(entryBracketsAt !== undefined
+          ? { ...known, stop: entryBracketsAt, knownStops: [entryBracketsAt] }
+          : readAt !== undefined
+            ? { ...known, stop: readAt, knownStops: [...(known.knownStops ?? []), readAt] }
+            : entry),
         named: entry.id === undefined ? named : { orderId: entry.id, ...named },
         source: entry,
       });
@@ -1136,7 +1153,6 @@ const walkTrade = (
   const attachedExit = ownBracket !== undefined ? exitFill(ownBracket, true) : undefined;
   // an entry whose bracket cannot be read (no row `stopLoss`, reservation or amend names one) may carry any bracket
   // no farther than the host's record, or none; without the record it has no floor: fail closed, flat or open
-  const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
   const isBracketUnknown = (leg: (typeof restingEntries)[number]) =>
     leg.nativeSize !== 0 && (leg.bracketUnread === true || (leg.stop !== null && !validPrice(leg.stop)));
   const bracketUnknown = restingEntries.filter(isBracketUnknown);
@@ -4010,6 +4026,12 @@ const walkAlone = (
   },
 });
 
+/** A walked entry whose own bracket cannot be read: it may carry one no farther than the record, or none. */
+const bracketUnknownCause = (cause: BeyondCause) => {
+  const leg = cause as BeyondCause & Pick<EnforcedRiskWorkingEntry, 'stop' | 'bracketUnread'>;
+  return leg.bracketUnread === true || (leg.stop !== null && !validPrice(leg.stop));
+};
+
 const foundBeyond = (causes: readonly BeyondCause[] | undefined, cause: BeyondCause) =>
   (causes ?? []).some((found) => found.source === cause.source);
 
@@ -4119,7 +4141,39 @@ const decideLoweringStopEdit = (
   );
   const aloneWas = [...walkAlone(before, walkFrom)];
   const already = strandedAlone(aloneWas);
-  const stranded = new Set(already.map((cause) => cause.source));
+  // Left beyond only because its bracket cannot be read, an entry may still carry one, strictly past its fill and no
+  // farther than the record. Set aside, the edit went unjudged in that world (TEAL-494): each check walks it there too,
+  // its bracket at the record.
+  const recorded = side === PositionSide.Long ? book.farthestBrackets?.long : book.farthestBrackets?.short;
+  const mayCarry = (cause: BeyondCause) => {
+    const { price, trigger } = cause as BeyondCause & EnforcedRiskLeg;
+    if (!validPrice(recorded)) return false;
+    const past = (at: number) => (side === PositionSide.Long ? recorded < at : recorded > at);
+    return past(price) && (trigger === undefined || past(trigger));
+  };
+  const unread = new Set(
+    already.filter((cause) => bracketUnknownCause(cause) && mayCarry(cause)).map((cause) => cause.source),
+  );
+  const stranded = new Set(already.flatMap((cause) => (unread.has(cause.source) ? [] : [cause.source])));
+  const walkCarrying = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']) =>
+    memoWalks((excludeEntries) =>
+      modelTrade(book, side, policy, position, {
+        stopOverride: { orderId: edit.orderId, price, nativeSize },
+        ...(excludeEntries.size > 0 ? { excludeEntries } : {}),
+        unreadBracketsAt: unread,
+      }),
+    );
+  const carryingWalks = new Map<number, (excluded?: ReadonlySet<EntrySource>) => TradeModel>();
+  const carriedFrom = walkCarrying(edit.fromPrice, edit.fromNativeSize);
+  /** The edit at `price` with each entry left beyond only by its unread bracket carrying it at the record. */
+  const restAt = (price: number, excluded: ReadonlySet<EntrySource>) => {
+    if (unread.size === 0) return walkAt(price, excluded);
+    let walks = carryingWalks.get(price);
+    if (walks === undefined) carryingWalks.set(price, (walks = walkCarrying(price, edit.toNativeSize)));
+    return walks(excluded);
+  };
+  const restFrom = (excluded: ReadonlySet<EntrySource>) =>
+    unread.size === 0 ? walkFrom(excluded) : carriedFrom(excluded);
   const isLong = side === PositionSide.Long;
   const marketExit = (price: number) =>
     price * (isLong ? 1 - policy.bufferBps / 10_000 : 1 + policy.bufferBps / 10_000);
@@ -4150,27 +4204,40 @@ const decideLoweringStopEdit = (
     const all = walkAt(price, cancelled);
     if (crossesNoFill(price, all)) return { rest: all, fresh: [], strands: false, fits: true };
     const setAside = new Set([...stranded, ...cancelled]);
-    const rest = walkAt(price, setAside);
-    const restWas = walkFrom(setAside);
-    const known = !all.unknown && !rest.unknown && rest.overrideStopPriced;
+    const rest = restAt(price, setAside);
+    const restWas = restFrom(setAside);
+    // the world where each unread bracket is absent, those entries set aside, is judged too: carrying a bracket never
+    // loosens the check (TEAL-494)
+    const absentAside = new Set([...setAside, ...unread]);
+    const worlds: (readonly [TradeModel, TradeModel])[] = [
+      [rest, restWas],
+      ...(unread.size === 0 ? [] : [[walkAt(price, absentAside), walkFrom(absentAside)] as const]),
+    ];
+    const known = !all.unknown && worlds.every(([now]) => !now.unknown && now.overrideStopPriced);
     // unbounded after, only a trade that stays partly stopped passes, and only while its stopped part keeps the bound: an
     // unbounded reading from tied prices or from entries beyond the last stop never does (review B B2, round 4), nor one
     // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that)
-    const withinLoss = Number.isFinite(rest.committedLoss)
-      ? rest.committedLoss <= Math.max(rest.maxLoss, boundBefore(restWas, Infinity)) + LOSS_EPSILON
-      : rest.stopState === 'partially' &&
-        restWas.stopState === 'partially' &&
-        restWas.venueFloor === Infinity &&
-        coversEveryEntry(rest) &&
-        Number.isFinite(stoppedLoss(rest)) &&
-        Number.isFinite(stoppedLoss(restWas)) &&
-        stoppedLoss(rest) <= Math.max(rest.maxLoss, stoppedLoss(restWas)) + LOSS_EPSILON;
+    const withinLoss = worlds.every(([now, was]) =>
+      Number.isFinite(now.committedLoss)
+        ? now.committedLoss <= Math.max(now.maxLoss, boundBefore(was, Infinity)) + LOSS_EPSILON
+        : now.stopState === 'partially' &&
+          was.stopState === 'partially' &&
+          was.venueFloor === Infinity &&
+          coversEveryEntry(now) &&
+          Number.isFinite(stoppedLoss(now)) &&
+          Number.isFinite(stoppedLoss(was)) &&
+          stoppedLoss(now) <= Math.max(now.maxLoss, stoppedLoss(was)) + LOSS_EPSILON,
+    );
     // with those set aside, the old stop left every entry covered and the new one does not, naming none
-    const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
+    const unnamed = worlds.some(([now, was]) => coversEveryEntry(was) && !coversEveryEntry(now));
     const refused = { rest, fresh: [], strands: true, fits: false };
     if (fitsOnly && (!known || !withinLoss || unnamed)) return refused;
     const was = walkFrom(cancelled);
-    const restFresh = known ? newlyBeyond(restWas, rest, already) : [];
+    const restFresh = known
+      ? worlds
+          .flatMap(([now, before]) => newlyBeyond(before, now, already))
+          .filter((cause, k, found) => found.findIndex((other) => other.source === cause.source) === k)
+      : [];
     if (fitsOnly && (restFresh.length > 0 || newlyBeyond(was, all, already).length > 0)) return refused;
     // each entry walked on its own only once the other views pass it, and only where it is not cancelled
     const aloneNow = walkAlone(
@@ -4218,7 +4285,10 @@ const decideLoweringStopEdit = (
       const setAside = new Set([...stranded, ...cancelled]);
       const fresh = [
         ...at.fresh,
-        ...(entriesToClear((excluded) => walkAt(edit.toPrice, excluded), setAside) ?? []),
+        ...(entriesToClear((excluded) => restAt(edit.toPrice, excluded), setAside) ?? []),
+        ...(unread.size === 0
+          ? []
+          : (entriesToClear((excluded) => walkAt(edit.toPrice, excluded), new Set([...setAside, ...unread])) ?? [])),
       ].filter(
         (cause, k, all) => !cancelled.has(cause.source) && all.findIndex((c) => c.source === cause.source) === k,
       );

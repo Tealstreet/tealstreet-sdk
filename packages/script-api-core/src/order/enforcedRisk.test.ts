@@ -9534,6 +9534,99 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 
+  describe('TEAL-494: an entry left beyond only by its unread bracket still counts where that bracket exists', () => {
+    for (const { side, at, entrySide } of sides) {
+      // long 1 @ 100, a whole stop at 94 and a sized stop for 2 at 80.25; a buy for 1 at 97.5 carries no stop, a buy
+      // for 1 at 76.5 carries one nobody read (record 70.75). Read as absent, the 76.5 buy fills past every stop before
+      // and after the edit, so it was set aside; carrying its stop, moving 94 → 99.5 lets the sized stop close the 97.5
+      // buy at 80.25 instead
+      const book = (orders: Order[] = [limitEntry(side, at(76.5), 1, { id: 'U' })]) => ({
+        ...enforcedRiskBook({
+          market,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 20 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(94), 0, { id: 'stop' }),
+            stopOrder(side, at(80.25), 2, { id: 'sized' }),
+            limitEntry(side, at(97.5), 1, { id: 'B' }),
+            ...orders,
+          ],
+          farthestBrackets: record(side, at(70.75)),
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'B' ? null : undefined),
+      });
+      const venue = (stop: number, unreadStop?: number) => {
+        const isLong = side === LONG;
+        const exit = (price: number) => at(price) * (isLong ? 0.9995 : 1.0005);
+        return walkVenue({
+          isLong,
+          fee: 0.0005,
+          buffer: 0.0005,
+          held: [{ size: 1, price: 100, id: 'held' }],
+          stops: [
+            { price: at(stop), size: 'whole', exit: exit(stop) },
+            { price: at(80.25), size: 2, exit: exit(80.25) },
+          ],
+          entries: [
+            { id: 'B', price: at(97.5), size: 1 },
+            { id: 'U', price: at(76.5), size: 1, ...(unreadStop === undefined ? {} : { bracket: at(unreadStop) }) },
+          ],
+          mode: 'perOrder',
+        }).loss;
+      };
+      const unread = { orderId: 'U', side: entrySide, price: at(76.5), nativeSize: 1 };
+
+      it(`${side}: a stop moved closer that takes that world past the max loss refuses, naming it`, () => {
+        expect(venue(94)).toBe(Infinity);
+        expect(venue(99.5)).toBe(Infinity);
+        expect(venue(94, 70.75)).toBeCloseTo(side === LONG ? 15.6 : 15.7, 1);
+        expect(venue(99.5, 70.75)).toBeCloseTo(side === LONG ? 23.84 : 23.96, 1);
+        expect(editStop(book(), side, 'stop', at(99.5), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          maxLossPrice: at(97.49),
+          unknownBracketEntries: [unread],
+        });
+        expect(editStop(book(), side, 'stop', at(99.5), 'snap')).toMatchObject({ kind: 'snap', price: at(97.49) });
+        expect(venue(97.49, 70.75)).toBeLessThan(20);
+      });
+
+      it(`${side}: cancelling it, or a closer stop crossing no entry, still passes`, () => {
+        expect(editStop(book([]), side, 'stop', at(99.5), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(book(), side, 'stop', at(97), 'refuse')).toMatchObject({ kind: 'allow' });
+      });
+
+      it(`${side}: a reserved entry whose bracket nobody read counts the same way`, () => {
+        const reserved = {
+          ...book([]),
+          extraEntries: [
+            {
+              side: entrySide,
+              price: at(76.5),
+              nativeSize: 1,
+              marketFilled: false,
+              stop: null,
+              bracketUnread: true as const,
+            },
+          ],
+        };
+        expect(editStop(reserved, side, 'stop', at(99.5), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          maxLossPrice: at(97.49),
+          unknownBracketEntries: [{ side: entrySide, price: at(76.5), nativeSize: 1 }],
+        });
+      });
+
+      it(`${side}: with the record short of its fill it can carry no bracket, and stays set aside`, () => {
+        expect(
+          editStop({ ...book(), farthestBrackets: record(side, at(77)) }, side, 'stop', at(99.5), 'refuse'),
+        ).toMatchObject({ kind: 'allow' });
+      });
+    }
+  });
+
   describe('a sized stop that closes the position to within float noise flattens the trade', () => {
     for (const { side } of sides) {
       it(`${side}: review B: 0.001 held and a 0.017 opening against a sized stop for 0.018 strand the stopless buy`, () => {
