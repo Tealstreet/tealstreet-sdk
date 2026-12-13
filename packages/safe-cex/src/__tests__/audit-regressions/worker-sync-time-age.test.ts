@@ -4,13 +4,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('../../webworker/ExchangeWorker', () => ({ ExchangeWorker: class {} }));
 vi.mock('../../webworker/TelgramWorker', () => ({ TelegramWorker: class {} }));
 const syncFromServerTime = vi.hoisted(() => vi.fn());
-vi.mock('../../utils/virtualClock', () => ({ virtualClock: { syncFromServerTime } }));
+const hasTimeSync = vi.hoisted(() => vi.fn(() => true));
+vi.mock('../../utils/virtualClock', () => ({ virtualClock: { syncFromServerTime, hasTimeSync } }));
 
 const SENT = 1_765_600_000_000;
 
 beforeEach(() => {
   vi.resetModules();
   syncFromServerTime.mockClear();
+  hasTimeSync.mockImplementation(() => true);
   vi.useFakeTimers({ toFake: ['Date'] });
 });
 afterEach(() => {
@@ -43,4 +45,12 @@ it('applies an unstamped push unaged and drops one past the age cap', async () =
   syncFromServerTime.mockClear();
   await push({ timeMs: SENT, sentAtMs: SENT });
   expect(syncFromServerTime).not.toHaveBeenCalled();
+});
+
+it('applies a late first push aged while the worker has no clock', async () => {
+  const push = await loadWorker();
+  hasTimeSync.mockImplementation(() => false);
+  vi.setSystemTime(SENT + 75_000);
+  await push({ timeMs: SENT - 3_000, sentAtMs: SENT });
+  expect(syncFromServerTime).toHaveBeenCalledWith(SENT - 3_000 + 75_000);
 });

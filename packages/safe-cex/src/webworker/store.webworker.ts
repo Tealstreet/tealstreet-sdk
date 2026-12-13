@@ -457,7 +457,7 @@ const start = (ctx: Worker, shared = false) => {
     // result out to every local exchange worker. This keeps the request rate
     // per tab, rather than per open account.
     if (payload?.op === 'sync-time') {
-      const timeMs = syncTimePushTimeMs(payload.data);
+      const timeMs = syncTimePushTimeMs(payload.data, { firstSync: !virtualClock.hasTimeSync() });
       if (timeMs !== undefined) virtualClock.syncFromServerTime(timeMs);
       return;
     }
