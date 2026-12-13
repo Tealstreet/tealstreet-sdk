@@ -717,12 +717,3 @@ pub use prototype_realm::{
 };
 
 pub mod sorting;
-
-#[cfg(test)]
-mod teal544_time_cap_probe {
-    // Throwaway TEAL-544 proof: CI must kill this at 120 s. Reverted by the next commit.
-    #[test]
-    fn sleeps_200_seconds() {
-        std::thread::sleep(std::time::Duration::from_secs(200));
-    }
-}
