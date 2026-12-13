@@ -662,6 +662,8 @@ for (const [label, stack, frame] of [
   ['URL userinfo and a query holding colons', '    at fn (https://user:PRIVATE@app.test/b.js?sig=PRIVATE:x:9#PRIVATE:5:6)', 'fn (https://app.test/b.js:5:6)'],
   ['a Gecko frame', 'receiveEvent@https://app.test/c.js?v=PRIVATE:7:8\nnext@https://app.test/d.js:1:1', 'receiveEvent (https://app.test/c.js:7:8)'],
   ['a Gecko-shaped line that is no URL', 'PRIVATE@PRIVATE:1:2', 'no frame'],
+  ['a data: frame', '    at x (data:text/javascript,PRIVATE:1:2)', 'x (data::1:2)'],
+  ['a blob: frame', '    at y (blob:https://app.test/0b6e-PRIVATE:3:4)', 'y (blob:https://app.test:3:4)'],
 ]) {
   test(`an observer failure report keeps only a real frame's origin and path: ${label}`, () => {
     const logs = [];
@@ -670,6 +672,33 @@ for (const [label, stack, frame] of [
     r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
     assert.deepEqual(logs, [['error', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
     assert.doesNotMatch(logs[0][1], /PRIVATE|trader|AKIA/);
+  });
+}
+
+// Review A on #4274: socket failures log through onLog inside the batch too.
+for (const [label, connect, batch] of [
+  ['a connect that throws', () => { throw new Error('dial'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]],
+  ['a send that throws', () => ({ send() { throw new Error('send'); }, close() {} }),
+    [{ op: 'wsSend', socket: 1, text: 'cancel' }]],
+  ['upgrade headers the transport cannot send', () => { throw new Error('unreachable'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private', headers: [['x-api-key', 'k']] }]],
+]) {
+  test(`a throwing log consumer on ${label} cannot skip the batch's done, and the socket still closes`, async () => {
+    const closed = [];
+    const logs = [];
+    const r = rig({}, { wsClose(id, code) { closed.push([id, code]); return '[]'; } }, {
+      onLog(level, message) { logs.push([level, message]); if (!message.startsWith('Engine observer')) throw new Error('listener'); },
+    });
+    r.transport.connect = connect;
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    if (batch[0].op === 'wsSend') r.host.run(JSON.stringify([{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]));
+    r.host.run(JSON.stringify([...batch, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.match(logs.at(-1)[1], /^Engine observer callback failed: onLog threw Error at /);
+    r.advance(1_000);
+    assert.deepEqual(closed, [[1, 1006]]);
+    assert.equal(r.host.dead, false);
   });
 }
 

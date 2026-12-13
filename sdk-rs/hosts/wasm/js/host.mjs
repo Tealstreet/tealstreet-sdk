@@ -177,7 +177,11 @@ const stackFrameOf = (stack) => {
     let location;
     try {
       const url = new URL(match[2]);
-      location = `${url.origin === 'null' ? `${url.protocol}//` : url.origin}${url.pathname}`;
+      const { protocol } = url;
+      if (protocol === 'http:' || protocol === 'https:') location = `${url.origin}${url.pathname}`;
+      else if (protocol === 'file:' || protocol.endsWith('-extension:')) location = `${protocol}//${url.host}${url.pathname}`;
+      else if (protocol === 'blob:') location = `blob:${url.origin}`;
+      else location = protocol; // data: and other schemes carry their payload in the path.
     } catch { if (match[2] === '<anonymous>') location = match[2]; }
     if (!location) continue;
     const fn = /^[\w$.<>[\] ]{1,120}$/.test(match[1] ?? '') ? `${match[1]} ` : '';
@@ -188,9 +192,12 @@ const stackFrameOf = (stack) => {
 const observerFailureSummary = (cause, handler, code) => {
   let name = 'unknown', frame = 'no frame';
   try {
-    if (typeof cause?.name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(cause.name)) name = cause.name;
+    // Each property is read once: a getter cannot pass the check and then return other text.
+    const causeName = cause?.name;
+    if (typeof causeName === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(causeName)) name = causeName;
     else if (cause === null || typeof cause !== 'object') name = typeof cause;
-    if (typeof cause?.stack === 'string') frame = stackFrameOf(cause.stack);
+    const stack = cause?.stack;
+    if (typeof stack === 'string') frame = stackFrameOf(stack);
   } catch { /* A hostile error still gets a closed summary. */ }
   const event = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? ` ${code}` : '';
   return `${handler}${event} threw ${name} at ${frame}`;
@@ -1512,8 +1519,12 @@ export class EngineHost {
     this.socketClosed(id, 1006);
     try { socket?.close(); } catch { /* The failed transport is already detached. */ }
     if (this.disposed) return;
-    this.handlers.onLog?.('error', message);
-    if (this.disposed || this.sockets.has(id)) return;
+    // A broken log consumer still gets the socket its close, and cannot skip the batch's tail.
+    let observerFailure;
+    try { this.handlers.onLog?.('error', message); }
+    catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
+    if (this.disposed) return;
+    if (this.sockets.has(id)) { if (observerFailure) throw observerFailure; return; }
     this.clearSocketFailure(id);
     const pending = { key: Symbol('socketFailure'), handle: undefined };
     this.socketFailures.set(id, pending);
@@ -1532,6 +1543,7 @@ export class EngineHost {
       this.socketFailures.delete(id);
       throw new Error('WebSocket failure reporting failed');
     }
+    if (observerFailure) throw observerFailure;
   }
 
   run(actionsJson) {
@@ -1620,12 +1632,15 @@ export class EngineHost {
         const wsMessageBytes = typeof engine.wsMessageBytes === 'function' ? engine.wsMessageBytes : undefined;
         const wsMessage = typeof engine.wsMessageActions === 'function' ? engine.wsMessageActions : engine.wsMessage;
         if (action.headers?.length && !transport.webSocketHeaders) {
-          this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation');
+          let observerFailure;
+          try { this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation'); }
+          catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             if (!this.disposed) this.run(this.invoke(engine.wsClose, id, 1006, transport.now()));
           };
           transport.setTimeout(notify, 0);
+          if (observerFailure) throw observerFailure;
           break;
         }
         const channel = Object.hasOwn(this.socketStats, action.channel) ? action.channel : 'public';

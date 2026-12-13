@@ -452,7 +452,8 @@ partial-success errors visible without string matching or a permanent ledger.
 - Consumer callback failures must not replace known command outcomes or make a
   dispatched write look safely rejected. Preserve native partial-result fields,
   identity receipts and existing worker/CLI errorReported propagation. Host-wide
-  observers (event, log, deactivate, startup) are contained the same way: a
+  observers (event, log including socket-failure logs, deactivate, startup) are
+  contained the same way: a
   throwing one never drops the batch's later completions, which on a host-owned
   entry (engine timer, response delivery) stranded a settled write until its
   caller deadline (TEALSTREET-NEXT-F87). Its first failure per host is an error
