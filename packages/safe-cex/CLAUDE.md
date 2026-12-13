@@ -1454,6 +1454,7 @@ SDK.
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
   cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  OKX honors one standalone stop-loss or take-profit (TEAL-550; `CLIENT_ORDER_IDS.md` → Standalone stops).
   Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
   ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
   native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling

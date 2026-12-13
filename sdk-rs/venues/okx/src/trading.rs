@@ -799,6 +799,9 @@ struct OrderPayload {
     /// Reporting only, never sent: set on a bracketed order's own entry and legs (AGT-214).
     #[serde(skip)]
     role: Option<LegRole>,
+    /// The `algoClOrdId` is the caller's, so no write may fold this leg into another algo (TEAL-550).
+    #[serde(skip)]
+    caller_algo_id: bool,
     inst_id: String,
     td_mode: &'static str,
     tag: String,
@@ -846,6 +849,8 @@ struct OrderPayload {
 
 const FULL_POSITION_HELD: &str =
     "OKX allows one full-position TP/SL. Edit the existing order or remove it first.";
+/// OKX keeps one full-position TP/SL algo, so a full leg joins its partner and only one ID survives.
+const CALLER_ID_MERGED: &str = "OKX would merge this full-position stop into one TP/SL algo with the other leg, which cannot carry its caller client order ID. Nothing was placed.";
 
 enum AlgoWrite {
     Place(Box<OrderPayload>),
@@ -1236,8 +1241,12 @@ impl Okx {
                 {
                     return Err(format!("Invalid or duplicated OKX client order ID {id}"));
                 }
-                if !matches!(o.kind, OrderType::Limit | OrderType::Market)
-                    || o.trigger_price.is_some()
+                // TEAL-550: a standalone SL/TP is one conditional algo carrying `algoClOrdId`.
+                let standalone_stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && (o.trigger_price.is_none() || o.redundant_protective_trigger());
+                let plain = matches!(o.kind, OrderType::Limit | OrderType::Market)
+                    && o.trigger_price.is_none();
+                if !(plain || standalone_stop)
                     || o.stop_loss.is_some()
                     || o.take_profit.is_some()
                     || o.amount > m.limits.amount.max
@@ -1462,6 +1471,9 @@ impl Okx {
         let mut placed: Vec<OrderPayload> = Vec::new();
         for payload in payloads {
             if let Some(partner) = placed.iter_mut().find(|p| complements(p, &payload)) {
+                if partner.caller_algo_id || payload.caller_algo_id {
+                    return Err(CALLER_ID_MERGED.into());
+                }
                 partner.ord_type = "oco";
                 partner.role = partner.role.or(payload.role).map(|_| LegRole::Other);
                 if payload.sl_trigger_px.is_some() {
@@ -1485,6 +1497,7 @@ impl Okx {
                 continue;
             }
             match self.joinable_full_algo(cx, &payload) {
+                Some(_) if payload.caller_algo_id => return Err(CALLER_ID_MERGED.into()),
                 Some(algo_id) if joined.insert(algo_id.clone()) => writes.push(AlgoWrite::Join(
                     LegAmend::add(&payload.inst_id, &algo_id, &payload),
                 )),
@@ -1593,7 +1606,11 @@ impl Okx {
         };
         let generated = || generated_order_id(cx, self.broker_tag());
         if algo {
-            p.algo_cl_ord_id = Some(generated()?);
+            p.caller_algo_id = o.client_order_id.is_some();
+            p.algo_cl_ord_id = Some(match &o.client_order_id {
+                Some(id) => id.clone(),
+                None => generated()?,
+            });
         } else {
             p.cl_ord_id = Some(match &o.client_order_id {
                 Some(id) => id.clone(),
@@ -4140,6 +4157,7 @@ fn empty_payload(broker: &str) -> OrderPayload {
     OrderPayload {
         symbol: String::new(),
         role: None,
+        caller_algo_id: false,
         inst_id: String::new(),
         td_mode: "cross",
         tag: broker.into(),

@@ -57,6 +57,14 @@ export const isRegularClientOrderShape = (opts: PlaceOrderOpts): boolean =>
   opts.stopLoss === undefined &&
   opts.takeProfit === undefined;
 
+/** Plain orders plus one standalone stop-loss or take-profit, which the venue places as one conditional order. */
+export const isStandaloneStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isRegularClientOrderShape(opts) ||
+  ((opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+    (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+    opts.stopLoss === undefined &&
+    opts.takeProfit === undefined);
+
 export const clientOrderIdShapeMessage = (label: string, opts: PlaceOrderOpts): string =>
   `${label} clientOrderId cannot be honored for this order shape (type=${opts.type}` +
   `${opts.stopLoss !== undefined ? ' +stopLoss' : ''}` +

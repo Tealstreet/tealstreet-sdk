@@ -130,6 +130,7 @@ import {
   decodeWorkerOrderIds,
   isBitrueClientOrderShape,
   isRegularClientOrderShape,
+  isStandaloneStopClientOrderShape,
   patternClientOrderIdRule,
   withReplacementClientOrderId,
 } from '../clientOrderId';
@@ -185,6 +186,8 @@ export const isValidOkxBrokerCode = (id: unknown): id is string =>
 const okxClientOrderIdRuleFor = (brokerCode: string) =>
   patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
     mint: () => `${brokerCode}${uuid()}`.slice(0, 32),
+    // TEAL-550: a standalone stop's ID goes out as its `algoClOrdId`.
+    isHonorableShape: isStandaloneStopClientOrderShape,
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);

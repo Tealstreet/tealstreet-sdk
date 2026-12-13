@@ -114,6 +114,14 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 - **Crypto.com and Backpack drop it entirely**, so their orders can only be
   matched by shape (symbol, side, size, price, time).
 
+## Standalone stops (TEAL-550)
+
+OKX also honors a caller ID on one standalone stop-loss or take-profit (no attached legs, no
+trigger price other than its own price), sent on the venue's own conditional-order field and mapped
+back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
+`mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
+Rust adapter honors this shape; the retained TS reference keeps its regular-only guard.
+
 ## Protective orders and child namespace continuity
 
 Hyperliquid and Bitrue honor a caller ID on the entry/native protective order. When an entry supplies an ID,
@@ -134,7 +142,8 @@ interpreted by the SDK. Native and retained TS payload tests exercise both paths
 | Bitrue bracket children | Parent namespace preserved on distinct child IDs | Native `triggerOrderCreateParams[].clientOrderId`; same fewer-than-32-character limit |
 | Bybit / inverse / demo / HyroTrader positional TP/SL | No caller ID field at this endpoint | [Set Trading Stop](https://bybit-exchange.github.io/docs/v5/position/trading-stop) creates system-owned child orders; no `orderLinkId` parameter |
 | Bybit entry-attached SL/TP | No independently selectable child ID | [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order) provides the entry's `orderLinkId`, not a child ID |
-| OKX / EU / demo protective algos | Native fields exist; existing SDK regular-order-only guard retained | Native `algoClOrdId` / `attachAlgoClOrdId`, up to 32 alphanumerics; [OKX API](https://app.okx.com/docs-v5/en/) |
+| OKX / EU / demo standalone SL/TP | Supported on one conditional algo (TEAL-550); refused where a full leg would merge into one algo | Native `algoClOrdId`, up to 32 alphanumerics, echoed on REST and WS rows (live 2026-12-13); [OKX API](https://app.okx.com/docs-v5/en/) |
+| OKX / EU / demo bracket children | Not supported: the legs' `algoClOrdId`s carry the bracket link | `attachAlgoClOrdId` exists natively |
 | Bitget / inverse / USDC protective plans | Native fields exist; existing SDK regular-order-only guard retained | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) |
 | BloFin protective TP/SL | Native field exists; existing SDK regular-order-only guard retained | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL |
 | Other venues | Unchanged | Existing table above and each adapter's shape guard remain authoritative; no new protective-ID support is claimed |

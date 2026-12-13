@@ -27,7 +27,7 @@ const order = (extra: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => ({
   ...extra,
 });
 const exchanges: RustEngineExchange[] = [];
-const setup = (name: ExchangeName) => {
+const setup = (name: ExchangeName, credentials: Record<string, string> = {}) => {
   const store = new FrameStore();
   store.apply(
     nativeFixture(
@@ -35,7 +35,7 @@ const setup = (name: ExchangeName) => {
       store.markets.map((row) => row.symbol),
     ),
   );
-  const exchange = new RustEngineExchange(name, { key: 'fixture', secret: 'fixture' }, store);
+  const exchange = new RustEngineExchange(name, { key: 'fixture', secret: 'fixture', ...credentials }, store);
   const command = vi.fn().mockResolvedValue(['native-order']);
   // Record the actual engine-command boundary without starting any transport.
   Object.assign(exchange, { host: { command: (input: unknown) => command(input), dispose: vi.fn() } });
@@ -174,6 +174,45 @@ describe('Rust spot product selection and inherited capabilities', () => {
       /cannot honor a caller clientOrderId/,
     );
     expect(exchange.mintClientOrderId(order())).toBeUndefined();
+    expect(command).not.toHaveBeenCalled();
+  });
+});
+
+// TEAL-550: these venues send a caller ID on one standalone stop-loss or take-profit, so
+// Auto SL can mint and recognise its own stops. Brackets and trailing stops still refuse.
+describe.each(['okx', 'okxeu', 'okxdemo', 'okxeudemo'] as const)('Rust %s standalone stop caller IDs', (name) => {
+  const passphrase = { passphrase: 'fixture' };
+  const stop = (extra: Partial<PlaceOrderOpts> = {}) =>
+    order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000, reduceOnly: true, ...extra });
+
+  it('mints for a standalone stop or take-profit and forwards it verbatim', async () => {
+    const { exchange, command } = setup(name, passphrase);
+    for (const shape of [
+      stop(),
+      stop({ amount: 0 }),
+      stop({ triggerPrice: 60_000 }),
+      stop({ type: OrderType.TakeProfit, price: 80_000 }),
+    ]) {
+      const clientOrderId = exchange.mintClientOrderId(shape);
+      expect(clientOrderId).toBeDefined();
+      await exchange.placeOrder({ ...shape, clientOrderId });
+      expect(command).toHaveBeenLastCalledWith({ op: 'placeOrders', orders: [{ ...shape, clientOrderId }] });
+    }
+  });
+
+  it('still refuses brackets, trailing stops and a differing trigger before any command', async () => {
+    const { exchange, command } = setup(name, passphrase);
+    for (const shape of [
+      order({ stopLoss: 60_000 }),
+      stop({ triggerPrice: 59_000 }),
+      stop({ type: OrderType.TrailingStopLoss }),
+      stop({ takeProfit: 80_000 }),
+    ]) {
+      expect(exchange.mintClientOrderId(shape)).toBeUndefined();
+      await expect(exchange.placeOrder({ ...shape, clientOrderId: 'tsaslCaller' })).rejects.toThrow(
+        /clientOrderId cannot be honored/,
+      );
+    }
     expect(command).not.toHaveBeenCalled();
   });
 });
