@@ -8998,6 +8998,20 @@ describe("Luke's review (TEAL-485)", () => {
         const beyond = readEnforcedRiskBudget(book(98), side);
         expect(beyond).toMatchObject({ entriesBeyondLastStop: 1, committedLoss: Infinity });
         expect(decide(book(98), add(0.01))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+        // PR #4291 reviews A and B: nor does a decision on that book call the trade unbounded. Stop edits there carry no
+        // unbounded warning, and a resting opening is judged by its own walk, its refusal reading what the budget reads
+        const fullTo = (price: number) => ({ orderId: 'full', fromPrice: at(93), toPrice: at(price), reduceOnly: true });
+        expect(decideStopEdit(book(94), side, fullTo(92), 'refuse')).toEqual({ kind: 'allow' });
+        expect(decideStopEdit(book(94), side, fullTo(94.5), 'refuse')).toEqual({ kind: 'allow' });
+        const resting = { side: side === LONG ? OrderSide.Buy : OrderSide.Sell, legs: [{ price: at(99), nativeSize: 0.01, marketFilled: false }] };
+        for (const candidate of [resting, { ...resting, attachedStop: at(98) }]) {
+          const refused = decide(book(94), candidate);
+          expect(refused).toMatchObject({ kind: 'refuse' });
+          expect(refused.kind === 'refuse' && refused.warning).toBeFalsy();
+          if (refused.kind === 'refuse' && refused.committedLoss !== undefined) {
+            expect(refused.committedLoss).toBe(listed?.committedLoss);
+          }
+        }
         // outside the listing's scope (both buys' stops unread, at the record) the reading stays the strict walk's
         const unread = {
           ...book(94),
@@ -10236,6 +10250,53 @@ describe("Luke's review (TEAL-485)", () => {
             kind: 'refuse',
             reason: 'exceedsMaxLoss',
           });
+        });
+      });
+
+      describe('TEAL-525: decisions agree with the budget reading of the asked book', () => {
+        it(`${side}: a farther edit every listed world after holds within the max loss passes, though the book before is not listed`, () => {
+          // PR #4291 review B, stop-edit seed 13,000,001 run 13,449 (short): 0.045 @ 60,000 stopped at 60,717 with sells
+          // for 0.021 at 60,117.5 stopped at 61,213.25 and 0.022 at 60,776.5 stopped at 61,258.25, max loss 100. The
+          // book before cannot be listed, so the edit to 61,308 was refused naming 61,282.46 while the budget read the
+          // asked book at about 99.16
+          const book: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.045,
+            stops: [['stop', 59_283, 0]],
+            entries: [
+              ['e1', 59_882.5, 0.021, 58_786.75],
+              ['e2', 59_223.5, 0.022, 58_741.75],
+            ],
+            record: 58_741.75,
+          };
+          const at = mirror(60_000);
+          const asked = readEnforcedRiskBudget(bookOf(moved(book, 'stop', 58_692)), side)?.committedLoss ?? Infinity;
+          expect(asked).toBeLessThanOrEqual(100);
+          expect(asked).toBeGreaterThanOrEqual(venueWorst(moved(book, 'stop', 58_692)) - 3e-5);
+          const edit = { orderId: 'stop', fromPrice: at(59_283), toPrice: at(58_692), reduceOnly: true };
+          expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
+        });
+
+        it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {
+          // PR #4291 review A: long 0.03 @ 60,000, a stop at 59,000 limited at 58,990, a whole stop at 57,000 and a buy for
+          // 0.01 at 59,500.5 stopped at 58,000.75, max loss 100; moving the stop to 58,900 named a tick short of the limit
+          const book: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.03,
+            stops: [
+              ['stop', 59_000, 0, 58_990],
+              ['far', 57_000, 0],
+            ],
+            entries: [['e1', 59_500.5, 0.01, 58_000.75]],
+            record: 58_000.75,
+          };
+          const at = mirror(60_000);
+          const edit = { orderId: 'stop', fromPrice: at(59_000), toPrice: at(58_900), reduceOnly: true };
+          expect(decideStopEdit(bookOf(book), side, { ...edit, toPrice: at(58_990) }, 'refuse')).toEqual({ kind: 'allow' });
+          expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toMatchObject({ maxLossPrice: at(58_990) });
+          expect(decideStopEdit(bookOf(book), side, edit, 'snap')).toEqual({ kind: 'snap', price: at(58_990) });
         });
       });
 
@@ -13770,6 +13831,7 @@ describe("Luke's review (TEAL-485)", () => {
       overRefused491: 0,
       overCapped: 0,
       admittedReadOver: 0,
+      admittedReadUnbounded: 0,
       readBelowVenue: 0,
     };
     for (let run = 0; run < RUNS; run++) {
@@ -14084,7 +14146,8 @@ describe("Luke's review (TEAL-485)", () => {
         ],
       };
       const read = readEnforcedRiskBudget(next, side)?.committedLoss ?? Infinity;
-      if (read > MAX + 1e-6 * (1 + entries.length)) stats.admittedReadOver++;
+      if (read === Infinity) stats.admittedReadUnbounded++;
+      else if (read > MAX + 1e-6 * (1 + entries.length)) stats.admittedReadOver++;
       if (read < truth - 1e-5 * (1 + entries.length)) stats.readBelowVenue++;
     }
     console.log({ seed: SEED, runs: RUNS, ...stats });
@@ -14117,6 +14180,9 @@ describe("Luke's review (TEAL-485)", () => {
     // TEAL-525: on master, 29 of 1,000 runs (seed 4,850,001) read the trade over the max loss right after admitting it
     expect(stats.admittedReadOver).toBe(0);
     expect(stats.readBelowVenue).toBe(0);
+    // Outside the listing's scope the reading is the strict walk's, which can read the next book unbounded where it
+    // fitted the candidate (seed 21,000,001 run 2,304: a stop-limit limited on the wrong side, master alike)
+    expect(stats.admittedReadUnbounded).toBeLessThanOrEqual(RUNS / 500);
   });
 
   it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', { timeout: process.env.R6_FLOOR_RUNS ? 1_800_000 : 180_000, meta: { testBudget: { runsEnv: 'R6_FLOOR_RUNS', reason: 'Full venue-floor world enumeration beyond the routine 36-book sample.' } } }, () => {

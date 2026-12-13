@@ -696,8 +696,14 @@ entries } }` names every entry the trader can cancel (working rows and
   edit is refused as already over only where it reads over, and otherwise
   judged as any other (a smaller stop then searches the listing for the smallest
   size it admits, `exactSmallestStop`, and a stop-limit moved past its own limit
-  the farthest tick short of it, as `exactFarthestStop` does). The entry-stop
-  amend's `overRisked` stays strict: its books carry amends the listing excludes. A stop edit the strict walk refuses (`beyondLastStop`,
+  is offered its limit, or the farthest tick short of it, as `exactFarthestStop`
+  finds). An opening's refusal carries that reading as `committedLoss`; one
+  beside entries the strict walk strands, where every listed world is bounded,
+  is judged by its own walk, and neither it nor a stop edit warns the trade is
+  unbounded then. A stop edit whose book before cannot be listed passes where
+  every listed world after is within the max loss (`exactlyAdmits`). The
+  entry-stop amend's `overRisked` stays strict: its books carry amends the
+  listing excludes. A stop edit the strict walk refuses (`beyondLastStop`,
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
   world (the same entries kept, order of fills at once, scope and drop), the
   trade after it is bounded and, at every fill size, loses no more than the
