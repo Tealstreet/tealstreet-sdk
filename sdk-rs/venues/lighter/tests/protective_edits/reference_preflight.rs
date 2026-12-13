@@ -1072,7 +1072,8 @@ fn an_unreadable_venue_state_retires_the_originals_even_for_an_unchanged_order()
 
 #[test]
 fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
-    for unknown in [false, true] {
+    // 0 acked; 1 Unknown through job retirement; 2 Unknown through submission_uncertain.
+    for outcome in 0..3 {
         for unreadable in [false, true] {
             let (mut e, frame) = page(false, false);
             edit(&mut e, NOW, false);
@@ -1089,10 +1090,10 @@ fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
             } else {
                 e.apply_frame(NOW, &frame, true).unwrap();
             }
-            if unknown {
-                reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#);
-            } else {
-                ack(&mut e, &modify, NOW);
+            match outcome {
+                0 => ack(&mut e, &modify, NOW),
+                1 => reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#),
+                _ => reply(&mut e, &modify, 200, r#"{"code":200}"#),
             }
             safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
             // Replay the pre-modify row, then a later account read that settles an
@@ -1113,14 +1114,14 @@ fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
             let out = safe_cex_engine::test_support::prepared_actions(&mut e, later + 1.);
             assert!(
                 !out.iter().any(|a| matches!(a, Action::Http(_))),
-                "{unknown}/{unreadable}: {out:?}"
+                "{outcome}/{unreadable}: {out:?}"
             );
             assert!(
                 out.iter().any(
                     |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
                     if error.message.contains("exact standalone original unavailable"))
                 ),
-                "{unknown}/{unreadable}: {out:?}"
+                "{outcome}/{unreadable}: {out:?}"
             );
         }
     }
