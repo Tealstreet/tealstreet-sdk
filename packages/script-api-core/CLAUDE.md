@@ -875,9 +875,14 @@ entries } }` names every entry the trader can cancel (working rows and
   other venues. Bybit now sends
   `tpslMode: Partial`, so its attached stop is the order's own (without it
   one Full stop covered the position); Phemex and HyroTrader stay
-  position-scoped. The host lists the admitted venues and resting kinds in
-  `attachedStopOnResting` (NX `ATTACHED_STOP_ON_RESTING`), resting limits only:
-  no venue is measured with a stop on a stop entry.
+  position-scoped. The admitted venues and resting kinds are
+  `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
+  which hosts pass as the book's `attachedStopOnResting`; resting limits only:
+  no venue is measured with a stop on a stop entry. Its
+  `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
+  shown to keep a real full-position stop while flat, so a stop placed while
+  flat stays a planned stop. Each entry cites its mainnet evidence; an unknown
+  venue reads false.
 - **Brackets: the row, its reservation and the record.** A row's bracket is
   the farther of its own `stopLoss` and its reservation's (`withReservations`
   hands a deduplicated row its send's through `bracketStopOf`). An entry with
