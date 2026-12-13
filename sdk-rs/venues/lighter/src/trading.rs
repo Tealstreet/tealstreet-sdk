@@ -1894,7 +1894,8 @@ impl Lighter {
                         }
                     }
                     Step::Modify(order) => {
-                        self.record_modify(&order.index.to_string());
+                        let captured = self.active_protective_original();
+                        self.record_modify(&order.index.to_string(), captured.as_ref());
                     }
                     Step::Cancel(order) => {
                         if let Some(job) = self.trading.active.as_mut()
@@ -2072,6 +2073,13 @@ impl Lighter {
         }
     }
 
+    fn active_protective_original(&self) -> Option<protection::Original> {
+        self.trading
+            .active
+            .as_ref()
+            .and_then(|job| job.protection.as_ref())
+            .map(|edit| edit.original.clone())
+    }
     fn submission_uncertain(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
         self.trading.next_nonce.invalidate();
         if matches!(effect, Effect::Modify) {
@@ -2085,7 +2093,8 @@ impl Lighter {
                 .unwrap()
                 .id
                 .clone();
-            self.record_modify(&id);
+            let captured = self.active_protective_original();
+            self.record_modify(&id, captured.as_ref());
         }
         // Frame-fed settings come from the data source, which reconciles them.
         if let Effect::Setting { symbol, .. } = effect
@@ -3085,7 +3094,8 @@ impl Lighter {
                 if matches!(effect, Effect::Modify)
                     && let Some(old) = job.amend.as_ref()
                 {
-                    self.record_modify(&old.id);
+                    let captured = job.protection.as_ref().map(|edit| &edit.original);
+                    self.record_modify(&old.id, captured);
                 }
                 self.trading.retired_effects.push(effect);
             }

@@ -1069,3 +1069,47 @@ fn an_unreadable_venue_state_retires_the_originals_even_for_an_unchanged_order()
         "{out:?}"
     );
 }
+
+#[test]
+fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
+    for unknown in [false, true] {
+        for unreadable in [false, true] {
+            let (mut e, frame) = page(false, false);
+            edit(&mut e, NOW, false);
+            let r = read(&mut e, NOW);
+            reply(&mut e, &r, 200, MARK);
+            let nonce = request(&mut e, NOW, "nextNonce");
+            reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+            let modify = request(&mut e, NOW, "sendTx");
+            // Venue state lands between the send and its outcome, clearing the cache.
+            if unreadable {
+                let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW);
+                writer.venue_state(&[0xff, 0xff, 0xff]);
+                e.apply_frame(NOW, &writer.finish(), false).unwrap();
+            } else {
+                e.apply_frame(NOW, &frame, true).unwrap();
+            }
+            if unknown {
+                reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#);
+            } else {
+                ack(&mut e, &modify, NOW);
+            }
+            safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+            e.apply_frame(NOW + 1., &frame, true).unwrap();
+            e.handle(
+                NOW + 2.,
+                Event::Command(Command::AmendOrder {
+                    command: 9,
+                    id: "42".into(),
+                    price: Some(84.),
+                    amount: None,
+                }),
+            );
+            let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+            assert!(
+                !out.iter().any(|a| matches!(a, Action::Http(_))),
+                "{unknown}/{unreadable}: {out:?}"
+            );
+        }
+    }
+}
