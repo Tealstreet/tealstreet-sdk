@@ -702,6 +702,17 @@ for (const [label, connect, batch] of [
   });
 }
 
+// Review A on #4274 (bee2f1d7): an 8 KiB `at` + whitespace line took 6 s on the write path.
+test('an observer failure summary stays linear on pathological stack lines', () => {
+  const logs = [];
+  const thrown = Object.assign(new Error('x'), { stack: `    at${' '.repeat(8_000)}(` });
+  const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+  const started = performance.now();
+  r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+  assert.ok(performance.now() - started < 500, `took ${performance.now() - started} ms`);
+  assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at no frame']]);
+});
+
 test('an observer failure report is closed, and an error only once per host', async () => {
   const logs = [];
   const warned = [];

@@ -168,7 +168,8 @@ class HostObserverCallbackError extends Error {
 // Names the failing listener from closed parts only: never the error's message or payload.
 // A frame is a real stack line (V8 `    at fn (url:l:c)`, Gecko `fn@url:l:c`) reduced to
 // the function name and the location's origin and path; anything else is no frame.
-const V8_FRAME = /^\s+at\s+(?:(.{1,120}?)\s+\()?(\S+):(\d{1,7}):(\d{1,7})\)?\s*$/;
+// The name starts at a non-space so whitespace runs cannot backtrack quadratically.
+const V8_FRAME = /^\s+at\s+(?:(\S.{0,119}?)\s+\()?(\S+):(\d{1,7}):(\d{1,7})\)?\s*$/;
 const GECKO_FRAME = /^([^\s@]{0,120})@(\S+):(\d{1,7}):(\d{1,7})$/;
 const stackFrameOf = (stack) => {
   for (const text of stack.slice(0, 8192).split('\n', 64)) {
