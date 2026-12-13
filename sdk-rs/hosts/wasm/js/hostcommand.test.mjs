@@ -648,10 +648,37 @@ for (const [name, action, handlers] of [
     const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
     r.host.run(JSON.stringify([action, { op: 'done', command: 1, result: '[]' }]));
     assert.deepEqual(await result, []);
-    assert.deepEqual(logs, [['warning', 'Engine observer callback failed']]);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0][0], 'error');
+    assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${name === 'event' ? 'onEvent test\\.diagnostic' : `on${name[0].toUpperCase()}${name.slice(1)}`} threw Error at `));
     assert.equal(r.host.dead, false);
   });
 }
+
+test('an observer failure report is closed, and an error only once per host', async () => {
+  const logs = [];
+  const warned = [];
+  const original = console.warn;
+  console.warn = (value) => warned.push(value);
+  try {
+    const leaky = Object.assign(new Error('secret=PRIVATE body {"key":"PRIVATE"}'), {
+      stack: 'Error: secret=PRIVATE\n    at receiveEvent (https://app.test/chunk.js?token=PRIVATE#frag:12:34)\n    at next (https://app.test/other.js:1:2)',
+    });
+    let throws = leaky;
+    const r = rig({}, {}, { onEvent() { throw throws; }, onLog(level, message) { logs.push([level, message]); } });
+    const event = '{"op":"event","code":"orders.refresh","level":"warn","message":"PRIVATE"}';
+    r.host.run(`[${event}]`);
+    assert.deepEqual(logs, [['error', 'Engine observer callback failed: onEvent orders.refresh threw Error at receiveEvent (https://app.test/chunk.js:12:34)']]);
+    throws = 'PRIVATE';
+    r.host.run(`[${event}]`);
+    assert.equal(logs.length, 1, 'repeats reach only the console');
+    assert.equal(warned.length, 1);
+    assert.match(warned[0].message, /onEvent orders\.refresh threw string at no frame$/);
+    assert.doesNotMatch(JSON.stringify(logs) + warned[0].message, /PRIVATE/);
+  } finally {
+    console.warn = original;
+  }
+});
 
 test('native trap retains EngineDeadError and clears pending command deadlines', async () => {
   let deaths = 0;

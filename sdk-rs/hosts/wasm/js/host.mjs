@@ -163,8 +163,20 @@ class AccountAuthCallbackError extends Error {
 // entry (engine timer, response delivery) would otherwise drop the batch's `done` and
 // strand a settled write until its caller deadline (TEALSTREET-NEXT-F87).
 class HostObserverCallbackError extends Error {
-  constructor(cause) { super('Engine observer callback failed', { cause }); }
+  constructor(cause, handler, code) { super(`Engine observer callback failed: ${observerFailureSummary(cause, handler, code)}`, { cause }); }
 }
+// Names the failing listener from closed parts only: never the error's message or payload.
+const observerFailureSummary = (cause, handler, code) => {
+  let name = 'unknown', frame = 'no frame';
+  try {
+    if (typeof cause?.name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(cause.name)) name = cause.name;
+    else if (cause === null || typeof cause !== 'object') name = typeof cause;
+    const line = String(cause?.stack ?? '').split('\n').find((text) => /(^\s*at\s|@).*:\d+:\d+\)?\s*$/.test(text));
+    if (line) frame = line.trim().replace(/^at\s+/, '').replace(/[?#][^\s:)]*/g, '').replace(/[^\x20-\x7e]/g, '').slice(0, 200);
+  } catch { /* A hostile error still gets a closed summary. */ }
+  const event = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? ` ${code}` : '';
+  return `${handler}${event} threw ${name} at ${frame}`;
+};
 let nextReceiptSession = 0;
 
 const entropyFailure = (message) => new ExchangeError(message, { kind: 'invalidInput' });
@@ -1546,10 +1558,15 @@ export class EngineHost {
       // ordinary rejection that a caller could mistake for a safe retry.
       // Diagnostic listeners may have already displayed the command error
       // before throwing. Reporting their own failure must not add another toast.
-      const level = callbackFailure instanceof CommandProgressCallbackError ? 'error' : 'warning';
+      // A host-wide observer failure is an error once per host, so it reaches error reporting
+      // naming the broken listener; repeats only reach the console.
+      const observer = callbackFailure instanceof HostObserverCallbackError;
+      const level = callbackFailure instanceof CommandProgressCallbackError || (observer && !this.observerFailureReported) ? 'error' : 'warning';
+      const repeat = observer && this.observerFailureReported;
+      if (observer) this.observerFailureReported = true;
       let reported = false;
       try {
-        if (this.handlers.onLog) {
+        if (this.handlers.onLog && !repeat) {
           this.handlers.onLog(level, callbackFailure.message);
           reported = true;
         }
@@ -1754,7 +1771,7 @@ export class EngineHost {
         break;
       case 'deactivate':
         try { this.handlers.onDeactivate?.(); }
-        catch (cause) { throw new HostObserverCallbackError(cause); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onDeactivate'); }
         break;
       case 'accountAuth': {
         if (!['primary', 'secondary'].includes(action.credential)
@@ -1770,7 +1787,7 @@ export class EngineHost {
       }
       case 'startupFailed':
         try { this.handlers.onStartupFailed?.(action.detail); }
-        catch (cause) { throw new HostObserverCallbackError(cause); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onStartupFailed'); }
         break;
       case 'event': {
         const { level, code, message, fields = {} } = action;
@@ -1789,10 +1806,11 @@ export class EngineHost {
         let callbackFailure;
         try { pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
+        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
         try {
           if (this.handlers.onEvent) this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
-        } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause); }
+        } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.
         if (callbackFailure) throw callbackFailure;
         break;

@@ -81,6 +81,14 @@ function rig({ settleOnTimer, settleOnResponse, settleOnEnd }) {
   return { host, advance, answer, uncaught, engineSettled, logs };
 }
 
+// Once per host, as an error naming the listener: handler, engine event code, class and first frame.
+const assertReported = (logs, listener) => {
+  assert.equal(logs.length, 1, JSON.stringify(logs));
+  assert.equal(logs[0][0], 'error');
+  assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${listener.replace('.', '\\.')} threw Error at .*hostobserverfailure\\.test\\.mjs:\\d+:\\d+`));
+  assert.doesNotMatch(logs[0][1], /listener failed/, 'never the error message');
+};
+
 async function outcome(r, run) {
   let settled;
   const result = r.host.command({ op: 'cancelOrders', ids: ['1'] }, { onStage() {} })
@@ -100,7 +108,7 @@ test('an engine deadline that settles a dispatched cancel settles the caller, de
   });
   assert.deepEqual(r.engineSettled, ['timer']);
   assert.deepEqual(r.uncaught, []);
-  assert.deepEqual(r.logs, [['warning', 'Engine observer callback failed']]);
+  assertReported(r.logs, 'onEvent http.request_timeout');
   assert.ok(!(settled.error instanceof CommandTimeoutError),
     `engine settled the cancel at ${ENGINE_DEADLINE_MS} ms but the caller got ${settled.error?.name}: ${JSON.stringify(settled.error?.timeoutEvidence)}`);
   assert.equal(settled.error?.outcome, 'unknown');
@@ -115,7 +123,7 @@ test('a late response that settles a dispatched cancel settles the caller, despi
     r.advance(100);
   });
   assert.deepEqual(r.engineSettled, ['response']);
-  assert.deepEqual(r.logs, [['warning', 'Engine observer callback failed']]);
+  assertReported(r.logs, 'onEvent http.request_timeout');
   assert.ok(!(settled.error instanceof CommandTimeoutError),
     `engine settled the cancel on its response but the caller got ${settled.error?.name}: ${JSON.stringify(settled.error?.timeoutEvidence)}`);
   assert.equal(settled.error?.outcome, 'unknown');
@@ -133,7 +141,7 @@ test('an on-time answer settles the caller in a throttled hidden tab, despite a 
   });
   assert.deepEqual(r.engineSettled, ['end']);
   assert.deepEqual(r.uncaught, []);
-  assert.deepEqual(r.logs, [['warning', 'Engine observer callback failed']]);
+  assertReported(r.logs, 'onEvent orders.refresh');
   assert.ok(!(settled.error instanceof CommandTimeoutError),
     `Phemex answered the cancel in time but the caller got ${settled.error?.name}: ${JSON.stringify(settled.error?.timeoutEvidence)}`);
   assert.deepEqual(settled.value, []);
