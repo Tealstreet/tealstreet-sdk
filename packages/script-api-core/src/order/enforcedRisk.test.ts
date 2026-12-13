@@ -14795,3 +14795,134 @@ describe("Luke's review (TEAL-485)", () => {
     }
   });
 });
+
+describe('TEAL-559: a Partial bracket survives beside a later Full bracket', () => {
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+    const record = (side: PositionSide, price: number) => (side === LONG ? { long: price } : { short: price });
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 0.01 } };
+    // Bybit: an opening for 2 whose attached stop at 86 is Partial, a Full position stop at 90, a buy for 1 at 88 whose
+    // own stop at 75 is set Full, and a buy for 1 at 86 with none. The Full stop at 90 closes the trade; the Partial
+    // bracket survives the flat. The buy at 88 fills and its Full bracket leaves that Partial working, which closes the
+    // lot at 86 and flattens the trade again. The Full bracket goes with the position, and the buy at 86 fills unstopped.
+    const world = (extra: Partial<Parameters<typeof walkVenue>[0]> = {}) =>
+      walkVenue({
+        isLong,
+        fee: 0,
+        buffer: 0,
+        held: [{ size: 2, price: 100, id: 'opening' }],
+        stops: [{ price: at(90), exit: at(90), size: 'whole', position: true }],
+        brackets: [{ price: at(86), size: 2, scope: 'order' }],
+        entries: [
+          { id: 'full', price: at(88), size: 1, bracket: at(75), scope: 'position' },
+          { id: 'bare', price: at(86), size: 1 },
+        ],
+        mode: 'wholeStops',
+        mixed: true,
+        dropOnFlat: 'all',
+        ...extra,
+      });
+
+    it(`${side}: the oracle walks the surviving Partial world`, () => {
+      const walked = world();
+      expect(walked.loss).toBe(Infinity);
+      expect([...walked.stranded]).toEqual(['bare']);
+      // replaced by the Full bracket, the Partial is gone and the Full bracket at 75 closes the bare buy (44); left
+      // Partial, the 88 buy's own stop survives the flat and closes it (33)
+      expect(world({ mixed: false }).loss).toBe(44);
+      expect(
+        world({
+          entries: [
+            { id: 'full', price: at(88), size: 1, bracket: at(75), scope: 'order' },
+            { id: 'bare', price: at(86), size: 1 },
+          ],
+        }).loss,
+      ).toBe(33);
+      // a fill of the 88 buy in part leaves the same Partial flattening the trade
+      expect(world({ partial: 0.5 }).loss).toBe(Infinity);
+    });
+
+    it(`${side}: the gate refuses an add beside that Bybit book`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market,
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 200 },
+          orders: [
+            stopOrder(side, at(90), 0, { id: 'fullStop', extra: { stopScope: OrderStopScope.Position } }),
+            limitEntry(side, at(88), 1, { id: 'full', stopLoss: at(75) }),
+            limitEntry(side, at(86), 1, { id: 'bare' }),
+          ],
+          farthestBrackets: record(side, at(75)),
+          extraEntries: [
+            { side: entrySide, price: 100, nativeSize: 2, marketFilled: true, stop: at(86), filled: true },
+          ],
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+      };
+      expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBe(Infinity);
+      const decision = decide(
+        book,
+        isLong ? marketBuy(100, 1, { attachedStop: at(99) }) : marketSell(100, 1, { attachedStop: at(99) }),
+      );
+      expect(decision).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    });
+
+    it(`${side}: with a stop on every entry the gate's admission holds in every world, partial fills and cancels included`, () => {
+      const book = enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 130 },
+        orders: [
+          stopOrder(side, at(90), 0, { id: 'fullStop', extra: { stopScope: OrderStopScope.Position } }),
+          limitEntry(side, at(88), 1, { id: 'full', stopLoss: at(75) }),
+          limitEntry(side, at(86), 1, { id: 'late', stopLoss: at(70) }),
+        ],
+        farthestBrackets: record(side, at(75)),
+        extraEntries: [{ side: entrySide, price: 100, nativeSize: 2, marketFilled: true, stop: at(86), filled: true }],
+      });
+      const decision = decide(
+        book,
+        isLong ? marketBuy(100, 2, { attachedStop: at(85) }) : marketSell(100, 2, { attachedStop: at(85) }),
+      );
+      expect(decision).toMatchObject({ kind: 'cap', availableSize: 1, committedLoss: 94 });
+      const truthAt = (admitted: number) => {
+        let truth = 0;
+        for (const opened of [0, 0.5, admitted])
+          for (const dropOnFlat of ['all', false] as const)
+            truth = Math.max(
+              truth,
+              walkVenue({
+                isLong,
+                fee: 0,
+                buffer: 0,
+                held: [
+                  { size: 2, price: 100, id: 'heard' },
+                  { size: opened, price: 100, id: 'opening' },
+                ],
+                stops: [{ price: at(90), exit: at(90), size: 'whole', position: true }],
+                brackets: [{ price: at(86), size: 2 }, ...(opened > 0 ? [{ price: at(85), size: opened }] : [])],
+                allBracketOrders: true,
+                entries: [
+                  { id: 'full', price: at(88), size: 1, bracket: at(75) },
+                  { id: 'late', price: at(86), size: 1, bracket: at(70) },
+                ],
+                mode: 'wholeStops',
+                mixed: true,
+                partial: 0.5,
+                cancellable: true,
+                dropOnFlat,
+              }).loss,
+            );
+        return truth;
+      };
+      // the admitted lot holds in every world, the surviving Partial's included; one lot more would not
+      expect(truthAt(1)).toBe(124);
+      expect(truthAt(1.5)).toBe(139);
+    });
+  }
+});
