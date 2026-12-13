@@ -839,3 +839,73 @@ fn a_crossed_mark_tick_after_the_native_proof_still_refuses_before_any_write() {
         "{out:?}"
     );
 }
+
+#[test]
+fn a_safe_mark_move_during_the_public_read_is_kept_and_still_sends() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let r = read(&mut e, NOW);
+    e.handle(
+        NOW,
+        Event::HttpStart {
+            request: r.id,
+            status: 200,
+            headers: "",
+        },
+    );
+    e.handle(
+        NOW,
+        Event::HttpChunk {
+            request: r.id,
+            data: MARK.as_bytes(),
+        },
+    );
+    frame_mark(&mut e, NOW + 1., 90.);
+    e.handle(NOW + 2., Event::HttpEnd { request: r.id });
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 90.);
+}
+
+#[test]
+fn a_fresh_receipt_with_a_different_stored_mark_skips_the_read_and_checks_both() {
+    for (stored, sends) in [("95", true), ("84", false)] {
+        let (mut e, feeds, _) = boot();
+        // An index-only ticker row moves the stored mark without granting a receipt.
+        message(
+            &mut e,
+            feeds.public,
+            NOW + 1.,
+            &json!({"channel":"ticker/1","ticker":{"index_price":stored}}).to_string(),
+        );
+        assert_ne!(e.store().ticker("ETH").unwrap().mark, 100.);
+        amend(&mut e, NOW + 1.);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("orderBookDetails"))),
+            "{stored}: {out:?}"
+        );
+        assert_eq!(
+            out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+            sends,
+            "{stored}: {out:?}"
+        );
+        if !sends {
+            assert!(
+                out.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.outcome == Some(Outcome::NotSent))
+                ),
+                "{out:?}"
+            );
+            assert_eq!(
+                e.store().order("42").unwrap().status,
+                safe_cex_engine::model::OrderStatus::Open
+            );
+        }
+    }
+}
