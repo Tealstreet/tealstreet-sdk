@@ -27,7 +27,7 @@ caller IDs before any engine command.
 | BloFin                       | `[A-Za-z0-9]{1,32}`      | `b3cdedc0a20880ba…` | ID + body `brokerId` | `info.clientOrderId`                                      |
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
-| Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts…`               | header               | `info.clientOid`                                          |
+| Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts` + 30 alnum     | header               | `info.clientOid`                                          |
 | KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`               | header               | `info.clientOid` † (WS)                                   |
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts…`               | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
@@ -116,11 +116,12 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 
 ## Standalone stops (TEAL-550)
 
-OKX also honors a caller ID on one standalone stop-loss or take-profit (no attached legs, no
-trigger price other than its own price), sent on the venue's own conditional-order field and mapped
-back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
+OKX and Bitget also honor a caller ID on one standalone stop-loss or take-profit (no attached legs,
+no trigger price other than its own price), sent on the venue's own conditional-order field and
+mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
 `mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
-Rust adapter honors this shape; the retained TS reference keeps its regular-only guard.
+Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
+mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place.
 
 ## Protective orders and child namespace continuity
 
@@ -144,7 +145,7 @@ interpreted by the SDK. Native and retained TS payload tests exercise both paths
 | Bybit entry-attached SL/TP | No independently selectable child ID | [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order) provides the entry's `orderLinkId`, not a child ID |
 | OKX / EU / demo standalone SL/TP | Supported on one conditional algo (TEAL-550); refused where a full leg would merge into one algo | Native `algoClOrdId`, up to 32 alphanumerics, echoed on REST and WS rows (live 2026-12-13); [OKX API](https://app.okx.com/docs-v5/en/) |
 | OKX / EU / demo bracket children | Not supported: the legs' `algoClOrdId`s carry the bracket link | `attachAlgoClOrdId` exists natively |
-| Bitget / inverse / USDC protective plans | Native fields exist; existing SDK regular-order-only guard retained | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) |
+| Bitget / inverse / USDC standalone SL/TP | Supported on one Classic TPSL plan or UTA `tpsl` strategy (TEAL-550) | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) and UTA `place-strategy-order`, echoed on UTA REST and WS rows (live 2026-12-13; Classic not measured) |
 | BloFin protective TP/SL | Native field exists; existing SDK regular-order-only guard retained | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL |
 | Other venues | Unchanged | Existing table above and each adapter's shape guard remain authoritative; no new protective-ID support is claimed |
 

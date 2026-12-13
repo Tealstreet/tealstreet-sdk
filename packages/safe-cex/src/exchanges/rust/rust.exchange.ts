@@ -200,7 +200,15 @@ const UNSYNCED_FENCE_GRACE_MS = 30_000;
 const BALANCE_INFO_SYNC_MS = 2_000;
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
+const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
+  // A fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place (TEAL-550).
+  mint: () => {
+    let id = 'ts';
+    while (id.length < 32) id += uuid();
+    return id.slice(0, 32);
+  },
+  isHonorableShape: isStandaloneStopClientOrderShape,
+});
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
   mint: () => `tealstreet-${uuid()}`,
 });

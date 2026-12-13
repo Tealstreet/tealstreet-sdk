@@ -99,6 +99,11 @@ const HONORING: Array<[string, ExchangeCtor]> = [
 
 // TEAL-547: Bitrue protective and bracket shapes are covered by positive native/TS payload tests now.
 const REGULAR_ONLY = HONORING.filter(([name]) => name !== 'bitrue');
+// TEAL-550: these Rust adapters honor one standalone stop (rust.client-order-id-rules.test.ts).
+const STANDALONE_STOP_HONORING = new Set(['bitget', 'bitgetusdc']);
+const NO_STANDALONE_STOP = REGULAR_ONLY.filter(
+  ([name, Ctor]) => !(Ctor === RustEngineExchange && STANDALONE_STOP_HONORING.has(name)),
+);
 
 // Honor a caller ID on EVERY shape, not only plain Limit/Market: a stop is one
 // native order, and on a bracket the ID goes on the entry while each TP/SL leg
@@ -233,15 +238,18 @@ describe('clientOrderId fails closed before any write', () => {
     expect(transportCalls).not.toHaveBeenCalled();
   });
 
-  it.each(REGULAR_ONLY)('%s rejects a caller ID on a standalone stop before any transport', async (name, Ctor) => {
-    const { exchange, transportCalls, emitted } = setup(name, Ctor);
+  it.each(NO_STANDALONE_STOP)(
+    '%s rejects a caller ID on a standalone stop before any transport',
+    async (name, Ctor) => {
+      const { exchange, transportCalls, emitted } = setup(name, Ctor);
 
-    await expect(
-      exchange.placeOrder(order({ type: OrderType.StopLoss, side: OrderSide.Sell, clientOrderId: '12345' })),
-    ).rejects.toThrow(/clientOrderId cannot be honored/);
-    expect(emitted).toHaveLength(1);
-    expect(transportCalls).not.toHaveBeenCalled();
-  });
+      await expect(
+        exchange.placeOrder(order({ type: OrderType.StopLoss, side: OrderSide.Sell, clientOrderId: '12345' })),
+      ).rejects.toThrow(/clientOrderId cannot be honored/);
+      expect(emitted).toHaveLength(1);
+      expect(transportCalls).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(HONORING)('%s rejects a caller ID that breaks the venue charset before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);

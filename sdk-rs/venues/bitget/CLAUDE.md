@@ -7,6 +7,8 @@ A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
 
-Bitget's native TPSL plan endpoint accepts clientOid. The SDK's existing regular-order-only caller-ID
-guard is unchanged; protective/child namespace support needs a separate adapter follow-up. See
-packages/safe-cex/CLIENT_ORDER_IDS.md for the survey and official API link.
+A caller client order ID on one standalone stop-loss or take-profit goes out as its `clientOid`, on
+Classic `place-tpsl-order` and UTA `place-strategy-order` alike (TEAL-550). Live 2026-12-13 on UTA:
+`unfilled-strategy-orders` and the `strategy-order` topic echo it. The team account is UTA-only, so
+Classic rests on Bitget's docs. Trailing stops and brackets still refuse a caller ID. See
+`tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.
