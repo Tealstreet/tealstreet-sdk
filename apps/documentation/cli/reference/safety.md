@@ -240,13 +240,17 @@ buy 1 BTCUSDT reduce    # reduce-only: never checked
 twap buy $100000 into 5 over 10   # the whole TWAP sized down at start
 ```
 
-Two limits compared with the web app, both on the side of refusing:
+Three limits compared with the web app, all on the side of refusing:
 
 - **Resting opening orders are refused** (`buy ... at <price>`, `scale`): the
   CLI cannot attach a stop loss to a resting order yet. Use a market order, or
   place the order from the web app.
 - **A resting entry whose stop loss cannot be read blocks new openings on that
   side** until you cancel it.
+- **Some venues refuse openings.** Where the CLI can neither read fresh
+  positions from the venue nor count its fills, it could never tell that an
+  order had filled, so under the mode it refuses opening orders there and says
+  which venue. Reduce-only orders still go through.
 
 The CLI reads the setting when it starts and again every 20 seconds, and
 before a command when the last read is older than 30 seconds. If a read fails
@@ -259,7 +263,9 @@ CLI warns once:
 
 An order whose outcome is not known (the venue did not answer) keeps counting
 toward your max loss until a fresh read from the venue shows it never landed,
-or until you restart the CLI. Per-account settings (a different max loss, an exempt
+or until you restart the CLI. On a venue the CLI cannot read fresh positions
+from, a counted order that is cancelled or times out is released only by a
+restart. Per-account settings (a different max loss, an exempt
 account) and planned stops are matched by the account's name, so give the
 account the same name in the CLI as in the web app. Amending an order
 (`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are

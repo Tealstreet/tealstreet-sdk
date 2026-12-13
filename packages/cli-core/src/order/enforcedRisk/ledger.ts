@@ -31,6 +31,13 @@ import {
 type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
   readPositions?: () => Promise<unknown>;
+  capabilities?: { freshPositions?: boolean };
+};
+
+/** The venue can prove its positions with a read issued now (the engine refuses `readPositions` otherwise). */
+export const hasFreshPositionsRead = (exchange: ExchangeLike): boolean => {
+  const readable = exchange as ReadableExchange;
+  return typeof readable.readPositions === 'function' && readable.capabilities?.freshPositions === true;
 };
 
 interface Flight {
@@ -204,13 +211,14 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
 };
 
 /**
- * Rule 4. The engine's fresh open-orders read, then its fresh positions read issued after it (nuke's proof): both
- * ask the venue and land in the store before they resolve. `fetchOrders`/`fetchPositions` only return the engine's
- * copy, which can predate the send, so they are never release evidence. A venue without fresh reads releases nothing.
+ * Rule 4. The proof is the engine's fresh positions read (nuke's): it asks the venue and lands in the store before
+ * it resolves. The orders half is only a reconcile ask, so rows may be the engine's copy; that holds for the market
+ * sends the CLI gates (a stale row only delays), not for resting ones. `fetchPositions` is never evidence.
  */
 const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   const exchange = exchanges.get(account);
-  if (!exchange?.refreshAccountOrders || !exchange.readPositions) return;
+  if (!exchange || !hasFreshPositionsRead(exchange) || !exchange.refreshAccountOrders || !exchange.readPositions)
+    return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
   const issuedAt = now();
@@ -251,7 +259,11 @@ export const scheduleCliVenueReads = (account: string): void => {
   const tick = async () => {
     loop.timer = undefined;
     const exchange = exchanges.get(account);
-    const symbols = exchange ? readableSymbols(account, exchange.store?.orders ?? []) : new Set<string>();
+    // without a fresh positions read no read can release anything: fills or a restart must
+    const symbols =
+      exchange && hasFreshPositionsRead(exchange)
+        ? readableSymbols(account, exchange.store?.orders ?? [])
+        : new Set<string>();
     if (symbols.size === 0) {
       // nothing readable now; a later answer schedules again
       readLoops.delete(account);

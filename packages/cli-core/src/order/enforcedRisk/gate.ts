@@ -13,6 +13,7 @@ import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/Cor
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
 import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
@@ -28,6 +29,7 @@ import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
   cliLedgerOf,
+  hasFreshPositionsRead,
   noteCliFill,
   noteCliPositions,
   noteSentBracket,
@@ -87,7 +89,11 @@ const governedPolicy = (
   const account = host.accountOf(exchange);
   if (!account) return refuse(cliRiskMessages.accountUnknown());
   const policy = resolveEnforcedRiskAccount(read.settings, account);
-  return policy.kind === 'enforced' ? { account, policy, host } : undefined;
+  if (policy.kind !== 'enforced') return undefined;
+  // no fresh positions read and no countable fills: a send could never be released, and would count twice
+  if (!hasFreshPositionsRead(exchange) && fillEventUnits(exchange.name) === undefined)
+    return refuse(cliRiskMessages.cannotConfirmFills(exchange.name));
+  return { account, policy, host };
 };
 
 const plannedStopsOf = () => {
@@ -123,6 +129,8 @@ interface PendingAlgoStart {
 }
 
 const pendingAlgoStarts = new Set<PendingAlgoStart>();
+/** TWAPs a pending start already matched: each start claims its own, never another start's. */
+const claimedTwaps = new Set<string>();
 /** No TWAP by then: its start failed, or it already ended and its fills are in the position (web's bound too). */
 const ALGO_START_WAIT_MS = 15_000;
 
@@ -134,14 +142,17 @@ const settleAlgoStarts = (account: string) => {
   const now = Date.now();
   for (const pending of pendingAlgoStarts) {
     if (pending.account !== account) continue;
-    const started = [...twapManager.runningTwaps.values()].some(
+    const started = [...twapManager.runningTwaps.values()].find(
       (twap) =>
         (twap.exchange as unknown) === pending.exchange &&
         !pending.before.has(twap.id) &&
+        !claimedTwaps.has(twap.id) &&
+        !twap.options.reduceOnly &&
         twap.options.activeMarket.symbol === pending.symbol &&
         twap.options.side === pending.side,
     );
-    if (!started && now - pending.at < ALGO_START_WAIT_MS) continue;
+    if (started) claimedTwaps.add(started.id);
+    else if (now - pending.at < ALGO_START_WAIT_MS) continue;
     pendingAlgoStarts.delete(pending);
     releaseCliSend(account, pending.sendId);
   }
@@ -150,6 +161,7 @@ const settleAlgoStarts = (account: string) => {
 /** A new sign-in or a test: forget every ledger, admitted algo start, record and timer. */
 export const resetCliEnforcedRiskLedgers = (): void => {
   pendingAlgoStarts.clear();
+  claimedTwaps.clear();
   resetCliLedgers();
 };
 

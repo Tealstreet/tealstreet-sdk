@@ -294,9 +294,16 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
   `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
   so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
   `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, fresh venue reads through `refreshAccountOrders` + `readPositions`, scheduled from every gate), never a timer.
-  `fetchOrders`/`fetchPositions` return the engine's copy and are never release evidence. A timed-out send needs
-  a read issued 10 s past its timeout (the venue's receive window). The CLI has no Clear: a restart drops the ledger.
+  fills, venue reads scheduled from every gate), never a timer. The proof is `readPositions` (fresh, in the store
+  when it resolves, only where `capabilities.freshPositions`); `refreshAccountOrders` is only a reconcile ask, so
+  rows may be the engine's copy. That is safe for the market sends gated today, NOT for resting openings: before
+  admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
+  timed-out send needs a read issued 10 s past its timeout. Without fresh positions the loop does not run, and a
+  venue that also lacks `fillEventUnits` refuses openings (`cannotConfirmFills`): nothing could release them.
+  The CLI has no Clear: a restart drops the ledger.
+- Known gaps: a TWAP slice between leaving `ordersSizes` and its fill, and a chase's last fill before
+  the position frame (where fill events are not verified), are counted nowhere for that moment. Each TWAP start
+  claims exactly one new TWAP (`claimedTwaps`).
 - The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
   orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper. Its
   `sizing` reaches the script's result and the `[script]` audit row.

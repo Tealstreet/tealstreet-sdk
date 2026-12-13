@@ -247,6 +247,7 @@ describe('reservations price the next order beside the last', () => {
   it('releases a send with an unknown outcome only on a fresh venue read issued past the receive window', async () => {
     vi.useFakeTimers();
     const exchange = Object.assign(timingOut(), {
+      capabilities: { freshPositions: true },
       refreshAccountOrders: vi.fn(async () => {}),
       readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
     });
@@ -261,16 +262,29 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 
-  it("never releases on the engine's own copy of orders and positions", async () => {
+  it("never releases on the engine's own copy, nor reads where the venue has no fresh positions read", async () => {
     vi.useFakeTimers();
     const exchange = Object.assign(timingOut(), {
+      capabilities: { freshPositions: false },
       fetchOrders: vi.fn(async () => []),
       fetchPositions: vi.fn(async () => []),
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
     });
     const sent = prepareCliOrder(exchange, marketBuy(0.05));
     await expect(exchange.placeOrder!(sent)).rejects.toThrow('timeout');
     await vi.advanceTimersByTimeAsync(60_000);
+    expect(exchange.readPositions).not.toHaveBeenCalled();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
+  it('refuses openings where neither a fresh read nor a counted fill could ever release them', () => {
+    const exchange = Object.assign(exchangeWith(), { name: 'woo' });
+    expect(() => prepareCliOrder(exchange, marketBuy(0.01))).toThrow(/can't confirm fills on woo/);
+    expect(prepareCliOrder(exchange, marketBuy(0.01, { reduceOnly: true })).amount).toBe(0.01);
+    // with a fresh positions read it is governed as anywhere else
+    Object.assign(exchange, { capabilities: { freshPositions: true }, readPositions: vi.fn() });
+    expect(prepareCliOrder(exchange, marketBuy(0.01)).amount).toBe(0.01);
   });
 
   it('releases every admitted rung when a later rung of the batch refuses', () => {
@@ -370,6 +384,17 @@ describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', (
     runTwap(exchange, 'twap-started', 0.01);
     admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.001)));
     expect(holdsAlgoStart()).toBe(false);
+  });
+
+  it('lets each started TWAP release only its own stand-in', () => {
+    const exchange = protectedLong();
+    gateCliAlgoStart(exchange, algo('TWAP', 0.005));
+    gateCliAlgoStart(exchange, algo('TWAP', 0.005));
+    const held = () => cliLedgerOf(ACCOUNT).sends.filter((r) => r.sendId.startsWith('cli-algo:')).length;
+    expect(held()).toBe(2);
+    runTwap(exchange, 'twap-first', 0.005);
+    admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.001)));
+    expect(held()).toBe(1);
   });
 
   it('drops the stand-in of a TWAP that never appeared after 15 seconds', () => {
