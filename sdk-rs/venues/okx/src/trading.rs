@@ -1518,14 +1518,15 @@ impl Okx {
             .any(|o| self.is_full_position_leg(o, payload))
     }
 
-    /// A held full leg whose `algoClOrdId` is not one this SDK generates names a caller:
+    /// A held full leg whose `algoClOrdId` is not one this SDK generates (under this account's
+    /// broker code or the default one, which an older leg may carry) names a caller:
     /// joining would put the new leg under that caller's ID (TEAL-550).
     fn holds_caller_full_leg(&self, cx: &Cx<'_, Pending>, payload: &OrderPayload) -> bool {
         cx.store.orders().iter().any(|o| {
             self.is_full_position_leg(o, payload)
                 && o.client_order_id
                     .as_deref()
-                    .is_some_and(|id| !id.starts_with(self.broker_tag()))
+                    .is_some_and(|id| !id.starts_with(self.broker_tag()) && !id.starts_with(BROKER))
         })
     }
 

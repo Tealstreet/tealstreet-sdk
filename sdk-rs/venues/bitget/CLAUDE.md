@@ -10,5 +10,7 @@ the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitge
 A caller client order ID on one standalone stop-loss or take-profit goes out as its `clientOid`, on
 Classic `place-tpsl-order` and UTA `place-strategy-order` alike (TEAL-550). Live 2026-12-13 on UTA:
 `unfilled-strategy-orders` and the `strategy-order` topic echo it. The team account is UTA-only, so
-Classic rests on Bitget's docs. Trailing stops and brackets still refuse a caller ID. See
+Classic rests on Bitget's docs. Trailing stops and brackets still refuse a caller ID. A UTA
+full-position stop edit is cancel and re-place, so the replacement gets a generated ID, per the
+client order ID contract. See
 `tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.

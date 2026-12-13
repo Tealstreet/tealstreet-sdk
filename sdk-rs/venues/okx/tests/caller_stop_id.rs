@@ -218,3 +218,32 @@ fn a_plain_full_leg_never_joins_an_algo_holding_a_caller_id() {
     let Action::Http(r) = sent[0] else { panic!() };
     assert!(r.url.ends_with("/api/v5/trade/amend-algos"), "{}", r.url);
 }
+
+/// On a sub-broker account, a held leg minted under the default broker code (placed before
+/// the code was set) is still the SDK's own, so a plain full leg joins it as before.
+#[test]
+fn a_sub_broker_account_still_joins_a_leg_minted_under_the_default_broker() {
+    let tp = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":42000}"#;
+    for (held, joins) in [
+        ("4415b2ef965e42BCabcdefabcdefabcd", true),
+        ("9ab882ede824SUDEabcdefabcdefabcd", true),
+        (CALLER, false),
+    ] {
+        let mut e = trading_engine_with(
+            FixtureOptions {
+                key: Some("test-key".into()),
+                secret: Some("test-secret".into()),
+                passphrase: Some("test-passphrase".into()),
+                broker_id: Some("9ab882ede824SUDE".into()),
+                ..FixtureOptions::default()
+            },
+            |_| {},
+        );
+        e.store_mut().upsert_order(held_full_stop(Some(held)));
+        let out = place(&mut e, &[tp]);
+        assert_eq!(writes(&out).len(), usize::from(joins), "{held}: {out:?}");
+        if !joins {
+            assert_eq!(refusal(&out).outcome, Some(Outcome::NotSent), "{held}");
+        }
+    }
+}

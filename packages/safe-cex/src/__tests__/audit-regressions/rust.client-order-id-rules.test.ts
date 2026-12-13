@@ -261,3 +261,21 @@ it.each(['okx', 'blofin'] as const)('%s mints nothing for a full leg that would 
   expect(exchange.mintClientOrderId({ ...fullStop, side: OrderSide.Buy })).toBeDefined();
   expect(command).not.toHaveBeenCalled();
 });
+
+// A stop's minted ID must not look like the engine's own broker-prefixed IDs, which the
+// engine may merge into another full leg; regular orders keep their attributed mints.
+it.each([
+  ['okx', '4415b2ef965e42BC'],
+  ['blofin', 'b3cdedc0a20880ba'],
+] as const)('%s mints a ts ID for a stop and its broker ID for a plain order', (name, broker) => {
+  const { exchange } = setup(name, { passphrase: 'fixture' });
+  for (let i = 0; i < 500; i += 1) {
+    for (const type of [OrderType.StopLoss, OrderType.TakeProfit]) {
+      const id = exchange.mintClientOrderId(order({ type, side: OrderSide.Sell, price: 60_000 }));
+      expect(id).toMatch(/^ts[A-Za-z0-9]{30}$/);
+      // OKX reserves `LK` at offset 27 for bracket links.
+      if (name === 'okx') expect(id!.slice(27, 29)).not.toBe('LK');
+    }
+    expect(exchange.mintClientOrderId(order())?.startsWith(broker)).toBe(true);
+  }
+});
