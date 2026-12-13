@@ -1,4 +1,5 @@
 import type { CLIPlatformAdapter, ExchangeLike } from '../../../packages/cli-core/src/types';
+import { noteCliEnforcedRiskFill } from '../../../packages/cli-core/src/order/enforcedRisk/gate';
 import type { ExchangeHealthMonitor } from '../../../packages/safe-cex/src/health/ExchangeHealthMonitor';
 import { OrderSide, type OrderFillEvent } from '../../../packages/safe-cex/src/types';
 import type { recordFill } from './audit-log';
@@ -43,6 +44,7 @@ export function setupExchangeListeners(
   if (wiredEmitters.has(exchange.emitter)) return;
   wiredEmitters.add(exchange.emitter);
   const ownerSession = captureStorageSession();
+  const tradable = 'store' in exchange ? (exchange as ExchangeLike) : undefined;
 
   const { adapter, logger, recordFill, addWatchMessage } = context;
 
@@ -64,6 +66,8 @@ export function setupExchangeListeners(
   exchange.emitter.on('fill', (...args: unknown[]) => {
     if (!ownerSession.isCurrent()) return;
     const fill = args[0] as OrderFillEvent;
+    // the enforced-risk ledger journals every fill on a governed trade, whatever is shown
+    if (tradable) noteCliEnforcedRiskFill(tradable, fill);
     const fillMsg = formatFill(fill);
     logger.info(`Fill: ${fillMsg}`, fill);
     // TSBUG-107 slice 4: attribute the fill back to the run/command that

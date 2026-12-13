@@ -278,6 +278,27 @@ equity, ETF, commodity and FX refuse; empty/innovation crypto pass; absent and
 new venue labels retain their unknown classification. No additional venue read
 or agreement signing occurs during preflight.
 
+## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471)
+
+`src/order/enforcedRisk/` is the CLI host over the shared core (`script-api-core` `enforceOpeningRisk`, cap mode,
+Sam 2026-12-11). It is inert until a host is registered (`setCliEnforcedRiskHost`); only the standalone CLI
+registers one, so the web worker and `exchange-mcp` never gate here (web refuses a governed account's CLI line).
+
+- `prepareCliOrder` gates last, on the rounded and clamped order. Reduce-only and `close` orders pass (R3); a
+  one-way flip the core would split is refused, as on web. The sent order carries the stop it was checked
+  against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
+- `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
+  planned stop plus brackets this process sent: web's server record is not read.
+- Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
+  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. Callers must read
+  `exchange.placeOrder` after preparing. A prepared order that will not be sent must be released with
+  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
+  fills, venue reads), never a timer.
+- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
+  reference price (a chase at its side's best price); its children are not gated. The running instance is
+  counted from the chaser/TWAP managers, so the start holds no reservation.
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet.
+
 ## Unknown position size refuses a close
 
 `nativeCloseSize` rejects the shared helper's null result before rounding or

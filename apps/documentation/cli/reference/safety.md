@@ -20,6 +20,7 @@ All of these are state that lives in the CLI, not the exchange.
 | [Fatfinger](#fatfinger)   | Single-order size cap, per symbol             | Persistent                        |
 | [Budget](#budget)         | Cumulative notional cap on new exposure       | Cap persistent; spend per-session |
 | [Whitelist](#whitelist)   | Symbols that survive `close longs/shorts/all` | Persistent                        |
+| [Enforced risk mode](#enforced-risk-mode) | Opening orders on perps and futures | Your web app setting, synced |
 
 ---
 
@@ -200,6 +201,56 @@ symbol that is not ready does not stop the rest of the sweep.
 
 See [Sizing and prices](./sizing-and-prices.md#every-price-and-size-is-rounded-to-the-venue-before-it-is-sent)
 for the rounding itself.
+
+---
+
+## Enforced risk mode
+
+When you turn on enforced risk mode in the web app's settings, the CLI follows
+the same setting for the account you are signed in as (`login`). It uses the
+same rules as the web app, so a CLI order is sized the way the same order from
+the web app would be:
+
+- **An opening order that is too big for your max loss is sized down** to the
+  largest size that fits, and the CLI says so:
+  `Sized down from 1 to 0.089 to fit the max loss of 100 USDT.` It is refused
+  only when nothing fits, when the smaller size is below the market's minimum,
+  or for the reasons the web app refuses an order (for example, the trade has
+  no stop loss, or it already risks more than the max loss). The refusal says
+  why, and nothing is sent.
+- **Reduce-only orders and closes always go through.** So do cancels.
+- **The stop loss the order was checked against is sent with it.** With no
+  position open, a market order is checked against your planned stop for that
+  symbol and side, which is attached to the order as its stop loss. An order
+  that carries a different stop loss of its own is refused.
+- **`chase` and `twap` are checked once, when they start.** The whole size is
+  checked as one opening at the current price and sized down to fit; the
+  orders they send later are not checked one by one. A chase or TWAP can't
+  carry a stop loss, so an opening one starts only beside a position whose
+  stops already cover it. A reduce-only chase or TWAP always starts.
+
+```text
+buy 1 BTCUSDT           # sized down to what fits, with a warning
+buy 0.01 BTCUSDT        # fits: sent as typed
+buy 1 BTCUSDT reduce    # reduce-only: never checked
+twap buy 1 into 5 over 10   # the whole TWAP sized down at start
+```
+
+Two limits compared with the web app, both on the side of refusing:
+
+- **Resting opening orders are refused** (`buy ... at <price>`, `scale`): the
+  CLI cannot attach a stop loss to a resting order yet. Use a market order, or
+  place the order from the web app.
+- **A resting entry whose stop loss cannot be read blocks new openings on that
+  side** until you cancel it.
+
+The CLI reads the setting when it starts and again every 20 seconds, and
+before a command when the last read is older than 30 seconds. If a read fails
+or your login has expired, the CLI keeps using the last setting it read, so an
+outage never turns the mode off. Signed out, the CLI does not enforce it.
+Amending an order (`move`, `bump`) is not checked. Spot and options are never
+governed. The last read setting is kept in `enforced-risk.json` (see
+[Config files](../operations/config-files.md#files)).
 
 ---
 

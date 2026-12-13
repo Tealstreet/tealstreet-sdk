@@ -1,0 +1,277 @@
+import type { ExchangeLike } from '../../types';
+import type { Market, Order, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
+import type { EnforcedRiskModeSettings } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import type { CliEnforcedRiskSettingsRead } from './host';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
+import {
+  enforcedRiskBook,
+  LINEAR_BTCUSDT,
+  limitEntry,
+  openPosition,
+  stopOrder,
+} from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
+import { EnforcedRiskRefusalError, gateCliAlgoStart, installCliEnforcedRiskSettlement } from './gate';
+import { setCliEnforcedRiskHost } from './host';
+import { cliLedgerOf, resetCliEnforcedRiskLedgers } from './ledger';
+
+/**
+ * TEAL-471: the CLI gates openings through the shared core, in cap mode, exactly as web does. These pin the
+ * CLI host: the setting it reads, the book it builds, the reservation that prices the next order beside the
+ * last one, and the chase/TWAP start rule (Sam, 2026-12-13).
+ */
+
+const ACCOUNT = 'main';
+const MARKET: Market = { ...LINEAR_BTCUSDT, reduceOnlyMarket: true };
+const ENABLED: EnforcedRiskModeSettings = { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true };
+
+const exchangeWith = (
+  over: { positions?: Position[]; orders?: Order[]; market?: Market; placeOrder?: ExchangeLike['placeOrder'] } = {},
+): ExchangeLike =>
+  ({
+    name: 'binance',
+    emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+    store: {
+      markets: [over.market ?? MARKET],
+      tickers: [{ symbol: MARKET.symbol, last: 60_000, bid: 60_000, ask: 60_000 }],
+      positions: over.positions ?? [],
+      orders: (over.orders ?? []).map((order) => ({ ...order, symbol: MARKET.symbol })),
+      balance: { total: 10_000, free: 10_000, used: 0, upnl: 0 },
+      loaded: { positions: true },
+    },
+    placeOrder: over.placeOrder ?? vi.fn(async () => ['venue-1']),
+  }) as unknown as ExchangeLike;
+
+let settings: CliEnforcedRiskSettingsRead;
+const report = vi.fn();
+
+const marketBuy = (amount: number, extra: Partial<PlaceOrderOpts> = {}) => ({
+  symbol: MARKET.symbol,
+  side: OrderSide.Buy,
+  type: OrderType.Market,
+  amount,
+  ...extra,
+});
+
+beforeEach(() => {
+  resetCliEnforcedRiskLedgers();
+  report.mockReset();
+  settings = { status: 'known', settings: ENABLED, plannedStops: { [ACCOUNT]: { [MARKET.symbol]: { long: 59_000 } } } };
+  setCliEnforcedRiskHost({ readSettings: () => settings, accountOf: () => ACCOUNT, report });
+});
+
+afterEach(() => setCliEnforcedRiskHost(undefined));
+
+describe('the CLI reads the setting before it gates', () => {
+  it('sends the order unchanged with no host (web worker, exchange-mcp)', () => {
+    setCliEnforcedRiskHost(undefined);
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
+  });
+
+  it('sends the order unchanged while the synced mode is off, or never read', () => {
+    settings = { status: 'known', settings: DEFAULT_ENFORCED_RISK_MODE, plannedStops: {} };
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
+    settings = { status: 'off' };
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('leaves an exempt account alone', () => {
+    settings = {
+      ...settings,
+      settings: { ...ENABLED, accountOverrides: { [ACCOUNT]: { exempt: true } } },
+    } as typeof settings;
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
+  });
+
+  it('leaves spot alone', () => {
+    const spot = { ...MARKET, isSpot: true };
+    expect(prepareCliOrder(exchangeWith({ market: spot }), marketBuy(1)).amount).toBe(1);
+  });
+});
+
+describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
+  it('sizes an oversized market buy down to what the core admits, with the planned stop attached, and says so', () => {
+    const sent = prepareCliOrder(exchangeWith(), marketBuy(1));
+    // the core's own answer for the same book: one policy, not a CLI copy of it
+    const core = enforceOpeningRisk(
+      enforcedRiskBook({ market: MARKET, plannedStops: { long: 59_000 }, attachedStopOnResting: false }),
+      { side: OrderSide.Buy, legs: [{ price: 60_000, nativeSize: 1, marketFilled: true }] },
+      'cap',
+    );
+    expect(core.send).toBe(true);
+    expect(sent.amount).toBe(core.send ? core.nativeSize : NaN);
+    expect(sent.amount).toBeGreaterThan(0);
+    expect(sent.amount).toBeLessThan(1);
+    expect(sent.stopLoss).toBe(59_000);
+    expect(report).toHaveBeenCalledWith(
+      expect.stringMatching(/^Sized down from 1 to 0\.\d+ to fit the max loss of 100 USDT\.$/),
+    );
+  });
+
+  it('sends a fitting order as it is, without a warning', () => {
+    const sent = prepareCliOrder(exchangeWith(), marketBuy(0.01));
+    expect(sent.amount).toBe(0.01);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('refuses with the core message when the trade has no stop', () => {
+    settings = { ...settings, plannedStops: {} } as typeof settings;
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(EnforcedRiskRefusalError);
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(/no stop loss/);
+  });
+
+  it('refuses a resting opening: the CLI attaches no stop to one', () => {
+    expect(() => prepareCliOrder(exchangeWith(), { ...marketBuy(0.01), type: OrderType.Limit, price: 59_500 })).toThrow(
+      EnforcedRiskRefusalError,
+    );
+  });
+
+  it('refuses an order whose own stop differs from the one it was checked against', () => {
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01, { stopLoss: 58_000 }))).not.toThrow();
+    expect(() =>
+      prepareCliOrder(
+        exchangeWith({
+          positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+          orders: [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })],
+        }),
+        marketBuy(0.01, { stopLoss: 58_000 }),
+      ),
+    ).toThrow(/stop loss it was checked against/);
+  });
+
+  it('passes a reduce-only order whatever the risk (R3), and reserves nothing', () => {
+    const exchange = exchangeWith({
+      positions: [openPosition(PositionSide.Long, 5, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 50_000, 0, { id: 'stop' })],
+    });
+    const sent = prepareCliOrder(exchange, { ...marketBuy(1), side: OrderSide.Sell, reduceOnly: true });
+    expect(sent.amount).toBe(1);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('refuses any opening on an over-risked trade', () => {
+    const exchange = exchangeWith({
+      positions: [openPosition(PositionSide.Long, 0.2, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })],
+    });
+    expect(() => prepareCliOrder(exchange, marketBuy(0.001))).toThrow(/already risks more than the max loss/);
+  });
+});
+
+describe('reservations price the next order beside the last', () => {
+  it('counts an admitted send the store does not show yet', () => {
+    const exchange = exchangeWith();
+    const first = prepareCliOrder(exchange, marketBuy(1));
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    // the store still shows nothing: without the reservation the second order would get the whole budget again
+    expect(() => prepareCliOrder(exchange, marketBuy(first.amount))).toThrow(EnforcedRiskRefusalError);
+  });
+
+  it('releases a send the venue refused, and keeps one whose outcome is unknown', async () => {
+    const refused = vi.fn(async () => {
+      throw Object.assign(new Error('rejected'), { outcome: 'rejected' });
+    });
+    const exchange = exchangeWith({ placeOrder: refused });
+    installCliEnforcedRiskSettlement(exchange);
+    await expect(exchange.placeOrder!(prepareCliOrder(exchange, marketBuy(0.05)))).rejects.toThrow('rejected');
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+
+    const lost = exchangeWith({
+      placeOrder: vi.fn(async () => {
+        throw Object.assign(new Error('timeout'), { outcome: 'unknown' });
+      }),
+    });
+    installCliEnforcedRiskSettlement(lost);
+    await expect(lost.placeOrder!(prepareCliOrder(lost, marketBuy(0.05)))).rejects.toThrow('timeout');
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
+  it('binds the venue id to the send when the venue answers', async () => {
+    const exchange = exchangeWith();
+    installCliEnforcedRiskSettlement(exchange);
+    await exchange.placeOrder!(prepareCliOrder(exchange, marketBuy(0.05)));
+    expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
+  });
+
+  it('releases every admitted rung when a later rung of the batch refuses', () => {
+    const exchange = exchangeWith();
+    expect(() => prepareCliOrders(exchange, [marketBuy(0.01), marketBuy(0.0001)])).toThrow();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('reserves a resting opening order placed elsewhere before pricing beside it', () => {
+    const exchange = exchangeWith({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [
+        stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' }),
+        limitEntry(PositionSide.Long, 59_500, 0.01, { id: 'web-entry', stopLoss: 59_000 }),
+      ],
+    });
+    prepareCliOrder(exchange, marketBuy(0.01));
+    expect(cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('web-entry'))).toBe(true);
+  });
+});
+
+describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', () => {
+  const protectedLong = () =>
+    exchangeWith({
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })],
+    });
+
+  it.each(['chase', 'TWAP'] as const)('caps an oversized opening %s instead of refusing it', (kind) => {
+    const size = gateCliAlgoStart(protectedLong(), {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      nativeSize: 1,
+      reduceOnly: false,
+      kind,
+    });
+    expect(size).toBeGreaterThan(0);
+    expect(size).toBeLessThan(1);
+    expect(report).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^${kind}: Sized down from 1 to `)));
+  });
+
+  it('starts a fitting algo at its size, silently', () => {
+    const size = gateCliAlgoStart(protectedLong(), {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      nativeSize: 0.01,
+      reduceOnly: false,
+      kind: 'TWAP',
+    });
+    expect(size).toBe(0.01);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('never gates a reduce-only algo', () => {
+    settings = { ...settings, plannedStops: {} } as typeof settings;
+    expect(
+      gateCliAlgoStart(exchangeWith(), {
+        symbol: MARKET.symbol,
+        side: OrderSide.Sell,
+        nativeSize: 5,
+        reduceOnly: true,
+        kind: 'chase',
+      }),
+    ).toBe(5);
+  });
+
+  it('refuses a flat algo: a planned stop cannot ride its children', () => {
+    expect(() =>
+      gateCliAlgoStart(exchangeWith(), {
+        symbol: MARKET.symbol,
+        side: OrderSide.Buy,
+        nativeSize: 0.01,
+        reduceOnly: false,
+        kind: 'chase',
+      }),
+    ).toThrow(EnforcedRiskRefusalError);
+  });
+});
