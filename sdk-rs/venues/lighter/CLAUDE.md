@@ -12,3 +12,9 @@ scheme back with `cx.can_sign`. ECDSA signs the EIP-191 digest of the same
 Poseidon2 tx hash (or of the raw auth message) and sends 64-byte `r || s`;
 remote signers and hosted wallets stay Schnorr-only. Vectors:
 `tests/ecdsa_signing.rs` against lighter-go (TEAL-515).
+
+**Protective-edit MARK (F7M).** Freshness comes only from a native MARK receipt
+(`protection.marks`). A frame or shared quote that later moves the stored mark
+does not make that receipt stale. The trigger must be safe against both prices.
+Every stats row records the last, mark and index it carries as observed, even when
+a value is unchanged.

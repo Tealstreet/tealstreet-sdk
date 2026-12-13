@@ -389,19 +389,23 @@ impl Lighter {
         if !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             return Ok(());
         }
-        let (mark, at) = self
+        let (mark, _) = self
             .protection
             .marks
             .get(&order.symbol)
             .copied()
             .filter(|(_, at)| now.is_finite() && now >= *at && now - at <= 5000.0)
             .ok_or_else(|| not_sent("Lighter stop not changed: reference stale"))?;
-        let _ = at;
-        if store.ticker(&order.symbol).is_none_or(|t| t.mark != mark) {
+        let Some(ticker) = store.ticker(&order.symbol) else {
             return Err(not_sent("Lighter stop not changed: reference stale"));
-        }
+        };
+        // A frame or shared quote may move the stored mark past the native receipt (F7M):
+        // freshness comes only from the receipt, and the trigger must be safe against both.
         let below = (order.kind == OrderType::StopLoss) == (order.side == OrderSide::Sell);
-        if (below && order.price >= mark) || (!below && order.price <= mark) {
+        let stored = Some(ticker.mark).filter(|m| m.is_finite() && *m > 0.0);
+        if [Some(mark), stored].into_iter().flatten().any(|reference| {
+            (below && order.price >= reference) || (!below && order.price <= reference)
+        }) {
             return Err(not_sent("Lighter stop not changed: trigger crossed"));
         }
         Ok(())

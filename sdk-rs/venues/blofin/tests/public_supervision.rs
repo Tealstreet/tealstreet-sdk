@@ -255,3 +255,28 @@ fn suppressed_public_feed_is_not_supervised() {
     assert!(h.closed.is_empty(), "no public closes: {:?}", h.closed);
     assert_eq!(h.fired, 0, "no supervision timers fire");
 }
+
+#[test]
+fn an_unchanged_ticker_last_keeps_its_references_fresh() {
+    // `last` is also mark and index: a flat price must not age into a stale-reference refusal.
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+    let mut h = Harness::new();
+    let socket = h.socket();
+    h.event(Event::WsOpened { socket });
+    h.now = 1_000.0;
+    h.event(Event::WsMessage {
+        socket,
+        text: TICKER,
+    });
+    h.now = 7_000.0;
+    h.event(Event::WsMessage {
+        socket,
+        text: TICKER,
+    });
+    for reference in [LastPrice, MarkPrice, IndexPrice] {
+        assert_eq!(
+            h.engine.store().reference_seen_at("BTCUSDT", reference),
+            Some(7_000.0)
+        );
+    }
+}

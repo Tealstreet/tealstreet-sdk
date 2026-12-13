@@ -788,3 +788,54 @@ fn address_receiver_foreign_frame_after_handoff_retains_the_accepted_write_fact(
         "{out:?}"
     );
 }
+
+fn frame_mark(e: &mut Engine<Lighter>, now: f64, mark: f64) {
+    let mut source = safe_cex_engine::Store::default();
+    let mut ticker = e.store().ticker("ETH").unwrap().clone();
+    ticker.mark = mark;
+    source.set_tickers(vec![ticker]);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), now);
+    source.write(&pending, &mut writer);
+    e.apply_frame(now, &writer.finish(), false).unwrap();
+}
+
+#[test]
+fn a_safe_mark_tick_after_the_native_proof_still_sends_the_edit() {
+    // TEALSTREET-NEXT-F7M: a frame or shared quote moving the mark to a value the new
+    // trigger is still safe against must not read as a stale reference.
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 100.5);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 1., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.5);
+}
+
+#[test]
+fn a_crossed_mark_tick_after_the_native_proof_still_refuses_before_any_write() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 85.);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+        if error.outcome == Some(Outcome::NotSent) && error.message.contains("trigger crossed"))
+        ),
+        "{out:?}"
+    );
+}

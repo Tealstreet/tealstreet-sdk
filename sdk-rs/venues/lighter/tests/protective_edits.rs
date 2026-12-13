@@ -1281,3 +1281,18 @@ fn a_replacement_refused_after_its_ack_puts_back_the_original() {
         "{out:?}"
     );
 }
+
+#[test]
+fn an_unchanged_stats_row_keeps_its_references_fresh() {
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+    let (mut e, feeds, _) = boot();
+    let row = json!({"mark_price":"100","index_price":"99","last_trade_price":"99.5"});
+    mark(&mut e, &feeds, NOW + 1.0, row.clone());
+    mark(&mut e, &feeds, NOW + 6_000.0, row);
+    for reference in [LastPrice, MarkPrice, IndexPrice] {
+        assert_eq!(
+            e.store().reference_seen_at("ETH", reference),
+            Some(NOW + 6_000.0)
+        );
+    }
+}
