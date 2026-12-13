@@ -555,6 +555,34 @@ describe('R1 and R5: over-risked', () => {
       if (snapped.kind === 'snap') expect(wholeAt(snapped.price, 'refuse')).toEqual({ kind: 'allow' });
       expect(wholeAt(at(58_000), 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
     });
+
+    // Accepted over-refusal (round 2 of #4293, review B): the strict walk never applies e1's own stop before the trade
+    // first goes flat, so a larger but still sized stop reads the trade unbounded, though every world is bounded within
+    // the max loss (long 94.58 with e1 cancelled, 147.92 kept). It refuses; the same edit to a whole stop passes.
+    it(`${side}: a larger, still sized stop the strict count reads unbounded refuses; made whole it passes (TEAL-496)`, () => {
+      const at = (price: number) => (side === LONG ? price : 120_000 - price);
+      const book = enforcedRiskBook({
+        maxLoss: { kind: 'percentOfAdjustedBalance', value: 2 },
+        positions: [openPosition(side, 0.057, 60_000)],
+        orders: [
+          stopOrder(side, at(59_000), 0.021, { id: 's0' }),
+          limitEntry(side, at(58_607.5), 0.024, { id: 'e1', stopLoss: at(57_827.75) }),
+        ],
+      });
+      expect(readEnforcedRiskVenueFloor(book, side)).toBe(Infinity);
+      const edit = (toNativeSize: number | 'whole') => ({
+        orderId: 's0',
+        fromPrice: at(59_000),
+        toPrice: at(58_399),
+        fromNativeSize: 0.021,
+        toNativeSize,
+        reduceOnly: true,
+      });
+      for (const mode of ['refuse', 'snap'] as const) {
+        expect(decideStopEdit(book, side, edit(0.071), mode)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+        expect(decideStopEdit(book, side, edit('whole'), mode)).toMatchObject({ kind: 'allow' });
+      }
+    });
   }
 
   it('a stop being cancelled no longer protects the trade', () => {

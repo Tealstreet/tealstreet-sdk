@@ -314,9 +314,17 @@ before editing:
   trade already risks more than the max loss, so the max loss is no headroom;
   long 0.2 @ 60,000 stopped for 0.1 at 59,500, 59,500 → 59,200 is refused
   `overRisked` in either mode, never snapped to the stopped part's max-loss
-  price, though that part alone fits). A farther edit that makes the stop
-  whole bounds the trade, so it keeps the max-loss rule and its snap, which
-  only lands where the trade is bounded (reviews A and B of #4293). One read unbounded
+  price, though that part alone fits). The cap applies only where the strict
+  count after the edit is unbounded: an edit that bounds it (a stop made whole)
+  is held to `max(maxLoss, bound before)` as before, and a snap lands only
+  where the strict count is bounded (reviews A and B of #4293). Accepted
+  over-refusal (round 2 of #4293, review B): the strict count can read a
+  larger, still-sized stop's trade unbounded where every world is bounded
+  within the max loss (it never applies an entry's own stop before the trade
+  first goes flat), about 23 in 4,750 sampled books past the TEAL-491
+  listing. Those refuse; the same edit to a whole stop passes. Keying on the
+  venue floor after would clear them, but the floor is a lower bound, so a
+  finite floor proves nothing bounded and would reopen TEAL-496. One read unbounded
   through tied prices the walk does not price (below) bounds nothing, before
   or after, for farther and smaller edits too (review B B2, round 4: past six
   tied stop and buy pairs a closer edit passed as Infinity ≤ Infinity).

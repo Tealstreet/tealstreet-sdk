@@ -4929,11 +4929,10 @@ const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'ex
  * decides it. A stop moved to the far side of the market (at its size or larger) fires at once and closes the trade, as
  * a close path does, so it passes (R3, `closeByStop`), naming any entry left resting (TEAL-495). Any other edit beside
  * a stop past the market, or moving one back, is modelled with that stop firing at once. Larger and farther is priced
- * like farther. Farther must also leave every entry covered, and passes while committed loss stays within `max(maxLoss, boundBefore)` (a trade left partly unstopped
- * passes only where the venue is surely unbounded before, its stopped part losing no more than before: TEAL-496); one
- * that bounds the trade keeps the max-loss rule; past
- * that, UI edits snap to the max-loss price (where it
- * covers every entry and keeps the trade stopped) and programmatic amends refuse.
+ * like farther. Farther must also leave every entry covered, and passes while committed loss stays within
+ * `max(maxLoss, boundBefore)`. A trade the strict count leaves unbounded passes only where the venue is surely unbounded
+ * before, its stopped part losing no more than before (TEAL-496). Past that bound, UI edits snap to the max-loss price
+ * (where it covers every entry and the strict count is bounded) and programmatic amends refuse.
  * A smaller stop can leave part of the position unstopped, so the whole committed loss decides it against the same
  * bound; past it, UI edits snap to the smallest size within it at the new price (rounded up to the lot) and
  * programmatic amends refuse. Over-risked, a farther or smaller edit is refused. While the trade cannot be modelled
