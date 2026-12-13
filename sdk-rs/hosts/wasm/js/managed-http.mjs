@@ -336,8 +336,10 @@ export class ManagedHttp {
     const { host } = this;
     try {
       const value = await response;
+      if (!this.live(token, resource)) return;
+      // Only a response handed to the engine is evidence that it answered (TEALSTREET-NEXT-F87).
       try { host.noteResponse(resource.owner); } catch { /* Evidence cannot change a response. */ }
-      if (this.live(token, resource)) await host.receive(request, value, () => {
+      await host.receive(request, value, () => {
         this.assertCurrent(resource);
         return this.live(token, resource);
       });

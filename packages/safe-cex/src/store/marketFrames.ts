@@ -41,6 +41,7 @@ export function readMarketFrame(frame: Frame, markets = frame.markets()): Market
       isExpiring: flag(MARKET_FLAG.EXPIRING),
       isReadOnly: flag(MARKET_FLAG.READ_ONLY),
       isolatedOnly: flag(MARKET_FLAG.ISOLATED_ONLY),
+      reduceOnlyMarket: (flags & MARKET_FLAG.REDUCE_ONLY_MARKET) !== 0,
       takerFee: readOptionalNumber(markets.takerFee[i]),
       makerFee: readOptionalNumber(markets.makerFee[i]),
     });

@@ -820,6 +820,7 @@ impl Venue for Backpack {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             ..safe_cex_engine::Capabilities::BASE
@@ -987,6 +988,7 @@ impl Venue for Backpack {
                         is_perpetual: Some(true),
                         is_read_only: None,
                         isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     };

@@ -19,6 +19,7 @@ import type { CommandContext } from '../Command';
 import type { CLIPlatformAdapter } from '../../types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

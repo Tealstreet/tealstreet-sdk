@@ -34,6 +34,11 @@ pub struct Market {
     /// The venue refuses cross margin on this market; only isolated is offered.
     pub isolated_only: Option<bool>,
 
+    /// Whether this market accepts a reduce-only MARKET order. Unknown is false.
+    /// Optional in TypeScript so callers' older Market literals stay valid.
+    #[ts(type = "boolean", optional)]
+    pub reduce_only_market: bool,
+
     #[ts(type = "any", optional)]
     pub info: Option<crate::retained_json::RetainedJsonInput>,
 

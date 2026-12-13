@@ -277,6 +277,7 @@ export class HyperliquidSpotExchange extends BaseExchange {
       // }
 
       markets.push({
+        reduceOnlyMarket: false,
         id,
         symbol,
         //base: token.name === 'NOCEX' ? 'HYPE' : token.name,
