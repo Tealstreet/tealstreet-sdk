@@ -9391,6 +9391,7 @@ describe("Luke's review (TEAL-485)", () => {
           kind: 'refuse',
           reason: 'exceedsMaxLoss',
           maxLossPrice: at(97.49),
+          unknownBracketEntries: [{ side: entrySide, price: at(76.5), nativeSize: 1 }],
         });
       });
 

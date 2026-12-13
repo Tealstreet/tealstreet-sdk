@@ -4191,15 +4191,21 @@ const decideLoweringStopEdit = (
     // unbounded after, only a trade that stays partly stopped passes, and only while its stopped part keeps the bound: an
     // unbounded reading from tied prices or from entries beyond the last stop never does (review B B2, round 4), nor one
     // the venue may close before (round 5: an entry's bracket may close the rest, and the edit may raise that)
-    const withinLoss = Number.isFinite(rest.committedLoss)
-      ? rest.committedLoss <= Math.max(rest.maxLoss, boundBefore(restWas, Infinity)) + LOSS_EPSILON
-      : rest.stopState === 'partially' &&
-        restWas.stopState === 'partially' &&
-        restWas.venueFloor === Infinity &&
-        coversEveryEntry(rest) &&
-        Number.isFinite(stoppedLoss(rest)) &&
-        Number.isFinite(stoppedLoss(restWas)) &&
-        stoppedLoss(rest) <= Math.max(rest.maxLoss, stoppedLoss(restWas)) + LOSS_EPSILON;
+    const lossKept = (now: TradeModel, was: TradeModel) =>
+      Number.isFinite(now.committedLoss)
+        ? now.committedLoss <= Math.max(now.maxLoss, boundBefore(was, Infinity)) + LOSS_EPSILON
+        : now.stopState === 'partially' &&
+          was.stopState === 'partially' &&
+          was.venueFloor === Infinity &&
+          coversEveryEntry(now) &&
+          Number.isFinite(stoppedLoss(now)) &&
+          Number.isFinite(stoppedLoss(was)) &&
+          stoppedLoss(now) <= Math.max(now.maxLoss, stoppedLoss(was)) + LOSS_EPSILON;
+    // the world where an unread bracket is absent holds too: carrying it never loosens the check (TEAL-494)
+    const withinLoss =
+      lossKept(rest, restWas) &&
+      (unread.size === 0 ||
+        lossKept(walkAt(price, new Set([...setAside, ...unread])), walkFrom(new Set([...setAside, ...unread]))));
     // with those set aside, the old stop left every entry covered and the new one does not, naming none
     const unnamed = coversEveryEntry(restWas) && !coversEveryEntry(rest);
     const refused = { rest, fresh: [], strands: true, fits: false };
