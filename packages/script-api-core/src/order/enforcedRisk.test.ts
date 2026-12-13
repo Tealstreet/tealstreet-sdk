@@ -10278,6 +10278,28 @@ describe("Luke's review (TEAL-485)", () => {
           expect(decideStopEdit(bookOf(book), side, edit, 'refuse')).toEqual({ kind: 'allow' });
         });
 
+        it(`${side}: an entry's stop moved farther is refused as over only where the budget reads the book before over`, () => {
+          // PR #4291 review A, round 2: the TEAL-491 book above with its stop at 58,542 reads 98.98 (short 99.22) of 100,
+          // but moving the buy's stop from 58,931.75 to 58,900 was refused as already over the max loss
+          const base: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.06,
+            stops: [['stop', 58_542, 0]],
+            entries: [['e1', 59_190.5, 0.023, 58_931.75]],
+            record: 58_931.75,
+          };
+          const at = mirror(60_000);
+          const before = bookOf(base);
+          expect(readEnforcedRiskBudget(before, side)?.committedLoss).toBeLessThanOrEqual(100);
+          const after = bookOf({ ...base, entries: [['e1', 59_190.5, 0.023, 58_900]] });
+          const amend = { orderId: 'e1', fromStop: at(58_931.75), toStop: at(58_900) };
+          expect(decideEntryStopAmend(before, after, side, amend)).toMatchObject({
+            kind: 'refuse',
+            reason: 'exceedsMaxLoss',
+          });
+        });
+
         it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {
           // PR #4291 review A: long 0.03 @ 60,000, a stop at 59,000 limited at 58,990, a whole stop at 57,000 and a buy for
           // 0.01 at 59,500.5 stopped at 58,000.75, max loss 100; moving the stop to 58,900 named a tick short of the limit
@@ -12836,7 +12858,7 @@ describe("Luke's review (TEAL-485)", () => {
         // TEAL-525: and the budget read right after it agrees, within the max loss
         if (readAsked > MAX + tolerance) {
           if (kind !== 'closer') throw fail(`${JSON.stringify(edit)} admitted, then read at ${readAsked}`);
-          // a closer stop crossing no entry passes whatever the walk reads, and the listing may not reach the book
+          // a closer stop crossing no entry passes whatever the walk reads; counted, and none is seen (asserted below)
           stats.admittedReadOver++;
         }
         continue;
@@ -13831,6 +13853,7 @@ describe("Luke's review (TEAL-485)", () => {
       overRefused491: 0,
       overCapped: 0,
       admittedReadOver: 0,
+      admittedReadOverUnlisted: 0,
       admittedReadUnbounded: 0,
       readBelowVenue: 0,
     };
@@ -14146,8 +14169,12 @@ describe("Luke's review (TEAL-485)", () => {
         ],
       };
       const read = readEnforcedRiskBudget(next, side)?.committedLoss ?? Infinity;
+      // outside the listing's scope (reservations at older terms, unread brackets) the reading is the strict walk's
+      const listable = reserved.length === 0 && !entries.some((entry) => entry.bracket === 'unread');
       if (read === Infinity) stats.admittedReadUnbounded++;
-      else if (read > MAX + 1e-6 * (1 + entries.length)) stats.admittedReadOver++;
+      else if (read > MAX + 1e-6 * (1 + entries.length)) {
+        stats[listable ? 'admittedReadOver' : 'admittedReadOverUnlisted']++;
+      }
       if (read < truth - 1e-5 * (1 + entries.length)) stats.readBelowVenue++;
     }
     console.log({ seed: SEED, runs: RUNS, ...stats });
@@ -14180,8 +14207,10 @@ describe("Luke's review (TEAL-485)", () => {
     // TEAL-525: on master, 29 of 1,000 runs (seed 4,850,001) read the trade over the max loss right after admitting it
     expect(stats.admittedReadOver).toBe(0);
     expect(stats.readBelowVenue).toBe(0);
-    // Outside the listing's scope the reading is the strict walk's, which can read the next book unbounded where it
-    // fitted the candidate (seed 21,000,001 run 2,304: a stop-limit limited on the wrong side, master alike)
+    // Outside the listing's scope the reading is the strict walk's, which can read the next book over the max loss or
+    // unbounded where it fitted the candidate, master alike (seed 21,000,001 run 2,304: a stop-limit limited on the wrong
+    // side, unbounded; seed 33,000,001 run 2,749: a reservation at older terms, 73.43 past 50)
+    expect(stats.admittedReadOverUnlisted).toBeLessThanOrEqual(RUNS / 500);
     expect(stats.admittedReadUnbounded).toBeLessThanOrEqual(RUNS / 500);
   });
 

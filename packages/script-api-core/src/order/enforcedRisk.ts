@@ -5610,7 +5610,13 @@ const decideEntryStopAmendStrict = (
   }
   // the book may count more than the venue holds (an unknown bracket at the record): only the max loss bounds it
   if (now.committedLoss <= now.maxLoss + LOSS_EPSILON) return { kind: 'allow' };
-  if (!(was.committedLoss <= was.maxLoss + LOSS_EPSILON))
+  // over only where the budget reads the book before over too (TEAL-525); the book after carries the amend, which the
+  // listing excludes, so it stays strict
+  if (
+    !(was.committedLoss <= was.maxLoss + LOSS_EPSILON) &&
+    listedCommittedLoss(before, side, policy, sidePosition(before, side) as SidePosition, was) >
+      was.maxLoss + LOSS_EPSILON
+  )
     return refuseEntryStop('overRisked', refusalMessage('overRisked'));
   return refuseEntryStop(
     'exceedsMaxLoss',

@@ -701,9 +701,10 @@ entries } }` names every entry the trader can cancel (working rows and
   beside entries the strict walk strands, where every listed world is bounded,
   is judged by its own walk, and neither it nor a stop edit warns the trade is
   unbounded then. A stop edit whose book before cannot be listed passes where
-  every listed world after is within the max loss (`exactlyAdmits`). The
-  entry-stop amend's `overRisked` stays strict: its books carry amends the
-  listing excludes. A stop edit the strict walk refuses (`beyondLastStop`,
+  every listed world after is within the max loss (`exactlyAdmits`). An
+  entry-stop amend refuses as already over only where the budget reads the book
+  before it over too; the book after carries the amend, which the listing
+  excludes, so the amend itself is judged by the strict walk. A stop edit the strict walk refuses (`beyondLastStop`,
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
   world (the same entries kept, order of fills at once, scope and drop), the
   trade after it is bounded and, at every fill size, loses no more than the
@@ -745,7 +746,10 @@ entries } }` names every entry the trader can cancel (working rows and
   never, or later at its price), and the opening property walks the opening
   and the send in flight wholly or in part, its brackets in every order. Both
   properties also read the budget (TEAL-525): never below the venue's worst
-  case, and within the max loss right after an admission. A farther edit the
+  case, and within the max loss right after an admission where the book can be
+  listed. The opening property's books with reservations at older terms or
+  unread brackets read strict, and may read over or unbounded right after an
+  admission, as on master (at most 1 in 500 runs each). A farther edit the
   venue would hold is refused only where the reading of the asked book is over
   too: the listing cannot reach it (seed 5,100,001: 1 in 10,000 runs).
 - **Open, an entry whose stop is unknown prices at the record too** (round
