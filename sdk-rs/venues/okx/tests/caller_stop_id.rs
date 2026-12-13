@@ -47,7 +47,7 @@ fn refusal(out: &[Action]) -> &safe_cex_engine::VenueError {
         .unwrap_or_else(|| panic!("refusal reaches the caller: {out:?}"))
 }
 
-fn held_full_stop() -> Order {
+fn held_full_stop(client_order_id: Option<&str>) -> Order {
     Order {
         id: "77_sl".into(),
         parent_id: None,
@@ -61,7 +61,7 @@ fn held_full_stop() -> Order {
         remaining: 0.,
         reduce_only: true,
         close: None,
-        client_order_id: None,
+        client_order_id: client_order_id.map(Into::into),
         time_in_force: Some(TimeInForce::GoodTillCancel),
         last_update: 4.,
         trigger_type: Some(StopTriggerType::MarkPrice),
@@ -142,7 +142,7 @@ fn a_caller_id_is_refused_where_its_full_leg_would_merge_into_one_algo() {
     for (held, orders) in cases {
         let mut e = trading_engine();
         if held {
-            e.store_mut().upsert_order(held_full_stop());
+            e.store_mut().upsert_order(held_full_stop(None));
         }
         let out = place(&mut e, &orders);
         assert!(writes(&out).is_empty(), "{orders:?}: {out:?}");
@@ -151,7 +151,7 @@ fn a_caller_id_is_refused_where_its_full_leg_would_merge_into_one_algo() {
         assert!(
             error
                 .message
-                .contains("cannot carry its caller client order ID"),
+                .contains("keeps only one caller client order ID"),
             "{error:?}"
         );
     }
@@ -189,4 +189,32 @@ fn a_stop_without_a_caller_id_keeps_its_generated_broker_id() {
     let id = body(sent[0])["algoClOrdId"].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 32, "{id}");
     assert_ne!(id, CALLER);
+}
+
+/// The reverse join: a plain full leg would land under the held stop's caller ID, so
+/// it would read as the caller's own. An SDK-generated (broker-prefixed) ID still joins.
+#[test]
+fn a_plain_full_leg_never_joins_an_algo_holding_a_caller_id() {
+    let tp = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":42000}"#;
+    let mut e = trading_engine();
+    e.store_mut().upsert_order(held_full_stop(Some(CALLER)));
+    let out = place(&mut e, &[tp]);
+    assert!(writes(&out).is_empty(), "{out:?}");
+    let error = refusal(&out);
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("keeps only one caller client order ID"),
+        "{error:?}"
+    );
+
+    let mut e = trading_engine();
+    e.store_mut()
+        .upsert_order(held_full_stop(Some("4415b2ef965e42BCabcdefabcdefabcd")));
+    let out = place(&mut e, &[tp]);
+    let sent = writes(&out);
+    assert_eq!(sent.len(), 1, "{out:?}");
+    let Action::Http(r) = sent[0] else { panic!() };
+    assert!(r.url.ends_with("/api/v5/trade/amend-algos"), "{}", r.url);
 }

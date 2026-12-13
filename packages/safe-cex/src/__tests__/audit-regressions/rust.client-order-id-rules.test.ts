@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { isRustVenue, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderType } from '../../types';
+import { OrderSide, OrderStatus, OrderType } from '../../types';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 
@@ -228,4 +228,36 @@ it('mints a fixed-length Bitget ID that Auto SL can retag in place', () => {
     ).toMatch(/^ts[A-Za-z0-9]{30}$/);
     expect(exchange.mintClientOrderId(order())).toMatch(/^ts[A-Za-z0-9]{30}$/);
   }
+});
+
+// The engine refuses a caller ID where OKX or BloFin would merge two whole-position legs
+// into one order, so `mintClientOrderId` must not offer one there.
+it.each(['okx', 'blofin'] as const)('%s mints nothing for a full leg that would merge with a held one', (name) => {
+  const { exchange, command } = setup(name, { passphrase: 'fixture' });
+  const fullStop = order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000, amount: 0 });
+  expect(exchange.mintClientOrderId(fullStop)).toBeDefined();
+  exchange.store.apply(
+    nativeFixture({
+      markets: [MARKET],
+      orders: [
+        {
+          id: 'held_tp',
+          symbol: MARKET.symbol,
+          type: OrderType.TakeProfit,
+          side: OrderSide.Sell,
+          price: 80_000,
+          amount: 0,
+          filled: 0,
+          remaining: 0,
+          reduceOnly: true,
+          status: OrderStatus.Open,
+        } as never,
+      ],
+    }),
+  );
+  expect(exchange.store.orders).toHaveLength(1);
+  expect(exchange.mintClientOrderId(fullStop)).toBeUndefined();
+  expect(exchange.mintClientOrderId({ ...fullStop, amount: 1 })).toBeDefined();
+  expect(exchange.mintClientOrderId({ ...fullStop, side: OrderSide.Buy })).toBeDefined();
+  expect(command).not.toHaveBeenCalled();
 });

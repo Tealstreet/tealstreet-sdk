@@ -96,7 +96,7 @@ fn a_caller_id_is_refused_where_its_full_leg_would_merge_with_the_held_one() {
     assert!(
         error
             .message
-            .contains("cannot carry its caller client order ID"),
+            .contains("keeps only one caller client order ID"),
         "{error:?}"
     );
     assert!(h.e.store().order("91__take_profit").is_some());
@@ -162,4 +162,39 @@ fn a_stop_row_carries_its_client_order_id_from_rest_and_ws() {
         take_profit.client_order_id.as_deref(),
         Some("tsaslr1xl8itMzUirLKQ1scpGKhJLyJs")
     );
+}
+
+/// The reverse merge: a plain full leg would cancel the caller's stop and re-place its
+/// leg under a minted ID, so the caller's ID would vanish. A broker-prefixed ID still merges.
+#[test]
+fn a_plain_full_leg_never_merges_away_a_held_caller_id() {
+    for (held_id, refused_expected) in [(CALLER, true), ("b3cdedc0a20880baabcdefabcdefabcd", false)]
+    {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","clientOrderId":"{held_id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","state":"live"}}]}}"#));
+        h.requests.clear();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+        );
+        if refused_expected {
+            assert_eq!(writes(&h), 0, "{:?}", h.requests);
+            let error = refused(&h);
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains("keeps only one caller client order ID"),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                h.pending.iter().any(|r| r.url.contains("cancel-tpsl")),
+                "{:?}",
+                h.requests
+            );
+        }
+    }
 }

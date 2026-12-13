@@ -19,7 +19,7 @@ use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 const BROKER: &str = "b3cdedc0a20880ba";
-const CALLER_ID_MERGED: &str = "BloFin would merge this full-position stop with the other full-position leg into one TP/SL order, which cannot carry its caller client order ID. Nothing was placed.";
+const CALLER_ID_MERGED: &str = "BloFin would merge this full-position leg and the other one into one TP/SL order, which keeps only one caller client order ID. Nothing was placed.";
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
 
@@ -2394,8 +2394,14 @@ impl Blofin {
                                 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                                 && o.kind != order.kind
                         }) {
-                            // TEAL-550: the merged row would carry the caller's ID on the other leg too.
-                            if caller {
+                            // TEAL-550: the merged row has one ID, so a caller's ID would either tag the
+                            // other leg or vanish with the cancelled row. Ours are broker-prefixed mints.
+                            if caller
+                                || opposite
+                                    .client_order_id
+                                    .as_deref()
+                                    .is_some_and(|id| !id.starts_with(BROKER))
+                            {
                                 return Err(CALLER_ID_MERGED.into());
                             }
                             p.protection

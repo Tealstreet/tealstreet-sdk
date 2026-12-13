@@ -850,7 +850,7 @@ struct OrderPayload {
 const FULL_POSITION_HELD: &str =
     "OKX allows one full-position TP/SL. Edit the existing order or remove it first.";
 /// OKX keeps one full-position TP/SL algo, so a full leg joins its partner and only one ID survives.
-const CALLER_ID_MERGED: &str = "OKX would merge this full-position stop into one TP/SL algo with the other leg, which cannot carry its caller client order ID. Nothing was placed.";
+const CALLER_ID_MERGED: &str = "OKX would merge this full-position leg and the other one into one TP/SL algo, which keeps only one caller client order ID. Nothing was placed.";
 
 enum AlgoWrite {
     Place(Box<OrderPayload>),
@@ -1497,7 +1497,9 @@ impl Okx {
                 continue;
             }
             match self.joinable_full_algo(cx, &payload) {
-                Some(_) if payload.caller_algo_id => return Err(CALLER_ID_MERGED.into()),
+                Some(_) if payload.caller_algo_id || self.holds_caller_full_leg(cx, &payload) => {
+                    return Err(CALLER_ID_MERGED.into());
+                }
                 Some(algo_id) if joined.insert(algo_id.clone()) => writes.push(AlgoWrite::Join(
                     LegAmend::add(&payload.inst_id, &algo_id, &payload),
                 )),
@@ -1514,6 +1516,17 @@ impl Okx {
             .orders()
             .iter()
             .any(|o| self.is_full_position_leg(o, payload))
+    }
+
+    /// A held full leg whose `algoClOrdId` is not one this SDK generates names a caller:
+    /// joining would put the new leg under that caller's ID (TEAL-550).
+    fn holds_caller_full_leg(&self, cx: &Cx<'_, Pending>, payload: &OrderPayload) -> bool {
+        cx.store.orders().iter().any(|o| {
+            self.is_full_position_leg(o, payload)
+                && o.client_order_id
+                    .as_deref()
+                    .is_some_and(|id| !id.starts_with(self.broker_tag()))
+        })
     }
 
     fn is_full_position_leg(&self, o: &Order, payload: &OrderPayload) -> bool {

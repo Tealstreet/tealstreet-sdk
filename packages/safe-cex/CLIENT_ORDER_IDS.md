@@ -123,8 +123,10 @@ mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the
 Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
 mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place. OKX and
 BloFin keep their broker-prefixed mints; their `tag` / `brokerId` body field still carries
-attribution on a caller ID. A full-position leg that the venue would merge with the opposite
-full leg into one order refuses a caller ID `NotSent` on OKX and BloFin.
+attribution on a caller ID. OKX and BloFin merge a full-position leg with the opposite full leg
+into one order, which keeps one ID, so that merge is refused `NotSent` when either leg carries a
+caller ID (one that is not the SDK's own broker-prefixed mint), and `mintClientOrderId` offers no
+ID for a full leg the store says would merge.
 
 ## Protective orders and child namespace continuity
 

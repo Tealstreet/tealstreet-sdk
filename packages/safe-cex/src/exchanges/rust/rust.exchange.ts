@@ -190,6 +190,29 @@ const okxClientOrderIdRuleFor = (brokerCode: string) =>
     isHonorableShape: isStandaloneStopClientOrderShape,
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
+/** OKX and BloFin put a whole-position SL and TP on one native order, which keeps only one ID. */
+const MERGES_FULL_POSITION_LEGS: ReadonlySet<ExchangeName> = new Set([
+  'okx',
+  'okxeu',
+  'okxdemo',
+  'okxeudemo',
+  'blofin',
+]);
+const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
+/** The engine refuses a caller ID there (TEAL-550), so `mintClientOrderId` offers none. */
+const mergesWithHeldFullLeg = (opts: PlaceOrderOpts, orders: readonly Order[]) =>
+  isStopOrTakeProfit(opts.type) &&
+  opts.amount === 0 &&
+  orders.some(
+    (o) =>
+      o.symbol === opts.symbol &&
+      o.side === opts.side &&
+      isStopOrTakeProfit(o.type) &&
+      o.type !== opts.type &&
+      o.amount <= 0 &&
+      o.status !== OrderStatus.Closed &&
+      o.status !== OrderStatus.Canceled,
+  );
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -665,10 +688,19 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
-  protected readonly clientOrderIdRule =
+  protected readonly clientOrderIdRule = ((rule) =>
+    rule && MERGES_FULL_POSITION_LEGS.has(this.name)
+      ? {
+          ...rule,
+          isHonorableShape: (opts: PlaceOrderOpts) =>
+            (rule.isHonorableShape ?? isRegularClientOrderShape)(opts) &&
+            !mergesWithHeldFullLeg(opts, this.store.orders),
+        }
+      : rule)(
     clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
       ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
-      : clientOrderIdRules[this.name];
+      : clientOrderIdRules[this.name],
+  );
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];
