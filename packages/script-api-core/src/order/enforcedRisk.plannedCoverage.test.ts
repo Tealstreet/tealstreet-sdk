@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskBook, EnforcedRiskCandidate } from './enforcedRisk';
-import { decideEnforcedRisk, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, decideEntryStopAmend, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   LINEAR_BTCUSDT,
@@ -421,6 +421,64 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       expect(strict.decision).not.toHaveProperty('unknownBracketEntries');
       expect(strict.send ? '' : strict.message).not.toMatch(/Cancel/);
       expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
+    });
+
+    it('keeps the heard-fill wait on a closer entry-stop amend beside unread entries (PR #4245 review I)', () => {
+      const rows = [
+        limitEntry(side, at(87), 1, { id: 'r0' }),
+        limitEntry(side, at(99), 1, { id: 'r1' }),
+        limitEntry(side, at(93), 0.5, { id: 'r2' }),
+      ];
+      const heard = {
+        id: 'x0',
+        side: candidate.side,
+        price: 100,
+        nativeSize: 1,
+        marketFilled: true,
+        filled: true as const,
+      };
+      const held = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, takerFee: 0 },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 100 },
+          farthestBrackets: { [key]: at(73) },
+          orders: rows,
+          extraEntries: [heard],
+        }),
+        bracketUnreadOf: (order: { id: string }) => order.id === 'r0',
+      };
+      const amend = (book: EnforcedRiskBook, orderId: string, toStop: number) =>
+        decideEntryStopAmend(
+          book,
+          {
+            ...book,
+            orders: book.orders.map((order) => (order.id === orderId ? { ...order, stopLoss: toStop } : order)),
+          },
+          side,
+          { orderId, fromStop: at(73), toStop },
+        );
+      const moves = [
+        ['r1', at(98)],
+        ['r2', at(92)],
+        ['r0', at(80)],
+      ] as const;
+      for (const [orderId, toStop] of moves) {
+        expect(amend(held, orderId, toStop)).toMatchObject({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          message: expect.stringContaining('not in the position yet'),
+        });
+        // Controls, as on master: no heard fill, or the fill already held, allows the closer move.
+        expect(amend({ ...held, extraEntries: [] }, orderId, toStop)).toEqual({ kind: 'allow' });
+        const absorbed = {
+          ...held,
+          extraEntries: [],
+          positions: [openPosition(side, 1, 100, { ...LINEAR_BTCUSDT, takerFee: 0 })],
+        };
+        expect(amend(absorbed, orderId, toStop)).toEqual({ kind: 'allow' });
+      }
     });
 
     it('keeps flat-book metadata to the cancellation its message offers (PR #4245 reviews C and D)', () => {

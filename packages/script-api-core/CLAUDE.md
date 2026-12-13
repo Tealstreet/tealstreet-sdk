@@ -464,7 +464,9 @@ entries } }` names every entry the trader can cancel (working rows and
   row or reservation brackets and surviving venue-stop coverage still count.
   Known amend alternatives alone do not prove attachment. Open question for the lead (review F
   of #4245): that strand also refuses, fail-closed, a closer `decideEntryStopAmend` of another
-  entry's stop on such a book, where master allowed it. Heard fills retain
+  entry's stop on such a book, where master allowed it. Beside such an entry, a heard fill the
+  position does not hold yet also refuses that amend with master's wait advice (review I): the
+  unbounded walk no longer finds the fill where master did. Heard fills retain
   the explicit Clear override described below; they are not future resting fills.
   Moving the planned stop moves no bracket: tightening frees nothing an
   entry's bracket still uses, and loosening counts at once (over-risked, never

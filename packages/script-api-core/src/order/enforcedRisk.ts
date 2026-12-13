@@ -5484,8 +5484,15 @@ const decideEntryStopAmendStrict = (
     const position = sidePosition(afterFolded, side) as SidePosition;
     const walkNow = (excluded: ReadonlySet<EntrySource>) =>
       modelTrade(afterFolded, side, policy, position, { excludeEntries: excluded });
-    const fresh = newlyBeyond(was, now, already, same, { was: aloneWas, now: walkAlone(now, walkNow) });
     const rest = walkNow(stranded);
+    // Flat, TEAL-540 may strand unread entries and leave the walk unbounded, hiding the heard fills master reads as
+    // beyond there (review I of #4245): a heard fill beside set-aside entries waits for the position, as on master.
+    const unproven = already.some((cause) => cause.stop === undefined && !cause.filled);
+    const waiting = positionWas.nativeSize <= 0 && unproven ? (now.resting ?? []).filter((cause) => cause.filled) : [];
+    const fresh = [
+      ...newlyBeyond(was, now, already, same, { was: aloneWas, now: walkAlone(now, walkNow) }),
+      ...waiting,
+    ].filter((cause, i, all) => all.findIndex((other) => other.source === cause.source) === i);
     if (fresh.length === 0 && !rest.unknown && coversEveryEntry(rest)) return { kind: 'allow' };
     const entries = [
       ...fresh,
