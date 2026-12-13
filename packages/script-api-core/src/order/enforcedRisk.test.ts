@@ -9496,39 +9496,40 @@ describe("Luke's review (TEAL-485)", () => {
       });
 
       it(`${side}: TEAL-493: moved closer across its limit, it is judged against the trade's loss without it`, () => {
-        // long 1 @ 100, max loss 20: the stop-limit at 92 limited at 93 protects nothing, a whole stop at 80 and a buy
-        // for 1 at 95 stopped at 90. Both lots exit at 80 before (35.21) and in the walk's worst reading after; moved to
-        // 97 it exits at 93. The edit only adds a stop: judged against the max loss alone, it was refused
+        // long 0.049 @ 60,000, max loss 50: a stop-limit for 0.058 at 58,206 limited at 58,211 protects nothing, a whole
+        // stop at 57,194 and a stopless buy for 0.03 at 59,276.5. Moved to 58,574 it exits at 58,211 and the venue's
+        // worst falls from 205.84 to 145.00; judged against the max loss alone, it was refused
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
         const crossed = (trigger: number) => ({
           ...enforcedRiskBook({
             market,
-            referencePrice: 100,
-            maxLoss: { kind: 'amount', value: 20 },
-            positions: [openPosition(side, 1, 100, market)],
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 50 },
+            positions: [openPosition(side, 0.049, 60_000, market)],
             orders: [
-              stopOrder(side, at(trigger), 0, {
+              stopOrder(side, at60(trigger), 0.058, {
                 id: 'stop',
                 reduceOnly: true,
-                extra: { conditionalOrderPrice: at(93) },
+                extra: { conditionalOrderPrice: at60(58_211) },
               }),
-              stopOrder(side, at(80), 0, { id: 'far' }),
-              limitEntry(side, at(95), 1, { id: 'entry', stopLoss: at(90) }),
+              stopOrder(side, at60(57_194), 0, { id: 'far' }),
+              limitEntry(side, at60(59_276.5), 0.03, { id: 'entry' }),
             ],
-            farthestBrackets: record(side, at(80)),
+            farthestBrackets: record(side, at60(57_194)),
           }),
           bracketStopOf: () => null,
         });
-        const before = readEnforcedRiskBudget(crossed(92), side);
+        const before = readEnforcedRiskBudget(crossed(58_206), side);
         // a wrong-side stop-limit still protects nothing: the trade reads as it does without it
-        expect(before?.slices).toEqual([expect.objectContaining({ orderId: 'far', closedSize: 2 })]);
-        expect(before?.committedLoss).toBeGreaterThan(20);
-        expect(readEnforcedRiskBudget(crossed(97), side)?.committedLoss).toBeLessThanOrEqual(
-          (before?.committedLoss as number) + 1e-9,
+        expect(before?.slices).toEqual([expect.objectContaining({ orderId: 'far' })]);
+        expect(before?.committedLoss).toBeGreaterThan(50);
+        expect(readEnforcedRiskBudget(crossed(58_574), side)?.committedLoss).toBeLessThan(
+          before?.committedLoss as number,
         );
-        expect(editStop(crossed(92), side, 'stop', at(97), 'refuse')).toEqual({ kind: 'allow' });
-        expect(editStop(crossed(92), side, 'stop', at(97), 'snap')).toEqual({ kind: 'allow' });
+        expect(editStop(crossed(58_206), side, 'stop', at60(58_574), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(crossed(58_206), side, 'stop', at60(58_574), 'snap')).toEqual({ kind: 'allow' });
         // still wrong-side after a closer move, it still prices nothing
-        expect(editStop(crossed(92), side, 'stop', at(92.5), 'refuse')).toMatchObject({
+        expect(editStop(crossed(58_206), side, 'stop', at60(58_208), 'refuse')).toMatchObject({
           kind: 'refuse',
           reason: 'stopNotFound',
         });
@@ -9557,6 +9558,49 @@ describe("Luke's review (TEAL-485)", () => {
           slices: [expect.objectContaining({ orderId: 'stop', closedSize: 0.5 })],
         });
         expect(editStop(sized(92), side, 'stop', at(97), 'refuse')).toMatchObject({ kind: 'allow' });
+      });
+
+      it(`${side}: TEAL-493 review B B1: made smaller across its limit, it still gets no floor from the trade without it`, () => {
+        // long 0.019 @ 60,000, max loss 20: a whole stop-limit at 58,263 limited at 58,267, a position-scoped whole stop
+        // at 57,370 and stopless buys for 0.01 at 59,271.5 and 0.026 at 58,479.5. Made 0.019 at 59,019 it flattens the
+        // trade before the buy at 58,479.5 fills, the far stop goes with the position and that buy has nothing to close
+        // it; the smaller branch walks no stranding views, so it keeps the max loss alone as its bound
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 0.019, 60_000, market)],
+            orders: [
+              stopOrder(side, at60(58_263), 0, {
+                id: 'near',
+                reduceOnly: true,
+                extra: { conditionalOrderPrice: at60(58_267) },
+              }),
+              stopOrder(side, at60(57_370), 0, { id: 'far', extra: { stopScope: OrderStopScope.Position } }),
+              limitEntry(side, at60(59_271.5), 0.01, { id: 'e2' }),
+              limitEntry(side, at60(58_479.5), 0.026, { id: 'e1' }),
+            ],
+            farthestBrackets: record(side, at60(57_370)),
+          }),
+          bracketStopOf: () => null,
+        };
+        expect(
+          decideStopEdit(
+            book,
+            side,
+            {
+              orderId: 'near',
+              fromPrice: at60(58_263),
+              toPrice: at60(59_019),
+              fromNativeSize: 'whole',
+              toNativeSize: 0.019,
+              reduceOnly: true,
+            },
+            'refuse',
+          ),
+        ).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
       });
     }
   });
@@ -12679,7 +12723,7 @@ describe("Luke's review (TEAL-485)", () => {
     const BUFFER = 0.0005;
     const FEE = 0.0005;
     const market = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
-    const stats = { allowed: 0, refused: 0, trueRefusals: 0, modelRefusals: 0, floorRounding: 0 };
+    const stats = { allowed: 0, refused: 0, trueRefusals: 0, modelRefusals: 0 };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
       const pick = (n: number) => Math.floor(random() * n);
@@ -12724,8 +12768,8 @@ describe("Luke's review (TEAL-485)", () => {
             ? { long: Math.min(...brackets, at(far)) }
             : { short: Math.max(...brackets, at(far)) },
         }),
-        // an entry with no stop loss is known to carry none
-        bracketStopOf: () => null,
+        // an entry with no stop loss is known to carry none; the others carry their row's
+        bracketStopOf: (o: Order) => (o.stopLoss === undefined ? null : undefined),
       };
       const venue = (near: number | undefined) => {
         const stops: VenueStop[] = [{ price: at(far), size: 'whole', exit: exitAt(at(far)) }];
@@ -12783,12 +12827,6 @@ describe("Luke's review (TEAL-485)", () => {
       const modelBound = Math.max(MAX, Math.min(floor, was?.committedLoss ?? Infinity)) + 1e-6;
       if (!was || !now || now.committedLoss > modelBound || now.entriesBeyondLastStop > 0) {
         stats.modelRefusals++;
-        continue;
-      }
-      // A bracketed entry's count reads 5e-7 over the floor of the same world: unchanged by the edit and over the max
-      // loss, the count after can sit past the floor by that much (a rounding gap between the two, not this family).
-      if (was.committedLoss > MAX && now.committedLoss <= was.committedLoss + 1e-6 && now.committedLoss > floor) {
-        stats.floorRounding++;
         continue;
       }
       throw fail(`refused (${JSON.stringify(decision)}) though the venue goes ${venue(undefined)} → ${asked}`);

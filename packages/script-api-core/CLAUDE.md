@@ -448,7 +448,10 @@ entries } }` names every entry the trader can cancel (working rows and
   across its limit (TEAL-493), it is judged like any closer edit, against the
   trade without it: its floor before is the venue's own world, since the stop
   protected nothing there. Judged against the max loss alone, safe edits of an
-  over-risked trade were refused. This is the gate's walk only: the chart's
+  over-risked trade were refused. A smaller edit keeps the max loss alone as
+  its bound: its branch walks no stranding views, and made smaller across its
+  limit such a stop can flatten the trade before an entry fills, a
+  position-scoped stop going with it (reviews A and B of #4290). This is the gate's walk only: the chart's
   `calculateOrdersRisk` (safe-cex) is unchanged and still prices it at its
   trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
