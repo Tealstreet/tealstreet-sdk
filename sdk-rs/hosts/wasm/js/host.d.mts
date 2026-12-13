@@ -69,7 +69,7 @@ export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail 
  * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
  */
 export interface CommandTimeoutEvidence {
-  /** The furthest stage the command's own managed requests reached. */
+  /** The furthest stage the command's own managed requests reached; `response` once an answer reached the engine. */
   stage: 'accepted' | 'sent' | 'response';
   /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
   ownedSent: boolean;
