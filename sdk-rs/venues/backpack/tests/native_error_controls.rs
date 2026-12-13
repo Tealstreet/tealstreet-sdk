@@ -11,6 +11,9 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ENGINE_UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 const UNKNOWN_MESSAGE: &str = ENGINE_UNKNOWN_TEXT;
+// A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+const SETTING_UNKNOWN_MESSAGE: &str =
+    "We couldn’t confirm this change. Check the setting before trying again.";
 
 fn assert_unknown(error: &VenueError) {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
@@ -539,6 +542,7 @@ fn standalone_transport_failure_guides_unknown() -> Result {
 }
 
 fn nonplacement_transport_failure(command: Command, method: Method, path: &str) -> Result {
+    let setting = matches!(command, Command::SetLeverage { .. });
     let (mut engine, _) = ready_orders(&format!("[{ORDER}]"));
     engine.handle(2000., Event::Command(command));
     let sent = requests(&mut engine);
@@ -564,7 +568,12 @@ fn nonplacement_transport_failure(command: Command, method: Method, path: &str) 
             _ => None,
         })
         .ok_or("missing mutation failure")?;
-    assert_unknown(error);
+    if setting {
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.message, SETTING_UNKNOWN_MESSAGE);
+    } else {
+        assert_unknown(error);
+    }
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     assert!(requests(&mut engine).is_empty());
     Ok(())

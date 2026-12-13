@@ -667,11 +667,15 @@ impl Venue for Woo {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::WooOrders,
             fill_history_time: safe_cex_engine::FillHistoryTime::NonnegativeSecondsOrMilliseconds,
             cancel_all: safe_cex_engine::CancelAll::Native,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             account: safe_cex_engine::AccountLookup::Query,
+            // `build_places` sends reduce_only and every algo sets it; "the system ensures that the
+            // order will reduce the position size rather than increasing it" (docs.woox.io, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

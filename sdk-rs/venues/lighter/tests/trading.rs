@@ -232,6 +232,32 @@ fn placement_scales_market_metadata_and_returns_native_index() {
 }
 
 #[test]
+fn an_ecdsa_api_key_signs_placements_and_auth_tokens_with_64_byte_signatures() {
+    let mut opts = options();
+    opts.testnet = true;
+    opts.secret = Some(format!("0x{}", "4c".repeat(32)));
+    let (mut e, _) = ready_with(opts);
+    let r = begin(&mut e, vec![limit()]);
+    // base64 of r || s: 64 bytes is 88 characters (the Schnorr key's 80 bytes are 108).
+    assert_eq!(wire(&r)["Sig"].as_str().unwrap().len(), 88);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"code":200,"tx_hash":"transaction-hash"}"#,
+    );
+    // The placement proof is an authenticated read.
+    let proof = http(&mut e, "/api/v1/accountOrders?");
+    let token = proof
+        .url
+        .split_once("auth=")
+        .expect("proof read carries auth")
+        .1;
+    let signature = token.rsplit(':').next().unwrap();
+    assert_eq!(signature.len(), 128, "ECDSA auth token is hex r || s");
+}
+
+#[test]
 fn market_uses_side_bbo_before_mark_and_conditional_is_ioc_with_slippage_override() {
     let (mut e, _) = ready_unattributed();
     e.store_mut().update_ticker("ETH", |t| {
@@ -1650,7 +1676,13 @@ fn a_maker_only_key_refusal_says_what_the_key_allows() {
             .expect("maker-only failure");
         let diagnostic = "This Lighter API key is maker-only, which allows only post-only orders and cancels; change leverage or place market and stop orders from a key that is not maker-only: maker-only api key can only send 0ms delay transactions";
         if error.outcome == Some(Outcome::Unknown) {
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            // A leverage change is a setting, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            assert!(
+                error.message.contains(
+                    "We couldn’t confirm this change. Check the setting before trying again."
+                ),
+                "{body}"
+            );
             assert_eq!(
                 error.venue_message.as_deref(),
                 Some("maker-only api key can only send 0ms delay transactions")
@@ -2238,191 +2270,45 @@ fn unknown_exception_prior_group(observed: usize) {
     }
 }
 
-#[test]
-fn an_exemption_signed_by_an_unlisted_key_keeps_the_builder_fee() {
-    // No key is shipped yet, and a well-formed token signed by any other key must
-    // change nothing: the tier check, approval and attribution all still apply.
-    let seed = [7u8; 32];
-    let expires = NOW as u64 / 1000 + 86_400;
-    let payload =
-        safe_cex_venue_lighter::builder_exemption::payload("mainnet", 718_895, expires, 1);
-    let sig = safe_cex_crypto::ed25519::sign(payload.as_bytes(), &seed).unwrap();
-    let mut opts = options();
-    opts.builder_exemption = Some(safe_cex_venue_lighter::builder_exemption::token(
-        718_895, expires, 1, &sig,
-    ));
-    let (mut e, _) = ready_with(opts);
-    place(&mut e, vec![limit()]);
-    let tier = http(&mut e, "accountLimits");
-    reply(
-        &mut e,
-        &tier,
-        200,
-        r#"{"code":200,"user_tier_name":"plus"}"#,
-    );
-    let approval = http(&mut e, "/account?");
-    reply(
-        &mut e,
-        &approval,
-        200,
-        &format!(
-            r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":"158385","approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
-            NOW as u64 + 100_000
-        ),
-    );
-    let nonce = http(&mut e, "nextNonce");
-    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-    let r = http(&mut e, "sendTx");
-    assert_eq!(
-        wire(&r)["L2TxAttributes"],
-        json!({"1":158385,"2":250,"3":0})
-    );
-}
-
-const EXEMPT_ACCOUNT: u64 = 718_895;
-
-fn test_exemption(network: &str, account: u64, expires: u64) -> String {
-    use safe_cex_venue_lighter::builder_exemption::{TEST_KEY_ID, TEST_SEED, payload, token};
-    let signed = payload(network, account, expires, TEST_KEY_ID);
-    let sig = safe_cex_crypto::ed25519::sign(signed.as_bytes(), &TEST_SEED).unwrap();
-    token(account, expires, TEST_KEY_ID, &sig)
-}
-
-fn exempt_options(robinhood: bool, token: String) -> Options {
+fn exempt_options(robinhood: bool) -> Options {
     let mut opts = options();
     opts.robinhood = robinhood;
-    opts.builder_exemption = Some(token);
+    opts.builder_fee_exempt = true;
     opts
 }
 
+/// Off case: `approved_attribution_is_present_on_signed_order` (tier, approval, attributes).
 #[test]
-fn a_valid_exemption_skips_the_tier_and_approval_reads_and_signs_without_attributes() {
-    let expires = NOW as u64 / 1000 + 86_400;
-    for (robinhood, network) in [(false, "mainnet"), (true, "robinhood")] {
-        let token = test_exemption(network, EXEMPT_ACCOUNT, expires);
-        let (mut e, _) = ready_with(exempt_options(robinhood, token));
+fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_without_attributes() {
+    for robinhood in [false, true] {
+        let (mut e, _) = ready_with(exempt_options(robinhood));
         place(&mut e, vec![limit()]);
-        let nonce = http(&mut e, "nextNonce");
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "robinhood={robinhood}: {actions:?}");
         assert!(
-            !nonce.url.contains("accountLimits") && !nonce.url.contains("/account?"),
-            "{network}"
+            reads[0].url.contains("nextNonce"),
+            "no tier or approval read: {actions:?}"
         );
-        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        reply(&mut e, &reads[0], 200, r#"{"code":200,"nonce":10}"#);
         let r = http(&mut e, "sendTx");
-        assert!(wire(&r).get("L2TxAttributes").is_none(), "{network}");
-    }
-}
-
-#[test]
-fn an_exemption_for_another_network_or_account_keeps_the_builder_fee() {
-    let expires = NOW as u64 / 1000 + 86_400;
-    for (robinhood, network, account) in [
-        (true, "mainnet", EXEMPT_ACCOUNT),
-        (false, "robinhood", EXEMPT_ACCOUNT),
-        (false, "mainnet", EXEMPT_ACCOUNT + 1),
-        (true, "robinhood", EXEMPT_ACCOUNT + 1),
-    ] {
-        let token = test_exemption(network, account, expires);
-        let (mut e, _) = ready_with(exempt_options(robinhood, token));
-        place(&mut e, vec![limit()]);
-        let builder = if robinhood { 47_296 } else { 158_385 };
-        let tier = http(&mut e, "accountLimits");
-        reply(
-            &mut e,
-            &tier,
-            200,
-            r#"{"code":200,"user_tier_name":"plus"}"#,
-        );
-        let approval = http(&mut e, "/account?");
-        reply(
-            &mut e,
-            &approval,
-            200,
-            &format!(
-                r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":{builder},"approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
-                NOW as u64 + 100_000
-            ),
-        );
-        let nonce = http(&mut e, "nextNonce");
-        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-        let r = http(&mut e, "sendTx");
-        assert_eq!(
-            wire(&r)["L2TxAttributes"],
-            json!({"1":builder,"2":250,"3":0}),
-            "{network} {account} robinhood={robinhood}"
+        assert!(
+            wire(&r).get("L2TxAttributes").is_none(),
+            "robinhood={robinhood}"
         );
     }
 }
 
 #[test]
-fn an_exemption_expiring_mid_job_keeps_the_decision_made_at_the_fee_gate() {
-    // Valid when the job reaches the gate, expired by the time the nonce returns:
-    // the order is still signed as the gate decided, never with an unchecked fee.
-    let expires = NOW as u64 / 1000 + 1;
-    let token = test_exemption("mainnet", EXEMPT_ACCOUNT, expires);
-    let (mut e, _) = ready_with(exempt_options(false, token));
-    place(&mut e, vec![limit()]);
-    let nonce = http(&mut e, "nextNonce");
-    let later = (expires + 5) as f64 * 1000.0;
-    reply_at(&mut e, later, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-    let out = safe_cex_engine::test_support::prepared_actions(&mut e, later);
-    let mut sent = out.iter().filter_map(|a| match a {
-        Action::Http(r) => Some(r),
-        _ => None,
-    });
-    let r = sent.next().expect("one request after the nonce");
-    assert!(r.url.contains("sendTx"), "{out:?}");
-    assert!(sent.next().is_none(), "{out:?}");
-    assert!(wire(r).get("L2TxAttributes").is_none());
-}
-
-#[test]
-fn an_exemption_taking_effect_during_the_approval_read_still_requires_approval() {
-    // Over the lifetime cap at the gate, inside it when the approval returns: the
-    // job keeps the fee it decided on, so an unapproved builder is still refused.
-    let max = safe_cex_venue_lighter::builder_exemption::MAX_LIFETIME_S;
-    let expires = NOW as u64 / 1000 + max + 1;
-    let token = test_exemption("mainnet", EXEMPT_ACCOUNT, expires);
-    let (mut e, _) = ready_with(exempt_options(false, token));
-    place(&mut e, vec![limit()]);
-    let tier = http(&mut e, "accountLimits");
-    reply(
-        &mut e,
-        &tier,
-        200,
-        r#"{"code":200,"user_tier_name":"plus"}"#,
-    );
-    let approval = http(&mut e, "/account?");
-    let later = NOW + 5_000.0;
-    reply_at(
-        &mut e,
-        later,
-        &approval,
-        200,
-        r#"{"code":200,"accounts":[{"approved_integrators":[]}]}"#,
-    );
-    let out = safe_cex_engine::test_support::prepared_actions(&mut e, later);
-    assert!(
-        !out.iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
-        "{out:?}"
-    );
-    assert!(
-        out.iter().any(
-            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-        if error.outcome == Some(Outcome::NotSent) && error.message.contains("Approve Builder Fee"))
-        ),
-        "{out:?}"
-    );
-}
-
-#[test]
-fn a_nonce_retry_after_the_exemption_expires_is_signed_as_the_gate_decided() {
-    // Review B: the 21104 retry re-signs. It must reuse the job's decision, not
-    // add a fee that never passed the tier or approval checks.
-    let expires = NOW as u64 / 1000 + 1;
-    let token = test_exemption("mainnet", EXEMPT_ACCOUNT, expires);
-    let (mut e, _) = ready_with(exempt_options(false, token));
+fn a_nonce_retry_of_a_builder_fee_exempt_order_stays_unattributed() {
+    // The 21104 retry re-signs from the job's latched decision.
+    let (mut e, _) = ready_with(exempt_options(false));
     let first = begin(&mut e, vec![limit()]);
     assert!(wire(&first).get("L2TxAttributes").is_none());
     reply(
@@ -2431,7 +2317,7 @@ fn a_nonce_retry_after_the_exemption_expires_is_signed_as_the_gate_decided() {
         200,
         r#"{"code":21104,"message":"invalid nonce"}"#,
     );
-    let later = (expires + 5) as f64 * 1000.0;
+    let later = NOW + 5_000.0;
     let t = timer(&mut e);
     e.handle(later, Event::TimerFired { timer: t });
     let nonce = http_at(&mut e, later, "nextNonce");

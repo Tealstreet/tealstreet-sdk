@@ -25,6 +25,8 @@ fn market() -> model::Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: Some(0.),
         maker_fee: Some(0.),
     }

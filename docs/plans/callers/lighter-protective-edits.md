@@ -29,6 +29,10 @@ Only a genuine accepted MARK field grants a local receipt. REST rows retain thei
 actual item receipt until successful envelope completion; sparse rows and
 index-substituted marks do not refresh it. A rounded SL/TP trigger must remain on
 the non-triggering side of MARK, with equality crossed and age at most 5000 ms.
+Freshness comes only from that receipt. A different stored mark, written later by
+a frame or shared quote, does not make the receipt stale. The trigger must be on
+the non-triggering side of both prices (TEALSTREET-NEXT-F7M). A stored mark that is
+missing, zero or not finite refuses as stale.
 At every managed final Claim, the pure venue veto rechecks that evidence, the
 unchanged unfilled source and the protected position side for closing orders.
 Nonce-21104 retry, re-signing and deferred releases use that same veto. No Store
@@ -68,14 +72,15 @@ After an ordinary single write's permitted nonce-21104 retry, a native
 earlier nonce refusal. The journal still projects the outcome and retains the
 write evidence; presentation cannot authorize another resend or put-back.
 
-A missing, stale or Store-mismatched MARK receipt now obtains one unsigned
+A missing or stale MARK receipt, or an unknown stored mark, obtains one unsigned
 public target-market orderBookDetails read before any destructive admission. It
 retains the original preflight owner/generation and immutable native edit, with one attempt,
 a 20-second bound and no retry or source fallback. The strict target-market
 native `mark_price` must be finite and positive; its actual row receipt must still
 be within the unchanged five-second limit when the whole code-200 envelope is
 accepted. Empty, sparse, time-only, duplicate, failed, foreign and delayed reads
-refuse before cancellation. A newer genuine native MARK is preferred. The pure
+refuse before cancellation. A newer genuine native MARK is preferred. A stored mark
+that moved during the read is kept, not overwritten, and is checked as well. The pure
 reference check and final-send veto are unchanged, including replacement,
 nonce retries and exact restores; those boundaries never perform a read.
 

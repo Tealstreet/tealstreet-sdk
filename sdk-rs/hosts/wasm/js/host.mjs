@@ -3,6 +3,8 @@ export { historyFailureOf } from './history-failure.mjs';
 import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
+import { amendTargetOf } from './amend-target.mjs';
+export { amendTargetOf } from './amend-target.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
 import { commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
 export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
@@ -157,6 +159,55 @@ class CommandProgressCallbackError extends Error {
 class AccountAuthCallbackError extends Error {
   constructor(cause) { super('Account authentication callback failed', { cause }); }
 }
+// A host-wide observer (event, log, deactivate, startup) that throws on a host-owned
+// entry (engine timer, response delivery) would otherwise drop the batch's `done` and
+// strand a settled write until its caller deadline (TEALSTREET-NEXT-F87).
+class HostObserverCallbackError extends Error {
+  constructor(cause, handler, code) {
+    const diagnostic = observerFailureDiagnostic(cause, handler, code);
+    super(`Engine observer callback failed: ${diagnostic.handler}${diagnostic.eventCode ? ` ${diagnostic.eventCode}` : ''} threw ${diagnostic.errorName} at ${diagnostic.frame}`, { cause });
+    this.diagnostic = diagnostic;
+  }
+}
+// Names the failing listener from closed parts only: never the error's message or payload.
+// A frame is a real stack line (V8 `    at fn (url:l:c)`, Gecko `fn@url:l:c`) reduced to
+// the function name and the location's origin and path; anything else is no frame.
+// The name starts at a non-space so whitespace runs cannot backtrack quadratically.
+const V8_FRAME = /^\s+at\s+(?:(\S.{0,119}?)\s+\()?(\S+):(\d{1,7}):(\d{1,7})\)?\s*$/;
+const GECKO_FRAME = /^([^\s@]{0,120})@(\S+):(\d{1,7}):(\d{1,7})$/;
+const stackFrameOf = (stack) => {
+  for (const text of stack.slice(0, 8192).split('\n', 64)) {
+    const match = V8_FRAME.exec(text) ?? GECKO_FRAME.exec(text);
+    if (!match) continue;
+    let location;
+    try {
+      const url = new URL(match[2]);
+      const { protocol } = url;
+      if (protocol === 'http:' || protocol === 'https:') location = `${url.origin}${url.pathname}`;
+      else if (protocol === 'file:' || protocol.endsWith('-extension:')) location = `${protocol}//${url.host}${url.pathname}`;
+      else if (protocol === 'blob:') location = `blob:${url.origin}`;
+      else location = protocol; // data: and other schemes carry their payload in the path.
+    } catch { if (match[2] === '<anonymous>') location = match[2]; }
+    if (!location) continue;
+    const fn = /^[\w$.<>[\] ]{1,120}$/.test(match[1] ?? '') ? `${match[1]} ` : '';
+    return `${fn}(${location}:${match[3]}:${match[4]})`.replace(/[^\x20-\x7e]/g, '').slice(0, 240);
+  }
+  return 'no frame';
+};
+/** The closed `host.observer_failed` record `onHostDiagnostic` receives. */
+const observerFailureDiagnostic = (cause, handler, code) => {
+  let errorName = 'unknown', frame = 'no frame';
+  try {
+    // Each property is read once: a getter cannot pass the check and then return other text.
+    const causeName = cause?.name;
+    if (typeof causeName === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(causeName)) errorName = causeName;
+    else if (cause === null || typeof cause !== 'object') errorName = typeof cause;
+    const stack = cause?.stack;
+    if (typeof stack === 'string') frame = stackFrameOf(stack);
+  } catch { /* A hostile error still gets a closed summary. */ }
+  const eventCode = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? code : null;
+  return Object.freeze({ code: 'host.observer_failed', handler, eventCode, errorName, frame });
+};
 let nextReceiptSession = 0;
 
 const entropyFailure = (message) => new ExchangeError(message, { kind: 'invalidInput' });
@@ -268,6 +319,8 @@ function writePlanErrorOf(value, active, depth) {
     if (historyDecode) error.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(value);
     if (bingxWriteShape) error.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(value.amendTarget);
+    if (amendTarget) error.amendTarget = amendTarget;
     const builder = builderAuthorizationOf(value.builderAuthorization);
     if (builder) error.builderAuthorization = builder;
     if (Number.isFinite(value.retryAfterMs) && value.retryAfterMs >= 0) error.retryAfterMs = value.retryAfterMs;
@@ -342,6 +395,8 @@ export class ExchangeError extends Error {
     if (historyDecode) this.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(detail);
     if (bingxWriteShape) this.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(detail.amendTarget);
+    if (amendTarget) this.amendTarget = amendTarget;
     const venueCode = text(detail.venueCode);
     if (venueCode) this.venueCode = venueCode;
     const venueMessage = text(detail.venueMessage);
@@ -533,7 +588,11 @@ export class EngineHost {
   syncHostTime(utc, now = this.transport.now()) {
     if (typeof this.engine.syncHostTime !== 'function')
       throw new Error('Engine does not support separate protocol time');
-    if (!this.invoke(this.engine.syncHostTime, now, utc))
+    // A clock sync is advisory: a disposed host, or one whose algo owner moved to a
+    // replacement worker, ignores it rather than dying here (TEALSTREET-NEXT-DYX/DYY).
+    if (this.disposed || !this.observeAlgoOwner()) return;
+    // `invoke` yields undefined when the host itself failed; only `false` is a refusal.
+    if (this.invoke(this.engine.syncHostTime, now, utc) === false)
       throw new Error('Engine refused host protocol time');
   }
 
@@ -829,6 +888,23 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.setSourceClockOffset !== 'function') return;
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
+  }
+
+  /** Venue state to keep for `scope` (the host's account key) across an engine
+   * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
+  exportRestartState(scope) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.exportRestartState !== 'function') return undefined;
+    return this.invoke(this.engine.exportRestartState, scope) ?? undefined;
+  }
+
+  /** Restore what an earlier engine for the same `scope` exported. `false`, applying
+   * nothing, for another account's record, an unreadable one, or an older build. */
+  restoreRestartState(scope, record) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.restoreRestartState !== 'function') return false;
+    const bytes = record instanceof Uint8Array ? record : new Uint8Array(record);
+    return this.invoke(this.engine.restoreRestartState, scope, bytes) === true;
   }
 
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
@@ -1449,8 +1525,12 @@ export class EngineHost {
     this.socketClosed(id, 1006);
     try { socket?.close(); } catch { /* The failed transport is already detached. */ }
     if (this.disposed) return;
-    this.handlers.onLog?.('error', message);
-    if (this.disposed || this.sockets.has(id)) return;
+    // A broken log consumer still gets the socket its close, and cannot skip the batch's tail.
+    let observerFailure;
+    try { this.handlers.onLog?.('error', message); }
+    catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
+    if (this.disposed) return;
+    if (this.sockets.has(id)) { if (observerFailure) throw observerFailure; return; }
     this.clearSocketFailure(id);
     const pending = { key: Symbol('socketFailure'), handle: undefined };
     this.socketFailures.set(id, pending);
@@ -1469,6 +1549,7 @@ export class EngineHost {
       this.socketFailures.delete(id);
       throw new Error('WebSocket failure reporting failed');
     }
+    if (observerFailure) throw observerFailure;
   }
 
   run(actionsJson) {
@@ -1497,11 +1578,12 @@ export class EngineHost {
     }
     for (const action of actions) {
       if (this.disposed) return;
-      // Unknown protocol actions remain errors, but cannot discard the batch's
-      // subsequent command completions. Ordinary callbacks still propagate.
+      // Neither unknown protocol actions nor consumer callbacks can discard the
+      // batch's subsequent command completions; each stays a distinct failure.
       try { this.execute(action); }
       catch (error) {
-        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError || error instanceof AccountAuthCallbackError) { callbackFailure ??= error; continue; }
+        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError
+          || error instanceof AccountAuthCallbackError || error instanceof HostObserverCallbackError) { callbackFailure ??= error; continue; }
         if (!(error instanceof UnknownEngineActionError)) throw error;
         unknown ??= error;
       }
@@ -1515,7 +1597,8 @@ export class EngineHost {
       const level = callbackFailure instanceof CommandProgressCallbackError ? 'error' : 'warning';
       let reported = false;
       try {
-        if (this.handlers.onLog) {
+        if (callbackFailure instanceof HostObserverCallbackError) reported = this.reportObserverFailure(callbackFailure);
+        else if (this.handlers.onLog) {
           this.handlers.onLog(level, callbackFailure.message);
           reported = true;
         }
@@ -1528,6 +1611,24 @@ export class EngineHost {
       }
     }
     if (unknown) throw unknown;
+  }
+
+  /**
+   * Once per host, through `onHostDiagnostic`: a channel apart from the observers that may
+   * be broken, and never a user-facing error. Without one it is a warning; repeats, console.
+   */
+  reportObserverFailure(failure) {
+    if (this.observerFailureReported) return false;
+    this.observerFailureReported = true;
+    try {
+      if (this.handlers.onHostDiagnostic) {
+        this.handlers.onHostDiagnostic(failure.diagnostic);
+        return true;
+      }
+    } catch { /* The ordinary log is the fallback. */ }
+    if (!this.handlers.onLog) return false;
+    this.handlers.onLog('warning', failure.message);
+    return true;
   }
 
   execute(action) {
@@ -1551,12 +1652,15 @@ export class EngineHost {
         const wsMessageBytes = typeof engine.wsMessageBytes === 'function' ? engine.wsMessageBytes : undefined;
         const wsMessage = typeof engine.wsMessageActions === 'function' ? engine.wsMessageActions : engine.wsMessage;
         if (action.headers?.length && !transport.webSocketHeaders) {
-          this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation');
+          let observerFailure;
+          try { this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation'); }
+          catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             if (!this.disposed) this.run(this.invoke(engine.wsClose, id, 1006, transport.now()));
           };
           transport.setTimeout(notify, 0);
+          if (observerFailure) throw observerFailure;
           break;
         }
         const channel = Object.hasOwn(this.socketStats, action.channel) ? action.channel : 'public';
@@ -1719,7 +1823,8 @@ export class EngineHost {
         this.timers.delete(action.timer);
         break;
       case 'deactivate':
-        this.handlers.onDeactivate?.();
+        try { this.handlers.onDeactivate?.(); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onDeactivate'); }
         break;
       case 'accountAuth': {
         if (!['primary', 'secondary'].includes(action.credential)
@@ -1734,7 +1839,8 @@ export class EngineHost {
         break;
       }
       case 'startupFailed':
-        this.handlers.onStartupFailed?.(action.detail);
+        try { this.handlers.onStartupFailed?.(action.detail); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onStartupFailed'); }
         break;
       case 'event': {
         const { level, code, message, fields = {} } = action;
@@ -1753,9 +1859,12 @@ export class EngineHost {
         let callbackFailure;
         try { pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        if (this.handlers.onEvent) this.handlers.onEvent(event);
-        else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
-        // A broken per-command observer cannot skip a later native completion.
+        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        try {
+          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
+        } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
+        // A broken observer cannot skip a later native completion.
         if (callbackFailure) throw callbackFailure;
         break;
       }

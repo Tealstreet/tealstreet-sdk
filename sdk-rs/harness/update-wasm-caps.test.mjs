@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readWasmCaps } from './artifact-census.mjs';
+import { readWasmCaps, readWasmCapsShape } from './artifact-census.mjs';
 import { collectMeasurements, formatCapsTable, planWasmCaps, serializeWasmCaps } from './update-wasm-caps.mjs';
 import { WASM_CAPS_PATH } from './wasm-budget.mjs';
 
@@ -55,6 +55,19 @@ test('raises already proposed on the bot branch are kept, never lowered', () => 
   assert.equal(plan.caps.families.okx, caps.families.okx);
   assert.equal(plan.caps.combined, caps.combined + KiB);
   assert.equal(plan.caps.families.bybit, caps.families.bybit + 10 * KiB);
+});
+
+test('a bot lease from an older census still merges its shared families', () => {
+  const caps = current();
+  const [dropped, ...kept] = Object.keys(caps.families);
+  const families = Object.fromEntries(kept.map((name) => [name, caps.families[name]]));
+  const lease = readWasmCapsShape(serializeWasmCaps({ ...caps, families: { ...families, [kept[0]]: families[kept[0]] + KiB, retired: 64 * KiB } }));
+  assert.throws(() => readWasmCaps(serializeWasmCaps(lease)), /missing budget venues/);
+  const plan = planWasmCaps(caps, [], [lease]);
+  assert.equal(plan.caps.families[kept[0]], caps.families[kept[0]] + KiB);
+  assert.equal(plan.caps.families[dropped], caps.families[dropped]);
+  assert.equal(Object.hasOwn(plan.caps.families, 'retired'), false);
+  assert.throws(() => readWasmCapsShape(serializeWasmCaps({ ...lease, reserveBytes: 0 })), /rule 17/);
 });
 
 test('serialization is canonical and round-trips through the census reader', () => {

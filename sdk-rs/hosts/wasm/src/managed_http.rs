@@ -206,10 +206,11 @@ impl WasmEngine {
         preparation: &str,
         code: &str,
         now: f64,
+        detail: Option<String>,
     ) -> Result<String, JsError> {
         let token = Preparation::from_wire(preparation)
             .map_err(|_| JsError::new("Invalid HTTP preparation"))?;
-        let (reason, error) = preparation_failure(code);
+        let (reason, error) = preparation_failure(code, detail.as_deref());
         self.inner
             .http_preparation_failed(now, token, reason, error);
         Ok(self.flush())
@@ -266,7 +267,7 @@ impl WasmEngine {
 }
 
 // The admission label changes diagnostics only; native timeout settlement stays shared.
-fn preparation_failure(code: &str) -> (Error, safe_cex_engine::VenueError) {
+fn preparation_failure(code: &str, detail: Option<&str>) -> (Error, safe_cex_engine::VenueError) {
     let (reason, kind) = match code {
         "unsupported" => (Error::Invalid, safe_cex_engine::ErrorKind::Unsupported),
         "timedOut" | "infoAdmissionTimedOut" => {
@@ -276,10 +277,22 @@ fn preparation_failure(code: &str) -> (Error, safe_cex_engine::VenueError) {
         "invalid" => (Error::Invalid, safe_cex_engine::ErrorKind::InvalidInput),
         _ => (Error::State, safe_cex_engine::ErrorKind::Network),
     };
-    (
-        reason,
-        safe_cex_engine::VenueError::new(preparation_failure_text(code)).kind(kind),
-    )
+    let title = preparation_failure_text(code);
+    // The host already redacted it; this only bounds what a caller can append.
+    let detail = detail
+        .filter(|_| kind != safe_cex_engine::ErrorKind::Timeout)
+        .map(|text| {
+            text.chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|text| !text.trim().is_empty());
+    let message = match detail {
+        Some(detail) => format!("{title} ({})", detail.trim()),
+        None => title.to_owned(),
+    };
+    (reason, safe_cex_engine::VenueError::new(message).kind(kind))
 }
 
 /// A request that got no answer must not read as a preparation fault or a refusal.
@@ -297,9 +310,10 @@ mod tests {
     #[test]
     fn info_admission_expiry_has_a_distinct_closed_title() {
         for code in ["timedOut", "infoAdmissionTimedOut"] {
-            let (reason, error) = preparation_failure(code);
+            let (reason, error) = preparation_failure(code, Some("TypeError: late"));
             assert_eq!(reason, Error::TimedOut);
             assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
+            assert!(!error.message.contains("TypeError"));
         }
         assert_eq!(
             preparation_failure_text("infoAdmissionTimedOut"),
@@ -312,6 +326,27 @@ mod tests {
         assert_eq!(
             preparation_failure_text("info_admission:PRIVATE"),
             "HTTP transport preparation failed"
+        );
+    }
+
+    #[test]
+    fn invalid_preparation_names_the_host_cause_and_stays_not_sent() {
+        let (reason, error) = preparation_failure(
+            "invalid",
+            Some("SignedPublicProxyRefusal: refused\u{7}\n (/api/v1/nextNonce)"),
+        );
+        assert_eq!(reason, Error::Invalid);
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+        assert_eq!(
+            error.message,
+            "HTTP transport preparation failed (SignedPublicProxyRefusal: refused (/api/v1/nextNonce))"
+        );
+        let (_, bare) = preparation_failure("invalid", Some(" \u{1}"));
+        assert_eq!(bare.message, "HTTP transport preparation failed");
+        let (_, long) = preparation_failure("network", Some(&"x".repeat(500)));
+        assert_eq!(
+            long.message.len(),
+            "HTTP transport preparation failed ()".len() + 200
         );
     }
 

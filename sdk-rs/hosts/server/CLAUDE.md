@@ -5,6 +5,12 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Builder-fee exemption
+
+`builderFeeExempt` comes only from the verified proxy-token claim, per building session,
+never from init fields or the fingerprint. Contract and shared-account semantics:
+`DESIGN.md` Authentication.
+
 ## Diagnostic formatting
 
 Native journal text, order-audit error text, hosted notices and Sentry use the
@@ -822,6 +828,13 @@ drain refusals settle notSent (a drained start still keeps its pre-existing
 interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
+
+A `chaser:start` or `twap:start` refused for its option symbol (TEAL-426) also
+settles notSent: nothing started. `is_option_start_refusal` requires the error
+to equal `safe_cex_algos::option_refusal` for that op's requested symbol, so a
+substring echoed through a symbol or venue message cannot settle a receipt.
+Every other op and start refusal keeps the existing unknown receipt. The
+server enables the algo crates' `options` feature.
 
 ## Hosted private identity
 

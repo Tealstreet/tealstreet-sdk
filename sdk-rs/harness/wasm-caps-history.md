@@ -7,6 +7,48 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-11 — master `439d4f19` over the combined cap
+
+Master `439d4f19` measures the combined module over its cap (19723547 B, job 150095522819 in
+Rust SDK run 48816796140), so every SDK PR inherits a red `WASM caps` check. No family check
+fails. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB: 19734528 for master alone.
+
+The cap is set to 19737600, Rule 17 for #4221's 19726493 B measured at its head `9e6bac2d`
+(job 150130687976 in run 48826710472), which covers master with room for that open PR. #4221
+measures and raises its own caps as it changes (TEALSTREET-NEXT-ESS).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19723547 (master `439d4f19`) / 19726493 (#4221) | 19721216 | 19737600 |
+
+## 2026-12-11 — #4215 raises the combined cap at 3ff4f9e7
+
+Bitget Classic stop amend reads the stop's plan row when no execution price is recorded
+(TEALSTREET-NEXT-F6M). At #4215 head `3ff4f9e7`, Rust SDK run 48781654956 measures the
+combined module over its cap; the bitget family passes its own. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry.
+
+Cause: Bitget's `Effect::ExecutionRead` plan-row read and its parsing of the pending-plan row.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710187 (job 149972558458) | 19709952 | 19721216 |
+
+## 2026-12-11 — #4200 raises caps at 11e7d57b
+
+BingX bracket links across an engine restart (TEAL-501). At #4200 head `11e7d57b`, Rust SDK
+run 48700989439 measures the modules below over their caps; every other family passes. Rule 17
+gives ceil((measured + 10 KiB) / 1 KiB) KiB for each. The raise is the commit that adds this entry.
+
+Cause: the engine's scoped restart record (`safe_cex_engine::restart_state`), BingX's restart
+link export/restore and pruning (serde of `LinkState` from bytes), and the wasm
+`exportRestartState`/`restoreRestartState` bindings.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19699496 (job 149701145525) | 19687424 | 19709952 |
+| bingx | 2574874 (job 149701146004) | 2563072 | 2585600 |
+
 ## 2026-12-10 — Derive owner wallet from the Application ID
 
 Derive takes its owner wallet from the Application ID and checks a supplied session key address
@@ -19,35 +61,48 @@ measurement replaces either if it differs.
 ## 2026-12-10 — Derive hosted statement signing
 
 Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
-device-side statement signer (TEAL-229), merged onto the history branch's caps. A local
-`rust:build-wasm --venue derive` with pinned binaryen 132 measured 2156806 B (web and Node
-identical); rule 17 gives ceil((2156806 + 10 KiB) / 1 KiB) KiB = 2167808 B, 17408 B over the
-history cap. The combined cap rises by the same 17408 B to 19644416 B; it was not built locally.
-CI's sealed measurement replaces either if it differs.
+device-side statement signer (TEAL-229), merged onto master's caps after the history and beta
+admission merge. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
+2160487 B (web and Node identical); rule 17 gives ceil((2160487 + 10 KiB) / 1 KiB) KiB = 2170880
+B, 16384 B over master's cap. The combined engine was not built locally; its cap rises by the
+same 16384 B to 19687424 B. The combined artifact carries no seal, and the `WASM caps` workflow
+only raises caps, so a higher CI measurement raises a cap; a lower one leaves it.
 
-## 2026-12-10 — Derive history
+## 2026-12-10 — Derive history and beta admission
 
-Derive gains fills, order history and income reads (TEAL-229), merged onto the trigger-order
+Derive gains fills, order history and income reads, settled-only funding, refusal of
+order-history filters, and Rust beta admission (TEAL-229), merged onto the trigger-order
 branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132 measured
-2139605 B (web and Node identical); rule 17 gives ceil((2139605 + 10 KiB) / 1 KiB) KiB = 2150400
-B, 44032 B over the trigger-order cap. The combined cap rises by the same 44032 B to 19627008 B;
-it was not built locally. CI's sealed measurement replaces either if it differs.
+2143290 B (web and Node identical); rule 17 gives ceil((2143290 + 10 KiB) / 1 KiB) KiB = 2154496 B, 48128 B over the
+trigger-order cap. The combined engine was not built locally: CI measured it at 19656961 B
+before the last 3261 B of Derive growth, and rule 17 over 19656961 + 3261 B gives 19671040 B.
+The combined artifact carries no seal, and the `WASM caps` workflow only raises caps, so a
+higher CI measurement raises the combined cap; a lower one leaves it.
 
 ## 2026-12-10 — Derive trigger orders
 
 Derive gains stop and take-profit trigger orders and the trigger-order read (TEAL-229), merged
 onto the amend branch's caps. A local `rust:build-wasm --venue derive` with pinned binaryen 132
-measured 2095838 B (web and Node identical); rule 17 gives ceil((2095838 + 10 KiB) / 1 KiB) KiB
-= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19582976 B;
+measured 2096008 B (web and Node identical); rule 17 gives ceil((2096008 + 10 KiB) / 1 KiB) KiB
+= 2106368 B, 8192 B over the amend cap. The combined cap rises by the same 8192 B to 19608576 B;
 it was not built locally. CI's sealed measurement replaces either if it differs.
 
 ## 2026-12-10 — Derive amend by replace
 
 Derive gains amend by `private/replace` (TEAL-229), merged onto the trading branch's caps. A
-local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 2086934 B (web and Node
-identical); rule 17 gives ceil((2086934 + 10 KiB) / 1 KiB) KiB = 2098176 B, 6144 B over the
-trading cap. The combined cap rises by the same 6144 B to 19574784 B; it was not built locally.
+local `rust:build-wasm --venue derive` with pinned binaryen 132 measured 2087074 B (web and Node
+identical); rule 17 gives ceil((2087074 + 10 KiB) / 1 KiB) KiB = 2098176 B, 5120 B over the
+trading cap. The combined cap rises by the same 5120 B to 19600384 B; it was not built locally.
 CI's sealed measurement replaces either if it differs.
+
+## 2026-12-10 — Derive trading on master's option safety
+
+Derive trading merged with master's option safety (TEAL-229, TEAL-426). A local `rust:build-wasm
+--venue derive` with pinned binaryen 132 measured 2081796 B on the merged tree (web and Node
+identical); rule 17 gives ceil((2081796 + 10 KiB) / 1 KiB) KiB = 2093056 B, 1024 B over the
+trading cap. The branch's combined increase, 73728 B over its old base of 19494912 B plus this
+1024 B, applied to master's 19520512 B gives 19595264 B; it was not built locally. CI's sealed
+measurement replaces either if it differs.
 
 ## 2026-12-10 — Derive trading: release-time pricing
 
@@ -67,6 +122,38 @@ Derive gains order placement and cancellation, with the address-bound nonce setu
 gives ceil((19538277 + 10 KiB) / 1 KiB) KiB = 19549184 B. CI's sealed measurement replaces
 either if it differs. That combined cap was 67584 B over the private read's 19481600 B; on
 master's merged base of 19494912 B the same increase gives 19562496 B.
+
+## 2026-12-09 — Option safety in the option families (TEAL-426)
+
+PR #4174 source `4196cfe65791351d1d34bbe1e360f4dc9bfd918d`, measured by
+[Rust SDK run 48314696556](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48314696556)
+on the PR test merge `2a680af28bce9c8627f6145ed48f16d5fd521f1d`. Both combined consumer
+jobs passed 53 capability tests before failing the prior byte ceiling. These are CI
+measurements, not a combined artifact seal.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19426333 | 19421184 | 19437568 | **19437568** (+16384) | 11235 |
+
+- Combined web/Node SHA256: `d00121aa77536771dc247d48678658a4990671b6b76397f93ec0803c1b98549d`.
+
+The option refusals in chaser, TWAP and exec and the option close in nuke are behind the
+algo crates' `options` feature, which only the binance and bybit wasm features and the
+server enable, so every family cap is unchanged and blofin builds the master close path.
+The combined module ships both option families and so carries that code. Building the algo
+crates at opt-level "z" in the combined profile would remove ~367 KB but is a speed-policy
+change and is not part of this raise. Both independent order-path CLEARs must cover it.
+On master's merged base of 19494912 B (the Derive raise below) the same +16384 B gave
+19511296 B, which CI's measurement on the merge replaces:
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19509703 | 19511296 | 19520512 | **19520512** (+9216) | 10809 |
+
+Measured by [Rust SDK run 48477875239](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/48477875239)
+(job 148918667165) on the PR test merge of `f7782425692cfe1a2723424144ca9d10f9624377` into
+master `bac044c316e7ba7cbdfb247c861342041340e36f`; the merged PR adds 26096 B over that
+master's 19483607 B.
 
 ## 2026-12-09 — Derive private account read
 
@@ -4845,3 +4932,89 @@ Cause: TEAL-424 option chain rows as tickers (`Ticker.option`, greek convention,
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | binance | 2700433 (job 148227738883) | 2697216 | 2711552 |
+
+## 2026-12-11 — #4208 raises caps at 6d03d8bf
+
+At #4208 head `6d03d8bf`, Rust SDK run 48734464648 measures the module below over
+its cap; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Cause: TEALSTREET-NEXT-F5Z's frame-fed `frontendOpenOrders` entry-link read
+(`Request::AmendLinks`, `Job::entry_link`) in `sdk-rs/venues/hyperliquid`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2616868 (job 149812052393) | 2615296 | 2627584 |
+
+At head `5272298d`, Rust SDK run 48763594800 measures the combined module over its cap
+by the same change; it is raised by the same rule.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19710414 (job 149910379968) | 19709952 | 19721216 |
+
+## 2026-12-11 — #4210 raises caps at 8e8772b8
+
+At #4210 head `8e8772b8`, Rust SDK run 48745001487 measures the module below over
+its cap; every other family's size passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+The raise is the commit that adds this entry.
+
+Growth: lighter 2580379 B against its 2545664 B cap (+34715 B over the cap).
+Cause: TEAL-515 Lighter ECDSA API keys. The lighter venue now enables `safe-cex-crypto/secp256k1`, linking the k256 signing arm (`Secp256k1Digest`) that the lighter family did not carry before.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| lighter | 2580379 (job 149847136881) | 2545664 | 2590720 |
+
+## 2026-12-12 — TEAL-528 preserves Bybit position-stop lifetime
+
+Linux measurements on sam-strix use the CI Rust 1.99.0, wasm-bindgen 0.2.129,
+Binaryen 132 and the unchanged family build profiles. The baseline is
+`8bee3329a7f30365482e90454860e9697c28bd83`; the compact representation is
+`f1c1444379d1185ba0533dcdab63ad464920cec2`. Web and Node sizes are identical.
+The final representation retains that compact Rust code. These four caps use
+the measured final size plus 512 B, rounded up to the required whole KiB;
+all other caps and the configured reserve policy are unchanged.
+
+| family | baseline B | compact / final B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bitget | 3129009 | 3126316 | 3125248 | 3127296 |
+| bybit | 2907950 | 2905196 | 2905088 | 2906112 |
+| cryptocom | 2064086 | 2061784 | 2061312 | 2062336 |
+| grvt | 2384708 | 2382182 | 2381824 | 2382848 |
+
+<!-- TEAL-528 bitget: final 3126316 B, measured delta +1068 B over the former cap; cap 3127296 B. -->
+<!-- TEAL-528 bybit: final 2905196 B, measured delta +108 B over the former cap; cap 2906112 B. -->
+<!-- TEAL-528 cryptocom: final 2061784 B, measured delta +472 B over the former cap; cap 2062336 B. -->
+<!-- TEAL-528 grvt: final 2382182 B, measured delta +358 B over the former cap; cap 2382848 B. -->
+
+## 2026-12-12 — option ticker interest on current master (TEAL-429, #4175)
+
+At source `478949fb7ff34c3ac174ccb665f79e1d7174d550`, the canonical Bybit
+family build on Linux with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132
+measures 2,909,334 B for both web and Node (identical SHA-256
+`0f79f797e5cd16526a662181e1ea334141c387f4d32d53a3a98454ba3a18a17b`).
+The unchanged build profile adds automatic held/working option selection and
+Bybit option-interest synchronization. This exceeds the prior cap by 3,222 B.
+The updater rule gives ceil((2,909,334 + 10,240) / 1,024) * 1,024 = 2,920,448 B,
+leaving 11,114 B reserve. This separate cap commit changes no build profile.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2909334 | 2906112 | 2920448 |
+
+## 2026-12-12 — combined option-interest measurement (TEAL-429, #4175)
+
+The same production source as `478949fb7ff34c3ac174ccb665f79e1d7174d550`
+(cap-only head `7ddedbfc0a038dc520c7572956aeb3d35cfe3cd5`) measures
+19,738,075 B for both optimized web and Node modules on Linux with Rust 1.99.0,
+wasm-bindgen 0.2.129 and Binaryen 132; both SHA-256 values are
+`5e3e0ec4a2a27c40ddc44857c8a757f435a8d53102bea5757eaaa75f1855b108`.
+This is 475 B over the prior 19,737,600 B ceiling. The unchanged canonical
+build profile includes the shared option-interest helper and Bybit integration.
+The updater applies the configured 10 KiB reserve and KiB rounding in this
+separate cap commit; no other ceiling or profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19738075 | 19737600 | 19748864 |

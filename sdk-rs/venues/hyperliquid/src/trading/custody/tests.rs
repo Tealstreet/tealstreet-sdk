@@ -37,6 +37,7 @@ impl Venue for RetirementProbe {
             journal: Default::default(),
             replacement: None,
             amend_source: None,
+            amend_target: None,
             amend_filled: false,
             cancel_missed: false,
             amend_total: None,
@@ -52,6 +53,8 @@ impl Venue for RetirementProbe {
             replacing_order: None,
             stop_note: None,
             protection: None,
+            linked_entry: false,
+            entry_link: None,
             batch: None,
         };
         if self.0.trading.active.is_none() {

@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: 22
       - name: Test clean master merge proof
-        run: node --test scripts/prove-clean-master-merge.test.mjs
+        run: node scripts/node-test.mjs scripts/prove-clean-master-merge.test.mjs
       - uses: ./.github/actions/prepare-yarn
         id: yarn
       - uses: ./.github/actions/install-yarn
@@ -36,7 +36,7 @@ jobs:
           cache-dir: ${{ steps.yarn.outputs.cache-dir }}
           cache-key: ${{ steps.yarn.outputs.cache-key }}
           cache-hit: ${{ steps.yarn.outputs.cache-hit }}
-      - run: corepack yarn -s node --test .github/tests/*.test.cjs
+      - run: corepack yarn -s node scripts/node-test.mjs .github/tests/*.test.cjs
       - run: corepack yarn check:licenses
       - name: Check script types have not drifted
         run: corepack yarn check:script-types
@@ -56,6 +56,13 @@ jobs:
           corepack yarn -s global bin >> "$GITHUB_PATH"
       - if: ${{ !cancelled() }}
         run: corepack yarn test --continue=always
+      - name: Upload per-test durations
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-durations
+          path: .cache/test-durations/*.json
+          if-no-files-found: error
   ci:
     name: ci
     needs: [checks, nx-integration]

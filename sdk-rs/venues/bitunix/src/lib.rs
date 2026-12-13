@@ -506,9 +506,6 @@ impl Venue for BitunixFutures {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// One mutation per order for its whole job, continuations included.
     fn guard_order_mutations(&self) -> bool {
         true
@@ -615,6 +612,7 @@ impl Venue for BitunixFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             closed_positions: true,
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
@@ -738,6 +736,8 @@ impl Venue for BitunixFutures {
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });

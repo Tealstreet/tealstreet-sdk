@@ -3,7 +3,8 @@
 Protective-amend guards that end before a mutation carry the closed cause
 `PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
 missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
-EQQ, EYP, EZN). The cause survives worker command classification and diagnostic
+EQQ, EYP, EZN), and Hyperliquid's refusal of linked TP/SL edits it cannot carry
+(DZG). The cause survives worker command classification and diagnostic
 tags; a typed `order.rejected` notice is a warning. Command completion and journal
 projection drop it for any other outcome, protection loss/restoration, partial
 counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
@@ -285,6 +286,20 @@ stream and full raw-ID comparisons are retained. Production crypto globals are
 never patched, and signing stays cryptographic unless a test explicitly supplies
 its separate source. Test fixtures deliberately inject both sources through the
 `test-support` feature; production constructors have no implicit seeded mode.
+
+## Builder-fee exemption (TEAL-571)
+
+`EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false) is the only public
+switch. `build_with_signer_in_context` reads it once and sets the internal
+`Options::builder_fee_exempt` of every venue that attaches a builder or integrator fee:
+Hyperliquid (`builder`, `maxBuilderFee` approval), Lighter (integrator `L2TxAttributes`,
+tier and approval reads), AsterDEX V3 (`builder`/`feeRate`) and GRVT (`OrderWithBuilderFee`,
+`b`/`bf`, authorization gate, hosted statement). An exempt order carries no fee field and
+never waits on or reads an approval. Broker attribution (OKX tag, Binance/Bybit/Bitget/KuCoin/
+Backpack/BloFin codes, Orderly `broker_id`, Paradex partner) is not a fee and is unchanged;
+Derive's `REFERRAL_CODE` is referral attribution only. Hosted servers take the value from
+the verified proxy token, never from init fields (`hosts/server/DESIGN.md` Authentication).
+`registry/tests/builder_fee_exempt.rs` pins that the switch reaches each fee venue.
 
 ## Account transport routing
 

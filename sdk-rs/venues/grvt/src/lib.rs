@@ -35,6 +35,10 @@ pub struct Options {
     pub trading_account_id: Option<String>,
     pub signer_address: Option<String>,
     pub session_proxy: bool,
+    /// Builder-fee exempt: plain `Order` signatures, no `b`/`bf`, and no builder
+    /// authorization read or gate. Set only by the registry from
+    /// `EngineOptions::builder_fee_exempt`.
+    pub builder_fee_exempt: bool,
 }
 safe_cex_crypto::redacted_debug!(Options);
 impl safe_cex_crypto::secrets::EraseSecrets for Options {
@@ -192,6 +196,10 @@ fn interval(i: Interval) -> Option<&'static str> {
     })
 }
 impl Grvt {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn builder_fee_exempt(&self) -> bool {
+        self.options.builder_fee_exempt
+    }
     pub fn new(options: Options) -> Self {
         let options = safe_cex_crypto::secrets::Sensitive::new(options);
         Self {
@@ -946,6 +954,7 @@ impl Venue for Grvt {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             order_book_query: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             client_order_lookup: true,
@@ -953,6 +962,9 @@ impl Venue for Grvt {
             cancel_all: safe_cex_engine::CancelAll::Native,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
             account: safe_cex_engine::AccountLookup::Query,
+            // `placement_with_maximum_check` signs `ro`, legs included; "Order must reduce the position
+            // size, or be cancelled" (gravity-technologies/api-spec schemas/order.md, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1150,6 +1162,8 @@ impl Venue for Grvt {
                     is_spot: Some(false),
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: true,
                     taker_fee: None,
                     maker_fee: None,
                 });

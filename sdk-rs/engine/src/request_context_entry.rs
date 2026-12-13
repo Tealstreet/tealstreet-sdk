@@ -513,6 +513,7 @@ impl crate::engine::CoreCx<'_> {
             self.io.core.order_locks.finish(command, true);
             self.io.core.active_commands.remove(&command);
         }
+        self.io.core.setting_commands.remove(&command);
         self.io
             .core
             .visible_cancel_commands

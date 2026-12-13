@@ -296,6 +296,7 @@ describe('Aster Rust wrapper account and typed command boundary', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'BTCUSDT',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -352,6 +353,7 @@ describe('Aster Rust wrapper account and typed command boundary', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'BTCUSDT',
             symbol: 'BTCUSDT',
             base: 'BTC',

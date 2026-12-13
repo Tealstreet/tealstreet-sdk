@@ -122,12 +122,16 @@ fn probe(status: u16, code: u64, unknown: bool) {
         assert_eq!(error.outcome, expected, "{case}/{status}/{code}: {error:?}");
         if unknown {
             let message = error.message.to_ascii_lowercase();
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(case, "leverage" | "margin") {
+                message.contains("check the setting before trying again")
+            } else {
+                message
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
             assert!(
-                message.contains("confirm")
-                    && message
-                        .to_ascii_lowercase()
-                        .replace("check your open orders", "check open orders")
-                        .contains("check open orders"),
+                message.contains("confirm") && guidance,
                 "{case}/{status}/{code}: {error:?}"
             );
             assert!(

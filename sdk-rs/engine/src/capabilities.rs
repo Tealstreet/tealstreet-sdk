@@ -73,6 +73,15 @@ pub struct Capabilities {
     /// The data source writes `ORDERS_READ` read covers, and a page lifts its
     /// uncertain fences on them alone (docs/plans/RUST_FRAME_FED_READ_COVER.md §9).
     pub order_read_covers: bool,
+    /// The venue itself refuses or clips a reduce-only order that would open or
+    /// increase a position, so a resting one cannot open a position once flat.
+    /// Only where the venue gets reduce-only as a real flag and documents this
+    /// (TEAL-486); unknown venues stay `false`. It describes the venue's derivative
+    /// markets: Hyperliquid's perp engine also lists spot markets, whose orders carry
+    /// no flag, so hosts read each order's own recorded `reduce_only` there.
+    pub enforces_reduce_only: bool,
+    /// Conservative default for reduce-only MARKET support; individual Market records take precedence.
+    pub reduce_only_market: bool,
 }
 
 /// What a venue accepts on an option market. The engine refuses any other shape
@@ -329,6 +338,8 @@ impl Capabilities {
         nuke_account_cancel: false,
         symbol_cancel_misses_unseen: false,
         order_read_covers: false,
+        enforces_reduce_only: false,
+        reduce_only_market: false,
     };
 
     /// No history axis: fills, orders and income are all unavailable.
@@ -349,9 +360,24 @@ impl Default for Capabilities {
 impl Capabilities {
     /// `order_read_covers`' bit in the CAPABILITIES record's flag word.
     pub const ORDER_READ_COVERS_BIT: u32 = 30;
+    /// `enforces_reduce_only`' bit, the flag word's last.
+    pub const ENFORCES_REDUCE_ONLY_BIT: u32 = 31;
 
-    /// Three words: boolean flags, four-bit enum fields, then the option record
-    /// (zero without options). Readers ignore words they do not know (layout in wire.mjs).
+    /// The venue itself enforces `order`'s reduce-only flag: the record says so
+    /// and the order is on a known non-spot market. The uncertain-placement fence
+    /// lets an order pass only on this answer, so it never differs from what hosts
+    /// read (TEAL-488). An unknown market, like an unknown venue, reads `false`.
+    pub fn reduce_only_enforced(&self, store: &crate::Store, order: &PlaceOrderOpts) -> bool {
+        self.enforces_reduce_only
+            && order.reduce_only == Some(true)
+            && store
+                .market(&order.symbol)
+                .is_some_and(|market| market.is_spot != Some(true))
+    }
+
+    /// Flags, enums, options, then extra flags (bit 0: reduce-only MARKET).
+    /// The fourth word was zero padding, so old frames default to false and
+    /// old readers ignore it. Option layout is documented in wire.mjs.
     pub fn write(&self, w: &mut FrameWriter<'_>) {
         let flags = [
             self.client_order_lookup,
@@ -385,6 +411,7 @@ impl Capabilities {
             self.nuke_account_cancel,
             self.symbol_cancel_misses_unseen,
             self.order_read_covers,
+            self.enforces_reduce_only,
         ]
         .iter()
         .enumerate()
@@ -399,7 +426,7 @@ impl Capabilities {
             | (self.fill_history_time as u32) << 28;
         let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        w.u32s([flags, enums, options]);
+        w.u32s([flags, enums, options, u32::from(self.reduce_only_market)]);
         w.end();
     }
 }
@@ -638,6 +665,7 @@ mod tests {
             nuke_account_cancel: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            enforces_reduce_only: true,
             ..Capabilities::NO_HISTORY
         };
         let mut w = FrameWriter::new(vec![], 0.0);
@@ -648,13 +676,61 @@ mod tests {
         assert_eq!(payload.len(), 16);
         assert_eq!(
             u32::from_le_bytes(payload[..4].try_into().unwrap()),
-            (0x1ff << 16) | (0x3f << 25)
+            (0x1ff << 16) | (0x7f << 25)
         );
         assert_eq!(
             u32::from_le_bytes(payload[4..8].try_into().unwrap()),
             6 << 20 | 3 << 24 | 2 << 28
         );
         assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn reduce_only_market_defaults_false_and_uses_the_extension_word() {
+        assert!(!Capabilities::default().reduce_only_market);
+        for enabled in [false, true] {
+            let record = Capabilities {
+                reduce_only_market: enabled,
+                ..Capabilities::BASE
+            };
+            let mut writer = FrameWriter::new(vec![], 0.0);
+            record.write(&mut writer);
+            let frame = writer.finish();
+            let (_, bytes) = sections(&frame).next().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                u32::from(enabled)
+            );
+            assert_eq!(
+                serde_json::to_value(record).unwrap()["reduceOnlyMarket"],
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_reduce_only_defaults_false_and_takes_the_last_flag_bit() {
+        const { assert!(!Capabilities::BASE.enforces_reduce_only) };
+        const { assert!(!Capabilities::NO_HISTORY.enforces_reduce_only) };
+        assert!(!Capabilities::default().enforces_reduce_only);
+        let flag_word = |record: Capabilities| {
+            let mut w = FrameWriter::new(vec![], 0.0);
+            record.write(&mut w);
+            let frame = w.finish();
+            let (_, payload) = sections(&frame).next().unwrap();
+            u32::from_le_bytes(payload[..4].try_into().unwrap())
+        };
+        let bit = 1 << Capabilities::ENFORCES_REDUCE_ONLY_BIT;
+        assert_eq!(flag_word(Capabilities::BASE) & bit, 0);
+        let enforcing = Capabilities {
+            enforces_reduce_only: true,
+            ..Capabilities::BASE
+        };
+        assert_eq!(flag_word(enforcing) & bit, bit);
+        assert_eq!(
+            serde_json::to_value(enforcing).unwrap()["enforcesReduceOnly"],
+            true
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ export const mapBybitOptionInstrument = (raw: Record<string, any>): Market | und
   const right = raw.optionsType === 'Call' ? 'call' : raw.optionsType === 'Put' ? 'put' : undefined;
   if (!strike || !right) return undefined;
   return {
+    reduceOnlyMarket: true,
     id: raw.symbol,
     symbol: raw.symbol,
     base: raw.baseCoin,

@@ -42,5 +42,16 @@
  * 2.0.0 — Position greeks are each `number | null` (null is unpublished),
  *         gain `rho` and a `convention`, so a newly stamped script cannot load
  *         on a host that returns them as numbers with no rho (TEAL-424).
+ * 2.1.0 — `placeOrder` / `placeOrders` results may carry `sizing`
+ *         (`OpeningOrderSizing`): enforced risk mode sized an opening order
+ *         down to fit the max loss instead of refusing it (TEAL-462, Sam
+ *         2026-12-11). Hosts gate through `HostBindings.admitOpeningOrders`.
+ * 2.2.0 — Acknowledged host policies dispatch closes immediately and report
+ *         per-order parts on partial program batches. Only openings await
+ *         their own acknowledgement; absent policies retain native batches.
+ * 2.3.0 — `exchange.amendEntryStop(entryOrderId, stopPrice)` moves the stop
+ *         loss attached to a resting entry by amending that stop's own row
+ *         through `updateOrder`'s path (TEAL-541). An entry with no attached
+ *         stop is refused; adding one is not supported.
  */
-export const CORE_API_VERSION = '2.0.0';
+export const CORE_API_VERSION = '2.3.0';

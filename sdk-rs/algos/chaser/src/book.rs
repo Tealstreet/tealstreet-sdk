@@ -299,6 +299,11 @@ impl ChaserBook {
                 options.symbol
             ));
         }
+        // Also every chase a TWAP slice starts: both enter here.
+        #[cfg(feature = "options")]
+        if self.cx.port.store().is_option(&options.symbol) {
+            return Err(safe_cex_algos::option_refusal("Chase", &options.symbol));
+        }
         if self.chases.borrow().len() >= MAX_CHASES_PER_ACCOUNT {
             return Err(format!(
                 "Chase for {} was not started: {MAX_CHASES_PER_ACCOUNT} chases are already active on this account",

@@ -97,6 +97,7 @@ export class DeriveExchange extends BaseExchange {
       store,
       xhr: this.privateXhr,
       subaccountId: () => this.account.subaccountId,
+      disposed: () => this.isDisposed,
     });
   }
 

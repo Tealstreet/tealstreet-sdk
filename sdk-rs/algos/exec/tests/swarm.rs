@@ -165,3 +165,32 @@ fn dispose_drops_swarm_completions_and_never_drives_a_later_write() {
     assert_eq!(p.calls.len(), 2);
     assert!(p.events.iter().all(|(op, _)| op != "exec-result"));
 }
+#[cfg(feature = "options")]
+#[test]
+fn swarm_on_an_option_market_refuses_before_any_send_and_a_perp_still_splits() {
+    // TEAL-426: the snapshot marks an option market `isOption` (AlgoStore::is_option).
+    let mut p = port();
+    let markets = p.store["markets"].as_array_mut().unwrap();
+    markets.push(json!({"symbol":"BTC-27DEC26-100000-C","base":"BTC","quote":"USDT","precision":{"amount":0.01,"price":5},"isOption":true}));
+    p.store["tickers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"symbol":"BTC-27DEC26-100000-C","last":1200}));
+    let mut e = Exec::default();
+    e.handle(
+        &req("swarm buy 10 into 3 BTC-27DEC26-100000-C", "option"),
+        &mut p,
+    );
+    assert!(p.calls.is_empty());
+    assert_eq!(result(&p, "option")["success"], false);
+    assert!(
+        result(&p, "option").to_string().contains(
+            "Swarm isn’t available for options: BTC-27DEC26-100000-C is an option market."
+        ),
+        "{}",
+        result(&p, "option")
+    );
+    e.handle(&req("swarm buy $500 into 3", "perp"), &mut p);
+    assert_eq!(p.calls.len(), 3);
+    assert!(p.calls.iter().all(|c| c.2[0]["symbol"] == "BTCUSDT"));
+}

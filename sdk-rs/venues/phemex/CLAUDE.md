@@ -27,3 +27,24 @@ the source's frames show it or end the order. However reads fail or are outrun, 
 unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
+
+An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
+per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
+0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL
+0.046 replaced it with one 0.046 stop for the whole 300. A resting entry's stop exists only on
+fill. Do not treat a Phemex attached stop as covering only its own order.
+
+Every `perp_market24h_pack_p` row carries last, mark and index, so the handler records all three as
+observed (`observe_ticker_fields`) even when unchanged. Without it a flat but live mark aged past
+`FRESH_TICKER_MS` and the protective-edit guard refused the edit as "the mark price reference is stale"
+(TEALSTREET-NEXT-F6S).
+
+Order history (`/api-data/g-futures/orders`) decodes rows as mainnet returns them, not as the docs
+describe (2026-12-13, TEALSTREET-NEXT-DQK): no row carries `stopPxRp`, so a conditional's trigger is
+checked only when present (plain orders may send `"0"`); qty may be 0, and a qty-0 conditional is a
+whole-position close that reads reduce-only; a reduce-only conditional with `stopDirection: UNSPECIFIED`
+(seen on refused rows) reads `conditional`; and a venue-initiated close (liquidation,
+deleverage) has `ordType: UNSPECIFIED`, read as market. One row failing decode fails its whole page, and
+ingestion re-asks the same window every hour, so a strict check against a field the venue never sends
+loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
+fail closed.

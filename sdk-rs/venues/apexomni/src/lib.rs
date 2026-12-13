@@ -338,9 +338,6 @@ impl Venue for ApexOmni {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// orders read reports through `orders_reconciled` after publication.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -359,6 +356,7 @@ impl Venue for ApexOmni {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account: safe_cex_engine::AccountLookup::Query,
             order_history: false,

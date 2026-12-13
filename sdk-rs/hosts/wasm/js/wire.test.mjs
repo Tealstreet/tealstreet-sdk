@@ -804,6 +804,21 @@ test('the Rust-only native_algo bit in the ORDERS trigger word leaves both trigg
   assert.deepEqual(before[0], ['mark_price', 'index_price']);
 });
 
+test('stop scope is additive and unknown encodings stay unknown', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  for (const [bits, scope] of [[0, undefined], [1, 'position'], [2, 'standalone'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+    assert.equal(frame.orders().stopScope(0), scope);
+    assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+    assert.equal(frame.orders().slTriggerType(0), 'index_price');
+  }
+});
+
 test('revised table extensions cannot borrow bytes from a later section', () => {
   const readers = new Map([[SECTION.MARKETS, 'markets'], [SECTION.TICKERS, 'tickers'], [SECTION.ORDERS, 'orders'], [SECTION.POSITIONS, 'positions'], [SECTION.SETTINGS, 'settings'], [SECTION.FILLS, 'fills']]);
   for (const [kind, reader] of readers) {
@@ -1148,6 +1163,8 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     nukeAccountCancel: false,
     symbolCancelMissesUnseen: false,
     orderReadCovers: false,
+    enforcesReduceOnly: false,
+    reduceOnlyMarket: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1167,6 +1184,10 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   // only Rust ingest acts on it.
   assert.equal(capabilities(1 << 30, 0).orderReadCovers, true);
   assert.equal(capabilities(0, 0).orderReadCovers, false);
+  // Bit 31, the flag word's last: unknown or unverified venues read false.
+  assert.equal(capabilities(2 ** 31, 0).enforcesReduceOnly, true);
+  assert.equal(capabilities(0, 0).enforcesReduceOnly, false);
+  assert.equal(capabilities(2 ** 31, 0).orderReadCovers, false);
   assert.equal(capabilities(1 << 27, 0).freshPositions, true);
   assert.equal(capabilities(0, 0).freshPositions, false);
   assert.equal(capabilities(1 << 28, 0).nukeAccountCancel, true);
@@ -1629,4 +1650,21 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.ok(Number.isNaN(older.rho[0]));
   assert.equal(older.convention(0), 'unmeasured');
   assert.equal(older.units(0), 'units');
+});
+
+test('reduce-only MARKET capability uses the fourth word and defaults false on older frames', () => {
+  for (const length of [8, 12, 16]) {
+    for (const enabled of [false, true]) {
+      const frame = numericFrame([
+        {
+          kind: SECTION.CAPABILITIES,
+          length,
+          write: (view, at) => {
+            if (length >= 16) view.setUint32(at + 12, enabled ? 1 : 0, true);
+          },
+        },
+      ]);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && enabled);
+    }
+  }
 });

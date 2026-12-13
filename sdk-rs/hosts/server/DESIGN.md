@@ -11,15 +11,15 @@ names.
 
 Owners. Comment in your own section, and don't edit anyone else's.
 
-| Area | Owner | Where |
-|---|---|---|
-| Server binary, envelope, sessions, accounts, HTTP | claude-fe7lgm | `hosts/server` (crate `safe-cex-exchange-server`) |
-| FrameServer runtime account API | claude-fe7lgm | `hosts/native/src/server.rs` |
-| Remote signer (sign-req / sign-res provider) | claude-4yjlw0 | `hosts/server/src/signer.rs` |
-| Routing plan resolution | claude-m26ps4 | `safe_cex_native::routing::resolve` |
-| Web hosted client (frame decode) | claude-19pt8s | NX `hostedFrameClient` / `ExchangeServerWorker.ts` |
-| Docker images and GHCR workflows | codex-mxb4mq | SDK Dockerfiles, NX workflows |
-| Candle server | see its own section | `hosts/candle-server` |
+| Area                                              | Owner               | Where                                              |
+| ------------------------------------------------- | ------------------- | -------------------------------------------------- |
+| Server binary, envelope, sessions, accounts, HTTP | claude-fe7lgm       | `hosts/server` (crate `safe-cex-exchange-server`)  |
+| FrameServer runtime account API                   | claude-fe7lgm       | `hosts/native/src/server.rs`                       |
+| Remote signer (sign-req / sign-res provider)      | claude-4yjlw0       | `hosts/server/src/signer.rs`                       |
+| Routing plan resolution                           | claude-m26ps4       | `safe_cex_native::routing::resolve`                |
+| Web hosted client (frame decode)                  | claude-19pt8s       | NX `hostedFrameClient` / `ExchangeServerWorker.ts` |
+| Docker images and GHCR workflows                  | codex-mxb4mq        | SDK Dockerfiles, NX workflows                      |
+| Candle server                                     | see its own section | `hosts/candle-server`                              |
 
 ## Packaging (pinned for codex-mxb4mq)
 
@@ -60,27 +60,29 @@ Images do not contain credentials and the workflows do not deploy hosts.
 
 ## Environment
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `TEALSTREET_PORT` | `23456` | Listen port |
-| `TEALSTREET_BOX` | unset | Stable display / Sentry box label, e.g. `exchange-01`; never router ownership identity |
-| `TEALSTREET_ROUTER_BOX_ID` | unset | Opaque canonical ID from router `BOXES`, e.g. `01`; required to enable enforcement, exact heartbeat `box` match |
-| `TEALSTREET_ROUTER_LEASE_MS` | `90000` | Full lease in milliseconds (20000–3600000); asserted ownership may extend at most half this duration |
-| `TEALSTREET_ROUTER_LEASE_ENFORCE` | `0` | `0` records shadow ownership only; `1` enforces expiry and parks algos, with missing users fenced immediately unless an explicit enable grace is active |
-| `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL` | unset | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline |
-| `TEALSTREET_ACCESS_TEAM_DOMAIN` | unset | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path |
-| `TEALSTREET_ACCESS_AUD` | unset | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup |
-| `TEALSTREET_IDLE_RELEASE_TTL_MS` | `20000` | Idle-release lease in milliseconds; operator drains never expire |
-| `CONNECT_REGION` | unset | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs |
-| `TEALSTREET_RELEASE` | unset | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted |
-| `TEALSTREET_BOX` | unset | Stable Sentry `server_name` and `box` tag (for example `exchange-01`); no hostname fallback |
-| `EXCHANGE_SERVER_SENTRY_DSN` | unset | Native error capture (`src/telemetry.rs`); Sentry is off when unset |
-| `REDIS_URL` | unset | Optional. Not used in v1; it is accepted so that today's compose files keep working |
-| `TEALSTREET_ENGINE_THREADS` | number of CPUs | Account actor threads (see Runtime) |
-| `TEALSTREET_DIAGNOSTIC_BUILD` | `0` | `1` enables `diagnostic:server-health` frames for verbose clients |
-| `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN` | unset | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
-| `TEALSTREET_DELEGATED_ORDER_FRAMES` | `0` | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup |
-| `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset | Deferred past cutover. Accepted and ignored |
+| Variable                                                                        | Default        | Meaning                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TEALSTREET_PORT`                                                               | `23456`        | Listen port                                                                                                                                                                                            |
+| `TEALSTREET_BOX`                                                                | unset          | Stable display / Sentry box label, e.g. `exchange-01`; never router ownership identity                                                                                                                 |
+| `TEALSTREET_ROUTER_BOX_ID`                                                      | unset          | Opaque canonical ID from router `BOXES`, e.g. `01`; required to enable enforcement, exact heartbeat `box` match                                                                                        |
+| `TEALSTREET_ROUTER_LEASE_MS`                                                    | `90000`        | Full lease in milliseconds (20000–3600000); asserted ownership may extend at most half this duration                                                                                                   |
+| `TEALSTREET_ROUTER_LEASE_ENFORCE`                                               | `0`            | `0` records shadow ownership only; `1` enforces expiry and parks algos, with missing users fenced immediately unless an explicit enable grace is active                                                |
+| `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL`                                    | unset          | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline                          |
+| `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                    |
+| `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup               |
+| `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                       |
+| `CONNECT_REGION`                                                                | unset          | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs                                                                                                        |
+| `TEALSTREET_RELEASE`                                                            | unset          | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted                                                          |
+| `TEALSTREET_BOX`                                                                | unset          | Stable Sentry `server_name` and `box` tag (for example `exchange-01`); no hostname fallback                                                                                                            |
+| `EXCHANGE_SERVER_SENTRY_DSN`                                                    | unset          | Native error capture (`src/telemetry.rs`); Sentry is off when unset                                                                                                                                    |
+| `REDIS_URL`                                                                     | unset          | Optional. Not used in v1; it is accepted so that today's compose files keep working                                                                                                                    |
+| `TEALSTREET_ENGINE_THREADS`                                                     | number of CPUs | Account actor threads (see Runtime)                                                                                                                                                                    |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`                                       | `64`           | Positive integer cap on each user's live, retained and pending DELEGATED residents                                                                                                                     |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX`                                        | `4096`         | Positive integer cap on the box's live, retained and pending DELEGATED residents                                                                                                                       |
+| `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
+| `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
+| `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
+| `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
 runtime switch off. Change the container environment and drain/restart the same
@@ -126,6 +128,7 @@ from `TEALSTREET_BOX`; missing or invalid labels are omitted. Events omit
 the box location. The SDK infers no host, release or environment.
 
 What it captures:
+
 - panics, through a panic hook that captures without flushing (a caught panic
   on an engine thread never waits on Sentry), sending the code location and
   never the payload;
@@ -152,6 +155,7 @@ What it captures:
 Other warnings are not sent.
 
 Every event is rebuilt from an allowlist:
+
 - a fixed summary per condition, never error text or a venue payload; a
   transport failure's summary appends its closed cause and route or host;
 - a scrubbed fingerprint and exception type;
@@ -261,13 +265,13 @@ no forwarded headers. JSON bodies are bounded to 2 KiB. Never send them through
 the public router. Only the on-box inventory response contains raw user IDs;
 new drain logs contain `user_tag` only.
 
-| Path | JSON body | Result |
-|---|---|---|
-| `/admin/user-drain/start` | `{userId, capMs?}` | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap. |
-| `/admin/user-drain/status` | `{userId}` | Current summary, including users with no socket and parked algos. Does not start a drain. |
-| `/admin/user-drain/cancel` | `{userId, drainId}` | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409. |
-| `/admin/user-drain/force` | `{userId, drainId}` | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409. |
-| `/admin/users` | none | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,drain}]}` sorted by userTag. `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
+| Path                       | JSON body           | Result                                                                                                                                                                                                                                                                                                     |
+| -------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/admin/user-drain/start`  | `{userId, capMs?}`  | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap.                                                                                                                              |
+| `/admin/user-drain/status` | `{userId}`          | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                  |
+| `/admin/user-drain/cancel` | `{userId, drainId}` | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                      |
+| `/admin/user-drain/force`  | `{userId, drainId}` | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                         |
+| `/admin/users`             | none                | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,drain}]}` sorted by userTag. `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
 
 The summary is `{userTag,drainId,state,capMs,elapsedMs,hasRunningAlgo,algosDone,
 pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
@@ -661,6 +665,18 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     `userId`, `user_tag`, account keys, routing or resume ownership. Browser init
     fields and query parameters cannot set it. Existing account labels retain
     their build-time value; the session-start line maps each fresh token's handle.
+  - Optional `builderFeeExempt` (TEAL-571), present only as `true` for users on
+    NX's allowlist. Only JSON `true` exempts; any other value keeps the fee
+    without refusing the token. A session whose token carries it marks its socket
+    (`BuilderFeeExemptSocket`), and every private account that socket builds, COSIGNED
+    or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
+    never set it: `InitPayload` has no such field, `engine_options` copies an
+    allowlist, and the build fingerprint does not include it.
+  - The exemption is taken from the token of the session that builds the account.
+    A shared or resumed account keeps the value it was built with; a token refresh
+    is a reconnect that rejoins the existing account (same fingerprint), so a changed
+    claim applies only after the account is rebuilt (`apply-settings`, or disposal
+    after the resume window and a fresh init).
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
@@ -685,30 +701,30 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 
 ### Client to server
 
-| `t` | `d` | Behaviour |
-|---|---|---|
-| `init` | `InitPayload` (same fields as `server.ts`) | Builds a new account or re-snapshots matching settings; changing an existing private account requires `apply-settings` |
-| `apply-settings` | `{accountName, instanceId}` | An admitted private client explicitly stops its current account before reinitializing with new settings |
-| `msg` | `{op, data?, accountName, instanceId?}` | Account op, see below |
-| `sign-res` | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0) |
-| `echo-res` | `{id}` | Echo RTT sample |
-| `ping` | `{accounts?: string[], link?}` | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose` |
-| `dispose` | `{accountName}` | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
-| `perf` | `{level}` | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing |
-| `verbose` | `{enabled}` | Authenticated sockets only. Diagnostics |
+| `t`              | `d`                                                               | Behaviour                                                                                                                                                                                                                                                                                                                  |
+| ---------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `init`           | `InitPayload` (same fields as `server.ts`)                        | Builds a new account or re-snapshots matching settings; changing an existing private account requires `apply-settings`                                                                                                                                                                                                     |
+| `apply-settings` | `{accountName, instanceId}`                                       | An admitted private client explicitly stops its current account before reinitializing with new settings                                                                                                                                                                                                                    |
+| `msg`            | `{op, data?, accountName, instanceId?}`                           | Account op, see below                                                                                                                                                                                                                                                                                                      |
+| `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
+| `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
+| `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
+| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
+| `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
 `msg` ops:
 
-| `op` | Behaviour |
-|---|---|
-| `callMethod` | `data: {requestId, method, args}`. Becomes an engine `Command` (see Trading); reply `callMethod:done` |
-| `subscribeOrderBook`, `unsubscribeOrderBook` | `data: {symbol}`. Becomes the engine book subscription |
-| `subscribeOHLCV`, `unsubscribeOHLCV` | `data: {symbol, interval}`. Becomes the engine candle subscription |
-| `sendSnapshot` | Sends a full `snapshot: true` frame to this socket |
-| `set-publish-interval` | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only |
-| `set-active-ticker-symbols` | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
-| `updatePositions` | Answered `updatePositions:done`. Positions are already engine-owned |
-| `exec`, `chaser:*`, `twap:*` | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below |
+| `op`                                         | Behaviour                                                                                                                            |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `callMethod`                                 | `data: {requestId, method, args}`. Becomes an engine `Command` (see Trading); reply `callMethod:done`                                |
+| `subscribeOrderBook`, `unsubscribeOrderBook` | `data: {symbol}`. Becomes the engine book subscription                                                                               |
+| `subscribeOHLCV`, `unsubscribeOHLCV`         | `data: {symbol, interval}`. Becomes the engine candle subscription                                                                   |
+| `sendSnapshot`                               | Sends a full `snapshot: true` frame to this socket                                                                                   |
+| `set-publish-interval`                       | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only                         |
+| `set-active-ticker-symbols`                  | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
+| `updatePositions`                            | Answered `updatePositions:done`. Positions are already engine-owned                                                                  |
+| `exec`, `chaser:*`, `twap:*`                 | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below  |
 
 ### Bound pre-admission session state
 
@@ -716,16 +732,16 @@ Book/candle topics wait only for an init pending on the receiving socket, or
 apply to its admitted label. A label without either receives a typed refusal.
 The session constants name these limits and their sizing rationale:
 
-| Constant | Limit | Rationale |
-|---|---|---|
-| `EARLY_TOPICS` | 64 per label | Keeps the existing compatibility allowance, well above the ordinary book/candle pair |
-| `EARLY_NAMES` | 64 per socket | Matches the pending verification/offer allowance |
-| `EARLY_BYTES` | 256 KiB per socket | Retained name/op/symbol/interval UTF-8 bytes; enough for thousands of ordinary short topics, with independent entry limits bounding allocation overhead |
-| `SESSION_LABELS` | 128 fallback registrations | Twice the pending-init allowance; existing labels can re-init at capacity and dispose frees their slot |
-| `SESSION_NAME_BYTES` | 512 | Fits 128 four-byte Unicode characters, matching the account-name observation contract |
-| `TOPIC_SYMBOL_BYTES` | 256 | Twice the ticker-selection symbol allowance |
-| `TOPIC_INTERVAL_BYTES` | 32 | More than ten times the published SDK interval tokens' maximum of three bytes |
-| `EARLY_LOG_EVERY` | 30 seconds | First activity immediately, then coalesced counts at most twice per minute and a final close summary |
+| Constant               | Limit                      | Rationale                                                                                                                                               |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EARLY_TOPICS`         | 64 per label               | Keeps the existing compatibility allowance, well above the ordinary book/candle pair                                                                    |
+| `EARLY_NAMES`          | 64 per socket              | Matches the pending verification/offer allowance                                                                                                        |
+| `EARLY_BYTES`          | 256 KiB per socket         | Retained name/op/symbol/interval UTF-8 bytes; enough for thousands of ordinary short topics, with independent entry limits bounding allocation overhead |
+| `SESSION_LABELS`       | 128 fallback registrations | Twice the pending-init allowance; existing labels can re-init at capacity and dispose frees their slot                                                  |
+| `SESSION_NAME_BYTES`   | 512                        | Fits 128 four-byte Unicode characters, matching the account-name observation contract                                                                   |
+| `TOPIC_SYMBOL_BYTES`   | 256                        | Twice the ticker-selection symbol allowance                                                                                                             |
+| `TOPIC_INTERVAL_BYTES` | 32                         | More than ten times the published SDK interval tokens' maximum of three bytes                                                                           |
+| `EARLY_LOG_EVERY`      | 30 seconds                 | First activity immediately, then coalesced counts at most twice per minute and a final close summary                                                    |
 
 On 2026-12-07, the web worker's private-topic admission tests measured **zero**
 topic frames before admission for fresh joins and reconnects. The ordinary
@@ -839,13 +855,13 @@ sections (ORDERS, POSITIONS, tickers, books) are unchanged by this option.
 
 ### Server to client
 
-| `t` | `d` | When |
-|---|---|---|
-| `session` | `{resumeId, resumed, resumeProof?, delegatedResume?}` | On open, for `resumable=1` sockets; `resumeProof` authorizes a later DELEGATED claim, `delegatedResume` lists labels this socket may claim |
-| `msg` | `{op, accountName, data, ...}` | Account output (see Frames and Replies) |
-| `sign-req` | the signer request (4yjlw0) | Remote signing |
-| `echo` | `{id, pad}` | Echo probe every `SIGNER_ECHO_PROBE_MS`, default unchanged |
-| `pong` | `{accounts: string[], ...linkReport}` | Reply to `ping` |
+| `t`        | `d`                                                   | When                                                                                                                                       |
+| ---------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session`  | `{resumeId, resumed, resumeProof?, delegatedResume?}` | On open, for `resumable=1` sockets; `resumeProof` authorizes a later DELEGATED claim, `delegatedResume` lists labels this socket may claim |
+| `msg`      | `{op, accountName, data, ...}`                        | Account output (see Frames and Replies)                                                                                                    |
+| `sign-req` | the signer request (4yjlw0)                           | Remote signing                                                                                                                             |
+| `echo`     | `{id, pad}`                                           | Echo probe every `SIGNER_ECHO_PROBE_MS`, default unchanged                                                                                 |
+| `pong`     | `{accounts: string[], ...linkReport}`                 | Reply to `ping`                                                                                                                            |
 
 `apply-settings` reuses the settings-disposal path: algos stop with the recorded
 reason "its key or connection settings changed" (`settings_changed`). It accepts
@@ -1186,13 +1202,13 @@ legacy account messages before re-init retain their existing delivery.
 
 How FrameServer notices map onto `msg`:
 
-| FrameServer notice | `msg` op |
-|---|---|
-| `done` (result or error) | `callMethod:done` `{requestId, result}` or `{requestId, error}`. `error` is `SerializedCommandError`, with `outcome:'unknown'` for writes whose result is unknown |
-| `event` (level, code, message, fields) | `engine-event` |
-| `deactivate` | `deactivate-status` |
-| `startupFailed` | `start-status` `{ok:false, detail}`, plus `error` |
-| `accountAuth` | `engine-event` with code `accountAuth`. The server always opts in |
+| FrameServer notice                     | `msg` op                                                                                                                                                          |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `done` (result or error)               | `callMethod:done` `{requestId, result}` or `{requestId, error}`. `error` is `SerializedCommandError`, with `outcome:'unknown'` for writes whose result is unknown |
+| `event` (level, code, message, fields) | `engine-event`                                                                                                                                                    |
+| `deactivate`                           | `deactivate-status`                                                                                                                                               |
+| `startupFailed`                        | `start-status` `{ok:false, detail}`, plus `error`                                                                                                                 |
+| `accountAuth`                          | `engine-event` with code `accountAuth`. The server always opts in                                                                                                 |
 
 A command-owned `history.incomplete` event also records that pending read's
 positive assertion. A successful `callMethod:done` carries
@@ -1272,14 +1288,14 @@ Every `order audit` line for a Session command (`callMethod` writes and each
 from the first stamp, keyed by stage name. Stamps are monotonic `Instant`s taken
 on this box; a stage that was never observed is omitted, never estimated.
 
-| Stage | Stamped when |
-|---|---|
-| `received` | `Session::handle` starts on the socket frame |
-| `admitted` | the command passed Session checks and holds its command ID |
-| `queued` | the account engine's command queue accepted it, after any load wait; a busy or refused handoff has no `queued` |
-| `sent` | its native write identity arrives (`commandProgress`); the engine releases it immediately before that write's I/O, so only placements carry it |
-| `responded` | the native `done` completion arrives |
-| `replied` | the outcome frame is accepted by the socket's output queue |
+| Stage       | Stamped when                                                                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `received`  | `Session::handle` starts on the socket frame                                                                                                   |
+| `admitted`  | the command passed Session checks and holds its command ID                                                                                     |
+| `queued`    | the account engine's command queue accepted it, after any load wait; a busy or refused handoff has no `queued`                                 |
+| `sent`      | its native write identity arrives (`commandProgress`); the engine releases it immediately before that write's I/O, so only placements carry it |
+| `responded` | the native `done` completion arrives                                                                                                           |
+| `replied`   | the outcome frame is accepted by the socket's output queue                                                                                     |
 
 The origin is `received`, or `admitted` when no frame preceded the command.
 Non-final cancel-all legs have no `replied`: the group answers once. Algo
@@ -1347,9 +1363,14 @@ the global wait; a user's later work cannot reserve the global queue in advance.
 Short disconnects preserve the user's pacing cooldown. Idle pacing records expire
 once no operation or cooldown remains; at most 4096 user records are retained.
 The existing per-identity proof serialization and composed deadline still apply.
+Excess per-user work returns the typed `init_unverified` refusal with
+`transient:true`, `stage:"capacity"` and `error_kind:"rateLimited"`; it does not
+close the socket or change another user's admissions.
 
-DELEGATED residents are bounded by `resident_budget::PER_USER` (64) and
-`PER_BOX` (4096). Both live and retained residents count, as do reserved new
+DELEGATED residents are bounded by `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`
+(default 64) and `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX` (default 4096).
+Both limits are read at startup; zero, malformed and overflowing values refuse
+startup. Both live and retained residents count, as do reserved new
 constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
 settings successors reuse their slot. The sizing check on 2026-12-07 found a
 maximum of eight registered venue accounts per user, with p99 seven across 189
@@ -1373,7 +1394,8 @@ or identity field and remains bound to the exact pending proof.
 
 `/health.delegatedMemory.lockingAvailable` is null before a lock attempt, true
 after successful locking, and sticky false after any failure. A failure emits one
-process-wide warning describing unlocked key memory and the lock-limit action.
+process-wide error describing unlocked key memory and the lock-limit action,
+with fixed telemetry kind `delegated.memory_lock_unavailable`.
 The box keeps serving and zeroizes allocations through the same ownership path.
 
 ### Per-user venue request budget and fair notification queue
@@ -1387,11 +1409,11 @@ engine remains outside user attribution. Existing global venue pacing and ban ha
 still apply. This is a host request-count bound, not a replacement for each
 venue's weighted limits.
 
-| Lane | Burst | Refill per second | Named constants |
-|---|---:|---:|---|
-| Admission, startup, socket opens | 192 | 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
-| Live reads, history pages, candles | 240 | 8 | `READ_BURST`, `READ_PER_SECOND` |
-| Writes and their owned read prerequisites | 128 | 16 | `WRITE_BURST`, `WRITE_PER_SECOND` |
+| Lane                                      | Burst | Refill per second | Named constants                       |
+| ----------------------------------------- | ----: | ----------------: | ------------------------------------- |
+| Admission, startup, socket opens          |   192 |                 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
+| Live reads, history pages, candles        |   240 |                 8 | `READ_BURST`, `READ_PER_SECOND`       |
+| Writes and their owned read prerequisites |   128 |                16 | `WRITE_BURST`, `WRITE_PER_SECOND`     |
 
 Sizing uses the eight-account maximum from the registered-account census above,
 not the 64-resident quota as expected usage. The normal-heavy control admits
@@ -1741,7 +1763,6 @@ server by its `callMethod` name, using the same list as LOCAL
 ## Candle server
 
 Placeholder for its owner, covering binary, port, health and env.
-
 
 ## DELEGATED action frames v1
 

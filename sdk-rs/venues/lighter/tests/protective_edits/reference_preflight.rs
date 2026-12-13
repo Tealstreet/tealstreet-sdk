@@ -788,3 +788,361 @@ fn address_receiver_foreign_frame_after_handoff_retains_the_accepted_write_fact(
         "{out:?}"
     );
 }
+
+fn frame_mark(e: &mut Engine<Lighter>, now: f64, mark: f64) {
+    let mut source = safe_cex_engine::Store::default();
+    let mut ticker = e.store().ticker("ETH").unwrap().clone();
+    ticker.mark = mark;
+    source.set_tickers(vec![ticker]);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), now);
+    source.write(&pending, &mut writer);
+    e.apply_frame(now, &writer.finish(), false).unwrap();
+}
+
+#[test]
+fn a_safe_mark_tick_after_the_native_proof_still_sends_the_edit() {
+    // TEALSTREET-NEXT-F7M: a frame or shared quote moving the mark to a value the new
+    // trigger is still safe against must not read as a stale reference.
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 100.5);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 1., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.5);
+}
+
+#[test]
+fn a_crossed_mark_tick_after_the_native_proof_still_refuses_before_any_write() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let reference = read(&mut e, NOW);
+    reply(&mut e, &reference, 200, MARK);
+    frame_mark(&mut e, NOW + 1., 85.);
+    let nonce = request(&mut e, NOW + 1., "nextNonce");
+    reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+        if error.outcome == Some(Outcome::NotSent) && error.message.contains("trigger crossed"))
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_safe_mark_move_during_the_public_read_is_kept_and_still_sends() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let r = read(&mut e, NOW);
+    e.handle(
+        NOW,
+        Event::HttpStart {
+            request: r.id,
+            status: 200,
+            headers: "",
+        },
+    );
+    e.handle(
+        NOW,
+        Event::HttpChunk {
+            request: r.id,
+            data: MARK.as_bytes(),
+        },
+    );
+    frame_mark(&mut e, NOW + 1., 90.);
+    e.handle(NOW + 2., Event::HttpEnd { request: r.id });
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 90.);
+}
+
+#[test]
+fn a_fresh_receipt_with_a_different_stored_mark_skips_the_read_and_checks_both() {
+    for (stored, sends) in [("95", true), ("84", false)] {
+        let (mut e, feeds, _) = boot();
+        // An index-only ticker row moves the stored mark without granting a receipt.
+        message(
+            &mut e,
+            feeds.public,
+            NOW + 1.,
+            &json!({"channel":"ticker/1","ticker":{"index_price":stored}}).to_string(),
+        );
+        assert_ne!(e.store().ticker("ETH").unwrap().mark, 100.);
+        amend(&mut e, NOW + 1.);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("orderBookDetails"))),
+            "{stored}: {out:?}"
+        );
+        assert_eq!(
+            out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+            sends,
+            "{stored}: {out:?}"
+        );
+        if !sends {
+            assert!(
+                out.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.outcome == Some(Outcome::NotSent))
+                ),
+                "{out:?}"
+            );
+            assert_eq!(
+                e.store().order("42").unwrap().status,
+                safe_cex_engine::model::OrderStatus::Open
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unknown_stored_mark_refuses_even_with_a_fresh_receipt() {
+    for stored in [0., f64::NAN] {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let reference = read(&mut e, NOW);
+        reply(&mut e, &reference, 200, MARK);
+        frame_mark(&mut e, NOW + 1., stored);
+        let nonce = request(&mut e, NOW + 1., "nextNonce");
+        reply_at(&mut e, NOW + 1., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx"))),
+            "{stored}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.outcome == Some(Outcome::NotSent) && error.message.contains("reference stale"))
+            ),
+            "{stored}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_stored_mark_with_a_fresh_receipt_reads_the_reference_first() {
+    let (mut e, feeds, _) = boot();
+    message(
+        &mut e,
+        feeds.public,
+        NOW + 1.,
+        &json!({"channel":"ticker/1","ticker":{"index_price":"0"}}).to_string(),
+    );
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 0.);
+    amend(&mut e, NOW + 2.);
+    let r = read(&mut e, NOW + 2.);
+    reply_at(&mut e, NOW + 2., &r, 200, MARK);
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.);
+}
+
+#[test]
+fn a_later_order_frame_with_the_same_native_row_keeps_the_exact_original() {
+    // TEALSTREET-NEXT-F7X: venue state is resent only when its rows change, so a frame
+    // that only re-dates the order must not strand the original captured before it.
+    let (mut e, _) = page(false, false);
+    let order = e.store().order("42").unwrap().clone();
+    order_frame(&mut e, NOW + 1., order, NOW + 500.);
+    assert_eq!(e.store().order("42").unwrap().last_update, NOW + 500.);
+    edit(&mut e, NOW + 2., false);
+    let reference = read(&mut e, NOW + 2.);
+    reply_at(&mut e, NOW + 2., &reference, 200, MARK);
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let write = request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(tx(&write)["TriggerPrice"], 8500);
+}
+
+/// An order-only frame, no venue state: the source's rows are not resent.
+fn order_frame(
+    e: &mut Engine<Lighter>,
+    now: f64,
+    mut order: safe_cex_engine::model::Order,
+    at: f64,
+) {
+    order.last_update = at;
+    let mut source = safe_cex_engine::Store::default();
+    source.upsert_order(order);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), now);
+    source.write(&pending, &mut writer);
+    e.apply_frame(now, &writer.finish(), false).unwrap();
+}
+
+#[test]
+fn a_retained_row_cannot_regrant_retired_provenance_through_an_order_only_frame() {
+    for unknown in [false, true] {
+        let (mut e, _) = page(false, false);
+        let before = e.store().order("42").unwrap().clone();
+        edit(&mut e, NOW, false);
+        let r = read(&mut e, NOW);
+        reply(&mut e, &r, 200, MARK);
+        let nonce = request(&mut e, NOW, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let modify = request(&mut e, NOW, "sendTx");
+        if unknown {
+            reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#);
+        } else {
+            ack(&mut e, &modify, NOW);
+        }
+        safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        // The pre-modify order, re-dated, matches the retained pre-modify row exactly.
+        order_frame(&mut e, NOW + 1., before, NOW + 500.);
+        e.handle(
+            NOW + 2.,
+            Event::Command(Command::AmendOrder {
+                command: 9,
+                id: "42".into(),
+                price: Some(84.),
+                amount: None,
+            }),
+        );
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::Http(_))),
+            "{unknown}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+                if error.outcome == Some(Outcome::NotSent))
+            ),
+            "{unknown}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_venue_state_retires_the_rows_it_replaced() {
+    let (mut e, _) = page(false, false);
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
+    writer.venue_state(&[0xff, 0xff, 0xff]);
+    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    let order = e.store().order("42").unwrap().clone();
+    order_frame(&mut e, NOW + 2., order, NOW + 500.);
+    edit(&mut e, NOW + 3., false);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 3.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.message.contains("exact standalone original unavailable"))
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_unreadable_venue_state_retires_the_originals_even_for_an_unchanged_order() {
+    // A native-only change (expiry, slippage price) never moves the stored order.
+    let (mut e, _) = page(false, false);
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
+    writer.venue_state(&[0xff, 0xff, 0xff]);
+    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    edit(&mut e, NOW + 2., false);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.message.contains("exact standalone original unavailable"))
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
+    // 0 acked; 1 Unknown through job retirement; 2 Unknown through submission_uncertain.
+    for outcome in 0..3 {
+        for unreadable in [false, true] {
+            let (mut e, frame) = page(false, false);
+            edit(&mut e, NOW, false);
+            let r = read(&mut e, NOW);
+            reply(&mut e, &r, 200, MARK);
+            let nonce = request(&mut e, NOW, "nextNonce");
+            reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+            let modify = request(&mut e, NOW, "sendTx");
+            // Venue state lands between the send and its outcome, clearing the cache.
+            if unreadable {
+                let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW);
+                writer.venue_state(&[0xff, 0xff, 0xff]);
+                e.apply_frame(NOW, &writer.finish(), false).unwrap();
+            } else {
+                e.apply_frame(NOW, &frame, true).unwrap();
+            }
+            match outcome {
+                0 => ack(&mut e, &modify, NOW),
+                1 => reply(&mut e, &modify, 429, r#"{"code":23000,"message":"rate"}"#),
+                _ => reply(&mut e, &modify, 200, r#"{"code":200}"#),
+            }
+            safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+            // Replay the pre-modify row, then a later account read that settles an
+            // Unknown modify's fence, so only the retirement can refuse the edit.
+            let later = NOW + 40_000.;
+            let order = e.store().order("42").unwrap().clone();
+            e.apply_frame(later, &frame, true).unwrap();
+            read_cover_frame(&mut e, later, order);
+            e.handle(
+                later + 1.,
+                Event::Command(Command::AmendOrder {
+                    command: 9,
+                    id: "42".into(),
+                    price: Some(84.),
+                    amount: None,
+                }),
+            );
+            let out = safe_cex_engine::test_support::prepared_actions(&mut e, later + 1.);
+            assert!(
+                !out.iter().any(|a| matches!(a, Action::Http(_))),
+                "{outcome}/{unreadable}: {out:?}"
+            );
+            assert!(
+                out.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+                    if error.message.contains("exact standalone original unavailable"))
+                ),
+                "{outcome}/{unreadable}: {out:?}"
+            );
+        }
+    }
+}
+
+/// The source's complete account orders read, sent at `sent`, still listing `order`.
+fn read_cover_frame(e: &mut Engine<Lighter>, sent: f64, order: safe_cex_engine::model::Order) {
+    use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
+    let mut source = safe_cex_engine::Store::default();
+    let read = OrderReadMark {
+        seq: source.order_read_sequence(),
+        sent,
+        epoch: 0,
+    };
+    let scope = OrderReadScope::Account {
+        key: "orders",
+        account: &["orders"],
+    };
+    source.commit_orders_read(read, scope, |_| true, vec![order], &[]);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), sent);
+    source.write(&pending, &mut writer);
+    e.apply_frame(sent, &writer.finish(), false).unwrap();
+}

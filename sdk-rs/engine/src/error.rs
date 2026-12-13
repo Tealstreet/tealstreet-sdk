@@ -673,6 +673,9 @@ pub struct VenueError {
     /// A stop or take-profit edit whose replacement was refused after its cancel landed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protection: Option<Protection>,
+    /// The closed shape of the order a failed amend targeted, for diagnostics only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amend_target: Option<AmendTarget>,
     /// A command's fallback whose words describe its outcome better than its first
     /// failed leg, without claiming `protection` (a put-back of unknown outcome).
     #[serde(skip)]
@@ -683,6 +686,100 @@ impl std::fmt::Debug for VenueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("VenueError { .. }")
     }
+}
+
+/// Closed facts about an amended order: no symbol, price or size.
+// Packed into one byte so the option fits VenueError's spare padding byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AmendTarget(std::num::NonZeroU8);
+
+impl AmendTarget {
+    pub fn new(
+        order_type: crate::model::OrderType,
+        reduce_only: bool,
+        market: MarketClass,
+    ) -> Self {
+        use crate::model::OrderType as T;
+        let order_type = match order_type {
+            T::Market => 0,
+            T::Limit => 1,
+            T::Conditional => 2,
+            T::StopLoss => 3,
+            T::TakeProfit => 4,
+            T::TrailingStopLoss => 5,
+        };
+        let market = match market {
+            MarketClass::Perp => 0,
+            MarketClass::BuilderPerp => 1,
+            MarketClass::Spot => 2,
+        };
+        // Bit 0 marks presence; bits 1..=3, 4 and 5..=6 hold the closed facts.
+        Self(
+            std::num::NonZeroU8::MIN
+                | ((market << 5) | (u8::from(reduce_only) << 4) | (order_type << 1)),
+        )
+    }
+
+    pub fn order_type(self) -> crate::model::OrderType {
+        use crate::model::OrderType as T;
+        match self.0.get() >> 1 & 0x07 {
+            0 => T::Market,
+            1 => T::Limit,
+            2 => T::Conditional,
+            3 => T::StopLoss,
+            4 => T::TakeProfit,
+            _ => T::TrailingStopLoss,
+        }
+    }
+
+    pub fn reduce_only(self) -> bool {
+        self.0.get() & 0x10 != 0
+    }
+
+    pub fn market(self) -> MarketClass {
+        match self.0.get() >> 5 & 0x03 {
+            0 => MarketClass::Perp,
+            1 => MarketClass::BuilderPerp,
+            _ => MarketClass::Spot,
+        }
+    }
+}
+
+impl std::fmt::Debug for AmendTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmendTarget")
+            .field("order_type", &self.order_type())
+            .field("reduce_only", &self.reduce_only())
+            .field("market", &self.market())
+            .finish()
+    }
+}
+
+impl Serialize for AmendTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            order_type: crate::model::OrderType,
+            reduce_only: bool,
+            market: MarketClass,
+        }
+        Fields {
+            order_type: self.order_type(),
+            reduce_only: self.reduce_only(),
+            market: self.market(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarketClass {
+    Perp,
+    /// A perp listed by a builder-deployed DEX (Hyperliquid HIP-3).
+    BuilderPerp,
+    Spot,
 }
 
 /// What a refused protective replacement left the position with.
@@ -772,6 +869,11 @@ impl VenueError {
 
     pub fn cause_code(mut self, code: ErrorCause) -> Self {
         self.cause_code = Some(code);
+        self
+    }
+
+    pub fn amend_target(mut self, target: AmendTarget) -> Self {
+        self.amend_target = Some(target);
         self
     }
 
@@ -1083,6 +1185,7 @@ const GUIDANCE_ACTIONS: &[&str] = &[
     "Check it before stopping it again",
     "Check your leverage before trying again",
     "Check your position mode before trying again",
+    "Check the setting before trying again",
 ];
 
 fn is_guidance(sentence: &str) -> bool {
@@ -1186,7 +1289,10 @@ pub fn carries_guidance(message: &str, text: &str) -> bool {
     let body = body.trim_end_matches('.');
     let lower = message.to_lowercase();
     let actions = lower.matches("check your open orders").count()
-        + lower.matches("check open orders").count();
+        + lower.matches("check open orders").count()
+        + lower
+            .matches("check the setting before trying again")
+            .count();
     message.contains(body)
         && !message.contains(".;")
         && !message.contains(".:")
@@ -1309,6 +1415,53 @@ fn stop_ended_text(
 mod tests {
     use super::*;
 
+    #[test]
+    fn amend_target_round_trips_every_order_type_reduce_only_and_market() {
+        use crate::model::OrderType as T;
+        for (order_type, order_type_json) in [
+            (T::Market, "market"),
+            (T::Limit, "limit"),
+            (T::Conditional, "conditional"),
+            (T::StopLoss, "stop_market"),
+            (T::TakeProfit, "take_profit_market"),
+            (T::TrailingStopLoss, "trailing_stop_market"),
+        ] {
+            for reduce_only in [false, true] {
+                for (market, market_json) in [
+                    (MarketClass::Perp, "perp"),
+                    (MarketClass::BuilderPerp, "builderPerp"),
+                    (MarketClass::Spot, "spot"),
+                ] {
+                    let target = AmendTarget::new(order_type, reduce_only, market);
+                    assert_eq!(
+                        (target.order_type(), target.reduce_only(), target.market()),
+                        (order_type, reduce_only, market)
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&target).unwrap(),
+                        format!(
+                            r#"{{"orderType":"{order_type_json}","reduceOnly":{reduce_only},"market":"{market_json}"}}"#
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amend_target_serializes_named_facts_and_keeps_one_byte_option() {
+        let error = VenueError::new("x").amend_target(AmendTarget::new(
+            crate::model::OrderType::StopLoss,
+            true,
+            MarketClass::BuilderPerp,
+        ));
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["amendTarget"],
+            serde_json::json!({"orderType": "stop_market", "reduceOnly": true, "market": "builderPerp"})
+        );
+        assert_eq!(std::mem::size_of::<Option<AmendTarget>>(), 1);
+    }
+
     /// A settings write's detail goes before its one action, as for orders (ECJ).
     #[test]
     fn settings_actions_stay_last() {
@@ -1321,10 +1474,8 @@ mod tests {
         ] {
             let text = format!("We couldn’t confirm this {what} change. {action}");
             assert_eq!(
-                join_note(&text, &format!("{text}; unconfirmed request {{}}")),
-                format!(
-                    "We couldn’t confirm this {what} change; unconfirmed request {{}}. {action}"
-                )
+                join_note(&text, &format!("{text}; 2 orders were placed")),
+                format!("We couldn’t confirm this {what} change; 2 orders were placed. {action}")
             );
         }
     }
@@ -1685,6 +1836,23 @@ mod venue_message_tests {
 #[cfg(test)]
 mod gone_detail_tests {
     use super::*;
+
+    #[test]
+    fn setting_guidance_requires_exactly_one_action() {
+        let setting = "We couldn’t confirm this change. Check the setting before trying again.";
+        assert!(carries_guidance(setting, setting));
+        assert!(carries_guidance(&with_detail(setting, "HTTP 502"), setting));
+        for action in [
+            "Check the setting before trying again.",
+            "Check your open orders before trying again.",
+            "Check Open Orders before retrying.",
+        ] {
+            assert!(!carries_guidance(&format!("{setting} {action}"), setting));
+        }
+        let order = "We couldn’t confirm this change. Check your open orders before trying again.";
+        assert!(carries_guidance(order, order));
+        assert!(!carries_guidance(&format!("{order} {order}"), order));
+    }
 
     fn actions(text: &str) -> usize {
         let lower = text.to_lowercase();

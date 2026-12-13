@@ -320,6 +320,17 @@ export const CAPABILITY_METHODS = {
 /** What this venue can answer. The only supported way to ask; never inspect the methods. */
 export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> & Partial<EngineCapabilities>;
 
+/**
+ * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
+ * position (TEAL-486). Unknown is false: no record yet, an older engine, or an unverified venue.
+ * It describes derivative markets; for spot symbols on `hyperliquid` read each order's `reduceOnly`.
+ */
+export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.enforcesReduceOnly === true;
+
+/** Unknown and older market metadata never grants closing credit. */
+export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
+
 export type OrderBookFrameRejection = { stream: 'orderBook'; symbol: string; error: unknown };
 export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: string; error: unknown };
 
@@ -558,6 +569,8 @@ export interface Exchange {
   fetchPublicTrades: (symbol: string, limit?: number) => Promise<PublicTrade[]>;
   getActiveTickerSymbols: () => string[];
   setActiveTickerSymbols: (symbols: string[]) => void;
+  /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
+  setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1706,6 +1719,7 @@ export class BaseExchange implements Exchange {
     this.off('grafana-pws');
     this.off('grafana-pws-sub');
     this.off('ws-diagnostic');
+    this.off('host-diagnostic');
 
     this.store.reset();
   }

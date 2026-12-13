@@ -1014,9 +1014,6 @@ impl Venue for Okx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn capture_http_reconciliation(
         &self,
@@ -1108,6 +1105,7 @@ impl Venue for Okx {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Okx,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Okx,
             quantity_units: safe_cex_engine::QuantityUnits::ContractCount,
@@ -1441,6 +1439,11 @@ impl Venue for Okx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: matches!(
+                            kind,
+                            InstrumentType::Swap | InstrumentType::Futures
+                        ),
                         taker_fee: None,
                         maker_fee: None,
                     });

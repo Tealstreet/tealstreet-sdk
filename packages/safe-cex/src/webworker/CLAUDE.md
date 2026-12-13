@@ -77,6 +77,10 @@ main-thread caller emits the one `write.timing` event. See
 The browser main thread owns public time polling. It synchronizes once per
 tab, then sends the `sync-time` payload with the measured epoch milliseconds
 to every local worker; `store.webworker.ts` applies it before exchange routing.
+Senders stamp `sentAtMs` (`utils/syncTimePush.ts`) and the receiver ages the
+reading by its queue time, since a throttled tab once delivered it 12 s late
+(F7T). A negative age counts as 0. A push over 60 s old is dropped once the
+worker has a clock; the first one is applied aged, since startup waits on it.
 Do not make each exchange worker call the public endpoint: one tab may have
 many accounts, and foreground/page-show handling already forces a fresh
 main-thread sync after sleep.
@@ -377,9 +381,11 @@ phase tag and never ship it. Counts from this tag are a floor, not a census.
   postMessaging `{op: '<event>', data: [...args]}` for a fixed
   set (`error`, `warning`, `log`, `exec-log`, `exec-result`,
   `chaser:complete`, `grafana-info`, `grafana-error`, `grafana-pws`, `grafana-pws-sub`,
-  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`). The latter
-  carries one sanitized `WsDiagnosticEvent` object and remains default-off via
-  `__workerConfig.wsDiagnosticsEnabled`. Adding a new
+  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`,
+  `host-diagnostic`). `ws-diagnostic` carries one sanitized `WsDiagnosticEvent`
+  object and remains default-off via `__workerConfig.wsDiagnosticsEnabled`.
+  `host-diagnostic` carries the wasm host's closed `host.observer_failed` record;
+  it is deliberately not `error`, which the page toasts. Adding a new
   bridged event requires adding it both to the worker-side
   forwarder in `_setupExchangeEventListeners` and the main-side
   `workerListener` switch in `exchangeAccountController.ts`, plus

@@ -77,6 +77,8 @@ pub(crate) fn read(
             params,
             at,
             resent: false,
+            clock_resend: false,
+            resent_clock: None,
             custody: None,
         },
     )
@@ -121,6 +123,8 @@ pub(crate) fn public(
         params,
         at,
         resent: true,
+        clock_resend: false,
+        resent_clock: None,
         custody: Some(Custody::Public(context.clone())),
     };
     let id = cx
@@ -177,6 +181,8 @@ pub(crate) fn session_write(
         params,
         at: None,
         resent: true,
+        clock_resend: false,
+        resent_clock: None,
         custody: Some(Custody::Session(context.clone())),
     };
     cx.request_signed_managed(

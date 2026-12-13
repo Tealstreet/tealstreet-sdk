@@ -52,6 +52,7 @@ export function installNativeStartupFrames(
 }
 
 const readyMarket: StoreData['markets'][number] = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

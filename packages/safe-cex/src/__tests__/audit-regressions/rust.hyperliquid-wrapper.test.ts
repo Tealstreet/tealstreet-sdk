@@ -15,6 +15,7 @@ import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
 const CLOID = '0x0123456789abcdef0123456789abcdef';
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC',
   symbol: 'BTC-PERP',
   base: 'BTC',
@@ -165,6 +166,17 @@ describe('Rust Hyperliquid wrapper', () => {
     expect(json).not.toContain('private-key');
     expect(exchange.options).not.toHaveProperty('secret');
     expect(JSON.parse(capsule!)).toEqual({ primary: { secret: 'private-key', secretEncoding: 'hex' } });
+  });
+
+  it.each([
+    { options: { builderFeeExempt: true }, expected: true },
+    { options: { builderFeeExempt: false }, expected: false },
+    { options: {}, expected: false },
+  ])('forwards the one builder-fee switch into the engine JSON: %j', async ({ options, expected }) => {
+    const { exchange, construct } = setup({ applicationId: 'master-wallet', ...options });
+    await exchange.start();
+    const [, json] = construct.mock.calls[0];
+    expect(JSON.parse(json).builderFeeExempt).toBe(expected);
   });
 
   it.each([

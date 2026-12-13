@@ -76,6 +76,8 @@ impl Harness {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -622,6 +624,29 @@ fn builder_zero_rate_omits_attribution_and_testnet_placeholder_disables_it() {
     assert!(!h.take(Method::Post).url.contains("builder="));
 }
 
+/// Off case: `v3_builder_maker_taker_brackets_and_per_order_stp_are_exact_decimals`.
+#[test]
+fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
+    let mut options = v3_options();
+    options.builder_fee_exempt = true;
+    // An exempt account never validates the fee config it does not send.
+    options.builder_fee_rate_taker = Some("1e-4".into());
+    let mut h = Harness::options(options);
+    let mut opts = limit();
+    opts["timeInForce"] = json!("PostOnly");
+    opts["stopLoss"] = json!(9000);
+    h.place(opts);
+    let entry = h.take(Method::Post);
+    assert!(entry.url.contains("/fapi/v3/order?"), "{}", entry.url);
+    assert!(!entry.url.contains("builder="), "{}", entry.url);
+    assert!(!entry.url.contains("feeRate="), "{}", entry.url);
+    h.reply(entry, r#"{"orderId":1}"#);
+    let bracket = h.take(Method::Post);
+    assert!(bracket.url.contains("type=STOP_MARKET"), "{}", bracket.url);
+    assert!(!bracket.url.contains("builder="), "{}", bracket.url);
+    assert!(!bracket.url.contains("feeRate="), "{}", bracket.url);
+}
+
 #[test]
 fn invalid_v3_builder_config_fails_before_any_order() {
     for rate in [
@@ -657,6 +682,27 @@ fn documented_stp_account_read_and_write_use_v3_endpoint() {
     assert!(write.url.contains("/fapi/v3/stpMode?stpMode=EXPIRE_BOTH&"));
     h.reply(write, r#"{"code":200,"msg":"success"}"#);
     assert!(h.result(2).is_ok());
+}
+
+#[test]
+fn an_unconfirmed_stp_mode_change_names_the_setting() {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let mut h = Harness::options(v3_options());
+    h.command(Command::SetStpMode {
+        command: 3,
+        mode: StpMode::ExpireBoth,
+    });
+    let write = h.requests.remove(0);
+    assert_eq!(write.method, Method::Post);
+    assert!(write.url.contains("/fapi/v3/stpMode?"));
+    h.reply_status(
+        write,
+        503,
+        r#"{"msg":"Unknown error, please check your request or try again later."}"#,
+    );
+    let error = h.result(3).as_ref().unwrap_err();
+    assert!(error.contains(safe_cex_engine::SETTING_GUIDANCE), "{error}");
+    assert!(!error.contains("open orders"), "{error}");
 }
 
 #[test]

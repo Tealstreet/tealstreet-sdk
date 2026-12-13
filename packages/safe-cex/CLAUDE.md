@@ -92,9 +92,17 @@ remain observable through the general account-construction warning.
 
 Settled native write errors retain their captured, closed host `command` name.
 Worker serialization and `classifiedError` preserve it; `exchangeErrorTags`
-emits only allowlisted `error_command` values. This is caller-operation evidence,
+emits only allowlisted `error_command` values. A failed engine READ (a 120 s
+`COMMAND_TIMEOUT` included) keeps its op as `readCommand` and the tag
+`error_read_command`, from a closed read list; `command` stays write-only, so
+`isTransportFailure` is unchanged (TEALSTREET-NEXT-F3T). This is caller-operation evidence,
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
+
+A failed amend may carry closed `amendTarget: { orderType, reduceOnly, market }`
+(engine `AmendTarget`; market is `perp`, `builderPerp` or `spot`, never a symbol).
+Host, worker clone and `classifiedError` keep it; `exchangeErrorTags` emits
+`amend_order_type`, `amend_reduce_only` and `amend_market`. Hyperliquid sets it.
 
 `classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
 caller warning presentation. Its NotSent/no-effects contract is documented in
@@ -882,7 +890,12 @@ protocol UTC fallback; small corrections preserve venue calibration, while a
 > EngineHost drains it outside HTTP handoffs before the next Rust call. A detected
 > step also defers a shared server-time resync to refresh the cached wall-clock
 > offset. This permits a one-off request in browser workers; ordinary worker sync
-> still uses page pushes. Resync notifications run after the current handoff. Journal
+> still uses page pushes. Resync notifications run after the current handoff.
+> A host sync is advisory: a disposed host, or one whose algo owner moved to a
+> replacement worker, ignores it, and only the engine's explicit `false` is a
+> refusal. The exchange's clock listener logs a refused sync as a warning and keeps
+> the previous clock; it never kills the engine or escapes the shared listeners
+> (TEALSTREET-NEXT-DYX). Journal
 > UTC bounds and scheduled-cancel validation still use synchronized wall time.
 > Explicit host/recording transports retain their own clock; native servers supply
 > their OS clock and own its synchronization. See `docs/plans/callers/engine-monotonic-deadlines.md`. There is no per-venue
@@ -1095,6 +1108,11 @@ the mirror, and the tier methods forward to the worker
 capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
+
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
 
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
@@ -1440,7 +1458,13 @@ SDK.
   Hyperliquid (+spot), TxFlow (testnet plain Limit/Market). **Hyperliquid honors every shape**, stops and brackets
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
-  cloid. It also mints a cloid for every order it places, caller ID or not.
+  cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
+  ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
+  native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling
+  distinctness within an ASCII caller bracket even if randomness repeats. Unrelated user-selected IDs are
+  not globally reserved. Short minted output is padded before prefix/marker application, within native limits. Hyperliquid also mints a cloid for every order it places,
+  caller ID or not.
   **Rejecting venues**: AsterDEX, HyroTrader, Kraken (+spot),
   Lighter, MEXC, Polymarket.
 - **No broker prefix is composed onto a caller ID.** The generated paths keep
@@ -2239,7 +2263,10 @@ keep payload-signed REST there. The native short-lived token
 or the `auth` query parameter only on that deployment's exact API origin and this
 explicit method/path allowlist:
 GET `/api/v1/trades`, `/api/v1/accountInactiveOrders`, `/api/v1/accountActiveOrders`,
-`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs); POST `/api/v1/changeAccountTier` (the existing user setting).
+`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs),
+`/api/v1/nextNonce` and `/api/v1/account` (a guarded stop/TP edit signs its nonce and builder-approval
+reads; TEAL-514); POST `/api/v1/changeAccountTier` (the existing user setting). A signed Lighter read
+added on the Rust side needs its path here, or every browser user on the public proxy is refused at bind.
 Every other venue credential header and every `signature`/`sign` query parameter
 is refused, including on Lighter. Binding repeats the check on the signer's final
 URL, query tokens and venue headers before raw binding; refusal releases the
@@ -2351,8 +2378,22 @@ derivatives, so balance, margin and positions stay one view. A venue with a sepa
 options account gets its own exchange name instead. Option markets carry
 `Market.option`; the chain list, one chain's quotes and account greeks come from
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
-perp ticker path is unchanged when options are on.
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
+
+**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+A chain is about 1,000 options per underlying, so an option ticker enters the store's
+ticker table only for an option the account holds or has a live order on (the engine
+adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
+or one a chain view registered with `RustEngineExchange.setOptionInterest(viewId, symbols)`
+(worker: `ui:state` with `optionInterest: { viewId, symbols }`). Each view's window is
+capped at `OPTION_VIEW_WINDOW` (1,024); views count apart, so closing one (`symbols: []`)
+never stops another's rows. Views merge into the `setTickerSymbols` set without changing
+`getActiveTickerSymbols()`. The rest of a chain is `fetchOptionChain` when a view opens or
+the expiry changes, never polled. A venue's non-option tickers ignore option symbols in
+that set, and the shared public feed never lets an "every ticker" demand (empty) drop
+another account's options; an account on the shared feed names its own held options there.
+Hosted connections' upstream option interest is a separate server change (TEAL-439).
+Venue contract: `docs/plans/callers/option-tickers.md`.
 
 **A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
 IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.
@@ -2446,6 +2487,17 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token freshness**: browser/worker caches and custom refresh caches
+  renew within 60 seconds of expiry, using the same margin as scheduled refresh.
+  Every lookup rechecks wall time after suspension; a near-expiry token cannot
+  satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  A custom callback's result that reads expired locally triggers one shared,
+  rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
+  true })`, never the local clock) and is handed on only if the measured offset
+  makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
+  a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
+  cache in the refresh window.
+  Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
   a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
@@ -2997,3 +3049,20 @@ resumes held reads in place, while network/wake socket recovery keeps the hold.
 Worker startup also retains this held engine and finishes its startup pipeline
 after explicit reconnect succeeds, without reconstructing the account.
 Other startup failures retain their existing disposal and single-use behavior.
+
+## Venue account claims (`src/venueAccounts/`, TEAL-573)
+
+Affiliate attribution joins a fill to its trader through `venue_accounts`, which
+only a client running in the user's own session can write (`POST
+/api/historical-ingest/venue-account`, cookie or Bearer). Every client claims
+through ONE implementation, `createVenueAccountClaimer`: web (NX
+`claimVenueAccounts.ts`, mobile through its sync) and the CLI
+(`apps/cli/src/venue-claims.ts`) supply only how to send the request with their
+session and where their one telemetry line goes. `venueAccounts.ts` resolves the
+venue-side id (Hyperliquid wallet, `mainnet:`/`robinhood:` Lighter index); a
+Lighter account configured by L1 address names its index only through the
+engine's `getAccount`, which the claimer asks once per engine. Never infer a
+link server-side (from `l1_address` or anything else). A report never carries
+the venue account id: a wallet or account index is customer data. After the
+Copybara import, NX `venue-data` re-exports `venueAccounts.ts` under its revenue
+names and web's `claimVenueAccounts.ts` becomes a thin host over the claimer.

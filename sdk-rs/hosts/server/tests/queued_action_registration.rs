@@ -53,6 +53,7 @@ async fn cancellation_binding(pending: bool) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX / 1000)),
                 resume_from: Some("fixture-resume".into()),
                 resumable: true,
+                builder_fee_exempt: false,
             };
             let mut session = Session::new(
                 registry.clone(),

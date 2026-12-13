@@ -1019,6 +1019,23 @@ fn drop_released_restores(rows: &mut Vec<Value>, released: impl Fn(&str) -> bool
     dropped
 }
 
+/// A chase or TWAP start refused for its option symbol (TEAL-426): nothing
+/// started. The whole refusal must match the requested symbol's, so an error
+/// that merely echoes the refusal's words cannot settle a receipt notSent.
+fn is_option_start_refusal(op: &str, data: &str, error: &str) -> bool {
+    let (algo, path) = match op {
+        "chaser:start" => ("Chase", "/symbol"),
+        "twap:start" => ("TWAP", "/activeMarket/symbol"),
+        _ => return false,
+    };
+    serde_json::from_str::<Value>(data)
+        .ok()
+        .as_ref()
+        .and_then(|data| data.pointer(path))
+        .and_then(Value::as_str)
+        .is_some_and(|symbol| error == safe_cex_algos::option_refusal(algo, symbol))
+}
+
 /// An algo's reply as the worker posted it: `{op, data}` with `data` verbatim.
 /// The web spreads an array `data` into listener arguments and wraps a lone
 /// value, so wrapping here nested arrays and turned `twap:stateUpdate`'s
@@ -1928,9 +1945,12 @@ pub(crate) async fn run_with_identity(
                         }
                         None => serde_json::json!({"message": "unhandled op"}),
                     };
-                    let amend_refusal = if matches!(op.as_str(), "chaser:amend" | "twap:amend") {
-                        match &dispatched { Some(Err(error)) => Some(error.clone()), _ => None }
-                    } else { None };
+                    // An option refusal at start (TEAL-426) also started nothing.
+                    let amend_refusal = match &dispatched {
+                        Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
+                            || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
+                        _ => None,
+                    };
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());
@@ -2332,6 +2352,50 @@ fn error_kind(kind: &str) -> Option<ErrorKind> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_start_refused_for_its_own_option_symbol_settles_not_sent() {
+        let chase = json!({"symbol":"BTC-27DEC26-100000-C"}).to_string();
+        let twap = json!({"activeMarket":{"symbol":"BTC-27DEC26-100000-C"}}).to_string();
+        let chase_refusal = safe_cex_algos::option_refusal("Chase", "BTC-27DEC26-100000-C");
+        let twap_refusal = safe_cex_algos::option_refusal("TWAP", "BTC-27DEC26-100000-C");
+        assert!(is_option_start_refusal(
+            "chaser:start",
+            &chase,
+            &chase_refusal
+        ));
+        assert!(is_option_start_refusal("twap:start", &twap, &twap_refusal));
+        // Any other op, even with the same words, keeps the unknown receipt.
+        assert!(!is_option_start_refusal(
+            "chaser:amend",
+            &chase,
+            &chase_refusal
+        ));
+        assert!(!is_option_start_refusal("exec", &chase, &chase_refusal));
+        assert!(!is_option_start_refusal(
+            "twap:start",
+            &twap,
+            &chase_refusal
+        ));
+        // A symbol echoing the refusal's words cannot pass for one.
+        let echo = "X isn’t available for options: BTCUSDT is an option market. Place a limit order instead.";
+        let spoof = json!({"symbol": echo}).to_string();
+        assert!(!is_option_start_refusal(
+            "chaser:start",
+            &spoof,
+            &format!("Order for {echo} was refused")
+        ));
+        assert!(!is_option_start_refusal(
+            "chaser:start",
+            &chase,
+            &format!("{chase_refusal} (venue said)")
+        ));
+        assert!(!is_option_start_refusal(
+            "chaser:start",
+            "not json",
+            &chase_refusal
+        ));
+    }
 
     #[test]
     fn a_retrying_warning_is_not_replayed_once_its_cancel_ended() {

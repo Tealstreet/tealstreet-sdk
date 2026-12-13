@@ -12,6 +12,11 @@ import {
   type Balance,
 } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
+import { LINEAR_BTCUSDT } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import { resetCliEnforcedRiskLedgers } from '../../order/enforcedRisk/gate';
+import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
+import { cliLedgerOf } from '../../order/enforcedRisk/ledger';
 
 function pos(p: Partial<Position> = {}): Position {
   return {
@@ -108,6 +113,7 @@ describe('MEXC native swarm quantities', () => {
     ex.name = 'mexc';
     ex.store.markets = [
       {
+        reduceOnlyMarket: false,
         symbol: 'DOGEUSDT',
         id: 'DOGE_USDT',
         base: 'DOGE',
@@ -348,10 +354,7 @@ describe('SwarmCommand — suffix-USD size regression', () => {
       ...(ex.store!.markets ?? []),
       { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
-    ex.store!.tickers = [
-      ...(ex.store!.tickers ?? []),
-      { symbol: '1000USDT', last: 0.5 } as never,
-    ];
+    ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
     await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex));
     const orders = placedOrders(ex);
     expect(orders).toHaveLength(5);
@@ -371,9 +374,7 @@ describe('SwarmCommand — suffix-USD size regression', () => {
       const store = new MemoryPreprocessStore();
       // Each slice = $1000 / 50000 / 5 = 0.004 BTC. Limit 0.001 → blocked.
       store.setFatfinger('BTCUSDT', 0.001);
-      const r = await cmd.execute(
-        ctx(['swarm', 'buy', '1000$', 'into', '5'], ex, 'BTCUSDT', store),
-      );
+      const r = await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex, 'BTCUSDT', store));
       expect(r.success).toBe(false);
       expect(r.error).toMatch(/fatfinger/);
       expect(ex.placeOrder).not.toHaveBeenCalled();
@@ -383,9 +384,7 @@ describe('SwarmCommand — suffix-USD size regression', () => {
       const ex = makeExchange();
       const store = new MemoryPreprocessStore();
       store.setFatfinger('BTCUSDT', 0.005);
-      const r = await cmd.execute(
-        ctx(['swarm', 'buy', '1000$', 'into', '5'], ex, 'BTCUSDT', store),
-      );
+      const r = await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex, 'BTCUSDT', store));
       expect(r.success).toBe(true);
     });
   });
@@ -467,5 +466,78 @@ describe('SwarmCommand — budget', () => {
     const r = await cmd.execute(ctx(['swarm', 'sell', '$1000', 'into', '5', 'reduce'], ex, 'BTCUSDT', store));
     expect(r.success).toBe(true);
     expect(store.getBudgetSpent()).toBe(0);
+  });
+});
+
+describe('SwarmCommand — options (TEAL-426)', () => {
+  const option = (info: Record<string, unknown>, terms?: Record<string, unknown>) => ({
+    symbol: 'BTC-27DEC26-100000-C',
+    base: 'BTC',
+    quote: 'USDT',
+    precision: { amount: 0.01, price: 5 },
+    info,
+    ...(terms && { option: terms }),
+  });
+  const refusal =
+    'Swarm isn’t available for options: BTC-27DEC26-100000-C is an option market. Place a limit order instead.';
+
+  for (const [label, market] of [
+    ['instrumentKind CALL', option({ instrumentKind: 'CALL' })],
+    ['instrumentKind PUT', option({ instrumentKind: 'PUT' })],
+    ['option terms', option({}, { right: 'call' })],
+  ] as const) {
+    for (const args of [
+      ['swarm', 'buy', 'BTC-27DEC26-100000-C', '$1000', 'into', '3'],
+      ['swarm', 'buy', '$1000', 'into', '3', 'BTC-27DEC26-100000-C'],
+    ]) {
+      it(`refuses an option market (${label}, ${args.join(' ')}) before placing anything`, async () => {
+        const ex = makeExchange();
+        (ex.store!.markets as unknown[]).push(market);
+        ex.store!.tickers!.push({ symbol: 'BTC-27DEC26-100000-C', last: 1200 } as never);
+        const r = await new SwarmCommand().execute(ctx(args, ex));
+        expect(r.success).toBe(false);
+        expect(r.error).toBe(refusal);
+        expect(ex.placeOrder).not.toHaveBeenCalled();
+      });
+    }
+  }
+
+  it('still splits a perp while an option market is listed', async () => {
+    const ex = makeExchange();
+    (ex.store!.markets as unknown[]).push(option({ instrumentKind: 'CALL' }));
+    const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$1000', 'into', '3'], ex));
+    expect(r.success).toBe(true);
+    expect(ex.placeOrder).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
+  it('settles every gated rung by the venue answer: it prepares before reading placeOrder', async () => {
+    resetCliEnforcedRiskLedgers();
+    setCliEnforcedRiskHost({
+      readSettings: () => ({
+        status: 'known',
+        settings: { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true },
+        plannedStops: { main: { BTCUSDT: { long: 59_000 } } },
+      }),
+      accountOf: () => 'main',
+      report: vi.fn(),
+    });
+    try {
+      const ex = makeExchange();
+      ex.store.markets = [{ ...LINEAR_BTCUSDT, reduceOnlyMarket: true }];
+      ex.store.loaded = { positions: true } as never;
+      ex.store.tickers = [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 } as never];
+      const venue = ex.placeOrder as ReturnType<typeof vi.fn>;
+      const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$300', 'into', '3'], ex));
+      expect(r.success).toBe(true);
+      expect(venue).toHaveBeenCalledTimes(3);
+      expect(venue.mock.calls.every(([order]) => order.stopLoss === 59_000)).toBe(true);
+      // each reservation carries its venue id: a send that bypassed the wrapper would hold none
+      expect(cliLedgerOf('main').sends.map((r) => r.venueOrderIds)).toEqual([['order-1'], ['order-1'], ['order-1']]);
+    } finally {
+      setCliEnforcedRiskHost(undefined);
+      resetCliEnforcedRiskLedgers();
+    }
   });
 });

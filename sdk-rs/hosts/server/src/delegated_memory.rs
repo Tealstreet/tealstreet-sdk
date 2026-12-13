@@ -17,8 +17,13 @@ pub(crate) fn health_detail() -> serde_json::Value {
 
 pub(crate) fn warn_locking_unavailable() {
     if LOCKING_STATUS.swap(2, std::sync::atomic::Ordering::AcqRel) != 2 {
-        crate::state::Log::warn(
+        crate::state::Log::error(
             "DELEGATED memory locking unavailable; continuing with unlocked key memory; inspect the memory lock limit",
+            &crate::telemetry::Report {
+                kind: "delegated.memory_lock_unavailable",
+                summary: "DELEGATED memory locking unavailable",
+                ..Default::default()
+            },
         );
     }
 }
@@ -314,9 +319,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_mlock_warns_without_refusing_a_copy() {
+    fn unavailable_mlock_logs_error_without_refusing_a_copy() {
         let output = succeeds("unlocked");
         let stderr = String::from_utf8(output.stderr).unwrap();
+        let log: serde_json::Value = serde_json::from_str(
+            stderr
+                .lines()
+                .find(|line| line.contains("DELEGATED memory locking unavailable"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(log["level"], "error");
+        assert_eq!(log["kind"], "delegated.memory_lock_unavailable");
         assert_eq!(
             stderr
                 .matches("DELEGATED memory locking unavailable; continuing")

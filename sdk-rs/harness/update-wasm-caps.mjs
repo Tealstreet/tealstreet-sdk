@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { readWasmCaps } from './artifact-census.mjs';
+import { readWasmCaps, readWasmCapsShape } from './artifact-census.mjs';
 import { validateCiWasm } from './ci-wasm.mjs';
 import { nextWasmCap, reserveTargetCap, WASM_CAPS_PATH } from './wasm-budget.mjs';
 
@@ -109,7 +109,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     throw new Error('Expected --artifacts DIR --root CHECKOUT --source-head SHA --run-id ID');
   const capsPath = resolve(values.caps ?? WASM_CAPS_PATH);
   const caps = readWasmCaps(readFileSync(capsPath, 'utf8'));
-  const mergeWith = (values.merge ?? []).filter((path) => existsSync(path)).map((path) => readWasmCaps(readFileSync(path, 'utf8')));
+  const mergeWith = (values.merge ?? []).filter((path) => existsSync(path)).map((path) => readWasmCapsShape(readFileSync(path, 'utf8')));
   // Validate with the measured tree's own ci-wasm.mjs: its build-input list defines
   // the fingerprint that run sealed, and master's list may since have grown.
   const root = resolve(values.root);

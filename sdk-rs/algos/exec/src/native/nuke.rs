@@ -3,6 +3,9 @@ use crate::{Host, protection, rows};
 use safe_cex_engine::command::decode_command;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
+// TEAL-426: only the option families link nuke's option close.
+#[cfg(feature = "options")]
+mod options;
 pub(super) struct NukeGuard(pub Rc<Cell<bool>>);
 impl Drop for NukeGuard {
     fn drop(&mut self) {
@@ -18,6 +21,8 @@ impl Adapter {
         let mut cancelled = 0;
         let mut swept = 0;
         let mut cancelled_symbols = Vec::new();
+        #[cfg(feature = "options")]
+        let mut uncancelled = Vec::new();
         let mut close_failures = Vec::new();
         // Running chasers and TWAPs would place again after the cancels below, so a
         // close-all would not close all: stop them first, waiting for their cancels.
@@ -59,14 +64,36 @@ impl Adapter {
                         cancelled += 1;
                         cancelled_symbols.push(target);
                     }
-                    Err(error) => failures.push(named(error, "cancel", &target)),
+                    Err(error) => {
+                        failures.push(named(error, "cancel", &target));
+                        #[cfg(feature = "options")]
+                        uncancelled.push(target);
+                    }
                 }
             }
         }
         if !matches!(mode, "orders" | "ord") {
+            // Options first, apart: each closes once and is reported, never retried.
+            #[cfg(feature = "options")]
+            let option_attempts = match self.close_options_once(mode, uncancelled).await {
+                Ok(round) => {
+                    completed += round.completed;
+                    cancelled += round.cancelled;
+                    closed += round.closed;
+                    failures.extend(round.failures);
+                    ids.extend(round.ids);
+                    round.attempts
+                }
+                Err(partial) => {
+                    ids.extend(partial);
+                    return Err(
+                        json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
+                    );
+                }
+            };
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
-            let mut positions = open_positions(&self.snapshot());
+            let mut positions = self.open_closable();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -109,7 +136,7 @@ impl Adapter {
                         safe_cex_algos::executor::sleep_ms(NUKE_READ_SETTLE_MS).await;
                         let remaining = NUKE_FLAT_SETTLE_MS - NUKE_READ_SETTLE_MS;
                         for _ in 0..remaining / NUKE_CLOSE_RETRY_MS {
-                            if open_positions(&self.snapshot()).is_empty() {
+                            if self.open_closable().is_empty() {
                                 break;
                             }
                             safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
@@ -121,11 +148,16 @@ impl Adapter {
                         );
                     }
                     let read = self.read_fresh_positions().await;
-                    let store_open = open_positions(&self.snapshot());
+                    let store_open = self.open_closable();
                     let open = match read {
                         Ok(answer) => {
                             skipped = answer.skipped;
-                            answer.open
+                            // Options are closed once, above, and reported below.
+                            #[cfg(feature = "options")]
+                            let open = self.without_option_rows(answer.open);
+                            #[cfg(not(feature = "options"))]
+                            let open = answer.open;
+                            open
                         }
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
@@ -178,7 +210,7 @@ impl Adapter {
                 }
                 // Retry only a failed close whose position still shows open; a
                 // close that succeeded behind a lagging store is never resent.
-                let open = open_positions(&self.snapshot());
+                let open = self.open_closable();
                 failed.retain(|(position, _)| {
                     open.iter().any(|row| {
                         row["symbol"] == position["symbol"] && row["side"] == position["side"]
@@ -201,6 +233,15 @@ impl Adapter {
                 failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
             }
             failures.append(&mut close_failures);
+            #[cfg(feature = "options")]
+            match self.options_left_open(option_attempts).await {
+                Some(mut left) => failures.append(&mut left),
+                None => {
+                    return Err(
+                        json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
+                    );
+                }
+            }
             if !skipped.is_empty() {
                 failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {} on no listed market", skipped.join(", "))}));
             }
@@ -280,6 +321,14 @@ impl Adapter {
             }
             Err(error)
         }
+    }
+    /// The open positions the close rounds close and retry. Options are closed
+    /// once, apart, and never retried (TEAL-426).
+    fn open_closable(&self) -> Vec<Value> {
+        let open = open_positions(&self.snapshot());
+        #[cfg(feature = "options")]
+        let open = self.without_options(open);
+        open
     }
     /// The traded symbols, each with its cancel: open orders, open positions and
     /// the host's attempted placements; on a venue-wide cancel, that cancel alone.

@@ -105,8 +105,15 @@ impl Original {
                 || self.working_type.as_deref()
                     == order.trigger_type.and_then(|s| working_type(s).ok()))
     }
-    pub(super) fn params(&self) -> Option<Params> {
-        if !self.quantity.is_finite() || self.quantity <= 0.0 {
+    /// `held` is the opposite position's size: a full-position stop reads quantity 0,
+    /// and BingX swap still requires `quantity` beside `closePosition`, as placement sends.
+    pub(super) fn params(&self, held: Option<f64>) -> Option<Params> {
+        let quantity = if self.close_position && self.quantity == 0.0 {
+            held?
+        } else {
+            self.quantity
+        };
+        if !quantity.is_finite() || quantity <= 0.0 {
             return None;
         }
         let mut p = Params::new()
@@ -114,7 +121,7 @@ impl Original {
             .str("type", &self.native_kind)
             .str("side", &self.side)
             .str("positionSide", &self.position_side)
-            .num("quantity", self.quantity)
+            .num("quantity", quantity)
             .opt_num("price", self.price)
             .opt_num("stopPrice", self.stop_price)
             .opt_str("workingType", self.working_type.as_deref())
@@ -320,12 +327,14 @@ impl Trading {
                 ));
             }
         }
-        if job
-            .filter(|job| !job.cancelled)
-            .and_then(|job| job.amend_source.as_ref())
-            .is_some_and(|id| {
-                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
-            })
+        // A replaced order's confirmation read writes nothing (TEAL-510).
+        if !request.confirms_protection()
+            && job
+                .filter(|job| !job.cancelled)
+                .and_then(|job| job.amend_source.as_ref())
+                .is_some_and(|id| {
+                    self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+                })
         {
             return Err(not_sent(
                 "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",
@@ -390,6 +399,11 @@ pub(super) const LATER_WRITE_AUTH: safe_cex_engine::classify::CodeTable =
             },
             safe_cex_engine::classify::Row {
                 key: safe_cex_engine::classify::Key::Int(109400),
+                verdict: Verdict::Refused(ErrorKind::InvalidInput),
+                only: None,
+            },
+            safe_cex_engine::classify::Row {
+                key: safe_cex_engine::classify::Key::Int(100421),
                 verdict: Verdict::Refused(ErrorKind::InvalidInput),
                 only: None,
             },

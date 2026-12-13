@@ -186,6 +186,34 @@ fn bytes(signature: &str) -> Vec<u8> {
 const PLACED: &str = r#"{"result":{"order":{"order_id":"o-7","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","order_type":"limit","order_status":"open","time_in_force":"post_only","amount":"0.5","filled_amount":"0","limit_price":"2900.5","label":"caller-7","trigger_price":null,"trigger_type":null,"last_update_timestamp":1796221963877},"trades":[]}}"#;
 
 #[test]
+fn an_order_is_sent_when_the_protocol_clock_sits_apart_from_the_raw_clock() {
+    // The nonce is raw host time and the stamp calibrated protocol time; after a
+    // suspend or a clock correction they differ, and the engine must still sign.
+    for skew in [90_000., -90_000.] {
+        let mut h = Harness::new();
+        assert!(h.e.sync_host_time(NOW, NOW + skew));
+        h.command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5
+            }))],
+        });
+        let request = h.take("/private/order");
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let nonce: u64 = body["nonce"].as_str().unwrap().parse().unwrap();
+        let stamp: f64 = request
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "X-DeriveTimestamp")
+            .map(|(_, value)| value.parse().unwrap())
+            .unwrap();
+        assert!(((nonce / 1_000_000) as f64 - NOW).abs() < 1_000., "{skew}");
+        assert!((stamp - (NOW + skew)).abs() < 1_000., "{skew}");
+    }
+}
+
+#[test]
 fn limit_order_is_signed_and_its_reply_id_completes_the_command() {
     let mut h = Harness::new();
     h.command(Command::PlaceOrders {

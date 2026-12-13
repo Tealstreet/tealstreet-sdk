@@ -105,6 +105,11 @@ impl ProbeRefusal {
         transient: true,
         ..Self::INVALID
     };
+    pub const CAPACITY: Self = Self {
+        stage: RefusalStage::Capacity,
+        error_kind: Some(ErrorKind::RateLimited),
+        ..Self::TRANSIENT
+    };
     pub const UNAVAILABLE: Self = Self {
         unavailable: true,
         ..Self::INVALID
@@ -126,7 +131,10 @@ impl ProbeRefusal {
     }
 
     pub(crate) fn at(mut self, stage: RefusalStage) -> Self {
-        self.stage = stage;
+        // Capacity remains the refusal source inside later admission phases.
+        if !matches!(self.stage, RefusalStage::Capacity) {
+            self.stage = stage;
+        }
         self
     }
 

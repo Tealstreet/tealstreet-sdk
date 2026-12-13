@@ -51,22 +51,26 @@ const AMBIGUOUS_WRITES: &[(u16, &str)] = &[
     (504, "gateway timeout"),
 ];
 
-fn assert_dispatched_unknown(h: &Harness) {
-    let error = failed(h, 91);
+fn assert_dispatched_unknown(h: &Harness, setting: bool) {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let error = if setting {
+        failure(h, 91)
+    } else {
+        failed(h, 91)
+    };
     assert_eq!(
         error.outcome,
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
     let text = error.legacy_text().to_ascii_lowercase();
-    assert!(
-        text.contains("confirm")
-            && text
-                .to_ascii_lowercase()
-                .replace("check your open orders", "check open orders")
-                .contains("check open orders"),
-        "{text}"
-    );
+    let guidance = if setting {
+        text.contains("check the setting before trying again") && !text.contains("open orders")
+    } else {
+        text.replace("check your open orders", "check open orders")
+            .contains("check open orders")
+    };
+    assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
         !text.contains("refused")
             && !text
@@ -118,7 +122,7 @@ fn dispatched_ambiguous_ordinary_writes_are_unknown_without_resend() {
             assert_eq!(writes.len(), 1, "{operation}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, operation == "leverage");
             assert_eq!(
                 h.actions
                     .iter()
@@ -187,7 +191,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
             assert_eq!(writes.len(), 1, "{leg}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, false);
         }
     }
 }
@@ -604,9 +608,8 @@ fn reconcile_read_only(h: &mut Harness) {
     assert!(h.pending.is_empty(), "{:?}", h.pending);
 }
 
-fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
-    let error = h
-        .actions
+fn failure(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    h.actions
         .iter()
         .rev()
         .find_map(|a| match a {
@@ -617,7 +620,11 @@ fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
             }
             _ => None,
         })
-        .expect("command failed");
+        .expect("command failed")
+}
+
+fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    let error = failure(h, id);
     if error.outcome == Some(safe_cex_engine::Outcome::Unknown) {
         assert!(
             safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)

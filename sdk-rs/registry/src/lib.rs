@@ -1853,6 +1853,14 @@ pub fn build_with_signer_in_context<T: Visit>(
             return Err(invalid("frameFed needs an account that can sign"));
         }
     }
+    // The only reader of `builderFeeExempt`; the fee venues' arms below take it.
+    #[cfg(any(
+        feature = "asterdex",
+        feature = "grvt",
+        feature = "hyperliquid",
+        feature = "lighter"
+    ))]
+    let builder_fee_exempt = options.builder_fee_exempt;
     let startup = Startup {
         account: options.account_startup && !options.frame_fed,
         frame_fed: options.frame_fed,
@@ -1946,6 +1954,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                         trading_account_id: options.grvt_trading_account_id.take(),
                         signer_address,
                         session_proxy: options.grvt_session_proxy,
+                        builder_fee_exempt,
                         ..Default::default()
                     },
                     identity,
@@ -2204,6 +2213,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     builder_address: options.asterdex.builder_address.take(),
                     builder_fee_rate_maker: options.asterdex.builder_fee_rate_maker.take(),
                     builder_fee_rate_taker: options.asterdex.builder_fee_rate_taker.take(),
+                    builder_fee_exempt,
                 }),
                 entropy,
             )?;
@@ -2281,7 +2291,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     application_id: options.application_id.take(),
                     api_key_index: options.api_key_index.take(),
                     integrator_account_index: options.lighter_integrator_account_index.take(),
-                    builder_exemption: options.lighter_builder_exemption.take(),
+                    builder_fee_exempt,
                     stop_slippage_pct: options.lighter_stop_slippage_pct.take().unwrap_or(1.0),
                     ws_routed: options.lighter_ws_route,
                 }),
@@ -2806,6 +2816,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     b: b.address,
                     f: b.fee_tenths_bps,
                 }),
+                builder_fee_exempt,
                 enable_spot_markets: venue == "hyperliquid" && options.enable_spot_markets,
                 fast_book: venue == "hyperliquid" && options.hyperliquid_fast_book,
             };
@@ -2926,6 +2937,12 @@ pub struct EngineOptions {
     pub signing: Option<safe_cex_engine::signing::Identities>,
     #[serde(default)]
     pub private_only: bool,
+    /// `builderFeeExempt`: every venue with a builder or integrator fee omits it,
+    /// with the approval/authorization reads and gates that exist only for it.
+    /// The one public switch: read only in `build_with_signer_in_context`, which
+    /// sets each fee venue's own internal option from it.
+    #[serde(default)]
+    pub builder_fee_exempt: bool,
     /// The browser's main-thread engine, fed by a data source's frames
     /// (`safe_cex_engine::frame_fed`), for the venues in [`FRAME_FED_VENUES`].
     #[serde(default)]
@@ -2981,11 +2998,6 @@ pub struct EngineOptions {
     #[serde(default)]
     #[serde(deserialize_with = "optional_lighter_index")]
     pub lighter_integrator_account_index: Option<u64>,
-    /// Tealstreet-signed builder-fee exemption (`lbx1.` token) for approved
-    /// internal accounts; Rust hosts only, not part of the public TS options.
-    #[cfg(feature = "lighter")]
-    #[serde(default)]
-    pub lighter_builder_exemption: Option<String>,
     #[cfg(feature = "lighter")]
     #[serde(default)]
     pub lighter_stop_slippage_pct: Option<f64>,

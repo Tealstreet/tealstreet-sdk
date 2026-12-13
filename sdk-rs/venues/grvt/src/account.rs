@@ -2495,7 +2495,7 @@ impl Grvt {
         }
     }
     pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.builder == BuilderState::Checking {
+        if self.account.builder == BuilderState::Checking || self.options.builder_fee_exempt {
             return;
         }
         self.account.builder = BuilderState::Checking;

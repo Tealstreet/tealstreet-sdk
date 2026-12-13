@@ -24,6 +24,33 @@ export const defaultMintCandidates = (): string[] => [
   String(100_000_000 + Math.floor(Math.random() * 900_000_000)),
 ];
 
+/** Independently minted bracket children keep the caller's ASCII namespace and a fresh random suffix. */
+export const inheritClientOrderIdPrefix = (
+  parent: string | undefined,
+  minted: string,
+  prefixLength: 8 | 10,
+  takeProfit: boolean,
+): string => {
+  const ascii = (value: string) => [...value].every((char) => char.charCodeAt(0) <= 0x7f);
+  if (!parent || !ascii(parent) || !ascii(minted)) return minted;
+  const keep = Math.min(prefixLength, parent.length);
+  if (keep === 0) return minted;
+  // A leg-specific last character differs from the parent, even if random bytes repeat.
+  const suffixes = parent.endsWith('0') ? '12' : parent.endsWith('1') ? '02' : '01';
+  // Filtering a native mint can remove every character; padding retains the caller namespace and venue limits.
+  const padded = minted.padEnd(Math.max(minted.length, parent.length, keep + 1), '0');
+  return parent.slice(0, keep) + padded.slice(keep, -1) + suffixes[takeProfit ? 1 : 0];
+};
+
+/** Bitrue carries IDs on ordinary orders, protective stops, and bracket parents. */
+export const isBitrueClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  opts.type === OrderType.Limit || opts.type === OrderType.Market
+    ? opts.triggerPrice === undefined
+    : (opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+      (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+      opts.stopLoss === undefined &&
+      opts.takeProfit === undefined;
+
 export const isRegularClientOrderShape = (opts: PlaceOrderOpts): boolean =>
   (opts.type === OrderType.Limit || opts.type === OrderType.Market) &&
   opts.triggerPrice === undefined &&
@@ -50,6 +77,15 @@ export const patternClientOrderIdRule = (
   requirement: `match ${pattern}`,
   isValid: (clientOrderId) => pattern.test(clientOrderId),
   ...overrides,
+});
+
+/**
+ * Bitrue documents IDs under 32 characters. A filtered nanoid can come out short, so two are joined and cut to a
+ * fixed 31 alphanumerics: every mint keeps `ts` and one length, which callers' own tags (NX auto stop) rely on.
+ */
+export const bitrueClientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
+  isHonorableShape: isBitrueClientOrderShape,
+  mint: () => `ts${uuid()}${uuid()}`.slice(0, 31),
 });
 
 export type PlacedOrderRef = {

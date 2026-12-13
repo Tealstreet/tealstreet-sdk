@@ -8,7 +8,11 @@ import { handleHookFire } from './handlers/hook';
 
 vi.mock('../auth', () => ({ getProxyTokenFromConfig: () => 'synthetic-token' }));
 vi.mock('../updater', () => ({ getCurrentVersion: () => '0.0.0' }));
-vi.mock('../logger', () => ({ originalConsoleLog: vi.fn(), logger: { warn: vi.fn() } }));
+vi.mock('../logger', () => ({
+  originalConsoleLog: vi.fn(),
+  writeAbovePrompt: vi.fn((write: () => void) => write()),
+  logger: { warn: vi.fn() },
+}));
 
 class FakeSocket implements RelaySocket {
   onopen: (() => void) | null = null;
@@ -100,4 +104,21 @@ it.each([false, true])('keeps a local hook in its accepted session (switch: %s)'
   expect(runs).toEqual(switchUser ? [] : ['A']);
   expect(publish).toHaveBeenCalledWith('hook-output', expect.stringContaining(`"success":${!switchUser}`));
   if (switchUser) expect(publish).toHaveBeenCalledWith('hook-output', expect.stringMatching(/login changed.*cancel/i));
+});
+
+// TEAL-53: a hook's terminal mirror goes through writeAbovePrompt with a watch
+// message, so a line printed while a watch shows the alternate screen is kept.
+it('mirrors hook output through writeAbovePrompt as a watch message', async () => {
+  const { writeAbovePrompt } = await import('../logger');
+  const { getAdapterContext } = await import('./adapter-context');
+  login('A');
+  const { hook } = createHook({ name: 'mirror-test', command: 'buy' });
+  await handleHookFire({ publish: vi.fn(() => 1) }, hook.id, hook.secret, async () => {
+    getAdapterContext()?.printSink?.('warn', 'Order may still be open');
+  });
+  await flush();
+  expect(writeAbovePrompt).toHaveBeenCalledWith(expect.any(Function), {
+    type: 'warning',
+    text: expect.stringMatching(/^\[hook:mirror-test\] .*Order may still be open/),
+  });
 });

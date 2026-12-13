@@ -301,3 +301,23 @@ describe('ChaseCommand — fatfinger', () => {
     expect(chaserOrderManagerInstance.instances).toHaveLength(1);
   });
 });
+
+describe('ChaseCommand — options (TEAL-426)', () => {
+  beforeEach(() => clearChasers());
+  afterEach(() => clearChasers());
+
+  it('refuses an option market and still chases a perp', async () => {
+    const ex = makeExchange();
+    (ex.store!.markets![0] as { info?: unknown }).info = { instrumentKind: 'CALL' };
+    const option = ctx(['chase', 'buy', '$100'], ex);
+    const refused = await new ChaseCommand().execute(option);
+    expect(refused.success).toBe(false);
+    expect(option.adapter.printError).toHaveBeenCalledWith(
+      expect.stringContaining('Chase isn’t available for options: BTCUSDT is an option market.'),
+    );
+    expect(chaserOrderManagerInstance.instances).toHaveLength(0);
+
+    await new ChaseCommand().execute(ctx(['chase', 'buy', '$100'], ex, 'ETHUSDT'));
+    expect(chaserOrderManagerInstance.instances).toHaveLength(1);
+  });
+});

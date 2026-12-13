@@ -174,8 +174,9 @@ fn body(request: &HttpRequest) -> &str {
 }
 
 #[test]
-fn second_review_perp_remainder_keeps_ts_protection() {
-    // reference/bybit/bybit.exchange.ts:2723-2731 restores the original request on the remainder.
+fn perp_split_protects_every_lot_with_partial_legs() {
+    // TEAL-478: a Partial leg covers only its own lot, so every lot carries one, not only the
+    // first and the remainder (reference/bybit/bybit.exchange.ts:2723-2731, whose legs were Full).
     // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
     for (amount, expected, sum) in [
         (26., &["4", "4", "4", "4", "4", "4", "1"][..], 25.),
@@ -209,16 +210,18 @@ fn second_review_perp_remainder_keeps_ts_protection() {
             sum
         );
         for (index, row) in rows.iter().enumerate() {
-            let protected = index == 0 || (amount == 26. && index == rows.len() - 1);
             for (key, value) in [
                 ("stopLoss", "90"),
                 ("takeProfit", "110"),
                 ("slTriggerBy", "MarkPrice"),
                 ("tpTriggerBy", "LastPrice"),
+                ("tpslMode", "Partial"),
+                ("slOrderType", "Market"),
+                ("tpOrderType", "Market"),
             ] {
                 assert_eq!(
                     row.get(key).and_then(|v| v.as_str()),
-                    protected.then_some(value),
+                    Some(value),
                     "amount={amount}, row={index}, key={key}"
                 );
             }

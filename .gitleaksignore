@@ -183,3 +183,10 @@ c44e61aed8c8bda84ea78e03d9356e9dc5562b2d:apps/cli/src/account-key-display.test.t
 # historical fingerprints only; future source stays scanned.
 f8a99b6f8ac5dd0f7eb3756ac23e84054942293c:sdk-rs/registry/tests/construction.rs:generic-api-key:943
 3115e24885bdd773819d14010be36077f41efc56:sdk-rs/registry/tests/construction.rs:generic-api-key:950
+# Synthetic redaction-test fixture, replaced by "fake9" in the next commit:
+# the literal "Ab12Cd34Ef56" was never a credential (TEAL-514, PR #4205).
+19f24c2925550469425406d502700e948f3265db:sdk-rs/hosts/wasm/js/request-failure.test.mjs:generic-api-key:36
+# ethers.js documentation test key used as the Lighter ECDSA signing vector
+# (lighter-go b1223ce oracle); never a credential (TEAL-515, PR #4210).
+53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.go.txt:generic-api-key:39
+53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.json:generic-api-key:11

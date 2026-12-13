@@ -45,7 +45,8 @@ export class WasmEngine implements WasmEngineLike {
   httpCommandOwner?(request: number): number | undefined;
   httpPreparationPending(preparation: string): boolean;
   httpPrepared(preparation: string, resource: string, expiresAt: number | undefined, now: number): string;
-  httpPreparationFailed(preparation: string, code: string, now: number): string;
+  /** `detail`: the host's redacted error class and message; older engines ignore it. */
+  httpPreparationFailed(preparation: string, code: string, now: number, detail?: string): string;
   httpClaim(permit: string, now: number): string;
   httpGroupPending?(permit: string): boolean;
   httpClaimGroup?(permit: string, now: number, bounds: Float64Array): 0 | 1 | 2;

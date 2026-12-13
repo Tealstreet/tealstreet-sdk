@@ -862,6 +862,8 @@ fn market(row: &Contract<'_>) -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     }
@@ -929,6 +931,7 @@ impl Venue for BitgetFutures {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             quantity_units: if self.inverse() {
@@ -1012,9 +1015,6 @@ impl Venue for BitgetFutures {
     // reconcile_uncertain reads the orders at once; the engine re-asks until a
     // fresh read clears the fence.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -1289,6 +1289,11 @@ impl Venue for BitgetFutures {
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         if let Pending::AuthClock(context) = pending {
             return self.settle_auth_clock(cx, context, Some(response));
+        }
+        // Only a WS 30014 used to sample Bitget's clock, so REST kept signing on a drifted one
+        // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
+        if account::expired_request_clock(&response) {
+            self.read_auth_clock(cx);
         }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);

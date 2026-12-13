@@ -3326,6 +3326,8 @@ mod tests {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }
@@ -3792,6 +3794,60 @@ mod tests {
     }
 
     #[test]
+    fn market_flags_carry_reduce_only_market_independently_of_spot_and_quantity_units() {
+        let mut store = Store::default();
+        store.set_quantity_units(crate::QuantityUnits::ContractCount);
+        store.set_markets(vec![
+            market("unknown"),
+            Market {
+                reduce_only_market: true,
+                ..market("perp")
+            },
+        ]);
+        let frame = balance_frame(&mut store);
+        let (_, rows) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::MARKETS)
+            .unwrap();
+        let flags: Vec<_> = rows[36..44]
+            .chunks(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(flags[0] & market_flag::REDUCE_ONLY_MARKET, 0);
+        assert_eq!(
+            flags[1] & market_flag::REDUCE_ONLY_MARKET,
+            market_flag::REDUCE_ONLY_MARKET
+        );
+        assert!(
+            flags
+                .iter()
+                .all(|flags| flags >> market_flag::UNITS_SHIFT & 0xf == 3)
+        );
+    }
+
+    #[test]
+    fn market_flags_carry_isolated_only_only_when_set_true() {
+        let mut store = Store::default();
+        let rows: Vec<_> = [None, Some(false), Some(true)]
+            .into_iter()
+            .zip(["A", "B", "C"])
+            .map(|(isolated_only, symbol)| Market {
+                isolated_only,
+                ..market(symbol)
+            })
+            .collect();
+        store.set_markets(rows);
+        let frame = balance_frame(&mut store);
+        let (_, markets) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::MARKETS)
+            .unwrap();
+        let flags: Vec<_> = markets[4 + 3 * 16..4 + 3 * 16 + 12]
+            .chunks(4)
+            .map(|flag| u32::from_le_bytes(flag.try_into().unwrap()) & market_flag::ISOLATED_ONLY)
+            .collect();
+        assert_eq!(flags, [0, 0, market_flag::ISOLATED_ONLY]);
+    }
+
+    #[test]
     fn first_validated_zero_balance_is_published_once_with_loaded_status() {
         let mut store = Store::default();
         assert!(!store.loaded().balance);
@@ -4034,6 +4090,8 @@ mod tests {
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);

@@ -52,6 +52,8 @@ pub struct Identity {
     pub token: Option<(String, u64)>,
     pub resume_from: Option<String>,
     pub resumable: bool,
+    /// The verified proxy token's `builderFeeExempt` claim; never from init fields.
+    pub builder_fee_exempt: bool,
 }
 
 /// One engine command waiting on its done notice.
@@ -137,6 +139,8 @@ pub struct Session {
     rejoined_at: HashMap<String, std::time::Instant>,
     /// Told when a resume of this session's id takes it over.
     taken_over: Arc<tokio::sync::Notify>,
+    /// Marks this socket's builds builder-fee exempt while the session lives.
+    _builder_fee_exempt: Option<crate::accounts::BuilderFeeExemptSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -276,6 +280,8 @@ impl Session {
             registry.user_connected(user, identity.chat_handle.as_ref());
         }
         let socket = registry.next_id();
+        let builder_fee_exempt = (identity.builder_fee_exempt && identity.user.is_some())
+            .then(|| crate::accounts::BuilderFeeExemptSocket::mark(&registry, socket));
         let (loaded, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         let (dropped, dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (verified, verified_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -300,6 +306,7 @@ impl Session {
             dropped_rx: Some(dropped_rx),
             rejoined_at: HashMap::new(),
             taken_over: Arc::new(tokio::sync::Notify::new()),
+            _builder_fee_exempt: builder_fee_exempt,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -1897,7 +1904,16 @@ impl Session {
             Err(error) => {
                 Log::warn(&format!("init {} refused: {error}", init.account_name));
                 self.drop_early(&init.account_name);
-                out.send(envelope::error(Some(&init.account_name), &error));
+                out.send(if error == crate::admission_fairness::BUSY {
+                    envelope::init_unverified(
+                        &init.account_name,
+                        true,
+                        envelope::InitRefusalReasonClass::Unknown,
+                        ProbeRefusal::CAPACITY.into(),
+                    )
+                } else {
+                    envelope::error(Some(&init.account_name), &error)
+                });
             }
         }
         Ok(())
@@ -4117,6 +4133,7 @@ mod tests {
                 token: None,
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
             },
             out,
         );
@@ -4427,6 +4444,7 @@ mod tests {
             token: Some(("test-token".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
         };
         let session = Session::new(
             registry.clone(),
@@ -4449,6 +4467,7 @@ mod tests {
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
         };
         let public = Session::new(registry.clone(), Arc::new(Metrics::default()), public, out);
         assert_eq!(
@@ -4465,9 +4484,41 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
+    }
+
+    #[tokio::test]
+    async fn an_exempt_proxy_token_marks_only_its_own_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, exempt: bool| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: exempt,
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let exempt = session(Some("u"), true);
+        let plain = session(Some("u"), false);
+        let public = session(None, true);
+        assert!(registry.builder_fee_exempt(exempt.socket));
+        assert!(!registry.builder_fee_exempt(plain.socket));
+        assert!(!registry.builder_fee_exempt(public.socket));
+        let socket = exempt.socket;
+        drop(exempt);
+        assert!(!registry.builder_fee_exempt(socket));
     }
 
     #[tokio::test(start_paused = true)]
@@ -5377,6 +5428,7 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
         };
         Session::new(registry, Arc::new(Metrics::default()), identity, out)
     }
@@ -5618,6 +5670,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -5736,6 +5789,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
@@ -5791,6 +5845,7 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
         };
         let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         session
@@ -5851,6 +5906,7 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: Some("r1".into()),
             resumable: true,
+            builder_fee_exempt: false,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -6088,6 +6144,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -6149,6 +6206,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(from.into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let errors = |sent: &mut crate::out::Receiver| {
                     let mut count = 0;
@@ -6209,6 +6267,7 @@ mod tests {
                         token: Some(("t".into(), u64::MAX)),
                         resume_from: from.map(str::to_owned),
                         resumable: from.is_some(),
+                        builder_fee_exempt: false,
                     };
                     let mut session = Session::new(
                         registry.clone(),
@@ -6270,6 +6329,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let mut session = Session::new(
                     registry.clone(),
@@ -6348,6 +6408,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(owner),
                     resumable: true,
+                    builder_fee_exempt: false,
                 };
                 let mut next = Session::new(
                     registry.clone(),
@@ -6422,6 +6483,7 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: None,
                     resumable: false,
+                    builder_fee_exempt: false,
                 };
                 let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 let other = InitPayload {
@@ -6544,6 +6606,7 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
         };
         let mut session = Session::new(
             crate::accounts::tests::registry(),
@@ -6657,6 +6720,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);
@@ -6937,6 +7002,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);

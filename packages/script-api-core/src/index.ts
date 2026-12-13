@@ -8,6 +8,7 @@ export type {
   AccountInfo,
   AccountOpts,
   Balance,
+  BatchOrderResult,
   Candle,
   CandleOpts,
   CancelFilter,
@@ -30,11 +31,15 @@ export type {
   HistoricalPositionQuery,
   InvokedFrom,
   Market,
+  OpeningOrderSizing,
   Order,
+  OrderPartResult,
   OrderBook,
   OrderQueryOpts,
   OrderbookOpts,
   PlaceOrderOptions,
+  PlaceOrderResult,
+  PlaceOrdersResult,
   Position,
   PositionOpts,
   PrintKind,
@@ -137,7 +142,15 @@ export { createCoreAdapter } from './adapter/createCoreAdapter';
 export { ScriptBatchOrderError } from './adapter/ScriptBatchOrderError';
 export { ownerChangedDuringRun, ScriptOwnerChangedError } from './adapter/ScriptOwnerChangedError';
 export { bySymbol } from './adapter/HostBindings';
-export type { HostAccount, HostBindings, HostExchange, HostWriteEvent } from './adapter/HostBindings';
+export type {
+  HostAccount,
+  HostAcknowledgedOpening,
+  HostBindings,
+  HostExchange,
+  HostOpeningAdmission,
+  HostOpeningOrderPolicy,
+  HostWriteEvent,
+} from './adapter/HostBindings';
 export { ScriptValidationError } from './order/ScriptValidationError';
 export {
   assertCloseLikeOrderAmount,

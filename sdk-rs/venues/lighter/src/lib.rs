@@ -1,7 +1,6 @@
 //! Lighter perpetuals: deterministic public streams and engine-owned recovery.
 use safe_cex_engine::ControlFrame;
 mod account;
-pub mod builder_exemption;
 mod history;
 mod identity;
 mod limits;
@@ -53,9 +52,9 @@ pub struct Options {
     pub application_id: Option<String>,
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
-    /// A Tealstreet-signed builder-fee exemption for this account (see
-    /// `builder_exemption`). Ignored unless valid; never set from the terminal UI.
-    pub builder_exemption: Option<String>,
+    /// Builder-fee exempt: orders carry no integrator, with no tier check or approval read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub builder_fee_exempt: bool,
     pub stop_slippage_pct: f64,
     /// The host sends this account's sockets through Tealstreet's WS route, where
     /// read-only promotion does not apply: legacy promoted the direct route only.
@@ -76,7 +75,7 @@ impl Default for Options {
             application_id: None,
             api_key_index: None,
             integrator_account_index: None,
-            builder_exemption: None,
+            builder_fee_exempt: false,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -271,6 +270,10 @@ fn supported(interval: Interval) -> bool {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1)
 }
 impl Lighter {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn builder_fee_exempt(&self) -> bool {
+        self.options.builder_fee_exempt
+    }
     /// What the venue applies to `market` until the account sets a leverage.
     pub(crate) fn default_leverage(&self, market: &Market) -> f64 {
         self.metadata
@@ -783,6 +786,13 @@ impl Lighter {
                 t.percentage = v;
             }
         });
+        // A carried value that held still was observed too, so a quiet mark stays fresh.
+        let carried = |field: Option<f64>, bit: u16| if field.is_some() { 1 << bit } else { 0 };
+        let mark = stats.mark_price.or(stats.index_price.filter(|_| !is_stats));
+        cx.store.observe_ticker_fields(
+            &symbol,
+            carried(stats.last_trade_price, 2) | carried(mark, 3) | carried(stats.index_price, 4),
+        );
         if !is_stats {
             let reference = stats
                 .mark_price
@@ -1151,12 +1161,14 @@ impl Venue for Lighter {
         (state != venue_state::VenueState::default()).then(|| state.encode())
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, bytes: &[u8]) {
+        // An unreadable state still replaces the rows before it, so nothing it superseded
+        // can keep granting protective provenance (F7X).
+        self.protection.originals.clear();
+        self.protection.frame_originals.clear();
         let Some(state) = venue_state::VenueState::decode(bytes) else {
             cx.venue_state_unreadable("Unreadable Lighter venue state from the data source");
             return;
         };
-        self.protection.originals.clear();
-        self.protection.frame_originals.clear();
         if let Some(account) = state.account_index
             && !self.apply_account_index(cx, account)
         {
@@ -1184,12 +1196,17 @@ impl Venue for Lighter {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account_tier: true,
             account: safe_cex_engine::AccountLookup::Query,
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare_native` signs reduce_only, legs included; the venue cancels what remains once the
+            // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
+            // runs on Lighter's matching engine, so it relies on those same docs.
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1211,9 +1228,6 @@ impl Venue for Lighter {
     // reconcile_uncertain reads all active orders at once, so a placement or
     // amend may wait for that read instead of duplicating an unproven one.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
 
@@ -1654,6 +1668,8 @@ impl Venue for Lighter {
                             is_spot: Some(false),
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });

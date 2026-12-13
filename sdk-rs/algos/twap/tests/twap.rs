@@ -81,6 +81,9 @@ struct View {
     /// Hide the rules from the start's admission check, its first `amount_rules` read, so a
     /// sub-step plan reaches the run-time refusals a restore or market change can (AGT-286).
     skip_admission: std::cell::Cell<bool>,
+    /// The one symbol this view calls an option market.
+    #[cfg(feature = "options")]
+    option: Option<&'static str>,
 }
 
 impl TwapMarketView for View {
@@ -114,6 +117,10 @@ impl TwapMarketView for View {
     }
     fn client_order_id(&self, _request: &safe_cex_algo_twap::TwapOrderRequest) -> Option<String> {
         self.client_id.clone()
+    }
+    #[cfg(feature = "options")]
+    fn is_option(&self, symbol: &str) -> bool {
+        self.option == Some(symbol)
     }
 }
 
@@ -2230,5 +2237,55 @@ fn the_pause_names_the_chaser_runtime_refusal() {
             .contains(&"TWAP BTCUSDT paused after 5 refused slices: child capacity exhausted"),
         "{:?}",
         logs(&all)
+    );
+}
+
+#[cfg(feature = "options")]
+const TWAP_OPTION_REFUSAL: &str =
+    "TWAP isn’t available for options: BTCUSDT is an option market. Place a limit order instead.";
+
+#[cfg(feature = "options")]
+#[test]
+fn an_option_symbol_is_refused_at_start_with_nothing_placed() {
+    let mut env = Env::new();
+    let view = View {
+        option: Some("BTCUSDT"),
+        ..View::default()
+    };
+    let mut book = owned_book();
+    let (_, effects) = start(&mut book, &mut env, &view, json!({}));
+    assert_eq!(logs(&effects), [TWAP_OPTION_REFUSAL]);
+    assert!(placements(&effects).is_empty());
+    assert!(book.ids().next().is_none());
+    let typed = serde_json::from_value(options(json!({}))).unwrap();
+    let (started, effects) = book.start(typed, &mut env, &view);
+    assert_eq!(started, Err(TWAP_OPTION_REFUSAL.to_owned()));
+    assert!(placements(&effects).is_empty());
+    // The same TWAP on a perp starts as before.
+    let (_, effects) = start(&mut book, &mut env, &View::default(), json!({}));
+    assert_eq!(placements(&effects).len(), 1);
+}
+
+#[cfg(feature = "options")]
+#[test]
+fn a_saved_twap_on_an_option_symbol_is_not_restored() {
+    let mut env = Env::new();
+    let view = View {
+        option: Some("BTCUSDT"),
+        ..View::default()
+    };
+    let mut book = owned_book();
+    let row = persisted("saved", "running", env.now + 15_000.);
+    let effects = book.handle("twap:state", &json!([row.clone()]), &mut env, &view);
+    assert_eq!(
+        logs(&effects),
+        [format!("TWAP BTCUSDT not restored: {TWAP_OPTION_REFUSAL}").as_str()]
+    );
+    assert!(book.get("saved").is_none());
+    assert!(placements(&effects).is_empty());
+    book.handle("twap:state", &json!([row]), &mut env, &View::default());
+    assert!(
+        book.get("saved").is_some(),
+        "a perp TWAP restores as before"
     );
 }

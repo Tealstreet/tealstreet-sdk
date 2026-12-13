@@ -1628,3 +1628,100 @@ fn hosted_budget_history_refusal_keeps_typed_not_sent() {
             .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
     );
 }
+
+fn reply_with_headers(
+    e: &mut Engine<Kraken>,
+    r: &HttpRequest,
+    status: u16,
+    headers: &str,
+    body: &str,
+) {
+    e.handle(
+        NOW,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status,
+                headers,
+                body,
+            },
+        },
+    );
+}
+
+#[test]
+fn non_json_error_pages_are_classified_by_status_without_quoting_the_body() {
+    use safe_cex_engine::{ErrorCause, ErrorKind};
+    let html = "<html><body>Kraken Futures maintenance</body></html>";
+    for query_kind in [
+        fills(),
+        income(),
+        orders(),
+        Query::PublicTrades {
+            symbol: "PF_XBTUSD".into(),
+            limit: None,
+        },
+    ] {
+        for (status, headers, body, kind, cause, message) in [
+            (
+                503,
+                "Content-Type: text/html; charset=utf-8",
+                html,
+                ErrorKind::VenueUnavailable,
+                ErrorCause::HistoryVenueError,
+                "Kraken history failed: HTTP 503 (non-JSON body, text/html)",
+            ),
+            (
+                502,
+                "",
+                "",
+                ErrorKind::VenueUnavailable,
+                ErrorCause::HistoryVenueError,
+                "Kraken history failed: HTTP 502 (empty body)",
+            ),
+            (
+                504,
+                "",
+                "",
+                ErrorKind::VenueUnavailable,
+                ErrorCause::HistoryVenueError,
+                "Kraken history failed: HTTP 504 (empty body)",
+            ),
+            (
+                429,
+                "",
+                "Too Many Requests",
+                ErrorKind::RateLimited,
+                ErrorCause::HistoryRateLimited,
+                "Kraken history failed: HTTP 429 (non-JSON body)",
+            ),
+        ] {
+            let (mut e, _) = ready();
+            let request = query(&mut e, query_kind.clone());
+            reply_with_headers(&mut e, &request, status, headers, body);
+            let actions = owned_actions(&mut e, 91);
+            let error = actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{status}: {actions:?}"));
+            assert_eq!(error.kind, Some(kind), "{status}");
+            assert_eq!(error.cause_code, Some(cause), "{status}");
+            assert_eq!(error.message, message, "{status}");
+            assert!(error.venue_code.is_none(), "{status}");
+            assert!(!error.message.contains("maintenance"), "{status}");
+        }
+        // Only a 2xx body that fails to parse remains a decode failure.
+        let (mut e, _) = ready();
+        let request = query(&mut e, query_kind.clone());
+        reply_with_headers(&mut e, &request, 200, "Content-Type: text/html", html);
+        let actions = owned_actions(&mut e, 91);
+        assert!(
+            matches!(&actions[..], [Action::Notice(Notice::CommandFailed { error, .. })]
+                if error.kind == Some(ErrorKind::Internal)),
+            "{actions:?}"
+        );
+    }
+}
