@@ -1,7 +1,7 @@
 //! After a 109400 or 100421 timestamp refusal (`sign::timestamp`), one unsigned
 //! server-time read recalibrates this engine's protocol clock for every later
-//! stamp. The refused request itself was already re-signed on a fresh stamp and
-//! resent once at its own site: an engine retry cannot outlive its callback.
+//! stamp. A refused managed read waits in `State::held` until that read settles,
+//! then is re-signed and resent once; other refused requests resend at their site.
 use crate::{Bingx, Pending, paths};
 use safe_cex_engine::log::code;
 use safe_cex_engine::request_context::{Context, Operation, Policy, RetryPolicy, Scope};
