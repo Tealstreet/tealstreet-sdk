@@ -92,11 +92,11 @@ const editStop = (
   );
 
 
-// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so CI bounds each decision's
-// work instead: reads of an order's remaining size grow with every world and walk, market reads with every price. The
-// heaviest here makes 28,056 and 313,243 (about 300 ms unloaded); DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
 // Up to 18 decisions per test took 3.1-3.6 s on CI, so the default 5 s Vitest timeout is too close under load.
 const DRAG_FRAME_TEST_TIMEOUT_MS = 30_000;
+// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so CI bounds counted work:
+// remaining-size reads grow with every world and walk, market reads with every price. The heaviest decision makes
+// 28,056 and 313,243 (about 300 ms unloaded); DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
 const DRAG_FRAME_REMAINING_READS = 40_000;
 const DRAG_FRAME_MARKET_READS = 450_000;
 const withinDragFrame = <B extends EnforcedRiskBook>(book: B, run: (counted: B) => unknown) => {
@@ -117,10 +117,11 @@ const withinDragFrame = <B extends EnforcedRiskBook>(book: B, run: (counted: B) 
     },
   };
   const started = performance.now();
-  run(counted);
+  const decision = run(counted);
   if (process.env.DRAG_FRAME_TIMING === '1') expect(performance.now() - started).toBeLessThan(500);
   expect(remainingReads).toBeLessThan(DRAG_FRAME_REMAINING_READS);
   expect(marketReads).toBeLessThan(DRAG_FRAME_MARKET_READS);
+  expect(decision).toEqual(run(book));
 };
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {
