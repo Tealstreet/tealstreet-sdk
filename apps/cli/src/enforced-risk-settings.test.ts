@@ -13,6 +13,7 @@ import {
   __resetEnforcedRiskSettingsForTest,
   readEnforcedRiskSettings,
   refreshEnforcedRiskSettings,
+  refreshEnforcedRiskSettingsIfStale,
 } from './enforced-risk-settings';
 import { getStoragePath } from './storage-context';
 
@@ -101,6 +102,42 @@ describe('enforced risk setting', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/login has expired/));
     warn.mockRestore();
+  });
+
+  it('waits for the first read, then never waits on a later one while a read finished recently', async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const first = refreshEnforcedRiskSettings();
+    let waited = false;
+    const command = refreshEnforcedRiskSettingsIfStale().then(() => (waited = true));
+    await Promise.resolve();
+    expect(waited).toBe(false);
+    answer(new Response(JSON.stringify(enabledBody), { status: 200 }));
+    await first;
+    await command;
+    expect(waited).toBe(true);
+    // a background read that hangs: the next command uses the read that just finished
+    void refreshEnforcedRiskSettings();
+    let next = false;
+    await refreshEnforcedRiskSettingsIfStale().then(() => (next = true));
+    expect(next).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads again before a command once the last read is older than the max age', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      fetchMock.mockResolvedValue(new Response(JSON.stringify(enabledBody), { status: 200 }));
+      await refreshEnforcedRiskSettingsIfStale();
+      await refreshEnforcedRiskSettingsIfStale();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 31_000);
+      fetchMock.mockResolvedValue(new Response(JSON.stringify(enabledBody), { status: 200 }));
+      await refreshEnforcedRiskSettingsIfStale();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('is off when signed out, and never reads without a login', async () => {

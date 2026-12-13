@@ -218,15 +218,25 @@ the web app would be:
   or for the reasons the web app refuses an order (for example, the trade has
   no stop loss, or it already risks more than the max loss). The refusal says
   why, and nothing is sent.
+- **An order that would flip your position** is handled in one of two ways. If
+  its new position fits nothing, only the closing part is sent, reduce-only,
+  and the CLI says so:
+  `Sent only the closing 0.01. The new 0.04 was not sent. The trade has no stop loss.`
+  Otherwise it is refused: close the position first, then place the new order.
 - **Reduce-only orders and closes always go through.** So do cancels.
 - **The stop loss the order was checked against is sent with it.** With no
   position open, a market order is checked against the farther of your planned
   stop for that symbol and side and the order's own stop loss, and that stop is
-  attached to the order. An order is refused only when its own stop loss is not
-  the one it was checked against (for example, an add to an open position that
-  carries a stop of its own).
-- **Scripts follow it too.** `api.placeOrder` / `api.placeOrders` in a
-  `script:<name>` are checked the same way as a typed order.
+  attached to the order. So an order whose own stop loss is nearer than the
+  planned stop is refused rather than sent with a different stop. An order is
+  also refused when it carries a stop of its own that is not the one it was
+  checked against (for example, an add to an open position).
+- **Scripts follow it too.** `api.exchange.placeOrder` /
+  `api.exchange.placeOrders` in a `script:<name>` are checked the same way as a
+  typed order. When an order is sized down, the result's `sizing` says from
+  what, to what and why.
+- **The order must belong to a saved account.** If the CLI cannot tell which
+  saved account an order is for, it refuses the order.
 - **`chase` and `twap` are checked once, when they start.** The whole size is
   checked as one opening at the current price and sized down to fit; the
   orders they send later are not checked one by one. A chase or TWAP can't
@@ -264,8 +274,10 @@ CLI warns once:
 An order whose outcome is not known (the venue did not answer) keeps counting
 toward your max loss until a fresh read from the venue shows it never landed,
 or until you restart the CLI. On a venue the CLI cannot read fresh positions
-from, a counted order that is cancelled or times out is released only by a
-restart. Per-account settings (a different max loss, an exempt
+from, it stops counting an order only once it has heard the order's fills. An
+order that is cancelled or times out, or whose fills it did not hear before
+the position updated, keeps counting (and can block new openings on that side)
+until you restart the CLI. Per-account settings (a different max loss, an exempt
 account) and planned stops are matched by the account's name, so give the
 account the same name in the CLI as in the web app. Amending an order
 (`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are

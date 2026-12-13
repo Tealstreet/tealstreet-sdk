@@ -66,6 +66,20 @@ const refuse = (message: string): never => {
   throw new EnforcedRiskRefusalError(message);
 };
 
+// the core's wording where the CLI, not the venue, is what cannot attach the stop (it never attaches one to a resting order)
+const CORE_RESTING_NEEDS_STOP = "This venue can't attach a stop loss to a resting order of this type.";
+const FLIP_REFUSED_PREFIX = 'Not sent: this order would flip the position, and its opening part is refused. ';
+const FLIP_REFUSED_SUFFIX = ' A reduce-only close of the existing position goes through.';
+
+/** The core's refusal as the CLI says it. */
+const refusalText = (message: string) => message.replace(CORE_RESTING_NEEDS_STOP, cliRiskMessages.restingNeedsStop());
+
+/** Only the reason a flip's opening part was refused: the close-only line already says what was sent. */
+const flipRefusalReason = (message: string) =>
+  message.startsWith(FLIP_REFUSED_PREFIX) && message.endsWith(FLIP_REFUSED_SUFFIX)
+    ? message.slice(FLIP_REFUSED_PREFIX.length, message.length - FLIP_REFUSED_SUFFIX.length)
+    : message;
+
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
 
 /**
@@ -75,6 +89,7 @@ const positive = (value: unknown): value is number => typeof value === 'number' 
 const governedPolicy = (
   exchange: ExchangeLike,
   market: Pick<Market, 'isSpot' | 'option'>,
+  algo?: 'chase' | 'TWAP',
 ):
   | {
       account: string;
@@ -92,7 +107,7 @@ const governedPolicy = (
   if (policy.kind !== 'enforced') return undefined;
   // no fresh positions read and no countable fills: a send could never be released, and would count twice
   if (!hasFreshPositionsRead(exchange) && fillEventUnits(exchange.name) === undefined)
-    return refuse(cliRiskMessages.cannotConfirmFills(exchange.name));
+    return refuse(cliRiskMessages.cannotConfirmFills(exchange.name, algo));
   return { account, policy, host };
 };
 
@@ -234,7 +249,11 @@ const sizingOf = (
   else {
     // a capped flip whose new size fits not at all still sends its closing part (R3), and says why
     const refused = enforceOpeningRisk(book, candidate, 'refuse');
-    reason = cliRiskMessages.closeOnly(decision.reducingSize, requested, refused.send ? '' : ` ${refused.message}`);
+    reason = cliRiskMessages.closeOnly(
+      decision.reducingSize,
+      requested,
+      refused.send ? '' : ` ${refusalText(flipRefusalReason(refused.message))}`,
+    );
   }
   return { requested, sent, reason, currency, ...(maxLoss !== undefined ? { maxLoss } : {}) };
 };
@@ -311,7 +330,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const leg = legOf(exchange, order);
   const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
   const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-  if (!outcome.send) return refuse(outcome.message);
+  if (!outcome.send) return refuse(refusalText(outcome.message));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
   if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
   const [part] = outcome.sends;
@@ -533,7 +552,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   if (input.reduceOnly) return input.nativeSize;
   const market = exchange.store?.markets?.find((m) => m.symbol === input.symbol);
   if (!market) return input.nativeSize;
-  const governed = governedPolicy(exchange, market);
+  const governed = governedPolicy(exchange, market, input.kind);
   if (!governed) return input.nativeSize;
   const { account, policy, host } = governed;
   const { book, hedged } = readBook(exchange, account, market, policy);
@@ -547,9 +566,18 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
     side: input.side,
     legs: [{ price, nativeSize: input.nativeSize, marketFilled: true }],
   };
+  // from flat the core finds no stop: the planned one was set aside because no stop can ride an algo's children
+  const refuseAlgo = (refused: Extract<EnforcedRiskOutcome, { send: false }>): never =>
+    refuse(
+      refused.decision.kind === 'refuse' &&
+        refused.decision.reason === 'noStop' &&
+        book.plannedStops?.[sideKey] !== undefined
+        ? cliRiskMessages.algoNeedsStop(input.kind)
+        : refusalText(refused.message),
+    );
   let decisionBook = algoBook;
   let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-  if (!outcome.send) return refuse(outcome.message);
+  if (!outcome.send) return refuseAlgo(outcome);
   // an algo that wholly closes a one-way position carries no risk and starts as it is
   const closing = outcome.sends.reduce((total, part) => total + (part.reduceOnly ? part.nativeSize : 0), 0);
   if (outcome.sends.every((part) => part.reduceOnly) && closing >= input.nativeSize * (1 - 1e-9))
@@ -558,7 +586,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   if (outcome.sends.length !== 1 || outcome.sends[0].reduceOnly) {
     decisionBook = { ...algoBook, reduceOnlyMarket: false };
     outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-    if (!outcome.send) return refuse(outcome.message);
+    if (!outcome.send) return refuseAlgo(outcome);
   }
   if (outcome.sends.length !== 1 || outcome.sends[0].reduceOnly) return refuse(cliRiskMessages.flipRefused());
   const [part] = outcome.sends;

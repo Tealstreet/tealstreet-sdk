@@ -130,6 +130,7 @@ import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './list
 import { startAliasSync, stopAliasSync, syncAliasesIfStale } from './alias-sync';
 import {
   readEnforcedRiskSettings,
+  refreshEnforcedRiskSettings,
   refreshEnforcedRiskSettingsIfStale,
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
@@ -2777,6 +2778,8 @@ export async function runSingleCommand(
 
   session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
 
+  // the enforced-risk read overlaps the connect; the command awaits it
+  void refreshEnforcedRiskSettings();
   try {
     session = await connectToAccount(account, session, adapter);
   } catch (error) {
@@ -2866,6 +2869,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         if (!account) return fail('ACCOUNT_NOT_FOUND', `Account "${accountName || 'default'}" not found`);
 
         resolvedSymbol = session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
+        void refreshEnforcedRiskSettings();
         try {
           session = await connectToAccount(account, session, adapter);
         } catch (error) {

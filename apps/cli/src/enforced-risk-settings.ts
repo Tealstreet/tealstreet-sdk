@@ -31,13 +31,14 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 let cached: { epoch: number; stored: Stored | null } | null = null;
-let lastAttemptAt = 0;
+/** When the last read finished, either way: a command never waits on a read while one finished this recently. */
+let lastSettledAt = 0;
 let inFlight: Promise<void> | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 onStorageOwnerChange(() => {
   cached = null;
-  lastAttemptAt = 0;
+  lastSettledAt = 0;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
 });
@@ -99,7 +100,7 @@ let warnedEpoch: number | null = null;
 
 export const __resetEnforcedRiskSettingsForTest = (): void => {
   cached = null;
-  lastAttemptAt = 0;
+  lastSettledAt = 0;
   inFlight = null;
   warnedEpoch = null;
 };
@@ -126,7 +127,6 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     readFailed('your login has expired; run login', epoch);
     return Promise.resolve();
   }
-  lastAttemptAt = Date.now();
   const pending = (async () => {
     try {
       const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -146,18 +146,20 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     }
   })().finally(() => {
     if (inFlight === pending) inFlight = null;
+    if (getStorageEpoch() === epoch) lastSettledAt = Date.now();
   });
   inFlight = pending;
   return pending;
 }
 
 /**
- * Before a command runs: wait for a read already out (the REPL's first one included, so an early command is not
- * gated on nothing), else read again when the last attempt is older than `ENFORCED_RISK_MAX_AGE_MS`.
+ * Before a command runs. A read that finished within `ENFORCED_RISK_MAX_AGE_MS` is used as it is: a command never
+ * waits on the background refresh. Otherwise wait for the read already out (the first one included, so an early
+ * command is not gated on nothing), or start one.
  */
 export async function refreshEnforcedRiskSettingsIfStale(): Promise<void> {
-  if (inFlight) await inFlight;
-  else if (Date.now() - lastAttemptAt > ENFORCED_RISK_MAX_AGE_MS) await refreshEnforcedRiskSettings();
+  if (Date.now() - lastSettledAt <= ENFORCED_RISK_MAX_AGE_MS) return;
+  await (inFlight ?? refreshEnforcedRiskSettings());
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

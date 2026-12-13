@@ -157,9 +157,21 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(/no stop loss/);
   });
 
-  it('refuses a resting opening: the CLI attaches no stop to one', () => {
-    expect(() => prepareCliOrder(exchangeWith(), { ...marketBuy(0.01), type: OrderType.Limit, price: 59_500 })).toThrow(
-      EnforcedRiskRefusalError,
+  it('refuses a resting opening, saying the CLI (not the venue) attaches no stop to one', () => {
+    const resting = () => prepareCliOrder(exchangeWith(), { ...marketBuy(0.01), type: OrderType.Limit, price: 59_500 });
+    expect(resting).toThrow(EnforcedRiskRefusalError);
+    expect(resting).toThrow(/^Not sent\. The CLI can't attach a stop loss to a resting order yet\./);
+    expect(resting).not.toThrow(/This venue/);
+  });
+
+  it('sends only the close of a flip whose new part fits nothing, and says why in one sentence', () => {
+    settings = { ...settings, plannedStops: {} } as typeof settings;
+    const exchange = exchangeWith({ positions: [openPosition(PositionSide.Short, 0.01, 60_000)] });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    expect(sent.amount).toBe(0.01);
+    expect(sent.reduceOnly).toBe(true);
+    expect(report).toHaveBeenCalledWith(
+      'Sent only the closing 0.01. The new 0.04 was not sent. The trade has no stop loss.',
     );
   });
 
@@ -280,7 +292,16 @@ describe('reservations price the next order beside the last', () => {
 
   it('refuses openings where neither a fresh read nor a counted fill could ever release them', () => {
     const exchange = Object.assign(exchangeWith(), { name: 'woo' });
-    expect(() => prepareCliOrder(exchange, marketBuy(0.01))).toThrow(/can't confirm fills on woo/);
+    expect(() => prepareCliOrder(exchange, marketBuy(0.01))).toThrow(/^Not sent\. .*can't confirm fills on woo/);
+    expect(() =>
+      gateCliAlgoStart(exchange, {
+        symbol: MARKET.symbol,
+        side: OrderSide.Buy,
+        nativeSize: 0.01,
+        reduceOnly: false,
+        kind: 'TWAP',
+      }),
+    ).toThrow(/^Not started\. .*count this TWAP/);
     expect(prepareCliOrder(exchange, marketBuy(0.01, { reduceOnly: true })).amount).toBe(0.01);
     // with a fresh positions read it is governed as anywhere else
     Object.assign(exchange, { capabilities: { freshPositions: true }, readPositions: vi.fn() });
@@ -351,16 +372,17 @@ describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', (
     ).toBe(5);
   });
 
-  it('refuses a flat algo: a planned stop cannot ride its children', () => {
-    expect(() =>
+  it('refuses a flat algo: a planned stop cannot ride its children, and it says so', () => {
+    const start = () =>
       gateCliAlgoStart(exchangeWith(), {
         symbol: MARKET.symbol,
         side: OrderSide.Buy,
         nativeSize: 0.01,
         reduceOnly: false,
         kind: 'chase',
-      }),
-    ).toThrow(EnforcedRiskRefusalError);
+      });
+    expect(start).toThrow(EnforcedRiskRefusalError);
+    expect(start).toThrow(/^Not started\. A chase can't carry a stop loss/);
   });
 
   const algo = (kind: 'chase' | 'TWAP', nativeSize: number) =>

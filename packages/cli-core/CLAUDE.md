@@ -294,7 +294,7 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
   `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
   so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
   `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, venue reads scheduled from every gate), never a timer. The proof is `readPositions` (fresh, in the store
+  fills, venue reads scheduled from every gate), never a timer (a TWAP start stand-in, below, also expires after 15 s). The proof is `readPositions` (fresh, in the store
   when it resolves, only where `capabilities.freshPositions`); `refreshAccountOrders` is only a reconcile ask, so
   rows may be the engine's copy. That is safe for the market sends gated today, NOT for resting openings: before
   admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
