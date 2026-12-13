@@ -853,3 +853,41 @@ fn a_superseded_catalogue_never_relists_what_a_newer_one_omits() {
     );
     assert!(has_topic(&replay, "subscribe", "mark-price", RVN));
 }
+
+/// OKX's answer to our own unsubscribe of a topic it never subscribed (TEALSTREET-NEXT-F8K).
+fn unsubscribe_refusal(channel: &str, id: &str, space: &str) -> String {
+    format!(
+        r#"{{"event":"error","code":"60035","msg":"Unsubscribe failed, wrong URL or channel:{channel},{space}instId:{id} doesn't exist","connId":"a4d3ae55"}}"#
+    )
+}
+
+#[test]
+fn the_unsubscribe_refusal_of_a_retired_topic_is_not_reported() {
+    for space in ["", " "] {
+        let (mut e, public, _) = subscribed();
+        ws(&mut e, public, &native_refusal("funding-rate"));
+        let out = prepared(&mut e, 4.0);
+        assert!(has_topic(&out, "unsubscribe", "funding-rate", RVN));
+        e.handle(
+            5.0,
+            Event::WsMessage {
+                socket: public,
+                text: &unsubscribe_refusal("funding-rate", RVN, space),
+            },
+        );
+        let out = prepared(&mut e, 5.0);
+        assert!(rejections(&out).is_empty(), "{space:?}: {out:?}");
+        // A 60035 for a topic never retired is not ours to explain: it stays an error.
+        e.handle(
+            6.0,
+            Event::WsMessage {
+                socket: public,
+                text: &unsubscribe_refusal("mark-price", RVN, space),
+            },
+        );
+        let out = prepared(&mut e, 6.0);
+        let reported = rejections(&out);
+        assert_eq!(reported.len(), 1, "{space:?}: {reported:?}");
+        assert_eq!(reported[0].0, Level::Error);
+    }
+}

@@ -44,7 +44,8 @@ fn refused_topic(msg: &str) -> Option<(&str, &str)> {
     };
     let (channel, id) = match msg.split_once("channel:") {
         Some((_, rest)) => {
-            let (channel, rest) = rest.split_once(",instId:")?;
+            let (channel, rest) = rest.split_once(',')?;
+            let rest = rest.trim_start().strip_prefix("instId:")?;
             (channel, rest.split_once(" doesn't exist")?.0)
         }
         None => msg
@@ -55,13 +56,16 @@ fn refused_topic(msg: &str) -> Option<(&str, &str)> {
 }
 impl Okx {
     /// A native 60018 refusal of a desired public topic retires it while the
-    /// catalogue keeps its instrument. `None`: not such a refusal, reported as before.
+    /// catalogue keeps its instrument. OKX answers our own unsubscribe of that
+    /// retired topic with 60035, a repeat (F8K); a 60035 for any other topic, or
+    /// anything else, is `None` and reported as before.
     pub(super) fn retire_missing_public_topic(
         &mut self,
         cx: &Cx<'_, Pending>,
         message: &wire::Message<'_>,
     ) -> Option<MissingTopic> {
-        if message.code != "60018" || !message.arg.inst_type.is_empty() {
+        let unsubscribe = message.code == "60035";
+        if !(message.code == "60018" || unsubscribe) || !message.arg.inst_type.is_empty() {
             return None;
         }
         let (channel, id) = if !message.arg.channel.is_empty() && !message.arg.inst_id.is_empty() {
@@ -74,6 +78,9 @@ impl Okx {
         let key = interest_key(&Topic::instrument(channel, id));
         if self.refused_public_topics.contains_key(&key) {
             return Some(MissingTopic::Repeat);
+        }
+        if unsubscribe {
+            return None;
         }
         // Bind the refusal to a real desired interest, never arbitrary wire input.
         self.desired_socket_interests(cx.store, PUBLIC)
