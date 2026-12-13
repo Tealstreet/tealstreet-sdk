@@ -741,14 +741,17 @@ entries } }` names every entry the trader can cancel (working rows and
   `standalone` (TEAL-528). The field names lifetime, not closing quantity. A known
   position stop cancels on flat in the strict walk, exact worlds and oracle. An
   observed flat removes it before candidate or reserved market lots can supply
-  any size. A resting entry may be cancelled or fill in part, so the strict
-  per-order walk lets no position stop past the first flat reachable from the
-  surely held size (the position and heard fills, through the venue stops alone)
-  close what it fills (TEAL-575: held 1 @ 100, a stop for 1.5 at 71, two
-  position stops for 1 at 61.5 and stopless buys at 82 and 65 read 48.52;
-  cancel the 82 and the 65 fills unstopped). Fail closed: where every entry
-  needing them fills before that flat, the walk may over-read, and the listing
-  can still clear a decision. Missing scope retains the strict fallback.
+  any size. A resting entry may be cancelled or fill in part, so where an entry
+  may fill at or past the first flat reachable from the surely held size (the
+  position and heard fills, through the venue stops alone), the strict per-order
+  walk lets no position stop past that flat close anything (TEAL-575: held 1 @
+  100, a stop for 1.5 at 71, two position stops for 1 at 61.5 and stopless buys
+  at 82 and 65 read 48.52; cancel the 82 and the 65 fills unstopped). Those
+  stops then give no stopped part (`flatDroppedStops`, like `worldsUnpriced`),
+  so a farther edit of one on an unbounded trade still refuses (reviews A and B
+  of #4302). Fail closed: the walk may over-read where only entries before that
+  flat need them, and the listing can still clear a decision. Missing scope
+  retains the strict fallback.
   Full80 / sized85→95 / bare90, its Partial80 variant and the standalone80 control are checked for both
   sides without an exclusion. The generated baseline stops are standalone.
   Such a book:

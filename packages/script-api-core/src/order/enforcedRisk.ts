@@ -660,6 +660,11 @@ interface TradeModel {
    */
   readonly worldsUnpriced?: true;
   /**
+   * The per-order walk set aside position stops a flat may cancel first (TEAL-575): its slices omit them, so they
+   * supply no stopped-part bound.
+   */
+  readonly flatDroppedStops?: true;
+  /**
    * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
    * record), the candidate's excepted. A resting part riding the position is sent with it attached.
    */
@@ -1363,17 +1368,24 @@ const walkTrade = (
   const walkOrder = ordering(() => false);
   walkItems.sort(walkOrder);
   // A flat cancels position-scoped stops, and any resting entry may be cancelled or fill in part: the trade may go flat
-  // at the first stop that closes what is surely held. Past it those stops close nothing the per-order walk fills
+  // at the first stop that closes what is surely held. Past it those stops close nothing an entry filling there opens
   // (TEAL-575: cancelling a buy at 82 lets a stop for 1.5 flatten 1 and strand a buy at 65 below two Partial stops).
-  const sureFlat = walkToFlat<WalkItem>(
+  const sureWalk = walkToFlat<WalkItem>(
     { size: position.nativeSize + heardSize, entryPrice: reference },
     walkItems.filter((item) => item.role === 'stop'),
     (item) => item.remaining,
   ).at(-1);
+  const sureFlat = sureWalk && sureWalk.sizeAfter <= EPSILON ? sureWalk.order : undefined;
+  // a stop fires on a touch, so an entry at its price fills after it
+  const fillsAtOrPast = (price: number) => sureFlat !== undefined && !reachedAfter(sureFlat.price, price);
+  const entryPastFlat =
+    walkItems.some((item) => item.role === 'entry' && fillsAtOrPast(item.price)) ||
+    variants.some(({ places }) => places.some((place) => place !== undefined && fillsAtOrPast(place)));
   const perOrderItems =
-    sureFlat === undefined || sureFlat.sizeAfter > EPSILON
+    sureFlat === undefined || !entryPastFlat
       ? walkItems
-      : walkItems.filter((item) => item.role !== 'stop' || !item.position || walkOrder(sureFlat.order, item) >= 0);
+      : walkItems.filter((item) => item.role !== 'stop' || !item.position || walkOrder(sureFlat, item) >= 0);
+  const flatDroppedStops = perOrderItems.length < walkItems.length;
   /** A stop of `size` at `price`, or at `from` where that is past it (a bracket through its fill fires there). */
   const bracketStop = (price: number, size: number, from: number, atOwnFill = false): WalkStop => {
     const at = fartherOf(side, price, from) as number;
@@ -2188,6 +2200,7 @@ const walkTrade = (
     beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
     ...(worldsUnpriced ? { worldsUnpriced } : {}),
+    ...(flatDroppedStops ? { flatDroppedStops } : {}),
     venueFloor,
     ...(entryFills.length > 0 ? { entryFills } : {}),
   };
@@ -3297,10 +3310,11 @@ export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: Positio
 
 /**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
- * the walk does not price, or term worlds that exceed the search without a bound, nothing is: Infinity.
+ * the walk does not price, term worlds that exceed the search without a bound, or position stops a flat may cancel
+ * first (TEAL-575, reviews A and B of #4302), nothing is: Infinity.
  */
 const stoppedLoss = (model: TradeModel) =>
-  Number.isFinite(model.committedLoss) || model.worldsUnpriced
+  Number.isFinite(model.committedLoss) || model.worldsUnpriced || model.flatDroppedStops
     ? model.committedLoss
     : model.slices.reduce((total, s) => total + s.loss, 0);
 
@@ -5026,7 +5040,10 @@ const exactVenueWorlds = (
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
         for (const scopes of bracketScopes(filled)) {
-          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
+          // with no per-order bracket filled, dropping every bracket is the position world again
+          const perOrder = [...scopes.values()].includes('perOrder');
+          for (const drop of drops)
+            if (drop !== 'all' || perOrder) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
     }

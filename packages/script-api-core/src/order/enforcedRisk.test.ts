@@ -1276,7 +1276,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           stats.heard++;
         }
         const gated = (on = book()) => withReservations(on, state, ACCOUNT, SYMBOL);
-        const truth = (opening?: { price: number; size: number; stop: number }) =>
+        const truthWith = (dropOnFlat: 'brackets' | 'all', opening?: { price: number; size: number; stop: number }) =>
           walkVenue({
             isLong,
             fee,
@@ -1285,7 +1285,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
             partial: 0.1,
             mixed: true,
             mode: 'wholeStops',
-            dropOnFlat: 'all',
+            dropOnFlat,
             flattenAfter: 'any',
             cancellable: true,
             lossOnly: true,
@@ -1310,6 +1310,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
               ...(entry.orderScoped ? { scope: 'order' as const } : {}),
             })),
           }).loss;
+        // neither drop world bounds the other: a surviving per-order bracket can cause a later flat (review A of #4302)
+        const truth = (opening?: { price: number; size: number; stop: number }) =>
+          Math.max(...(['brackets', 'all'] as const).map((dropOnFlat) => truthWith(dropOnFlat, opening)));
         const fail = (message: string) =>
           new Error(
             `seed ${seed} run ${run}: ${message}: ${JSON.stringify({

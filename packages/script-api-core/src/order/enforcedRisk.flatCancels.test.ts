@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderStopScope, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   limitEntry,
@@ -87,6 +87,91 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBe(Infinity);
       const decision = decideEnforcedRisk(book, opening(100, 1, { attachedStop: at(86) }));
       expect(decision.kind).toBe('refuse');
+    });
+
+    /**
+     * Reviews A and B of #4302: a position stop moved past that flat closes nothing in the per-order walk, so it gave
+     * no stopped part to hold to TEAL-496, and a farther edit on an unbounded trade passed. Both still refuse.
+     */
+    it(`${side}: a position stop moved past a reachable flat keeps the stopped-part rule (review A of #4302)`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.01 } },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 50 },
+          positions: [openPosition(side, 1, 100)],
+          orders: [
+            limitEntry(side, at(95), 1, { id: 'bare95' }),
+            stopOrder(side, at(90), 1, { id: 'standalone', extra: { stopScope: OrderStopScope.Standalone } }),
+            stopOrder(side, at(70), 1, { id: 'partial', ...positionScope }),
+            limitEntry(side, at(50), 1, { id: 'bare50' }),
+          ],
+        }),
+        bracketStopOf: knownStopless,
+      };
+      // cancel the buy at 50 afterwards and the venue loses 10 + 90 against a max loss of 50
+      const edit = { orderId: 'partial', fromPrice: at(70), toPrice: at(5), fromNativeSize: 1, toNativeSize: 1 };
+      expect(decideStopEdit(book, side, { ...edit, reduceOnly: true }, 'refuse').kind).toBe('refuse');
+    });
+
+    it(`${side}: a farther position stop past a reachable flat on an unbounded trade refuses (review B of #4302)`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, precision: { amount: 0.5, price: 0.01 } },
+          bufferBps: 5,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 18 },
+          positions: [openPosition(side, 0.5, 100)],
+          orders: [
+            stopOrder(side, at(90), 1.5, { id: 's0', ...positionScope }),
+            stopOrder(side, at(85), 0.5, { id: 's1', ...positionScope }),
+            limitEntry(side, at(96), 1, { id: 'bare96' }),
+            limitEntry(side, at(48.5), 1, { id: 'bare48' }),
+          ],
+        }),
+        bracketStopOf: knownStopless,
+      };
+      // cancel the buy at 48.5 afterwards and the venue goes from 11.18 to 26.17 past a max loss of 18
+      const edit = { orderId: 's0', fromPrice: at(90), toPrice: at(77.5), fromNativeSize: 1.5, toNativeSize: 1.5 };
+      for (const mode of ['refuse', 'snap'] as const) {
+        expect(decideStopEdit(book, side, { ...edit, reduceOnly: true }, mode).kind).not.toBe('allow');
+      }
+    });
+
+    it(`${side}: with every entry filling before the reachable flat nothing is set aside (review B of #4302)`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, precision: { amount: 0.5, price: 0.01 } },
+          bufferBps: 5,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 1, 100)],
+          orders: [
+            stopOrder(side, at(80), 1, { id: 'partial', ...positionScope }),
+            stopOrder(side, at(60), 0, { id: 'full', ...positionScope }),
+            limitEntry(side, at(87.5), 1, { id: 'bare87' }),
+            limitEntry(side, at(82), 1, { id: 'bare82' }),
+          ],
+        }),
+        bracketStopOf: knownStopless,
+      };
+      expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeCloseTo(isLong ? 69.78 : 70.02, 1);
+    });
+
+    it(`${side}: an at-once opening with nothing resting is not set aside by a sized flat (review B of #4302)`, () => {
+      const book = enforcedRiskBook({
+        market: { ...LINEAR_BTCUSDT, precision: { amount: 0.5, price: 0.01 } },
+        bufferBps: 5,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 104 },
+        positions: [openPosition(side, 1, 100)],
+        orders: [
+          stopOrder(side, at(97), 1.5, { id: 'partial', ...positionScope }),
+          stopOrder(side, at(61.5), 0, { id: 'full', ...positionScope }),
+        ],
+      });
+      expect(decideEnforcedRisk(book, opening(100, 1)).kind).toBe('fits');
     });
 
     it(`${side}: with nothing resting past the flat the same add fits (TEAL-587 control)`, () => {
