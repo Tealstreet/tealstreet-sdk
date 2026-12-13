@@ -176,7 +176,7 @@ it('leaves no failure arm in processSingleCommand that prints and returns', () =
   expect(direct).toHaveLength(4);
 });
 
-// Review at ef7b4413: helpers (webhook, hook, clients) print an error and return normally.
+// Review at ef7b4413: helpers (hook, clients) print an error and return normally.
 it('fails any chain step that printed an error, wherever it printed from', async () => {
   const { AsyncLocalStorage } = await import('node:async_hooks');
   const printed: string[] = [];
@@ -190,9 +190,9 @@ it('fails any chain step that printed an error, wherever it printed from', async
   };
   const helper = async () => {
     await Promise.resolve();
-    adapter.printError('webhook claim refused');
+    adapter.printError('hook create refused');
   };
-  const fire = (body: () => Promise<void>, resolvedCommand = 'webhook claim') => {
+  const fire = (body: () => Promise<void>, resolvedCommand = 'hook create') => {
     const counter = { printed: 0 };
     return stepErrors.run(counter, async () => {
       await body();
@@ -203,7 +203,7 @@ it('fails any chain step that printed an error, wherever it printed from', async
   };
   await expect(fire(helper)).rejects.toMatchObject({ alreadyReported: true });
   await expect(fire(async () => {})).resolves.toBeUndefined();
-  expect(printed).toEqual(['webhook claim refused']);
+  expect(printed).toEqual(['hook create refused']);
   // The runner wires exactly this: the source must keep the same shape.
   const source = sourceFunction('repl.ts', 'runStep');
   expect(source).toContain('return stepErrors.run(printed, async () => {');
