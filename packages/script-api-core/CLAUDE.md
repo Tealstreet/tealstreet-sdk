@@ -462,7 +462,9 @@ entries } }` names every entry the trader can cancel (working rows and
   (`worstFill`), including shared-id layers, and check the requested gate mode. An unchanged projection
   cannot clear a refusal; recursive metadata probes must remove an entry. Known
   row or reservation brackets and surviving venue-stop coverage still count.
-  Known amend alternatives alone do not prove attachment. Heard fills retain
+  Known amend alternatives alone do not prove attachment. Such an unread entry is beyond
+  whatever a stop edit does, so it never refuses moving another entry's stop closer by itself
+  (`unprovenBeyond`); a `stop: null` entry keeps master's refusal. Heard fills retain
   the explicit Clear override described below; they are not future resting fills.
   Moving the planned stop moves no bracket: tightening frees nothing an
   entry's bracket still uses, and loosening counts at once (over-risked, never

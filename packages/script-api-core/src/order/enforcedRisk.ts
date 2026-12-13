@@ -606,6 +606,8 @@ interface TradeModel {
   readonly beyondCauses?: readonly BeyondCause[];
   /** Every working entry the walk holds (never the candidate). */
   readonly resting?: readonly BeyondCause[];
+  /** Flat, unread entries stranded because no bracket is proven (TEAL-540): beyond whatever a stop edit does. */
+  readonly unprovenBeyond?: readonly BeyondCause[];
   /**
    * The working entries each of the walk's views finds beyond the last stop: per order, the whole position, flat, and
    * each of those again with only the entries that carry no stop of their own (`bare.`). An edit strands an entry anew
@@ -1156,6 +1158,7 @@ const walkTrade = (
     let candidateUnstopped = false;
     const beyondCauses: BeyondCause[] = [];
     const unreadBeyondCauses: BeyondCause[] = [];
+    const unprovenBeyond: BeyondCause[] = [];
     /**
      * At the shared bracket; an entry that fills only once price is past `ownStop` has nothing to close it. True when
      * it is beyond.
@@ -1193,6 +1196,7 @@ const walkTrade = (
         if (stranded) {
           beyondEntries++;
           if (!leg.filled && isBracketUnknown(leg)) unreadBeyondCauses.push(leg);
+          if (leg.stop !== null && !leg.filled) unprovenBeyond.push(leg);
         }
       } else if (validPrice(leg.stop)) stranded = priceAt(leg, false, fartherOf(side, leg.stop, plannedStop) as number);
       else if (shared !== undefined) stranded = priceAt(leg, false, shared);
@@ -1244,6 +1248,7 @@ const walkTrade = (
         ? { beyondUnknownEntries: unreadBeyondCauses.map((leg) => leg.named) }
         : {}),
       ...(restingEntries.length > 0 ? { resting: restingEntries } : {}),
+      ...(unprovenBeyond.length > 0 ? { unprovenBeyond } : {}),
       beyondByView: { flat: beyondCauses },
       ...(mixedBrackets ? { mixedBrackets } : {}),
       venueFloor: -Infinity,
@@ -4064,14 +4069,17 @@ const smallestStopSize = (
  * none replacing the position's stops (per order or flat, with or without the entries carrying a stop). The whole-
  * position view may find an entry beyond only through another entry's unread bracket, which may not exist. And only
  * where the venue floor's world never closes the trade (round 5): the per-order walk never walks an entry's own
- * bracket before the trade is flat, so it may read beyond an entry that bracket closes.
+ * bracket before the trade is flat, so it may read beyond an entry that bracket closes. A flat unread entry with no
+ * proven bracket (TEAL-540) is beyond whatever any stop does.
  */
-const surelyBeyond = (model: TradeModel): BeyondCause[] =>
-  model.venueFloor === Infinity
+const surelyBeyond = (model: TradeModel): BeyondCause[] => [
+  ...(model.unprovenBeyond ?? []),
+  ...(model.venueFloor === Infinity
     ? Object.entries(model.beyondByView ?? {}).flatMap(([view, causes]) =>
         view.endsWith('wholePosition') ? [] : causes,
       )
-    : [];
+    : []),
+];
 
 /** Each working entry `model` holds, walked on its own: every other entry cancelled. */
 interface AloneWalk {
