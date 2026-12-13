@@ -115,6 +115,21 @@ orders keep the ordinary `codes::BITRUE` classification.
 No team Bitrue key existed when this landed (`yarn keys list -q bitrue`, rows 43
 and 44 empty), so the band was not measured live; the tests use synthetic replies.
 
+## Auto stop loss replacement
+
+NX auto stop loss (TEAL-547) tags its stops by rewriting a minted ID's `ts` prefix to `tsasl`, keeping
+its length. Bitrue's mint is a fixed `ts` plus 29 alphanumerics, so every auto stop carries the tag
+within the 31-character limit, and the stop's `clientOrderId` comes back on the conditional row in
+`openOrders` after a reload. Bitrue has no modify, so auto stop loss places the new stop first and
+cancels the old one after (`autoStopPlacesBeforeCancel`). Placing a stop never touches another
+stop: a refused or lost replacement leaves the old stop resting, uncancelled and unresent
+(`tests/auto_stop_replacement.rs`).
+
+The futures docs show `clientOrderId` on a conditional create and in `openOrders` rows, with numeric
+examples only; no team Bitrue key existed on 2026-12-13 (`yarn keys list -q bitrue`, rows 43 and 44
+empty), so alphanumeric IDs on conditional orders and a second stop beside a live one are not yet
+measured live.
+
 ## Cancelling a dropped row
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
