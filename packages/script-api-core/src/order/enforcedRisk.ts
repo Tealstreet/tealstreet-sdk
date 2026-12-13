@@ -4122,9 +4122,19 @@ const decideLoweringStopEdit = (
   );
   const aloneWas = [...walkAlone(before, walkFrom)];
   const already = strandedAlone(aloneWas);
-  // Left beyond only because its bracket cannot be read, an entry may still carry one. Set aside, the edit went unjudged
-  // in that world (TEAL-494): the loss check walks it there instead, its bracket at the record.
-  const unread = new Set(already.filter(bracketUnknownCause).map((cause) => cause.source));
+  // Left beyond only because its bracket cannot be read, an entry may still carry one, strictly past its fill and no
+  // farther than the record. Set aside, the edit went unjudged in that world (TEAL-494): the loss check walks it there
+  // instead, its bracket at the record.
+  const recorded = side === PositionSide.Long ? book.farthestBrackets?.long : book.farthestBrackets?.short;
+  const mayCarry = (cause: BeyondCause) => {
+    const { price, trigger } = cause as BeyondCause & EnforcedRiskLeg;
+    if (!validPrice(recorded)) return false;
+    const past = (at: number) => (side === PositionSide.Long ? recorded < at : recorded > at);
+    return past(price) && (trigger === undefined || past(trigger));
+  };
+  const unread = new Set(
+    already.filter((cause) => bracketUnknownCause(cause) && mayCarry(cause)).map((cause) => cause.source),
+  );
   const stranded = new Set(already.flatMap((cause) => (unread.has(cause.source) ? [] : [cause.source])));
   const walkRead = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']) =>
     memoWalks((excludeEntries) =>
