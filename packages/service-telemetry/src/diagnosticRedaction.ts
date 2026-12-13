@@ -6,6 +6,8 @@ import {
   stripDiagnosticUrlQueries,
 } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
 
+import { isReactProductionErrorMessage } from './reactProductionError';
+
 // Credential roles apply regardless of venue, event name or field spelling.
 const isCredentialKey = (key: string): boolean => {
   const normalized = stripDiagnosticUrlQueries(key)
@@ -326,6 +328,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   const visit = (value: unknown, path: string[] = [], authTiming = false): unknown => {
     if (typeof value === 'function') return '[function omitted]';
     if (typeof value === 'string') {
+      // A closed-set React production error carries no input; see reactProductionError.ts.
+      if (isReactProductionErrorMessage(value)) return value;
       const sentryQueryRole = path.includes('breadcrumbs') || path[0] === 'exception' ||
         (path[0] === 'contexts' && (path[1] === 'request' || path[1] === 'axios'));
       // An existing redaction marker is query data, not trailing URL punctuation.
