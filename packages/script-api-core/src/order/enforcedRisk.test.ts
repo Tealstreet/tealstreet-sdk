@@ -10402,7 +10402,7 @@ describe("Luke's review (TEAL-485)", () => {
               },
             });
           }
-          // with every cancel already in flight no cancel is checked, so the warning is the refusal's instruction
+          // with every cancel already in flight no cancel is checked, and the warning waits on it, never asking again
           const pending = bookOf(book);
           const cancelling = {
             ...pending,
@@ -10410,9 +10410,9 @@ describe("Luke's review (TEAL-485)", () => {
               order.id.startsWith('e') ? { ...order, status: OrderStatus.Canceling } : order,
             ),
           };
-          const warned = [entry('e3', 59_028, 0.016)];
+          const warned = [{ ...entry('e3', 59_028, 0.016), cancelling: true }];
           const warning = {
-            message: `The trade is still unbounded. The resting entry ${entrySide} 0.016 at ${at(59_028)} may fill without a stop loss. To protect the trade, cancel it.`,
+            message: `The trade is still unbounded. The entry ${entrySide} 0.016 at ${at(59_028)} is being cancelled and may fill before the cancel lands; wait for it.`,
             messageInfo: { kind: 'unboundedTrade', params: { entries: warned } },
             entries: warned,
           };
@@ -15166,17 +15166,95 @@ describe('TEAL-551: the unbounded trade warning', () => {
   });
   const entryAt = (id: string, price: number) => ({ orderId: id, side: OrderSide.Buy, price, nativeSize: 1 });
 
-  it('offers an entry stop only where the gate admits that add, and the add bounds the trade', () => {
+  for (const side of [LONG, SHORT]) {
+    it(`${side}: offers an entry stop only where the host's own amend is admitted, and the add bounds the trade`, () => {
+      // the stranded book, mirrored, its entry reserved known stopless as the host holds it; the host sends the add
+      // through reserveAmend, and while it is unanswered the entry may still have no stop (review A of #4283)
+      const isLong = side === LONG;
+      const at = (price: number) => (isLong ? price : 200 - price);
+      const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+      const ACCOUNT = 'teal-551';
+      const SYMBOL = 'BTCUSDT';
+      const base = enforcedRiskBook({
+        maxLoss: { kind: 'amount', value: 100 },
+        referencePrice: 100,
+        positions: [openPosition(side, 1, 100)],
+        orders: [stopOrder(side, at(95), 0, { id: 'stop' }), limitEntry(side, at(90), 1, { id: 'u1' })],
+        farthestBrackets: isLong ? { long: at(85) } : { short: at(85) },
+      });
+      const reserved = reserveRestingEntries(NO_RESERVATIONS, base, ACCOUNT, SYMBOL, { at: 0, hedged: false });
+      const state = { ...reserved, sends: reserved.sends.map((held) => ({ ...held, bracketStop: null })) };
+      const toStop = at(89.9);
+      const pending = reserveAmend(state, {
+        amendId: 'add-stop',
+        venueOrderId: 'u1',
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        side: entrySide,
+        leg: 'net',
+        price: at(90),
+        marketFilled: false,
+        nativeFilled: 0,
+        nativeRemaining: 1,
+        bracketStop: toStop,
+      });
+      const u1 = { orderId: 'u1', side: entrySide, price: at(90), nativeSize: 1 };
+      for (const proven of [false, true]) {
+        const book: EnforcedRiskBook = proven
+          ? { ...base, entryStopReplacementOf: () => ({ scope: 'order', replacesPrevious: true }) }
+          : base;
+        const gated = (ledger: EnforcedRiskReservations) => withReservations(book, ledger, ACCOUNT, SYMBOL);
+        const decision = decideEntryStopAmend(gated(state), gated(pending), side, { orderId: 'u1', toStop });
+        // the advice offers the add exactly where the host's amend passes
+        expect(decision.kind).toBe(proven ? 'allow' : 'refuse');
+        expect(readEnforcedRiskBudget(gated(state), side)).toMatchObject({
+          committedLoss: Infinity,
+          warning: unboundedWarning([proven ? { ...u1, addStopAt: toStop } : u1]),
+        });
+      }
+      expect(unboundedWarning([{ ...u1, addStopAt: toStop }]).message).toBe(
+        `The trade is still unbounded. The resting entry ${entrySide} 1 at ${at(90)} may fill without a stop loss. To protect the trade, cancel it, or add a stop loss at ${toStop}.`,
+      );
+      // confirmed, the add bounds the trade within the max loss
+      const added = {
+        ...base,
+        orders: base.orders.map((order) => (order.id === 'u1' ? { ...order, stopLoss: toStop } : order)),
+      };
+      expect(readEnforcedRiskBudget(added, side)?.committedLoss).toBeLessThanOrEqual(100);
+    });
+  }
+
+  for (const side of [LONG, SHORT]) {
+    it(`${side}: a proven replacement never admits an entry stop while positions are unloaded`, () => {
+      // review B of #4283: the replacement path priced a flat book where the strict path refused `unknownSize`
+      const at = (price: number) => (side === LONG ? price : 200 - price);
+      const book = (loaded: boolean): EnforcedRiskBook => ({
+        ...enforcedRiskBook({
+          maxLoss: { kind: 'amount', value: 10 },
+          bufferBps: 0,
+          market: { ...LINEAR_BTCUSDT, takerFee: 0 },
+          referencePrice: 100,
+          positions: loaded ? [openPosition(side, 1, 100)] : [],
+          positionsLoaded: loaded,
+          orders: [stopOrder(side, at(80)), limitEntry(side, at(90), 1, { id: 'unknown' })],
+          farthestBrackets: {},
+        }),
+        entryStopReplacementOf: () => ({ scope: 'order', replacesPrevious: true }),
+      });
+      const edit = { orderId: 'unknown', toStop: at(85) };
+      expect(decideEntryStopAmend(book(true), book(true), side, edit)).toMatchObject({
+        kind: 'refuse',
+        reason: 'unknownBracket',
+      });
+      expect(decideEntryStopAmend(book(false), book(false), side, edit)).toMatchObject({
+        kind: 'refuse',
+        reason: 'unknownSize',
+      });
+    });
+  }
+
+  it('an opening beside a lone stranded entry gets the checked cancel alone, its one instruction', () => {
     const book = stranded([limitEntry(LONG, 90, 1, { id: 'u1' })]);
-    const warning = unboundedWarning([{ ...entryAt('u1', 90), addStopAt: 89.9 }]);
-    expect(warning.message).toBe(
-      'The trade is still unbounded. The resting entry buy 1 at 90 may fill without a stop loss. To protect the trade, cancel it, or add a stop loss at 89.9.',
-    );
-    expect(readEnforcedRiskBudget(book, LONG)).toMatchObject({ committedLoss: Infinity, warning });
-    const added = stranded([limitEntry(LONG, 90, 1, { id: 'u1', stopLoss: 89.9 })]);
-    expect(decideEntryStopAmend(book, added, LONG, { orderId: 'u1', toStop: 89.9 })).toEqual({ kind: 'allow' });
-    expect(readEnforcedRiskBudget(added, LONG)?.committedLoss).toBeLessThanOrEqual(100);
-    // an opening beside it gets the checked cancel alone, its one instruction
     const u1 = [entryAt('u1', 90)];
     expect(enforceOpeningRisk(book, marketBuy(100, 0.1), 'cap')).toEqual({
       send: false,
@@ -15218,7 +15296,7 @@ describe('TEAL-551: the unbounded trade warning', () => {
       plannedStops: { long: 59_000 },
       extraEntries: [{ side: OrderSide.Buy, price: 60_000, nativeSize: 0.01, stop: null, marketFilled: true }],
     });
-    const pending = { side: OrderSide.Buy, price: 60_000, nativeSize: 0.01 };
+    const pending = { side: OrderSide.Buy, price: 60_000, nativeSize: 0.01, pending: true };
     expect(readEnforcedRiskBudget(book, LONG)?.warning).toEqual({
       message:
         'The trade is still unbounded. The market order buy 0.01 at 60000 is still pending and may fill without a stop loss; wait for its outcome.',

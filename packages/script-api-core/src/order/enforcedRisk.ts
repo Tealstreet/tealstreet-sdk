@@ -98,8 +98,15 @@ export interface EnforcedRiskUnknownBracketEntry {
   readonly nativeSize: number;
   /** A heard fill the position does not hold yet: nothing rests to cancel, and it clears once the position does. */
   readonly filled?: true;
-  /** An entry-stop amend at this price is verified to unblock the side if the venue confirms its replacement. */
+  /**
+   * An entry-stop amend at this price is verified to unblock the side if the venue confirms its replacement. On an
+   * `unboundedTrade` warning: the gate admits that add, within the max loss, before the venue answers.
+   */
   readonly addStopAt?: number;
+  /** On an `unboundedTrade` warning: a market send in flight, to wait on; a cancel cannot reach it. */
+  readonly pending?: true;
+  /** On an `unboundedTrade` warning: its cancel is in flight, to wait on rather than ask for again. */
+  readonly cancelling?: true;
 }
 
 /** The venue contract for replacing an entry's attached stop, including stops its earlier fills may carry. */
@@ -2211,7 +2218,8 @@ const decideWithBracketOnly = (
   return { decision: refusal('noStop', pickSizes(exposureOf(book, candidate))) };
 };
 
-const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate) => {
+/** `checkAdds` false for probes that keep only the decision: the warning's checked add costs a gate decision. */
+const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, checkAdds = true) => {
   const outcome = decideWithBracketOnly(book, candidate);
   if (outcome.refusalAdvice !== undefined || outcome.decision.kind !== 'refuse') return outcome;
   const strict = outcome.decision;
@@ -2229,7 +2237,8 @@ const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandid
         }
       : strict;
   const advice = checkedOpeningAdvice(book, candidate, decision);
-  if (!advice) return { ...outcome, decision: checkedWarning(book, candidate, decision) };
+  const warned = (refused: typeof decision) => (checkAdds ? checkedWarning(book, candidate, refused) : refused);
+  if (!advice) return { ...outcome, decision: warned(decision) };
   // a checked cancel, or waiting for a fill or send, is the one instruction for this order: the warning would add another
   const { warning: _warning, ...withoutWarning } = decision;
   const single =
@@ -2238,7 +2247,7 @@ const decideWithBracket = (book: EnforcedRiskBook, candidate: EnforcedRiskCandid
     ...outcome,
     refusalAdvice: advice.message,
     decision: {
-      ...(single ? withoutWarning : checkedWarning(book, candidate, decision)),
+      ...(single ? withoutWarning : warned(decision)),
       ...(advice.entries ? { unknownBracketEntries: advice.entries } : {}),
     },
   };
@@ -2264,7 +2273,7 @@ const checkedWarning = <D extends Extract<EnforcedRiskDecision, { kind: 'refuse'
   ) {
     before = modelTrade(book, side, book.policy, position, { attachedStop: candidate.attachedStop });
   }
-  const warning = unboundedTradeWarning(before, { book, side });
+  const warning = unboundedTradeWarning(before, book, side, true);
   return warning ? { ...decision, warning } : decision;
 };
 
@@ -2305,7 +2314,7 @@ const decideOpening = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate)
   if (before.entriesBeyondLastStop > 0) {
     return {
       ...refusal('beyondLastStop', exposure, undefined, before.beyondUnknownEntries),
-      warning: unboundedTradeWarning(before),
+      warning: unboundedTradeWarning(before, book, exposure.openingSide),
     };
   }
   if (before.stopState === 'none') {
@@ -2582,9 +2591,17 @@ const listed = (named: readonly string[]) =>
 const inFlight = (source: EntrySource) =>
   'marketFilled' in source ? source.marketFilled && source.trigger === undefined : source.type === OrderType.Market;
 
+/** A row whose cancel is in flight, or a reserved layer of that order: the trader waits, never cancels again. */
+const cancelling = (book: EnforcedRiskBook, { source, named }: BeyondCause) =>
+  'status' in source
+    ? source.status === OrderStatus.Canceling
+    : named.orderId !== undefined &&
+      book.orders.some((order) => order.id === named.orderId && order.status === OrderStatus.Canceling);
+
 /**
- * The stop one tick past a resting row's fill that the entry-stop gate admits as an add, if any: advice names an add
- * only after the gate verifies it (TEAL-551 review), so where no single add passes it offers the cancel alone.
+ * The stop one tick past a resting row's fill that the entry-stop gate admits as an add, if any, judged on the book
+ * the host sends while the amend is unanswered (its old stop may still stand): only a proven order-scoped replacement
+ * can pass there, as `entryStopAdvice` checks. Advice names an add only after the gate verifies it (TEAL-551 review).
  */
 const checkedEntryStopAdd = (
   book: EnforcedRiskBook,
@@ -2601,23 +2618,19 @@ const checkedEntryStopAdd = (
       : Math.max(row.price, row.extra.conditionalOrderPrice)
     : row.price;
   const toStop = isLong ? roundDownToMultiple(fill - tick, tick) : roundUpToMultiple(fill + tick, tick);
-  const after: EnforcedRiskBook = {
-    ...book,
-    orders: book.orders.map((order) => (order === row ? { ...order, stopLoss: toStop } : order)),
-    bracketStopOf: (order) => (order.id === row.id ? toStop : book.bracketStopOf?.(order)),
-    knownStopsOf: (order) =>
-      order.id === row.id ? [...(book.knownStopsOf?.(order) ?? []), toStop] : book.knownStopsOf?.(order),
-  };
-  return decideEntryStopAmend(book, after, side, { orderId: row.id, toStop }).kind === 'allow' ? toStop : undefined;
+  return decideEntryStopAmend(book, book, side, { orderId: row.id, toStop }).kind === 'allow' ? toStop : undefined;
 };
 
 /**
- * A truthful warning for a known unbounded book, shared by budget displays and admission messages. With `book`, it
- * offers an entry's stop where the gate admits that add; stop edits pass none, as their book may not show the edit.
+ * A truthful warning for a known unbounded book, shared by budget displays and admission messages. With `checkAdds`,
+ * a lone resting cause gets the stop the gate admits as an add: with any other cause left, no single add bounds the
+ * trade. Stop edits pass false, as their book may not show the edit, and so do the gate's internal probes.
  */
 const unboundedTradeWarning = (
   model: TradeModel,
-  checked?: { readonly book: EnforcedRiskBook; readonly side: PositionSide },
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  checkAdds = false,
 ): EnforcedRiskWarning | undefined => {
   if (model.committedLoss !== Infinity || model.unknown) return undefined;
   const causes = (model.beyondCauses ?? []).filter(
@@ -2625,19 +2638,23 @@ const unboundedTradeWarning = (
   );
   if (causes.length === 0) return undefined;
   const fills = causes.filter((cause) => cause.named.filled).map((cause) => cause.named);
-  const pending = causes.filter((cause) => !cause.named.filled && inFlight(cause.source)).map((cause) => cause.named);
-  const resting = causes
-    .filter((cause) => !cause.named.filled && !inFlight(cause.source))
+  const open = causes.filter((cause) => !cause.named.filled);
+  const pending = open
+    .filter((cause) => inFlight(cause.source))
+    .map((cause): EnforcedRiskUnknownBracketEntry => ({ ...cause.named, pending: true }));
+  const leaving = open
+    .filter((cause) => !inFlight(cause.source) && cancelling(book, cause))
+    .map((cause): EnforcedRiskUnknownBracketEntry => ({ ...cause.named, cancelling: true }));
+  const resting = open
+    .filter((cause) => !inFlight(cause.source) && !cancelling(book, cause))
     .map((cause) => {
-      const addStopAt = checked && checkedEntryStopAdd(checked.book, checked.side, cause.named);
+      const addStopAt = checkAdds && causes.length === 1 ? checkedEntryStopAdd(book, side, cause.named) : undefined;
       return addStopAt === undefined ? cause.named : { ...cause.named, addStopAt };
     });
   const plural = (items: readonly unknown[], one: string, many: string) => (items.length === 1 ? one : many);
-  const alone = fills.length === 0 && pending.length === 0;
-  const repairs = resting.filter((entry) => validPrice(entry.addStopAt));
-  const adds = repairs.map(
-    (entry) => `a stop loss at ${entry.addStopAt}${alone && resting.length === 1 ? '' : ` to ${describeEntry(entry)}`}`,
-  );
+  const alone = resting.length === causes.length;
+  const add =
+    resting.length === 1 && validPrice(resting[0].addStopAt) ? `, or add a stop loss at ${resting[0].addStopAt}` : '';
   const sentences = [
     ...(resting.length
       ? [
@@ -2649,6 +2666,11 @@ const unboundedTradeWarning = (
           `The market ${plural(pending, 'order', 'orders')} ${listed(pending.map(describeEntry))} ${plural(pending, 'is', 'are')} still pending and may fill without a stop loss; wait for ${plural(pending, 'its outcome', 'their outcomes')}.`,
         ]
       : []),
+    ...(leaving.length
+      ? [
+          `The ${plural(leaving, 'entry', 'entries')} ${listed(leaving.map(describeEntry))} ${plural(leaving, 'is', 'are')} being cancelled and may fill before the cancel lands; wait for it.`,
+        ]
+      : []),
     ...(fills.length
       ? [
           `The ${plural(fills, 'fill', 'fills')} ${listed(fills.map(describeEntry))} may be left without a stop loss. To protect the trade, add a readable stop loss for the unprotected size.`,
@@ -2656,11 +2678,11 @@ const unboundedTradeWarning = (
       : []),
     ...(resting.length
       ? [
-          `${alone ? 'To protect the trade, cancel' : 'Cancel'} ${alone ? plural(resting, 'it', 'them') : `the resting ${plural(resting, 'entry', 'entries')}`}${adds.length ? `, or add ${adds.join(' or ')}` : ''}.`,
+          `${alone ? 'To protect the trade, cancel' : 'Cancel'} ${alone ? plural(resting, 'it', 'them') : `the resting ${plural(resting, 'entry', 'entries')}`}${add}.`,
         ]
       : []),
   ];
-  const entries = [...resting, ...pending, ...fills];
+  const entries = [...resting, ...pending, ...leaving, ...fills];
   return {
     ...riskMessage(
       { kind: 'unboundedTrade', params: { entries } },
@@ -2772,10 +2794,11 @@ const coveringWholeStop = (book: EnforcedRiskBook, side: PositionSide): Order | 
 const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskMessage => {
   const size = sumSizes(candidate.legs);
   const atMarket = (on: EnforcedRiskBook) =>
-    decideWithBracket(on, {
-      ...candidate,
-      legs: [{ price: book.referencePrice as number, nativeSize: size, marketFilled: true }],
-    });
+    decideWithBracket(
+      on,
+      { ...candidate, legs: [{ price: book.referencePrice as number, nativeSize: size, marketFilled: true }] },
+      false,
+    );
   /** Of an admitted decision: undefined when all of it fits, else the part that does. */
   const fitting = (decision: Exclude<EnforcedRiskDecision, { kind: 'refuse' }>) =>
     decision.kind === 'cap' ? sizeText(decision.reducingSize + decision.availableSize) : undefined;
@@ -3158,11 +3181,11 @@ export const readEnforcedRiskBudget = (
   let available: Pick<EnforcedRiskBudget, 'availableSize' | 'availableSizeIsLowerBound'> = {};
   if (assumedFill && validPrice(assumedFill.price)) {
     const probe = (book.lotStep ?? 1) * 1e9;
-    const decision = decideEnforcedRisk(book, {
-      side: entrySideOf(side),
-      legs: [{ ...assumedFill, nativeSize: probe }],
-      positionSide: side,
-    });
+    const { decision } = decideWithBracket(
+      book,
+      { side: entrySideOf(side), legs: [{ ...assumedFill, nativeSize: probe }], positionSide: side },
+      false,
+    );
     available = {
       availableSize: decision.kind === 'cap' ? decision.availableSize : decision.kind === 'fits' ? probe : 0,
       availableSizeIsLowerBound: decision.kind === 'fits',
@@ -3179,7 +3202,7 @@ export const readEnforcedRiskBudget = (
       bounded && Number.isFinite(withoutEntries.committedLoss) ? model.committedLoss - withoutEntries.committedLoss : 0,
     entriesBeyondLastStop: model.entriesBeyondLastStop,
     slices: model.slices,
-    ...(bounded ? {} : { warning: unboundedTradeWarning(model, { book, side }) }),
+    ...(bounded ? {} : { warning: unboundedTradeWarning(model, book, side, true) }),
     ...available,
   };
 };
@@ -5061,6 +5084,8 @@ export const decideStopEdit = (
               : edit.toNativeSize,
       },
     }),
+    book,
+    side,
   );
   if (!warning) return decision;
   if (decision.kind !== 'refuse') {
@@ -5633,10 +5658,17 @@ export const decideEntryStopAmend = (
   const strict = decideEntryStopAmendStrict(before, after, side, edit);
   if (strict.kind === 'allow' || validPrice(edit.fromStop)) return strict;
   const projected = projectEntryStopReplacement(before, after, side, edit);
-  const position = projected && sidePosition(projected, side);
+  // the strict path's readiness refusals stand: the budget read used to apply them here
+  const ready =
+    projected?.positionsLoaded === true &&
+    validPrice(projected.referencePrice) &&
+    conversionReady(projected.ctx) &&
+    projected.policy.kind === 'enforced' &&
+    costsReady(projected.ctx, projected.policy);
+  const position = ready ? sidePosition(projected, side) : null;
   // the model alone, not the budget: the budget's warning checks entry-stop adds through this decision
   const model =
-    projected && position && projected.policy.kind === 'enforced'
+    ready && position && projected.policy.kind === 'enforced'
       ? modelTrade(projected, side, projected.policy, position)
       : undefined;
   return model && !model.unknown && model.committedLoss <= model.maxLoss + LOSS_EPSILON ? { kind: 'allow' } : strict;
