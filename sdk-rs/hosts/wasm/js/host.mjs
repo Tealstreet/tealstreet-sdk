@@ -539,7 +539,11 @@ export class EngineHost {
   syncHostTime(utc, now = this.transport.now()) {
     if (typeof this.engine.syncHostTime !== 'function')
       throw new Error('Engine does not support separate protocol time');
-    if (!this.invoke(this.engine.syncHostTime, now, utc))
+    // A clock sync is advisory: a disposed host, or one whose algo owner moved to a
+    // replacement worker, ignores it rather than dying here (TEALSTREET-NEXT-DYX/DYY).
+    if (this.disposed || !this.observeAlgoOwner()) return;
+    // `invoke` yields undefined when the host itself failed; only `false` is a refusal.
+    if (this.invoke(this.engine.syncHostTime, now, utc) === false)
       throw new Error('Engine refused host protocol time');
   }
 
