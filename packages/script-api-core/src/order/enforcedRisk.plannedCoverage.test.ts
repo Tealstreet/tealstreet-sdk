@@ -423,6 +423,33 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
     });
 
+    it('never offers to cancel an anonymous reservation (PR #4245 review K)', () => {
+      const anonymous = { side: candidate.side, price: at(91), nativeSize: 2, marketFilled: false };
+      const ladder = {
+        side: candidate.side,
+        legs: [98, 96, 94].map((price) => ({ price: at(price), nativeSize: 1, marketFilled: false })),
+        attachedStop: at(80),
+      };
+      for (const orders of [[], [limitEntry(side, at(93), 0.5, { id: 'r', stopLoss: at(70) })]]) {
+        const held = enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 1 } },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 30 },
+          farthestBrackets: { [key]: at(70) },
+          orders,
+          extraEntries: [anonymous],
+        });
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, ladder, mode);
+          if (outcome.send) throw new Error('expected refusal');
+          expect(outcome.message).not.toMatch(/Cancel|cancel it/);
+          const named = outcome.decision.kind === 'refuse' ? outcome.decision.unknownBracketEntries : undefined;
+          expect(named?.some((entry) => entry.orderId === undefined && !entry.filled) ?? false).toBe(false);
+        }
+      }
+    });
+
     it('keeps the heard-fill wait on a closer entry-stop amend beside unread entries (PR #4245 review I)', () => {
       const rows = [
         limitEntry(side, at(87), 1, { id: 'r0' }),

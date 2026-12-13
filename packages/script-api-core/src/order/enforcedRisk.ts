@@ -2315,10 +2315,13 @@ const decideOpening = (
       const actionable = named.every(
         (entry) =>
           entry.filled ||
-          layers.some(
-            (leg) =>
-              sameEntry(entry, leg.named) && mayRest(book, leg) && cancellable.some((other) => sameEntry(other, entry)),
-          ),
+          (entry.orderId !== undefined &&
+            layers.some(
+              (leg) =>
+                sameEntry(entry, leg.named) &&
+                mayRest(book, leg) &&
+                cancellable.some((other) => sameEntry(other, entry)),
+            )),
       );
       const projected = withoutCancelledRemainders(book, layers);
       // Every recursive recheck must remove an entry; possible fills may leave the projection unchanged.
@@ -3026,8 +3029,12 @@ const openingBlockerAdvice = (
   const admits = (projected: EnforcedRiskBook) =>
     canSendOpening(decideWithBracketOnly(projected, candidate, mode).decision, mode);
   const cancellable = cancellableEntries(book, side);
+  // Only an order the trader can name: an anonymous reservation has nothing to cancel yet (review K).
   const toCancel = blockers.filter(
-    (cause) => mayRest(book, cause) && cancellable.some((entry) => sameEntry(entry, cause.named)),
+    (cause) =>
+      cause.named.orderId !== undefined &&
+      mayRest(book, cause) &&
+      cancellable.some((entry) => sameEntry(entry, cause.named)),
   );
   const named = toCancel.map((cause) => cause.named);
   const stops = book.entryStopReplacementOf ? entryStopAdvice(book, side, named, candidate) : named;
@@ -5486,9 +5493,12 @@ const decideEntryStopAmendStrict = (
       modelTrade(afterFolded, side, policy, position, { excludeEntries: excluded });
     const rest = walkNow(stranded);
     // Flat, TEAL-540 may strand unread entries and leave the walk unbounded, hiding the heard fills master reads as
-    // beyond there (review I of #4245): a heard fill beside set-aside entries waits for the position, as on master.
+    // beyond there (review I of #4245): a stopless heard fill beside set-aside entries waits for the position.
     const unproven = already.some((cause) => cause.stop === undefined && !cause.filled);
-    const waiting = positionWas.nativeSize <= 0 && unproven ? (now.resting ?? []).filter((cause) => cause.filled) : [];
+    const waiting =
+      positionWas.nativeSize <= 0 && unproven
+        ? (now.resting ?? []).filter((cause) => cause.filled && !validPrice(cause.stop))
+        : [];
     const fresh = [
       ...newlyBeyond(was, now, already, same, { was: aloneWas, now: walkAlone(now, walkNow) }),
       ...waiting,
