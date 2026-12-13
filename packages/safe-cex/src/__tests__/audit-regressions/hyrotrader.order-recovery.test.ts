@@ -20,6 +20,7 @@ const setup = (max = 100) => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'BTCUSDT',
             symbol: 'BTCUSDT',
             base: 'BTC',

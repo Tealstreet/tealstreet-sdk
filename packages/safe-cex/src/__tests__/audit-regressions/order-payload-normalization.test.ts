@@ -18,6 +18,7 @@ const options: ExchangeOptions = {
 };
 
 const market = (id: string): Market => ({
+  reduceOnlyMarket: false,
   id,
   symbol: 'BTCUSDT',
   base: 'BTC',

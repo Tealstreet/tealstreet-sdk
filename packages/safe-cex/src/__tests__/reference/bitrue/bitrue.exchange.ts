@@ -9,11 +9,7 @@ import { mapSeries } from 'p-iteration';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { BaseExchange } from '../../../exchanges/base';
-import {
-  inheritClientOrderIdPrefix,
-  isBitrueClientOrderShape,
-  patternClientOrderIdRule,
-} from '../../../exchanges/clientOrderId';
+import { bitrueClientOrderIdRule, inheritClientOrderIdPrefix } from '../../../exchanges/clientOrderId';
 import { FrameStore } from '../../../store/frameStore';
 import {
   Balance,
@@ -71,9 +67,7 @@ import { BitruePublicWebsocket } from './bitrue.ws-public';
 
 export class BitrueExchange extends BaseExchange {
   // Bitrue documents clientOrderId as shorter than 32 characters.
-  protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
-    isHonorableShape: isBitrueClientOrderShape,
-  });
+  protected readonly clientOrderIdRule = bitrueClientOrderIdRule;
 
   xhr: Axios;
   unlimitedXHR: Axios;
@@ -1102,6 +1096,7 @@ export class BitrueExchange extends BaseExchange {
     const markets: Market[] = data.map((market) => {
       const multiplier = market.multiplier;
       return {
+        reduceOnlyMarket: false,
         id: market.symbol,
         symbol: market.symbol,
         base: market.symbol.split('-')[1],

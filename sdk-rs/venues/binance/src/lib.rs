@@ -1399,6 +1399,7 @@ fn market_from_wire(m: &SymbolInfo<'_>, variant: Variant) -> Market {
         is_perpetual: None,
         is_read_only: None,
         isolated_only: None,
+        reduce_only_market: !spot,
         taker_fee: None,
         maker_fee: None,
     }
@@ -1646,6 +1647,7 @@ impl Venue for BinanceFutures {
         };
         safe_cex_engine::Capabilities {
             order_read_covers: self.refreshes_orders(),
+            reduce_only_market: !matches!(self.options.variant, Variant::Spot | Variant::Options),
             ..capabilities
         }
     }

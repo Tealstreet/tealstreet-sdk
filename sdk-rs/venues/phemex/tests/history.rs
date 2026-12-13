@@ -43,6 +43,7 @@ fn engine(private: bool) -> Engine<PhemexPerpetuals> {
         is_perpetual: None,
         is_read_only: None,
         isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -257,6 +258,140 @@ fn documented_order_history_uses_exact_ns_and_closed_order_shape() {
         (rows[0].created_time, rows[0].updated_time),
         (1_667_562_110_213.0, 1_667_562_110_221.0)
     );
+}
+/// Rows as mainnet `/api-data/g-futures/orders` returned them (2026-12-13): no
+/// `stopPxRp` on any conditional, qty-0 whole-position stops and refusals, an
+/// unspecified stop direction, and a venue-initiated `UNSPECIFIED` close.
+#[test]
+fn mainnet_order_history_rows_decode_instead_of_failing_the_page() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Order {
+        id: String,
+        status: String,
+        #[serde(rename = "type")]
+        kind: String,
+        price: f64,
+        amount: f64,
+        filled: f64,
+        reduce_only: bool,
+    }
+    let row = |id: &str, rest: &str| {
+        format!(
+            r#"{{"orderId":"{id}","symbol":"BTCUSDT","actionTimeNs":1796291625416854838,"transactTimeNs":1796291625416854838,"displayQtyRq":"0","takeProfitRp":"0","stopLossRp":"0","closedPnlRv":"0","closedSizeRq":"0","cumValueRv":"0","leavesQtyRq":"0","leavesValueRv":"0","bizError":0,{rest}}}"#
+        )
+    };
+    let rows = [
+        row(
+            "whole-position-sl",
+            r#""clOrdId":"1_BTCUSDT_1_SL","side":"Sell","ordType":"Stop","priceRp":"0","orderQtyRq":"0","cumQtyRq":"0","timeInForce":"ImmediateOrCancel","reduceOnly":false,"stopDirection":"Falling","ordStatus":"Deactivated""#,
+        ),
+        row(
+            "refused-reduce-only-stop",
+            r#""clOrdId":"","side":"Sell","ordType":"Stop","priceRp":"0","orderQtyRq":"100","cumQtyRq":"0","timeInForce":"ImmediateOrCancel","reduceOnly":true,"stopDirection":"UNSPECIFIED","ordStatus":"Rejected""#,
+        ),
+        row(
+            "untriggered-if-touched",
+            r#""clOrdId":"","side":"Sell","ordType":"MarketIfTouched","priceRp":"0","orderQtyRq":"0.16","cumQtyRq":"0","timeInForce":"ImmediateOrCancel","reduceOnly":false,"stopDirection":"Rising","ordStatus":"Deactivated""#,
+        ),
+        row(
+            "filled-stop",
+            r#""clOrdId":"","side":"Sell","ordType":"Stop","priceRp":"52000.5","orderQtyRq":"0.001","cumQtyRq":"0.001","timeInForce":"ImmediateOrCancel","reduceOnly":false,"stopDirection":"Falling","ordStatus":"Filled""#,
+        ),
+        row(
+            "refused-zero-limit",
+            r#""clOrdId":"","side":"Buy","ordType":"Limit","priceRp":"1.0649","orderQtyRq":"0","cumQtyRq":"0","timeInForce":"GoodTillCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Rejected""#,
+        ),
+        row(
+            "limit-with-zero-trigger",
+            r#""clOrdId":"","side":"Buy","ordType":"Limit","priceRp":"50000","orderQtyRq":"0.001","cumQtyRq":"0.001","stopPxRp":"0","timeInForce":"GoodTillCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
+        ),
+        row(
+            "market-with-zero-trigger",
+            r#""clOrdId":"","side":"Buy","ordType":"Market","priceRp":"50001","orderQtyRq":"0.001","cumQtyRq":"0.001","stopPxRp":"0","timeInForce":"ImmediateOrCancel","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
+        ),
+        row(
+            "venue-close",
+            r#""clOrdId":"","side":"Sell","ordType":"UNSPECIFIED","priceRp":"52642","orderQtyRq":"0.013","cumQtyRq":"0.013","timeInForce":"UNSPECIFIED","reduceOnly":false,"stopDirection":"UNSPECIFIED","ordStatus":"Filled""#,
+        ),
+    ];
+    for streamed in [false, true] {
+        let mut e = engine(true);
+        let a = query(
+            &mut e,
+            Query::OrderHistory {
+                symbol: Some("BTCUSDT".into()),
+                from_ms: None,
+                to_ms: None,
+                limit: Some(200),
+            },
+        );
+        let body = format!(
+            r#"{{"code":0,"msg":"OK","data":{{"rows":[{}]}}}}"#,
+            rows.join(",")
+        );
+        respond(&mut e, &a, &body, streamed);
+        let decoded: Vec<Order> = serde_json::from_str(&result(&mut e).unwrap()).unwrap();
+        let by_id = |id: &str| decoded.iter().find(|o| o.id == id).expect(id);
+        assert_eq!(decoded.len(), rows.len());
+
+        let sl = by_id("whole-position-sl");
+        assert_eq!(
+            (
+                sl.kind.as_str(),
+                sl.status.as_str(),
+                sl.amount,
+                sl.reduce_only
+            ),
+            ("stop_market", "canceled", 0.0, true)
+        );
+        let refused = by_id("refused-reduce-only-stop");
+        assert_eq!(
+            (
+                refused.kind.as_str(),
+                refused.status.as_str(),
+                refused.reduce_only
+            ),
+            ("conditional", "canceled", true)
+        );
+        let touched = by_id("untriggered-if-touched");
+        assert_eq!(
+            (touched.kind.as_str(), touched.price, touched.amount),
+            ("conditional", 0.0, 0.16)
+        );
+        let filled = by_id("filled-stop");
+        assert_eq!(
+            (
+                filled.kind.as_str(),
+                filled.status.as_str(),
+                filled.price,
+                filled.filled
+            ),
+            ("conditional", "closed", 52000.5, 0.001)
+        );
+        let zero = by_id("refused-zero-limit");
+        assert_eq!(
+            (zero.kind.as_str(), zero.status.as_str(), zero.amount),
+            ("limit", "canceled", 0.0)
+        );
+        for (id, kind, price) in [
+            ("limit-with-zero-trigger", "limit", 50000.0),
+            ("market-with-zero-trigger", "market", 50001.0),
+        ] {
+            let order = by_id(id);
+            assert_eq!((order.kind.as_str(), order.price), (kind, price));
+        }
+        let close = by_id("venue-close");
+        assert_eq!(
+            (
+                close.kind.as_str(),
+                close.status.as_str(),
+                close.price,
+                close.filled
+            ),
+            ("market", "closed", 52642.0, 0.013)
+        );
+    }
 }
 #[test]
 fn recent_public_tuples_keep_duplicate_trades_and_native_millisecond_time() {

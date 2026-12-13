@@ -2003,10 +2003,15 @@ fn timestamp_refused_reads_resend_once_and_share_one_clock_read() {
     // A streamed read refused the same way joins the in-flight clock read.
     h.reply(orders.id, 200, TIMESTAMP_REFUSED);
     assert_eq!(count(&h, RESENT), 2);
+    // Both resends wait for BingX's clock, then sign on it (TEALSTREET-NEXT-F7T).
+    assert_eq!(sends(&h, MODE) + sends(&h, ORDERS), 0);
+    answer_server_time(&mut h);
     let mode = h.take(MODE);
     let orders = h.take(ORDERS);
-    assert_eq!((stamp(&mode), stamp(&orders)), (h.now, h.now));
-    answer_server_time(&mut h);
+    assert_eq!(
+        (stamp(&mode), stamp(&orders)),
+        (h.now + 3_005.0, h.now + 3_005.0)
+    );
 
     // A second refusal surfaces as today: no third send, no further clock read.
     h.reply(mode.id, 200, TIMESTAMP_REFUSED);
@@ -2061,11 +2066,12 @@ fn a_timestamp_mismatch_refused_read_resends_once_and_resyncs_the_clock() {
     let mut h = Harness::new();
     let mode = h.take(MODE);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
-    let mode = h.take(MODE);
-    assert_eq!(stamp(&mode), h.now, "re-signed on a fresh stamp");
     assert_eq!(count(&h, RESENT), 1);
+    assert_eq!(sends(&h, MODE), 0, "the resend waits for BingX's clock");
     answer_server_time(&mut h);
     assert_eq!(count(&h, RESYNCED), 1);
+    let mode = h.take(MODE);
+    assert_eq!(stamp(&mode), h.now + 3_005.0, "re-signed on BingX's clock");
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
     assert_eq!(sends(&h, MODE), 0, "no third send");
     assert!(h.logs.iter().any(|l| l.contains("private request failed")));
@@ -2109,23 +2115,25 @@ fn a_final_timestamp_refusal_names_the_clock_its_resend_was_signed_on() {
     let mode = h.take(MODE);
     let orders = h.take(ORDERS);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
-    let mode = h.take(MODE);
-    // BingX's clock answers before the resend is refused: the resend was still
-    // signed on the old offset, so the report names that one.
+    // The resend waits for BingX's clock, so it signs on the measured offset.
     answer_server_time(&mut h);
+    let mode = h.take(MODE);
     h.reply(mode.id, 200, TIMESTAMP_MISMATCH);
     let reported = failed(&h);
     assert_eq!(reported.len(), 1, "{:?}", h.logs);
     assert!(
-        reported[0].1.ends_with(
-            " (resent at signing clock offset +0 ms, before BingX's clock read answered)"
-        ),
+        reported[0]
+            .1
+            .ends_with(" (resent at signing clock offset +3005 ms, measured against BingX)"),
         "{}",
         reported[0].1
     );
 
-    // A resend signed on the measured offset and still refused arrived late.
+    // A failed clock read releases the held resend on the offset it had.
     h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
+    assert_eq!(sends(&h, ORDERS), 0);
+    let read = h.take(SERVER_TIME);
+    h.reply(read.id, 503, "unavailable");
     let orders = h.take(ORDERS);
     h.reply(orders.id, 200, TIMESTAMP_MISMATCH);
     let reported = failed(&h);
@@ -5901,6 +5909,127 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             "{:?}",
             page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
         );
+    }
+}
+
+/// TEALSTREET-NEXT-F8G: closing limits and stops move by cancel then place, not
+/// `cancelReplace`; their bare source omission earns the same one read (TEAL-510).
+#[test]
+fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning() {
+    let closing = r#""type":"LIMIT","side":"SELL","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client","reduceOnly":true"#;
+    let stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true"#;
+    let linked = r#""stopLoss":{"type":"STOP_MARKET","quantity":0.1,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+    for (fields, stream, price) in [
+        (closing, r#""o":"LIMIT","p":"61000","f":"GTC""#, 61500.0),
+        (
+            stop,
+            r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE""#,
+            58500.0,
+        ),
+    ] {
+        let row = |status: &str, extra: &str| {
+            format!(
+                r#"{{"orderId":8389765519993909000,"symbol":"BTC-USDT","status":"{status}",{fields}{}{extra}}}"#,
+                if extra.is_empty() { "" } else { "," }
+            )
+        };
+        let query = |extra: &str| {
+            format!(
+                r#"{{"code":0,"data":{{"order":{}}}}}"#,
+                row("CANCELLED", extra)
+            )
+        };
+        for protected in [false, true] {
+            let mut source = Harness::ready_with_orders(&format!(
+                r#"{{"code":0,"data":{{"orders":[{}]}}}}"#,
+                row("NEW", "")
+            ));
+            let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+            page.respond("/quote/contracts", 200, MARKETS);
+            let frame = source.engine.snapshot_frame(source.now).to_vec();
+            page.engine.apply_frame(page.now, &frame, true).unwrap();
+            page.collect();
+            page.requests.clear();
+            page.event(Event::Command(Command::AmendOrder {
+                command: 89,
+                id: ORDER_ID.into(),
+                price: Some(price),
+                amount: None,
+            }));
+            if fields == stop {
+                page.respond("/quote/premiumIndex", 200, PREMIUM);
+            }
+            finish_protection_price_reads(&mut page);
+            assert!(
+                page.failures.is_empty(),
+                "{:?}",
+                page.failures
+                    .iter()
+                    .map(|(_, e)| &e.message)
+                    .collect::<Vec<_>>()
+            );
+            let cancel = page
+                .requests
+                .iter()
+                .position(|request| request.method == Method::Delete)
+                .map(|i| page.requests.remove(i))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{:?}",
+                        page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+                    )
+                });
+            source.message(&format!(r#"{{"e":"TRADE_UPDATE","o":{{"i":8389765519993909000,"s":"BTC-USDT","S":"SELL","X":"CANCELED","q":"0.1","z":"0","ps":"BOTH","R":true,{stream}}}}}"#));
+            let frame = source.engine.snapshot_frame(source.now).to_vec();
+            page.engine.apply_frame(page.now, &frame, true).unwrap();
+            page.collect();
+            page.reply(cancel.id, 200, &query(""));
+            let place = page.take("/trade/order");
+            assert_eq!(place.method, Method::Post);
+            page.reply(place.id, 200, r#"{"code":0,"data":{"order":{"orderId":"777","symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"NEW"}}}"#);
+            assert!(
+                page.failures.is_empty() && page.done.is_empty(),
+                "settled before its read: {:?}",
+                page.failures
+                    .iter()
+                    .map(|(_, e)| &e.message)
+                    .collect::<Vec<_>>()
+            );
+            let request = page.take("/trade/order?");
+            assert!(
+                request.method == Method::Get
+                    && request.url.contains("orderId=8389765519993909000"),
+                "{}",
+                request.url
+            );
+            page.reply(request.id, 200, &query(if protected { linked } else { "" }));
+            if protected {
+                let error = &page
+                    .failures
+                    .iter()
+                    .find(|(id, _)| *id == 89)
+                    .unwrap_or_else(|| panic!("warning lost: {:?}", page.done))
+                    .1;
+                assert!(
+                    error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+                    "{error:?}"
+                );
+            } else {
+                assert!(page.failures.is_empty(), "{:?}", page.failures);
+                assert!(
+                    page.done
+                        .iter()
+                        .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["777"]"#)),
+                    "{:?}",
+                    page.done
+                );
+            }
+            assert!(
+                page.requests.is_empty(),
+                "{:?}",
+                page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+            );
+        }
     }
 }
 

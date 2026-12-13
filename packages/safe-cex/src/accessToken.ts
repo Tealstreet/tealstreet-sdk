@@ -19,6 +19,7 @@ import {
 } from './proxyTokenClient';
 import { isTokenExpired, PROXY_TOKEN_REFRESH_BUFFER_MS } from './proxyTokenExpiry';
 import { diagnosticConsole } from './utils/diagnosticRedaction';
+import { virtualClock } from './utils/virtualClock';
 
 export { isTokenExpired } from './proxyTokenExpiry';
 export { lastProxyKeyFailure } from './proxyTokenClient';
@@ -125,6 +126,32 @@ async function refreshModuleProxyToken(): Promise<string> {
 }
 
 /**
+ * Renews the custom-callback cache. Only a token the callback just returned is
+ * judged; a failed refresh never reuses a cache inside the refresh window.
+ */
+async function refreshCustomProxyToken(refresh: () => Promise<string>): Promise<string> {
+  const generation = tokenGeneration;
+  let token = '';
+  try {
+    token = await refresh();
+  } catch {
+    // Same generation rule as a success: see refreshModuleProxyToken.
+  }
+  if (generation !== tokenGeneration) throw new ProxyTokenUnavailableError('proxy token session changed');
+  if (!token) return '';
+  currentProxyToken = token;
+  setToken(token);
+  if (!isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS)) return token;
+
+  // A just-issued token that reads expired may mean this device's clock is wrong.
+  // Measure the server offset (shared, rate-limited, never the local clock) and
+  // judge it by that, so skew is tolerated exactly as far as it was measured.
+  await virtualClock.syncClientServerTime({ afterClockStep: true }).catch(() => {});
+  if (generation !== tokenGeneration) throw new ProxyTokenUnavailableError('proxy token session changed');
+  return isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) ? '' : token;
+}
+
+/**
  * Get proxy token, fetching if necessary.
  * In browser, uses SharedWorker. In CLI, uses custom function.
  */
@@ -139,8 +166,7 @@ export async function getProxyToken(): Promise<string> {
   // If a custom refresh function is set (CLI), use it when needed
   if (customRefreshFn) {
     if (isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)) {
-      const token = await refreshModuleProxyToken();
-      return isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) ? '' : token;
+      return refreshCustomProxyToken(customRefreshFn);
     }
     return currentProxyToken;
   }
@@ -174,7 +200,10 @@ export function setProxyToken(token: string) {
 
 /**
  * Set a custom token refresh function.
- * Used by CLI to provide its own refresh mechanism.
+ * Used by CLI and mobile to provide their own refresh mechanism. A result that
+ * reads expired locally is accepted only if the measured server offset says it is
+ * fresh; empty or throwing callbacks cannot make getProxyToken reuse a cache
+ * within the refresh window.
  */
 export function setTokenRefreshFunction(fn: (() => Promise<string>) | null) {
   customRefreshFn = fn;

@@ -2,6 +2,7 @@ import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import { OrderSide, OrderStatus, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
@@ -340,10 +341,12 @@ export class ChaseCommand extends TradingBaseCommand {
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);
+    // Enforced risk mode gates the whole chase at start, capped to fit (Sam, 2026-12-13)
+    const admitted = gateCliAlgoStart(exchange, { symbol, side, nativeSize: size, reduceOnly, kind: 'chase' });
     // The legacy chaser consumes the full runtime exchange behind this command port.
     const instance = new ChaserOrderInstance(exchange as Exchange, {
       symbol,
-      size,
+      size: admitted,
       side,
       maxAttempts: 1000,
       reduceOnly,

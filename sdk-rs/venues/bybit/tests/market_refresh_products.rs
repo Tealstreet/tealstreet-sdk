@@ -77,6 +77,13 @@ fn ready(private: bool) -> Harness {
     respond(&mut h, "instruments-info", "linear", None, &linear);
     assert!(h.engine.store().loaded().markets);
     assert_eq!(h.engine.store().markets().len(), 6);
+    // Linear, inverse and option rows all claim reduce-only MARKET.
+    for symbol in ["BTCUSDT", "BTCUSD", OPTION] {
+        assert!(
+            h.engine.store().market(symbol).unwrap().reduce_only_market,
+            "{symbol}"
+        );
+    }
     respond(&mut h, "tickers", "option", Some("baseCoin=ETH"), EMPTY);
     respond(
         &mut h,

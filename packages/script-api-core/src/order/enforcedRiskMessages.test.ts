@@ -253,8 +253,8 @@ describe('enforced-risk message metadata', () => {
     const book = simple();
     assertMessage(
       decideEntryStopAmend(book, book, LONG, { fromStop: hadStop ? 59_000 : undefined, toStop: null }),
-      `Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. ${hadStop ? 'Move it instead, or cancel the entry.' : 'Cancel the entry instead.'}`,
-      { kind: 'entryStopRemoval', params: { hadStop } },
+      `Entry's stop loss not removed. Without a stop of its own the entry could fill after the position closes, with no stop to close it. Cancel the entry instead.`,
+      { kind: 'checkedAdvice', params: {} },
     );
   });
 
@@ -270,7 +270,7 @@ describe('enforced-risk message metadata', () => {
     );
   });
 
-  it('retains each raw entry so a host can translate side, list and plural forms', () => {
+  it('retains raw entries while checked advice uses the whole English fallback', () => {
     const entries = [
       { side: OrderSide.Buy, price: 59_900, nativeSize: 0.01 },
       { side: OrderSide.Buy, price: 59_800, nativeSize: 0.02, filled: true },
@@ -284,13 +284,13 @@ describe('enforced-risk message metadata', () => {
     expect(result).toMatchObject({
       messageInfo: {
         kind: 'openingRefused',
-        params: { why: { kind: 'riskReason', params: { reason: 'unknownBracket', entries: expect.any(Array) } } },
+        params: { why: { kind: 'checkedAdvice', params: { reason: 'unknownBracket', entries: expect.any(Array) } } },
       },
     });
     if (
       result.send ||
       result.messageInfo?.kind !== 'openingRefused' ||
-      result.messageInfo.params.why.kind !== 'riskReason'
+      result.messageInfo.params.why.kind !== 'checkedAdvice'
     )
       throw new Error('expected named refusal');
     expect(result.messageInfo.params.why.params.entries).toEqual(expect.arrayContaining(entries));

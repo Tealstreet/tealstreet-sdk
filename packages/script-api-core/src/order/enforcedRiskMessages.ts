@@ -6,6 +6,11 @@ type Recovery = 'none' | 'closer' | 'largerOrCloser' | 'cancelOrPastMarket';
 
 /** Stable semantic variants for hosts to translate without parsing the English fallback. */
 export type EnforcedRiskMessageInfo =
+  // Checked actions have no translation variant yet; hosts use the whole English fallback.
+  | {
+      readonly kind: 'checkedAdvice';
+      readonly params: { readonly reason?: EnforcedRiskRefusal; readonly entries?: Entries };
+    }
   | {
       readonly kind: 'riskReason';
       readonly params: { readonly reason: EnforcedRiskRefusal; readonly entries?: Entries };
@@ -21,6 +26,31 @@ export type EnforcedRiskMessageInfo =
   | { readonly kind: 'marketAlternativeRefused'; readonly params: { readonly why: EnforcedRiskMessageInfo } }
   | { readonly kind: 'restingOrderUnsupported'; readonly params: { readonly advice: EnforcedRiskMessageInfo } }
   | { readonly kind: 'openingSizeCap'; readonly params: { readonly availableSize: number } }
+  | { readonly kind: 'openingUnreadBlockers'; readonly params: { readonly entries: Entries } }
+  | {
+      readonly kind: 'openingEntryStopRepair';
+      readonly params: { readonly entry: EnforcedRiskUnknownBracketEntry; readonly stopPrice: number };
+    }
+  | {
+      readonly kind: 'openingAmendCapped';
+      readonly params: {
+        readonly adjusted: 'size' | 'price';
+        readonly nativeSize: number;
+        readonly price: number;
+        readonly requestedNativeSize: number;
+        readonly requestedPrice: number;
+      };
+    }
+  | {
+      readonly kind: 'openingAmendRefused';
+      readonly params: {
+        readonly why: EnforcedRiskMessageInfo;
+        readonly fittingPrice: number | null;
+      };
+    }
+  | { readonly kind: 'openingAmendOver'; readonly params: Record<string, never> }
+  | { readonly kind: 'openingAmendOrderNotFound'; readonly params: Record<string, never> }
+  | { readonly kind: 'openingAmendNotOpening'; readonly params: Record<string, never> }
   | {
       readonly kind: 'openingRefused';
       readonly params: {
@@ -37,6 +67,19 @@ export type EnforcedRiskMessageInfo =
       };
     }
   | { readonly kind: 'stopCloseWarning'; readonly params: { readonly entries: Entries } }
+  | {
+      readonly kind: 'unboundedTrade';
+      /** `cancellable: false`: some named resting entry cannot be cancelled now, so only a stop is offered. */
+      readonly params: {
+        readonly entries: Entries;
+        readonly preceding?: EnforcedRiskMessageInfo;
+        readonly cancellable?: false;
+      };
+    }
+  | {
+      readonly kind: 'stopEditUnbounded';
+      readonly params: { readonly refusal?: EnforcedRiskMessageInfo; readonly entries: Entries };
+    }
   | {
       readonly kind: 'stopEntriesStranded';
       readonly params: {

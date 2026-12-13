@@ -16,3 +16,6 @@ A leg-specific final character differs from the caller and sibling even if minte
 native length and charset limits are unchanged. This guarantees bracket-local distinctness for ASCII caller IDs,
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
+
+Auto stop loss (TEAL-547) relies on the fixed-length `ts` mint and on placing a stop never cancelling
+another; see `README.md` "Auto stop loss replacement".

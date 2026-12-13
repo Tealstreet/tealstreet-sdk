@@ -257,12 +257,33 @@ export interface OpeningOrderSizing {
 export interface PlaceOrderResult {
   readonly orderIds: readonly string[];
   readonly sizing?: OpeningOrderSizing;
+  /** Present under an acknowledged host policy; a flip reports its close and opening separately. */
+  readonly parts?: readonly OrderPartResult[];
+}
+
+/** A dispatched or withheld native part; a venue failure is never inferred to be notSent. */
+export interface OrderPartResult {
+  readonly kind: 'closing' | 'opening';
+  /** Native size of the attempted or withheld part. */
+  readonly amount: number;
+  readonly outcome: 'accepted' | 'notSent' | 'rejected' | 'unknown';
+  readonly orderIds: readonly string[];
+  readonly error?: string;
+  readonly sizing?: OpeningOrderSizing;
+}
+
+export interface BatchOrderResult {
+  /** Index in the original program batch, including orders with no accepted parts. */
+  readonly index: number;
+  readonly parts: readonly OrderPartResult[];
 }
 
 export interface PlaceOrdersResult {
   readonly orderIds: readonly string[];
   /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
   readonly sizing?: readonly OpeningOrderSizing[];
+  /** Present under an acknowledged host policy. Includes every input in its original order. */
+  readonly results?: readonly BatchOrderResult[];
 }
 
 export interface ClosePositionResult {
@@ -387,6 +408,10 @@ export interface CoreExchange {
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
+  /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
+   *  row, so the host's amend checks apply; refused when the entry carries no attached stop (adding one is not
+   *  supported). */
+  amendEntryStop(entryOrderId: string, stopPrice: number, opts?: { account?: string }): Promise<void>;
   closePosition(opts: ClosePositionOpts): Promise<ClosePositionResult>;
   /** `side` targets one leg of a hedge-mode position; omitted means the
    *  venue's default, which on one-way accounts is the only leg there is. */

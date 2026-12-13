@@ -441,3 +441,5 @@ A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
 the scope unknown. The order frame preserves this field for the enforced-risk
 walk, so a position stop cannot protect an entry that fills after a sized stop
 has flattened the position. See Bybit's [trading-stop contract](https://bybit-exchange.github.io/docs/v5/position/trading-stop).
+The TS reference adapters (`bybitStopScopes` in `packages/safe-cex/src/__tests__/reference/bybit`)
+normalize the same scopes, and `enforcedRisk.bybitStopScope.test.ts` feeds their rows to the gate.
