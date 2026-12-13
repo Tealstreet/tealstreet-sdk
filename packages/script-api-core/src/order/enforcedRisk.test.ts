@@ -517,6 +517,44 @@ describe('R1 and R5: over-risked', () => {
       expect(editStop(half, side, 'half', stop, 'refuse')).toMatchObject({ kind: 'allow' });
       expect(editStop(half, side, 'half', closer, 'refuse')).toMatchObject({ kind: 'allow' });
     });
+
+    // reviews A and B of #4293: a farther edit that makes the stop whole bounds the trade, and is held to the max loss
+    // as before. Four sized stops put the book past the TEAL-491 listing, so the strict walk decides alone.
+    it(`${side}: partially stopped, a farther edit that stops the whole trade keeps the max-loss rule (TEAL-496)`, () => {
+      const at = (price: number) => (side === LONG ? price : 120_000 - price);
+      const ladder = enforcedRiskBook({
+        positions: [openPosition(side, 0.2, 60_000)],
+        orders: [
+          stopOrder(side, at(59_900), 0.02, { id: 's1' }),
+          stopOrder(side, at(59_850), 0.02, { id: 's2' }),
+          stopOrder(side, at(59_820), 0.02, { id: 's3' }),
+          stopOrder(side, at(59_800), 0.1, { id: 'half', reduceOnly: true }),
+        ],
+      });
+      expect(readEnforcedRiskVenueFloor(ladder, side)).toBe(Infinity);
+      const wholeAt = (toPrice: number, mode: 'snap' | 'refuse') =>
+        decideStopEdit(
+          ladder,
+          side,
+          {
+            orderId: 'half',
+            fromPrice: at(59_800),
+            toPrice,
+            fromNativeSize: 0.1,
+            toNativeSize: 'whole',
+            reduceOnly: true,
+          },
+          mode,
+        );
+      for (const mode of ['refuse', 'snap'] as const) {
+        expect(wholeAt(at(59_700), mode)).toEqual({ kind: 'allow' });
+      }
+      // past the max loss a drag still snaps to a price that bounds the trade within it
+      const snapped = wholeAt(at(58_000), 'snap');
+      expect(snapped).toMatchObject({ kind: 'snap' });
+      if (snapped.kind === 'snap') expect(wholeAt(snapped.price, 'refuse')).toEqual({ kind: 'allow' });
+      expect(wholeAt(at(58_000), 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+    });
   }
 
   it('a stop being cancelled no longer protects the trade', () => {
