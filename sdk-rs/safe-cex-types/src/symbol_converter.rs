@@ -25,6 +25,7 @@ fn name(exchange: &ExchangeName) -> &'static str {
         ExchangeName::Bybitinverse => "bybitinverse",
         ExchangeName::Bybitspot => "bybitspot",
         ExchangeName::Hyrotrader => "hyrotrader",
+        ExchangeName::Paper => "paper",
         ExchangeName::Coinbase => "coinbase",
         ExchangeName::Coinbasespot => "coinbasespot",
         ExchangeName::Cryptocom => "cryptocom",
@@ -93,7 +94,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             .map(|i| &symbol[..i])
             .unwrap_or(symbol)
             .into(),
-        "bybit" | "bybitdemo" | "hyrotrader" => {
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => {
             let clean = symbol
                 .find('-')
                 .filter(|i| *i > 0)
@@ -163,7 +164,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
 pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
     let (base, quote) = parse_binance_symbol(symbol);
     match name(exchange) {
-        "bybit" | "bybitdemo" | "hyrotrader" => symbol
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => symbol
             .strip_suffix("USDC")
             .map(|s| format!("{s}PERP"))
             .unwrap_or_else(|| symbol.into()),
