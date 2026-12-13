@@ -826,6 +826,15 @@ pub struct ExchangeOptions {
     )]
     #[ts(inline)]
     pub hyperliquid_builder: Option<ExchangeOptionsHyperliquidBuilder>,
+    /// Builder-fee exempt: venues that attach a builder or integrator fee omit it.
+    /// Hosted servers ignore this field and take the value from the verified session token.
+    #[serde(rename = "builderFeeExempt")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub builder_fee_exempt: Option<bool>,
     #[serde(rename = "testnet")]
     #[serde(
         default,
@@ -1992,6 +2001,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         hyperliquid_builder: Option<ExchangeOptionsHyperliquidBuilder>,
+        #[serde(rename = "builderFeeExempt")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        builder_fee_exempt: Option<bool>,
         #[serde(rename = "testnet")]
         #[serde(
             default,
