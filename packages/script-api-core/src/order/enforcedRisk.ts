@@ -193,6 +193,12 @@ export interface EnforcedRiskBook {
   /** The row may carry a bracket nobody read, whatever `bracketStopOf` says (`withReservations` supplies it). */
   readonly bracketUnreadOf?: (order: Order) => boolean;
   /**
+   * Hedge mode: the leg a working row targets through the venue's position-side parameter (TEAL-487). A Binance hedge
+   * closer (a sell on the long leg) is not reduce-only, so only this tells it from an entry on the other leg. Undefined
+   * means unknown, and the row is read as an entry on its side (fail closed).
+   */
+  readonly legOf?: (order: Order) => PositionSide | undefined;
+  /**
    * A working row whose lots may have filled unheard under worse terms than it shows: the walk still places
    * the row at its own terms and it pays no better than that fill (`withReservations` supplies its send's worst).
    */
@@ -299,9 +305,18 @@ const WORKING_ENTRY = new Set<string>([
   // a cancel in flight can still fill
   OrderStatus.Canceling,
 ]);
-/** A row the walk counts as a working opening order on `side`. */
-export const isWorkingOpeningOrder = (order: Order, side: OrderSide) =>
-  order.side === side && !order.reduceOnly && !order.close && WORKING_ENTRY.has(order.status);
+/** The row targets the other hedge leg than its side opens: it closes that leg and cannot open its own side. */
+const closesOtherLeg = (order: Order, legOf: EnforcedRiskBook['legOf']) => {
+  const leg = legOf?.(order);
+  return leg !== undefined && leg !== sideOfOrder(order.side);
+};
+/** A row the walk counts as a working opening order on `side`; pass the book's `legOf` so hedge closers are not. */
+export const isWorkingOpeningOrder = (order: Order, side: OrderSide, legOf?: EnforcedRiskBook['legOf']) =>
+  order.side === side &&
+  !order.reduceOnly &&
+  !order.close &&
+  WORKING_ENTRY.has(order.status) &&
+  !closesOtherLeg(order, legOf);
 // a stop being cancelled protects nothing
 const WORKING_STOP = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
 /** Exits that trigger only on an adverse move: past the market they fire at once (TEAL-495). */
@@ -979,7 +994,7 @@ const walkTrade = (
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
-      if (order.reduceOnly || order.close || !WORKING_ENTRY.has(order.status)) continue;
+      if (!isWorkingOpeningOrder(order, entrySide, book.legOf)) continue;
       if (excluded?.has(order)) continue;
       // a trigger order's `price` is its trigger; a stop-limit executes at its own limit once activated
       const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
@@ -2818,7 +2833,7 @@ const checkedOpeningAdvice = (
   const entries = decision.unknownBracketEntries ?? [];
   const sources: BeyondCause[] = [
     ...book.orders
-      .filter((order) => isWorkingOpeningOrder(order, candidate.side))
+      .filter((order) => isWorkingOpeningOrder(order, candidate.side, book.legOf))
       .map((source) => ({
         source,
         named: { orderId: source.id, side: source.side, price: source.price, nativeSize: book.nativeRemaining(source) },
@@ -3271,7 +3286,7 @@ export const autoStopPrice = (
   // every price an entry on the side may fill or activate at
   const entryPrices: number[] = [];
   for (const order of book.orders) {
-    if (!isWorkingOpeningOrder(order, entrySide) || book.nativeRemaining(order) === 0) continue;
+    if (!isWorkingOpeningOrder(order, entrySide, book.legOf) || book.nativeRemaining(order) === 0) continue;
     entryPrices.push(order.price);
     const limit = order.extra?.conditionalOrderPrice;
     if (order.type !== OrderType.Limit && order.type !== OrderType.Market && validPrice(limit)) entryPrices.push(limit);
@@ -3596,7 +3611,7 @@ const cancellableEntries = (book: EnforcedRiskBook, side: PositionSide): Enforce
   const named: EnforcedRiskUnknownBracketEntry[] = [];
   const cancelling = new Set<string>();
   for (const order of book.orders) {
-    if (!isWorkingOpeningOrder(order, entrySide) || order.type === OrderType.Market) continue;
+    if (!isWorkingOpeningOrder(order, entrySide, book.legOf) || order.type === OrderType.Market) continue;
     // a cancel already in flight needs no asking, for its row or its reservation
     if (order.status === OrderStatus.Canceling) {
       cancelling.add(order.id);
@@ -3654,7 +3669,9 @@ const hasWorkingEntries = (book: EnforcedRiskBook, side: PositionSide) => {
   const entrySide = entrySideOf(side);
   // a known zero remainder has nothing left to fill; an unreadable one is still an entry
   return (
-    book.orders.some((order) => isWorkingOpeningOrder(order, entrySide) && book.nativeRemaining(order) !== 0) ||
+    book.orders.some(
+      (order) => isWorkingOpeningOrder(order, entrySide, book.legOf) && book.nativeRemaining(order) !== 0,
+    ) ||
     (book.extraEntries ?? []).some((entry) => entry.side === entrySide && !entry.closeOnly && entry.nativeSize !== 0)
   );
 };
@@ -4264,7 +4281,7 @@ const entryFillRanges = (book: EnforcedRiskBook, side: PositionSide): (readonly 
   type Terms = Pick<EnforcedRiskWorkingEntry, 'price' | 'marketFilled' | 'trigger' | 'worstFill' | 'latestRest'>;
   const terms: Terms[] = [];
   for (const order of book.orders) {
-    if (!isWorkingOpeningOrder(order, entrySide) || book.nativeRemaining(order) === 0) continue;
+    if (!isWorkingOpeningOrder(order, entrySide, book.legOf) || book.nativeRemaining(order) === 0) continue;
     const triggered = order.type !== OrderType.Limit && order.type !== OrderType.Market;
     const limit = triggered ? order.extra?.conditionalOrderPrice : undefined;
     const worstFill = book.worstFillOf?.(order);
@@ -4487,7 +4504,7 @@ const exactVenueWorlds = (
   let firesAtOnce = false;
   for (const order of book.orders) {
     if (order.side === entrySide) {
-      if (order.reduceOnly || order.close || !WORKING_ENTRY.has(order.status)) continue;
+      if (!isWorkingOpeningOrder(order, entrySide, book.legOf)) continue;
       const size = book.nativeRemaining(order);
       if (size === 0) continue;
       if (order.type !== OrderType.Limit || !validPrice(order.price) || !after(order.price, reference))
@@ -5352,7 +5369,7 @@ const decideEntryStopAmendStrict = (
     const nearer = validPrice(fromStop) && validPrice(tick) ? firstTickPast(fromStop, tick, !isLong) : NaN;
     const rows = before.orders.filter(
       (order) =>
-        isWorkingOpeningOrder(order, entrySideOf(side)) &&
+        isWorkingOpeningOrder(order, entrySideOf(side), before.legOf) &&
         (edit.orderId !== undefined
           ? order.id === edit.orderId
           : fartherOf(side, validOrUndefined(order.stopLoss), validOrUndefined(before.bracketStopOf?.(order))) ===
@@ -5391,6 +5408,7 @@ const decideEntryStopAmendStrict = (
       bracketUnreadOf: (order) => before.bracketUnreadOf?.(original(order)) === true,
       worstFillOf: (order) => before.worstFillOf?.(original(order)),
       entryStopReplacementOf: (order) => before.entryStopReplacementOf?.(original(order)),
+      legOf: (order) => before.legOf?.(original(order)),
       reservationOf: (entry) => before.reservationOf?.(originalExtras.get(entry) ?? entry),
     };
     const past = (price: number) => (isLong ? nearer < price : nearer > price);
@@ -5495,7 +5513,9 @@ const projectEntryStopReplacement = (
   { orderId, toStop }: EnforcedRiskEntryStopAmend,
 ): EnforcedRiskBook | undefined => {
   if (orderId === undefined || !validPrice(toStop)) return undefined;
-  const row = book.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
+  const row = book.orders.find(
+    (order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side), book.legOf),
+  );
   if (!row || !(book.nativeRemaining(row) > 0)) return undefined;
   const replacement = book.entryStopReplacementOf?.(row);
   if (replacement?.scope !== 'order' || replacement.replacesPrevious !== true) return undefined;

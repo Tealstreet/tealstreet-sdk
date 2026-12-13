@@ -753,7 +753,7 @@ export const reserveRestingEntries = (
   const ours = onTrade(account, symbol);
   let next = state;
   for (const order of book.orders) {
-    if (order.status === OrderStatus.Creating || !isWorkingOpeningOrder(order, order.side)) continue;
+    if (order.status === OrderStatus.Creating || !isWorkingOpeningOrder(order, order.side, book.legOf)) continue;
     // scoped by trade: another account or symbol can carry the same venue id
     const sendId = restingSendId(account, symbol, order.id);
     if (idTaken(next, sendId) || next.sends.some((r) => ours(r) && isOrderOf(r, order))) continue;
@@ -1144,7 +1144,9 @@ export const withReservations = (
   const entries: EnforcedRiskWorkingEntry[] = [];
   const reservations = new Map<EnforcedRiskWorkingEntry, { readonly sendId: string; readonly orderId?: string }>();
   for (const r of held) {
-    const row = book.orders.find((o) => !usedRows.has(o) && isWorkingOpeningOrder(o, r.side) && isOrderOf(r, o));
+    const row = book.orders.find(
+      (o) => !usedRows.has(o) && isWorkingOpeningOrder(o, r.side, book.legOf) && isOrderOf(r, o),
+    );
     if (row) usedRows.add(row);
     // a pending amend may move or remove its stop: the farther of every bracket it may carry
     const stop = (r.pendingAmends ?? []).reduce<number | null | undefined>(
