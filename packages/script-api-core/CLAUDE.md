@@ -126,9 +126,28 @@ before editing:
   without protection. Complete-fill walks alone do not bound that path.
 - **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
   admission, but keep its budget at Infinity. `warning` on the budget and the
-  stop-edit decision names the stranded entries and tells the host to cancel
-  them or add readable protection. Risk-adding sends still refuse; their text
-  and metadata carry the same warning.
+  stop-edit decision names the stranded entries. It offers only what the gate
+  admits (TEAL-551 review): a resting entry is to be cancelled, and a lone one
+  gets a stop (`addStopAt`, one tick past its fill, sent as an add with no
+  `fromStop`) only where
+  `decideEntryStopAmend(book, book, …)` admits that add. That is the book the
+  host sends while the amend is unanswered (`reserveAmend` keeps a known
+  stopless entry stopless until confirmed), so in practice only a proven
+  order-scoped replacement within the max loss is offered. With any other cause
+  left no single add bounds the trade, so the advice is the cancel alone. A
+  market send in flight (`pending`) and an entry whose cancel is in flight
+  (`cancelling`, a reserved layer of that order too, carrying its order's id)
+  are waited on, never named to cancel; a heard fill needs a
+  readable stop for the unprotected size. Stop edits offer no add, as their book
+  may not show the edit, and still append the warning beside their own cancel
+  advice, which may name another entry (lead decision on #4283). The check runs
+  at the budget and the public opening boundary, never in the gate's probes.
+  Risk-adding sends still refuse; their text and metadata carry the warning,
+  except where a checked cancel or a waiting text is the refusal's advice: that
+  is the one instruction for the order, so the decision and message omit the
+  warning. An entry-stop add has no Infinity exception: one admitted past the
+  max loss raised the venue from 1.80 to 5.39 where the count's Infinity was an
+  over-read (review A of #4281).
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too
@@ -335,7 +354,22 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   the second limited at 10, a buy for 1 at 92 stopped at 60, max loss 60;
   moving 91.5 to 92.5 took the venue from 81.68 to 97.14, its stopped part
   unchanged). A farther edit that leaves part of the trade unstopped likewise
-  passes only where the venue is surely unbounded before. One read unbounded
+  passes only where the venue is surely unbounded before, and only where its
+  stopped part loses no more than before (TEAL-496, #4183 review B N3: the
+  trade already risks more than the max loss, so the max loss is no headroom;
+  long 0.2 @ 60,000 stopped for 0.1 at 59,500, 59,500 → 59,200 is refused
+  `overRisked` in either mode, never snapped to the stopped part's max-loss
+  price, though that part alone fits). The cap applies only where the strict
+  count after the edit is unbounded: an edit that bounds it (a stop made whole)
+  is held to `max(maxLoss, bound before)` as before, and a snap lands only
+  where the strict count is bounded (reviews A and B of #4293). Accepted
+  over-refusal (round 2 of #4293, review B): the strict count can read a
+  larger, still-sized stop's trade unbounded where every world is bounded
+  within the max loss (it never applies an entry's own stop before the trade
+  first goes flat), about 23 in 4,750 sampled books past the TEAL-491
+  listing. Those refuse; the same edit to a whole stop passes. Keying on the
+  venue floor after would clear them, but the floor is a lower bound, so a
+  finite floor proves nothing bounded and would reopen TEAL-496. One read unbounded
   through tied prices the walk does not price (below) bounds nothing, before
   or after, for farther and smaller edits too (review B B2, round 4: past six
   tied stop and buy pairs a closer edit passed as Infinity ≤ Infinity).
@@ -365,7 +399,15 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   can be listed, TEAL-491 admits those no world is worse for (below). One found
   beyond only through another entry's unread bracket is still judged: that
   bracket may not exist (two seeds of the stop-edit property found edits
-  that stranded such an entry for real). Otherwise `'snap'` moves the stop to
+  that stranded such an entry for real). One left beyond only because its own
+  bracket cannot be read is also walked carrying that bracket at the record,
+  where the record lies past its fill: that bracket may exist (TEAL-494: long
+  1 @ 100, whole stop 94, sized stop for 2 at 80.25, a stopless buy for 1 at
+  97.5 and an unread buy for 1 at 76.5, record 70.75, max loss 20; 94 → 99.5 took the world where the unread buy carries
+  its stop from 15.60 to 23.84 and passed; it now refuses `exceedsMaxLoss`,
+  naming that buy, or snaps to 97.49). Every check of the edit then holds in
+  both worlds: carrying that bracket, and with the entry set aside as if it
+  had none. Otherwise `'snap'` moves the stop to
   the nearest tick between the old and new price that passes (verified by
   the walk, so one tick past an entry, never at its price: a stop fires on a
   touch, before an entry at its price can fill), and `'refuse'`, or a snap

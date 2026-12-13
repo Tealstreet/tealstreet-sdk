@@ -45,6 +45,8 @@ pub struct Verified {
     pub user_id: String,
     pub chat_handle: Option<ChatHandle>,
     pub expires_at_ms: u64,
+    /// The signed `builderFeeExempt` claim (TEAL-571): only JSON `true` exempts.
+    pub builder_fee_exempt: bool,
 }
 
 #[derive(Deserialize)]
@@ -53,7 +55,14 @@ struct Claims {
     user_id: String,
     #[serde(default, deserialize_with = "chat_handle")]
     chat_handle: Option<ChatHandle>,
+    #[serde(default, deserialize_with = "exempt_claim")]
+    builder_fee_exempt: bool,
     exp: u64,
+}
+
+/// Anything but `true` keeps the fee, and never refuses the token.
+fn exempt_claim<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)? == serde_json::Value::Bool(true))
 }
 
 fn chat_handle<'de, D: serde::Deserializer<'de>>(
@@ -117,6 +126,7 @@ impl Verifier {
                 user_id: claims.user_id,
                 chat_handle: claims.chat_handle,
                 expires_at_ms,
+                builder_fee_exempt: claims.builder_fee_exempt,
             })
     }
 }
@@ -217,6 +227,55 @@ mod tests {
             let verified = Verifier::unsigned().verify(&token, now).unwrap();
             assert_eq!(verified.user_id, "auth0|opaque-user");
             assert_eq!(verified.chat_handle, None, "{handle:?}");
+        }
+    }
+
+    fn exempt_token(claim: Option<Value>) -> (String, u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({"userId": "auth0|opaque-user", "exp": now + 3600});
+        if let Some(claim) = claim {
+            claims["builderFeeExempt"] = claim;
+        }
+        let part = |value: Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        (
+            format!(
+                "{}.{}.unsigned",
+                part(json!({"alg":"RS256","typ":"JWT"})),
+                part(claims)
+            ),
+            now * 1000,
+        )
+    }
+
+    #[test]
+    fn builder_fee_exemption_comes_only_from_a_signed_true_claim() {
+        let (token, now) = exempt_token(Some(json!(true)));
+        let verified = Verifier::unsigned().verify(&token, now).unwrap();
+        assert!(verified.builder_fee_exempt);
+        assert!(
+            Verifier::new(PROXY_PUBLIC_KEY)
+                .unwrap()
+                .verify(&token, now)
+                .is_none(),
+            "the claim never bypasses signature verification"
+        );
+        for claim in [
+            None,
+            Some(json!(false)),
+            Some(Value::Null),
+            Some(json!("true")),
+            Some(json!(1)),
+            Some(json!({"exempt": true})),
+        ] {
+            let (token, now) = exempt_token(claim.clone());
+            let verified = Verifier::unsigned().verify(&token, now).unwrap();
+            assert_eq!(verified.user_id, "auth0|opaque-user", "{claim:?}");
+            assert!(!verified.builder_fee_exempt, "{claim:?}");
         }
     }
 

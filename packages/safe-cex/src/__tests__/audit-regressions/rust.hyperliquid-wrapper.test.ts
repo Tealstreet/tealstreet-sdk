@@ -169,6 +169,17 @@ describe('Rust Hyperliquid wrapper', () => {
   });
 
   it.each([
+    { options: { builderFeeExempt: true }, expected: true },
+    { options: { builderFeeExempt: false }, expected: false },
+    { options: {}, expected: false },
+  ])('forwards the one builder-fee switch into the engine JSON: %j', async ({ options, expected }) => {
+    const { exchange, construct } = setup({ applicationId: 'master-wallet', ...options });
+    await exchange.start();
+    const [, json] = construct.mock.calls[0];
+    expect(JSON.parse(json).builderFeeExempt).toBe(expected);
+  });
+
+  it.each([
     { applicationId: 'master-wallet', key: '', secret: '' },
     { applicationId: 'master-wallet', key: '', secret: 'private-key' },
     { vault: 'vault-wallet', key: '', secret: '' },
