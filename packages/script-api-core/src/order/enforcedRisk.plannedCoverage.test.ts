@@ -190,6 +190,43 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       }
     });
 
+    it('offers cancellation in the unbounded warning only for entries the trader can cancel now', () => {
+      const stopOnly = 'To protect the trade, add a readable stop loss for the unprotected size.';
+      const warningInfo = (outcome: ReturnType<typeof enforceOpeningRisk>) => {
+        if (outcome.send) throw new Error('expected refusal');
+        const info = outcome.messageInfo;
+        const why = info?.kind === 'openingRefused' ? info.params.why : undefined;
+        if (why?.kind !== 'unboundedTrade') throw new Error('expected an unbounded-trade warning');
+        return why.params;
+      };
+      const anonymous = { side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
+      const inFlight = { id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true };
+      for (const held of [
+        { ...book, orders: [], extraEntries: [anonymous] },
+        { ...book, orders: [{ ...entry, status: OrderStatus.Canceling }] },
+        { ...book, extraEntries: [inFlight] },
+        { ...book, extraEntries: [{ ...inFlight, id: entry.id }] },
+      ]) {
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, candidate, mode);
+          expect(outcome).toMatchObject({ send: false, message: expect.stringContaining(` ${stopOnly}`) });
+          expect(outcome.send ? '' : outcome.message).not.toMatch(/cancel (it|them)/);
+          expect(warningInfo(outcome)).toMatchObject({ cancellable: false });
+        }
+      }
+      const layer = { id: entry.id, side: candidate.side, price: at(94), nativeSize: 1, marketFilled: false };
+      for (const [held, recovery] of [
+        [book, 'To protect the trade, cancel it or add a readable stop loss.'],
+        [{ ...book, extraEntries: [layer] }, 'To protect the trade, cancel them or add a readable stop loss.'],
+      ] as const) {
+        for (const mode of ['cap', 'refuse'] as const) {
+          const outcome = enforceOpeningRisk(held, candidate, mode);
+          expect(outcome).toMatchObject({ send: false, message: expect.stringMatching(new RegExp(`${recovery}$`)) });
+          expect(warningInfo(outcome)).not.toHaveProperty('cancellable');
+        }
+      }
+    });
+
     it('names blockers without promising cancellation when the candidate still refuses', () => {
       const opening = { ...limitBuy(at(85), 1, { attachedStop: at(88) }), side: candidate.side };
       const message = refusedWith(
@@ -485,7 +522,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         for (const mode of ['cap', 'refuse'] as const) {
           const outcome = enforceOpeningRisk(held, ladder, mode);
           if (outcome.send) throw new Error('expected refusal');
-          expect(outcome.message).not.toMatch(/Cancel|cancel it/);
+          expect(outcome.message).not.toMatch(/Cancel|cancel (it|them)/);
           const named = outcome.decision.kind === 'refuse' ? outcome.decision.unknownBracketEntries : undefined;
           expect(named?.some((entry) => entry.orderId === undefined && !entry.filled) ?? false).toBe(false);
         }

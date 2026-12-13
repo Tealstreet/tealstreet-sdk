@@ -2360,7 +2360,7 @@ const decideOpening = (
     }
     return {
       ...refusal('beyondLastStop', exposure, undefined, entries),
-      warning: unboundedTradeWarning(before, cancellableEntries(book, exposure.openingSide)),
+      warning: unboundedTradeWarning(before, cancellableNow(book, exposure.openingSide)),
     };
   }
   if (before.stopState === 'none') {
@@ -2639,7 +2639,7 @@ const listed = (named: readonly string[]) =>
  */
 const unboundedTradeWarning = (
   model: TradeModel,
-  cancellable?: readonly EnforcedRiskUnknownBracketEntry[],
+  cancellable?: (entry: EnforcedRiskUnknownBracketEntry) => boolean,
 ): EnforcedRiskWarning | undefined => {
   if (model.committedLoss !== Infinity || model.unknown) return undefined;
   const entries = [...new Set((model.beyondCauses ?? []).map((cause) => cause.named))];
@@ -2658,17 +2658,7 @@ const unboundedTradeWarning = (
         ]
       : []),
   ];
-  const uncancellable =
-    cancellable !== undefined &&
-    resting.some(
-      // exact terms: cancelling an order never undoes a market layer sharing its id
-      (entry) =>
-        entry.orderId === undefined ||
-        !cancellable.some(
-          (other) =>
-            other.orderId === entry.orderId && other.price === entry.price && other.nativeSize === entry.nativeSize,
-        ),
-    );
+  const uncancellable = cancellable !== undefined && resting.some((entry) => !cancellable(entry));
   const recovery = uncancellable
     ? 'To protect the trade, add a readable stop loss for the unprotected size.'
     : fills.length
@@ -2866,7 +2856,14 @@ const openingRefusalMessage = (
   const warning = decision.kind === 'refuse' ? decision.warning : undefined;
   const why = warning
     ? riskMessage(
-        { kind: 'unboundedTrade', params: { entries: warning.entries, preceding: checked.messageInfo } },
+        {
+          kind: 'unboundedTrade',
+          params: {
+            ...(warning.messageInfo?.kind === 'unboundedTrade' ? warning.messageInfo.params : {}),
+            entries: warning.entries,
+            preceding: checked.messageInfo,
+          },
+        },
         `${checked.message} ${warning.message}`,
       )
     : checked;
@@ -3939,6 +3936,25 @@ const withoutCancelledRemainders = (book: EnforcedRiskBook, entries: readonly Be
         (entry.marketFilled && entry.trigger === undefined),
     ),
   };
+};
+
+/**
+ * Whether cancelling its order now removes a named resting entry. An amend layer goes with its order; a market
+ * layer sharing an order's id has executed or will, whatever that order's cancel does.
+ */
+const cancellableNow = (book: EnforcedRiskBook, side: PositionSide) => {
+  const orderIds = new Set(cancellableEntries(book, side).flatMap((entry) => entry.orderId ?? []));
+  return (entry: EnforcedRiskUnknownBracketEntry) =>
+    entry.orderId !== undefined &&
+    orderIds.has(entry.orderId) &&
+    !(book.extraEntries ?? []).some(
+      (extra) =>
+        extra.marketFilled &&
+        extra.trigger === undefined &&
+        (extra.id ?? book.reservationOf?.(extra)?.orderId) === entry.orderId &&
+        extra.price === entry.price &&
+        extra.nativeSize === entry.nativeSize,
+    );
 };
 
 const sameEntry = (a: EnforcedRiskUnknownBracketEntry, b: EnforcedRiskUnknownBracketEntry) =>

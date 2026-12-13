@@ -130,7 +130,8 @@ before editing:
   them or add readable protection. Risk-adding sends still refuse; their text
   and metadata carry the same warning, after TEAL-540's verified flat-book advice.
   An opening's warning offers cancellation only when every named resting entry
-  is cancellable now at its exact terms; otherwise it offers only a stop
+  is cancellable now (an amend layer with its order, never a market layer);
+  otherwise it offers only a stop
   (`cancellable: false`), never an anonymous reservation or a market layer.
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
