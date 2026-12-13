@@ -56,6 +56,7 @@ const sizeCases = [
 
 describe.each(sizeCases)('$name order annotations', (size) => {
   const market: Market = {
+    reduceOnlyMarket: false,
     id: `${size.base}USDT`,
     quote: 'USDT',
     active: true,

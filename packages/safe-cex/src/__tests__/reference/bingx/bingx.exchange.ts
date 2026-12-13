@@ -398,6 +398,7 @@ export class BingxExchange extends BaseExchange {
         const quoteAsset = v(m, 'currency');
 
         return {
+          reduceOnlyMarket: true,
           id: m.symbol,
           symbol: m.symbol.replace(/-/g, ''),
           base: baseAsset,

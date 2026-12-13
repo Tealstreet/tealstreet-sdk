@@ -92,14 +92,36 @@ const editStop = (
   );
 
 
-// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so the default run only
-// executes each decision; DRAG_FRAME_TIMING=1 also asserts it completes within 500 ms.
 // Up to 18 decisions per test took 3.1-3.6 s on CI, so the default 5 s Vitest timeout is too close under load.
 const DRAG_FRAME_TEST_TIMEOUT_MS = 30_000;
-const withinDragFrame = (run: () => unknown) => {
+// Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so CI bounds counted work:
+// remaining-size reads grow with every world and walk, market reads with every price. The heaviest decision makes
+// 28,056 and 313,243 (about 300 ms unloaded); DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
+const DRAG_FRAME_REMAINING_READS = 40_000;
+const DRAG_FRAME_MARKET_READS = 450_000;
+const withinDragFrame = <B extends EnforcedRiskBook>(book: B, run: (counted: B) => unknown) => {
+  let remainingReads = 0;
+  let marketReads = 0;
+  const market = new Proxy(book.ctx.market, {
+    get: (target, key, receiver) => {
+      marketReads += 1;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const counted = {
+    ...book,
+    ctx: { ...book.ctx, market },
+    nativeRemaining: (order: Order) => {
+      remainingReads += 1;
+      return book.nativeRemaining(order);
+    },
+  };
   const started = performance.now();
-  run();
+  const decision = run(counted);
   if (process.env.DRAG_FRAME_TIMING === '1') expect(performance.now() - started).toBeLessThan(500);
+  expect(remainingReads).toBeLessThan(DRAG_FRAME_REMAINING_READS);
+  expect(marketReads).toBeLessThan(DRAG_FRAME_MARKET_READS);
+  expect(decision).toEqual(run(book));
 };
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {
@@ -1062,6 +1084,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         heard: 0,
         heardConfirmed: 0,
         foldedFirst: 0,
+        late: 0,
+        lateConfirmed: 0,
       };
       for (let run = 0; run < RUNS; run++) {
         const random = seededRandom(seed + run);
@@ -1239,6 +1263,25 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
             heardOrderScoped = true;
           }
         }
+        // a price-unchanged follow-up amend answered first settles the stop amend before its own answer
+        const late = answer !== 2 && random() < 0.4;
+        if (late) {
+          state = reserveAmend(state, {
+            amendId: 'follow',
+            venueOrderId: row.id,
+            account: ACCOUNT,
+            symbol: SYMBOL,
+            side: entrySide,
+            leg: 'net',
+            price: row.price,
+            marketFilled: false,
+            nativeFilled: unabsorbed,
+            nativeRemaining: row.size - unabsorbed,
+          });
+          state = acknowledgeSend(state, 'follow', { readAfter: 2, ...(random() < 0.5 ? { accepted: true } : {}) });
+          checkCount();
+          stats.late++;
+        }
         if (answer === 2) {
           state = releaseNotSent(state, 'replace');
           stats.rejected++;
@@ -1252,6 +1295,11 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           if (confirmed) {
             stats.confirmed++;
             if (unabsorbed > 0) stats.heardConfirmed++;
+            if (late) {
+              if (state.sends.find((entry) => entry.venueOrderIds.includes(row.id))?.confirmedBracket === undefined)
+                throw fail('late accepted confirmation was dropped');
+              stats.lateConfirmed++;
+            }
           }
         }
         checkCount();
@@ -1298,6 +1346,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
       expect(stats.heard).toBeGreaterThan(RUNS / 10);
       expect(stats.heardConfirmed).toBeGreaterThan(RUNS / 1000);
       expect(stats.foldedFirst).toBeGreaterThan(RUNS / 3);
+      expect(stats.late).toBeGreaterThan(RUNS / 20);
+      expect(stats.lateConfirmed).toBeGreaterThan(RUNS / 500);
     },
   );
 
@@ -1574,6 +1624,202 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
         if (outcome.send) throw new Error('expected the unread entry refusal');
         expect(outcome.message).not.toContain('Add a stop loss');
       }
+    });
+
+    describe(`${side}: a confirmation answered after a newer amend settled it`, () => {
+      const lateSetup = (moveStop?: number) => {
+        const base = setup(side);
+        const { at, row, entrySide, pending } = base;
+        const moved = reserveAmend(pending, {
+          amendId: 'move',
+          venueOrderId: row.id,
+          account: ACCOUNT,
+          symbol: SYMBOL,
+          side: entrySide,
+          leg: 'net',
+          price: at(89),
+          marketFilled: false,
+          nativeFilled: 0,
+          nativeRemaining: 1,
+          ...(moveStop === undefined ? {} : { bracketStop: moveStop }),
+        });
+        return { ...base, moved };
+      };
+      const market = side === LONG ? marketBuy(100, 0.01) : marketSell(100, 0.01);
+
+      it('resolves the bracket whether the newer answer was accepted or timed out', () => {
+        for (const newer of [{ readAfter: 1, accepted: true }, { readAfter: 1 }]) {
+          const { at, moved, gated, confirmation } = lateSetup();
+          const settled = acknowledgeSend(moved, 'move', newer);
+          expect(settled.sends[0].bracketStop).toBeUndefined();
+          expect(readEnforcedRiskBudget(gated(settled), side)).toBeNull();
+          const late = acknowledgeSend(settled, 'add-stop', {
+            readAfter: 2,
+            accepted: true,
+            confirmedBracket: confirmation,
+          });
+          expect(late.sends[0].bracketStop).toBe(at(85));
+          expect(late.sends[0].confirmedBracket).toEqual({ stop: at(85), readAfter: 2 });
+          expect(readEnforcedRiskBudget(gated(late), side)?.committedLoss).toBeLessThanOrEqual(100);
+          expect(enforceOpeningRisk(gated(late), market, 'cap').send).toBe(true);
+        }
+      });
+
+      it('keeps the bracket unknown without exact, accepted, order-scoped replacement evidence', () => {
+        const { at, moved, gated, confirmation } = lateSetup();
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        const unconfirmed: ReservationAck[] = [
+          { readAfter: 2 },
+          { readAfter: 2, accepted: false, confirmedBracket: confirmation },
+          { readAfter: 2, accepted: true },
+          { readAfter: 2, accepted: true, confirmedBracket: { ...confirmation, scope: 'position' } },
+          { readAfter: 2, accepted: true, confirmedBracket: { ...confirmation, scope: 'unknown' } },
+          { readAfter: 2, accepted: true, confirmedBracket: { ...confirmation, replacesPrevious: false } },
+          { readAfter: 2, accepted: true, confirmedBracket: { ...confirmation, stop: at(84) } },
+        ];
+        for (const ack of unconfirmed) {
+          const held = acknowledgeSend(settled, 'add-stop', ack);
+          expect(held.sends[0].bracketStop).toBeUndefined();
+          expect(held.sends[0].confirmedBracket).toBeUndefined();
+          expect(readEnforcedRiskBudget(gated(held), side)).toBeNull();
+          // its answer is final: a second, accepting copy proves nothing more
+          const again = acknowledgeSend(held, 'add-stop', {
+            readAfter: 3,
+            accepted: true,
+            confirmedBracket: confirmation,
+          });
+          expect(again.sends[0].bracketStop).toBeUndefined();
+        }
+      });
+
+      it('keeps the bracket unknown once a newer amend may have moved the stop', () => {
+        const { at, row, entrySide, moved, gated, confirmation } = lateSetup(side === LONG ? 84 : 116);
+        const late = (ledger: EnforcedRiskReservations) =>
+          acknowledgeSend(ledger, 'add-stop', { readAfter: 3, accepted: true, confirmedBracket: confirmation });
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        expect(readEnforcedRiskBudget(gated(late(settled)), side)).toBeNull();
+        const priceOnly = lateSetup();
+        const answered = acknowledgeSend(priceOnly.moved, 'move', { readAfter: 1, accepted: true });
+        const restopped = reserveAmend(answered, {
+          amendId: 'restop',
+          venueOrderId: row.id,
+          account: ACCOUNT,
+          symbol: SYMBOL,
+          side: entrySide,
+          leg: 'net',
+          price: at(89),
+          marketFilled: false,
+          nativeFilled: 0,
+          nativeRemaining: 1,
+          bracketStop: at(83),
+        });
+        const restoppedLate = late(restopped);
+        expect(restoppedLate.sends[0].confirmedBracket).toBeUndefined();
+        expect(
+          readEnforcedRiskBudget(gated(acknowledgeSend(restoppedLate, 'restop', { readAfter: 4 })), side),
+        ).toBeNull();
+      });
+
+      it('keeps the bracket unknown after a read explicitly shows no stop', () => {
+        const { row, entrySide, moved, gated, confirmation } = lateSetup();
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        const read = applyVenueRead(settled, ACCOUNT, SYMBOL, {
+          issuedAt: 1,
+          orders: [{ id: row.id, status: OrderStatus.Open, side: entrySide, stopLoss: undefined }],
+          positions: { net: side === LONG ? 1 : -1 },
+        });
+        const late = acknowledgeSend(read, 'add-stop', {
+          readAfter: 2,
+          accepted: true,
+          confirmedBracket: confirmation,
+        });
+        expect(late.sends[0].confirmedBracket).toBeUndefined();
+        expect(readEnforcedRiskBudget(gated(late), side)).toBeNull();
+      });
+
+      it('a refusal reported for it stops a later accepting answer', () => {
+        const { moved, gated, confirmation } = lateSetup();
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        const refused = releaseNotSent(settled, 'add-stop');
+        expect(refused.sends[0].lateConfirmable).toBeUndefined();
+        const late = acknowledgeSend(refused, 'add-stop', {
+          readAfter: 2,
+          accepted: true,
+          confirmedBracket: confirmation,
+        });
+        expect(readEnforcedRiskBudget(gated(late), side)).toBeNull();
+      });
+
+      it('keeps the id of a late answer taken', () => {
+        const { at, row, entrySide, moved } = lateSetup();
+        const settled = acknowledgeSend(moved, 'move', { readAfter: 1, accepted: true });
+        expect(() =>
+          reserveAmend(settled, {
+            amendId: 'add-stop',
+            venueOrderId: row.id,
+            account: ACCOUNT,
+            symbol: SYMBOL,
+            side: entrySide,
+            leg: 'net',
+            price: at(89),
+            marketFilled: false,
+            nativeFilled: 0,
+            nativeRemaining: 1,
+          }),
+        ).toThrow(EnforcedRiskReservationError);
+      });
+
+      it('a stop removal pending before the settling answer counts as when answered on time', () => {
+        const { at, row, entrySide, moved, gated, confirmation } = lateSetup();
+        const removing = reserveAmend(moved, {
+          amendId: 'remove',
+          venueOrderId: row.id,
+          account: ACCOUNT,
+          symbol: SYMBOL,
+          side: entrySide,
+          leg: 'net',
+          price: at(89),
+          marketFilled: false,
+          nativeFilled: 0,
+          nativeRemaining: 1,
+          bracketStop: null,
+        });
+        const confirm = { readAfter: 2, accepted: true, confirmedBracket: confirmation };
+        const late = acknowledgeSend(
+          acknowledgeSend(removing, 'move', { readAfter: 1, accepted: true }),
+          'add-stop',
+          confirm,
+        );
+        const onTime = acknowledgeSend(acknowledgeSend(removing, 'add-stop', confirm), 'move', {
+          readAfter: 1,
+          accepted: true,
+        });
+        const decision = (ledger: EnforcedRiskReservations) => ({
+          bracketStop: ledger.sends[0].bracketStop,
+          knownBrackets: ledger.sends[0].knownBrackets,
+          pending: ledger.sends[0].pendingAmends?.map((a) => a.bracketStop),
+          budget: readEnforcedRiskBudget(gated(ledger), side)?.committedLoss ?? null,
+          send: enforceOpeningRisk(gated(ledger), market, 'cap').send,
+        });
+        expect(late.sends[0].bracketStop).toBe(at(85));
+        expect(decision(late)).toEqual(decision(onTime));
+        const removed = (ledger: EnforcedRiskReservations) =>
+          acknowledgeSend(ledger, 'remove', { readAfter: 3, accepted: true });
+        expect(removed(late).sends[0].bracketStop).toBeNull();
+        expect(decision(removed(late))).toEqual(decision(removed(onTime)));
+      });
+
+      it('a timed-out amend answered late stays unknown', () => {
+        const { pending, gated, confirmation } = setup(side);
+        const timedOut = acknowledgeSend(pending, 'add-stop', { readAfter: 1 });
+        const late = acknowledgeSend(timedOut, 'add-stop', {
+          readAfter: 2,
+          accepted: true,
+          confirmedBracket: confirmation,
+        });
+        expect(late.sends[0].bracketStop).toBeUndefined();
+        expect(readEnforcedRiskBudget(gated(late), side)).toBeNull();
+      });
     });
   }
 });
@@ -10405,9 +10651,9 @@ describe("Luke's review (TEAL-485)", () => {
         ];
         for (const edit of edits)
           for (const mode of ['snap', 'refuse'] as const) {
-            withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+            withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           }
-        withinDragFrame(() => readEnforcedRiskBudget(book, side, { price: 100, marketFilled: true }));
+        withinDragFrame(book, (counted) => readEnforcedRiskBudget(counted, side, { price: 100, marketFilled: true }));
       });
 
       it(`${side}: a refused stop edit closer beside ten entries and tied stop-limits decides within a drag frame`, { timeout: DRAG_FRAME_TEST_TIMEOUT_MS }, () => {
@@ -10449,7 +10695,7 @@ describe("Luke's review (TEAL-485)", () => {
         };
         const edit = { orderId: 'far', fromPrice: at(80), toPrice: at(96), reduceOnly: true };
         for (const mode of ['snap', 'refuse'] as const) {
-          withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+          withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           const decision = decideStopEdit(book, side, edit, mode);
           expect(decision).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
         }
@@ -10680,7 +10926,7 @@ describe("Luke's review (TEAL-485)", () => {
           { orderId: 'far', fromPrice: at(80), toPrice: at(75), reduceOnly: true },
         ]) {
           for (const mode of ['snap', 'refuse'] as const) {
-            withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+            withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
           }
         }
       });
@@ -11198,10 +11444,10 @@ describe("Luke's review (TEAL-485)", () => {
             { orderId: 'sized', fromPrice: at(92.25), toPrice: at(96.5), reduceOnly: true },
           ]) {
             for (const mode of ['snap', 'refuse'] as const) {
-              withinDragFrame(() => decideStopEdit(book, side, edit, mode));
+              withinDragFrame(book, (counted) => decideStopEdit(counted, side, edit, mode));
             }
           }
-          withinDragFrame(() => decide(book, marketOpening(0.01)));
+          withinDragFrame(book, (counted) => decide(counted, marketOpening(0.01)));
         }
       });
 

@@ -1196,6 +1196,7 @@ impl Venue for Lighter {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account_tier: true,
             account: safe_cex_engine::AccountLookup::Query,
@@ -1668,6 +1669,7 @@ impl Venue for Lighter {
                             is_perpetual: None,
                             is_read_only: None,
                             isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });

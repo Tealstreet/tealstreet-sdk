@@ -1214,6 +1214,7 @@ fn market_rows(
             is_perpetual: None,
             is_read_only: None,
             isolated_only: meta.isolated_only().then_some(true),
+            reduce_only_market: true,
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1352,6 +1353,7 @@ fn spot_rows(
             is_perpetual: None,
             is_read_only: None,
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         });
@@ -1472,6 +1474,7 @@ impl Venue for Hyperliquid {
                 // `wires` sends `r` on perp orders and legs; statuses reduceOnlyRejected and
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
+                reduce_only_market: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }

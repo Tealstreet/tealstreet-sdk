@@ -110,6 +110,16 @@ export async function flushCliSentry(timeoutMs = 2000): Promise<void> {
   }
 }
 
+/** A warning for something that failed quietly, never shown in the terminal. No-ops when telemetry is off. */
+export function captureCliWarning(message: string, context?: Record<string, unknown>): void {
+  if (!isTelemetryEnabled()) return;
+  try {
+    Sentry.captureMessage(message, { level: 'warning', extra: context ? (scrub(context) as Record<string, unknown>) : undefined });
+  } catch {
+    // Telemetry must never break the CLI.
+  }
+}
+
 /** No-ops when telemetry is off, so callers don't need their own guard. */
 export function captureCliError(error: unknown, context?: Record<string, unknown>): void {
   if (!isTelemetryEnabled()) return;

@@ -231,6 +231,7 @@ fn live_catalogue_and_tickers_load_before_startup_deadline_without_a_key() {
         ]
     );
     let markets = s.engine.store().markets();
+    assert!(markets.iter().all(|market| market.reduce_only_market));
     assert!(markets.len() >= 125);
     assert!(markets.iter().all(|m| m.id == m.symbol
         && m.symbol.ends_with("_USDC-PERPETUAL")

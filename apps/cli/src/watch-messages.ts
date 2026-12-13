@@ -2,6 +2,10 @@ import { G } from './console-glyphs';
 
 export type WatchMessageType = 'error' | 'warning' | 'info' | 'fill';
 
+/** The watch message type for a listener/webhook print kind. */
+export const watchMessageTypeFor = (kind: 'print' | 'success' | 'warn' | 'error' | 'info'): WatchMessageType =>
+  kind === 'error' ? 'error' : kind === 'warn' ? 'warning' : 'info';
+
 export class WatchMessages {
   private messages: Array<{ type: WatchMessageType; message: string }> = [];
 

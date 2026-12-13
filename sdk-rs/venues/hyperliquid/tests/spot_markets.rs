@@ -131,6 +131,11 @@ fn spot_pairs_list_after_perps_with_the_unit_alias_and_real_quotes() {
     let upump = m("UPUMP/USDC");
     assert_eq!((upump.base.as_str(), upump.pretty_symbol), ("UPUMP", None));
     assert_eq!(m("HYPE/USDH").quote, "USDH");
+    // Spot rows inside the perp venue never claim reduce-only MARKET; perp rows do.
+    assert!(!ubtc.reduce_only_market);
+    assert!(!m("HYPE/USDH").reduce_only_market);
+    assert!(m("BTC-PERP").reduce_only_market);
+    assert!(m("ETH-PERP").reduce_only_market);
     // TS `info.hlTokenName`/`hlTokenFullName`: the venue token behind each spot pair.
     let tokens = r.e.store().underlying_tokens().unwrap().to_vec();
     let token = |symbol: &str| {

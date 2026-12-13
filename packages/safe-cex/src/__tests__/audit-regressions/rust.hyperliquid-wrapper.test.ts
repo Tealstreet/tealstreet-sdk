@@ -15,6 +15,7 @@ import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
 const CLOID = '0x0123456789abcdef0123456789abcdef';
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC',
   symbol: 'BTC-PERP',
   base: 'BTC',

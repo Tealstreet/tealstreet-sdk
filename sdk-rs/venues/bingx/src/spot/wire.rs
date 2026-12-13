@@ -129,6 +129,7 @@ impl SpotMarket {
                 self.api_state_buy == Some(false) && self.api_state_sell == Some(false),
             ),
             isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         })

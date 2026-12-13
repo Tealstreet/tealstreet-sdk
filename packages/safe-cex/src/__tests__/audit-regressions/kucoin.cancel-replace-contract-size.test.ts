@@ -7,6 +7,7 @@ import { nativeFixture } from '../cutover/nativeFixture';
 import { KucoinExchange } from '../reference/kucoin/kucoin.exchange';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'XBTUSDTM',
   symbol: 'BTCUSDT',
   base: 'BTC',

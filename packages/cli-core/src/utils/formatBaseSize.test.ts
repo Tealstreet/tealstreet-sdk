@@ -4,6 +4,7 @@ import { OrderSide, OrderStatus, OrderType, type Market, type Order } from '@tea
 import { formatBaseSize, formatOrderBaseSize } from './formatBaseSize';
 
 const market = (amountStep: number, contractSize: number, isInverse = false): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTC-USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
