@@ -785,6 +785,10 @@ entries } }` names every entry the trader can cancel (working rows and
   the strict walk's, and its `availableSize`, probed through `decideEnforcedRisk`
   with an assumed market fill, follows the gate, the listing included (beside
   the TEAL-482 sized ladder with 0.01 to spare it reads 0.01 where it read 0).
+  A stop edit's reading lists the book as it stands once the edit lands, its
+  stop row moved, not an override: the listing declines an override of a stop
+  past the market but lists that stop in place (round 7 of #4291: the budget
+  read 48.99 of 50 while a farther edit refused as already over).
   The same reading decides `overRisked`: an opening, an opening amend
   (`decideOpeningAmend`, which also takes its headroom from it) or a farther or
   smaller stop edit is refused as already over only where it reads over, and otherwise

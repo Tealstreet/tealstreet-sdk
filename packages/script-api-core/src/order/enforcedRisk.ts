@@ -3274,6 +3274,38 @@ export const readEnforcedRiskBudget = (
   };
 };
 
+/** The book with one stop row at new terms; undefined where it cannot be shown so (no such row, or sized to nothing). */
+const withStopAt = (
+  book: EnforcedRiskBook,
+  {
+    orderId,
+    price,
+    nativeSize,
+  }: { readonly orderId: string; readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
+): EnforcedRiskBook | undefined => {
+  const original = book.orders.find((order) => order.id === orderId);
+  if (!original || (typeof nativeSize === 'number' && !(nativeSize > 0))) return undefined;
+  const moved: Order = {
+    ...original,
+    price,
+    ...(nativeSize === 'whole'
+      ? { amount: 0 }
+      : typeof nativeSize === 'number'
+        ? { close: false, amount: nativeSize }
+        : {}),
+  };
+  return {
+    ...book,
+    orders: book.orders.map((order) => (order === original ? moved : order)),
+    nativeRemaining: (order) =>
+      order !== moved
+        ? book.nativeRemaining(order)
+        : typeof nativeSize === 'number'
+          ? nativeSize
+          : book.nativeRemaining(original),
+  };
+};
+
 /**
  * The committed loss the gate's decisions act on (TEAL-525). Where the strict walk reads the trade over the max loss
  * or unbounded, the decisions consult the venue's listed worlds (`exactVenueWorlds`, TEAL-491), so the reading does
@@ -3290,7 +3322,11 @@ const listedCommittedLoss = (
   override?: { readonly orderId: string; readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
 ): number => {
   if (model.committedLoss <= model.maxLoss + LOSS_EPSILON) return model.committedLoss;
-  const exact = exactVenueWorlds(book, side, policy, position, override);
+  // the book as it stands once the edit lands, as the budget will read it: the listing declines an override past the
+  // market, though it lists that stop in place (PR #4291 round 7)
+  const landed = override === undefined ? book : withStopAt(book, override);
+  if (landed === undefined) return model.committedLoss;
+  const exact = exactVenueWorlds(landed, side, policy, position);
   if (exact === undefined || exact.worlds.length === 0) return model.committedLoss;
   const worst = Math.max(...exact.worlds.map((world) => world.loss));
   return worst < model.committedLoss ? worst : model.committedLoss;

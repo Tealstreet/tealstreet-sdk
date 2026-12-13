@@ -10930,6 +10930,71 @@ describe("Luke's review (TEAL-485)", () => {
           expect(stats.refused).toBeGreaterThan(RUNS / 5);
         });
 
+        it(`${side}: an edit of a stop past the market reads the book as the budget does`, () => {
+          // PR #4291 round 7, reviews A and B: the listing declines an override of a stop past the market, though it
+          // lists that stop in place, so these edits read the strict over-read the budget does not
+          const at = mirror(60_000);
+          const unbounded = (decision: unknown) => JSON.stringify(decision).includes('unboundedTrade');
+          // A: the budget reads 26.58, bounded; refusing the sized stop's move warned the trade still unbounded
+          const bookA: Book5 = {
+            center: 60_000,
+            maxLoss: 20,
+            held: 0.02,
+            stops: [
+              ['whole', 59_076, 0],
+              ['sized', 60_015.25, 0.05],
+            ],
+            entries: [
+              ['e0', 59_586.5, 0.02, null],
+              ['e1', 59_572.5, 0.005, 58_656.75],
+            ],
+            record: 58_656.75,
+          };
+          expect(readEnforcedRiskBudget(bookOf(bookA), side)).not.toHaveProperty('warning');
+          const moveA = { orderId: 'sized', fromPrice: at(60_015.25), toPrice: at(59_648.25), reduceOnly: true };
+          const refusedA = decideStopEdit(bookOf(bookA), side, moveA, 'refuse');
+          expect(refusedA.kind).toBe('refuse');
+          expect(unbounded(refusedA)).toBe(false);
+          // B: admitted, still past the market; the budget after reads 37.23 of 100, bounded
+          const bookB: Book5 = {
+            center: 60_000,
+            maxLoss: 100,
+            held: 0.01,
+            stops: [
+              ['whole', 58_804, 0],
+              ['sized', 60_019.25, 0.01],
+            ],
+            entries: [
+              ['e0', 59_551.5, 0.01, null],
+              ['e1', 59_287.5, 0.02, null],
+              ['e2', 59_617.5, 0.02, 58_864.75],
+            ],
+            record: 58_864.75,
+          };
+          const moveB = { orderId: 'sized', fromPrice: at(60_019.25), toPrice: at(60_145.25), reduceOnly: true };
+          const admittedB = decideStopEdit(bookOf(bookB), side, moveB, 'refuse');
+          expect(admittedB.kind).toBe('allow');
+          expect(unbounded(admittedB)).toBe(false);
+          expect(readEnforcedRiskBudget(bookOf(moved(bookB, 'sized', 60_145.25)), side)).not.toHaveProperty('warning');
+          // C: the budget reads 48.99 of 50 (the venue's worst); a farther edit is not refused as already over
+          const bookC: Book5 = {
+            center: 60_000,
+            maxLoss: 50,
+            held: 0.045,
+            stops: [['full', 60_071, 0]],
+            entries: [
+              ['e0', 59_398.5, 0.008, 57_833.75],
+              ['e1', 57_157.5, 0.019, 55_500.75],
+            ],
+            record: 55_000,
+          };
+          expect(readEnforcedRiskBudget(bookOf(bookC), side)?.committedLoss).toBeLessThanOrEqual(50);
+          const moveC = { orderId: 'full', fromPrice: at(60_071), toPrice: at(59_800), reduceOnly: true };
+          for (const mode of ['refuse', 'snap'] as const) {
+            expect(decideStopEdit(bookOf(bookC), side, moveC, mode)).not.toMatchObject({ reason: 'overRisked' });
+          }
+        });
+
         it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {
           // PR #4291 review A: long 0.03 @ 60,000, a stop at 59,000 limited at 58,990, a whole stop at 57,000 and a buy for
           // 0.01 at 59,500.5 stopped at 58,000.75, max loss 100; moving the stop to 58,900 named a tick short of the limit
