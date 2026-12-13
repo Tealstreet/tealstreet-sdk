@@ -5697,7 +5697,8 @@ const openingAmendRefusal = (
  * `book` holds the order before the amend; the book is the one the gate reads (`withReservations`, after
  * `reserveRestingEntries`). A smaller order at the same terms passes unread. Otherwise the amend passes as asked where
  * the trade's committed loss stays within the larger of the max loss and a bounded loss before it (v1's rule, except
- * that an unbounded trade bounds nothing: there every other amend refuses), and where it does not:
+ * that an unbounded trade bounds nothing: there only an amend leaving it bounded within the max loss passes), and
+ * where it does not:
  * - A larger order is capped at the asked terms, from every source as an opening is, to the most whole lots that fit
  *   within the max loss: the opening's own solve (`solveAvailableSize`) seeded from the order at size 0, so it is sized
  *   against the budget without its own contribution. Only a cap above the order's current size counts.

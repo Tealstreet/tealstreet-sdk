@@ -325,6 +325,21 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
     if (decision.kind === 'cap') expect(50 + decision.nativeSize * 990).toBeLessThanOrEqual(100 + 1e-6);
   });
 
+  it('review round 3: on an unbounded trade only an amend that leaves it bounded within the max loss passes', () => {
+    // the buy at 58,900 fills past the stop at 59,000: unbounded
+    const book = zeroCostBook({ price: 58_900 });
+    expect(readEnforcedRiskBudget(book, LONG)?.committedLoss).toBe(Infinity);
+    for (const mode of ['snap', 'refuse'] as const) {
+      expect(decideOpeningAmend(book, { orderId: 'entry', toPrice: 59_800, toNativeSize: 0.02 }, mode)).toEqual({
+        kind: 'allow',
+      });
+      expect(decideOpeningAmend(book, { orderId: 'entry', toPrice: 58_950, toNativeSize: 0.02 }, mode)).toMatchObject({
+        kind: 'refuse',
+        reason: 'overRisked',
+      });
+    }
+  });
+
   it('property: a capped amend never takes committed loss past the max loss, inside the replace gap too', () => {
     // seeded LCG so the sample is reproducible
     let seed = 476_001;
