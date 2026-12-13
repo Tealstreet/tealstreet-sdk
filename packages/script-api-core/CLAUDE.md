@@ -368,14 +368,15 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   price, though that part alone fits). The cap applies only where the strict
   count after the edit is unbounded: an edit that bounds it (a stop made whole)
   is held to `max(maxLoss, bound before)` as before, and a snap lands only
-  where the strict count is bounded (reviews A and B of #4293). Accepted
-  over-refusal (round 2 of #4293, review B): the strict count can read a
-  larger, still-sized stop's trade unbounded where every world is bounded
-  within the max loss (it never applies an entry's own stop before the trade
-  first goes flat), about 23 in 4,750 sampled books past the TEAL-491
-  listing. Those refuse; the same edit to a whole stop passes. Keying on the
-  venue floor after would clear them, but the floor is a lower bound, so a
-  finite floor proves nothing bounded and would reopen TEAL-496. One read unbounded
+  where the strict count is bounded (reviews A and B of #4293). The over-refusal
+  round 2 of #4293 (review B) accepted, a larger, still-sized stop read
+  unbounded though every world is bounded within the max loss, now passes where
+  TEAL-512's bracket coverage applies: the held size closes on market stops and
+  every resting fill carries a known bracket, so the count is the whole-position
+  bound, an upper bound (long 147.92 of 200, as the same edit to a whole stop).
+  Elsewhere it still refuses. Keying on the venue floor after would clear
+  more, but the floor is a lower bound, so a finite floor proves nothing
+  bounded and would reopen TEAL-496. One read unbounded
   through tied prices the walk does not price (below) bounds nothing, before
   or after, for farther and smaller edits too (review B B2, round 4: past six
   tied stop and buy pairs a closer edit passed as Infinity ≤ Infinity).

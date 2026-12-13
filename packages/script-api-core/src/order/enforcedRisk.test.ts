@@ -571,10 +571,10 @@ describe('R1 and R5: over-risked', () => {
       expect(wholeAt(at(58_000), 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
     });
 
-    // Accepted over-refusal (round 2 of #4293, review B): the strict walk never applies e1's own stop before the trade
-    // first goes flat, so a larger but still sized stop reads the trade unbounded, though every world is bounded within
-    // the max loss (long 94.58 with e1 cancelled, 147.92 kept). It refuses; the same edit to a whole stop passes.
-    it(`${side}: a larger, still sized stop the strict count reads unbounded refuses; made whole it passes (TEAL-496)`, () => {
+    // Round 2 of #4293 (review B) accepted this over-refusal: a larger but still sized stop read the trade unbounded,
+    // though every world is bounded within the max loss (long 94.58 with e1 cancelled, 147.92 kept). TEAL-512's bracket
+    // coverage reads it at the whole-position bound (147.92 of 200), so it passes like the same edit to a whole stop.
+    it(`${side}: a larger, still sized stop beside a bracketed entry passes, as made whole (TEAL-496, TEAL-512)`, () => {
       const at = (price: number) => (side === LONG ? price : 120_000 - price);
       const book = enforcedRiskBook({
         maxLoss: { kind: 'percentOfAdjustedBalance', value: 2 },
@@ -594,7 +594,7 @@ describe('R1 and R5: over-risked', () => {
         reduceOnly: true,
       });
       for (const mode of ['refuse', 'snap'] as const) {
-        expect(decideStopEdit(book, side, edit(0.071), mode)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+        expect(decideStopEdit(book, side, edit(0.071), mode)).toMatchObject({ kind: 'allow' });
         expect(decideStopEdit(book, side, edit('whole'), mode)).toMatchObject({ kind: 'allow' });
       }
     });
@@ -1926,7 +1926,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
   }
 });
 
-describe('TEAL-479: hosts without replacement capability retain master decisions', () => {
+describe('TEAL-479: hosts without replacement capability retain baseline decisions', () => {
   // Project decision data explicitly; messages and messageInfo are presentation metadata.
   // unknownBracketEntries is advice metadata #4244 adds on purpose; it does not change admission.
   // Keep every real decision field here and in the master baseline.
@@ -2016,14 +2016,14 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
           })),
         }
       : { send: value.send, decision: decision(value.decision) };
-  // Decision projections generated with enforcedRisk.ts and enforcedRiskReservations.ts from master
-  // c70f625b2c18d870929a13ca489156f9f29e85ff on these seeds; only legacy ack fields are sent.
-  const masterDigests = [
-    '4b3afd75d7144ccbf99c89b22609ab782218848ffffdbf9aaf56aec1c173bc03',
-    'bc91d5b865969733ece96a91fd631aa805491f422a5c170278ea725e9196de0c',
+  // TEAL-512 baseline: known brackets cover resting fills before the first flat, including absent-capability hosts.
+  // Decision projections on the same seeds as the open-position sweep; only legacy ack fields are sent.
+  const baselineDigests = [
+    '9a401306a16065490b034969618d707263ee431df648a109ad0a7f8fbbc4811d',
+    '98aa6cbb981d4b4f74fa651c1646f912422b53ab44cedebad131fdd96d40adfc',
   ];
   it.each([1_400_001, 21_400_001])(
-    'matches master across 40k absent-capability books (seed %i)',
+    'matches the baseline across 40k absent-capability books (seed %i)',
     (seed) => {
       const hash = createHash('sha256');
       for (let run = 0; run < 40_000; run++) {
@@ -2085,7 +2085,7 @@ describe('TEAL-479: hosts without replacement capability retain master decisions
           ),
         );
       }
-      expect(hash.digest('hex')).toBe(masterDigests[seed === 1_400_001 ? 0 : 1]);
+      expect(hash.digest('hex')).toBe(baselineDigests[seed === 1_400_001 ? 0 : 1]);
     },
     300_000,
   );
@@ -9482,7 +9482,7 @@ describe("Luke's review (TEAL-485)", () => {
   describe('a stop moved farther never leaves part of a fully stopped trade unstopped', () => {
     for (const { side } of sides) {
       // long 0.032 @ 60000 with only a sized stop for 0.033 at 59044.25; a buy for 0.006 at 58702.5 carries its stop at
-      // 58234.75: past the buy, the sized stop no longer closes all it opens, and only the stopped part was compared
+      // 58234.75: past the buy, its bracket closes what the sized stop leaves, within the max loss (TEAL-512)
       const at = (x: number) => (side === LONG ? x : 120_000 - x);
       const book = (sized: number) =>
         enforcedRiskBook({
@@ -9504,15 +9504,18 @@ describe("Luke's review (TEAL-485)", () => {
         reduceOnly: true,
       });
 
-      it(`${side}: past the entry it reads unbounded; short of it, it passes`, () => {
+      it(`${side}: the entry stays covered by its bracket when the sized stop moves past it`, () => {
         expect(Number.isFinite(readEnforcedRiskBudget(book(59_044.25), side)?.committedLoss)).toBe(true);
-        expect(readEnforcedRiskBudget(book(58_220.25), side)?.committedLoss).toBe(Infinity);
+        const after = readEnforcedRiskBudget(book(58_220.25), side);
+        expect(after?.stopState).toBe('sizedLadder');
+        expect(after?.committedLoss).toBeGreaterThan(0);
+        expect(after?.committedLoss).toBeLessThanOrEqual(100);
         expect(decideStopEdit(book(59_044.25), side, edit(58_800), 'refuse')).toEqual({ kind: 'allow' });
       });
 
       it(`${side}: TEAL-491: past a bracketed entry it passes, since that bracket closes what the entry opens`, () => {
-        // the strict walk reads it unbounded: it walks no entry's own bracket before the trade first goes flat. In every
-        // venue world the buy's bracket closes its size (or, replacing the stops, the whole trade) and the sized stop
+        // The strict walk and every venue world agree: the buy's bracket closes its size (or, replacing the stops,
+        // the whole trade) and the sized stop
         // closes the rest, within the max loss
         expect(decideStopEdit(book(59_044.25), side, edit(58_220.25), 'refuse')).toEqual({ kind: 'allow' });
       });
