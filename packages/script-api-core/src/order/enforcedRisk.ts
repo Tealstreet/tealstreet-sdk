@@ -5998,13 +5998,16 @@ export const decideOpeningAmend = (
         : worse
       : priorWorst;
   };
+  const projectAt = (nativeSize: number, price: number) =>
+    projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price));
   const modelAt = (nativeSize: number, price: number) =>
-    modelTrade(projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price)), side, policy, position);
+    modelTrade(projectAt(nativeSize, price), side, policy, position);
   const before = modelTrade(book, side, policy, position);
   if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
-  // the budget's reading (TEAL-525): an over-read the listing clears is neither headroom nor "already over"
+  // the budget's reading (TEAL-525): an over-read the listing clears is neither headroom nor "already over". Where the
+  // strict walk reads the trade unbounded it bounds nothing, so the headroom is never above the strict walk's.
   const beforeLoss = listedCommittedLoss(book, side, policy, position, before);
-  const ceiling = Math.max(before.maxLoss, Number.isFinite(beforeLoss) ? beforeLoss : 0);
+  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? beforeLoss : 0);
   const fitsAt = (nativeSize: number, price: number) => {
     const model = modelAt(nativeSize, price);
     return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= ceiling + LOSS_EPSILON;
@@ -6012,6 +6015,10 @@ export const decideOpeningAmend = (
   const asked = modelAt(toNativeSize, toPrice);
   if (asked.unknown) return openingAmendRefusal(asked.unknown, {}, asked.unknownBracketEntries);
   if (Number.isFinite(asked.committedLoss) && asked.committedLoss <= ceiling + LOSS_EPSILON) return { kind: 'allow' };
+  // judged as the budget reads it (TEAL-525): where the strict walk over-reads the amended book, its listed worst, which
+  // a gap fill at the old terms leaves unlisted (fail closed)
+  const askedLoss = listedCommittedLoss(projectAt(toNativeSize, toPrice), side, policy, position, asked);
+  if (Number.isFinite(askedLoss) && askedLoss <= ceiling + LOSS_EPSILON) return { kind: 'allow' };
 
   const overRisked = beforeLoss > before.maxLoss + LOSS_EPSILON;
   const reason: EnforcedRiskOpeningAmendRefusal = overRisked

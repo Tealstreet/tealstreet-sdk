@@ -173,12 +173,19 @@ toPrice, toNativeSize, toLimitPrice? }, mode)` judges only a working opening
 before)`; an unbounded trade bounds nothing, so there only an amend that
   leaves it bounded within the max loss passes, and one that leaves it
   unbounded refuses `overRisked`, unlike v1's NX check); a smaller order at
-  the same terms passes unread. The loss before is the budget's reading
+  the same terms passes unread. Both books are read as the budget reads them
   (TEAL-525): an over-read the venue listing clears is neither headroom nor
-  "already over" (the TEAL-491 book with its stop at 58,542 reads 98.98 of
-  100, so enlarging its buy is held to the max loss and refused
-  `exceedsMaxLoss`, not `overRisked`). The amended book itself is still judged
-  by the strict walk. Past that, a
+  "already over", and an amended book the strict walk over-reads passes where
+  its listed worst fits (the TEAL-491 book with its stop at 58,542 reads 98.98
+  of 100, and its buy enlarged to 0.024 reads 99.33, so it passes). The
+  headroom is never above the strict walk's: where that reads the trade
+  unbounded, a finite listing bounds nothing (review B of #4291: 62.15 listed
+  past 50, the amend leaving the venue at 59.42, refuses). Accepted
+  over-refusal: a price moved to a better fill keeps a gap fill at the old
+  terms, which the listing does not model, so the strict walk alone judges it
+  (budget 10.00 of 50, venue after 9.60, strict 73.37: refused). Master's
+  strict headroom admitted those, and with them amends that took the venue past
+  the max loss (442 in that review's 9,000 books). Past that, a
   larger order is capped at the asked terms, from every source as openings
   are, by the opening's own `solveAvailableSize` seeded from the order at
   size 0, to whole lots within the max loss. Otherwise a price change keeps

@@ -10706,9 +10706,10 @@ describe("Luke's review (TEAL-485)", () => {
           });
         });
 
-        it(`${side}: an opening amend is refused as over only where the budget reads the trade over`, () => {
-          // PR #4291 merge reviews A and B: master's TEAL-476 amend read "already over" from the strict walk, so on the
-          // book above (98.98 of 100, short 99.22) enlarging the buy from 0.023 to 0.024 said it already risks more
+        it(`${side}: an opening amend reads the trade as the budget does`, () => {
+          // PR #4291 merge reviews A and B: master's TEAL-476 amend read "already over" from the strict walk, so on
+          // the book above (98.98 of 100, short 99.22) enlarging the buy from 0.023 to 0.024 said it already risks
+          // more. The budget reads the amended book at 99.33, within the max loss, so the amend passes as asked
           const base: Book5 = {
             center: 60_000,
             maxLoss: 100,
@@ -10720,10 +10721,53 @@ describe("Luke's review (TEAL-485)", () => {
           const at = mirror(60_000);
           const book = bookOf(base);
           expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeLessThanOrEqual(100);
-          const amend = { orderId: 'e1', toPrice: at(59_190.5), toNativeSize: 0.024 };
+          const larger = { orderId: 'e1', toPrice: at(59_190.5), toNativeSize: 0.024 };
+          expect(decideOpeningAmend(book, larger, 'refuse')).toEqual({ kind: 'allow' });
+          const enlarged = bookOf({ ...base, entries: [['e1', 59_190.5, 0.024, 58_931.75]] });
+          expect(readEnforcedRiskBudget(enlarged, side)?.committedLoss).toBeLessThanOrEqual(100);
+          // past what the venue holds within the max loss it still refuses, and never as already over
+          const far = { ...larger, toNativeSize: 0.05 };
+          expect(decideOpeningAmend(book, far, 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+        });
+
+        it(`${side}: an opening amend's headroom is never above the strict walk's`, () => {
+          // PR #4291 final review B: the strict walk reads this trade unbounded, the listing 62.15 past a max loss of
+          // 50. The listed reading is no headroom there: moving the buy to 0.001 at 58,750 leaves the venue at 59.42
+          const base: Book5 = {
+            center: 60_000,
+            maxLoss: 50,
+            held: 0.032,
+            stops: [['stop', 58_220.25, 0.033]],
+            entries: [['e1', 58_702.5, 0.006, 58_234.75]],
+            record: 58_234.75,
+          };
+          const at = mirror(60_000);
+          const amend = { orderId: 'e1', toPrice: at(58_750), toNativeSize: 0.001 };
           for (const mode of ['snap', 'refuse'] as const) {
-            expect(decideOpeningAmend(book, amend, mode)).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+            expect(decideOpeningAmend(bookOf(base), amend, mode).kind).not.toBe('allow');
           }
+        });
+
+        it(`${side}: an opening amend priced better is judged strict, its gap fill at the old terms unlisted`, () => {
+          // PR #4291 final review B, accepted over-refusal (fail closed): the budget reads 10.00 of 50 (long), and
+          // moving the buy from 59,562.5 to 59,158 leaves the venue at 9.60, but inside the cancel-and-replace gap a
+          // lot may fill at the old price, which the listing does not model; the strict walk reads it at 73.37
+          const base: Book5 = {
+            center: 60_000,
+            maxLoss: 50,
+            held: 0.044,
+            stops: [['stop', 59_860.75, 0]],
+            entries: [['e1', 59_562.5, 0.001, 58_410]],
+            record: 58_410,
+          };
+          const at = mirror(60_000);
+          const book = bookOf(base);
+          expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBeLessThanOrEqual(50);
+          const better = { orderId: 'e1', toPrice: at(59_158), toNativeSize: 0.001 };
+          expect(decideOpeningAmend(book, better, 'refuse')).toMatchObject({
+            kind: 'refuse',
+            reason: 'exceedsMaxLoss',
+          });
         });
 
         it(`${side}: a stop-limit moved past its own limit is offered the limit itself where that passes`, () => {
