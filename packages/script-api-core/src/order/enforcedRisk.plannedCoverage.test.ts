@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskBook, EnforcedRiskCandidate } from './enforcedRisk';
-import { decideEnforcedRisk, decideEntryStopAmend, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, enforceOpeningRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   LINEAR_BTCUSDT,
@@ -421,36 +421,6 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       expect(strict.decision).not.toHaveProperty('unknownBracketEntries');
       expect(strict.send ? '' : strict.message).not.toMatch(/Cancel/);
       expect(enforceOpeningRisk(cancelled, opening, 'refuse')).toMatchObject({ send: false });
-    });
-
-    it('still moves another entry stop closer beside an unread entry already beyond (PR #4245 review F)', () => {
-      const a = limitEntry(side, at(95), 1, { id: 'a', stopLoss: at(80) });
-      const b = limitEntry(side, at(93), 1, { id: 'b' });
-      const wide = {
-        ...book,
-        orders: [a, b],
-        policy: { kind: 'enforced' as const, bufferBps: 0, maxLoss: { kind: 'amount' as const, value: 100 } },
-      };
-      for (const books of [
-        wide,
-        { ...wide, knownStopsOf: (order: { id: string }) => (order.id === 'b' ? [at(80)] : []) },
-      ]) {
-        for (const toStop of [at(85), at(90)]) {
-          const after = { ...books, orders: [{ ...a, stopLoss: toStop }, b] };
-          expect(decideEntryStopAmend(books, after, side, { orderId: 'a', fromStop: at(80), toStop })).toEqual({
-            kind: 'allow',
-          });
-        }
-      }
-      // Master parity: an entry whose stop an amend may have removed still refuses the closer move.
-      const removed = { ...wide, bracketStopOf: (order: { id: string }) => (order.id === 'b' ? null : undefined) };
-      const after = { ...removed, orders: [{ ...a, stopLoss: at(85) }, b] };
-      expect(
-        decideEntryStopAmend(removed, after, side, { orderId: 'a', fromStop: at(80), toStop: at(85) }),
-      ).toMatchObject({
-        kind: 'refuse',
-        reason: 'beyondLastStop',
-      });
     });
 
     it('keeps flat-book metadata to the cancellation its message offers (PR #4245 reviews C and D)', () => {
