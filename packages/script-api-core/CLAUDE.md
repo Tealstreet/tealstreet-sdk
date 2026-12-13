@@ -128,14 +128,16 @@ before editing:
   admission, but keep its budget at Infinity. `warning` on the budget and the
   stop-edit decision names the stranded entries. It offers only what the gate
   admits (TEAL-551 review): a resting entry is to be cancelled, and a lone one
-  gets a stop (`addStopAt`, one tick past its fill) only where
+  gets a stop (`addStopAt`, one tick past its fill, sent as an add with no
+  `fromStop`) only where
   `decideEntryStopAmend(book, book, …)` admits that add. That is the book the
   host sends while the amend is unanswered (`reserveAmend` keeps a known
   stopless entry stopless until confirmed), so in practice only a proven
   order-scoped replacement within the max loss is offered. With any other cause
   left no single add bounds the trade, so the advice is the cancel alone. A
   market send in flight (`pending`) and an entry whose cancel is in flight
-  (`cancelling`) are waited on, never named to cancel; a heard fill needs a
+  (`cancelling`, a reserved layer of that order too, carrying its order's id)
+  are waited on, never named to cancel; a heard fill needs a
   readable stop for the unprotected size. Stop edits offer no add, as their book
   may not show the edit, and still append the warning beside their own cancel
   advice, which may name another entry (lead decision on #4283). The check runs

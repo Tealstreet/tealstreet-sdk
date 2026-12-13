@@ -15225,6 +15225,62 @@ describe('TEAL-551: the unbounded trade warning', () => {
   }
 
   for (const side of [LONG, SHORT]) {
+    it(`${side}: a reserved layer of an order whose cancel is in flight is waited on with it, never named to cancel`, () => {
+      // review of 76a5cf3c: the layer carries no id of its own, so its order is read through its reservation
+      const isLong = side === LONG;
+      const at = (price: number) => (isLong ? price : 200 - price);
+      const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+      const ACCOUNT = 'teal-551';
+      const SYMBOL = 'BTCUSDT';
+      const base = {
+        ...enforcedRiskBook({
+          maxLoss: { kind: 'amount', value: 100 },
+          referencePrice: 100,
+          positions: [openPosition(side, 1, 100)],
+          orders: [stopOrder(side, at(95), 0, { id: 'stop' }), limitEntry(side, at(90), 1, { id: 'u1' })],
+          farthestBrackets: isLong ? { long: at(85) } : { short: at(85) },
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'u1' ? null : undefined),
+      };
+      const reserved = reserveRestingEntries(NO_RESERVATIONS, base, ACCOUNT, SYMBOL, { at: 0, hedged: false });
+      const state = { ...reserved, sends: reserved.sends.map((held) => ({ ...held, bracketStop: null })) };
+      const moved = reserveAmend(state, {
+        amendId: 'move',
+        venueOrderId: 'u1',
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        side: entrySide,
+        leg: 'net',
+        price: at(89),
+        marketFilled: false,
+        nativeFilled: 0,
+        nativeRemaining: 1,
+        bracketStop: null,
+      });
+      const withStatus = (status: OrderStatus) =>
+        withReservations(
+          { ...base, orders: base.orders.map((order) => (order.id === 'u1' ? { ...order, status } : order)) },
+          moved,
+          ACCOUNT,
+          SYMBOL,
+        );
+      const row = { orderId: 'u1', side: entrySide, price: at(90), nativeSize: 1 };
+      const layer = { orderId: 'u1', side: entrySide, price: at(89), nativeSize: 1 };
+      const leaving = [
+        { ...row, cancelling: true },
+        { ...layer, cancelling: true },
+      ];
+      expect(readEnforcedRiskBudget(withStatus(OrderStatus.Canceling), side)?.warning).toEqual({
+        message: `The trade is still unbounded. The entries ${entrySide} 1 at ${at(90)} and ${entrySide} 1 at ${at(89)} are being cancelled and may fill before the cancels land; wait for them.`,
+        messageInfo: { kind: 'unboundedTrade', params: { entries: leaving } },
+        entries: leaving,
+      });
+      // still open, the layer names its order beside the row
+      expect(readEnforcedRiskBudget(withStatus(OrderStatus.Open), side)?.warning?.entries).toEqual([row, layer]);
+    });
+  }
+
+  for (const side of [LONG, SHORT]) {
     it(`${side}: a proven replacement never admits an entry stop while positions are unloaded`, () => {
       // review B of #4283: the replacement path priced a flat book where the strict path refused `unknownSize`
       const at = (price: number) => (side === LONG ? price : 200 - price);

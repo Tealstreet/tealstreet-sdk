@@ -100,7 +100,8 @@ export interface EnforcedRiskUnknownBracketEntry {
   readonly filled?: true;
   /**
    * An entry-stop amend at this price is verified to unblock the side if the venue confirms its replacement. On an
-   * `unboundedTrade` warning: the gate admits that add, within the max loss, before the venue answers.
+   * `unboundedTrade` warning: the gate admits that add, within the max loss, before the venue answers, sent as an add
+   * (no `fromStop`).
    */
   readonly addStopAt?: number;
   /** On an `unboundedTrade` warning: a market send in flight, to wait on; a cancel cannot reach it. */
@@ -2591,12 +2592,18 @@ const listed = (named: readonly string[]) =>
 const inFlight = (source: EntrySource) =>
   'marketFilled' in source ? source.marketFilled && source.trigger === undefined : source.type === OrderType.Market;
 
+/** The order a cause belongs to: a reserved layer carries no id, only its reservation's (as `cancellableEntries`). */
+const causeOrderId = (book: EnforcedRiskBook, { source, named }: BeyondCause) =>
+  'status' in source ? source.id : (named.orderId ?? book.reservationOf?.(source)?.orderId);
+
 /** A row whose cancel is in flight, or a reserved layer of that order: the trader waits, never cancels again. */
-const cancelling = (book: EnforcedRiskBook, { source, named }: BeyondCause) =>
-  'status' in source
-    ? source.status === OrderStatus.Canceling
-    : named.orderId !== undefined &&
-      book.orders.some((order) => order.id === named.orderId && order.status === OrderStatus.Canceling);
+const cancelling = (book: EnforcedRiskBook, cause: BeyondCause) => {
+  if ('status' in cause.source) return cause.source.status === OrderStatus.Canceling;
+  const orderId = causeOrderId(book, cause);
+  return (
+    orderId !== undefined && book.orders.some((order) => order.id === orderId && order.status === OrderStatus.Canceling)
+  );
+};
 
 /**
  * The stop one tick past a resting row's fill that the entry-stop gate admits as an add, if any, judged on the book
@@ -2608,6 +2615,8 @@ const checkedEntryStopAdd = (
   side: PositionSide,
   { orderId }: EnforcedRiskUnknownBracketEntry,
 ): number | undefined => {
+  // on `(book, book)` the strict path never admits an add to a stopless entry: only a proven replacement can
+  if (!book.entryStopReplacementOf) return undefined;
   const tick = book.ctx.market.precision.price;
   const row = book.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
   if (!row || validPrice(row.stopLoss) || !validPrice(tick)) return undefined;
@@ -2638,7 +2647,15 @@ const unboundedTradeWarning = (
   );
   if (causes.length === 0) return undefined;
   const fills = causes.filter((cause) => cause.named.filled).map((cause) => cause.named);
-  const open = causes.filter((cause) => !cause.named.filled);
+  // a reserved layer names its order, so a translated host can map it and see it beside its row
+  const open = causes
+    .filter((cause) => !cause.named.filled)
+    .map((cause) => {
+      const orderId = causeOrderId(book, cause);
+      return orderId === undefined || cause.named.orderId !== undefined
+        ? cause
+        : { ...cause, named: { orderId, ...cause.named } };
+    });
   const pending = open
     .filter((cause) => inFlight(cause.source))
     .map((cause): EnforcedRiskUnknownBracketEntry => ({ ...cause.named, pending: true }));
@@ -2668,7 +2685,7 @@ const unboundedTradeWarning = (
       : []),
     ...(leaving.length
       ? [
-          `The ${plural(leaving, 'entry', 'entries')} ${listed(leaving.map(describeEntry))} ${plural(leaving, 'is', 'are')} being cancelled and may fill before the cancel lands; wait for it.`,
+          `The ${plural(leaving, 'entry', 'entries')} ${listed(leaving.map(describeEntry))} ${plural(leaving, 'is', 'are')} being cancelled and may fill before the ${plural(leaving, 'cancel lands; wait for it', 'cancels land; wait for them')}.`,
         ]
       : []),
     ...(fills.length
