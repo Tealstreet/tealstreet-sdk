@@ -77,6 +77,7 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
             },
             out,
         ),

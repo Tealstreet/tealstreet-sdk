@@ -18,6 +18,8 @@ const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The refusal's own text with TEAL-551's unbounded-trade warning after it, before any trailing action. */
 const refusedWith = (message: string, tail = '') =>
   expect.stringMatching(new RegExp(`^${escaped(message)} The trade is still unbounded\\. [^]*${escaped(tail)}$`));
+// A checked cancel is the refusal's one instruction, so no unbounded-trade warning follows it (TEAL-551 review).
+const checkedCancel = (message: string, tail = '') => `${message}${tail}`;
 
 for (const side of [PositionSide.Long, PositionSide.Short]) {
   const long = side === PositionSide.Long;
@@ -151,7 +153,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       for (const mode of ['cap', 'refuse'] as const) {
         expect(enforceOpeningRisk(book, candidate, mode)).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Cancel it.`,
           ),
         });
@@ -161,7 +163,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         };
         expect(enforceOpeningRisk(replacement, candidate, mode)).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent. The resting entry ${named} has no stop loss this app can read, ${why} Add a stop loss at ${at(94.9)}, or cancel it.`,
           ),
         });
@@ -177,7 +179,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       for (const mode of ['cap', 'refuse'] as const) {
         expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent: orders already working close the position first, so this order would open. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
             ' A reduce-only close goes through.',
           ),
@@ -199,30 +201,52 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         if (why?.kind !== 'unboundedTrade') throw new Error('expected an unbounded-trade warning');
         return why.params;
       };
+      const message = (outcome: ReturnType<typeof enforceOpeningRisk>) => (outcome.send ? '' : outcome.message);
       const anonymous = { side: candidate.side, price: at(95), nativeSize: 1, marketFilled: false };
       const inFlight = { id: 'in-flight', side: candidate.side, price: 100, nativeSize: 1, marketFilled: true };
-      for (const held of [
-        { ...book, orders: [], extraEntries: [anonymous] },
-        { ...book, orders: [{ ...entry, status: OrderStatus.Canceling }] },
-        { ...book, extraEntries: [inFlight] },
-        { ...book, extraEntries: [{ ...inFlight, id: entry.id }] },
-      ]) {
-        for (const mode of ['cap', 'refuse'] as const) {
-          const outcome = enforceOpeningRisk(held, candidate, mode);
-          expect(outcome).toMatchObject({ send: false, message: expect.stringContaining(` ${stopOnly}`) });
-          expect(outcome.send ? '' : outcome.message).not.toMatch(/cancel (it|them)/);
-          expect(warningInfo(outcome)).toMatchObject({ cancellable: false });
+      const named = `${candidate.side} 1 at ${at(95)}`;
+      for (const mode of ['cap', 'refuse'] as const) {
+        // an anonymous reservation names no order to cancel: only a stop is offered
+        const reserved = enforceOpeningRisk({ ...book, orders: [], extraEntries: [anonymous] }, candidate, mode);
+        expect(message(reserved)).toMatch(new RegExp(`${escaped(stopOnly)}$`));
+        expect(message(reserved)).not.toMatch(/cancel/i);
+        expect(warningInfo(reserved)).toMatchObject({ cancellable: false });
+        // a cancel in flight is waited on, never asked for again (TEAL-551)
+        const leaving = enforceOpeningRisk(
+          { ...book, orders: [{ ...entry, status: OrderStatus.Canceling }] },
+          candidate,
+          mode,
+        );
+        expect(message(leaving)).toMatch(
+          new RegExp(
+            `The entry ${escaped(named)} is being cancelled and may fill before the cancel lands; wait for it\\.$`,
+          ),
+        );
+        expect(message(leaving)).not.toMatch(/cancel (it|them)/);
+        expect(warningInfo(leaving)).toMatchObject({ entries: [{ orderId: entry.id, cancelling: true }] });
+        expect(warningInfo(leaving)).not.toHaveProperty('cancellable');
+        // a market send, its own id or the resting order's, is waited on; only the resting entry is named to cancel
+        for (const market of [inFlight, { ...inFlight, id: entry.id }]) {
+          const pending = enforceOpeningRisk({ ...book, extraEntries: [market] }, candidate, mode);
+          expect(message(pending)).toMatch(
+            new RegExp(
+              `The market order ${escaped(`${candidate.side} 1 at 100`)} is still pending and may fill without a stop loss; wait for its outcome\\. Cancel the resting entry\\.$`,
+            ),
+          );
+          expect(warningInfo(pending).entries).toContainEqual(expect.objectContaining({ price: 100, pending: true }));
+          expect(warningInfo(pending)).not.toHaveProperty('cancellable');
         }
       }
+      // a checked cancel is the refusal's one instruction, so no warning follows it
       const layer = { id: entry.id, side: candidate.side, price: at(94), nativeSize: 1, marketFilled: false };
-      for (const [held, recovery] of [
-        [book, 'To protect the trade, cancel it or add a readable stop loss.'],
-        [{ ...book, extraEntries: [layer] }, 'To protect the trade, cancel them or add a readable stop loss.'],
+      for (const [held, cancel] of [
+        [book, 'Cancel it.'],
+        [{ ...book, extraEntries: [layer] }, 'Cancel them.'],
       ] as const) {
         for (const mode of ['cap', 'refuse'] as const) {
           const outcome = enforceOpeningRisk(held, candidate, mode);
-          expect(outcome).toMatchObject({ send: false, message: expect.stringMatching(new RegExp(`${recovery}$`)) });
-          expect(warningInfo(outcome)).not.toHaveProperty('cancellable');
+          expect(message(outcome)).toMatch(new RegExp(`${escaped(cancel)}$`));
+          expect(message(outcome)).not.toContain('The trade is still unbounded.');
         }
       }
     });
@@ -244,7 +268,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       // The checked cancellation of every blocker admits the order, so it is offered and named in the decision.
       expect(enforceOpeningRisk({ ...book, orders: [entry, second, known] }, candidate, 'cap')).toMatchObject({
         send: false,
-        message: refusedWith(
+        message: checkedCancel(
           `Not sent. Cancel the resting entries ${candidate.side} 1 at ${at(95)}, ${candidate.side} 0.5 at ${at(94)} and ${candidate.side} 1 at ${at(85)}, then retry this order.`,
         ),
         decision: { unknownBracketEntries: [{ orderId: entry.id }, { orderId: second.id }, { orderId: known.id }] },
@@ -295,7 +319,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
           enforceOpeningRisk({ ...book, orders: [], extraEntries: [resting, protectedMarket] }, candidate, mode),
         ).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
           ),
         });
@@ -334,7 +358,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       });
       expect(enforceOpeningRisk(held, candidate, 'cap')).toMatchObject({
         send: false,
-        message: refusedWith(
+        message: checkedCancel(
           `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
         ),
       });
@@ -360,7 +384,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       });
       expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
         send: false,
-        message: refusedWith(
+        message: checkedCancel(
           `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
         ),
       });
@@ -398,7 +422,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         });
         expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
           ),
         });
@@ -491,7 +515,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       const cancelled = { ...held, orders: held.orders.filter((order) => order.id !== unread.id) };
       expect(enforceOpeningRisk(held, opening, 'cap')).toMatchObject({
         send: false,
-        message: expect.stringMatching(/Cancel it\. The trade is still unbounded\. /),
+        message: expect.stringMatching(/Cancel it\.$/),
         decision: { reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'unread' }] },
       });
       expect(enforceOpeningRisk(cancelled, opening, 'cap')).toMatchObject({ send: true, nativeSize: 1 });
@@ -743,7 +767,9 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       for (const mode of ['cap', 'refuse'] as const) {
         expect(enforceOpeningRisk(cancelling, candidate, mode)).toMatchObject({
           send: false,
-          message: refusedWith(`Not sent. Cancel the resting entry ${candidate.side} 2 at 100, then retry this order.`),
+          message: checkedCancel(
+            `Not sent. Cancel the resting entry ${candidate.side} 2 at 100, then retry this order.`,
+          ),
           decision: { unknownBracketEntries: [{ orderId: 'x0' }] },
         });
         expect(enforceOpeningRisk({ ...cancelling, extraEntries: [] }, candidate, mode)).toMatchObject({
@@ -761,7 +787,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       const six = { ...limitBuy(at(98), 6, { attachedStop: at(90) }), side: candidate.side };
       expect(enforceOpeningRisk(wide, six, 'refuse')).toMatchObject({
         send: false,
-        message: refusedWith(
+        message: checkedCancel(
           `Not sent. Cancel the resting entries ${candidate.side} 1 at ${at(94)} and ${candidate.side} 1 at ${at(90)}, then retry this order.`,
         ),
         decision: { unknownBracketEntries: [{ orderId: 'x0' }, { orderId: 'x1' }] },
@@ -867,7 +893,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
       for (const mode of ['cap', 'refuse'] as const) {
         expect(enforceOpeningRisk(held, candidate, mode)).toMatchObject({
           send: false,
-          message: refusedWith(
+          message: checkedCancel(
             `Not sent. The resting entry ${candidate.side} 1 at ${at(95)} has no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it. Cancel it.`,
           ),
         });
@@ -924,7 +950,7 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         for (const mode of ['cap', 'refuse'] as const) {
           expect(enforceOpeningRisk(unfilled, candidate, mode)).toMatchObject({
             send: false,
-            message: refusedWith(
+            message: checkedCancel(
               `Not sent. Cancel the resting entry ${candidate.side} 1 at ${at(85)}, then retry this order.`,
             ),
             decision: { unknownBracketEntries: [{ orderId: known.id }] },
@@ -957,16 +983,14 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
           },
         },
       });
+      // capped, cancelling it admits the order: that checked cancel is the one instruction, with no warning after it
       expect(enforceOpeningRisk(book, opening, 'cap')).toMatchObject({
         send: false,
         messageInfo: {
           kind: 'openingRefused',
           params: {
             closing: 'none',
-            why: {
-              kind: 'unboundedTrade',
-              params: { preceding: { kind: 'riskReason', params: { reason: 'beyondLastStop', entries: [entryInfo] } } },
-            },
+            why: { kind: 'riskReason', params: { reason: 'beyondLastStop', entries: [entryInfo] } },
           },
         },
       });

@@ -126,13 +126,33 @@ before editing:
   without protection. Complete-fill walks alone do not bound that path.
 - **An allowed risk-reducing edit can leave the trade unbounded.** Preserve the
   admission, but keep its budget at Infinity. `warning` on the budget and the
-  stop-edit decision names the stranded entries and tells the host to cancel
-  them or add readable protection. Risk-adding sends still refuse; their text
-  and metadata carry the same warning, after TEAL-540's verified flat-book advice.
-  An opening's warning offers cancellation only when every named resting entry
-  is cancellable now (an amend layer with its order, never a market layer);
-  otherwise it offers only a stop
-  (`cancellable: false`), never an anonymous reservation or a market layer.
+  stop-edit decision names the stranded entries. It offers only what the gate
+  admits (TEAL-551 review): a resting entry is to be cancelled, and a lone one
+  gets a stop (`addStopAt`, one tick past its fill, sent as an add with no
+  `fromStop`) only where
+  `decideEntryStopAmend(book, book, …)` admits that add. That is the book the
+  host sends while the amend is unanswered (`reserveAmend` keeps a known
+  stopless entry stopless until confirmed), so in practice only a proven
+  order-scoped replacement within the max loss is offered. With any other cause
+  left no single add bounds the trade, so the advice is the cancel alone. A
+  market send in flight (`pending`) and an entry whose cancel is in flight
+  (`cancelling`, a reserved layer of that order too, carrying its order's id)
+  are waited on, never named to cancel; a heard fill needs a
+  readable stop for the unprotected size. Stop edits offer no add, as their book
+  may not show the edit, and still append the warning beside their own cancel
+  advice, which may name another entry (lead decision on #4283). The check runs
+  at the budget and the public opening boundary, never in the gate's probes.
+  Risk-adding sends still refuse; their text and metadata carry the warning,
+  after TEAL-540's verified flat-book advice, except where a checked cancel
+  (TEAL-540's flat-book cancel included) or a waiting text is the refusal's
+  advice: that is the one instruction for the order, so the decision and
+  message omit the warning. An opening's warning offers cancellation only when
+  every resting entry it names to cancel is cancellable now (an amend layer goes
+  with its order); otherwise, as for an anonymous reservation, it offers only a
+  stop and sets `cancellable: false`. Market sends and cancels in flight are
+  waited on (`pending`, `cancelling`) as above, never offered for cancellation. An entry-stop add has no Infinity exception: one admitted past the
+  max loss raised the venue from 1.80 to 5.39 where the count's Infinity was an
+  over-read (review A of #4281).
 - **Opening orders: every entry point caps** (Sam, 2026-12-11, superseding
   TEAL-462/TEAL-471's "programs refuse"). A UI click, hotkey, module, custom
   or hotkey script and the Agent executor all gate in `'cap'`: an order too
