@@ -1137,8 +1137,19 @@ impl Lighter {
         self.account.suppressed.insert(id.into());
         self.account.records.remove(id);
     }
-    pub(crate) fn record_modify(&mut self, id: &str) {
-        if let Some(original) = self.protection.originals.remove(id) {
+    /// `captured` is the modify's own original: a venue state that arrived since it was
+    /// sent may have cleared the cache, and the retirement must still block its replay.
+    pub(crate) fn record_modify(
+        &mut self,
+        id: &str,
+        captured: Option<&crate::trading::protection::Original>,
+    ) {
+        if let Some(original) = self
+            .protection
+            .originals
+            .remove(id)
+            .or_else(|| captured.filter(|o| o.observed.id == id).cloned())
+        {
             self.protection
                 .retired_frame_originals
                 .insert(id.into(), original);
