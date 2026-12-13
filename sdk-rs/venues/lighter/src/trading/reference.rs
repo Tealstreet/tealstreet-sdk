@@ -55,7 +55,9 @@ impl Lighter {
                     now.is_finite()
                         && now >= *at
                         && now - at <= 5_000.0
-                        && store.ticker(&order.symbol).is_some()
+                        && store
+                            .ticker(&order.symbol)
+                            .is_some_and(|t| t.mark.is_finite() && t.mark > 0.0)
                 })
     }
 

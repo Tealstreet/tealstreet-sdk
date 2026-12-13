@@ -72,7 +72,7 @@ After an ordinary single write's permitted nonce-21104 retry, a native
 earlier nonce refusal. The journal still projects the outcome and retains the
 write evidence; presentation cannot authorize another resend or put-back.
 
-A missing or stale MARK receipt now obtains one unsigned
+A missing or stale MARK receipt, or an unknown stored mark, obtains one unsigned
 public target-market orderBookDetails read before any destructive admission. It
 retains the original preflight owner/generation and immutable native edit, with one attempt,
 a 20-second bound and no retry or source fallback. The strict target-market

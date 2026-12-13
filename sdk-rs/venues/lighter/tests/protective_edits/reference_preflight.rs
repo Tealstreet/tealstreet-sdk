@@ -935,3 +935,22 @@ fn an_unknown_stored_mark_refuses_even_with_a_fresh_receipt() {
         );
     }
 }
+
+#[test]
+fn an_unknown_stored_mark_with_a_fresh_receipt_reads_the_reference_first() {
+    let (mut e, feeds, _) = boot();
+    message(
+        &mut e,
+        feeds.public,
+        NOW + 1.,
+        &json!({"channel":"ticker/1","ticker":{"index_price":"0"}}).to_string(),
+    );
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 0.);
+    amend(&mut e, NOW + 2.);
+    let r = read(&mut e, NOW + 2.);
+    reply_at(&mut e, NOW + 2., &r, 200, MARK);
+    let nonce = request(&mut e, NOW + 2., "nextNonce");
+    reply_at(&mut e, NOW + 2., &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    request(&mut e, NOW + 2., "sendTx");
+    assert_eq!(e.store().ticker("ETH").unwrap().mark, 100.);
+}
