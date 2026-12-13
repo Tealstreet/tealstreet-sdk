@@ -51,11 +51,7 @@ jobs:
       - name: Rust 1.99.0
         run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
       - name: Test native exchange server
-        env:
-          CHECK_NAME: Test native exchange server
-          CHECK_COMMANDS: cargo test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server
-        # The runner enforces the 120 s per-test cap (sdk-rs/harness/test-time-cap.mjs).
-        run: node sdk-rs/harness/run-all-checks.mjs
+        run: cargo test --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server
 
   image:
     needs: test

@@ -72,7 +72,7 @@ tests, like the Vitest reporter. `.github/tests/test-duration.test.cjs` rejects 
 bare `node --test` in the mirror's workflows and package scripts; NX's own tests,
 run from `nx-integration.yml` inside the NX checkout, keep NX's budget.
 
-Every CI `cargo test` runs through `sdk-rs/harness/run-all-checks.mjs`, which
+Every pre-merge CI `cargo test` runs through `sdk-rs/harness/run-all-checks.mjs`, which
 caps each Rust test at the same **120 s** (`sdk-rs/harness/test-time-cap.mjs`).
 Stable libtest reports no per-test durations, so the cap reads libtest's own
 progress lines: its 60 s "has been running" warning on threaded runs and the

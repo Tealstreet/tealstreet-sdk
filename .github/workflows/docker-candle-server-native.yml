@@ -48,13 +48,9 @@ jobs:
       - name: Rust 1.99.0
         run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
       - name: Test native candle server
-        env:
-          CHECK_NAME: Test native candle server
-          CHECK_COMMANDS: |
-            cargo test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-candle-server
-            cargo test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-candle-cache --bin candle-cache-owner
-        # The runner enforces the 120 s per-test cap (sdk-rs/harness/test-time-cap.mjs).
-        run: node sdk-rs/harness/run-all-checks.mjs
+        run: |
+          cargo test --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-candle-server
+          cargo test --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-candle-cache --bin candle-cache-owner
 
   image:
     needs: test

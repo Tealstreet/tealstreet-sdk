@@ -103,14 +103,20 @@ function uncappedCargoTests(workflow) {
 
 test('every CI cargo test runs through the capped runner', () => {
   const directory = new URL('../../.github/workflows/', import.meta.url);
-  const files = readdirSync(directory).filter((name) => name.endsWith('.yml'));
+  // The master-only image workflows run after merge and repeat tests the native test row
+  // already capped; NX's unrolled-server-changes reader pins the exchange workflow's bytes.
+  const postMerge = ['docker-candle-server-native.yml', 'docker-exchange-server-native.yml'];
+  for (const name of postMerge) {
+    assert.match(readFileSync(new URL(name, directory), 'utf8'), /^  test:\n    if: github\.ref == 'refs\/heads\/master'\n/m, name);
+  }
+  const files = readdirSync(directory).filter((name) => name.endsWith('.yml') && !postMerge.includes(name));
   let count = 0;
   for (const name of files) {
     const workflow = readFileSync(new URL(name, directory), 'utf8');
     count += workflow.split('\n').filter((line) => /\bcargo test\b/.test(line) && !/^\s*#/.test(line)).length;
     assert.deepEqual(uncappedCargoTests(workflow), [], name);
   }
-  assert.ok(count >= 18, `found ${count} cargo test commands`);
+  assert.ok(count >= 16, `found ${count} cargo test commands`);
   const modes = readFileSync(new URL('../scripts/test-http-plan-feature-modes.py', import.meta.url), 'utf8');
   assert.match(modes, /command = \['cargo', check, '--locked', '-p', ENGINE, '--all-targets',\n\s+'--no-default-features', \*flags\]\n/);
 });
