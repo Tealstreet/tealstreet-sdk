@@ -630,7 +630,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * standalone stops and per-order brackets survive, and unknown scope never invents a cancellation.
  * With `partial` (a lot), an entry may also fill only one lot or half of it, the rest never filling, or filling later
  * at its price, after anything else there (TEAL-491 review: a part can leave a sized stop flattening the trade).
- * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops.
+ * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops, and a Full
+ * bracket may leave earlier Partial brackets working beside it (TEAL-559).
  * Returns the worst loss (Infinity where size is left open), the most any order closes, and every lot any order leaves
  * open, by id.
  */
@@ -706,13 +707,34 @@ const walkVenueCore = (
           ? modes.filter((own) => own !== 'perOrder')
           : ['wholeStops']
         : modes;
-  const bracketOn = (live: VenueStop[], price: number, size: number, own: Scope = mode): VenueStop[] => {
+  /**
+   * With `mixed`, a Full bracket either replaces earlier Partial (per-order) brackets or leaves them working beside it,
+   * as Bybit does (TEAL-559); only worlds with such a bracket live differ.
+   */
+  const placements = (live: readonly VenueStop[], own: Scope): (readonly [Scope, boolean])[] =>
+    mixed && own !== 'perOrder' && live.some((stop) => stop.bracket && !stop.position)
+      ? [
+          [own, false],
+          [own, true],
+        ]
+      : [[own, false]];
+  const bracketOn = (
+    live: VenueStop[],
+    price: number,
+    size: number,
+    own: Scope = mode,
+    keepsPartials = false,
+  ): VenueStop[] => {
     const bracket = { price, exit: price * (isLong ? 1 - buffer : 1 + buffer), bracket: true as const };
     if (own === 'perOrder') return [...live, { ...bracket, size }];
     const kept =
       own === 'everyStop'
         ? []
-        : live.filter((stop) => !stop.bracket && stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)));
+        : live.filter((stop) =>
+            stop.bracket
+              ? keepsPartials && !stop.position
+              : stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)),
+          );
     return [...kept, { ...bracket, size: 'whole', position: true }];
   };
   let loss = 0;
@@ -826,11 +848,13 @@ const walkVenueCore = (
       for (const size of sizes) {
         const left = entry.size - size;
         for (const rest of left > 1e-12 ? [[], [{ ...entry, size: left, rest: true as const }]] : [[]]) {
-          for (const own of entry.bracket === undefined ? [mode] : modesFor(entry.scope)) {
+          for (const [own, keepsPartials] of entry.bracket === undefined
+            ? [[mode, false] as const]
+            : modesFor(entry.scope).flatMap((own) => placements(live, own))) {
             walk({
               lots: [...lots.map((lot) => ({ ...lot })), { size, price: entry.price, id: entry.id }],
               closed: sum + fee * size * entry.price,
-              live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own),
+              live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own, keepsPartials),
               queue: [...queue.filter((other) => other !== entry), ...rest],
               events: events + 1,
               market: price,
@@ -887,9 +911,9 @@ const walkVenueCore = (
     }
     for (const i of allBracketOrders ? remaining.map((_, i) => i) : [0]) {
       const { price, size, scope } = remaining[i];
-      for (const own of modesFor(scope))
+      for (const [own, keepsPartials] of modesFor(scope).flatMap((own) => placements(live, own)))
         start(
-          bracketOn(live, price, size, own),
+          bracketOn(live, price, size, own, keepsPartials),
           remaining.filter((_, index) => index !== i),
         );
     }

@@ -4326,8 +4326,12 @@ type ExactEntry = {
   readonly partial: boolean;
   readonly bracket?: number;
 };
-/** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
-type ExactScope = 'perOrder' | ReadonlySet<string>;
+/**
+ * How a filled entry's bracket applies: closing its own size (Partial), or as a Full bracket replacing the whole stops,
+ * earlier Full brackets and the sized stops in `replaces`. `keepsPartials`: earlier Partial brackets keep working beside
+ * it, as on Bybit; otherwise it replaces them too (TEAL-559).
+ */
+type ExactScope = 'perOrder' | { readonly replaces: ReadonlySet<string>; readonly keepsPartials: boolean };
 type ExactDrop = 'none' | 'all';
 /**
  * A quantity in each of a world's fill configurations: first every entry that may fill in part filled wholly, then each
@@ -4541,21 +4545,34 @@ const exactVenueWorlds = (
   const sizedIds = stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.id]));
   if (sizedIds.length > MAX_EXACT_SIZED_STOPS) return undefined;
   const bracketed = entries.some((entry) => entry.bracket !== undefined);
-  const scopeChoices: ExactScope[] = ['perOrder'];
-  if (bracketed) {
-    for (let set = 0; set < 1 << sizedIds.length; set++) {
-      scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
-    }
-  }
+  const replacements = bracketed
+    ? Array.from({ length: 1 << sizedIds.length }, (_, set) => new Set(sizedIds.filter((_, i) => set & (1 << i))))
+    : [];
+  /** A Partial bracket placed before this one may survive it only where its entry can fill first. */
+  const followsBracket = (entry: ExactEntry, filled: readonly ExactEntry[]) =>
+    filled.some(
+      (other) =>
+        other !== entry &&
+        other.bracket !== undefined &&
+        (other.price === undefined || (entry.price !== undefined && !after(entry.price, other.price))),
+    );
   const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
-  function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
-    const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
+  function* bracketScopes(
+    bracketed: readonly ExactEntry[],
+    filled: readonly ExactEntry[],
+  ): Generator<ReadonlyMap<string, ExactScope>> {
+    const [entry, ...rest] = bracketed;
     if (entry === undefined) {
       yield new Map();
       return;
     }
-    for (const remaining of bracketScopes(rest)) {
-      for (const scope of scopeChoices) yield new Map([...remaining, [entry.id, scope]]);
+    const keeps = followsBracket(entry, filled) ? [false, true] : [false];
+    const choices: ExactScope[] = [
+      'perOrder',
+      ...replacements.flatMap((replaces) => keeps.map((keepsPartials) => ({ replaces, keepsPartials }))),
+    ];
+    for (const remaining of bracketScopes(rest, filled)) {
+      for (const scope of choices) yield new Map([...remaining, [entry.id, scope]]);
     }
   }
   const maxLoss = [
@@ -4595,7 +4612,11 @@ const exactVenueWorlds = (
       return scope === 'perOrder'
         ? [...live, { ...own, size: sizesOf(entry) }]
         : [
-            ...live.filter((stop) => !stop.bracket && stop.size !== 'whole' && !scope.has(stop.id)),
+            ...live.filter((stop) =>
+              stop.bracket
+                ? scope.keepsPartials && !stop.position
+                : stop.size !== 'whole' && !scope.replaces.has(stop.id),
+            ),
             { ...own, size: 'whole' as const, position: true },
           ];
     };
@@ -4710,7 +4731,10 @@ const exactVenueWorlds = (
     for (let kept = 0; kept < 1 << optional; kept++) {
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
-        for (const scopes of bracketScopes(filled)) {
+        for (const scopes of bracketScopes(
+          filled.filter((entry) => entry.bracket !== undefined),
+          filled,
+        )) {
           for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
@@ -4787,7 +4811,9 @@ const exactlyAdmits = (
       order,
       [...scopes].map(([entry, scope]) => [
         entry,
-        scope === 'perOrder' ? scope : [...scope].filter((id) => was.sized.has(id) && now.sized.has(id)).sort(),
+        scope === 'perOrder'
+          ? scope
+          : [scope.keepsPartials, [...scope.replaces].filter((id) => was.sized.has(id) && now.sized.has(id)).sort()],
       ]),
       drop,
     ]);
