@@ -27,7 +27,7 @@ describe('actionable risk advice', () => {
     );
     expect(outcome).toMatchObject({
       send: false,
-      message: expect.stringContaining('Not sent: a fill is waiting for the position to update; retry once it does.'),
+      message: 'Not sent: a fill is waiting for the position to update; retry once it does.',
     });
   });
 
@@ -38,7 +38,7 @@ describe('actionable risk advice', () => {
     });
     expect(enforceOpeningRisk(book, marketBuy(60000, 0.001), 'refuse')).toMatchObject({
       send: false,
-      message: expect.stringContaining('Not sent: an order is still pending; retry once its outcome arrives.'),
+      message: 'Not sent: an order is still pending; retry once its outcome arrives.',
     });
     expect(enforceOpeningRisk({ ...book, extraEntries: [] }, marketBuy(60000, 0.001), 'refuse').send).toBe(true);
   });
@@ -293,7 +293,7 @@ describe('actionable risk advice', () => {
       const outcome = enforceOpeningRisk(book(50), candidate, 'refuse');
       expect(outcome).toMatchObject({
         send: false,
-        message: expect.stringContaining(`Not sent. Cancel the resting entries ${buy} 1 at ${price(98)} and ${buy} 1 at ${price(95)}, then retry this order.`),
+        message: `Not sent. Cancel the resting entries ${buy} 1 at ${price(98)} and ${buy} 1 at ${price(95)}, then retry this order.`,
       });
       if (outcome.send || outcome.decision.kind !== 'refuse') throw new Error('expected refusal');
       const ids = new Set(outcome.decision.unknownBracketEntries?.map((entry) => entry.orderId));
@@ -380,18 +380,42 @@ describe('actionable risk advice', () => {
         legs: [{ price: price(75), nativeSize: 1, marketFilled: false }],
       };
       const at = { ...book(10), positions: [] };
-      const outcome = enforceOpeningRisk(at, candidate, 'refuse');
-      expect(outcome).toMatchObject({
+      // the uncheckable cause names no cancel of its own, so the trade's warning gives the one instruction
+      const entries = [
+        { orderId: 'b', side: buy, price: price(95), nativeSize: 1 },
+        { orderId: 'c', side: buy, price: price(95), nativeSize: 1 },
+      ];
+      const cause = `This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`;
+      const warning = {
+        message: `The trade is still unbounded. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} may fill without a stop loss. To protect the trade, cancel them.`,
+        messageInfo: { kind: 'unboundedTrade', params: { entries } },
+        entries,
+      };
+      expect(enforceOpeningRisk(at, candidate, 'refuse')).toEqual({
         send: false,
-        message: expect.stringContaining(`Not sent. This order or a resting entry would fill past the last stop loss, with no stop to close it. The resting entries ${buy} 1 at ${price(95)} and ${buy} 1 at ${price(95)} have no stop loss this app can read, so an entry may fill after the trade has closed, with no stop to close it.`),
+        decision: {
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          reducingSize: 0,
+          openingSize: 1,
+          unknownBracketEntries: entries,
+          warning,
+        },
+        message: `Not sent. ${cause} ${warning.message}`,
         messageInfo: {
           kind: 'openingRefused',
-          params: { why: { kind: 'unboundedTrade', params: { preceding: { kind: 'checkedAdvice' } } } },
+          params: {
+            closing: 'none',
+            why: {
+              kind: 'unboundedTrade',
+              params: {
+                entries,
+                preceding: { kind: 'checkedAdvice', params: { reason: 'beyondLastStop', entries } },
+              },
+            },
+          },
         },
       });
-      if (outcome.send) throw new Error('expected refusal');
-      expect(outcome.message).toContain('The trade is still unbounded.');
-      expect(outcome.message).toContain('To protect the trade, cancel');
       expect(enforceOpeningRisk({ ...at, orders: [] }, candidate, 'refuse').send).toBe(false);
     });
   }

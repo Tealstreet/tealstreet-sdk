@@ -83,6 +83,9 @@ callers' existing Market literals stay valid; absent reads false. Read it per ma
 `reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and
 conservative defaults are documented in `docs/reduce-only-market.md`.
 
+`builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
+and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
+
 ## Shared artifact census
 
 Shared WASM budget and construction-policy memberships are checked against

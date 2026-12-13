@@ -48,7 +48,7 @@ fn boot_capturing_public_mode(
     open_orders: &str,
     hosted: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
-    boot_capturing_public_route(catalog, builders, open_orders, hosted, true)
+    boot_capturing_public_route(catalog, builders, open_orders, hosted, true, false)
 }
 fn boot_capturing_public_session(
     catalog: &str,
@@ -56,7 +56,7 @@ fn boot_capturing_public_session(
     open_orders: &str,
     session_proxy: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
-    boot_capturing_public_route(catalog, builders, open_orders, false, session_proxy)
+    boot_capturing_public_route(catalog, builders, open_orders, false, session_proxy, false)
 }
 fn boot_capturing_public_route(
     catalog: &str,
@@ -64,6 +64,7 @@ fn boot_capturing_public_route(
     open_orders: &str,
     hosted: bool,
     session_proxy: bool,
+    builder_fee_exempt: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
     let mut private_socket = None;
     let mut public_socket = None;
@@ -73,6 +74,7 @@ fn boot_capturing_public_route(
         secret: Some(format!("0x{}", "01".repeat(32))),
         trading_account_id: Some("9007199254740993".into()),
         session_proxy,
+        builder_fee_exempt,
         ..Options::default()
     };
     let mut e = if hosted {
@@ -784,6 +786,88 @@ fn signed_lite_order_preserves_large_native_account_and_caller_identity() {
         done(&actions, 1).unwrap().as_ref().unwrap(),
         "[\"9223372036854775807\"]"
     );
+}
+
+/// Off case: `signed_lite_order_preserves_large_native_account_and_caller_identity`
+/// (`b`/`bf` present, startup authorization read answered).
+#[test]
+fn a_builder_fee_exempt_account_signs_a_plain_order_without_the_authorization_gate() {
+    for hosted in [false, true] {
+        // An unanswered authorization read would be held; an exempt account sends none.
+        let (mut e, _, held, _) =
+            boot_capturing_public_route(CATALOG, None, OPEN_ORDERS, hosted, true, true);
+        assert!(held.is_none(), "hosted={hosted}: no authorization read");
+        let actions = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts()],
+            },
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a,
+                Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                    if r.url.ends_with("get_authorized_builders"))),
+            "hosted={hosted}"
+        );
+        let r = http(actions, "create_order");
+        let wire: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        let o = &wire["o"];
+        assert!(
+            o.get("b").is_none() && o.get("bf").is_none(),
+            "hosted={hosted}: {o}"
+        );
+        // The signature is over the plain `Order` type, the one a device derives
+        // from an exempt statement; the builder variant's digest does not verify.
+        let statement = |exempt: bool| {
+            let mut text = serde_json::json!({
+                "subaccount": "9007199254740993", "testnet": false,
+                "assetId": format!("{:0>64}", "030501"),
+                "amount": "1000000000", "price": "100000000000", "buying": true,
+                "market": false, "tif": 1, "postOnly": false, "reduceOnly": false,
+                "nonce": o["s"]["n"], "expiration": o["s"]["e"],
+            });
+            if exempt {
+                text["builderFeeExempt"] = true.into();
+            }
+            text.to_string()
+        };
+        let digest = |exempt: bool| {
+            safe_cex_venue_grvt::provider::hosted_digest(
+                &statement(exempt),
+                "9007199254740993",
+                false,
+                NOW + 2.,
+            )
+            .unwrap()
+        };
+        let hex = |field: &str| {
+            o["s"][field]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+                .to_owned()
+        };
+        let mut signature: Vec<u8> = (hex("r") + &hex("s1"))
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        signature.push(o["s"]["v"].as_u64().unwrap() as u8);
+        let signer = o["s"]["s"].as_str().unwrap();
+        assert!(safe_cex_crypto::ethereum::signed_by(
+            &digest(true),
+            &signature,
+            signer
+        ));
+        assert!(!safe_cex_crypto::ethereum::signed_by(
+            &digest(false),
+            &signature,
+            signer
+        ));
+    }
 }
 
 #[test]
@@ -3632,6 +3716,7 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 OPEN_ORDERS,
                 hosted,
                 session_proxy,
+                false,
             );
             let create = http(
                 command(
@@ -3718,6 +3803,7 @@ fn assert_ambiguous_write_native_errors(hosted: bool) {
                 OPEN_ORDERS,
                 hosted,
                 session_proxy,
+                false,
             );
             let create = http(
                 command(
@@ -3826,6 +3912,7 @@ fn assert_ambiguous_cancel_and_setting_errors(hosted: bool) {
                         OPEN_ORDERS,
                         hosted,
                         session_proxy,
+                        false,
                     );
                     let request = if path == "cancel_order" {
                         Command::CancelOrders {

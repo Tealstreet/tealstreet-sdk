@@ -596,6 +596,44 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
     }
 }
 
+/// Off case: `bracket_honors_caller_id_and_mints_unique_leg_ids` (default builder, `f` 10).
+#[test]
+fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(2000.0,Event::Command(Command::PlaceOrders{command:1,orders:vec![opts(r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":2,"stopLoss":80,"takeProfit":120}"#)]}));
+    // `write` advances only 334 ms: a placement parked on the 8 s approval wait never arrives.
+    let r = write(&mut e);
+    let b = body(&r);
+    assert_eq!(b["action"]["grouping"], "normalTpsl");
+    assert!(b["action"].get("builder").is_none(), "{b}");
+}
+
+#[test]
+fn a_builder_fee_exempt_placement_past_the_recheck_interval_reads_no_approval() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(
+        70_000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    assert!(
+        !actions.iter().any(
+            |a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == "maxBuilderFee")
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        body(action_write(&actions))["action"]
+            .get("builder")
+            .is_none()
+    );
+}
+
 #[test]
 fn uncertain_margin_write_blocks_dependent_settings_until_fresh_account_state() {
     for failure in [0, 1, 2] {
