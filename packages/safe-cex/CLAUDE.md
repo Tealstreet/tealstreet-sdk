@@ -1109,6 +1109,11 @@ capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
 
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
+
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
 must not coerce resource IDs to 32 bits. WASM rejects malformed numeric IDs before
@@ -2486,10 +2491,12 @@ Is requiresCors true?
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
-  A custom callback's non-empty result is authoritative even when locally expired
-  (device clock skew); empty/throwing callbacks still cannot reuse a cache in the
-  refresh window. A caller pacing its route must explicitly return any token it
-  intends to keep handing on during backoff.
+  A custom callback's result that reads expired locally triggers one shared,
+  rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
+  true })`, never the local clock) and is handed on only if the measured offset
+  makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
+  a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
+  cache in the refresh window.
   Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap

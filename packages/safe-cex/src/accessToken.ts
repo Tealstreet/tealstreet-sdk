@@ -19,6 +19,7 @@ import {
 } from './proxyTokenClient';
 import { isTokenExpired, PROXY_TOKEN_REFRESH_BUFFER_MS } from './proxyTokenExpiry';
 import { diagnosticConsole } from './utils/diagnosticRedaction';
+import { virtualClock } from './utils/virtualClock';
 
 export { isTokenExpired } from './proxyTokenExpiry';
 export { lastProxyKeyFailure } from './proxyTokenClient';
@@ -105,16 +106,13 @@ export async function refreshProxyToken(): Promise<string> {
   return refreshModuleProxyToken();
 }
 
-async function refreshModuleProxyToken(rejectExpiredFallback = false): Promise<string> {
+async function refreshModuleProxyToken(): Promise<string> {
   const generation = tokenGeneration;
   let token = currentProxyToken;
   const refresh = customRefreshFn;
-  let receivedCustomToken = false;
   try {
-    if (refresh) {
-      token = await refresh();
-      receivedCustomToken = Boolean(token);
-    } else if (isBrowserContext) token = await refreshProxyTokenFromClient();
+    if (refresh) token = await refresh();
+    else if (isBrowserContext) token = await refreshProxyTokenFromClient();
   } catch {
     // Check the generation even on failure; returning the new user's global
     // token to a request started by the old user would also cross sessions.
@@ -124,16 +122,33 @@ async function refreshModuleProxyToken(rejectExpiredFallback = false): Promise<s
     currentProxyToken = token;
     setToken(token);
   }
-  // Custom callbacks own freshly returned tokens, including device clock skew.
-  // A failed refresh must still not hand an expired cache to a waking socket.
-  if (
-    rejectExpiredFallback &&
-    !receivedCustomToken &&
-    isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)
-  ) {
-    return '';
-  }
   return currentProxyToken;
+}
+
+/**
+ * Renews the custom-callback cache. Only a token the callback just returned is
+ * judged; a failed refresh never reuses a cache inside the refresh window.
+ */
+async function refreshCustomProxyToken(refresh: () => Promise<string>): Promise<string> {
+  const generation = tokenGeneration;
+  let token = '';
+  try {
+    token = await refresh();
+  } catch {
+    // Same generation rule as a success: see refreshModuleProxyToken.
+  }
+  if (generation !== tokenGeneration) throw new ProxyTokenUnavailableError('proxy token session changed');
+  if (!token) return '';
+  currentProxyToken = token;
+  setToken(token);
+  if (!isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS)) return token;
+
+  // A just-issued token that reads expired may mean this device's clock is wrong.
+  // Measure the server offset (shared, rate-limited, never the local clock) and
+  // judge it by that, so skew is tolerated exactly as far as it was measured.
+  await virtualClock.syncClientServerTime({ afterClockStep: true }).catch(() => {});
+  if (generation !== tokenGeneration) throw new ProxyTokenUnavailableError('proxy token session changed');
+  return isTokenExpired(token, PROXY_TOKEN_REFRESH_BUFFER_MS) ? '' : token;
 }
 
 /**
@@ -151,7 +166,7 @@ export async function getProxyToken(): Promise<string> {
   // If a custom refresh function is set (CLI), use it when needed
   if (customRefreshFn) {
     if (isTokenExpired(currentProxyToken, PROXY_TOKEN_REFRESH_BUFFER_MS)) {
-      return refreshModuleProxyToken(true);
+      return refreshCustomProxyToken(customRefreshFn);
     }
     return currentProxyToken;
   }
@@ -185,9 +200,10 @@ export function setProxyToken(token: string) {
 
 /**
  * Set a custom token refresh function.
- * Used by CLI and mobile to provide their own refresh mechanism. Non-empty
- * results are authoritative even with local clock skew; empty or throwing
- * callbacks cannot make getProxyToken reuse a cache within the refresh window.
+ * Used by CLI and mobile to provide their own refresh mechanism. A result that
+ * reads expired locally is accepted only if the measured server offset says it is
+ * fresh; empty or throwing callbacks cannot make getProxyToken reuse a cache
+ * within the refresh window.
  */
 export function setTokenRefreshFunction(fn: (() => Promise<string>) | null) {
   customRefreshFn = fn;

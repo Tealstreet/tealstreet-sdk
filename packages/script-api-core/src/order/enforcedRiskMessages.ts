@@ -43,6 +43,14 @@ export type EnforcedRiskMessageInfo =
     }
   | { readonly kind: 'stopCloseWarning'; readonly params: { readonly entries: Entries } }
   | {
+      readonly kind: 'unboundedTrade';
+      readonly params: { readonly entries: Entries; readonly preceding?: EnforcedRiskMessageInfo };
+    }
+  | {
+      readonly kind: 'stopEditUnbounded';
+      readonly params: { readonly refusal?: EnforcedRiskMessageInfo; readonly entries: Entries };
+    }
+  | {
       readonly kind: 'stopEntriesStranded';
       readonly params: {
         readonly action: StopAction;

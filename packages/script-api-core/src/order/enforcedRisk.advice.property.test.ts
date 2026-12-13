@@ -174,7 +174,11 @@ describe('opening advice and stop searches against venue outcomes', () => {
             );
             if (next <= limit) throw new Error(`seed ${seed}, run ${run}: rider cap is below the maximum size`);
           }
-        } else if (/Cancel|cancel the resting/.test(outcome.message)) {
+        } else if (
+          /Cancel|cancel the resting/.test(
+            outcome.message.replace(outcome.decision.kind === 'refuse' ? (outcome.decision.warning?.message ?? '') : '', ''),
+          )
+        ) {
           cancels++;
           const ids = new Set(
             outcome.decision.kind === 'refuse'
