@@ -2481,6 +2481,10 @@ Is requiresCors true?
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  A custom callback's non-empty result is authoritative even when locally expired
+  (device clock skew); empty/throwing callbacks still cannot reuse a cache in the
+  refresh window. A caller pacing its route must explicitly return any token it
+  intends to keep handing on during backoff.
   Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
