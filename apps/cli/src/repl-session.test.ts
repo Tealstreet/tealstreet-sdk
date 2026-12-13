@@ -113,7 +113,6 @@ describe('actual readline callbacks', () => {
         connectionMonitor: null,
         networkMonitor: null,
         stopListener: teardown,
-        stopWebhookRelay: teardown,
         stopAliasSync: teardown,
         exchangeManager: { stopAll: teardown },
         process: { exit: teardown },

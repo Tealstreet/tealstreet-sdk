@@ -1,6 +1,6 @@
 ---
 title: Webhooks
-description: Webhooks let TradingView alerts run CLI commands on a listener you choose, and let Arkham Intelligence send alerts to Tealstreet.
+description: Webhooks let Arkham Intelligence send alerts to Tealstreet; TradingView alerts run on your DELEGATED session.
 sidebar_position: 6
 hide_title: false
 draft: true
@@ -13,11 +13,10 @@ import useBaseUrl from '@docusaurus/useBaseUrl';
 import ThemedImage from '@theme/ThemedImage';
 import WebHooks1 from '/img/trading/webhooks/v3/webhooks1.png';
 import WebHooks2 from '/img/trading/webhooks/v3/webhooks2.png';
-import WebHooks3 from '/img/trading/webhooks/v3/tradingview-webhook.png';
 import WebHooks4 from '/img/trading/webhooks/v3/arkham-webhook.png';
 import WebHooks5 from '/img/trading/webhooks/v3/arkham-webhook2.png';
 
-Webhooks let external services reach Tealstreet. A **TradingView** alert runs CLI commands — on the Tealstreet CLI or in a browser tab, whichever listener you choose. **Arkham Intelligence** alerts are received into Tealstreet.
+Webhooks let external services reach Tealstreet. **Arkham Intelligence** alerts are received into Tealstreet. **TradingView** alerts are covered below.
 
 ## Creating a webhook
 
@@ -33,63 +32,13 @@ Webhooks let external services reach Tealstreet. A **TradingView** alert runs CL
     <img src={WebHooks2} alt="Web Hooks 2" style={{ width: 750 }} />
 </div>
 
-In here you will be able to get the information necessary to link Tealstreet to other services. Such as TradingView or Arkham Intelligence.
+In here you will be able to get the information necessary to link Tealstreet to other services, such as Arkham Intelligence.
 
 ---
 
 ### TradingView Webhooks
 
-Tealstreet automatically generates a unique webhook URL for each user to receive TradingView alerts.
-
-#### Setup Process
-
-- **Get Your Webhook URL**: In the webhook settings, Tealstreet displays your unique webhook URL in the format:
-
-    ```
-    https://preview.tealstreet.io/api/webhooks/tv/{your-unique-hash}
-    ```
-
-- **Regenerate if Needed**: You can click the "Regenerate" button to create a new unique hash if needed for security purposes.
-
-- **Configure TradingView Alert**: - Select and copy the entire webhook URL from Tealstreet - Switch to TradingView and place an alert on your chart - Go to the alert notification settings - Tick the "Webhook URL" box and paste the copied URL into the webhook field
-
-:::note
-TradingView requires you to enable 2FA authentication to use webhooks. You may get a popup asking you to enable 2FA when you try to save the webhook if you haven't enabled it yet.
-:::
-
-<div class="text--center">
-    <img src={WebHooks3} alt="TradingView Webhook" style={{ width: 500 }} />
-</div>
-
-- **Save the Alert**: Click Save when done.
-
-#### The alert message is CLI commands
-
-Write the commands to run in the TradingView alert's **Message** box, exactly as you would type them in the CLI:
-
-```
-buy $250 SOLUSDT at -0.5%
-close longs; buy $500 BTCUSDT
-```
-
-Chaining (`;` waits for the previous step, `&` runs alongside it), aliases and vars all work. The listener runs each alert on its **current account**; name the symbol in each order. Commands that change saved state or settings (`account`, `set`, `alias`, `simulation`, `fatfinger`, …) are refused — see the [CLI docs](/cli/operations/hooks-and-webhooks#what-a-webhook-may-not-run) for the full list.
-
-#### Choose which listener runs your alerts
-
-Exactly one listener runs your TradingView alerts — the Tealstreet CLI or a browser tab. You can run both, possibly on different accounts, so Tealstreet never switches between them for you. In **Settings → Webhooks**:
-
-- **Receive webhooks in this browser** makes this browser a listener you can choose. It is off by default, and only one tab of the browser listens.
-- **Listeners** shows each CLI and browser that has connected, whether it is online, and its accounts. **Make this the listener** moves your alerts to it.
-- **Wait for an offline listener** sets how long an alert waits for the chosen listener to come back. After that it **expires without running** — it is never sent to a different listener.
-- **Recent alerts** shows each alert, its status (done, failed, expired) and its output.
-
-No listener runs your alerts until you choose one — not even the first that connects — because a TradingView URL set up before this feature may still be posting.
-
-#### Security
-
-- **The webhook URL is a password.** Anyone who has it can trade on the chosen listener's accounts. Regenerate it if it leaks; the old URL stops working.
-- **Each alert runs at most once**, even across reconnects.
-- At most 60 alerts per minute are accepted.
+TradingView alerts are no longer relayed to the Tealstreet CLI or to a browser tab, and there is no longer a listener to choose. Hosted TradingView webhooks run on your DELEGATED session instead. See [TradingView Webhooks](/docs/webhooks/tradingview).
 
 ---
 
@@ -140,5 +89,4 @@ https://preview.tealstreet.io/api/webhooks/arkham
 
 - **TradingView 2FA**: Ensure 2FA is enabled on your TradingView account
 - **Invalid Requests**: Check that you're using the correct webhook URL and authentication tokens
-- **An alert did not run**: open Settings → Webhooks → Recent alerts. *Expired* means it did not run: no listener was chosen, the chosen listener was offline past the wait time, or you moved the listener before it ran; *failed* shows the error.
 - **Multiple Alerts**: For Arkham, ensure multiple keys are separated by commas without spaces

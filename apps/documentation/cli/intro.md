@@ -27,14 +27,6 @@ subset — every standalone command except watch modes, hooks, recording,
 and a few host-process commands also works in the web CLI. See
 [Web CLI vs standalone](./reference/web-cli.md).
 
-:::tip TradingView webhooks
-
-A TradingView alert can run CLI commands in this REPL: paste your webhook
-URL from Settings → Webhooks into the alert and write the commands in its
-message. See [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
-
-:::
-
 ---
 
 ## 30-second tour
@@ -53,8 +45,8 @@ message. See [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
 4. **Aliases for whole chains**. `alias z "cancel; close"` lets you bind a
    common cleanup to one keystroke.
 5. **Listener mode** lets the web terminal drive a trusted standalone CLI
-   running on the same machine. Hosted TradingView webhook routing is not
-   live yet.
+   running on the same machine. TradingView alerts do not run on the CLI;
+   see [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
 
 ---
 
@@ -69,7 +61,7 @@ message. See [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
 | Understand `$entry`, `$bid`, math, offsets      | [Variables & constants](./reference/variables.md)      |
 | Master `;`, `&`, loops, `wait`, `if`, retry     | [Workflow](./reference/workflow.md)                    |
 | Customize the status footer / where output goes | [Output](./reference/output.md)                        |
-| Check current webhook support                   | [Hooks & webhooks](./operations/hooks-and-webhooks.md) |
+| Fire a saved command from a local hook          | [Hooks & webhooks](./operations/hooks-and-webhooks.md) |
 | Pair the web terminal to a standalone listener  | [Pairing](./operations/pairing.md)                     |
 
 ---

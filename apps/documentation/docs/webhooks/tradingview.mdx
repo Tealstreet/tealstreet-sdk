@@ -1,26 +1,18 @@
 ---
 title: TradingView Webhooks
-description: Run CLI commands from a TradingView alert.
+description: TradingView alerts and where they run.
 sidebar_position: 4
 hide_title: false
 draft: true
 hide_table_of_contents: false
 ---
 
-A TradingView alert can run Tealstreet CLI commands — on the Tealstreet CLI or in a browser tab, whichever listener you choose.
+TradingView alerts are no longer relayed to the Tealstreet CLI or to a browser tab, and there is no longer a listener to choose in **Settings → Webhooks** or with `webhook claim` in the CLI.
 
-1. Copy your webhook URL from **Settings → Webhooks**.
-2. In TradingView, create an alert, tick **Webhook URL** and paste the URL.
-3. In the alert's **Message**, write the commands to run:
-
-   ```
-   buy $250 SOLUSDT at -0.5%
-   ```
-
-4. Choose the listener that runs your alerts in **Settings → Webhooks** (or with `webhook claim` in the CLI).
+Hosted TradingView webhooks run on your DELEGATED session instead.
 
 :::note
 TradingView requires 2FA on your account to use webhooks.
 :::
 
-Full details — the listener choice, what an alert may run, and the delivery log: [Webhooks](/docs/webhooks). For the CLI side: [Webhook from TradingView](/cli/recipes/webhook-from-tradingview).
+See also: [Webhooks](/docs/webhooks) and, for the CLI side, [Webhook from TradingView](/cli/recipes/webhook-from-tradingview).
