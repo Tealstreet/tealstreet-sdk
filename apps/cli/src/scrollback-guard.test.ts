@@ -68,3 +68,104 @@ describe('non-interactive output', () => {
     expect(written).toBe('line\n'.repeat(200));
   });
 });
+
+// TEAL-53: what an interactive Linux terminal receives while the REPL prints
+// ordinary output with both pinned surfaces up. Every escape must be one that
+// leaves scrolled-off lines in the terminal's scrollback.
+describe('interactive output', () => {
+  const saved = ['isTTY', 'rows', 'columns'].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(process.stdout, key)] as const,
+  );
+  let written = '';
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    written = '';
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 12 });
+    Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 80 });
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      written += String(chunk);
+      const done = rest.find((arg) => typeof arg === 'function') as (() => void) | undefined;
+      done?.();
+      return true;
+    });
+    vi.stubEnv('TMUX', '');
+    vi.stubEnv('STY', '');
+    vi.stubEnv('TERM', 'xterm-256color');
+    vi.stubEnv('TEALSTREET_PINNED_SURFACES', '');
+    vi.doMock('fs', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('fs')>()),
+      appendFileSync: () => undefined,
+      mkdirSync: () => undefined,
+    }));
+  });
+
+  afterEach(() => {
+    vi.doUnmock('fs');
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    for (const [key, desc] of saved) {
+      if (desc) Object.defineProperty(process.stdout, key, desc);
+      else Reflect.deleteProperty(process.stdout, key);
+    }
+  });
+
+  // Colour, cursor save/restore, IND, cursor up/column/position, erase in line,
+  // erase below the cursor, and a scroll region whose top is row 1 (or a reset).
+  const ALLOWED = [
+    /^\x1b\[[0-9;]*m$/,
+    /^\x1b[78D]$/,
+    /^\x1b\[\d*[AG]$/,
+    /^\x1b\[\d+;\d+H$/,
+    /^\x1b\[[0-2]?K$/,
+    /^\x1b\[0?J$/,
+    /^\x1b\[1;\d+r$/,
+    /^\x1b\[r$/,
+  ];
+  const escapes = (s: string) => [...s.matchAll(/\x1b(?:\[[?0-9;]*[@-~]|[^[])/g)].map((m) => m[0]);
+
+  it('keeps every printed line and emits only scrollback-safe escapes', async () => {
+    const readline = await import('readline');
+    const { PassThrough } = await import('stream');
+    const logger = await import('./logger');
+    const status = await import('./status-line');
+    const footer = await import('./footer');
+
+    status.enableStatusLine();
+    footer.enableFooter();
+    const rl = readline.createInterface({
+      input: new PassThrough(),
+      output: process.stdout,
+      terminal: true,
+      prompt: '[BTCUSDT]> ',
+    });
+    logger.setPromptController({ getReadline: () => rl, isMonitorMode: () => false });
+    rl.prompt();
+    status.setStatus('venue refused the order', 'error');
+
+    const lines = Array.from({ length: 200 }, (_, i) => `output line ${i + 1}`);
+    for (const line of lines) {
+      logger.writeAbovePrompt(() => process.stdout.write(`${line}\n`));
+      footer.redrawFooter();
+      status.redrawStatusLine();
+    }
+    vi.advanceTimersByTime(5_000);
+
+    rl.close();
+    logger.setPromptController(null);
+    footer.disableFooter();
+    status.disableStatusLine();
+
+    const used = escapes(written);
+    expect(used.filter((seq) => !ALLOWED.some((re) => re.test(seq)))).toEqual([]);
+    expect(used).toContain('\x1b[1;9r');
+    expect(used).toContain('\x1b[r');
+    const plain = written.replace(/\x1b(?:\[[?0-9;]*[@-~]|[^[])/g, '');
+    const printed = lines.map((line) => plain.indexOf(`${line}\n`));
+    expect(printed.every((at) => at >= 0)).toBe(true);
+    expect(printed).toEqual([...printed].sort((a, b) => a - b));
+  });
+});

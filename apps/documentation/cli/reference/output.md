@@ -156,6 +156,12 @@ xterm, gnome-terminal and other VTE terminals, Konsole and iTerm2 need to keep
 scrolled-off lines. This holds when the CLI starts on a screen that is already
 full, too.
 
+Ordinary output never switches to the alternate screen and never clears the
+screen or the scrollback. Besides colours, the REPL only moves the cursor,
+erases within a line or below the prompt, and sets or resets a scroll region
+that starts at row 1. Only [watch views](#scrolling-a-tall-view) use the
+alternate screen, and they scroll on their own.
+
 **Inside tmux or GNU screen the alert bar and footer are hidden.** Those
 multiplexers keep history only for a full-screen region, so pinning anything
 would discard your output; alerts still print in the scrollback. Set
