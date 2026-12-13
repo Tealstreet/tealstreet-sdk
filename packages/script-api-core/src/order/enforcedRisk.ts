@@ -195,7 +195,9 @@ export interface EnforcedRiskBook {
   /**
    * Hedge mode: the leg a working row targets through the venue's position-side parameter (TEAL-487). A Binance hedge
    * closer (a sell on the long leg) is not reduce-only, so only this tells it from an entry on the other leg. Undefined
-   * means unknown, and the row is read as an entry on its side (fail closed).
+   * means unknown, and the row is read as an entry on its side (fail closed). A returned leg is trusted in any position
+   * mode: return one only from the row's own venue position-side field, never inferred, and undefined in one-way
+   * (Binance `BOTH`). The other leg for an opening row drops it from every risk read.
    */
   readonly legOf?: (order: Order) => PositionSide | undefined;
   /**

@@ -461,7 +461,10 @@ entries } }` names every entry the trader can cancel (working rows and
   `isWorkingOpeningOrder` (the walk, the exact worlds, cancels, advice,
   reservations), whatever the position rows say. Undefined or absent reads
   the row as an entry, as before. `pendingCloseSize` is one-way only and does
-  not pass it. A closer stop is still not credited as protection.
+  not pass it. A closer stop is still not credited as protection. A returned
+  leg is trusted in any position mode, so a host returns one only from the
+  row's own venue position-side field and undefined in one-way (Binance
+  `BOTH`): the other leg for an opening row would drop a real entry.
 - **Flat, every entry prices at the side's farthest bracket** (round 10 F2,
   round 11; round 13, review A B1, lead option 2). While flat an opening order
   is sent with its own attached stop (`attachedStop`, a script's
