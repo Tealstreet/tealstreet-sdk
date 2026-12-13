@@ -623,6 +623,29 @@ fn builder_zero_rate_omits_attribution_and_testnet_placeholder_disables_it() {
     assert!(!h.take(Method::Post).url.contains("builder="));
 }
 
+/// Off case: `v3_builder_maker_taker_brackets_and_per_order_stp_are_exact_decimals`.
+#[test]
+fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
+    let mut options = v3_options();
+    options.builder_fee_exempt = true;
+    // An exempt account never validates the fee config it does not send.
+    options.builder_fee_rate_taker = Some("1e-4".into());
+    let mut h = Harness::options(options);
+    let mut opts = limit();
+    opts["timeInForce"] = json!("PostOnly");
+    opts["stopLoss"] = json!(9000);
+    h.place(opts);
+    let entry = h.take(Method::Post);
+    assert!(entry.url.contains("/fapi/v3/order?"), "{}", entry.url);
+    assert!(!entry.url.contains("builder="), "{}", entry.url);
+    assert!(!entry.url.contains("feeRate="), "{}", entry.url);
+    h.reply(entry, r#"{"orderId":1}"#);
+    let bracket = h.take(Method::Post);
+    assert!(bracket.url.contains("type=STOP_MARKET"), "{}", bracket.url);
+    assert!(!bracket.url.contains("builder="), "{}", bracket.url);
+    assert!(!bracket.url.contains("feeRate="), "{}", bracket.url);
+}
+
 #[test]
 fn invalid_v3_builder_config_fails_before_any_order() {
     for rate in [

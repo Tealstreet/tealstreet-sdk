@@ -35,6 +35,10 @@ pub struct Options {
     pub trading_account_id: Option<String>,
     pub signer_address: Option<String>,
     pub session_proxy: bool,
+    /// Builder-fee exempt: plain `Order` signatures, no `b`/`bf`, and no builder
+    /// authorization read or gate. Set only by the registry from
+    /// `EngineOptions::builder_fee_exempt`.
+    pub builder_fee_exempt: bool,
 }
 safe_cex_crypto::redacted_debug!(Options);
 impl safe_cex_crypto::secrets::EraseSecrets for Options {
@@ -192,6 +196,10 @@ fn interval(i: Interval) -> Option<&'static str> {
     })
 }
 impl Grvt {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn builder_fee_exempt(&self) -> bool {
+        self.options.builder_fee_exempt
+    }
     pub fn new(options: Options) -> Self {
         let options = safe_cex_crypto::secrets::Sensitive::new(options);
         Self {
