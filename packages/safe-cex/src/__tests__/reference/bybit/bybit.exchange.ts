@@ -65,6 +65,7 @@ import {
   OrderHistoryOptions,
   OrderSide,
   OrderStatus,
+  OrderStopScope,
   OrderStopTriggerType,
   OrderTimeInForce,
   OrderType,
@@ -295,6 +296,23 @@ class BybitTradingMarketsRequestError extends Error {
 }
 
 const isBybitPositionTpslMode = (mode: unknown) => typeof mode === 'string' && BYBIT_POSITION_TPSL_MODES.has(mode);
+
+/**
+ * A stop's lifetime, as Rust `map_order` normalizes it (TEAL-528): Full and Partial TP/SL cancel when the position
+ * goes flat, a mode-less native stop is standalone, and HyroTrader or an unrecognized mode stays unknown. `leg` is
+ * what an entry's attached legs carry; `own` is the row's, set only on a protective stop.
+ */
+export const bybitStopScopes = (
+  o: Record<string, any>,
+  { isStop, isProtective, isHyro }: { isStop: boolean; isProtective: boolean; isHyro: boolean },
+) => {
+  const tpslMode = v(o, 'tpslMode');
+  const leg = !isHyro && isBybitPositionTpslMode(tpslMode) ? OrderStopScope.Position : undefined;
+  const standalone = !tpslMode && ['Stop', 'StopOrder'].includes(v(o, 'stopOrderType'));
+  const own =
+    isStop && isProtective && !isHyro ? (leg ?? (standalone ? OrderStopScope.Standalone : undefined)) : undefined;
+  return { own, leg };
+};
 
 // An order that filled or was already cancelled between our decision to cancel
 // and the request landing. The chaser races this constantly: it cancels at the
@@ -3877,6 +3895,7 @@ export class BybitExchange extends BaseExchange {
     const isInverse = isBybitInverseSymbol(o.symbol);
     const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
     const isHyro = this.name === 'hyrotrader';
+    const scopes = bybitStopScopes(o, { isStop, isProtective: isProtectiveOrder, isHyro });
 
     const orders: Order[] = [
       {
@@ -3886,7 +3905,7 @@ export class BybitExchange extends BaseExchange {
         type,
         side,
         ...this.remainingInStoreUnits(o.symbol, remainingNative, price),
-        extra: { remainingNative },
+        extra: { remainingNative, ...(scopes.own && { stopScope: scopes.own }) },
         price,
         amount,
         filled: parseFloat(v(o, 'cumExecQty') ?? 0),
@@ -3915,6 +3934,7 @@ export class BybitExchange extends BaseExchange {
         price: sl,
         filled: 0,
         ...(isInverse ? this.remainingInStoreUnits(o.symbol, remainingNative, sl) : { remaining: orders[0].amount }),
+        extra: { remainingNative, ...(scopes.leg && { stopScope: scopes.leg }) },
         lastUpdate: virtualClock.getCurrentTimeMs(),
         slTriggerType: ORDER_TRIGGER_TYPE[v(o, 'slTriggerBy')],
       });
@@ -3929,6 +3949,7 @@ export class BybitExchange extends BaseExchange {
         price: tp,
         filled: 0,
         ...(isInverse ? this.remainingInStoreUnits(o.symbol, remainingNative, tp) : { remaining: orders[0].amount }),
+        extra: { remainingNative, ...(scopes.leg && { stopScope: scopes.leg }) },
         lastUpdate: virtualClock.getCurrentTimeMs(),
         tpTriggerType: ORDER_TRIGGER_TYPE[v(o, 'tpTriggerBy')],
       });

@@ -3,7 +3,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { BybitExchange } from './reference/bybit/bybit.exchange';
 import { BybitInverseExchange } from './reference/bybit/bybitinverse.exchange';
 import { HyrotraderExchange } from './reference/bybit/hyrotrader.exchange';
-import { OrderSide, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionMode, PositionSide } from '../types';
+import {
+  OrderSide,
+  OrderStopScope,
+  OrderStopTriggerType,
+  OrderTimeInForce,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '../types';
 
 const createStore = () =>
   ({
@@ -66,6 +74,8 @@ const createStore = () =>
     ],
   }) as any;
 
+const POSITION = OrderStopScope.Position;
+
 const createExchange = () => {
   const exchange = new BybitExchange(
     'bybit',
@@ -108,14 +118,14 @@ describe('Bybit conditional orders', () => {
         name === 'bybitinverse' ? BybitInverseExchange : name === 'hyrotrader' ? HyrotraderExchange : BybitExchange;
       const exchange = new Exchange(name, { key: 'key', secret: 'secret', testnet: false } as any, createStore());
       const cases = [
-        { qty: '0.5', tpslMode: undefined, closeOnTrigger: true, close: false, amount: 0.5 },
-        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: 'true', close: false, amount: 0.5 },
-        { qty: '0.5', tpslMode: 'Full', closeOnTrigger: true, close: true, amount: 0 },
-        { qty: '0', tpslMode: undefined, closeOnTrigger: true, close: true, amount: 0 },
-        { qty: '0.5', tpslMode: 'UNKNOWN', closeOnTrigger: true, close: false, amount: 0.5 },
-        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: false, close: false, amount: 0.5 },
+        { qty: '0.5', tpslMode: undefined, closeOnTrigger: true, close: false, amount: 0.5, scope: undefined },
+        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: 'true', close: false, amount: 0.5, scope: POSITION },
+        { qty: '0.5', tpslMode: 'Full', closeOnTrigger: true, close: true, amount: 0, scope: POSITION },
+        { qty: '0', tpslMode: undefined, closeOnTrigger: true, close: true, amount: 0, scope: undefined },
+        { qty: '0.5', tpslMode: 'UNKNOWN', closeOnTrigger: true, close: false, amount: 0.5, scope: undefined },
+        { qty: '0.5', tpslMode: 'Partial', closeOnTrigger: false, close: false, amount: 0.5, scope: POSITION },
       ];
-      for (const { close, amount, ...fields } of cases) {
+      for (const { close, amount, scope, ...fields } of cases) {
         const [order] = exchange.mapOrder(
           rawOrder({ symbol: name === 'bybitinverse' ? 'BTCUSD' : 'BTCUSDT', stopOrderType: 'StopLoss', ...fields }),
         );
@@ -123,9 +133,51 @@ describe('Bybit conditional orders', () => {
         expect(order.amount).toBe(amount);
         expect(order.close).toBe(name === 'hyrotrader' ? Boolean(fields.closeOnTrigger) : close);
         expect(order.reduceOnly).toBe(name !== 'hyrotrader' && Boolean(fields.closeOnTrigger));
+        // Rust `map_order` parity (TEAL-528): HyroTrader ignores tpslMode, so its scope stays unknown.
+        expect(order.extra?.stopScope).toBe(name === 'hyrotrader' ? undefined : scope);
       }
     },
   );
+
+  it.each(['bybit', 'bybitinverse', 'hyrotrader'] as const)(
+    '%s carries Full and Partial scope to attached legs, never to the entry (TEAL-528)',
+    (name) => {
+      const Exchange =
+        name === 'bybitinverse' ? BybitInverseExchange : name === 'hyrotrader' ? HyrotraderExchange : BybitExchange;
+      const exchange = new Exchange(name, { key: 'key', secret: 'secret', testnet: false } as any, createStore());
+      for (const tpslMode of ['Full', 'Partial', undefined]) {
+        const [entry, ...legs] = exchange.mapOrder(
+          rawOrder({
+            symbol: name === 'bybitinverse' ? 'BTCUSD' : 'BTCUSDT',
+            orderType: 'Limit',
+            orderStatus: 'New',
+            stopOrderType: '',
+            triggerPrice: '',
+            price: '30000',
+            stopLoss: '29000',
+            takeProfit: '31000',
+            tpslMode,
+          }),
+        );
+        expect(entry.type).toBe(OrderType.Limit);
+        expect(entry.extra?.stopScope).toBeUndefined();
+        expect(legs.map((leg) => leg.type)).toEqual([OrderType.StopLoss, OrderType.TakeProfit]);
+        for (const leg of legs) {
+          expect(leg.extra?.stopScope).toBe(name !== 'hyrotrader' && tpslMode ? POSITION : undefined);
+        }
+      }
+    },
+  );
+
+  it.each(['Stop', 'StopOrder'])('maps a mode-less native %s stop as standalone (TEAL-528)', (stopOrderType) => {
+    const { exchange } = createExchange();
+    const [stop] = exchange.mapOrder(rawOrder({ side: 'Sell', stopOrderType, reduceOnly: true, closeOnTrigger: true }));
+    expect(stop.extra?.stopScope).toBe(OrderStopScope.Standalone);
+    // An opening trigger is no stop and has no scope.
+    const [opening] = exchange.mapOrder(rawOrder({ stopOrderType }));
+    expect(opening.type).toBe(OrderType.Conditional);
+    expect(opening.extra?.stopScope).toBeUndefined();
+  });
 
   it('places an opening conditional market trigger order', async () => {
     const { exchange, post } = createExchange();
