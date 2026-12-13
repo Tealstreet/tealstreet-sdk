@@ -4548,30 +4548,31 @@ const exactVenueWorlds = (
   const replacements = bracketed
     ? Array.from({ length: 1 << sizedIds.length }, (_, set) => new Set(sizedIds.filter((_, i) => set & (1 << i))))
     : [];
-  /** A Partial bracket placed before this one may survive it only where its entry can fill first. */
+  /** Another bracket can be live when this one applies: its entry fills at once, or is reached no later. */
   const followsBracket = (entry: ExactEntry, filled: readonly ExactEntry[]) =>
     filled.some(
       (other) =>
         other !== entry &&
         other.bracket !== undefined &&
-        (other.price === undefined || (entry.price !== undefined && !after(entry.price, other.price))),
+        (other.price === undefined || (entry.price !== undefined && !after(other.price, entry.price))),
     );
   const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
   function* bracketScopes(
-    bracketed: readonly ExactEntry[],
     filled: readonly ExactEntry[],
+    from = 0,
   ): Generator<ReadonlyMap<string, ExactScope>> {
-    const [entry, ...rest] = bracketed;
-    if (entry === undefined) {
+    const at = filled.findIndex((entry, i) => i >= from && entry.bracket !== undefined);
+    if (at < 0) {
       yield new Map();
       return;
     }
+    const entry = filled[at];
     const keeps = followsBracket(entry, filled) ? [false, true] : [false];
     const choices: ExactScope[] = [
       'perOrder',
       ...replacements.flatMap((replaces) => keeps.map((keepsPartials) => ({ replaces, keepsPartials }))),
     ];
-    for (const remaining of bracketScopes(rest, filled)) {
+    for (const remaining of bracketScopes(filled, at + 1)) {
       for (const scope of choices) yield new Map([...remaining, [entry.id, scope]]);
     }
   }
@@ -4731,10 +4732,7 @@ const exactVenueWorlds = (
     for (let kept = 0; kept < 1 << optional; kept++) {
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
-        for (const scopes of bracketScopes(
-          filled.filter((entry) => entry.bracket !== undefined),
-          filled,
-        )) {
+        for (const scopes of bracketScopes(filled)) {
           for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
@@ -4744,6 +4742,38 @@ const exactVenueWorlds = (
     throw error;
   }
   return { worlds, sized: new Set(sizedIds), maxLoss };
+};
+
+/**
+ * Test seam: the venue worlds a decision on `book` lists for `side` (`exactVenueWorlds`), each with its loss and every
+ * bracketed entry's scope, or undefined where the book cannot be listed.
+ */
+export const listExactVenueWorlds = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+):
+  | readonly {
+      readonly loss: number;
+      readonly scopes: Readonly<
+        Record<string, 'perOrder' | { readonly replaces: readonly string[]; readonly keepsPartials: boolean }>
+      >;
+    }[]
+  | undefined => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || !book.positionsLoaded || !conversionReady(ctx) || !costsReady(ctx, policy)) {
+    return undefined;
+  }
+  const position = sidePosition(book, side);
+  if (position === null) return undefined;
+  return exactVenueWorlds(book, side, policy, position)?.worlds.map((world) => ({
+    loss: world.loss,
+    scopes: Object.fromEntries(
+      [...world.scopes].map(([entry, scope]) => [
+        entry,
+        scope === 'perOrder' ? scope : { replaces: [...scope.replaces].sort(), keepsPartials: scope.keepsPartials },
+      ]),
+    ),
+  }));
 };
 
 /**

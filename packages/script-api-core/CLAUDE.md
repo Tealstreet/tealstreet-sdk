@@ -670,7 +670,8 @@ entries } }` names every entry the trader can cancel (working rows and
   A later Full bracket either replaces earlier Partial brackets or leaves them
   working beside it, as Bybit does (TEAL-559): the surviving Partial can
   flatten the trade and take the Full bracket with the position. The choice is
-  listed only where another bracketed entry can fill first. Such a world often
+  listed only where another bracketed entry can fill first
+  (`listExactVenueWorlds` exposes the listing to tests). Such a world often
   leaves a Partial standing once flat, so the listing is undefined more often
   and the strict walk decides.
   The listing includes every combination within the same work budget; a world
