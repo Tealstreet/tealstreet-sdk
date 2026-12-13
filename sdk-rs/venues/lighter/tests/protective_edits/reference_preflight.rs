@@ -1050,3 +1050,22 @@ fn an_unreadable_venue_state_retires_the_rows_it_replaced() {
         "{out:?}"
     );
 }
+
+#[test]
+fn an_unreadable_venue_state_retires_the_originals_even_for_an_unchanged_order() {
+    // A native-only change (expiry, slippage price) never moves the stored order.
+    let (mut e, _) = page(false, false);
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), NOW + 1.);
+    writer.venue_state(&[0xff, 0xff, 0xff]);
+    e.apply_frame(NOW + 1., &writer.finish(), false).unwrap();
+    edit(&mut e, NOW + 2., false);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+            if error.message.contains("exact standalone original unavailable"))
+        ),
+        "{out:?}"
+    );
+}
