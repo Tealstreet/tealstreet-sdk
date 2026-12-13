@@ -170,7 +170,9 @@ toPrice, toNativeSize, toLimitPrice? }, mode)` judges only a working opening
   row (a stop or close refuses `notOpeningOrder`; mode off allows anything).
   It projects the row at the new terms, its reservation hooks still answering
   for it, and admits as v1 did (committed loss within `max(maxLoss, loss
-before)`); a smaller order at the same terms passes unread. Past that, a
+before)`, but an unbounded trade bounds nothing: every other amend then
+  refuses, unlike v1's NX check); a smaller order at the same terms passes
+  unread. Past that, a
   larger order is capped at the asked terms, from every source as openings
   are, by the opening's own `solveAvailableSize` seeded from the order at
   size 0, to whole lots within the max loss. Otherwise a price change keeps

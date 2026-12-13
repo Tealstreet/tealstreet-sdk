@@ -5607,8 +5607,6 @@ export type EnforcedRiskOpeningAmendDecision =
       readonly reason: EnforcedRiskOpeningAmendRefusal;
       /** The farthest price toward the asked one that fits at the asked size; null where none does or it was not searched. */
       readonly fittingPrice: number | null;
-      /** The most whole lots that fit at the asked price, more than the order holds; null where none does or it was not searched. */
-      readonly fittingNativeSize: number | null;
       readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
     } & EnforcedRiskMessage);
 
@@ -5663,11 +5661,10 @@ const worseFillOf = (side: PositionSide, bufferBps: number, a: EnforcedRiskFill,
 
 const openingAmendRefusal = (
   reason: EnforcedRiskOpeningAmendRefusal,
-  found: { readonly fittingPrice?: number | null; readonly fittingNativeSize?: number | null } = {},
+  found: { readonly fittingPrice?: number | null } = {},
   entries?: readonly EnforcedRiskUnknownBracketEntry[],
 ): Extract<EnforcedRiskOpeningAmendDecision, { kind: 'refuse' }> => {
   const fittingPrice = found.fittingPrice ?? null;
-  const fittingNativeSize = found.fittingNativeSize ?? null;
   const why =
     reason === 'notOpeningOrder'
       ? riskMessage(
@@ -5682,18 +5679,14 @@ const openingAmendRefusal = (
         : reason === 'exceedsMaxLoss'
           ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
           : refusalMessage(reason, entries);
-  const fitting = [
-    ...(fittingPrice === null ? [] : [`The farthest price that fits is ${sizeText(fittingPrice)}.`]),
-    ...(fittingNativeSize === null ? [] : [`At the new price, ${sizeText(fittingNativeSize)} fits.`]),
-  ];
+  const fitting = [...(fittingPrice === null ? [] : [`The farthest price that fits is ${sizeText(fittingPrice)}.`])];
   return {
     kind: 'refuse',
     reason,
     fittingPrice,
-    fittingNativeSize,
     ...(entries?.length ? { unknownBracketEntries: entries } : {}),
     ...riskMessage(
-      { kind: 'openingAmendRefused', params: { why: why.messageInfo, fittingPrice, fittingNativeSize } },
+      { kind: 'openingAmendRefused', params: { why: why.messageInfo, fittingPrice } },
       ['Order not changed.', why.message, ...fitting].join(' '),
     ),
   };
@@ -5703,8 +5696,8 @@ const openingAmendRefusal = (
  * Enforced risk for an amend of a resting opening order's price or size (TEAL-476, closing design §10.1). The row in
  * `book` holds the order before the amend; the book is the one the gate reads (`withReservations`, after
  * `reserveRestingEntries`). A smaller order at the same terms passes unread. Otherwise the amend passes as asked where
- * the trade's committed loss stays within the larger of the max loss and the loss before it (v1's rule), and where it
- * does not:
+ * the trade's committed loss stays within the larger of the max loss and a bounded loss before it (v1's rule, except
+ * that an unbounded trade bounds nothing: there every other amend refuses), and where it does not:
  * - A larger order is capped at the asked terms, from every source as an opening is, to the most whole lots that fit
  *   within the max loss: the opening's own solve (`solveAvailableSize`) seeded from the order at size 0, so it is sized
  *   against the budget without its own contribution. Only a cap above the order's current size counts.
@@ -5728,10 +5721,14 @@ export const decideOpeningAmend = (
   const { toPrice, toNativeSize } = amend;
   if (!(Number.isFinite(toNativeSize) && toNativeSize >= 0)) return openingAmendRefusal('unknownSize');
   const fromSize = book.nativeRemaining(row);
-  const fromLimit = entryFillOf(row).price === row.price ? undefined : row.extra?.conditionalOrderPrice;
+  const triggered = row.type !== OrderType.Limit && row.type !== OrderType.Market;
+  // a limit at its trigger is still a limit (review B, round 2: dropping it priced a new limit at the old one)
+  const fromLimit =
+    triggered && validPrice(row.extra?.conditionalOrderPrice) ? row.extra.conditionalOrderPrice : undefined;
   // the walk fills such an entry at its limit: an amend that does not say where it goes cannot be priced
   if (fromLimit !== undefined && amend.toLimitPrice === undefined) return openingAmendRefusal('noPrice');
-  const limitPrice = fromLimit === undefined || amend.toLimitPrice === fromLimit ? undefined : amend.toLimitPrice;
+  // a trigger entry may gain a limit; a plain limit order has none to move
+  const limitPrice = triggered && amend.toLimitPrice !== fromLimit ? amend.toLimitPrice : undefined;
   const samePrice = toPrice === row.price && limitPrice === undefined;
   // a smaller order at the same terms can only lower the trade's loss
   if (samePrice && Number.isFinite(fromSize) && toNativeSize <= fromSize) return { kind: 'allow' };

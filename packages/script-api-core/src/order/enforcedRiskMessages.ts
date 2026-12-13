@@ -41,7 +41,6 @@ export type EnforcedRiskMessageInfo =
       readonly params: {
         readonly why: EnforcedRiskMessageInfo;
         readonly fittingPrice: number | null;
-        readonly fittingNativeSize: number | null;
       };
     }
   | { readonly kind: 'openingAmendOver'; readonly params: Record<string, never> }

@@ -138,7 +138,7 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
       it("a program's price-worsening amend refuses, naming the farthest price that fits", () => {
         const amend = { orderId: 'entry', toPrice: worse(from, 150), toNativeSize: 0.05 };
         const decision = decideOpeningAmend(at05(), amend, 'refuse');
-        expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss', fittingNativeSize: null });
+        expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
         if (decision.kind !== 'refuse') return;
         const snapped = decideOpeningAmend(at05(), amend, 'snap');
         expect(snapped.kind).toBe('cap');
@@ -282,6 +282,47 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
         ),
       ).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
     }
+  });
+
+  it('review round 2: a limit equal to its trigger is still a limit, and its move is priced', () => {
+    // 0.055 limited at its 59,800 trigger reads 94; at a 59,990 limit it reads 104.45
+    const book = amendedBook(
+      zeroCostBook({ type: OrderType.Conditional, price: 59_800, extra: { conditionalOrderPrice: 59_800 } }),
+      'entry',
+      0.055,
+      59_800,
+    );
+    expect(decideOpeningAmend(book, { orderId: 'entry', toPrice: 59_810, toNativeSize: 0.055 }, 'snap')).toMatchObject({
+      kind: 'refuse',
+      reason: 'noPrice',
+    });
+    for (const toPrice of [59_800, 59_810]) {
+      for (const mode of ['snap', 'refuse'] as const) {
+        expect(
+          decideOpeningAmend(book, { orderId: 'entry', toPrice, toNativeSize: 0.055, toLimitPrice: 59_990 }, mode),
+        ).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+      }
+    }
+    // from 0.02, a larger order at the new limit caps to what fits there (0.05)
+    const capped = decideOpeningAmend(
+      zeroCostBook({ type: OrderType.Conditional, price: 59_800, extra: { conditionalOrderPrice: 59_800 } }),
+      { orderId: 'entry', toPrice: 59_800, toNativeSize: 0.08, toLimitPrice: 59_990 },
+      'refuse',
+    );
+    expect(capped).toMatchObject({ kind: 'cap', adjusted: 'size' });
+    // priced at the new limit: 50 + size × 990 within 100
+    if (capped.kind === 'cap') expect(50 + capped.nativeSize * 990).toBeLessThanOrEqual(100 + 1e-6);
+  });
+
+  it('review round 2: a trigger entry gaining a limit is priced at it', () => {
+    const book = zeroCostBook({ type: OrderType.Conditional, price: 59_800 });
+    const decision = decideOpeningAmend(
+      book,
+      { orderId: 'entry', toPrice: 59_800, toNativeSize: 0.06, toLimitPrice: 59_990 },
+      'refuse',
+    );
+    expect(decision).toMatchObject({ kind: 'cap', adjusted: 'size' });
+    if (decision.kind === 'cap') expect(50 + decision.nativeSize * 990).toBeLessThanOrEqual(100 + 1e-6);
   });
 
   it('property: a capped amend never takes committed loss past the max loss, inside the replace gap too', () => {
