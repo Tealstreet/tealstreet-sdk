@@ -57,7 +57,7 @@ function check(text) {
   assert.match(job(text, 'wasm'), /if: needs.selection.outputs.nativeFull == 'true'/);
   assert.match(job(text, 'combined'), /if: needs.selection.outputs.combinedRequired == 'true'/);
   assert.match(job(text, 'combined'), /CHANGED_INTEGRATION_TESTS: \$\{\{ needs.selection.outputs.integrationTests \}\}/);
-  assert.match(job(text, 'combined'), /\['--import', 'tsx', '--test', \.\.\.tests\]/);
+  assert.match(job(text, 'combined'), /\['scripts\/node-test\.mjs', '--import', 'tsx', \.\.\.tests\]/);
   const native = job(text, 'native');
   // Fail-complete (AGT-24): `--no-fail-fast` joined every native cargo test so one
   // run reports all failures; the selection after it is unchanged.
@@ -196,7 +196,7 @@ test('the Kraken hosted proof runs after the sealed family upload on selected an
   assert.match(step, /CARGO_BUILD_JOBS: 4/);
   assert.match(step, /cargo build --locked.*--features hosted-operation-proof/);
   assert.match(step, /RUNNER_TEMP\/hosted-operation-proof/);
-  assert.match(step, /node --test --test-timeout=10000.*hosted-operation\.integration\.mjs/);
+  assert.match(step, /node scripts\/node-test\.mjs --test-timeout=10000.*hosted-operation\.integration\.mjs/);
   assert.doesNotMatch(step, /continue-on-error|github\.event_name|pkg\/web/);
 });
 
