@@ -116,12 +116,15 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 
 ## Standalone stops (TEAL-550)
 
-OKX and Bitget also honor a caller ID on one standalone stop-loss or take-profit (no attached legs,
+OKX, Bitget and BloFin also honor a caller ID on one standalone stop-loss or take-profit (no attached legs,
 no trigger price other than its own price), sent on the venue's own conditional-order field and
 mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
 `mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
 Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
-mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place.
+mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place. OKX and
+BloFin keep their broker-prefixed mints; their `tag` / `brokerId` body field still carries
+attribution on a caller ID. A full-position leg that the venue would merge with the opposite
+full leg into one order refuses a caller ID `NotSent` on OKX and BloFin.
 
 ## Protective orders and child namespace continuity
 
@@ -146,7 +149,7 @@ interpreted by the SDK. Native and retained TS payload tests exercise both paths
 | OKX / EU / demo standalone SL/TP | Supported on one conditional algo (TEAL-550); refused where a full leg would merge into one algo | Native `algoClOrdId`, up to 32 alphanumerics, echoed on REST and WS rows (live 2026-12-13); [OKX API](https://app.okx.com/docs-v5/en/) |
 | OKX / EU / demo bracket children | Not supported: the legs' `algoClOrdId`s carry the bracket link | `attachAlgoClOrdId` exists natively |
 | Bitget / inverse / USDC standalone SL/TP | Supported on one Classic TPSL plan or UTA `tpsl` strategy (TEAL-550) | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) and UTA `place-strategy-order`, echoed on UTA REST and WS rows (live 2026-12-13; Classic not measured) |
-| BloFin protective TP/SL | Native field exists; existing SDK regular-order-only guard retained | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL |
+| BloFin standalone TP/SL | Supported on one TP/SL order (TEAL-550); refused where a full leg would merge with the held opposite one | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL, echoed on REST and WS rows (live 2026-12-13) |
 | Other venues | Unchanged | Existing table above and each adapter's shape guard remain authoritative; no new protective-ID support is claimed |
 
 Numeric and broker-attributed ID formats are not rewritten by this change. Callers must still use

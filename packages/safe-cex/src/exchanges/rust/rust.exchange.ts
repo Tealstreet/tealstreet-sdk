@@ -250,6 +250,8 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   txflow: txflowClientOrderIdRule,
   blofin: patternClientOrderIdRule('BloFin', /^[A-Za-z0-9]{1,32}$/, {
     mint: () => `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
+    // TEAL-550: a standalone stop's ID goes out as its TP/SL `clientOrderId`.
+    isHonorableShape: isStandaloneStopClientOrderShape,
   }),
   bingx: {
     label: 'BingX',

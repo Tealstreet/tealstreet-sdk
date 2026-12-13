@@ -180,7 +180,7 @@ describe('Rust spot product selection and inherited capabilities', () => {
 
 // TEAL-550: these venues send a caller ID on one standalone stop-loss or take-profit, so
 // Auto SL can mint and recognise its own stops. Brackets and trailing stops still refuse.
-describe.each(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'bitget', 'bitgetusdc', 'bitgetinverse'] as const)(
+describe.each(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'bitget', 'bitgetusdc', 'bitgetinverse', 'blofin'] as const)(
   'Rust %s standalone stop caller IDs',
   (name) => {
     const passphrase = { passphrase: 'fixture' };
