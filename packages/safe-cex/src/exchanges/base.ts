@@ -328,6 +328,9 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/** Unknown and older market metadata never grants closing credit. */
+export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
+
 export type OrderBookFrameRejection = { stream: 'orderBook'; symbol: string; error: unknown };
 export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: string; error: unknown };
 

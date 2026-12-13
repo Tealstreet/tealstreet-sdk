@@ -83,6 +83,7 @@ describe('audit regression: Paradex current REST and lifecycle contracts', () =>
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTC-USD-PERP',
               symbol: 'BTC-USD-PERP',
               base: 'BTC',

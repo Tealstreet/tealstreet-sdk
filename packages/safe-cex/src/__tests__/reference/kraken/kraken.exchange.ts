@@ -256,6 +256,7 @@ export class KrakenExchange extends BaseExchange {
         }
 
         return {
+          reduceOnlyMarket: true,
           id: `${base}/${quote}`,
           symbol,
           prettySymbol,

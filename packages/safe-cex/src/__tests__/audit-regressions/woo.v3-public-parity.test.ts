@@ -29,6 +29,7 @@ import { compareWooV3ShadowRead, selectWooV3RuntimeRoute } from '../reference/wo
 const market = (symbol: string, overrides: Partial<Market> = {}): Market => {
   const base = symbol.replace('USDT', '');
   return {
+    reduceOnlyMarket: true,
     id: `${base}/USDT:USDT`,
     symbol,
     base,
@@ -128,6 +129,16 @@ describe('WOO V3 endpoint-specific public read parity', () => {
     expect(comparison).toMatchObject({ status: 'match', mismatches: [], storeAction: 'retain-legacy' });
     expect(comparison.authoritative).toBeDefined();
     expect(comparison.authoritative[0]).toBe(btc);
+  });
+
+  it('detects a changed reduce-only MARKET capability', () => {
+    const legacy = [market('BTCUSDT')];
+    const observed = [market('BTCUSDT', { reduceOnlyMarket: false })];
+    expect(canonicalizeWooV3Markets(legacy)).not.toBe(canonicalizeWooV3Markets(observed));
+    expect(compareWooV3Markets(legacy, observed)).toMatchObject({
+      status: 'mismatch',
+      mismatches: [expect.objectContaining({ path: 'markets[BTCUSDT].reduceOnlyMarket' })],
+    });
   });
 
   it('reports market value, missing, unexpected, and duplicate-key provenance without tolerances', () => {

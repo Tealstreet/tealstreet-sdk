@@ -26,6 +26,7 @@ const createPerp = () => {
     {
       markets: [
         {
+          reduceOnlyMarket: true,
           id: 'BTC',
           symbol: 'BTC-PERP',
           base: 'BTC',
@@ -118,6 +119,7 @@ describe('hyperliquid market entries attach their SL/TP under normalTpsl', () =>
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',

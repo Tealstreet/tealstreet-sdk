@@ -1561,6 +1561,7 @@ export class HyperliquidExchange extends BaseExchange {
         const symbol = `${sourceMarket.name.toUpperCase()}-PERP`;
 
         markets.push({
+          reduceOnlyMarket: true,
           id,
           symbol,
           base: baseAsset,
@@ -1705,6 +1706,7 @@ export class HyperliquidExchange extends BaseExchange {
           const symbol = `${dexName.toUpperCase()}|${baseAsset.toUpperCase()}-PERP`;
 
           markets.push({
+            reduceOnlyMarket: true,
             id,
             symbol,
             base: baseAsset,
@@ -2027,6 +2029,7 @@ export class HyperliquidExchange extends BaseExchange {
         const { volume, quoteVolume } = parseHyperliquidVolumeFields(sourceTicker, midPx);
 
         markets.push({
+          reduceOnlyMarket: false,
           id,
           symbol,
           ...(displaySymbol !== symbol ? { prettySymbol: displaySymbol } : {}),
