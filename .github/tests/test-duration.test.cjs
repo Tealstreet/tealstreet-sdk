@@ -85,8 +85,12 @@ test('every CI workspace test task accepts the shared Vitest reporter and always
     for (const taskName of ['test-ci', 'test-unit']) {
       const command = workspace.scripts?.[taskName];
       if (!command) continue;
-      assert.match(command, /(?:^|&&\s*)vitest run(?:\s+--passWithNoTests)?$/,
-        `${directory} ${taskName} must accept Vitest reporter arguments from root yarn test`);
+      // Only Vitest tests are measured; a non-Vitest prefix must be listed here and in CONTRIBUTING.md.
+      const unmeasured = { 'packages/safe-cex:test-ci': 'node --test eslint-rules/*.test.mjs && ' };
+      const vitest = command.slice((unmeasured[`${directory}:${taskName}`] ?? '').length);
+      assert.ok(command.startsWith(unmeasured[`${directory}:${taskName}`] ?? ''), `${directory} ${taskName}`);
+      assert.match(vitest, /^vitest run(?:\s+--passWithNoTests)?$/,
+        `${directory} ${taskName} must be vitest run, so root yarn test measures every test it runs`);
       tasks.push(`${directory}:${taskName}`);
       assert.equal(turbo.tasks[taskName].cache, false);
       assert.ok(turbo.tasks[taskName].env.includes('*_RUNS'));

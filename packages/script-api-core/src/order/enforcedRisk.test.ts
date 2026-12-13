@@ -93,7 +93,7 @@ const editStop = (
 const withinDragFrame = (run: () => unknown) => {
   const started = performance.now();
   run();
-  if (process.env.DRAG_FRAME_TIMING) expect(performance.now() - started).toBeLessThan(500);
+  if (process.env.DRAG_FRAME_TIMING === '1') expect(performance.now() - started).toBeLessThan(500);
 };
 describe('worked examples (§4.6)', () => {
   it('A1: linear first entry sizes to 0.089 BTC against a planned stop', () => {

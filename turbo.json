@@ -11,7 +11,7 @@
       "dependsOn": ["^build"]
     },
     "lint": {},
-    "test-ci": { "cache": false, "env": ["*_RUNS", "*_SEED"] },
-    "test-unit": { "cache": false, "env": ["*_RUNS", "*_SEED"] }
+    "test-ci": { "cache": false, "env": ["*_RUNS", "*_SEED", "DRAG_FRAME_TIMING"] },
+    "test-unit": { "cache": false, "env": ["*_RUNS", "*_SEED", "DRAG_FRAME_TIMING"] }
   }
 }

@@ -58,11 +58,13 @@ git branch -d feat/my-change
 ## Testing budgets
 
 Root `yarn test` runs every workspace's `test-ci` and `test-unit` through a
-shared Vitest duration reporter. Any individual default-run test over **120 s**
-fails the run, including synchronous tests that cannot be interrupted by a
+shared Vitest duration reporter. Any individual default-run Vitest test over
+**120 s** fails the run, including synchronous tests that cannot be interrupted by a
 Vitest timeout. CI uploads each test's name and duration in the `test-durations`
 artifact (`.cache/test-durations/` locally). This is a completed-test duration
-gate, so it does not interrupt an infinite loop.
+gate, so it does not interrupt an infinite loop. The reporter measures Vitest
+tests only: `packages/safe-cex`'s `node --test` ESLint rule tests are not
+measured, and the workflow guard rejects any other non-Vitest test command.
 
 Property tests should default to at most about **60 s per test on CI**, leaving
 headroom for runner load. Measure against a recent master **SDK checks** job,
@@ -97,7 +99,7 @@ the body: `it.each` passes no test context, so the body form throws there.
 Default-run tests must not assert wall-clock time: a loaded CI runner can make
 a 300 ms call take several times longer. Put performance bounds behind an
 opt-in env var (for example, `DRAG_FRAME_TIMING=1` in script-api-core's
-enforced-risk tests) or assert work done, such as call or iteration counts.
+enforced-risk tests, which Turbo forwards to test tasks) or assert work done, such as call or iteration counts.
 
 Only a positive integer value of that test's env var activates the exception.
 The reporter prints `FULL SWEEP`, its reason and duration, and records the
