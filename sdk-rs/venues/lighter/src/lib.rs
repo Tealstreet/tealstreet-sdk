@@ -1,7 +1,6 @@
 //! Lighter perpetuals: deterministic public streams and engine-owned recovery.
 use safe_cex_engine::ControlFrame;
 mod account;
-pub mod builder_exemption;
 mod history;
 mod identity;
 mod limits;
@@ -53,9 +52,9 @@ pub struct Options {
     pub application_id: Option<String>,
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
-    /// A Tealstreet-signed builder-fee exemption for this account (see
-    /// `builder_exemption`). Ignored unless valid; never set from the terminal UI.
-    pub builder_exemption: Option<String>,
+    /// Builder-fee exempt: orders carry no integrator, with no tier check or approval read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub builder_fee_exempt: bool,
     pub stop_slippage_pct: f64,
     /// The host sends this account's sockets through Tealstreet's WS route, where
     /// read-only promotion does not apply: legacy promoted the direct route only.
@@ -76,7 +75,7 @@ impl Default for Options {
             application_id: None,
             api_key_index: None,
             integrator_account_index: None,
-            builder_exemption: None,
+            builder_fee_exempt: false,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -271,6 +270,10 @@ fn supported(interval: Interval) -> bool {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1)
 }
 impl Lighter {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn builder_fee_exempt(&self) -> bool {
+        self.options.builder_fee_exempt
+    }
     /// What the venue applies to `market` until the account sets a leverage.
     pub(crate) fn default_leverage(&self, market: &Market) -> f64 {
         self.metadata
