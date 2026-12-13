@@ -346,8 +346,9 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   holds a farther edit's stopped part to its stopped part before. Farther,
   closer and smaller edits all use it. An unbounded reading after the edit
   never keeps that bound: only a trade partly stopped before and after
-  passes, its stopped part held to it, and only where the venue is surely
-  unbounded before (round 5: long 1 @ 100, stop-limits for 0.5 at 91 and 91.5,
+  passes (or unstopped before only because the edited stop-limit sat on the
+  wrong side, TEAL-493), its stopped part held to it, and only where the
+  venue is surely unbounded before (round 5: long 1 @ 100, stop-limits for 0.5 at 91 and 91.5,
   the second limited at 10, a buy for 1 at 92 stopped at 60, max loss 60;
   moving 91.5 to 92.5 took the venue from 81.68 to 97.14, its stopped part
   unchanged). A farther edit that leaves part of the trade unstopped likewise
@@ -507,8 +508,17 @@ entries } }` names every entry the trader can cancel (working rows and
   edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
   or smaller; moved farther past its own limit, the refusal says so and names
   the farthest price that passes where there is one, review A N3 of round 6).
-  This is the gate's walk only: the chart's `calculateOrdersRisk`
-  (safe-cex) is unchanged and still prices it at its trigger.
+  Host contract: an edit moves the trigger and keeps the limit (OKX's amend
+  resends the stored limit; `UpdateOrderOpts` carries no limit). Moved closer
+  across its limit (TEAL-493), it is judged like any closer edit, against the
+  trade without it: its floor before is the venue's own world, since the stop
+  protected nothing there. Judged against the max loss alone, safe edits of an
+  over-risked trade were refused. A smaller edit keeps the max loss alone as
+  its bound: its branch walks no stranding views, and made smaller across its
+  limit such a stop can flatten the trade before an entry fills, a
+  position-scoped stop going with it (reviews A and B of #4290). This is the gate's walk only: the chart's
+  `calculateOrdersRisk` (safe-cex) is unchanged and still prices it at its
+  trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
   side's resting entries, running chases and TWAPs, and reserved sends
   each count as fully opening here, whatever opposite position is open. That
