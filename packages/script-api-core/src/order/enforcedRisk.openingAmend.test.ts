@@ -48,7 +48,9 @@ const lossAt = (book: EnforcedRiskBook, side: PositionSide, nativeSize: number, 
 
 const fits = (book: EnforcedRiskBook, side: PositionSide, nativeSize: number, price: number) => {
   const budget = readEnforcedRiskBudget(amendedBook(book, 'entry', nativeSize, price), side);
-  return budget !== null && Number.isFinite(budget.committedLoss) && budget.committedLoss <= budget.maxLoss + LOSS_EPSILON;
+  return (
+    budget !== null && Number.isFinite(budget.committedLoss) && budget.committedLoss <= budget.maxLoss + LOSS_EPSILON
+  );
 };
 
 const rowOf = (book: EnforcedRiskBook): Order => book.orders.find((row) => row.id === 'entry')!;
@@ -63,7 +65,11 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
 
       it('a smaller amend at the same price passes without reading the book', () => {
         expect(
-          decideOpeningAmend(book({ positionsLoaded: false }), { orderId: 'entry', toPrice: from, toNativeSize: 0.01 }, 'refuse'),
+          decideOpeningAmend(
+            book({ positionsLoaded: false }),
+            { orderId: 'entry', toPrice: from, toNativeSize: 0.01 },
+            'refuse',
+          ),
         ).toEqual({ kind: 'allow' });
       });
 
@@ -94,21 +100,27 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
         let full = 0.02;
         while (fits(book(), side, full + LOT, from)) full += LOT;
         const atFull = amendedBook(book(), 'entry', full, from);
-        const decision = decideOpeningAmend(atFull, { orderId: 'entry', toPrice: from, toNativeSize: full + 5 * LOT }, 'snap');
+        const decision = decideOpeningAmend(
+          atFull,
+          { orderId: 'entry', toPrice: from, toNativeSize: full + 5 * LOT },
+          'snap',
+        );
         expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
       });
 
       it('over-risked, a larger amend refuses', () => {
         const over = book({ maxLoss: { kind: 'amount', value: 50 } });
-        expect(decideOpeningAmend(over, { orderId: 'entry', toPrice: from, toNativeSize: 0.03 }, 'snap')).toMatchObject({
-          kind: 'refuse',
-          reason: 'overRisked',
-        });
+        expect(decideOpeningAmend(over, { orderId: 'entry', toPrice: from, toNativeSize: 0.03 }, 'snap')).toMatchObject(
+          {
+            kind: 'refuse',
+            reason: 'overRisked',
+          },
+        );
       });
 
       it("a person's price-worsening amend pulls the price back to the farthest tick that fits", () => {
-        const size = 0.06;
-        const toPrice = worse(from, 900);
+        const size = 0.05;
+        const toPrice = worse(from, 150);
         expect(fits(book(), side, size, from)).toBe(true);
         expect(fits(book(), side, size, toPrice)).toBe(false);
         const decision = decideOpeningAmend(book(), { orderId: 'entry', toPrice, toNativeSize: size }, 'snap');
@@ -123,14 +135,14 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
       it("a program's price-worsening amend refuses, naming the farthest price that fits", () => {
         const decision = decideOpeningAmend(
           book(),
-          { orderId: 'entry', toPrice: worse(from, 900), toNativeSize: 0.06 },
+          { orderId: 'entry', toPrice: worse(from, 150), toNativeSize: 0.05 },
           'refuse',
         );
         expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
         if (decision.kind !== 'refuse') return;
         const snapped = decideOpeningAmend(
           book(),
-          { orderId: 'entry', toPrice: worse(from, 900), toNativeSize: 0.06 },
+          { orderId: 'entry', toPrice: worse(from, 150), toNativeSize: 0.05 },
           'snap',
         );
         expect(snapped.kind).toBe('cap');
@@ -151,11 +163,15 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
       });
 
       it('an unreadable size refuses; a missing order refuses', () => {
-        expect(decideOpeningAmend(book(), { orderId: 'entry', toPrice: from, toNativeSize: NaN }, 'snap')).toMatchObject({
+        expect(
+          decideOpeningAmend(book(), { orderId: 'entry', toPrice: from, toNativeSize: NaN }, 'snap'),
+        ).toMatchObject({
           kind: 'refuse',
           reason: 'unknownSize',
         });
-        expect(decideOpeningAmend(book(), { orderId: 'nope', toPrice: from, toNativeSize: 0.03 }, 'snap')).toMatchObject({
+        expect(
+          decideOpeningAmend(book(), { orderId: 'nope', toPrice: from, toNativeSize: 0.03 }, 'snap'),
+        ).toMatchObject({
           kind: 'refuse',
           reason: 'orderNotFound',
         });

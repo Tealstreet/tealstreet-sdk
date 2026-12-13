@@ -5573,3 +5573,205 @@ const entryStopAdvice = (
     return opening.kind === 'fits' ? { ...entry, addStopAt: toStop } : entry;
   });
 };
+
+/** An amend of a resting opening order's price or size (TEAL-476): its price (a trigger order's trigger) and native remaining after it. */
+export interface EnforcedRiskOpeningAmend {
+  readonly orderId: string;
+  readonly toPrice: number;
+  readonly toNativeSize: number;
+}
+
+export type EnforcedRiskOpeningAmendRefusal = EnforcedRiskRefusal | 'orderNotFound';
+
+export type EnforcedRiskOpeningAmendDecision =
+  | { readonly kind: 'allow' }
+  /** Send the amend at these terms instead: a size capped to what fits, or a person's price pulled back to what fits. */
+  | ({
+      readonly kind: 'cap';
+      readonly price: number;
+      readonly nativeSize: number;
+      readonly committedLoss: number;
+      readonly maxLoss: number;
+    } & EnforcedRiskMessage)
+  | ({
+      readonly kind: 'refuse';
+      readonly reason: EnforcedRiskOpeningAmendRefusal;
+      /** The farthest price toward the asked one that fits at the asked size; null where none does or it was not searched. */
+      readonly fittingPrice: number | null;
+      /** The most whole lots that fit at the asked price; null where not one lot does or it was not searched. */
+      readonly fittingNativeSize: number | null;
+      readonly unknownBracketEntries?: readonly EnforcedRiskUnknownBracketEntry[];
+    } & EnforcedRiskMessage);
+
+/**
+ * The book as it reads with `row` at the amend's terms. Per-order hooks (`withReservations`' maps, keyed by the row
+ * object) still answer for the projected row, so it keeps its bracket, known stops and worst fill.
+ */
+const projectOpeningAmend = (
+  book: EnforcedRiskBook,
+  row: Order,
+  nativeSize: number,
+  price: number,
+): EnforcedRiskBook => {
+  const projected: Order = { ...row, price };
+  const of = (order: Order) => (order === projected ? row : order);
+  const { entryStopReplacementOf, bracketStopOf, knownStopsOf, bracketUnreadOf, worstFillOf } = book;
+  return {
+    ...book,
+    orders: book.orders.map((order) => (order === row ? projected : order)),
+    nativeRemaining: (order) => (order === projected ? nativeSize : book.nativeRemaining(order)),
+    ...(entryStopReplacementOf && { entryStopReplacementOf: (order: Order) => entryStopReplacementOf(of(order)) }),
+    ...(bracketStopOf && { bracketStopOf: (order: Order) => bracketStopOf(of(order)) }),
+    ...(knownStopsOf && { knownStopsOf: (order: Order) => knownStopsOf(of(order)) }),
+    ...(bracketUnreadOf && { bracketUnreadOf: (order: Order) => bracketUnreadOf(of(order)) }),
+    ...(worstFillOf && { worstFillOf: (order: Order) => worstFillOf(of(order)) }),
+  };
+};
+
+const openingAmendRefusal = (
+  reason: EnforcedRiskOpeningAmendRefusal,
+  found: { readonly fittingPrice?: number | null; readonly fittingNativeSize?: number | null } = {},
+  entries?: readonly EnforcedRiskUnknownBracketEntry[],
+): Extract<EnforcedRiskOpeningAmendDecision, { kind: 'refuse' }> => {
+  const fittingPrice = found.fittingPrice ?? null;
+  const fittingNativeSize = found.fittingNativeSize ?? null;
+  const why =
+    reason === 'orderNotFound'
+      ? riskMessage(
+          { kind: 'openingAmendOrderNotFound', params: {} },
+          'The order is not in the book. Refresh the orders and retry.',
+        )
+      : reason === 'exceedsMaxLoss'
+        ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
+        : refusalMessage(reason, entries);
+  const fitting = [
+    ...(fittingPrice === null ? [] : [`The farthest price that fits is ${fittingPrice}.`]),
+    ...(fittingNativeSize === null ? [] : [`At the new price, ${sizeText(fittingNativeSize)} fits.`]),
+  ];
+  return {
+    kind: 'refuse',
+    reason,
+    fittingPrice,
+    fittingNativeSize,
+    ...(entries?.length ? { unknownBracketEntries: entries } : {}),
+    ...riskMessage(
+      { kind: 'openingAmendRefused', params: { why: why.messageInfo, fittingPrice, fittingNativeSize } },
+      ['Order not changed.', why.message, ...fitting].join(' '),
+    ),
+  };
+};
+
+/**
+ * Enforced risk for an amend of a resting opening order's price or size (TEAL-476, closing design §10.1). The row in
+ * `book` holds the order before the amend; the book is the one the gate reads (`withReservations`, after
+ * `reserveRestingEntries`). A smaller order at the same price passes unread. Otherwise the amend passes as asked where
+ * the trade's committed loss stays within the larger of the max loss and the loss before it (v1's rule), and where it
+ * does not:
+ * - A larger order at the same price is capped, from every source as an opening is, to the most whole lots that fit
+ *   within the max loss: the opening's own solve (`solveAvailableSize`) seeded from the order at size 0, so it is
+ *   sized against the budget without its own contribution. Refused where that adds no lot (`exceedsMaxLoss`), or
+ *   over-risked (`overRisked`).
+ * - A price change keeps its size: a person's (`'snap'`) pulls the price back to the farthest tick toward the asked
+ *   one that fits (`searchStopTick`); a program's (`'refuse'`) is refused, as a program's stop edit is (TEAL-464).
+ *   Either refusal names that price and the most lots that fit at the asked price, where there are any.
+ * The host sends and reserves (`reserveAmend`) the returned terms. Amends send a new total quantity, so inside a
+ * cancel-and-replace gap a lot fills at the old or the new terms, never both.
+ */
+export const decideOpeningAmend = (
+  book: EnforcedRiskBook,
+  amend: EnforcedRiskOpeningAmend,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskOpeningAmendDecision => {
+  const { policy, ctx } = book;
+  const row = book.orders.find((order) => order.id === amend.orderId);
+  if (!row) return openingAmendRefusal('orderNotFound');
+  const { toPrice, toNativeSize } = amend;
+  if (!(Number.isFinite(toNativeSize) && toNativeSize >= 0)) return openingAmendRefusal('unknownSize');
+  const fromSize = book.nativeRemaining(row);
+  const samePrice = toPrice === row.price;
+  // a smaller order at the same price can only lower the trade's loss
+  if (samePrice && Number.isFinite(fromSize) && toNativeSize <= fromSize) return { kind: 'allow' };
+  if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return { kind: 'allow' };
+  if (!book.positionsLoaded) return openingAmendRefusal('positionsNotLoaded');
+  if (!validSize(fromSize) && fromSize !== 0) return openingAmendRefusal('unknownSize');
+  if (!validPrice(toPrice) || !validPrice(row.price) || !validPrice(book.referencePrice) || !conversionReady(ctx)) {
+    return openingAmendRefusal('noPrice');
+  }
+  if (!costsReady(ctx, policy)) return openingAmendRefusal('invalidFeeOrBuffer');
+  const side = sideOfOrder(row.side);
+  const position = sidePosition(book, side);
+  if (position === null) return openingAmendRefusal('unknownSize');
+
+  const modelAt = (nativeSize: number, price: number) =>
+    modelTrade(projectOpeningAmend(book, row, nativeSize, price), side, policy, position);
+  const before = modelTrade(book, side, policy, position);
+  if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
+  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? before.committedLoss : 0);
+  const fitsAt = (nativeSize: number, price: number) => {
+    const model = modelAt(nativeSize, price);
+    return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= ceiling + LOSS_EPSILON;
+  };
+  const asked = modelAt(toNativeSize, toPrice);
+  if (asked.unknown) return openingAmendRefusal(asked.unknown, {}, asked.unknownBracketEntries);
+  if (Number.isFinite(asked.committedLoss) && asked.committedLoss <= ceiling + LOSS_EPSILON) return { kind: 'allow' };
+
+  const overRisked = before.committedLoss > before.maxLoss + LOSS_EPSILON;
+  const reason: EnforcedRiskOpeningAmendRefusal = overRisked
+    ? 'overRisked'
+    : Number.isFinite(asked.committedLoss)
+      ? 'exceedsMaxLoss'
+      : asked.entriesBeyondLastStop > 0
+        ? 'beyondLastStop'
+        : 'notFullyStopped';
+  const lotStep = book.lotStep;
+  /** The most whole lots at `price` that fit within the max loss, sized without the order's own contribution. */
+  const sizeAt = (price: number): number | null => {
+    if (overRisked || !validPrice(lotStep)) return null;
+    const without = modelAt(0, price);
+    if (without.unknown || !Number.isFinite(without.committedLoss)) return null;
+    const size = solveAvailableSize(toNativeSize, lotStep, without.maxLoss, without.committedLoss, (nativeSize) =>
+      modelAt(nativeSize, price),
+    );
+    return size >= lotStep - EPSILON ? size : null;
+  };
+
+  if (samePrice) {
+    const capped = sizeAt(toPrice);
+    if (capped === null || capped <= fromSize + EPSILON) return openingAmendRefusal(reason);
+    const model = modelAt(capped, toPrice);
+    return {
+      kind: 'cap',
+      price: toPrice,
+      nativeSize: capped,
+      committedLoss: model.committedLoss,
+      maxLoss: model.maxLoss,
+      ...riskMessage(
+        { kind: 'openingAmendCapped', params: { nativeSize: capped, price: toPrice } },
+        `Size capped from ${sizeText(toNativeSize)} to ${sizeText(capped)} to stay within the max loss.`,
+      ),
+    };
+  }
+
+  const tick = ctx.market.precision.price;
+  const down = toPrice < row.price;
+  const searched = validPrice(tick)
+    ? searchStopTick(row.price, toPrice, tick, down, (price) => fitsAt(toNativeSize, price))
+    : null;
+  // rounding to the tick can land on or behind the old price, which moves nothing
+  const fittingPrice = searched !== null && (down ? searched < row.price : searched > row.price) ? searched : null;
+  if (mode === 'snap' && fittingPrice !== null) {
+    const model = modelAt(toNativeSize, fittingPrice);
+    return {
+      kind: 'cap',
+      price: fittingPrice,
+      nativeSize: toNativeSize,
+      committedLoss: model.committedLoss,
+      maxLoss: model.maxLoss,
+      ...riskMessage(
+        { kind: 'openingAmendCapped', params: { nativeSize: toNativeSize, price: fittingPrice } },
+        `Price moved to ${fittingPrice}, the farthest that stays within the max loss.`,
+      ),
+    };
+  }
+  return openingAmendRefusal(reason, { fittingPrice, fittingNativeSize: sizeAt(toPrice) });
+};

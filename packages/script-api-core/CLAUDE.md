@@ -164,6 +164,19 @@ before editing:
   not START opening while the mode governs (TEAL-461: no per-child gate),
   and the web worker's CLI executor still refuses on a governed account;
   neither is a size refusal.
+- **Opening amends: a larger order caps, a price change snaps or refuses**
+  (TEAL-476, closing design §10.1). `decideOpeningAmend(book, { orderId,
+toPrice, toNativeSize }, mode)` projects the row at the new terms, keeping
+  its reservation hooks. It admits as v1 did (committed loss within
+  `max(maxLoss, loss before)`); a smaller order at the same price passes
+  unread. Past that, a larger order at the same price is capped, from every
+  source as openings are, by the opening's own `solveAvailableSize` seeded
+  from the order at size 0, to whole lots within the max loss; refused where
+  that adds no lot or the trade is over-risked. A price change keeps its
+  size: `'snap'` (a person) pulls the price back to the farthest fitting tick
+  (`searchStopTick`), `'refuse'` (a program) refuses as TEAL-464 refuses a
+  program's stop edit. Both refusals name that price and the lots that fit
+  at the asked price. The host sends and `reserveAmend`s the returned terms.
 - **Stop edits: a person's edit snaps, programmatic edits are refused**
   (TEAL-464): the host passes `'snap'` for a drag, a typed price in the UI or
   a configured custom hotkey, and `'refuse'` for any program's amend. Only

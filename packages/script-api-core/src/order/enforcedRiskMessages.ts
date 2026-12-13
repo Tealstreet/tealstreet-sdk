@@ -26,6 +26,17 @@ export type EnforcedRiskMessageInfo =
   | { readonly kind: 'marketAlternativeRefused'; readonly params: { readonly why: EnforcedRiskMessageInfo } }
   | { readonly kind: 'restingOrderUnsupported'; readonly params: { readonly advice: EnforcedRiskMessageInfo } }
   | { readonly kind: 'openingSizeCap'; readonly params: { readonly availableSize: number } }
+  | { readonly kind: 'openingAmendCapped'; readonly params: { readonly nativeSize: number; readonly price: number } }
+  | {
+      readonly kind: 'openingAmendRefused';
+      readonly params: {
+        readonly why: EnforcedRiskMessageInfo;
+        readonly fittingPrice: number | null;
+        readonly fittingNativeSize: number | null;
+      };
+    }
+  | { readonly kind: 'openingAmendOver'; readonly params: Record<string, never> }
+  | { readonly kind: 'openingAmendOrderNotFound'; readonly params: Record<string, never> }
   | {
       readonly kind: 'openingRefused';
       readonly params: {
