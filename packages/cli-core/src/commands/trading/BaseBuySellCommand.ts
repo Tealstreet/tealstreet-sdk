@@ -1,6 +1,7 @@
 import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 
@@ -372,19 +373,26 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
   private async submitOrders(ctx: CommandContext, orders: PlaceOrderOpts[]): Promise<string[]> {
     const exchange = ctx.exchange;
     if (!exchange) throw new Error('Not connected to exchange');
-    const placeOrder = exchange.placeOrder;
-    if (typeof placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
     const prepared = prepareCliOrders(exchange, orders);
+    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
+    const placeOrder = exchange.placeOrder;
     const notionals = new Map<PlaceOrderOpts, number>();
     let pendingNotional = 0;
-    for (const order of prepared) {
-      if (order.reduceOnly) continue;
-      const blocked = this.healthGate(ctx);
-      if (blocked) throw new Error(blocked);
-      this.enforceFatfinger(ctx, order.symbol, order.amount);
-      const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
-      notionals.set(order, notional);
-      pendingNotional += notional;
+    try {
+      for (const order of prepared) {
+        if (order.reduceOnly) continue;
+        const blocked = this.healthGate(ctx);
+        if (blocked) throw new Error(blocked);
+        this.enforceFatfinger(ctx, order.symbol, order.amount);
+        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
+        notionals.set(order, notional);
+        pendingNotional += notional;
+      }
+    } catch (error) {
+      // nothing was sent: the enforced-risk reservations these orders took hold nothing
+      releaseUnsentCliOrders(prepared);
+      throw error;
     }
 
     const ids: string[] = [];
@@ -397,6 +405,8 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
         }
         ids.push(...((await placeOrder.call(exchange, order)) ?? []));
       } catch (error) {
+        // the orders after this one are never sent; a dispatched order is settled by its own answer
+        releaseUnsentCliOrders(prepared);
         if (accepted === 0) throw error;
         const details = serializeCommandError(error);
         // Keep native Unknown/client-ID attribution and any inner partial batch.

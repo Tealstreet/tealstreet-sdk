@@ -248,6 +248,9 @@ the 403 noise for every geo-blocked user. The offset only needs ~1s
 accuracy, so the edge `/api/time` clock is plenty. Generic clock sync starts
 immediately, then runs every 15 minutes (`TIME_SYNC_INTERVAL_MS`); do not
 shorten it without a new drift measurement.
+A scheduled sync discards the cached offset only when its timer fires more than
+90 s past `TIME_SYNC_INTERVAL_MS` on the wall or monotonic clock (sleep or a
+frozen thread); an on-time tick keeps it, including a worker's page-pushed offset.
 
 The default Rust transport requests `syncClientServerTime({ afterClockStep: true })`
 after detecting a wall-versus-monotonic discontinuity. This refreshes the cached
