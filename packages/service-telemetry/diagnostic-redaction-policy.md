@@ -22,7 +22,7 @@ Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
 request/Axios-context roles, which retain master's query-free route projection.
 Existing redaction markers inside queries never become trailing URL punctuation.
-One exception, `reactProductionError.ts`: a string that is WHOLLY React's
+One exception, `isReactProductionErrorMessage`: a string that is WHOLLY React's
 `Minified React error #<code>; visit https://react.dev/errors/<code>?args[]=…`
 template keeps its query, because Sentry's React decoder needs the args and
 renders `<redacted>` without them (TEAL-557). Only listed codes qualify, with the

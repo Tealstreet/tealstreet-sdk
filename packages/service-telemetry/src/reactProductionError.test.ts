@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { redactDiagnosticData } from './diagnosticRedaction';
-import { isReactProductionErrorMessage } from './reactProductionError';
+import { isReactProductionErrorMessage, redactDiagnosticData } from './diagnosticRedaction';
 
 const tail =
   ' for the full message or use the non-minified dev environment for full errors and additional helpful warnings.';
