@@ -54,9 +54,9 @@ status alone, or error-looking text cannot prove a key refusal.
 
 Generic HTTP 425 read failures add a closed `requestClass` from the pending
 request and an optional present, nonnegative safe-integer `venueCode`. Any other
-non-200 read or ordinary write whose body carries such a code adds both too, and
-the write's typed error keeps it as `venueCode` (TEALSTREET-NEXT-E4W); without a
-code its text stays `MEXC HTTP <status>`. The
+non-200 read or write whose body carries such a code adds both too, and an
+ordinary (non-protective) write's typed error keeps it as `venueCode`
+(TEALSTREET-NEXT-E4W); without a code the text stays `MEXC HTTP <status>`. The
 code must come from a JSON object envelope; arrays and scalar responses supply
 no code, and duplicate or malformed code fields remain absent. The
 diagnostic omits URLs, queries, credentials, response bodies and response messages.

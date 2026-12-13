@@ -2228,7 +2228,9 @@ fn write_failure(
     protective: bool,
 ) -> VenueError {
     let mut error = VenueError::new(message);
+    // Protective writes classify by the envelope below; their verdicts must not see this code.
     if status != 200
+        && !protective
         && let Some(code) = http_venue_code(body)
     {
         error = error.venue_code(code.to_string());

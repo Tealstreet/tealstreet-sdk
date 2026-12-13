@@ -4666,6 +4666,18 @@ fn http_write_refusal_keeps_the_venue_code_and_request_class() {
         ),
         (400, "<html>PRIVATE-CANARY</html>", "MEXC HTTP 400", None),
         (400, r#"{"code":0.5}"#, "MEXC HTTP 400", None),
+        (
+            429,
+            r#"{"success":false,"code":510,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 429 requestClass=trade venueCode=510",
+            Some("510"),
+        ),
+        (
+            503,
+            r#"{"success":false,"code":2005,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 503 requestClass=trade venueCode=2005",
+            Some("2005"),
+        ),
     ] {
         let mut e = ready();
         e.handle(
@@ -4693,10 +4705,12 @@ fn http_write_refusal_keeps_the_venue_code_and_request_class() {
         assert_eq!(error.message, text, "{body}");
         assert_eq!(error.venue_code.as_deref(), code, "{body}");
         assert_eq!(error.venue_message, None, "{body}");
-        assert_eq!(
-            (error.kind, error.outcome),
-            (Some(ErrorKind::Rejected), Some(Outcome::Rejected)),
-            "{body}"
-        );
+        // The HTTP status alone still decides kind and outcome.
+        let by_status = match status {
+            429 => (Some(ErrorKind::RateLimited), Some(Outcome::Rejected)),
+            503 => (None, Some(Outcome::Unknown)),
+            _ => (Some(ErrorKind::Rejected), Some(Outcome::Rejected)),
+        };
+        assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
     }
 }
