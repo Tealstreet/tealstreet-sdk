@@ -2093,8 +2093,7 @@ impl Lighter {
                 .unwrap()
                 .id
                 .clone();
-            let captured = self.active_protective_original();
-            self.record_modify(&id, captured.as_ref());
+            self.record_modify(&id, None);
         }
         // Frame-fed settings come from the data source, which reconciles them.
         if let Effect::Setting { symbol, .. } = effect

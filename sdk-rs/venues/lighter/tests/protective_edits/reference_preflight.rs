@@ -1095,9 +1095,14 @@ fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
                 ack(&mut e, &modify, NOW);
             }
             safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
-            e.apply_frame(NOW + 1., &frame, true).unwrap();
+            // Replay the pre-modify row, then a later account read that settles an
+            // Unknown modify's fence, so only the retirement can refuse the edit.
+            let later = NOW + 40_000.;
+            let order = e.store().order("42").unwrap().clone();
+            e.apply_frame(later, &frame, true).unwrap();
+            read_cover_frame(&mut e, later, order);
             e.handle(
-                NOW + 2.,
+                later + 1.,
                 Event::Command(Command::AmendOrder {
                     command: 9,
                     id: "42".into(),
@@ -1105,11 +1110,38 @@ fn a_venue_state_before_the_modify_outcome_cannot_unretire_its_original() {
                     amount: None,
                 }),
             );
-            let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.);
+            let out = safe_cex_engine::test_support::prepared_actions(&mut e, later + 1.);
             assert!(
                 !out.iter().any(|a| matches!(a, Action::Http(_))),
                 "{unknown}/{unreadable}: {out:?}"
             );
+            assert!(
+                out.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+                    if error.message.contains("exact standalone original unavailable"))
+                ),
+                "{unknown}/{unreadable}: {out:?}"
+            );
         }
     }
+}
+
+/// The source's complete account orders read, sent at `sent`, still listing `order`.
+fn read_cover_frame(e: &mut Engine<Lighter>, sent: f64, order: safe_cex_engine::model::Order) {
+    use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
+    let mut source = safe_cex_engine::Store::default();
+    let read = OrderReadMark {
+        seq: source.order_read_sequence(),
+        sent,
+        epoch: 0,
+    };
+    let scope = OrderReadScope::Account {
+        key: "orders",
+        account: &["orders"],
+    };
+    source.commit_orders_read(read, scope, |_| true, vec![order], &[]);
+    let pending = source.take_pending();
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), sent);
+    source.write(&pending, &mut writer);
+    e.apply_frame(sent, &writer.finish(), false).unwrap();
 }
