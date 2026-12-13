@@ -4379,7 +4379,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * nothing reserved at other terms, amended unanswered or filled unheard. A world is the entries the trader keeps (any
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
- * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
+ * replacing the whole stops, earlier Full brackets, any set of the sized stops and earlier Partial brackets unless it
+ * keeps them) and what a flat trade drops (nothing,
  * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
@@ -4561,7 +4562,7 @@ const exactVenueWorlds = (
     filled: readonly ExactEntry[],
     from = 0,
   ): Generator<ReadonlyMap<string, ExactScope>> {
-    const at = filled.findIndex((entry, i) => i >= from && entry.bracket !== undefined);
+    const at = filled.findIndex((each, i) => i >= from && each.bracket !== undefined);
     if (at < 0) {
       yield new Map();
       return;

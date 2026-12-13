@@ -629,7 +629,8 @@ entries } }` names every entry the trader can cancel (working rows and
   cancels once part has filled), every order of what fills at once (the last
   one's bracket can govern every lot; `withReservations` gives reservation
   order, not execution order), each bracket scope (closing its own size, or
-  replacing the whole stops, earlier brackets and any set of the sized stops)
+  replacing the whole stops, earlier Full brackets, any set of the sized stops
+  and earlier Partial brackets unless it keeps them)
   and what a flat drops (nothing, or position-scoped Full stops), each walked
   in every order at each tied price, a fired stop
   gone. Standalone stops survive a flat; the per-order bracket world models
@@ -670,8 +671,8 @@ entries } }` names every entry the trader can cancel (working rows and
   A later Full bracket either replaces earlier Partial brackets or leaves them
   working beside it, as Bybit does (TEAL-559): the surviving Partial can
   flatten the trade and take the Full bracket with the position. The choice is
-  listed only where another bracketed entry can fill first
-  (`listExactVenueWorlds` exposes the listing to tests). Such a world often
+  listed only where another bracketed entry fills at once or is reached no
+  later (`listExactVenueWorlds` exposes the listing to tests). Such a world often
   leaves a Partial standing once flat, so the listing is undefined more often
   and the strict walk decides.
   The listing includes every combination within the same work budget; a world
