@@ -24,5 +24,6 @@ A caller client order ID on one standalone stop-loss or take-profit goes out as 
 (TEAL-550, live 2026-12-13: REST pending rows and the `orders-algo` channel echo it). A full leg that
 would merge with the other full leg into one algo is refused `NotSent` when either leg carries a caller
 ID (one starting with neither `broker_tag()` nor `BROKER`), because the merged algo keeps a single ID.
-So the TS wrapper mints a stop's ID as `ts` + 30 alphanumerics, never broker-prefixed. Bracket entries still refuse a caller ID: their legs' `algoClOrdId`s are the bracket link.
+So the TS wrapper mints a stop's ID as `ts` + 30 alphanumerics, never broker-prefixed, and offers
+none for a whole-position stop, which must stay free to merge. Bracket entries still refuse a caller ID: their legs' `algoClOrdId`s are the bracket link.
 See `tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { isRustVenue, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderStatus, OrderType } from '../../types';
+import { OrderSide, OrderType } from '../../types';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 
@@ -189,9 +189,11 @@ describe.each(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'bitget', 'bitgetusdc', '
 
     it('mints for a standalone stop or take-profit and forwards it verbatim', async () => {
       const { exchange, command } = setup(name, passphrase);
+      // A whole-position stop takes an ID only where the venue never merges it with the other leg.
+      const merges = name.startsWith('okx') || name === 'blofin';
       for (const shape of [
         stop(),
-        stop({ amount: 0 }),
+        ...(merges ? [] : [stop({ amount: 0 })]),
         stop({ triggerPrice: 60_000 }),
         stop({ type: OrderType.TakeProfit, price: 80_000 }),
       ]) {
@@ -230,35 +232,16 @@ it('mints a fixed-length Bitget ID that Auto SL can retag in place', () => {
   }
 });
 
-// The engine refuses a caller ID where OKX or BloFin would merge two whole-position legs
-// into one order, so `mintClientOrderId` must not offer one there.
-it.each(['okx', 'blofin'] as const)('%s mints nothing for a full leg that would merge with a held one', (name) => {
+// OKX and BloFin merge a whole-position SL and TP into one order and refuse that merge when
+// either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position stop
+// must get none there, or a full SL would block the full TP placed after it.
+it.each(['okx', 'blofin'] as const)('%s mints nothing for a whole-position stop or take-profit', (name) => {
   const { exchange, command } = setup(name, { passphrase: 'fixture' });
-  const fullStop = order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000, amount: 0 });
-  expect(exchange.mintClientOrderId(fullStop)).toBeDefined();
-  exchange.store.apply(
-    nativeFixture({
-      markets: [MARKET],
-      orders: [
-        {
-          id: 'held_tp',
-          symbol: MARKET.symbol,
-          type: OrderType.TakeProfit,
-          side: OrderSide.Sell,
-          price: 80_000,
-          amount: 0,
-          filled: 0,
-          remaining: 0,
-          reduceOnly: true,
-          status: OrderStatus.Open,
-        } as never,
-      ],
-    }),
-  );
-  expect(exchange.store.orders).toHaveLength(1);
-  expect(exchange.mintClientOrderId(fullStop)).toBeUndefined();
-  expect(exchange.mintClientOrderId({ ...fullStop, amount: 1 })).toBeDefined();
-  expect(exchange.mintClientOrderId({ ...fullStop, side: OrderSide.Buy })).toBeDefined();
+  for (const type of [OrderType.StopLoss, OrderType.TakeProfit]) {
+    const full = order({ type, side: OrderSide.Sell, price: 60_000, amount: 0 });
+    expect(exchange.mintClientOrderId(full)).toBeUndefined();
+    expect(exchange.mintClientOrderId({ ...full, amount: 1 })).toBeDefined();
+  }
   expect(command).not.toHaveBeenCalled();
 });
 

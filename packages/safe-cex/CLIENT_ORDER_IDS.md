@@ -128,7 +128,9 @@ attribution. OKX and BloFin merge a full-position leg with the opposite full leg
 which keeps one ID, so that merge is refused `NotSent` when either leg carries a caller ID. The
 engine tells its own IDs by the broker prefix (on OKX, the account's code or the default one), which
 is why a stop's mint must not carry it; a caller that sends a broker-prefixed ID is read as the SDK.
-`mintClientOrderId` offers no ID for a full leg the store says would merge. An edit that the venue
+Because NX asks for a mint on every manual stop, the OKX and BloFin TS rules honor only sized stops:
+a whole-position stop gets no caller ID there, so it keeps an engine ID and still merges with the
+other full leg as before. Bitget never merges and honors both. An edit that the venue
 performs as cancel and re-place (a Bitget UTA full-position stop) gives the replacement a generated
 ID, as every cancel+replace does; NX still adopts untagged stops on an Auto SL side.
 

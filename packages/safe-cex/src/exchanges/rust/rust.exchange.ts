@@ -182,6 +182,13 @@ export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
+/**
+ * OKX and BloFin merge a whole-position SL and TP into one order that keeps one ID, and refuse that
+ * merge when either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position
+ * stop takes no caller ID there and merges as before; sized stops carry one (TEAL-550).
+ */
+const isUnmergedStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isStandaloneStopClientOrderShape(opts) && !(isStopOrTakeProfit(opts.type) && opts.amount === 0);
 /** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
 export const isValidOkxBrokerCode = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
@@ -193,32 +200,10 @@ const okxClientOrderIdRuleFor = (brokerCode: string) =>
       isStopOrTakeProfit(opts.type)
         ? mintTsClientOrderId(32).replace(/^(.{27})LK/, '$1xK')
         : `${brokerCode}${uuid()}`.slice(0, 32),
-    // TEAL-550: a standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: isStandaloneStopClientOrderShape,
+    // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
-/** OKX and BloFin put a whole-position SL and TP on one native order, which keeps only one ID. */
-const MERGES_FULL_POSITION_LEGS: ReadonlySet<ExchangeName> = new Set([
-  'okx',
-  'okxeu',
-  'okxdemo',
-  'okxeudemo',
-  'blofin',
-]);
-/** The engine refuses a caller ID there (TEAL-550), so `mintClientOrderId` offers none. */
-const mergesWithHeldFullLeg = (opts: PlaceOrderOpts, orders: readonly Order[]) =>
-  isStopOrTakeProfit(opts.type) &&
-  opts.amount === 0 &&
-  orders.some(
-    (o) =>
-      o.symbol === opts.symbol &&
-      o.side === opts.side &&
-      isStopOrTakeProfit(o.type) &&
-      o.type !== opts.type &&
-      o.amount <= 0 &&
-      o.status !== OrderStatus.Closed &&
-      o.status !== OrderStatus.Canceled,
-  );
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -276,8 +261,8 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
     // As on OKX, a stop's ID stays distinct from the engine's mints; `brokerId` carries attribution.
     mint: (opts) =>
       isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
-    // TEAL-550: a standalone stop's ID goes out as its TP/SL `clientOrderId`.
-    isHonorableShape: isStandaloneStopClientOrderShape,
+    // TEAL-550: a sized standalone stop's ID goes out as its TP/SL `clientOrderId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
   }),
   bingx: {
     label: 'BingX',
@@ -691,19 +676,10 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
-  protected readonly clientOrderIdRule = ((rule) =>
-    rule && MERGES_FULL_POSITION_LEGS.has(this.name)
-      ? {
-          ...rule,
-          isHonorableShape: (opts: PlaceOrderOpts) =>
-            (rule.isHonorableShape ?? isRegularClientOrderShape)(opts) &&
-            !mergesWithHeldFullLeg(opts, this.store.orders),
-        }
-      : rule)(
+  protected readonly clientOrderIdRule =
     clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
       ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
-      : clientOrderIdRules[this.name],
-  );
+      : clientOrderIdRules[this.name];
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];
