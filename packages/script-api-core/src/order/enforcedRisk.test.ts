@@ -9372,6 +9372,33 @@ describe("Luke's review (TEAL-485)", () => {
         expect(editStop(book([]), side, 'stop', at(99.5), 'refuse')).toEqual({ kind: 'allow' });
         expect(editStop(book(), side, 'stop', at(97), 'refuse')).toMatchObject({ kind: 'allow' });
       });
+
+      it(`${side}: a reserved entry whose bracket nobody read counts the same way`, () => {
+        const reserved = {
+          ...book([]),
+          extraEntries: [
+            {
+              side: entrySide,
+              price: at(76.5),
+              nativeSize: 1,
+              marketFilled: false,
+              stop: null,
+              bracketUnread: true as const,
+            },
+          ],
+        };
+        expect(editStop(reserved, side, 'stop', at(99.5), 'refuse')).toMatchObject({
+          kind: 'refuse',
+          reason: 'exceedsMaxLoss',
+          maxLossPrice: at(97.49),
+        });
+      });
+
+      it(`${side}: with the record short of its fill it can carry no bracket, and stays set aside`, () => {
+        expect(
+          editStop({ ...book(), farthestBrackets: record(side, at(77)) }, side, 'stop', at(99.5), 'refuse'),
+        ).toMatchObject({ kind: 'allow' });
+      });
     }
   });
 

@@ -4136,7 +4136,7 @@ const decideLoweringStopEdit = (
     already.filter((cause) => bracketUnknownCause(cause) && mayCarry(cause)).map((cause) => cause.source),
   );
   const stranded = new Set(already.flatMap((cause) => (unread.has(cause.source) ? [] : [cause.source])));
-  const walkRead = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']) =>
+  const walkCarrying = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']) =>
     memoWalks((excludeEntries) =>
       modelTrade(book, side, policy, position, {
         stopOverride: { orderId: edit.orderId, price, nativeSize },
@@ -4144,17 +4144,17 @@ const decideLoweringStopEdit = (
         unreadBracketsAt: unread,
       }),
     );
-  const readWalks = new Map<number, (excluded?: ReadonlySet<EntrySource>) => TradeModel>();
-  const readFrom = walkRead(edit.fromPrice, edit.fromNativeSize);
+  const carryingWalks = new Map<number, (excluded?: ReadonlySet<EntrySource>) => TradeModel>();
+  const carriedFrom = walkCarrying(edit.fromPrice, edit.fromNativeSize);
   /** The edit at `price` with each entry left beyond only by its unread bracket carrying it at the record. */
   const restAt = (price: number, excluded: ReadonlySet<EntrySource>) => {
     if (unread.size === 0) return walkAt(price, excluded);
-    let walks = readWalks.get(price);
-    if (walks === undefined) readWalks.set(price, (walks = walkRead(price, edit.toNativeSize)));
+    let walks = carryingWalks.get(price);
+    if (walks === undefined) carryingWalks.set(price, (walks = walkCarrying(price, edit.toNativeSize)));
     return walks(excluded);
   };
   const restFrom = (excluded: ReadonlySet<EntrySource>) =>
-    unread.size === 0 ? walkFrom(excluded) : readFrom(excluded);
+    unread.size === 0 ? walkFrom(excluded) : carriedFrom(excluded);
   const isLong = side === PositionSide.Long;
   const marketExit = (price: number) =>
     price * (isLong ? 1 - policy.bufferBps / 10_000 : 1 + policy.bufferBps / 10_000);
