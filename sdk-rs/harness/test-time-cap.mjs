@@ -9,8 +9,10 @@ const WARN_SECONDS = 60;
 const ANSI = /\u001b\[[0-9;]*m/g;
 const HEADER = /^\s+(Running .+|Doc-tests .+)$/;
 const WARNED = /^test (.+) has been running for over (\d+) seconds$/;
-const RESULT = /^test (.+?)(?: - should panic)? \.\.\. (?:ok|FAILED|ignored\b.*)$/;
-const STARTED = /^test (.+?)(?: - should panic)? \.\.\. $/;
+// libtest appends its test-mode suffix to the result name but not to the warning name.
+const MODE = '(?: - (?:should panic|compile fail|compile))?';
+const RESULT = new RegExp(`^test (.+?)${MODE} \\.\\.\\. (?:ok|FAILED|ignored\\b.*)$`);
+const STARTED = new RegExp(`^test (.+?)${MODE} \\.\\.\\. $`);
 
 export const BUDGET_GUIDANCE = 'Default-run tests must finish within 120 s (TEAL-544). Keep every assertion: '
   + 'lower the default case count and put the full sweep behind a *_RUNS env var, or mark the test '
@@ -61,7 +63,8 @@ export function createTestClock(capSeconds = TEST_TIME_CAP_SECONDS) {
       partial = lines.pop();
       for (const raw of lines) line(raw, now);
       const start = STARTED.exec(partial.replace(ANSI, ''));
-      if (start && serial?.name !== start[1]) serial = { name: start[1], started: now };
+      // A threaded result can arrive split after its name; a warned test keeps its warning time.
+      if (start && serial?.name !== start[1] && !warned.has(start[1])) serial = { name: start[1], started: now };
     },
     overdue(now) {
       const running = [...warned].map(([name, started]) => ({ name, started }));

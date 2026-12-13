@@ -148,17 +148,28 @@ test('node:test wrapper keeps spec output and the exit status of a passing run',
 
 test('mirror CI runs every node:test file through the budget wrapper', () => {
   const offenders = [];
+  // The wrapper's own arguments must stay separate words: `--import tsxsdk-rs/...` imports a package.
+  const malformed = (text) => /node-test\.mjs(?![\s'"])|--import tsx(?![\s'"])/.test(text);
   const workflows = resolve(root, '.github/workflows');
   for (const name of readdirSync(workflows)) {
     readFileSync(resolve(workflows, name), 'utf8').split('\n').forEach((line, index) => {
       // nx-integration runs NX's own test files inside the NX checkout, under NX's budget.
       const nxOwned = name === 'nx-integration.yml' && /nx-command\.mjs "\$GITHUB_WORKSPACE\/nx" \S+ node --test /.test(line);
-      if (!nxOwned && /node --test\b|'--test'/.test(line)) offenders.push(`${name}:${index + 1}`);
+      if ((!nxOwned && /node --test\b|'--test'/.test(line)) || malformed(line)) offenders.push(`${name}:${index + 1}`);
     });
   }
-  const scripts = (path) => Object.entries(JSON.parse(readFileSync(resolve(root, path), 'utf8')).scripts);
-  for (const path of ['package.json', 'packages/safe-cex/package.json']) {
-    for (const [name, command] of scripts(path)) if (/--test\b(?!-)/.test(command)) offenders.push(`${path}:${name}`);
+  const manifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+  const packages = ['.', ...manifest.workspaces.flatMap((pattern) => pattern.endsWith('/*')
+    ? readdirSync(resolve(root, pattern.slice(0, -2))).map((name) => `${pattern.slice(0, -1)}${name}`)
+    : [pattern])].filter((directory) => existsSync(resolve(root, directory, 'package.json')));
+  for (const directory of packages) {
+    const { scripts = {} } = JSON.parse(readFileSync(resolve(root, directory, 'package.json'), 'utf8'));
+    for (const [name, command] of Object.entries(scripts)) {
+      if (/--test\b(?!-)/.test(command) || malformed(command)) offenders.push(`${directory}:${name}`);
+    }
   }
+  assert.ok(packages.includes('sdk-rs/hosts/wasm'));
   assert.deepEqual(offenders, []);
+  assert.equal(malformed('node scripts/node-test.mjs --import tsxsdk-rs/harness/x.mjs'), true);
+  assert.equal(malformed('node scripts/node-test.mjssdk-rs/harness/x.mjs'), true);
 });

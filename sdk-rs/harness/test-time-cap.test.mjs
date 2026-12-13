@@ -4,6 +4,7 @@ import test from 'node:test';
 import { run, summarize } from './run-all-checks.mjs';
 import { createTestClock, overBudgetMessage, TEST_TIME_CAP_SECONDS } from './test-time-cap.mjs';
 
+const SINK = { write() {} };
 const HEADER = '     Running unittests src/lib.rs (target/debug/deps/demo-0013b4f8ed64625c)\n';
 
 test('the cap is 120 s and the message names the test, its duration and the *_RUNS convention', () => {
@@ -59,10 +60,29 @@ test('doctest names with spaces and ignored results are tracked; a new binary re
   assert.deepEqual(clock.overdue(1000), []);
 });
 
+test('a no_run or compile_fail doctest result clears its warning', () => {
+  for (const mode of ['compile', 'compile fail']) {
+    const clock = createTestClock();
+    clock.feed('   Doc-tests demo\ntest src/lib.rs - d (line 3) has been running for over 60 seconds\n', 60);
+    clock.feed(`test src/lib.rs - d (line 3) - ${mode} ... ok\n`, 61);
+    assert.deepEqual(clock.overdue(500), [], mode);
+    assert.deepEqual(clock.violations, [], mode);
+  }
+});
+
+test('a warned threaded result split after its name keeps its warning time', () => {
+  const clock = createTestClock();
+  clock.feed(HEADER, 0);
+  clock.feed('test slow has been running for over 60 seconds\n', 60);
+  clock.feed('test slow ... ', 121.4);
+  clock.feed('ok\n', 121.5);
+  assert.deepEqual(clock.violations.map(({ name, seconds }) => [name, seconds]), [['slow', 121.5]]);
+});
+
 test('the runner kills an over-cap test and fails the command with the cap message', async () => {
   const command = `printf 'test probe ... '; sleep 30; echo ok`;
   const started = performance.now();
-  const result = await run(command, createTestClock(1));
+  const result = await run(command, createTestClock(1), SINK);
   assert.ok(performance.now() - started < 10_000, 'terminated well before the sleep ended');
   assert.notEqual(result.code, 0);
   assert.equal(result.overBudget.length, 1);
@@ -71,7 +91,7 @@ test('the runner kills an over-cap test and fails the command with the cap messa
 });
 
 test('the runner fails an otherwise passing command whose test finished over the cap', async () => {
-  const result = await run(`echo 'test probe has been running for over 60 seconds'; echo 'test probe ... ok'`, createTestClock(30));
+  const result = await run(`echo 'test probe has been running for over 60 seconds'; echo 'test probe ... ok'`, createTestClock(30), SINK);
   assert.equal(result.code, 1);
   assert.match(summarize([result]), /probe took 6\d\.\d s/);
 });

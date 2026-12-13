@@ -72,7 +72,9 @@ export function summarize(results) {
 
 const seconds = () => performance.now() / 1000;
 
-export function run(command, clock = createTestClock()) {
+// `out` receives the command's output and annotations; tests pass a sink so their
+// deliberate violations add no error annotations to a passing job.
+export function run(command, clock = createTestClock(), out = process.stdout) {
   return new Promise((resolve) => {
     // One pipe keeps cargo's stderr headers ordered with libtest's stdout. Its own
     // process group lets the time cap kill cargo and the running test binary together.
@@ -83,7 +85,7 @@ export function run(command, clock = createTestClock()) {
     const decoder = new TextDecoder();
     let terminated = false;
     child.stdout.on('data', (chunk) => {
-      process.stdout.write(chunk);
+      out.write(chunk);
       chunks.push(chunk);
       clock.feed(decoder.decode(chunk, { stream: true }), seconds());
     });
@@ -97,8 +99,8 @@ export function run(command, clock = createTestClock()) {
       clearInterval(timer);
       const overBudget = clock.violations;
       // A terminated single-threaded test leaves `test NAME ... ` without a newline.
-      if (terminated) process.stdout.write('\n');
-      for (const violation of overBudget) console.log(`::error title=Test time cap::${overBudgetMessage(violation)}`);
+      if (terminated) out.write('\n');
+      for (const violation of overBudget) out.write(`::error title=Test time cap::${overBudgetMessage(violation)}\n`);
       const exit = code ?? (signal ? 128 : 1);
       resolve({ command, code: exit === 0 && overBudget.length ? 1 : exit, output: Buffer.concat(chunks).toString('utf8'), overBudget });
     });
