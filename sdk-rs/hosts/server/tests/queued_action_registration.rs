@@ -54,6 +54,7 @@ async fn cancellation_binding(pending: bool) {
                 resume_from: Some("fixture-resume".into()),
                 resumable: true,
                 builder_fee_exempt: false,
+                blofin_broker_id: None,
             };
             let mut session = Session::new(
                 registry.clone(),

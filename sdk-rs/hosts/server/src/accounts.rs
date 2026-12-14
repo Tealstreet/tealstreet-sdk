@@ -1278,6 +1278,8 @@ pub struct Registry {
     presence: Arc<Mutex<HashMap<String, Presence>>>,
     /// Sessions whose verified proxy token is builder-fee exempt (TEAL-571).
     builder_fee_exempt_sockets: Mutex<std::collections::HashSet<u64>>,
+    /// Sessions whose verified proxy token names a BloFin BrokerID (TEAL-634).
+    blofin_broker_sockets: Mutex<HashMap<u64, String>>,
     /// The last forced-reset repair of each (user, account, topic) in this process.
     repairs: Mutex<HashMap<(String, String, String), std::time::Instant>>,
     /// AGT-37 box -> gateway lane; `None` emits nothing and arms no timer.
@@ -1451,6 +1453,61 @@ impl Drop for BuilderFeeExemptSocket {
             .unwrap()
             .remove(&self.socket);
     }
+}
+
+/// A session whose verified proxy token carried `blofinBrokerId` (TEAL-634): BloFin
+/// accounts it builds send that BrokerID as the payload `brokerId`, until the session ends.
+pub(crate) struct BlofinBrokerSocket {
+    registry: Arc<Registry>,
+    socket: u64,
+}
+
+impl BlofinBrokerSocket {
+    pub(crate) fn mark(registry: &Arc<Registry>, socket: u64, broker_id: String) -> Self {
+        registry
+            .blofin_broker_sockets
+            .lock()
+            .unwrap()
+            .insert(socket, broker_id);
+        Self {
+            registry: registry.clone(),
+            socket,
+        }
+    }
+}
+
+impl Drop for BlofinBrokerSocket {
+    fn drop(&mut self) {
+        self.registry
+            .blofin_broker_sockets
+            .lock()
+            .unwrap()
+            .remove(&self.socket);
+    }
+}
+
+/// A private BloFin account's built options with the building session's BrokerID as
+/// `extra.blofinBrokerId`; every other build is unchanged. Init fields never reach it:
+/// `engine_options` copies an allowlist without it.
+fn with_session_blofin_broker_id(
+    options: String,
+    venue: &str,
+    public_only: bool,
+    broker_id: Option<String>,
+) -> Result<String, String> {
+    let Some(broker_id) = broker_id.filter(|_| !public_only && venue == "blofin") else {
+        return Ok(options);
+    };
+    let mut value: Value =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    let options = value.as_object_mut().ok_or("Invalid engine options")?;
+    match options.entry("extra").or_insert_with(|| json!({})) {
+        Value::Object(extra) => {
+            extra.insert("blofinBrokerId".into(), broker_id.into());
+        }
+        _ => return Err("Invalid engine options".to_owned()),
+    }
+    Ok(value.to_string())
 }
 
 /// Built engine options with the exemption switch set. Init fields never reach
@@ -1801,6 +1858,7 @@ impl Registry {
             notices: Arc::default(),
             presence: Arc::default(),
             builder_fee_exempt_sockets: Mutex::default(),
+            blofin_broker_sockets: Mutex::default(),
             repairs: Mutex::default(),
             host_notify: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1931,6 +1989,14 @@ impl Registry {
     /// Server-allocated, process-unique IDs for sockets, park holders and clients.
     pub fn next_id(&self) -> u64 {
         self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn blofin_broker_id(&self, socket: u64) -> Option<String> {
+        self.blofin_broker_sockets
+            .lock()
+            .unwrap()
+            .get(&socket)
+            .cloned()
     }
 
     pub(crate) fn builder_fee_exempt(&self, socket: u64) -> bool {
@@ -2732,6 +2798,12 @@ impl Registry {
         } else {
             options
         };
+        let options = with_session_blofin_broker_id(
+            options,
+            &venue,
+            public_only,
+            self.blofin_broker_id(socket),
+        )?;
         let identities = if let Some(resident) = &delegated {
             resident.identities().clone()
         } else {
@@ -6903,6 +6975,83 @@ pub(crate) mod tests {
         }
         assert_eq!(build_fingerprint(&claimed), build_fingerprint(&plain));
         assert!(!build_fingerprint(&claimed).contains("builderFeeExempt"));
+    }
+
+    #[test]
+    fn a_client_init_cannot_name_a_blofin_broker_id() {
+        let init = |fields: &str| {
+            let frame = format!(
+                r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"blofin","key":"k","passphrase":"p"{fields}}}}}"#
+            );
+            match serde_json::from_str::<crate::envelope::Inbound>(&frame).unwrap() {
+                crate::envelope::Inbound::Init(init) => *init,
+                _ => panic!("not an init"),
+            }
+        };
+        let plain = init("");
+        let claimed = init(
+            r#","blofinBrokerId":"SyntheticAffil02","extra":{"blofinBrokerId":"SyntheticAffil02"}"#,
+        );
+        for public_only in [false, true] {
+            assert!(
+                !engine_options(&claimed, public_only)
+                    .to_string()
+                    .contains("SyntheticAffil02")
+            );
+        }
+        assert_eq!(build_fingerprint(&claimed), build_fingerprint(&plain));
+    }
+
+    #[tokio::test]
+    async fn only_a_live_broker_session_puts_its_broker_id_on_private_blofin_builds() {
+        let registry = registry();
+        let (a, b) = (registry.next_id(), registry.next_id());
+        let marked = BlofinBrokerSocket::mark(&registry, a, "SyntheticAffil02".into());
+        assert_eq!(
+            registry.blofin_broker_id(a).as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert_eq!(registry.blofin_broker_id(b), None);
+        drop(marked);
+        assert_eq!(registry.blofin_broker_id(a), None);
+
+        let built = r#"{"key":"k","brokerAttribution":true}"#;
+        let broker = || Some("SyntheticAffil02".to_owned());
+        let options: Value = serde_json::from_str(
+            &with_session_blofin_broker_id(built.into(), "blofin", false, broker()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(options["extra"]["blofinBrokerId"], "SyntheticAffil02");
+        assert_eq!(options["key"], "k");
+        assert_eq!(options["brokerAttribution"], true);
+        for (venue, public_only, id) in [
+            ("blofin", true, broker()),
+            ("blofin", false, None),
+            ("okx", false, broker()),
+            ("bybit", false, broker()),
+        ] {
+            assert_eq!(
+                with_session_blofin_broker_id(built.into(), venue, public_only, id).unwrap(),
+                built,
+                "{venue} public_only={public_only}"
+            );
+        }
+        // An existing `extra` keeps its other keys.
+        let options: Value = serde_json::from_str(
+            &with_session_blofin_broker_id(
+                r#"{"extra":{"other":1}}"#.into(),
+                "blofin",
+                false,
+                broker(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            options["extra"],
+            json!({"other": 1, "blofinBrokerId": "SyntheticAffil02"})
+        );
+        assert!(with_session_blofin_broker_id("[]".into(), "blofin", false, broker()).is_err());
     }
 
     #[tokio::test]

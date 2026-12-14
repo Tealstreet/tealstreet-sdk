@@ -47,6 +47,9 @@ pub struct Verified {
     pub expires_at_ms: u64,
     /// The signed `builderFeeExempt` claim (TEAL-571): only JSON `true` exempts.
     pub builder_fee_exempt: bool,
+    /// The signed `blofinBrokerId` claim (TEAL-634): the BrokerID NX resolved from the
+    /// user's referring affiliate. Only a valid BrokerID is kept; anything else is none.
+    pub blofin_broker_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,12 +60,30 @@ struct Claims {
     chat_handle: Option<ChatHandle>,
     #[serde(default, deserialize_with = "exempt_claim")]
     builder_fee_exempt: bool,
+    #[serde(default, deserialize_with = "blofin_broker_claim")]
+    blofin_broker_id: Option<String>,
     exp: u64,
 }
 
 /// Anything but `true` keeps the fee, and never refuses the token.
 fn exempt_claim<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)? == serde_json::Value::Bool(true))
+}
+
+/// BloFin's payload `brokerId` as the venue accepts it: 1-32 ASCII alphanumerics.
+fn valid_blofin_broker_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Anything but a valid BrokerID string is none, and never refuses the token.
+fn blofin_broker_claim<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .filter(|id| valid_blofin_broker_id(id))
+        .map(str::to_owned))
 }
 
 fn chat_handle<'de, D: serde::Deserializer<'de>>(
@@ -127,6 +148,7 @@ impl Verifier {
                 chat_handle: claims.chat_handle,
                 expires_at_ms,
                 builder_fee_exempt: claims.builder_fee_exempt,
+                blofin_broker_id: claims.blofin_broker_id,
             })
     }
 }
@@ -250,6 +272,59 @@ mod tests {
             ),
             now * 1000,
         )
+    }
+
+    fn broker_token(claim: Option<Value>) -> (String, u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({"userId": "auth0|opaque-user", "exp": now + 3600});
+        if let Some(claim) = claim {
+            claims["blofinBrokerId"] = claim;
+        }
+        let part = |value: Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        (
+            format!(
+                "{}.{}.unsigned",
+                part(json!({"alg":"RS256","typ":"JWT"})),
+                part(claims)
+            ),
+            now * 1000,
+        )
+    }
+
+    #[test]
+    fn a_blofin_broker_id_comes_only_from_a_signed_valid_claim() {
+        let (token, now) = broker_token(Some(json!("SyntheticAffil02")));
+        let verified = Verifier::unsigned().verify(&token, now).unwrap();
+        assert_eq!(
+            verified.blofin_broker_id.as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert!(
+            Verifier::new(PROXY_PUBLIC_KEY)
+                .unwrap()
+                .verify(&token, now)
+                .is_none(),
+            "the claim never bypasses signature verification"
+        );
+        for claim in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("bad-broker")),
+            Some(json!("A".repeat(33))),
+            Some(json!(42)),
+            Some(json!({"id": "SyntheticAffil02"})),
+        ] {
+            let (token, now) = broker_token(claim.clone());
+            let verified = Verifier::unsigned().verify(&token, now).unwrap();
+            assert_eq!(verified.user_id, "auth0|opaque-user", "{claim:?}");
+            assert_eq!(verified.blofin_broker_id, None, "{claim:?}");
+        }
     }
 
     #[test]
