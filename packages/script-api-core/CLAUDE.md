@@ -769,20 +769,36 @@ entries } }` names every entry the trader can cancel (working rows and
   one's bracket can govern every lot; `withReservations` gives reservation
   order, not execution order), each bracket scope (closing its own size, or
   replacing the whole stops, earlier Full brackets, any set of the sized stops
-  and earlier Partial brackets unless it keeps them)
-  and what a flat drops (nothing, or position-scoped Full stops), each walked
-  in every order at each tied price, a fired stop
-  gone. Standalone stops survive a flat; the per-order bracket world models
-  surviving brackets, while whole-position worlds also model cancellation.
-  Unknown scope never supplies evidence for cancelling a normalized stop.
+  and earlier Partial brackets unless it keeps them) and what a flat drops
+  (nothing, position-scoped Full brackets, or every bracket), each walked in every order at each tied price, a fired stop
+  gone. Standalone stops survive a flat. A filled entry's per-order bracket
+  may survive it or go with it: Bybit cancels Partial TP/SL when the position
+  closes (TEAL-587: held 1 @ 100 beside a Full stop at 90 and a stopless buy at
+  88, a market add stopped at 86 was cleared at 30 by keeping that bracket past
+  the flat; on Bybit the buy then fills unstopped). The oracle's
+  `dropOnFlat: 'all'` is that world. Unknown scope never supplies evidence for
+  cancelling a normalized stop.
   Opening property run 80 is pinned as a master/branch control under this premise. Bybit's
   normalized `extra.stopScope` carries Full and Partial TP/SL as `position`,
   preserving their whole or sized quantities, and a native standalone stop as
   `standalone` (TEAL-528). The field names lifetime, not closing quantity. A known
   position stop cancels on flat in the strict walk, exact worlds and oracle. An
   observed flat removes it before candidate or reserved market lots can supply
-  any size. Missing scope retains the strict fallback. Full80 / sized85→95 /
-  bare90, its Partial80 variant and the standalone80 control are checked for both
+  any size. A resting entry may be cancelled or fill in part, so where an entry
+  may fill at or past the first flat reachable from the surely held size (the
+  position and heard fills, through the venue stops alone), the strict per-order
+  walk lets no position stop past that flat close anything (TEAL-575: held 1 @
+  100, a stop for 1.5 at 71, two position stops for 1 at 61.5 and stopless buys
+  at 82 and 65 read 48.52; cancel the 82 and the 65 fills unstopped). Those
+  stops then give no stopped part (`flatDroppedStops`, like `worldsUnpriced`),
+  before or after an edit: a farther edit on an unbounded trade gets no headroom
+  from one, and one moved past that flat still refuses (reviews A and B of
+  #4302, both rounds). Nor does an opening amend take headroom past the max
+  loss from such a reading (round 3), nor a closer edit credit the entries it lists
+  as beyond as already stranded (`newlyBeyond`, round 4). Fail closed: the walk may over-read where only entries before that
+  flat need them, and the listing can still clear a decision. Missing scope
+  retains the strict fallback.
+  Full80 / sized85→95 / bare90, its Partial80 variant and the standalone80 control are checked for both
   sides without an exclusion. The generated baseline stops are standalone.
   Such a book:
   venue stops (one past the market fires first, at the
@@ -811,9 +827,9 @@ entries } }` names every entry the trader can cancel (working rows and
   working beside it, as Bybit does (TEAL-559): the surviving Partial can
   flatten the trade and take the Full bracket with the position. The choice is
   listed only where another bracketed entry fills at once or is reached no
-  later (`listExactVenueWorlds` exposes the listing to tests). Such a world often
-  leaves a Partial standing once flat, so the listing is undefined more often
-  and the strict walk decides.
+  later (`listExactVenueWorlds` exposes the listing to tests). Unless the flat
+  drops every bracket, such a world often leaves a Partial standing once flat,
+  so the listing is undefined more often and the strict walk decides.
   The listing includes every combination within the same work budget; a world
   mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
