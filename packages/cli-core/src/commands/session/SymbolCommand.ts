@@ -1,4 +1,4 @@
-import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -32,10 +32,9 @@ export class SymbolCommand extends BaseCommand {
     // No connection yet (requiresConnection is false) means no markets to
     // resolve against — keep the old behaviour rather than rejecting input the
     // user cannot yet validate.
-    const exchange = ctx.exchange;
-    const resolved = exchange?.store?.markets?.length ? resolveMarketSymbol(exchange, rawSymbol) : newSymbol;
+    const resolved = resolveSymbolIfListed(ctx.exchange, rawSymbol);
     if (!resolved) {
-      return this.error(`Unknown symbol "${newSymbol}" on ${exchange?.name ?? 'this exchange'}.`);
+      return this.error(`Unknown symbol "${newSymbol}" on ${ctx.exchange?.name ?? 'this exchange'}.`);
     }
 
     ctx.adapter.setDefaultSymbol(resolved);

@@ -38,6 +38,11 @@ the account you are trading, in the account's own spelling:
   `kpepe` both select `1000PEPEUSDT` on Bybit and `KPEPE-PERP` on Hyperliquid.
 - **A multiplier is its own instrument.** `pepe` never selects `1000PEPEUSDT`,
   whose price is 1000× PEPE's; type `1000pepe`.
+- **A coin-margined (inverse) account reads a USDT or USDC symbol as its USD
+  contract**: `BTCUSDT` or a webhook's `BINANCE:BTCUSDT.P` trades `BTCUSD`
+  there, whose size is in USD contracts.
+- **A venue's own market id works too**: on Lighter `symbol 69` focuses `VVV`.
+  Order commands never read a bare number as a symbol; it is a size.
 - **No prefixes, no guesses.** `eth` never selects `ETHFIUSDT`, and a typo such
   as `BTCUSDX` is refused rather than routed to a nearby market.
 
@@ -564,8 +569,9 @@ Source: `ChartCommand.ts`.
 
 ### `symbol` &nbsp; _(aliases `sym`, `switch`)_
 
-Change the focused symbol: `switch BTCUSDT`. Bare instrument typed at the
-prompt (`BTCUSDT<enter>`) is shorthand for this.
+Change the focused symbol: `switch BTCUSDT`. A symbol typed alone at the
+prompt (`btc<enter>`, `BINANCE:BTCUSDT.P<enter>`) is shorthand for this; a bare
+number never is.
 
 A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
 [Symbols](#symbols) for every form it reads. A written quote picks that

@@ -26,3 +26,16 @@ export function resolveMarketSymbol(
   const hit = resolveMarket(input, exchange.name as ExchangeName, facts, DEFAULT_QUOTE);
   return hit ? markets[hit.index].symbol : undefined;
 }
+
+/**
+ * For commands that run before the exchange has markets (`symbol`, `whitelist`, `fatfinger`): the
+ * resolved market once markets are listed, `undefined` when they are and none matches, and the
+ * typed text uppercased while there is nothing to resolve against.
+ */
+export function resolveSymbolIfListed(
+  exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined,
+  input: string,
+): string | undefined {
+  if (!exchange?.store?.markets?.length) return input.trim().toUpperCase();
+  return resolveMarketSymbol(exchange, input);
+}

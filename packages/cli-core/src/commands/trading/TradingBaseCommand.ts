@@ -80,7 +80,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveMarketSymbol(exchange, symbol) !== undefined);
+      const listed = token
+        .split(',')
+        .every((symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined);
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;

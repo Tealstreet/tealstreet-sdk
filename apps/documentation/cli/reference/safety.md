@@ -68,8 +68,10 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-Persisted to `~/.tealstreet/fatfingers.json`. Source: `FatfingerCommand.ts`,
-`TradingBaseCommand.ts:enforceFatfinger`.
+The symbol is read the way orders read it ([Symbols](./commands.md#symbols)),
+so `fatfinger 0.5 btc` caps `BTCUSDT`; once markets are loaded, a symbol the
+exchange does not list is refused. Persisted to `~/.tealstreet/fatfingers.json`.
+Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
 
@@ -133,11 +135,14 @@ whitelist — the guard is only for the global variants.
 | Form                  | Effect                        |
 | --------------------- | ----------------------------- |
 | `whitelist`           | List                          |
-| `whitelist BTCUSDT`   | Add (uppercased before store) |
+| `whitelist btc`       | Add the market it names       |
 | `unwhitelist BTCUSDT` | Remove                        |
 | `unwhitelist all`     | Remove every entry            |
 
-Persisted to `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
+The symbol is read the way orders read it ([Symbols](./commands.md#symbols)),
+so `whitelist btc` keeps `BTCUSDT` out of `close all`; once markets are loaded,
+a symbol the exchange does not list is refused. Persisted to
+`~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---
 

@@ -32,7 +32,7 @@ function makeAdapter(): CLIPlatformAdapter {
 
 function makeExchange(): ExchangeLike {
   return {
-    name: 'test-exchange',
+    name: 'binance',
     store: {
       markets: [
         { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
@@ -96,6 +96,21 @@ describe('executeCommand — bare-instrument shorthand', () => {
     const exchange = makeExchange();
     const result = await executeCommand('btcusdt', 'ETHUSDT', undefined, exchange, adapter);
     expect(result.newSession?.currentSymbol).toBe('BTCUSDT');
+  });
+
+  it('reads any spelling safe-cex resolves (TEAL-582)', async () => {
+    for (const typed of ['btc', 'BINANCE:BTCUSDT.P', 'BTC/USDT:USDT']) {
+      const result = await executeCommand(typed, 'ETHUSDT', undefined, makeExchange(), makeAdapter());
+      expect(result.newSession?.currentSymbol, typed).toBe('BTCUSDT');
+    }
+  });
+
+  it('never reads a bare number as a market, though Lighter ids are numbers', async () => {
+    const exchange = makeExchange();
+    exchange.name = 'lighter';
+    exchange.store!.markets!.push({ id: '69', symbol: 'VVV', base: 'VVV', quote: 'USDC' } as never);
+    const result = await executeCommand('69', 'BTCUSDT', undefined, exchange, makeAdapter());
+    expect(result.handled).toBe(false);
   });
 
   it('does NOT match unknown markets — falls through to legacy router', async () => {

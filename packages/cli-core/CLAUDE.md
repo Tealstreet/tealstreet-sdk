@@ -357,7 +357,8 @@ double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 ## Symbol resolution is safe-cex `resolveMarket`, and nothing else
 
 Every typed symbol (order commands' `validateSymbols`, `transformSymbol`,
-`symbol`, `position`, `cancel`, and the `wait`/`if`/`when` conditions) goes
+`symbol` and the bare-symbol prompt shorthand, `position`, `cancel`,
+`whitelist`/`fatfinger`, and the `wait`/`if`/`when` conditions) goes
 through `utils/resolveMarketSymbol.ts`, a thin wrapper over safe-cex
 `resolveMarket` (TEAL-582) with a USDT default for a bare base and ticker
 volume for its tie-break. Do not add a local matcher beside it: the old
@@ -380,7 +381,10 @@ exchange with no `qty` ("orderQty is required" from Bybit).
 already parses as a size (`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a
 signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
 upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
-numeric market id exactly (Lighter's `69`).
+numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`
+and the prompt shorthand apply the same refusal. Conditions memoise their
+resolution per exchange and market list, because `wait` checks every 100 ms
+and an unknown symbol costs about 2 ms to refuse.
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol

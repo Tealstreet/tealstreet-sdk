@@ -227,6 +227,17 @@ describe('WaitCommand — position / long / short', () => {
     expect(r.success).toBe(true);
   });
 
+  it('reads a typed symbol through safe-cex, preferring the market held (TEAL-582)', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'BTCPERP', contracts: 1 })] });
+    ex.name = 'bybit';
+    ex.store!.markets = [
+      { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
+      { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    const r = await cmd.execute(ctx(['wait', 'position', 'btc'], ex, undefined, 'ETHUSDT'));
+    expect(r.success).toBe(true);
+  });
+
   it('zero-contract positions don\'t satisfy', async () => {
     const ex = makeExchange({
       positions: [pos({ contracts: 0 })],

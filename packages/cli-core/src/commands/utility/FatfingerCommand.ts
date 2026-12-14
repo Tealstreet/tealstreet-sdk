@@ -1,5 +1,6 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
 
 /**
  * `fatfinger`                 — list all fatfinger limits
@@ -52,7 +53,11 @@ export class FatfingerCommand extends BaseCommand {
       return this.error('Invalid size');
     }
     const symbolArg = this.getArg(ctx, 2);
-    const symbol = (symbolArg ?? ctx.symbol).toUpperCase();
+    // Orders are checked by their resolved market symbol, so `fatfinger 0.5 btc` must store BTCUSDT.
+    const symbol = symbolArg ? resolveSymbolIfListed(ctx.exchange, symbolArg) : ctx.symbol.toUpperCase();
+    if (symbolArg && !symbol) {
+      return this.error(`Unknown symbol "${symbolArg.toUpperCase()}" on ${ctx.exchange?.name}.`);
+    }
     if (!symbol) {
       this.printError(ctx, 'No symbol — pass one explicitly or focus a symbol first');
       return this.error('No symbol');
@@ -88,13 +93,15 @@ export class UnfatfingerCommand extends BaseCommand {
       return this.success();
     }
 
-    const symbol = target.toUpperCase();
-    const removed = ctx.preprocessStore.unsetFatfinger(symbol);
+    // An entry stored as typed, before the CLI resolved symbols here, is removed as typed.
+    const symbol = resolveSymbolIfListed(ctx.exchange, target) ?? target.toUpperCase();
+    const store = ctx.preprocessStore;
+    const removed = [symbol, target.toUpperCase()].find((s) => store.unsetFatfinger(s));
     if (!removed) {
       this.printWarning(ctx, `${symbol} has no fatfinger limit`);
       return this.success();
     }
-    this.printSuccess(ctx, `Removed fatfinger on ${symbol}`);
+    this.printSuccess(ctx, `Removed fatfinger on ${removed}`);
     return this.success();
   }
 }

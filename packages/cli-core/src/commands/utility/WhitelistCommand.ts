@@ -1,10 +1,11 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
 
 /**
  * `whitelist`            — list whitelisted symbols
- * `whitelist <symbol>`   — add a symbol (resolves through the focused
- *                          exchange's market list when present)
+ * `whitelist <symbol>`   — add a symbol, resolved through safe-cex on the
+ *                          focused exchange once its markets are loaded
  *
  * `unwhitelist <symbol>` — remove a symbol
  * `unwhitelist all`      — clear the whitelist
@@ -41,7 +42,9 @@ export class WhitelistCommand extends BaseCommand {
       return this.success();
     }
 
-    const symbol = target.toUpperCase();
+    // The checks compare the resolved market symbol, so `whitelist btc` must store BTCUSDT.
+    const symbol = resolveSymbolIfListed(ctx.exchange, target);
+    if (!symbol) return this.error(`Unknown symbol "${target.toUpperCase()}" on ${ctx.exchange?.name}.`);
     if (ctx.preprocessStore.isWhitelisted(symbol)) {
       this.printInfo(ctx, `${symbol} is already whitelisted`);
       return this.success();
@@ -80,13 +83,15 @@ export class UnwhitelistCommand extends BaseCommand {
       return this.success();
     }
 
-    const symbol = target.toUpperCase();
-    const removed = ctx.preprocessStore.removeFromWhitelist(symbol);
+    // An entry stored as typed, before the CLI resolved symbols here, is removed as typed.
+    const symbol = resolveSymbolIfListed(ctx.exchange, target) ?? target.toUpperCase();
+    const store = ctx.preprocessStore;
+    const removed = [symbol, target.toUpperCase()].find((s) => store.removeFromWhitelist(s));
     if (!removed) {
       this.printWarning(ctx, `${symbol} was not whitelisted`);
       return this.success();
     }
-    this.printSuccess(ctx, `Removed ${symbol} from whitelist`);
+    this.printSuccess(ctx, `Removed ${removed} from whitelist`);
     return this.success();
   }
 }
