@@ -345,7 +345,15 @@ describe('autoStopPrice', () => {
         const price = round(60_000 + sign * (50 + random() * 600));
         const size = Math.max(0.001, Math.round(random() * 50) / 1_000);
         const filled = random() < 0.3 ? Math.floor(size * 500) / 1_000 : 0;
-        orders.push(limitEntry(side, price, size, { filled, remaining: Math.round((size - filled) * 1_000) / 1_000 }));
+        // an entry sent under auto stop loss carries a stop; one with none the gate cannot price (TEAL-621)
+        const stopLoss = random() < 0.85 ? round(price + sign * (20 + random() * 400)) : undefined;
+        orders.push(
+          limitEntry(side, price, size, {
+            filled,
+            remaining: Math.round((size - filled) * 1_000) / 1_000,
+            ...(stopLoss === undefined ? {} : { stopLoss }),
+          }),
+        );
       }
       const book = enforcedRiskBook({ positions, orders });
       const legs: EnforcedRiskLeg[] =
@@ -354,6 +362,11 @@ describe('autoStopPrice', () => {
           : [];
       const result = autoStopPrice(book, side, { candidateLegs: legs });
       if (result.kind === 'none') {
+        // with an order, the gate's own reading prices it: an entry with no stop is a bracket it cannot read
+        if (result.reason === 'unknown') {
+          expect(legs.length > 0 && orders.some((order) => order.stopLoss === undefined), `run ${run}`).toBe(true);
+          continue;
+        }
         expect(['flat', 'noFit', 'pastMaxLoss']).toContain(result.reason);
         // `noFit` is the order's: the trade without it still has a stop; `pastMaxLoss` is the trade's own (TEAL-608)
         if (result.reason !== 'flat')

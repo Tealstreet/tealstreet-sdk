@@ -1527,6 +1527,24 @@ outward. Rules worth knowing:
   it was sized down. `liquidation` and `unknown` are never sized down: the
   first does not depend on size, the second cannot be priced. The search is
   bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
+- **An opening is priced by the gate itself (TEAL-621).** With
+  `candidateLegs`, each searched price asks `decideOpening` whether the order
+  fits on `autoStopBook`: the book after the host moves its stops (the side's
+  loss stops as one whole stop at the price, flat the planned stop there, each
+  entry's readable bracket there) with the price as the order's attached stop.
+  Unread brackets, the `farthestBrackets` record, reservation brackets and a
+  one-way order's closing part (`options.candidate`) are therefore read as the
+  gate reads them, so whatever `autoStopOpening` returns the gate sends
+  unchanged, in `cap` and in the ladder re-check's `refuse`
+  (`enforcedRiskAutoStop.gateParity.test.ts`). A hand-rolled second pricing
+  returned sizes the gate capped or refused. Without an order, the maintainer's
+  price still walks every entry at the price (`entryBracketsAt`). A gate
+  refusal that reads missing data is `unknown` only at the price that decides
+  the answer, never because some other probe hit it. The liquidation clamp
+  uses where liquidation lands once the order's opening part fills (today's
+  loss to liquidation spread over the larger position, never farther than
+  today's). `readEnforcedRiskBudget(..., autoStop)` reads `availableSize` from
+  `autoStopOpening`, so a host offers the size auto stop loss sends.
 - **`noFit` is the order's, `pastMaxLoss` the trade's (TEAL-608).** A failed
   search is `pastMaxLoss` when the side has no stop within its max loss even
   without `candidateLegs` (the position and its working entries alone), so no
