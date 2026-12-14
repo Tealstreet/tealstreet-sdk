@@ -1530,6 +1530,14 @@ outward. Rules worth knowing:
   it was sized down. `liquidation` and `unknown` are never sized down: the
   first does not depend on size, the second cannot be priced. The search is
   bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
+- **`noFit` is the order's, `pastMaxLoss` the trade's (TEAL-608).** A failed
+  search is `pastMaxLoss` when the side has no stop within its max loss even
+  without `candidateLegs` (the position and its working entries alone), so no
+  size can fit and `autoStopOpening` does not search one; `noFit` only when
+  the trade alone fits and the order is too big. Both used to be `noFit`, so
+  the host refused a trade already out of room as "the smallest size of this
+  order". NX's `pastMaxLossAlone` (TEAL-600) asks the same question of the
+  position with its entries and stops set aside.
 
 **`oems-core` consumes this package, never the reverse.** `rounding.ts` started
 in `oems-core`; moving the policy here would have closed a cycle

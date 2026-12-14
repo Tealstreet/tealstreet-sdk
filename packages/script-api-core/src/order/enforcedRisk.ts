@@ -3721,11 +3721,13 @@ export type EnforcedRiskAutoStop =
       readonly kind: 'none';
       /**
        * `notEnforced`: the mode does not govern this market. `flat`: no position and no entry, so no stop is needed.
-       * `unknown`: the book cannot be modelled. `noFit`: no stop past every entry keeps the max loss. `liquidation`: only
-       * a stop at or past liquidation would cover every entry. `stopLimit`: the side holds a stop-limit the host cannot
-       * move; the trader cancels it and auto stop loss places a market stop (TEAL-614).
+       * `unknown`: the book cannot be modelled. `pastMaxLoss`: the trade without `candidateLegs` (the position and its
+       * working entries) already has no stop within its max loss, so no new size can fit. `noFit`: the trade alone
+       * has one, but not with `candidateLegs` added: the order is too big. `liquidation`: only a stop at or past
+       * liquidation would cover every entry. `stopLimit`: the side holds a stop-limit the host cannot move; the trader
+       * cancels it and auto stop loss places a market stop (TEAL-614).
        */
-      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'noFit' | 'liquidation' | 'stopLimit';
+      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation' | 'stopLimit';
     };
 
 /**
@@ -3740,6 +3742,29 @@ export const autoStopPrice = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions = {},
+): EnforcedRiskAutoStop => withNoFitReason(book, side, options, searchAutoStop(book, side, options));
+
+/**
+ * A `noFit` search names whose it is (TEAL-608): the trade's own (`pastMaxLoss`) when the side has no stop within its
+ * max loss even without the order, else the order's. One more search, run only when the order did not fit.
+ */
+const withNoFitReason = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: EnforcedRiskAutoStopOptions,
+  result: EnforcedRiskAutoStop,
+): EnforcedRiskAutoStop => {
+  if (result.kind !== 'none' || result.reason !== 'noFit') return result;
+  if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
+  const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined });
+  return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : result;
+};
+
+/** `autoStopPrice`'s search, whose every failure to fit is `noFit`: the reason is named by `withNoFitReason`. */
+const searchAutoStop = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: EnforcedRiskAutoStopOptions,
 ): EnforcedRiskAutoStop => {
   const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
     kind: 'none',
@@ -3880,9 +3905,11 @@ export const autoStopOpening = (
   options: Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'> = {},
 ): EnforcedRiskAutoStopOpening => {
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
-  const at = (candidateLegs: readonly EnforcedRiskLeg[]) => autoStopPrice(book, side, { ...options, candidateLegs });
-  const whole = at(legs);
+  // the probes only ask whether a size fits; why the whole order did not is named once, below
+  const at = (candidateLegs: readonly EnforcedRiskLeg[]) => searchAutoStop(book, side, { ...options, candidateLegs });
+  const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, at(legs));
   if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
+  // a trade past its max loss fits no size, so it is not searched
   if (whole.reason !== 'noFit') return whole;
   const lotStep = book.lotStep;
   if (!validPrice(lotStep) || !(requestedSize > 0)) return whole;
