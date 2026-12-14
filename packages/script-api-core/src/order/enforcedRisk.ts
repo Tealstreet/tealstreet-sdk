@@ -2768,8 +2768,8 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   noStop: 'The trade has no stop loss.',
   notFullyStopped: 'Part of the position has no stop loss.',
   needsAttachedStop: 'Every stop is sized, so new size needs its own stop loss.',
-  overRisked: 'The trade already risks more than the max loss.',
-  exceedsMaxLoss: 'Not even one lot fits within the max loss.',
+  overRisked: 'This trade already risks more than your max loss.',
+  exceedsMaxLoss: 'Even the smallest size would take this trade past your max loss.',
   beyondLastStop: 'This order or a resting entry would fill past the last stop loss, with no stop to close it.',
   // adding a stop to it cannot clear it: a host attaches none to a resting order where `attachedStopOnResting` is
   // not true. `restingNeedsStopAdvice` adds only what the gate admits instead (TEAL-482)
@@ -2777,7 +2777,8 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
-  invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
+  invalidFeeOrBuffer:
+    "This market's fee or your safety buffer can't be read. Check the safety buffer in Trading settings.",
   unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
   pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
 };
@@ -3138,11 +3139,14 @@ const openingRefusalMessage = (
       `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why.message} Closing the position goes through.`,
     );
   }
+  // only a plain refusal says so: every closing-denied message above already names the close that goes through
+  const stillWorks =
+    decision.kind === 'refuse' && decision.reason === 'overRisked' ? ' Reducing or closing it still works.' : '';
   return riskMessage(
     { kind: 'openingRefused', params: { closing: 'none', why: why.messageInfo } },
     checked.message === WAITING_FILL_TEXT || checked.message === WAITING_ORDER_TEXT
       ? `Not sent: ${why.message}`
-      : `Not sent. ${why.message}`,
+      : `Not sent. ${why.message}${stillWorks}`,
   );
 };
 
@@ -6395,7 +6399,7 @@ const openingAmendRefusal = (
     reason === 'notOpeningOrder'
       ? riskMessage(
           { kind: 'openingAmendNotOpening', params: {} },
-          'Only an opening order is checked as an entry; a stop or close is checked as a stop edit.',
+          "This order doesn't open or add to a position, so it can't be changed here.",
         )
       : reason === 'orderNotFound'
         ? riskMessage(

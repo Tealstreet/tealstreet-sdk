@@ -203,7 +203,9 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
       positions: [openPosition(PositionSide.Long, 0.2, 60_000)],
       orders: [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })],
     });
-    expect(() => prepareCliOrder(exchange, marketBuy(0.001))).toThrow(/already risks more than the max loss/);
+    expect(() => prepareCliOrder(exchange, marketBuy(0.001))).toThrow(
+      /already risks more than your max loss\. Reducing or closing it still works\./,
+    );
   });
 });
 

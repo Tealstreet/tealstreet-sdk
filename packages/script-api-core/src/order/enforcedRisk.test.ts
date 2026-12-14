@@ -458,6 +458,11 @@ describe('R1 and R5: over-risked', () => {
     expect(budget?.remaining).toBeLessThan(0);
     expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
     expect(decide(book, marketBuy(60_000, 0.001, { attachedStop: 59_990 }))).toMatchObject({ reason: 'overRisked' });
+    // TEAL-629: a plain refusal names the way out; a closing-denied one already names its close
+    expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'cap')).toMatchObject({
+      send: false,
+      message: 'Not sent. This trade already risks more than your max loss. Reducing or closing it still works.',
+    });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
     expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
@@ -465,7 +470,7 @@ describe('R1 and R5: over-risked', () => {
       reason: 'overRisked',
       maxLossPrice: null,
       messageInfo: expect.any(Object),
-      message: 'Stop not moved farther. The trade already risks more than the max loss. Moving it closer still works.',
+      message: 'Stop not moved farther. This trade already risks more than your max loss. Moving it closer still works.',
     });
   });
 
@@ -527,7 +532,7 @@ describe('R1 and R5: over-risked', () => {
           kind: 'refuse',
           reason: 'overRisked',
           maxLossPrice: null,
-          message: expect.stringContaining('The trade already risks more than the max loss.'),
+          message: expect.stringContaining('This trade already risks more than your max loss.'),
         });
       }
       expect(editStop(half, side, 'half', stop, 'refuse')).toMatchObject({ kind: 'allow' });
@@ -2161,7 +2166,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
       send: false,
       decision: { reason: 'restingNeedsStop' },
       messageInfo: expect.any(Object),
-      message: `${NO_ATTACH} A market order would not be sent either. Not even one lot fits within the max loss.`,
+      message: `${NO_ATTACH} A market order would not be sent either. Even the smallest size would take this trade past your max loss.`,
     });
     expect(decide(book, marketBuy(60_000, 0.01))).toMatchObject({ reason: 'exceedsMaxLoss' });
   });
@@ -6592,7 +6597,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
             messageInfo: expect.any(Object),
             message: shows
               ? "Entry's stop loss not moved farther. That price risks more than the max loss. Moving it closer still works."
-              : "Entry's stop loss not added. The trade already risks more than the max loss.",
+              : "Entry's stop loss not added. This trade already risks more than your max loss.",
           });
           // answered, the amend's bracket still counts until the reservation leaves
           const answered = acknowledgeSend(amended, 'a1', { readAfter: 1, accepted: true });
@@ -8035,7 +8040,7 @@ describe('order shapes the walk must read correctly', () => {
           messageInfo: expect.any(Object),
           message:
             'Not sent: orders already working close the position first, so this order would open. ' +
-            'The trade already risks more than the max loss. A reduce-only close goes through.',
+            'This trade already risks more than your max loss. A reduce-only close goes through.',
         });
       }
     });
@@ -9483,7 +9488,7 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'invalidFeeOrBuffer',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. ${way}`,
+          message: `Stop not moved. This market's fee or your safety buffer can't be read. Check the safety buffer in Trading settings. ${way}`,
         });
         const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
         expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({
@@ -9513,7 +9518,7 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'overRisked',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: 'Stop not moved farther. The trade already risks more than the max loss.',
+          message: 'Stop not moved farther. This trade already risks more than your max loss.',
         });
       });
     }

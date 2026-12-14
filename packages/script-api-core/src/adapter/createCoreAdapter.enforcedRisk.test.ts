@@ -95,9 +95,9 @@ describe('createCoreAdapter enforced risk admission', () => {
 
   it('sends nothing when the host refuses (nothing fits)', async () => {
     const f = fixture(() => {
-      throw new Error('Not sent. Not even one lot fits within the max loss.');
+      throw new Error('Not sent. Even the smallest size would take this trade past your max loss.');
     });
-    await expect(f.adapter.placeOrder(limit(2), 'main')).rejects.toThrow('Not even one lot fits');
+    await expect(f.adapter.placeOrder(limit(2), 'main')).rejects.toThrow('Even the smallest size');
     expect(f.sent).toEqual([]);
   });
 

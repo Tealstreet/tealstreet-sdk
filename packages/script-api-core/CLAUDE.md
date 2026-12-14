@@ -1079,7 +1079,9 @@ entries } }` names every entry the trader can cancel (working rows and
   admits now (round 17: adding a stop to the order cannot clear it; TEAL-482,
   above).
   A refused one-way flip sends nothing; its message says a reduce-only close
-  goes through.
+  goes through. A plain `overRisked` opening refusal adds that reducing or
+  closing still works; the closing-denied variants already name their close,
+  so the shared `REFUSAL_TEXT` stays free of it (TEAL-629).
 - **Every admitted opening send reserves** (design §4.4): market, limit,
   conditional, each scaled leg, chase and TWAP. `reserveSend` must run in the
   same synchronous step as the `enforceOpeningRisk` that admitted it, with no

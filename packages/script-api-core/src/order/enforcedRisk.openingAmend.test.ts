@@ -178,6 +178,7 @@ describe('decideOpeningAmend (TEAL-476): a risk-adding amend of a resting entry 
           expect(decideOpeningAmend(book(), amend, 'snap')).toMatchObject({
             kind: 'refuse',
             reason: 'notOpeningOrder',
+            message: "Order not changed. This order doesn't open or add to a position, so it can't be changed here.",
           });
         }
       });
