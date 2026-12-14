@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderStopScope, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { decideEnforcedRisk, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, decideOpeningAmend, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
   limitEntry,
@@ -168,6 +168,34 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       for (const mode of ['refuse', 'snap'] as const) {
         const decision = decideStopEdit(book, side, { ...edit, reduceOnly: true }, mode);
         expect(decision.kind === 'allow' || (decision.kind === 'snap' && decision.price === at(to))).toBe(false);
+      }
+    });
+
+    /**
+     * Round 3 of #4302: an opening amend took `max(maxLoss, loss before)` from a reading that set stops aside, which
+     * over-reads (110.26 where the venue is 70.30). Moving the buy at 85 to 92 took the venue to 77.30 past 20.
+     */
+    it(`${side}: an opening amend gets no headroom from a reading with stops set aside (review A of #4302)`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, precision: { amount: 0.5, price: 0.01 } },
+          bufferBps: 5,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 20 },
+          positions: [openPosition(side, 1, 100)],
+          orders: [
+            stopOrder(side, at(90), 1, { id: 'p90', ...positionScope }),
+            stopOrder(side, at(80), 1, { id: 'p80', ...positionScope }),
+            stopOrder(side, at(40), 0, { id: 'standalone', extra: { stopScope: OrderStopScope.Standalone } }),
+            limitEntry(side, at(95), 1, { id: 'bare95' }),
+            limitEntry(side, at(85), 1, { id: 'bare85' }),
+          ],
+        }),
+        bracketStopOf: knownStopless,
+      };
+      for (const mode of ['refuse', 'snap'] as const) {
+        const decision = decideOpeningAmend(book, { orderId: 'bare85', toPrice: at(92), toNativeSize: 1 }, mode);
+        expect(decision.kind).not.toBe('allow');
       }
     });
 

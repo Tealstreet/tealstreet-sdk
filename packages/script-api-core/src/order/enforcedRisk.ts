@@ -6063,7 +6063,9 @@ export const decideOpeningAmend = (
     modelTrade(projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price)), side, policy, position);
   const before = modelTrade(book, side, policy, position);
   if (before.unknown) return openingAmendRefusal(before.unknown, {}, before.unknownBracketEntries);
-  const ceiling = Math.max(before.maxLoss, Number.isFinite(before.committedLoss) ? before.committedLoss : 0);
+  // a reading with stops set aside past a flat over-reads the venue, so it gives no headroom (round 3 of #4302)
+  const headroom = Number.isFinite(before.committedLoss) && !before.flatDroppedStops ? before.committedLoss : 0;
+  const ceiling = Math.max(before.maxLoss, headroom);
   const fitsAt = (nativeSize: number, price: number) => {
     const model = modelAt(nativeSize, price);
     return !model.unknown && Number.isFinite(model.committedLoss) && model.committedLoss <= ceiling + LOSS_EPSILON;
