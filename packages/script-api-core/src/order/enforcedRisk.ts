@@ -663,6 +663,11 @@ interface TradeModel {
    */
   readonly worldsUnpriced?: true;
   /**
+   * The per-order walk set aside position stops a flat may cancel first (TEAL-575): its slices omit them, so they
+   * supply no stopped-part bound.
+   */
+  readonly flatDroppedStops?: true;
+  /**
    * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
    * record), the candidate's excepted. A resting part riding the position is sent with it attached.
    */
@@ -1383,6 +1388,25 @@ const walkTrade = (
     };
   const walkOrder = ordering(() => false);
   walkItems.sort(walkOrder);
+  // A flat cancels position-scoped stops, and any resting entry may be cancelled or fill in part: the trade may go flat
+  // at the first stop that closes what is surely held. Past it those stops close nothing an entry filling there opens
+  // (TEAL-575: cancelling a buy at 82 lets a stop for 1.5 flatten 1 and strand a buy at 65 below two Partial stops).
+  const sureWalk = walkToFlat<WalkItem>(
+    { size: position.nativeSize + heardSize, entryPrice: reference },
+    walkItems.filter((item) => item.role === 'stop'),
+    (item) => item.remaining,
+  ).at(-1);
+  const sureFlat = sureWalk && sureWalk.sizeAfter <= EPSILON ? sureWalk.order : undefined;
+  // a stop fires on a touch, so an entry at its price fills after it
+  const fillsAtOrPast = (price: number) => sureFlat !== undefined && !reachedAfter(sureFlat.price, price);
+  const entryPastFlat =
+    walkItems.some((item) => item.role === 'entry' && fillsAtOrPast(item.price)) ||
+    variants.some(({ places }) => places.some((place) => place !== undefined && fillsAtOrPast(place)));
+  const perOrderItems =
+    sureFlat === undefined || !entryPastFlat
+      ? walkItems
+      : walkItems.filter((item) => item.role !== 'stop' || !item.position || walkOrder(sureFlat, item) >= 0);
+  const flatDroppedStops = perOrderItems.length < walkItems.length;
   /** A stop of `size` at `price`, or at `from` where that is past it (a bracket through its fill fires there). */
   const bracketStop = (price: number, size: number, from: number, atOwnFill = false): WalkStop => {
     const at = fartherOf(side, price, from) as number;
@@ -1557,7 +1581,7 @@ const walkTrade = (
     worldCommitted: number,
     bounding = false,
   ) => {
-    const items = [...walkItems, ...entries].sort(walkOrder);
+    const items = [...perOrderItems, ...entries].sort(walkOrder);
     const ownBrackets = ownBracketsOf(items);
     const startSize = worldLots.reduce((total, lot) => total + lot.size, 0);
     const phases = (order: WalkOrder, sorted: readonly WalkItem[] = [...items].sort(order)) =>
@@ -2228,6 +2252,7 @@ const walkTrade = (
     beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
     ...(worldsUnpriced ? { worldsUnpriced } : {}),
+    ...(flatDroppedStops ? { flatDroppedStops } : {}),
     venueFloor,
     ...(entryFills.length > 0 ? { entryFills } : {}),
   };
@@ -3570,10 +3595,11 @@ export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: Positio
 
 /**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
- * the walk does not price, or term worlds that exceed the search without a bound, nothing is: Infinity.
+ * the walk does not price, term worlds that exceed the search without a bound, or position stops a flat may cancel
+ * first (TEAL-575, reviews A and B of #4302), nothing is: Infinity.
  */
 const stoppedLoss = (model: TradeModel) =>
-  Number.isFinite(model.committedLoss) || model.worldsUnpriced
+  Number.isFinite(model.committedLoss) || model.worldsUnpriced || model.flatDroppedStops
     ? model.committedLoss
     : model.slices.reduce((total, s) => total + s.loss, 0);
 
@@ -4532,7 +4558,8 @@ const memoWalks = (walk: (excluded: ReadonlySet<EntrySource>) => TradeModel) => 
  * stranded (review A B2). The whole-position view of `was` never counts: it may over-read an entry as beyond, and the
  * edit can then strand it for real (round 3b). With `alone`, also each entry a view finds beyond walked on its own after the edit where the
  * same view of it on its own before did not: beside others, a view may blame entries the edit then strands in the world
- * where the others are cancelled (review A B1, round 3).
+ * where the others are cancelled (review A B1, round 3). A `was` reading with stops set aside past the flat credits nothing:
+ * it lists entries as beyond that the edit then strands for real (#4302 review B).
  */
 const newlyBeyond = (
   was: TradeModel,
@@ -4551,14 +4578,16 @@ const newlyBeyond = (
       old?.model.unknown !== undefined ||
       Object.entries(model.beyondByView ?? {}).some(
         ([view, causes]) =>
-          foundBeyond(causes, cause) && !(old && foundBeyond(old.model.beyondByView?.[view], old.cause)),
+          foundBeyond(causes, cause) &&
+          !(old && !old.model.flatDroppedStops && foundBeyond(old.model.beyondByView?.[view], old.cause)),
       );
     if (fresh) found.push(cause);
     if (firstOnly && found.length > 0) return found;
   }
   for (const [view, causes] of Object.entries(now.beyondByView ?? {})) {
     // the whole-position view may over-read an entry as beyond; that never credits it as stranded already (round 3b)
-    const before = [...already, ...(view.endsWith('wholePosition') ? [] : (was.beyondByView?.[view] ?? []))];
+    const credited = !view.endsWith('wholePosition') && !was.flatDroppedStops;
+    const before = [...already, ...(credited ? (was.beyondByView?.[view] ?? []) : [])];
     for (const cause of causes) {
       if (!before.some((old) => same(old, cause)) && !found.some((seen) => seen.source === cause.source))
         found.push(cause);
@@ -4944,7 +4973,11 @@ type ExactEntry = {
 };
 /** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
 type ExactScope = 'perOrder' | ReadonlySet<string>;
-type ExactDrop = 'none' | 'all';
+/**
+ * What a flat trade drops besides position-scoped venue stops: nothing, its position-scoped (Full) brackets, or every
+ * bracket (Bybit cancels Partial TP/SL with the position too, TEAL-587).
+ */
+type ExactDrop = 'none' | 'position' | 'all';
 /**
  * A quantity in each of a world's fill configurations: first every entry that may fill in part filled wholly, then each
  * such entry alone filled at one lot. With the same flattening branches, total held and each stop's closed size are
@@ -4992,7 +5025,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
  * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
- * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
+ * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
+ * survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
  * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
@@ -5163,7 +5197,7 @@ const exactVenueWorlds = (
       scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
     }
   }
-  const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
+  const drops: readonly ExactDrop[] = bracketed ? ['none', 'position', 'all'] : ['none'];
   function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
     const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
     if (entry === undefined) {
@@ -5275,7 +5309,9 @@ const exactVenueWorlds = (
         });
         let rest = live.filter((other) => other !== stop);
         if (flat) {
-          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
+          rest = rest.filter((other) =>
+            other.bracket ? drop === 'none' || (drop === 'position' && !other.position) : !other.position,
+          );
         }
         walk(
           held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
@@ -5327,7 +5363,10 @@ const exactVenueWorlds = (
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
         for (const scopes of bracketScopes(filled)) {
-          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
+          // with no per-order bracket filled, dropping every bracket is the position world again
+          const perOrder = [...scopes.values()].includes('perOrder');
+          for (const drop of drops)
+            if (drop !== 'all' || perOrder) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
     }
@@ -5904,7 +5943,8 @@ const decideStopEditModelled = (
   // that bounds it is held to the max loss as usual. A fixed quote max loss converts at the stop's exit, so the proposed
   // exit sets the cap.
   const leftUnbounded = surelyUnboundedBefore && !Number.isFinite(after.committedLoss);
-  const bound = boundBefore(before, beforeLoss);
+  // a stopped part the walk cannot price before (stops set aside past a flat) gives no headroom (round 2 of #4302)
+  const bound = boundBefore(before, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity);
   if (
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&

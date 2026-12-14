@@ -443,3 +443,10 @@ walk, so a position stop cannot protect an entry that fills after a sized stop
 has flattened the position. See Bybit's [trading-stop contract](https://bybit-exchange.github.io/docs/v5/position/trading-stop).
 The TS reference adapters (`bybitStopScopes` in `packages/safe-cex/src/__tests__/reference/bybit`)
 normalize the same scopes, and `enforcedRisk.bybitStopScope.test.ts` feeds their rows to the gate.
+
+Measured live 2026-12-14 (XRPUSDT, one-way, TEAL-575/TEAL-587): a reduce-only market close
+larger than the position flattened it, and in the same millisecond Bybit deactivated with
+`cancelType: CancelByTpSlTsClear` the `PartialStopLoss` a filled market add's attached stop
+became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
+reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
+attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
