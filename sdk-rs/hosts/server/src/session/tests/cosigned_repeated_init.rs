@@ -202,12 +202,13 @@ async fn resumed_cosigned_socket_keeps_snapshot_path_after_resident_upgrade() {
     let mut resident = Resident::start(&f, &mut Device::default()).await;
     let mut previous = resident.session.take().unwrap();
     previous.identity.resumable = true;
-    let from = previous.resume_id.clone();
+    let (from, proof) = (previous.resume_id.clone(), previous.resume_proof.clone());
     previous.close();
     let (mut session, _sent) = candidate(&f, "alice");
     session.identity.resumable = true;
     session.identity.resume_from = Some(from);
     session.open().await;
+    session.present_resume_proof(&proof).await;
     assert_eq!(
         session.joined["acct"].admitted_mode,
         envelope::AccountSigningMode::Cosigned

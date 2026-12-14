@@ -1046,6 +1046,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                 out,
             );
             session.open().await;
+            session.present_resume_proof("synthetic-proof").await;
             let socket = session.socket;
             // The token lapses once the resume holds the account, while it awaits the join.
             let account = f.account.clone();

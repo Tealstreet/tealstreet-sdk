@@ -653,7 +653,7 @@ async fn shared_admission_retains_the_cosigned_resume_window() {
     let mut resident = Resident::start(&f, &mut device).await;
     let mut previous = resident.session.take().unwrap();
     previous.identity.resumable = true;
-    let from = previous.resume_id.clone();
+    let (from, proof) = (previous.resume_id.clone(), previous.resume_proof.clone());
     previous.close();
     let (mut elapsed, _elapsed_sent) = candidate(&f, "alice");
     elapsed.identity.resumable = true;
@@ -668,6 +668,7 @@ async fn shared_admission_retains_the_cosigned_resume_window() {
     resumed.identity.resume_from = Some(from);
     let mut done = resumed.take_verified();
     resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
     assert!(Arc::ptr_eq(
         &resident.account,
         &resumed.joined["acct"].account
@@ -680,6 +681,105 @@ async fn shared_admission_retains_the_cosigned_resume_window() {
         &resident.account,
         &resumed.joined["acct"].account
     ));
+    resumed.identity.resumable = false;
+    resumed.close();
+}
+
+#[tokio::test]
+async fn cosigned_resume_needs_the_parking_proof_not_only_the_url_id() {
+    let f = fixture_with_auth(true).await;
+    let mut device = Device::default();
+    let mut resident = Resident::start(&f, &mut device).await;
+    let mut previous = resident.session.take().unwrap();
+    previous.identity.resumable = true;
+    let (from, proof) = (previous.resume_id.clone(), previous.resume_proof.clone());
+    previous.close();
+    // TEAL-376: the resume id rides the URL. Without the in-band proof, no account is
+    // re-held and the signer is not handed to this socket; a fresh init would need a probe.
+    for presented in [None, Some("synthetic-wrong-proof")] {
+        let (mut thief, mut sent) = candidate(&f, "alice");
+        thief.identity.resumable = true;
+        thief.identity.resume_from = Some(from.clone());
+        thief.open().await;
+        assert!(sent.try_recv().is_err(), "the session frame waits for the first frame");
+        match presented {
+            Some(wrong) => thief.present_resume_proof(wrong).await,
+            None => thief
+                .handle(r#"{"t":"perf","d":{"level":1}}"#)
+                .await
+                .unwrap(),
+        }
+        let session: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(session["t"], "session");
+        assert_eq!(session["d"]["resumed"], false);
+        assert!(thief.joined.is_empty());
+        assert!(f.registry.held("alice", "acct", thief.socket).is_none());
+        assert_ne!(resident.link.socket(), thief.socket);
+        thief.init(init(Some("thief"))).await.unwrap();
+        assert!(thief.pending_verifications.contains_key("acct"), "a fresh init proves its key");
+        thief.identity.resumable = false;
+        thief.close();
+    }
+    let (mut resumed, _sent) = candidate(&f, "alice");
+    resumed.identity.resumable = true;
+    resumed.identity.resume_from = Some(from);
+    resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
+    assert!(Arc::ptr_eq(
+        &resident.account,
+        &resumed.joined["acct"].account
+    ));
+    assert_eq!(resident.link.socket(), resumed.socket);
+    resumed.identity.resumable = false;
+    resumed.close();
+}
+
+#[tokio::test]
+async fn a_live_session_is_taken_over_only_with_its_in_band_proof() {
+    let f = fixture_with_auth(true).await;
+    let (mut live, _live_sent) = candidate(&f, "alice");
+    live.identity.resumable = true;
+    live.open().await;
+    let (from, proof, taken_over) = (
+        live.resume_id.clone(),
+        live.resume_proof.clone(),
+        live.taken_over(),
+    );
+    for presented in [None, Some("synthetic-wrong-proof")] {
+        let (mut thief, _sent) = candidate(&f, "alice");
+        thief.identity.resumable = true;
+        thief.identity.resume_from = Some(from.clone());
+        thief.open().await;
+        match presented {
+            Some(wrong) => thief.present_resume_proof(wrong).await,
+            None => thief
+                .handle(r#"{"t":"perf","d":{"level":1}}"#)
+                .await
+                .unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), taken_over.notified())
+                .await
+                .is_err(),
+            "the URL id alone never closes a live socket (TEAL-376)"
+        );
+        thief.identity.resumable = false;
+        thief.close();
+    }
+    // The live socket's loop, as http.rs runs it: it closes when told it was taken over.
+    let closer = tokio::spawn(async move {
+        taken_over.notified().await;
+        live.close();
+    });
+    let (mut resumed, _sent) = candidate(&f, "alice");
+    resumed.identity.resumable = true;
+    resumed.identity.resume_from = Some(from);
+    resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
+    tokio::time::timeout(Duration::from_secs(5), closer)
+        .await
+        .expect("the proof takes the live session over")
+        .unwrap();
     resumed.identity.resumable = false;
     resumed.close();
 }
@@ -727,13 +827,14 @@ async fn shared_admission_delegated_resume_uses_a_pending_init() {
     resident.init(request).await.unwrap();
     super::super::finish(&mut resident, &mut ready).await;
     let account = resident.joined["acct"].account.clone();
-    let from = resident.resume_id.clone();
+    let (from, proof) = (resident.resume_id.clone(), resident.resume_proof.clone());
     resident.close();
     let (mut resumed, mut sent) = candidate(&f, "alice");
     resumed.identity.resumable = true;
     resumed.identity.resume_from = Some(from);
     let mut done = resumed.take_verified();
     resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
     assert!(resumed.joined.is_empty());
     assert!(f.registry.held("alice", "acct", resumed.socket).is_none());
     assert!(account.handle.disposal_cause().is_none());
@@ -800,7 +901,7 @@ async fn shared_admission_uses_a_probe_after_the_resume_window() {
     let mut resident = Resident::start(&f, &mut device).await;
     let mut previous = resident.session.take().unwrap();
     previous.identity.resumable = true;
-    let from = previous.resume_id.clone();
+    let (from, proof) = (previous.resume_id.clone(), previous.resume_proof.clone());
     previous.close();
     tokio::time::timeout(Duration::from_secs(5), async {
         while f.registry.account_count() != 0 {
@@ -813,6 +914,7 @@ async fn shared_admission_uses_a_probe_after_the_resume_window() {
     session.identity.resumable = true;
     session.identity.resume_from = Some(from);
     session.open().await;
+    session.present_resume_proof(&proof).await;
     assert!(session.joined.is_empty());
     session.init(init(Some("fresh"))).await.unwrap();
     assert!(session.pending_verifications.contains_key("acct"));

@@ -123,8 +123,10 @@ pub struct Session {
     pub socket: u64,
     sign_responses: crate::signing_diagnostics::ReplyMisses,
     pub resume_id: String,
-    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54).
+    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54) and every resume (TEAL-376).
     resume_proof: String,
+    /// A presented resume waits for the socket's first frame, which must carry the parking proof.
+    resume_pending: bool,
     out: Out,
     joined: HashMap<String, Joined>,
     /// Current fallback reply registration, independent of live account authority.
@@ -297,6 +299,7 @@ impl Session {
             sign_responses: crate::signing_diagnostics::ReplyMisses::new(socket),
             resume_id: crate::accounts::resume_id(),
             resume_proof: crate::accounts::resume_id(),
+            resume_pending: false,
             out,
             joined: HashMap::new(),
             registration_outputs: HashMap::new(),
@@ -1106,12 +1109,43 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
+        if let Some(user) = &self.identity.user {
+            self.taken_over = self
+                .registry
+                .open_session(&self.resume_id, user, &self.resume_proof);
+        }
+        if self.identity.user.is_some() && self.identity.resume_from.is_some() {
+            // The resume id rides the URL; resuming waits for the first frame's in-band proof.
+            self.resume_pending = true;
+            return;
+        }
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            false,
+            &self.resume_proof,
+            &[],
+        ));
+    }
+
+    /// A presented resume's first frame, as the client sends it: the parking session's proof.
+    #[cfg(test)]
+    pub(crate) async fn present_resume_proof(&mut self, proof: &str) {
+        let frame = serde_json::json!({"t": "resume", "d": {"resumeProof": proof}});
+        self.handle(&frame.to_string()).await.unwrap();
+    }
+
+    /// The first frame after a presented resume. Only the parking session's in-band proof
+    /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
+    async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
         if let (Some(from), Some(user), Some(token)) = (
             self.identity.resume_from.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
-        ) {
+        ) && self.admission_token_valid()
+            && !self.router_fenced()
+            && self.registry.resume_proven(&from, &user, proof)
+        {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {
@@ -1180,9 +1214,6 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
-        }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
             resumed,
@@ -1279,6 +1310,15 @@ impl Session {
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
         self.frame_received = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.resume_pending) {
+            let resume = envelope::resume_frame(text);
+            self.finish_resume(resume.as_ref().and_then(Option::as_deref))
+                .await;
+            if resume.is_some() {
+                self.frame_received = None;
+                return Ok(());
+            }
+        }
         let handled = self.handle_frame(text).await;
         self.frame_received = None;
         handled
@@ -5660,6 +5700,7 @@ mod tests {
                 refuse(&account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 refuse(&account);
                 settle().await;
 
@@ -5675,6 +5716,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut errors = Vec::new();
                 let mut resumed = false;
@@ -5782,6 +5824,7 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
@@ -5794,6 +5837,7 @@ mod tests {
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 session.handle(r#"{"t":"ping"}"#).await.ok();
                 settle().await;
@@ -5927,8 +5971,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
 
@@ -5971,8 +6017,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
                 session.handle(NUKE_CALL).await.ok();
@@ -6030,6 +6078,7 @@ mod tests {
                 refuse();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let frames = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = frames.clone();
                 let outbox: Outbox = Arc::new(move |frame| {
@@ -6130,6 +6179,7 @@ mod tests {
                 );
                 // Its drop is seen: signing hands over, which attaches and marks it heard.
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 assert_eq!(crate::accounts::tests::signing(&account), Some(3));
                 // Raised with the tab parked: only the second device can be told now.
                 refuse();
@@ -6149,6 +6199,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut replayed = 0;
                 while let Ok(frame) = sent.try_recv() {
@@ -6200,6 +6251,7 @@ mod tests {
                     .unwrap();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let resume = |from: &str| Identity {
                     user: Some("u".into()),
                     chat_handle: None,
@@ -6223,14 +6275,16 @@ mod tests {
                     out,
                 );
                 first.open().await;
+                first.present_resume_proof("proof-r1").await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "replayed to the first resume");
-                let dead = first.resume_id.clone();
+                let (dead, dead_proof) = (first.resume_id.clone(), first.resume_proof.clone());
                 first.close();
                 let (out, mut sent, _) = Out::channel(64);
                 let mut second =
                     Session::new(registry, Arc::new(Metrics::default()), resume(&dead), out);
                 second.open().await;
+                second.present_resume_proof(&dead_proof).await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "no frame came back: replayed again");
             })
@@ -6338,6 +6392,7 @@ mod tests {
                     out,
                 );
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
                     serde_json::to_string(&init).unwrap()

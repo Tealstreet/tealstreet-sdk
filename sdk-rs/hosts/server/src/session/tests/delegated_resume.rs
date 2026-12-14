@@ -130,12 +130,13 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     );
     let cold = handover(&mut first, &mut sent, &vector, &bytes).await;
     let account = registry.held(USER, ACCOUNT, first.socket).unwrap();
-    let parked_id = first.resume_id.clone();
+    let (parked_id, first_proof) = (first.resume_id.clone(), first.resume_proof.clone());
     first.close();
 
     // Before: today's client re-hands-over the key and the box re-runs the probe.
     let (mut second, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     second.open().await;
+    second.present_resume_proof(&first_proof).await;
     assert_eq!(
         session_frame(&mut sent).await["delegatedResume"],
         json!([ACCOUNT])
@@ -157,6 +158,7 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     // After: the resume init claims the parked label with no handover or probe.
     let (mut third, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     third.open().await;
+    third.present_resume_proof(&proof).await;
     assert_eq!(
         session_frame(&mut sent).await["delegatedResume"],
         json!([ACCOUNT])
@@ -221,6 +223,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     let mallory = "synthetic-tenant:mallory";
     let (mut other, mut sent) = resumable(registry.clone(), mallory, Some(parked_id.clone()));
     other.open().await;
+    other.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await
@@ -232,6 +235,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
 
     let (mut owner, mut sent) = resumable(registry.clone(), USER, Some(parked_id.clone()));
     owner.open().await;
+    owner.present_resume_proof(&proof).await;
     let frame = session_frame(&mut sent).await;
     assert_eq!(frame["delegatedResume"], json!([ACCOUNT]));
     assert_eq!(frame["resumeProof"], owner.resume_proof.as_str());
@@ -277,6 +281,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     // A second socket presenting the already-consumed id gets nothing.
     let (mut late, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     late.open().await;
+    late.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await
@@ -308,6 +313,7 @@ async fn delegated_resume_after_grace_requires_a_handover() {
 
     let (mut late, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     late.open().await;
+    late.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await

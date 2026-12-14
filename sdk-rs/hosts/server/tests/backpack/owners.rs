@@ -151,11 +151,12 @@ async fn proof(same_owner: bool) -> Result {
     let late_a = signature(&mut page, &mut a, 101).await?;
     assert!(a.wire.try_recv().is_err(), "A is awaiting its signature");
     let resume = page.resume_id.clone().ok_or("missing resume")?;
+    let proof = page.resume_proof.clone().ok_or("missing resume proof")?;
     page.close().await;
 
     // Authenticate the replacement while A's signing future remains pending.
     let user = if same_owner { "user-a" } else { "user-b" };
-    let mut replacement = sessions::Page::open(&address, &token(user), Some(&resume)).await;
+    let mut replacement = sessions::Page::open(&address, &token(user), Some((&resume, &proof))).await;
     let session = replacement
         .seen
         .iter()

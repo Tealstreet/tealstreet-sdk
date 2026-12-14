@@ -773,6 +773,17 @@ field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
 
+## Reconnect resume needs the in-band proof
+
+TEAL-376: `resume=<id>` rides the URL with the proxy token, so it alone never
+resumes or takes over a session, COSIGNED included. A socket that presents it
+sends `resume {resumeProof}` as its first frame; `open()` registers the socket's
+own proof and defers the session frame until then, and `finish_resume` checks
+`Registry::resume_proven` (the parked entry's bound proof, else the open
+session's) before `resume` or `take_over`. Any other first frame gets
+`session {resumed:false}` and is then handled normally. `Parked::expires_at`
+makes the 60-second grace a deadline at every claim, independent of its timer.
+
 ## DELEGATED reconnect resume
 
 AGT-54: a reconnect inside the 60-second resume grace re-attaches a parked

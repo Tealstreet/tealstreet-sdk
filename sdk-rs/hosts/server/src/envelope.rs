@@ -945,6 +945,12 @@ pub fn session_with_delegated(
     envelope("session", data)
 }
 
+/// A `{"t":"resume","d":{"resumeProof":..}}` frame: `Some` with its proof, if any.
+pub fn resume_frame(text: &str) -> Option<Option<String>> {
+    let frame = serde_json::from_str::<Value>(text).ok()?;
+    (frame["t"] == "resume").then(|| frame["d"]["resumeProof"].as_str().map(str::to_owned))
+}
+
 /// The `resume` init found nothing to claim; the client falls back to a handover.
 pub fn init_resume_unavailable(account_name: &str) -> String {
     msg(
