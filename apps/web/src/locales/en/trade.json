@@ -21,7 +21,7 @@
     "enforced-risk-auto-sl-badge": "Auto SL",
     "enforced-risk-auto-sl-locked": "Auto stop loss keeps this stop at your max loss. Turn it off in Trading settings to move it.",
     "enforced-risk-auto-sl-excluded-tag": "Excluded from Auto SL",
-    "enforced-risk-auto-sl-excluded-tooltip": "This position was already past its max loss when Auto SL was turned on, so Auto SL won’t manage it. Your own stops stay. Your next trade on this market is managed as usual once this position closes.",
+    "enforced-risk-auto-sl-excluded-tooltip": "This position was already past its max loss when Auto SL was turned on, so Auto SL won’t manage it or change its orders. Your next trade on this market is managed as usual once this position closes.",
     "enforced-risk-auto-sl-excluded-ticket": "Excluded from Auto SL: this side was already past its max loss when Auto SL was turned on.",
     "enforced-risk-auto-sl-confirm-title": "Turn on auto stop loss?",
     "enforced-risk-auto-sl-confirm-body": "Auto stop loss keeps one stop per trade at your max loss. Each trade keeps its stop, moved to that price. These other stops of yours will be cancelled:",
