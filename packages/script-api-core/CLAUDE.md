@@ -778,7 +778,8 @@ entries } }` names every entry the trader can cancel (working rows and
   before or after an edit: a farther edit on an unbounded trade gets no headroom
   from one, and one moved past that flat still refuses (reviews A and B of
   #4302, both rounds). Nor does an opening amend take headroom past the max
-  loss from such a reading (round 3). Fail closed: the walk may over-read where only entries before that
+  loss from such a reading (round 3), nor a closer edit credit the entries it lists
+  as beyond as already stranded (`newlyBeyond`, round 4). Fail closed: the walk may over-read where only entries before that
   flat need them, and the listing can still clear a decision. Missing scope
   retains the strict fallback.
   Full80 / sized85→95 / bare90, its Partial80 variant and the standalone80 control are checked for both

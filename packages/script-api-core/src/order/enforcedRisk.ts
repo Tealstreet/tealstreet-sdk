@@ -4483,7 +4483,8 @@ const memoWalks = (walk: (excluded: ReadonlySet<EntrySource>) => TradeModel) => 
  * stranded (review A B2). The whole-position view of `was` never counts: it may over-read an entry as beyond, and the
  * edit can then strand it for real (round 3b). With `alone`, also each entry a view finds beyond walked on its own after the edit where the
  * same view of it on its own before did not: beside others, a view may blame entries the edit then strands in the world
- * where the others are cancelled (review A B1, round 3).
+ * where the others are cancelled (review A B1, round 3). A `was` reading with stops set aside past the flat credits nothing:
+ * it lists entries as beyond that the edit then strands for real (#4302 review B).
  */
 const newlyBeyond = (
   was: TradeModel,
@@ -4502,14 +4503,16 @@ const newlyBeyond = (
       old?.model.unknown !== undefined ||
       Object.entries(model.beyondByView ?? {}).some(
         ([view, causes]) =>
-          foundBeyond(causes, cause) && !(old && foundBeyond(old.model.beyondByView?.[view], old.cause)),
+          foundBeyond(causes, cause) &&
+          !(old && !old.model.flatDroppedStops && foundBeyond(old.model.beyondByView?.[view], old.cause)),
       );
     if (fresh) found.push(cause);
     if (firstOnly && found.length > 0) return found;
   }
   for (const [view, causes] of Object.entries(now.beyondByView ?? {})) {
     // the whole-position view may over-read an entry as beyond; that never credits it as stranded already (round 3b)
-    const before = [...already, ...(view.endsWith('wholePosition') ? [] : (was.beyondByView?.[view] ?? []))];
+    const credited = !view.endsWith('wholePosition') && !was.flatDroppedStops;
+    const before = [...already, ...(credited ? (was.beyondByView?.[view] ?? []) : [])];
     for (const cause of causes) {
       if (!before.some((old) => same(old, cause)) && !found.some((seen) => seen.source === cause.source))
         found.push(cause);

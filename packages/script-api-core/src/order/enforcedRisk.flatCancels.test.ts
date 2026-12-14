@@ -199,6 +199,59 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       }
     });
 
+    /**
+     * Review B of #4302 at 0d08180: a set-aside reading before already lists every entry as beyond the last stop, so a
+     * closer edit found none stranded anew. Moving the first stop past a stopless buy flattens the trade before it fills,
+     * the venue cancels the position stops at 60 and both buys fill against the standalone stop alone.
+     */
+    it.each([
+      ['R1', 2, 93, [stopOrder(side, at(81), 2, { id: 'moved', ...positionScope })], 81, 88.5, 2],
+      ['R2', 0.5, 111, [stopOrder(side, at(91.5), 0.5, { id: 'moved', ...positionScope })], 91.5, 99.5, 0.5],
+    ] as const)(
+      `${side}: a closer edit is judged against no set-aside reading (%s)`,
+      (_, held, maxLoss, moved, from, to, size) => {
+        const book = {
+          ...enforcedRiskBook({
+            market: { ...LINEAR_BTCUSDT, precision: { amount: 0.5, price: 0.01 } },
+            bufferBps: 5,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: maxLoss },
+            positions: [openPosition(side, held, 100)],
+            orders: [
+              ...moved,
+              ...(held === 2
+                ? [
+                    stopOrder(side, at(60), 1, { id: 'far', ...positionScope }),
+                    stopOrder(side, at(60), 0.5, { id: 'standalone', extra: { stopScope: OrderStopScope.Standalone } }),
+                    limitEntry(side, at(87.5), 0.5, { id: 'bareNear' }),
+                    limitEntry(side, at(74.5), 1, { id: 'bareFar' }),
+                  ]
+                : [
+                    stopOrder(side, at(58.5), 0.5, {
+                      id: 'standalone',
+                      extra: { stopScope: OrderStopScope.Standalone },
+                    }),
+                    stopOrder(side, at(58.5), 1.5, { id: 'far', ...positionScope }),
+                    limitEntry(side, at(97.5), 0.5, { id: 'bareNear' }),
+                    limitEntry(side, at(75), 1, { id: 'bareFar' }),
+                  ]),
+            ],
+          }),
+          bracketStopOf: knownStopless,
+        };
+        const edit = {
+          orderId: 'moved',
+          fromPrice: at(from),
+          toPrice: at(to),
+          fromNativeSize: size,
+          toNativeSize: size,
+        };
+        expect(decideStopEdit(book, side, { ...edit, reduceOnly: true }, 'refuse').kind).toBe('refuse');
+        const snapped = decideStopEdit(book, side, { ...edit, reduceOnly: true }, 'snap');
+        expect(snapped.kind === 'allow' || (snapped.kind === 'snap' && snapped.price === at(to))).toBe(false);
+      },
+    );
+
     it(`${side}: with every entry filling before the reachable flat nothing is set aside (review B of #4302)`, () => {
       const book = {
         ...enforcedRiskBook({
