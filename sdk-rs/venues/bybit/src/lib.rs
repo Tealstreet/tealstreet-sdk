@@ -2612,7 +2612,7 @@ fn on_item_public(
                     safe_cex_engine::startup::skipped_row(cx);
                     return;
                 };
-                if (!variant.is_hyro()
+                if (!variant.usdt_perpetuals_only()
                     || (m.quote_coin == "USDT"
                         && (m.contract_type.is_empty() || m.contract_type == "LinearPerpetual")))
                     && (category != Category::Option

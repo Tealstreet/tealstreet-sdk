@@ -249,7 +249,7 @@ impl BybitLinear {
             page.rejected = true;
             return;
         };
-        if self.variant.is_hyro()
+        if self.variant.usdt_perpetuals_only()
             && (row.quote_coin != "USDT"
                 || (!row.contract_type.is_empty() && row.contract_type != "LinearPerpetual"))
         {

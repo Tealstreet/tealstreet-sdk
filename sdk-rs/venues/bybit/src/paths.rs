@@ -99,6 +99,12 @@ impl Variant {
     pub fn is_paper(self) -> bool {
         self == Self::Paper
     }
+
+    /// HyroTrader's simulator and Tealstreet's paper venue trade only USDT
+    /// perpetuals, though the catalogue they read lists every linear market.
+    pub fn usdt_perpetuals_only(self) -> bool {
+        self.is_hyro() || self.is_paper()
+    }
 }
 
 /// Hyro uses its own configured origins, never a fallback to Bybit.

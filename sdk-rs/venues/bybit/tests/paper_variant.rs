@@ -2,9 +2,10 @@
 //! `llt/paper-exchange`, with public streams on Bybit mainnet.
 mod support;
 
-use safe_cex_engine::Venue;
+use safe_cex_engine::{Command, Event, Venue, VenueAction};
 use safe_cex_venue_bybit::{Endpoints, Variant};
-use support::{Harness, Options};
+use serde_json::{Value, json};
+use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
 
 fn paper(testnet: bool, public_data_only: bool) -> Options {
     Options {
@@ -83,4 +84,53 @@ fn paper_names_itself_and_offers_no_identity_or_ledger_reads() {
         caps.position_history,
         safe_cex_engine::PositionHistory::Unsupported
     );
+}
+
+/// Mainnet's linear catalogue with a USDC perpetual and a dated future added:
+/// the paper venue trades neither, so neither may reach its markets.
+fn mixed_catalogue() -> String {
+    let mut body: Value = serde_json::from_str(INSTRUMENTS).unwrap();
+    let list = body["result"]["list"].as_array_mut().unwrap();
+    let mut usdc = list[1].clone();
+    usdc["symbol"] = json!("ETHPERP");
+    usdc["quoteCoin"] = json!("USDC");
+    usdc["settleCoin"] = json!("USDC");
+    let mut future = list[0].clone();
+    future["symbol"] = json!("BTCUSDT-27DEC26");
+    future["contractType"] = json!("LinearFutures");
+    list.extend([usdc, future]);
+    body.to_string()
+}
+
+fn market_symbols(h: &Harness) -> Vec<String> {
+    let mut symbols: Vec<_> = h
+        .engine
+        .store()
+        .markets()
+        .iter()
+        .map(|m| m.symbol.clone())
+        .collect();
+    symbols.sort();
+    symbols
+}
+
+#[test]
+fn paper_lists_only_usdt_perpetuals_at_start_and_on_refresh() {
+    let mut h = Harness::started(paper(false, true));
+    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond("/v5/market/instruments-info", 200, &mixed_catalogue());
+    h.respond("/v5/market/tickers", 200, TICKERS);
+    let socket = h.socket("/v5/public/linear").expect("public socket");
+    h.event(Event::WsOpened { socket });
+    h.flush_subscriptions();
+    assert_eq!(market_symbols(&h), ["BTCUSDT", "ETHUSDT"]);
+
+    h.command(Command::Venue {
+        command: 30,
+        action: VenueAction::RefreshMarkets,
+    });
+    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond("/v5/market/instruments-info", 200, &mixed_catalogue());
+    assert!(h.result(30).unwrap().is_ok());
+    assert_eq!(market_symbols(&h), ["BTCUSDT", "ETHUSDT"]);
 }
