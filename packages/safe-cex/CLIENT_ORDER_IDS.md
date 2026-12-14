@@ -23,11 +23,11 @@ caller IDs before any engine command.
 | Binance Spot                 | `[A-Za-z0-9_-]{1,36}`    | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
 | Binance Options              | `[A-Za-z0-9_-]{1,36}`    | generic, no prefix  | none                 | `Order.clientOrderId`                                     |
 | Binance PM                   | `[.A-Z:/a-z0-9_-]{1,32}` | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
-| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `4415b2ef965e42BC…` | ID + `tag`           | `info.clOrdId`                                            |
-| BloFin                       | `[A-Za-z0-9]{1,32}`      | `b3cdedc0a20880ba…` | ID + body `brokerId` | `info.clientOrderId`                                      |
+| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `4415b2ef965e42BC…`; stops `ts` + 30 | ID + `tag`  | `info.clOrdId`                                            |
+| BloFin                       | `[A-Za-z0-9]{1,32}`      | `b3cdedc0a20880ba…`; stops `ts` + 30 | ID + body `brokerId` | `info.clientOrderId`                       |
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
-| Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts…`               | header               | `info.clientOid`                                          |
+| Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts` + 30 alnum     | header               | `info.clientOid`                                          |
 | KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`               | header               | `info.clientOid` † (WS)                                   |
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
@@ -114,6 +114,26 @@ TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 - **Crypto.com and Backpack drop it entirely**, so their orders can only be
   matched by shape (symbol, side, size, price, time).
 
+## Standalone stops (TEAL-550)
+
+OKX, Bitget and BloFin also honor a caller ID on one standalone stop-loss or take-profit (no attached legs,
+no trigger price other than its own price), sent on the venue's own conditional-order field and
+mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
+`mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
+Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
+mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place. OKX and
+BloFin mint the same `ts` form for a stop (`ClientOrderIdRule.mint` receives the order) and keep
+their broker-prefixed mints for every other shape; their `tag` / `brokerId` body field still carries
+attribution. OKX and BloFin merge a full-position leg with the opposite full leg into one order,
+which keeps one ID, so that merge is refused `NotSent` when either leg carries a caller ID. The
+engine tells its own IDs by the broker prefix (on OKX, the account's code or the default one), which
+is why a stop's mint must not carry it; a caller that sends a broker-prefixed ID is read as the SDK.
+Because NX asks for a mint on every manual stop, the OKX and BloFin TS rules honor only sized stops:
+a whole-position stop gets no caller ID there, so it keeps an engine ID and still merges with the
+other full leg as before. Bitget never merges and honors both. An edit that the venue
+performs as cancel and re-place (a Bitget UTA full-position stop) gives the replacement a generated
+ID, as every cancel+replace does; NX still adopts untagged stops on an Auto SL side.
+
 ## Protective orders and child namespace continuity
 
 Hyperliquid and Bitrue honor a caller ID on the entry/native protective order. When an entry supplies an ID,
@@ -134,9 +154,10 @@ interpreted by the SDK. Native and retained TS payload tests exercise both paths
 | Bitrue bracket children | Parent namespace preserved on distinct child IDs | Native `triggerOrderCreateParams[].clientOrderId`; same fewer-than-32-character limit |
 | Bybit / inverse / demo / HyroTrader positional TP/SL | No caller ID field at this endpoint | [Set Trading Stop](https://bybit-exchange.github.io/docs/v5/position/trading-stop) creates system-owned child orders; no `orderLinkId` parameter |
 | Bybit entry-attached SL/TP | No independently selectable child ID | [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order) provides the entry's `orderLinkId`, not a child ID |
-| OKX / EU / demo protective algos | Native fields exist; existing SDK regular-order-only guard retained | Native `algoClOrdId` / `attachAlgoClOrdId`, up to 32 alphanumerics; [OKX API](https://app.okx.com/docs-v5/en/) |
-| Bitget / inverse / USDC protective plans | Native fields exist; existing SDK regular-order-only guard retained | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) |
-| BloFin protective TP/SL | Native field exists; existing SDK regular-order-only guard retained | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL |
+| OKX / EU / demo standalone SL/TP | Supported on one conditional algo (TEAL-550); refused where a full leg would merge into one algo | Native `algoClOrdId`, up to 32 alphanumerics, echoed on REST and WS rows (live 2026-12-13); [OKX API](https://app.okx.com/docs-v5/en/) |
+| OKX / EU / demo bracket children | Not supported: the legs' `algoClOrdId`s carry the bracket link | `attachAlgoClOrdId` exists natively |
+| Bitget / inverse / USDC standalone SL/TP | Supported on one Classic TPSL plan or UTA `tpsl` strategy (TEAL-550) | `clientOid` on [place TPSL order](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan) and UTA `place-strategy-order`, echoed on UTA REST and WS rows (live 2026-12-13; Classic not measured) |
+| BloFin standalone TP/SL | Supported on one TP/SL order (TEAL-550); refused where a full leg would merge with the held opposite one | [BloFin API](https://docs.blofin.com/index.html), `clientOrderId` on TP/SL, echoed on REST and WS rows (live 2026-12-13) |
 | Other venues | Unchanged | Existing table above and each adapter's shape guard remain authoritative; no new protective-ID support is claimed |
 
 Numeric and broker-attributed ID formats are not rewritten by this change. Callers must still use

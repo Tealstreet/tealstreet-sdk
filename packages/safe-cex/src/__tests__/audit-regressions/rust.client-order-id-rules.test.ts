@@ -28,7 +28,7 @@ const order = (extra: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => ({
   ...extra,
 });
 const exchanges: RustEngineExchange[] = [];
-const setup = (name: ExchangeName) => {
+const setup = (name: ExchangeName, credentials: Record<string, string> = {}) => {
   const store = new FrameStore();
   store.apply(
     nativeFixture(
@@ -36,7 +36,7 @@ const setup = (name: ExchangeName) => {
       store.markets.map((row) => row.symbol),
     ),
   );
-  const exchange = new RustEngineExchange(name, { key: 'fixture', secret: 'fixture' }, store);
+  const exchange = new RustEngineExchange(name, { key: 'fixture', secret: 'fixture', ...credentials }, store);
   const command = vi.fn().mockResolvedValue(['native-order']);
   // Record the actual engine-command boundary without starting any transport.
   Object.assign(exchange, { host: { command: (input: unknown) => command(input), dispose: vi.fn() } });
@@ -177,6 +177,93 @@ describe('Rust spot product selection and inherited capabilities', () => {
     expect(exchange.mintClientOrderId(order())).toBeUndefined();
     expect(command).not.toHaveBeenCalled();
   });
+});
+
+// TEAL-550: these venues send a caller ID on one standalone stop-loss or take-profit, so
+// Auto SL can mint and recognise its own stops. Brackets and trailing stops still refuse.
+describe.each(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'bitget', 'bitgetusdc', 'bitgetinverse', 'blofin'] as const)(
+  'Rust %s standalone stop caller IDs',
+  (name) => {
+    const passphrase = { passphrase: 'fixture' };
+    const stop = (extra: Partial<PlaceOrderOpts> = {}) =>
+      order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000, reduceOnly: true, ...extra });
+
+    it('mints for a standalone stop or take-profit and forwards it verbatim', async () => {
+      const { exchange, command } = setup(name, passphrase);
+      // A whole-position stop takes an ID only where the venue never merges it with the other leg.
+      const merges = name.startsWith('okx') || name === 'blofin';
+      for (const shape of [
+        stop(),
+        ...(merges ? [] : [stop({ amount: 0 })]),
+        stop({ triggerPrice: 60_000 }),
+        stop({ type: OrderType.TakeProfit, price: 80_000 }),
+      ]) {
+        const clientOrderId = exchange.mintClientOrderId(shape);
+        expect(clientOrderId).toBeDefined();
+        await exchange.placeOrder({ ...shape, clientOrderId });
+        expect(command).toHaveBeenLastCalledWith({ op: 'placeOrders', orders: [{ ...shape, clientOrderId }] });
+      }
+    });
+
+    it('still refuses brackets, trailing stops and a differing trigger before any command', async () => {
+      const { exchange, command } = setup(name, passphrase);
+      for (const shape of [
+        order({ stopLoss: 60_000 }),
+        stop({ triggerPrice: 59_000 }),
+        stop({ type: OrderType.TrailingStopLoss }),
+        stop({ takeProfit: 80_000 }),
+      ]) {
+        expect(exchange.mintClientOrderId(shape)).toBeUndefined();
+        await expect(exchange.placeOrder({ ...shape, clientOrderId: 'tsaslCaller' })).rejects.toThrow(
+          /clientOrderId cannot be honored/,
+        );
+      }
+      expect(command).not.toHaveBeenCalled();
+    });
+  },
+);
+
+it('mints a fixed-length Bitget ID that Auto SL can retag in place', () => {
+  const { exchange } = setup('bitget', { passphrase: 'fixture' });
+  for (let i = 0; i < 500; i += 1) {
+    expect(
+      exchange.mintClientOrderId(order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000 })),
+    ).toMatch(/^ts[A-Za-z0-9]{30}$/);
+    expect(exchange.mintClientOrderId(order())).toMatch(/^ts[A-Za-z0-9]{30}$/);
+  }
+});
+
+// OKX and BloFin merge a whole-position SL and TP into one order and refuse that merge when
+// either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position stop
+// must get none there, or a full SL would block the full TP placed after it.
+it.each(['okx', 'blofin'] as const)('%s mints nothing for a whole-position stop or take-profit', (name) => {
+  const { exchange, command } = setup(name, { passphrase: 'fixture' });
+  for (const type of [OrderType.StopLoss, OrderType.TakeProfit]) {
+    const full = order({ type, side: OrderSide.Sell, price: 60_000, amount: 0 });
+    expect(exchange.mintClientOrderId(full)).toBeUndefined();
+    expect(exchange.mintClientOrderId({ ...full, amount: 1 })).toBeDefined();
+  }
+  expect(command).not.toHaveBeenCalled();
+});
+
+// A stop's minted ID must not look like the engine's own broker-prefixed IDs, which the
+// engine may merge into another full leg; regular orders keep their attributed mints.
+it.each([
+  ['okx', '4415b2ef965e42BC'],
+  ['blofin', 'b3cdedc0a20880ba'],
+] as const)('%s mints a ts ID for a stop and its broker ID for a plain order', (name, broker) => {
+  const { exchange } = setup(name, { passphrase: 'fixture' });
+  for (let i = 0; i < 500; i += 1) {
+    for (const type of [OrderType.StopLoss, OrderType.TakeProfit]) {
+      const id = exchange.mintClientOrderId(order({ type, side: OrderSide.Sell, price: 60_000 }));
+      expect(id).toMatch(/^ts[A-Za-z0-9]{30}$/);
+      // OKX reserves `LK` at offset 27 for bracket links.
+      if (name === 'okx') expect(id!.slice(27, 29)).not.toBe('LK');
+    }
+    const plain = exchange.mintClientOrderId(order());
+    expect(plain?.startsWith(broker)).toBe(true);
+    if (name === 'okx') expect(plain!.slice(27, 29)).not.toBe('LK');
+  }
 });
 
 describe('Rust Bitrue minted IDs for auto stop loss (TEAL-547)', () => {

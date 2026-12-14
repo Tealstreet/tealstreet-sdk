@@ -19,6 +19,7 @@ use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 const BROKER: &str = "b3cdedc0a20880ba";
+const CALLER_ID_MERGED: &str = "BloFin would merge this full-position leg and the other one into one TP/SL order, which keeps only one caller client order ID. Nothing was placed.";
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
 
@@ -1026,12 +1027,18 @@ impl Blofin {
                 "trigger price",
             )?;
         }
+        // TEAL-550: a standalone SL/TP is one TP/SL order carrying `clientOrderId`, never split.
+        let caller_shape = if protective {
+            opts.trigger_price.is_none() || opts.redundant_protective_trigger()
+        } else {
+            matches!(opts.kind, OrderType::Limit | OrderType::Market)
+                && opts.trigger_price.is_none()
+        };
         if let Some(id) = &opts.client_order_id
             && (id.is_empty()
                 || id.len() > 32
                 || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-                || !matches!(opts.kind, OrderType::Limit | OrderType::Market)
-                || opts.trigger_price.is_some()
+                || !caller_shape
                 || opts.stop_loss.is_some()
                 || opts.take_profit.is_some()
                 || opts.amount > m.limits.amount.max)
@@ -2376,6 +2383,9 @@ impl Blofin {
                         if *family != 1 || order.amount != 0.0 {
                             continue;
                         }
+                        let caller = orders
+                            .iter()
+                            .any(|o| o.client_order_id.as_ref() == Some(&p.client_order_id));
                         for opposite in cx.store.orders().iter().filter(|o| {
                             !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
                                 && o.symbol == order.symbol
@@ -2384,6 +2394,16 @@ impl Blofin {
                                 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                                 && o.kind != order.kind
                         }) {
+                            // TEAL-550: the merged row has one ID, so a caller's ID would either tag the
+                            // other leg or vanish with the cancelled row. Ours are broker-prefixed mints.
+                            if caller
+                                || opposite
+                                    .client_order_id
+                                    .as_deref()
+                                    .is_some_and(|id| !id.starts_with(BROKER))
+                            {
+                                return Err(CALLER_ID_MERGED.into());
+                            }
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
                             cancel_ids.push(opposite.id.clone());
