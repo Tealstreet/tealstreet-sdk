@@ -372,3 +372,12 @@ reader rejects absent keys while allowing explicit null. Regenerate with the
 scoped `history` Cargo example and `history-generate.cjs`; run `history_fixtures`
 and `tests/history-contract.cjs`. Native projection has its own missing-value
 matrix and actual JSON fixture consumed through the SDK host and worker paths.
+
+`symbol_resolver` (TEAL-569) holds base/quote extraction, the TradingView venue
+table and the success-first `resolve_market`; venue↔canonical stays in
+`symbol_converter`. `tests/fixtures/symbol-resolution.json` runs here
+(`tests/symbol_resolution.rs`) and against the TS parity copy
+`packages/safe-cex/src/utils/symbolResolver.ts`; change all three together.
+Both modules depend only on `ExchangeName`. Native hosts must not depend on
+this crate (above), so a DELEGATED-session caller needs them moved or
+re-exported below the engine first.
