@@ -6,6 +6,7 @@ pub(crate) fn infinity(venue: &str) -> bool {
             | "bybit"
             | "bybitdemo"
             | "hyrotrader"
+            | "paper"
             | "bybitspot"
             | "bybitinverse"
             | "binance"

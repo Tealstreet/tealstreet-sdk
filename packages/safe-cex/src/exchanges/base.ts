@@ -1173,7 +1173,7 @@ export class BaseExchange implements Exchange {
     if (!rule || !(rule.isHonorableShape ?? isRegularClientOrderShape)(opts)) return undefined;
     if (!this.store.marketsBySymbol[opts.symbol] || this.wouldSplitOrder(opts)) return undefined;
     // A venue's own format carries its attribution; never trade it for a generic ID.
-    const candidates = rule.mint ? [rule.mint()] : defaultMintCandidates();
+    const candidates = rule.mint ? [rule.mint(opts)] : defaultMintCandidates();
     return candidates.find((candidate) => rule.isValid(candidate));
   };
 

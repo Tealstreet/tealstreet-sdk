@@ -6,6 +6,7 @@ pub(super) const ORDER_METADATA: &[(&str, bool, bool)] = &[
     ("bybit", true, false),
     ("bybitdemo", true, false),
     ("hyrotrader", true, false),
+    ("paper", true, false),
     ("bybitspot", true, false),
     ("bybitinverse", true, false),
     ("binance", true, false),

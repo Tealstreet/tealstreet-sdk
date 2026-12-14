@@ -789,7 +789,14 @@ The caller still owns the exchange after successful `validateAccount`, including
 disposal; validation does not invalidate an instance intended for reuse.
 Venue/network/product identity and native instrument IDs/flags/contract sizes
 must match before account readiness; account-local metadata may be a subset.
-Catalog changes require restarting provider/accounts. Heartbeats release dead
+Catalog changes require restarting provider/accounts, except option rows (TEAL-425):
+options list and expire daily, so a change that only adds or drops option rows
+re-announces `ready`, and an account may list an option before its source does.
+Every re-announcement revalidates the last account identities before accepting
+updates, including an option that was absent from the provider's earlier catalogue.
+Book/candle requests for a symbol the source has not listed, or for a retained
+expired option, wait for it; a listing also recomputes ticker demand. Every
+other row keeps its identity check. Heartbeats release dead
 ports; provider loss or incompatible data disposes the receiving account without
 a direct-feed fallback. Cached provider fields stay authoritative across later
 account-local REST ticker polls; private state remains independent.
@@ -1459,6 +1466,7 @@ SDK.
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
   cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  OKX, Bitget and BloFin honor one standalone stop-loss or take-profit (TEAL-550; `CLIENT_ORDER_IDS.md` → Standalone stops).
   Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
   ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
   native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling

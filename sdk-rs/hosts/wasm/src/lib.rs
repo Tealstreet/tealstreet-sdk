@@ -2515,6 +2515,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",
@@ -2615,6 +2616,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bitget",
                         "bitgetinverse",
@@ -2643,7 +2645,13 @@ mod tests {
                 ),
                 income_history: !no_orders_or_income
                     && !any(
-                        &["bybitspot", "hyrotrader", "coinbase", "coinbasespot"],
+                        &[
+                            "bybitspot",
+                            "hyrotrader",
+                            "paper",
+                            "coinbase",
+                            "coinbasespot",
+                        ],
                         venue,
                     ),
                 fills_by_order_id: venue == "grvt",
@@ -2677,6 +2685,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
@@ -2734,6 +2743,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyrotrader",
@@ -2765,6 +2775,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bybitinverse",
                         "bybitspot",
@@ -2790,7 +2801,7 @@ mod tests {
                     _ => safe_cex_engine::PositionHistory::Unsupported,
                 },
                 closed_position_format: match venue {
-                    "bybit" | "bybitdemo" | "hyrotrader" | "bybitinverse" => {
+                    "bybit" | "bybitdemo" | "hyrotrader" | "paper" | "bybitinverse" => {
                         safe_cex_engine::ClosedPositionFormat::Bybit
                     }
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
@@ -2815,6 +2826,7 @@ mod tests {
                         "bybitinverse",
                         "bybitspot",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                     ],
                     venue,
@@ -2867,6 +2879,7 @@ mod tests {
                         "blofin",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyperliquid",
@@ -2900,6 +2913,7 @@ mod tests {
                         "binanceinverse",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bitget",
                         "bitgetinverse",
@@ -2921,6 +2935,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "cryptocom",
                         "grvt",
@@ -2994,9 +3009,10 @@ mod tests {
         // TEAL-488: the uncertain-placement fence reads `reduce_only_enforced`, the
         // published capability, so the two agree for every venue and order kind.
         use safe_cex_engine::model::{Market, OrderType, PlaceOrderOpts};
-        const ENFORCING: [&str; 11] = [
+        const ENFORCING: [&str; 12] = [
             "bybit",
             "bybitdemo",
+            "paper",
             "bybitinverse",
             "cryptocom",
             "grvt",
@@ -3032,6 +3048,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",

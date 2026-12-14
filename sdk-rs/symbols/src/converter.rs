@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 /// Every venue name (`ExchangeName` wire spelling), in its declaration order; the
 /// resolver reads TradingView prefixes against it.
-pub const VENUES: [&str; 49] = [
+pub const VENUES: [&str; 50] = [
     "apexomni",
     "asterdex",
     "backpack",
@@ -25,6 +25,7 @@ pub const VENUES: [&str; 49] = [
     "bybitinverse",
     "bybitspot",
     "hyrotrader",
+    "paper",
     "coinbase",
     "coinbasespot",
     "cryptocom",
@@ -95,7 +96,7 @@ pub fn to_binance(symbol: &str, venue: &str) -> String {
             .map(|i| &symbol[..i])
             .unwrap_or(symbol)
             .into(),
-        "bybit" | "bybitdemo" | "hyrotrader" => {
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => {
             let clean = symbol
                 .find('-')
                 .filter(|i| *i > 0)
@@ -227,7 +228,7 @@ fn kraken_spot_asset(code: &str) -> &str {
 pub fn from_binance(symbol: &str, venue: &str) -> String {
     let (base, quote) = parse_binance_symbol(symbol);
     match venue {
-        "bybit" | "bybitdemo" | "hyrotrader" => symbol
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => symbol
             .strip_suffix("USDC")
             .map(|s| format!("{s}PERP"))
             .unwrap_or_else(|| symbol.into()),
