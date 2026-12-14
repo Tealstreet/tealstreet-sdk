@@ -48,12 +48,15 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'bitunix':
     case 'asterdex':
     case 'apexomni':
-    case 'woo':
     case 'blofin':
     case 'bitgetinverse':
     case 'bybitspot':
     case 'weex':
       return symbol;
+
+    // -- WOO X: its wire symbol PERP_BTC_USDT / SPOT_BTC_USDT → BTCUSDT; app symbols pass through
+    case 'woo':
+      return symbol.replace(/^(?:PERP|SPOT)_(.+)_([A-Z0-9]+)$/, '$1$2');
 
     // -- Orderly family: AAOIUSDC_mythos (a builder-scoped listing) → AAOIUSDC
     case 'woofi':

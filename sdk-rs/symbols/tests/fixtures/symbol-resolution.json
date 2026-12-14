@@ -1107,6 +1107,27 @@
       "canonical": "BTCUSDT"
     },
     {
+      "exchange": "woo",
+      "symbol": "PERP_BTC_USDT",
+      "canonical": "BTCUSDT",
+      "_why": "WOO X wire symbol; publicdata's own normalize_symbol read it (TEAL-585)"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "PERP_1000PEPE_USDT",
+      "canonical": "1000PEPEUSDT"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "SPOT_ETH_USDC",
+      "canonical": "ETHUSDC"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
       "exchange": "cryptocom",
       "symbol": "BTCUSD-PERP",
       "canonical": "BTCUSD"
@@ -1516,6 +1537,12 @@
       "exchange": null,
       "base": "HYPE",
       "quote": "USD"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "PERP_ZRO_USDT",
+      "base": "ZRO",
+      "quote": "USDT"
     }
   ],
   "tradingViewSymbol": [

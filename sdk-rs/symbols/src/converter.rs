@@ -175,6 +175,19 @@ pub fn to_binance(symbol: &str, venue: &str) -> String {
             .unwrap_or(symbol)
             .replace('_', ""),
         "mexc" => symbol.replace('_', ""),
+        // WOO X's wire symbol: `PERP_BTC_USDT` / `SPOT_BTC_USDT`. App symbols pass through.
+        "woo" => symbol
+            .strip_prefix("PERP_")
+            .or_else(|| symbol.strip_prefix("SPOT_"))
+            .and_then(|pair| pair.rsplit_once('_'))
+            .filter(|(base, quote)| {
+                !base.is_empty()
+                    && !quote.is_empty()
+                    && quote
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+            .map_or_else(|| symbol.into(), |(base, quote)| format!("{base}{quote}")),
         // A builder-scoped Orderly listing: `AAOIUSDC_mythos`.
         "woofi" | "kodiakfi" | "mode" | "what" => symbol
             .rsplit_once('_')
