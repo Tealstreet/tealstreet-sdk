@@ -1987,9 +1987,10 @@ impl Trading {
                         .is_some_and(|data| reproves(data.order.get(), id, cx))
             });
         let cause = match &reply {
-            _ if !(200..300).contains(&response.status) => {
-                format!("the BingX re-read failed with HTTP {}", response.status)
-            }
+            // Classes, never the bare status: host health patterns read 429/502/503.
+            _ if response.status == 429 => "BingX asked the re-read to slow down".into(),
+            _ if response.status >= 500 => "BingX failed the re-read on its side".into(),
+            _ if !(200..300).contains(&response.status) => "BingX rejected the re-read".into(),
             Some(reply) if reply.code != 0 => {
                 format!("BingX refused the re-read with code {}", reply.code)
             }

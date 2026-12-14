@@ -5847,6 +5847,9 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             r#"{"code":0,"data":{"order":{"orderId":1,"symbol":"BTC-USDT"}}}"#,
         ),
         Read::Other(500, "{}"),
+        Read::Other(503, "{}"),
+        Read::Other(429, "{}"),
+        Read::Other(404, "{}"),
         Read::Lost,
         Read::Late,
     ] {
@@ -5917,7 +5920,9 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             );
             let cause = match read {
                 Read::Linked(_) => "the BingX re-read did not show the order free of TP/SL",
-                Read::Other(500, _) => "the BingX re-read failed with HTTP 500",
+                Read::Other(429, _) => "BingX asked the re-read to slow down",
+                Read::Other(500 | 503, _) => "BingX failed the re-read on its side",
+                Read::Other(404, _) => "BingX rejected the re-read",
                 Read::Other(_, body) if body.contains("80016") => {
                     "BingX refused the re-read with code 80016"
                 }

@@ -231,8 +231,6 @@ impl Trading {
                         Some(LINKED_DURING)
                     } else if unknown {
                         Some(UNKNOWN_DURING)
-                    } else if rows.iter().any(|row| row.0 == *source) {
-                        Some("the data source still listed the original")
                     } else {
                         None
                     };

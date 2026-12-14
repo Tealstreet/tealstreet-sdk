@@ -53,9 +53,10 @@ the same read after its placement succeeds (TEALSTREET-NEXT-F8G). Only a row tha
 complete metadata, no parent, group or non-zero TP/SL) clears the warning; a
 refusal, foreign or partial row, failure or late reply keeps it. The kept warning names its
 cause in closed words before "check TP/SL" (TEALSTREET-NEXT-F94): the re-read's HTTP
-status or BingX code, an unproven row, a failed or late read, protection seen or left
-unknown during the change, the data source still listing the original, or an unknown
-link to its TP/SL orders. Outcome, severity and IDs are unchanged. Price amends
+status class (never the number, which host health patterns read) or BingX code, an
+unproven row, a failed or late read, protection seen or left unknown during the change,
+or an unknown link to its TP/SL orders. Outcome, severity and IDs are unchanged; a few
+rarer paths (fences, child protection, an unqueued read) still give the plain text. Price amends
 declare the read role for this, so their mark and band prerequisites use
 `preflight_public_read_context` and stay unsigned.
 
