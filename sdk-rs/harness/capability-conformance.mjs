@@ -239,11 +239,12 @@ export function constructionProfiles(venue) {
     secret: `0x01${randomBytes(31).toString('hex')}`,
     applicationId: `0x${randomBytes(20).toString('hex')}`,
   });
-  // Derive's owner wallet is `key`; the secret is its session key.
+  // Derive's owner wallet is the Application ID and the secret its session key; `key`, the
+  // session key's address, is optional and left out so startup derives it from the secret.
   if (venue === 'derive') Object.assign(base, {
     publicDataOnly: false,
     secret: `0x01${randomBytes(31).toString('hex')}`,
-    key: `0x${randomBytes(20).toString('hex')}`,
+    applicationId: `0x${randomBytes(20).toString('hex')}`,
   });
   if (venue === 'hyrotrader') base.endpoints = {
     rest: 'https://hyro.test', publicWs: 'wss://hyro.test/public', privateWs: 'wss://hyro.test/private',

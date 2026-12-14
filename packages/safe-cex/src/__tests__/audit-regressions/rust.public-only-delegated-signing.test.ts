@@ -914,6 +914,7 @@ it.each<ExchangeName>(['apexomni'])('%s disposed public-only setup cannot constr
 it('refuses a private Derive RemoteSigner until its adapter can sign (TEAL-492)', () => {
   const { remoteSigner } = unusedSigners();
   const keyed: Partial<ExchangeOptions> = {
+    applicationId: '0x2222222222222222222222222222222222222222',
     key: '0x1111111111111111111111111111111111111111',
     secret: '',
     remoteSigner,

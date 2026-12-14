@@ -1,0 +1,2740 @@
+{
+  "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/safe-cex-types/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
+  "marketSets": {
+    "bybit": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 2677990756
+      },
+      {
+        "id": "BTCPERP",
+        "symbol": "BTCPERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 25197230
+      },
+      {
+        "id": "ETHUSDT",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 820102990
+      },
+      {
+        "id": "ETHPERP",
+        "symbol": "ETHPERP",
+        "base": "ETH",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 2838260
+      },
+      {
+        "id": "MNTUSDT",
+        "symbol": "MNTUSDT",
+        "base": "MNT",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 32682974
+      },
+      {
+        "id": "MNTPERP",
+        "symbol": "MNTPERP",
+        "base": "MNT",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 138836062
+      },
+      {
+        "id": "1000PEPEUSDT",
+        "symbol": "1000PEPEUSDT",
+        "base": "1000PEPE",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 41651386
+      },
+      {
+        "id": "SOLUSDT",
+        "symbol": "SOLUSDT",
+        "base": "SOL",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 245386083
+      },
+      {
+        "id": "BTCUSDT-01JAN27",
+        "symbol": "BTCUSDT-01JAN27",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": true,
+        "volume24h": 5178
+      },
+      {
+        "id": "EURUSDUSDT",
+        "symbol": "EURUSDUSDT",
+        "base": "EURUSD",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 900000
+      }
+    ],
+    "bybitspot": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 445525463
+      },
+      {
+        "id": "BTCUSDC",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 16118726
+      },
+      {
+        "id": "ETHUSDT",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 97285919
+      },
+      {
+        "id": "PEPEUSDT",
+        "symbol": "PEPEUSDT",
+        "base": "PEPE",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 3835538
+      }
+    ],
+    "bybitinverse": [
+      {
+        "id": "BTCUSD",
+        "symbol": "BTCUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "isExpiring": false,
+        "volume24h": 3421
+      },
+      {
+        "id": "ETHUSD",
+        "symbol": "ETHUSD",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "isExpiring": false,
+        "volume24h": 7206
+      },
+      {
+        "id": "BTCUSDH27",
+        "symbol": "BTCUSDH27",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "isExpiring": true,
+        "volume24h": 1
+      }
+    ],
+    "binance": [
+      {
+        "id": "BTC/USDT:USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 7788346909
+      },
+      {
+        "id": "BTC/USDC:USDC",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 1595932248
+      },
+      {
+        "id": "ETH/USDT:USDT",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 3425667962
+      },
+      {
+        "id": "1000PEPE/USDT:USDT",
+        "symbol": "1000PEPEUSDT",
+        "base": "1000PEPE",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 117610346
+      },
+      {
+        "id": "OMG/USDT:USDT",
+        "symbol": "OMGUSDT",
+        "base": "OMG",
+        "quote": "USDT",
+        "active": false,
+        "volume24h": null
+      },
+      {
+        "id": "ETHBTC",
+        "symbol": "ETHBTC",
+        "base": "ETH",
+        "quote": "BTC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 99999999999
+      }
+    ],
+    "binanceinverse": [
+      {
+        "id": "BTC/USD:BTC",
+        "symbol": "BTCUSD_PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 5285
+      },
+      {
+        "id": "ETH/USD:ETH",
+        "symbol": "ETHUSD_PERP",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 67743
+      },
+      {
+        "id": "DOGE/USD:DOGE",
+        "symbol": "DOGEUSD_PERP",
+        "base": "DOGE",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 161274325
+      }
+    ],
+    "hyperliquid": [
+      {
+        "id": "BTC",
+        "symbol": "BTC-PERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 1737203544
+      },
+      {
+        "id": "ETH",
+        "symbol": "ETH-PERP",
+        "base": "ETH",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 365240405
+      },
+      {
+        "id": "kPEPE",
+        "symbol": "KPEPE-PERP",
+        "base": "kPEPE",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 4083706
+      },
+      {
+        "id": "KAITO",
+        "symbol": "KAITO-PERP",
+        "base": "KAITO",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 183985
+      },
+      {
+        "id": "xyz:TSLA",
+        "symbol": "XYZ|TSLA-PERP",
+        "base": "TSLA",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 2653078
+      },
+      {
+        "id": "xyz:GOLD",
+        "symbol": "XYZ|GOLD-PERP",
+        "base": "GOLD",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 3508730
+      }
+    ],
+    "hyperliquidspot": [
+      {
+        "id": "PURR/USDC",
+        "symbol": "PURR/USDC",
+        "base": "PURR",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 315065
+      },
+      {
+        "id": "@1",
+        "symbol": "HFUN/USDC",
+        "base": "HFUN",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 1639
+      }
+    ],
+    "kraken": [
+      {
+        "id": "BTC/USD",
+        "symbol": "PF_XBTUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 283131243
+      },
+      {
+        "id": "ETH/USD",
+        "symbol": "PF_ETHUSD",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 46023293
+      },
+      {
+        "id": "SOL/USD",
+        "symbol": "PF_SOLUSD",
+        "base": "SOL",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 24052276
+      }
+    ],
+    "krakenspot": [
+      {
+        "id": "BTC/USD",
+        "symbol": "XBT/USD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 145612969
+      },
+      {
+        "id": "BTC/USDT",
+        "symbol": "XBT/USDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 5736254
+      },
+      {
+        "id": "ETH/USD",
+        "symbol": "ETH/USD",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 28022792
+      },
+      {
+        "id": "AIXBT/USD",
+        "symbol": "AIXBT/USD",
+        "base": "AIXBT",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 408
+      },
+      {
+        "id": "DOGE/USD",
+        "symbol": "XDG/USD",
+        "base": "DOGE",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 2000000
+      },
+      {
+        "id": "PYUSD/USD",
+        "symbol": "PYUSD/USD",
+        "base": "PYUSD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 50000
+      },
+      {
+        "id": "AAVE/XBT",
+        "symbol": "AAVE/XBT",
+        "base": "AAVE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 40000
+      },
+      {
+        "id": "AAVE/GBP",
+        "symbol": "AAVE/GBP",
+        "base": "AAVE",
+        "quote": "GBP",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 30000
+      },
+      {
+        "id": "AAVE/EUR",
+        "symbol": "AAVE/EUR",
+        "base": "AAVE",
+        "quote": "EUR",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 900000
+      },
+      {
+        "id": "A/USD",
+        "symbol": "A/USD",
+        "base": "A",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 70000
+      },
+      {
+        "id": "AUSD/USD",
+        "symbol": "AUSD/USD",
+        "base": "AUSD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 20000
+      },
+      {
+        "id": "ETH/XBT",
+        "symbol": "ETH/XBT",
+        "base": "ETH",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 600000
+      },
+      {
+        "id": "DOGE/XBT",
+        "symbol": "XDG/XBT",
+        "base": "DOGE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 30000
+      },
+      {
+        "id": "UFD/USD",
+        "symbol": "UFD/USD",
+        "base": "UFD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": null
+      },
+      {
+        "id": "U/USD",
+        "symbol": "U/USD",
+        "base": "U",
+        "quote": "USD",
+        "active": false,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": null
+      }
+    ],
+    "kucoin": [
+      {
+        "id": "XBTUSDTM",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 118958689
+      },
+      {
+        "id": "ETHUSDTM",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 47993065
+      }
+    ],
+    "okx": [
+      {
+        "id": "BTC-USDT-SWAP",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "volume24h": 9531549
+      },
+      {
+        "id": "BTC-USD-SWAP",
+        "symbol": "BTCUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 1576282
+      },
+      {
+        "id": "ETH-USDT-SWAP",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "volume24h": 18243876
+      }
+    ],
+    "coinbase": [
+      {
+        "id": "BTC_USDC-PERPETUAL",
+        "symbol": "BTC_USDC-PERPETUAL",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 240716129
+      },
+      {
+        "id": "ETH_USDC-PERPETUAL",
+        "symbol": "ETH_USDC-PERPETUAL",
+        "base": "ETH",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 101177792
+      }
+    ],
+    "coinbasespot": [
+      {
+        "id": "BTC-USD",
+        "symbol": "BTC-USD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 287444775
+      },
+      {
+        "id": "BTC-USDC",
+        "symbol": "BTC-USDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 287438917
+      },
+      {
+        "id": "ETH-USD",
+        "symbol": "ETH-USD",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 91717964
+      }
+    ],
+    "lighter": [
+      {
+        "id": "1",
+        "symbol": "BTC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": 762687034
+      },
+      {
+        "id": "0",
+        "symbol": "ETH",
+        "base": "ETH",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": 129414314
+      },
+      {
+        "id": "4",
+        "symbol": "1000PEPE",
+        "base": "1000PEPE",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": 357237
+      },
+      {
+        "id": "96",
+        "symbol": "EURUSD",
+        "base": "EURUSD",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": null
+      },
+      {
+        "id": "150",
+        "symbol": "SAMSUNGUSD",
+        "base": "SAMSUNGUSD",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": null
+      }
+    ],
+    "mexc": [
+      {
+        "id": "BTC_USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 2412928424
+      },
+      {
+        "id": "ETH_USDT",
+        "symbol": "ETHUSDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 458147657
+      },
+      {
+        "id": "1000BONK_USDT",
+        "symbol": "1000BONKUSDT",
+        "base": "1000BONK",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 588704
+      }
+    ],
+    "bitunix": [
+      {
+        "id": "BTC/USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 1594877745
+      },
+      {
+        "id": "PEPE/USDT",
+        "symbol": "1000PEPEUSDT",
+        "base": "PEPE",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 7691585
+      }
+    ],
+    "derive": [
+      {
+        "id": "BTC-PERP",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 2306017
+      },
+      {
+        "id": "ETH-PERP",
+        "symbol": "ETHUSDC",
+        "base": "ETH",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 3544867
+      }
+    ],
+    "backpack": [
+      {
+        "id": "BTC_USDC_PERP",
+        "symbol": "BTC_USDC_PERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 6139369
+      },
+      {
+        "id": "kPEPE_USDC_PERP",
+        "symbol": "kPEPE_USDC_PERP",
+        "base": "kPEPE",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 33965
+      },
+      {
+        "id": "SOL_USDC_PERP",
+        "symbol": "SOL_USDC_PERP",
+        "base": "SOL",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 1843709
+      }
+    ],
+    "paradex": [
+      {
+        "id": "BTC-USD-PERP",
+        "symbol": "BTC-USD-PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "volume24h": 1686598
+      },
+      {
+        "id": "kPEPE-USD-PERP",
+        "symbol": "kPEPE-USD-PERP",
+        "base": "kPEPE",
+        "quote": "USD",
+        "active": true,
+        "volume24h": null
+      }
+    ],
+    "grvt": [
+      {
+        "id": "BTC_USDT_Perp",
+        "symbol": "BTC_USDT_PERP",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": false,
+        "volume24h": 111880802
+      },
+      {
+        "id": "ETH_USDT_Perp",
+        "symbol": "ETH_USDT_PERP",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": false,
+        "volume24h": 74277622
+      }
+    ],
+    "bitrue": [
+      {
+        "id": "E-BTC-USDT",
+        "symbol": "E-BTC-USDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 946621231
+      },
+      {
+        "id": "E-ETH-USDT",
+        "symbol": "E-ETH-USDT",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 42358515
+      }
+    ],
+    "cryptocom": [
+      {
+        "id": "BTCUSD-PERP",
+        "symbol": "BTCUSD-PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 167845099
+      },
+      {
+        "id": "ETHUSD-PERP",
+        "symbol": "ETHUSD-PERP",
+        "base": "ETH",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 104950918
+      }
+    ],
+    "phemex": [
+      {
+        "id": "BTC/USDT:USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 74397766
+      },
+      {
+        "id": "1000 PEPE/USDT:USDT",
+        "symbol": "U1000PEPEUSDT",
+        "base": "1000 PEPE",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 3380744
+      },
+      {
+        "id": "BTC/USDC:USDC",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 29042194
+      }
+    ],
+    "junkDuplicates": [
+      {
+        "id": "BTC/USDT:USDT-old",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": false,
+        "volume24h": 9000000000000.0
+      },
+      {
+        "id": "BTC/USDT:USDT-ro",
+        "symbol": "BTC-USDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 9000000000000.0,
+        "isReadOnly": true
+      },
+      {
+        "id": "BTC/USDT:USDT-low",
+        "symbol": "BTC_USDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 1000
+      },
+      {
+        "id": "BTC/USDT:USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 5000000000.0
+      }
+    ],
+    "binancespot": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 1500000000
+      },
+      {
+        "id": "TUSDT",
+        "symbol": "TUSDT",
+        "base": "T",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 9000000
+      },
+      {
+        "id": "TUSDUSDT",
+        "symbol": "TUSDUSDT",
+        "base": "TUSD",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": 800000
+      }
+    ],
+    "signedZeroVolume": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": -0.0
+      },
+      {
+        "id": "BTCUSDC",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 0.0
+      }
+    ],
+    "emptyQuote": [
+      {
+        "id": "BTC_PERP",
+        "symbol": "BTC_PERP",
+        "base": "BTC",
+        "quote": "",
+        "active": true,
+        "volume24h": null
+      },
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": null
+      }
+    ]
+  },
+  "venueToCanonical": [
+    {
+      "exchange": "binance",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "binanceinverse",
+      "symbol": "BTCUSD_PERP",
+      "canonical": "BTCUSD",
+      "_why": "live COIN-M symbols keep the venue _PERP suffix; the old passthrough left it on"
+    },
+    {
+      "exchange": "binanceinverse",
+      "symbol": "BTCUSD_260626",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "bybit",
+      "symbol": "BTCPERP",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "bybit",
+      "symbol": "BTCUSDT-27DEC26",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "bybitinverse",
+      "symbol": "BTCUSDU26",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "bitgetusdc",
+      "symbol": "BTCPERP",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "bitrue",
+      "symbol": "E-BTC-USDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "coinbase",
+      "symbol": "BTC_USDC-PERPETUAL",
+      "canonical": "BTCUSDC",
+      "_why": "live DRB symbol; the old converter produced BTC_USDCPERPETUAL"
+    },
+    {
+      "exchange": "coinbase",
+      "symbol": "ETH-PERP-INTX",
+      "canonical": "ETHUSDC"
+    },
+    {
+      "exchange": "coinbasespot",
+      "symbol": "BTC-USD",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "paradex",
+      "symbol": "BTC-USD-PERP",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "hyperliquid",
+      "symbol": "BTC-PERP",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "hyperliquid",
+      "symbol": "XYZ|TSLA-PERP",
+      "canonical": "TSLAUSDC"
+    },
+    {
+      "exchange": "hyperliquidspot",
+      "symbol": "PURR/USDC",
+      "canonical": "PURRUSDC"
+    },
+    {
+      "exchange": "derive",
+      "symbol": "BTCUSDC",
+      "canonical": "BTCUSDC",
+      "_why": "live Derive symbols are base+quote; the old converter produced BTCUSDCUSDC"
+    },
+    {
+      "exchange": "derive",
+      "symbol": "ETH-PERP",
+      "canonical": "ETHUSDC"
+    },
+    {
+      "exchange": "kraken",
+      "symbol": "PF_XBTUSD",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "XBT/USD",
+      "canonical": "BTCUSD",
+      "_why": "Kraken Spot lists every BTC pair as XBT; the old converter returned XBTUSD"
+    },
+    {
+      "exchange": "kucoin",
+      "symbol": "XBTUSDTM",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "kucoin",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "kucoinspot",
+      "symbol": "BTC-USDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "grvt",
+      "symbol": "BTC_USDT_PERP",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "backpack",
+      "symbol": "BTC_USDC_PERP",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "mexc",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "cryptocom",
+      "symbol": "BTCUSD-PERP",
+      "canonical": "BTCUSD"
+    },
+    {
+      "exchange": "lighter",
+      "symbol": "BTC",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "lighter-robinhood",
+      "symbol": "1000PEPE",
+      "canonical": "1000PEPEUSDG"
+    },
+    {
+      "exchange": "phemex",
+      "symbol": "U1000PEPEUSDT",
+      "canonical": "1000PEPEUSDT"
+    },
+    {
+      "exchange": "okx",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "txflow",
+      "symbol": "BTC-USDC",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "woofi",
+      "symbol": "AAOIUSDC_mythos",
+      "canonical": "AAOIUSDC",
+      "_why": "a builder-scoped Orderly listing; the old converter kept the scope"
+    },
+    {
+      "exchange": "kodiakfi",
+      "symbol": "BTCUSDC",
+      "canonical": "BTCUSDC"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "AIXBT/USD",
+      "canonical": "AIXBTUSD"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "XDG/USD",
+      "canonical": "DOGEUSD"
+    },
+    {
+      "exchange": "krakenspot",
+      "symbol": "AAVE/XBT",
+      "canonical": "AAVEBTC"
+    }
+  ],
+  "canonicalToVenue": [
+    {
+      "exchange": "binance",
+      "canonical": "BTCUSDT",
+      "symbol": "BTCUSDT"
+    },
+    {
+      "exchange": "binanceinverse",
+      "canonical": "BTCUSD",
+      "symbol": "BTCUSD_PERP"
+    },
+    {
+      "exchange": "bybit",
+      "canonical": "BTCUSDC",
+      "symbol": "BTCPERP"
+    },
+    {
+      "exchange": "bybit",
+      "canonical": "BTCUSDT",
+      "symbol": "BTCUSDT"
+    },
+    {
+      "exchange": "bitgetusdc",
+      "canonical": "BTCUSDC",
+      "symbol": "BTCPERP"
+    },
+    {
+      "exchange": "bitrue",
+      "canonical": "BTCUSDT",
+      "symbol": "E-BTC-USDT"
+    },
+    {
+      "exchange": "coinbase",
+      "canonical": "BTCUSDC",
+      "symbol": "BTC_USDC-PERPETUAL"
+    },
+    {
+      "exchange": "coinbasespot",
+      "canonical": "BTCUSD",
+      "symbol": "BTC-USD"
+    },
+    {
+      "exchange": "paradex",
+      "canonical": "BTCUSD",
+      "symbol": "BTC-USD-PERP"
+    },
+    {
+      "exchange": "hyperliquid",
+      "canonical": "BTCUSDC",
+      "symbol": "BTC-PERP"
+    },
+    {
+      "exchange": "hyperliquidspot",
+      "canonical": "PURRUSDC",
+      "symbol": "PURR/USDC"
+    },
+    {
+      "exchange": "derive",
+      "canonical": "ETHUSDC",
+      "symbol": "ETHUSDC"
+    },
+    {
+      "exchange": "kraken",
+      "canonical": "BTCUSD",
+      "symbol": "PF_XBTUSD"
+    },
+    {
+      "exchange": "kucoin",
+      "canonical": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "_why": "live KuCoin futures symbols are BTCUSDT (id XBTUSDTM); the old converter named the id"
+    },
+    {
+      "exchange": "grvt",
+      "canonical": "BTCUSDT",
+      "symbol": "BTC_USDT_PERP"
+    },
+    {
+      "exchange": "mexc",
+      "canonical": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "_why": "the store keys MEXC by the compact symbol; Rust used to return the BTC_USDT venue id"
+    },
+    {
+      "exchange": "cryptocom",
+      "canonical": "BTCUSD",
+      "symbol": "BTCUSD-PERP"
+    },
+    {
+      "exchange": "lighter",
+      "canonical": "BTCUSDC",
+      "symbol": "BTC"
+    },
+    {
+      "exchange": "bitrue",
+      "canonical": "BNBUSD",
+      "symbol": "E-BNB-USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "canonical": "BTCUSD",
+      "symbol": "XBT/USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "canonical": "ETHUSD",
+      "symbol": "ETH/USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "canonical": "DOGEUSD",
+      "symbol": "XDG/USD"
+    }
+  ],
+  "baseQuote": [
+    {
+      "symbol": "BTCUSDT",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "BTC-PERP",
+      "exchange": null,
+      "base": "BTC",
+      "quote": null,
+      "_why": "TPS extractBaseCurrency returns '' here"
+    },
+    {
+      "symbol": "BTC/USDT",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "PURR/USDC",
+      "exchange": null,
+      "base": "PURR",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "XBTUSD",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USD"
+    },
+    {
+      "symbol": "PF_XBTUSD",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USD"
+    },
+    {
+      "symbol": "1000SHIBUSDT",
+      "exchange": null,
+      "base": "1000SHIB",
+      "quote": "USDT",
+      "_why": "multipliers stay: position-alerts strips them to SHIB, a 1000x price unit"
+    },
+    {
+      "symbol": "kPEPE",
+      "exchange": null,
+      "base": "1000PEPE",
+      "quote": null
+    },
+    {
+      "symbol": "KAVA",
+      "exchange": null,
+      "base": "KAVA",
+      "quote": null
+    },
+    {
+      "symbol": "BTC",
+      "exchange": null,
+      "base": "BTC",
+      "quote": null
+    },
+    {
+      "symbol": "ETHBTC",
+      "exchange": null,
+      "base": "ETHBTC",
+      "quote": null,
+      "_why": "crypto quotes are never guessed (WBTC is not W/BTC); market.quote supplies them"
+    },
+    {
+      "symbol": "TONIDR",
+      "exchange": null,
+      "base": "TONIDR",
+      "quote": null
+    },
+    {
+      "symbol": "E-BTC-USDT",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "BTCPERP",
+      "exchange": null,
+      "base": "BTC",
+      "quote": null
+    },
+    {
+      "symbol": "BTC-USD-PERP",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USD"
+    },
+    {
+      "symbol": "BTC_USDT_PERP",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "ETH-USDT-SWAP",
+      "exchange": null,
+      "base": "ETH",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "BTCUSD-PERP",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USD"
+    },
+    {
+      "symbol": "BTC-PERP-INTX",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "BTC_USDC-PERPETUAL",
+      "exchange": "coinbase",
+      "base": "BTC",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "XYZ|TSLA-PERP",
+      "exchange": "hyperliquid",
+      "base": "TSLA",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "BTC-PERP",
+      "exchange": "hyperliquid",
+      "base": "BTC",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "KPEPE-PERP",
+      "exchange": "hyperliquid",
+      "base": "KPEPE",
+      "quote": "USDC",
+      "_why": "Hyperliquid uppercases the symbol; only market.base (kPEPE) carries the 1000 marker"
+    },
+    {
+      "symbol": "XBTUSDTM",
+      "exchange": "kucoin",
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "BTCPERP",
+      "exchange": "bybit",
+      "base": "BTC",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "U1000PEPEUSDT",
+      "exchange": "phemex",
+      "base": "1000PEPE",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "BTCUSD_PERP",
+      "exchange": "binanceinverse",
+      "base": "BTC",
+      "quote": "USD"
+    },
+    {
+      "symbol": "kPEPE_USDC_PERP",
+      "exchange": "backpack",
+      "base": "1000PEPE",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "ZK",
+      "exchange": "lighter",
+      "base": "ZK",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "BNBUSD_PERP",
+      "exchange": "binanceinverse",
+      "base": "BNB",
+      "quote": "USD",
+      "_why": "BUSD is delisted; as a suffix it split BNBUSD into BN/BUSD"
+    },
+    {
+      "symbol": "BNBUSD",
+      "exchange": null,
+      "base": "BNB",
+      "quote": "USD"
+    },
+    {
+      "symbol": "BTCUSD1",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USD1"
+    },
+    {
+      "symbol": "AAOIUSDC_mythos",
+      "exchange": "woofi",
+      "base": "AAOI",
+      "quote": "USDC"
+    },
+    {
+      "symbol": "XDG/USD",
+      "exchange": "krakenspot",
+      "base": "DOGE",
+      "quote": "USD"
+    },
+    {
+      "symbol": "﻿BTCUSDT",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "exchange": null,
+      "base": "ETH",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "AAPLUSD_UM_XPERP310613",
+      "exchange": null,
+      "base": "AAPL",
+      "quote": "USD"
+    },
+    {
+      "symbol": "AAPL-USD_UM_XPERP-310613",
+      "exchange": null,
+      "base": "AAPL",
+      "quote": "USD"
+    },
+    {
+      "symbol": "HYPE-USD_UM-SWAP",
+      "exchange": null,
+      "base": "HYPE",
+      "quote": "USD"
+    }
+  ],
+  "tradingViewSymbol": [
+    {
+      "exchange": "binance",
+      "tv": "BINANCE:BTCUSDT.P",
+      "market": {
+        "id": "BTC/USDT:USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 7788346909
+      }
+    },
+    {
+      "exchange": "bybit",
+      "tv": "BYBIT:BTCUSDC.P",
+      "market": {
+        "id": "BTCPERP",
+        "symbol": "BTCPERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 25197230
+      }
+    },
+    {
+      "exchange": "bybitinverse",
+      "tv": "BYBIT:BTCUSD.P",
+      "market": {
+        "id": "BTCUSD",
+        "symbol": "BTCUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "isExpiring": false,
+        "volume24h": 3421
+      }
+    },
+    {
+      "exchange": "bybitspot",
+      "tv": "BYBIT:BTCUSDT",
+      "market": {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 445525463
+      }
+    },
+    {
+      "exchange": "binanceinverse",
+      "tv": "BINANCE:BTCUSD.P",
+      "market": {
+        "id": "BTC/USD:BTC",
+        "symbol": "BTCUSD_PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 5285
+      }
+    },
+    {
+      "exchange": "hyperliquid",
+      "tv": "HYPERLIQUID:BTCUSDC.P",
+      "market": {
+        "id": "BTC",
+        "symbol": "BTC-PERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 1737203544
+      }
+    },
+    {
+      "exchange": "hyperliquid",
+      "tv": "HIP3XYZ:TSLAUSDC.P",
+      "market": {
+        "id": "xyz:TSLA",
+        "symbol": "XYZ|TSLA-PERP",
+        "base": "TSLA",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 2653078
+      }
+    },
+    {
+      "exchange": "hyperliquidspot",
+      "tv": "HYPERLIQUID:PURRUSDC",
+      "market": {
+        "id": "PURR/USDC",
+        "symbol": "PURR/USDC",
+        "base": "PURR",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 315065
+      }
+    },
+    {
+      "exchange": "kraken",
+      "tv": "KRAKEN:BTCUSD.PM",
+      "market": {
+        "id": "BTC/USD",
+        "symbol": "PF_XBTUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 283131243
+      }
+    },
+    {
+      "exchange": "kucoin",
+      "tv": "KUCOIN:BTCUSDT.P",
+      "market": {
+        "id": "XBTUSDTM",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 118958689
+      }
+    },
+    {
+      "exchange": "coinbase",
+      "tv": "COINBASE:BTCUSDC.P",
+      "market": {
+        "id": "BTC_USDC-PERPETUAL",
+        "symbol": "BTC_USDC-PERPETUAL",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 240716129
+      }
+    },
+    {
+      "exchange": "coinbasespot",
+      "tv": "COINBASE:BTCUSD",
+      "market": {
+        "id": "BTC-USD",
+        "symbol": "BTC-USD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 287444775
+      }
+    },
+    {
+      "exchange": "okx",
+      "tv": "OKX:BTCUSDT.P",
+      "market": {
+        "id": "BTC-USDT-SWAP",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isInverse": false,
+        "volume24h": 9531549
+      }
+    },
+    {
+      "exchange": "okx",
+      "tv": "OKX:BTCUSD.P",
+      "market": {
+        "id": "BTC-USD-SWAP",
+        "symbol": "BTCUSD",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 1576282
+      }
+    },
+    {
+      "exchange": "mexc",
+      "tv": "MEXC:BTCUSDT.P",
+      "market": {
+        "id": "BTC_USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 2412928424
+      }
+    },
+    {
+      "exchange": "lighter",
+      "tv": null,
+      "market": {
+        "id": "1",
+        "symbol": "BTC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": 762687034
+      }
+    },
+    {
+      "exchange": "cryptocom",
+      "tv": "CRYPTOCOM:BTCUSD.P",
+      "market": {
+        "id": "BTCUSD-PERP",
+        "symbol": "BTCUSD-PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isSpot": false,
+        "isInverse": false,
+        "isExpiring": false,
+        "volume24h": 167845099
+      }
+    },
+    {
+      "exchange": "phemex",
+      "tv": "PHEMEX:BTCUSDT.P",
+      "market": {
+        "id": "BTC/USDT:USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 74397766
+      }
+    },
+    {
+      "exchange": "krakenspot",
+      "tv": "KRAKEN:DOGEUSD",
+      "market": {
+        "id": "DOGE/USD",
+        "symbol": "XDG/USD",
+        "base": "DOGE",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 2000000
+      }
+    },
+    {
+      "exchange": "krakenspot",
+      "tv": "KRAKEN:AAVEBTC",
+      "market": {
+        "id": "AAVE/XBT",
+        "symbol": "AAVE/XBT",
+        "base": "AAVE",
+        "quote": "XBT",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 40000
+      }
+    }
+  ],
+  "resolve": [
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": " btcusdt ",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BYBIT:BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BINANCE:BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView",
+      "_why": "the prefix is a hint, not a filter"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BINANCE:BTCUSDC.P",
+      "symbol": "BTCPERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC-PERP",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC/USDT",
+      "symbol": "BTCUSDT",
+      "step": "canonical",
+      "_why": "spot is written but the account has none: the perp beats the dated contract"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC",
+      "defaultQuote": "USDC",
+      "symbol": "BTCPERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "XBTUSD",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote",
+      "_why": "USD stablecoins stand in for each other when the written one is not listed"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "MNTPERP",
+      "symbol": "MNTPERP",
+      "step": "exact"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "PEPEUSDT",
+      "symbol": null,
+      "step": null,
+      "_why": "1000PEPE is a 1000x price unit, never matched to PEPE"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BINANCE:1000PEPEUSDT.P",
+      "symbol": "1000PEPEUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "ETHBTC",
+      "symbol": null,
+      "step": null
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "",
+      "symbol": null,
+      "step": null
+    },
+    {
+      "exchange": "bybitspot",
+      "markets": "bybitspot",
+      "input": "BTC/USDT",
+      "symbol": "BTCUSDT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "bybitspot",
+      "markets": "bybitspot",
+      "input": "BYBIT:BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybitspot",
+      "markets": "bybitspot",
+      "input": "BINANCE:BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView",
+      "_why": "an explicit .P prefers a perp but a spot-only account still resolves"
+    },
+    {
+      "exchange": "bybitinverse",
+      "markets": "bybitinverse",
+      "input": "BTCUSD",
+      "symbol": "BTCUSD",
+      "step": "exact"
+    },
+    {
+      "exchange": "bybitinverse",
+      "markets": "bybitinverse",
+      "input": "XBTUSD",
+      "symbol": "BTCUSD",
+      "step": "canonical",
+      "_why": "the perp beats BTCUSD dated contracts with the same canonical pair"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BYBIT:BTCPERP",
+      "symbol": "BTCUSDC",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "OKX:BTC-USDT-SWAP",
+      "symbol": "BTCUSDT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "KRAKEN:PF_XBTUSD",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "HYPERLIQUID:kPEPE-PERP",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverse",
+      "input": "BTCUSD",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverse",
+      "input": "BINANCE:BTCUSD.P",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "BTC",
+      "symbol": "BTC-PERP",
+      "step": "exact",
+      "_why": "the venue id is the coin"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "BTCUSDT",
+      "defaultQuote": "USDC",
+      "symbol": "BTC-PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "BINANCE:BTCUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "BTC-PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "HYPERLIQUID:BTCUSDC.P",
+      "symbol": "BTC-PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "BINANCE:1000PEPEUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "KPEPE-PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "1000PEPEUSDC",
+      "symbol": "KPEPE-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "kPEPE",
+      "symbol": "KPEPE-PERP",
+      "step": "exact"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "KAITO",
+      "symbol": "KAITO-PERP",
+      "step": "exact"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "KAITOUSDT",
+      "defaultQuote": "USDC",
+      "symbol": "KAITO-PERP",
+      "step": "baseQuote",
+      "_why": "a capital K is a ticker, not the 1000 marker"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "HIP3XYZ:TSLAUSDC.P",
+      "symbol": "XYZ|TSLA-PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "hyperliquid:XYZ:TSLA-PERP",
+      "symbol": "XYZ|TSLA-PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "xyz:TSLA",
+      "symbol": "XYZ|TSLA-PERP",
+      "step": "exact"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "TSLA",
+      "defaultQuote": "USDC",
+      "symbol": "XYZ|TSLA-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "hyperliquidspot",
+      "markets": "hyperliquidspot",
+      "input": "PURR",
+      "defaultQuote": "USDC",
+      "symbol": "PURR/USDC",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "hyperliquidspot",
+      "markets": "hyperliquidspot",
+      "input": "@1",
+      "symbol": "HFUN/USDC",
+      "step": "exact"
+    },
+    {
+      "exchange": "kraken",
+      "markets": "kraken",
+      "input": "BTCUSD",
+      "symbol": "PF_XBTUSD",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "kraken",
+      "markets": "kraken",
+      "input": "KRAKEN:BTCUSD.PM",
+      "symbol": "PF_XBTUSD",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "kraken",
+      "markets": "kraken",
+      "input": "BINANCE:BTCUSDT.P",
+      "defaultQuote": "USD",
+      "symbol": "PF_XBTUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "kucoin",
+      "markets": "kucoin",
+      "input": "XBTUSDTM",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "kucoin",
+      "markets": "kucoin",
+      "input": "XBTUSDT",
+      "symbol": "BTCUSDT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "kucoin",
+      "markets": "kucoin",
+      "input": "KUCOIN:XBTUSDTM",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "okx",
+      "markets": "okx",
+      "input": "BTC-USDT-SWAP",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "okx",
+      "markets": "okx",
+      "input": "OKX:BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "okx",
+      "markets": "okx",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "coinbase",
+      "markets": "coinbase",
+      "input": "BTC-PERP-INTX",
+      "symbol": "BTC_USDC-PERPETUAL",
+      "step": "canonical"
+    },
+    {
+      "exchange": "coinbase",
+      "markets": "coinbase",
+      "input": "COINBASE:BTCUSDC.P",
+      "symbol": "BTC_USDC-PERPETUAL",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "coinbase",
+      "markets": "coinbase",
+      "input": "BINANCE:BTCUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "BTC_USDC-PERPETUAL",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "coinbasespot",
+      "markets": "coinbasespot",
+      "input": "BTC/USD",
+      "symbol": "BTC-USD",
+      "step": "canonical"
+    },
+    {
+      "exchange": "coinbasespot",
+      "markets": "coinbasespot",
+      "input": "COINBASE:BTCUSDC",
+      "symbol": "BTC-USDC",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "BINANCE:BTCUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "BTC",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "1000PEPE",
+      "symbol": "1000PEPE",
+      "step": "exact"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "BINANCE:1000PEPEUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "1000PEPE",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "mexc",
+      "markets": "mexc",
+      "input": "BTC_USDT",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "mexc",
+      "markets": "mexc",
+      "input": "MEXC:BTCUSDT.P",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bitunix",
+      "markets": "bitunix",
+      "input": "PEPEUSDT",
+      "symbol": null,
+      "step": null,
+      "_why": "Bitunix reports base PEPE for 1000PEPEUSDT; the symbol's 1000x unit wins"
+    },
+    {
+      "exchange": "derive",
+      "markets": "derive",
+      "input": "ETH-PERP",
+      "symbol": "ETHUSDC",
+      "step": "exact"
+    },
+    {
+      "exchange": "derive",
+      "markets": "derive",
+      "input": "BINANCE:BTCUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "BTCUSDC",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "backpack",
+      "markets": "backpack",
+      "input": "BINANCE:1000PEPEUSDT.P",
+      "defaultQuote": "USDC",
+      "symbol": "kPEPE_USDC_PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "paradex",
+      "markets": "paradex",
+      "input": "kPEPE",
+      "symbol": "kPEPE-USD-PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "paradex",
+      "markets": "paradex",
+      "input": "BTCUSD",
+      "symbol": "BTC-USD-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "grvt",
+      "markets": "grvt",
+      "input": "BTCUSDT",
+      "symbol": "BTC_USDT_PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "bitrue",
+      "markets": "bitrue",
+      "input": "BTCUSDT",
+      "symbol": "E-BTC-USDT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "BTCUSDT",
+      "defaultQuote": "USD",
+      "symbol": "BTCUSD-PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "phemex",
+      "markets": "phemex",
+      "input": "1000PEPEUSDT",
+      "symbol": "U1000PEPEUSDT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binance",
+      "markets": "junkDuplicates",
+      "input": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "id": "BTC/USDT:USDT",
+      "step": "exact",
+      "_why": "tradable beats an inactive duplicate however large its volume"
+    },
+    {
+      "exchange": "binance",
+      "markets": "junkDuplicates",
+      "input": "BTC-USDT",
+      "symbol": "BTC-USDT",
+      "id": "BTC/USDT:USDT-ro",
+      "step": "exact",
+      "_why": "a read-only match still resolves: refuse only on no match"
+    },
+    {
+      "exchange": "binance",
+      "markets": "junkDuplicates",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "id": "BTC/USDT:USDT",
+      "step": "baseQuote",
+      "_why": "among tradable duplicates the higher 24h volume wins"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "BTCUSD",
+      "symbol": "XBT/USD",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "BINANCE:BTCUSDT",
+      "symbol": "XBT/USDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AIXBT",
+      "defaultQuote": "USD",
+      "symbol": "AIXBT/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:DOGEUSD",
+      "symbol": "XDG/USD",
+      "step": "tradingView",
+      "_why": "Kraken spot lists DOGE as XDG; TradingView writes DOGE"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "DOGE",
+      "defaultQuote": "USD",
+      "symbol": "XDG/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "BINANCE:DOGEUSDT",
+      "symbol": "XDG/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "PYUSD",
+      "defaultQuote": "USD",
+      "symbol": "PYUSD/USD",
+      "step": "baseQuote",
+      "_why": "a bare base ending like a quote: the whole ticker is the base"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "FX:EURUSD",
+      "defaultQuote": "USDT",
+      "symbol": "EURUSDUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "HYPERLIQUID:KPEPEUSDC.P",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote",
+      "_why": "TradingView uppercases Hyperliquid's k (1000) marker"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "KPEPE-PERP",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTC/USDT:USDT",
+      "symbol": "BTCUSDT",
+      "step": "canonical",
+      "_why": "ccxt perp id: the settle coin is dropped"
+    },
+    {
+      "exchange": "hyperliquid",
+      "markets": "hyperliquid",
+      "input": "HYPERLIQUID:KAITOUSDC.P",
+      "symbol": "KAITO-PERP",
+      "step": "tradingView",
+      "_why": "a real K ticker wins over the k marker"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:AAVEBTC",
+      "symbol": "AAVE/XBT",
+      "step": "tradingView",
+      "_why": "Kraken spot quotes in XBT; TradingView writes BTC"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AAVE/BTC",
+      "symbol": "AAVE/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AAVE",
+      "defaultQuote": "GBP",
+      "symbol": "AAVE/GBP",
+      "step": "baseQuote",
+      "_why": "a default quote no symbol names still picks its market"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "ETH",
+      "defaultQuote": "BTC",
+      "symbol": "ETHBTC",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "ETH",
+      "symbol": "ETHUSDT",
+      "step": "baseQuote",
+      "_why": "ETHBTC's volume is set high: a bare base takes a USD pair before a crypto-quoted one"
+    },
+    {
+      "exchange": "paradex",
+      "markets": "paradex",
+      "input": "kpepe",
+      "symbol": "kPEPE-USD-PERP",
+      "step": "baseQuote",
+      "_why": "typed input loses the case of the k (1000) marker"
+    },
+    {
+      "exchange": "backpack",
+      "markets": "backpack",
+      "input": "KPEPE",
+      "symbol": "kPEPE_USDC_PERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "kpepe",
+      "defaultQuote": "USDT",
+      "symbol": "1000PEPEUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "TUSD",
+      "defaultQuote": "USDT",
+      "symbol": "TUSDUSDT",
+      "step": "baseQuote",
+      "_why": "a ticker that is itself a listed base (TrueUSD) is read whole before T/USD"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "TUSD",
+      "symbol": "TUSDUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AUSD",
+      "defaultQuote": "USD",
+      "symbol": "A/USD",
+      "step": "tradingView",
+      "_why": "TradingView's {{ticker}} for KRAKEN:AUSD is A/USD; that reading wins over the AUSD base"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "AUSD/USD",
+      "symbol": "AUSD/USD",
+      "step": "exact"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:ETHXBT",
+      "symbol": "ETH/XBT",
+      "step": "canonical",
+      "_why": "Kraken's own XBT quote spelling still reads"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "ETHXBT",
+      "symbol": "ETH/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KRAKEN:ETHBTC",
+      "symbol": "ETH/XBT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "XDGXBT",
+      "symbol": "XDG/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "DOGEXBT",
+      "symbol": "XDG/XBT",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "T/USD",
+      "symbol": "TUSDT",
+      "step": "baseQuote",
+      "_why": "a separator names a pair: T/USD is Threshold, never TrueUSD"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "T-USD",
+      "defaultQuote": "USDT",
+      "symbol": "TUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binancespot",
+      "markets": "binancespot",
+      "input": "KRAKEN:TUSD",
+      "symbol": "TUSDT",
+      "step": "baseQuote",
+      "_why": "an EXCHANGE: prefix names a pair: KRAKEN:TUSD is Kraken's T/USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "U",
+      "defaultQuote": "USD",
+      "symbol": "U/USD",
+      "step": "baseQuote",
+      "_why": "UFD/USD splits as U + FDUSD by symbol alone; its own quote USD names base UFD"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KUCOIN:UUSDT",
+      "symbol": "U/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "UFD",
+      "defaultQuote": "USD",
+      "symbol": "UFD/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "﻿BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "exact",
+      "_why": "A pasted BOM is trimmed in both languages (Rust trim keeps U+FEFF)"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BINANCE:BTCUSDT.P﻿",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "exact",
+      "_why": "NEL is trimmed in both languages (JS trim keeps U+0085)"
+    },
+    {
+      "exchange": "binance",
+      "markets": "signedZeroVolume",
+      "input": "BTC",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote",
+      "_why": "-0 and 0 volume tie, so the earliest listed wins in both languages"
+    },
+    {
+      "exchange": "binance",
+      "markets": "emptyQuote",
+      "input": "BTC/USD",
+      "defaultQuote": "",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote",
+      "_why": "An empty default quote is no default"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "BTCUSD_UM",
+      "symbol": "BTCUSD-PERP",
+      "step": "canonical",
+      "_why": "OKX USD-margined tag"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "BTC-USD_UM-SWAP",
+      "symbol": "BTCUSD-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "ETHUSD_UM_XPERP310613",
+      "symbol": "ETHUSD-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "OKX:BTCUSD_UM",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "SAMSUNG",
+      "defaultQuote": "USDC",
+      "symbol": "SAMSUNGUSD",
+      "step": "baseQuote",
+      "_why": "Lighter lists SAMSUNGUSD with quote USDC; its base is still SAMSUNG"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "EURUSDT",
+      "symbol": "EURUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "BYBIT:EURUSDT.P",
+      "symbol": "EURUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "HYPERLIQUID:SAMSUNGUSDC.P",
+      "symbol": "SAMSUNGUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "EUR/USD",
+      "symbol": "EURUSD",
+      "step": "baseQuote"
+    }
+  ]
+}

@@ -61,6 +61,15 @@ link export/restore and pruning (serde of `LinkState` from bytes), and the wasm
 | combined | 19699496 (job 149701145525) | 19687424 | 19709952 |
 | bingx | 2574874 (job 149701146004) | 2563072 | 2585600 |
 
+## 2026-12-10 — Derive owner wallet from the Application ID
+
+Derive takes its owner wallet from the Application ID and checks a supplied session key address
+at startup (TEAL-229), merged onto the hosted-signing branch's caps. A local `rust:build-wasm
+--venue derive` with pinned binaryen 132 measured 2157628 B (web and Node identical); rule 17
+gives ceil((2157628 + 10 KiB) / 1 KiB) KiB = 2168832 B, 1024 B over the hosted-signing cap. The
+combined cap rises by the same 1024 B to 19645440 B; it was not built locally. CI's sealed
+measurement replaces either if it differs.
+
 ## 2026-12-10 — Derive hosted statement signing
 
 Derive sign requests carry hosted-signing statements, and the Derive wallet build gains the
