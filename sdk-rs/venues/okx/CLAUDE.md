@@ -28,8 +28,9 @@ So the TS wrapper mints a stop's ID as `ts` + 30 alphanumerics, never broker-pre
 none for a whole-position stop, which must stay free to merge. Bracket entries still refuse a caller ID: their legs' `algoClOrdId`s are the bracket link.
 See `tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.
 
-A native 60018 "instId doesn't exist" retires that public topic, warns once per instrument and
-refreshes the catalogue (`retire_missing_public_topic`). Refusals naming an instrument or underlying
-a catalogue has since removed (`departed_instruments`) are silent echoes (TEALSTREET-NEXT-E76).
+A native 60018 "instId doesn't exist" retires that public topic, warns once per `instId` (an
+`index-tickers` underlying is its own id) and refreshes the catalogue (`retire_missing_public_topic`).
+A refusal of a topic we no longer stream whose instrument or underlying a catalogue removed
+(`departed_instruments`) is a silent echo; a streamed topic always retires (TEALSTREET-NEXT-E76).
 An instrument OKX still lists keeps its other channels: some channels legitimately lack an instId.
 The catalogue refreshes only after such a refusal; nothing polls for delistings.

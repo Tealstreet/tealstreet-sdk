@@ -30,8 +30,8 @@ fn candle_channel(interval: Interval) -> Option<String> {
     bar(interval).map(|bar| format!("candle{bar}"))
 }
 pub(super) enum MissingTopic {
-    /// First refusal: the topic is retired now. `reported`: another of the
-    /// instrument's topics was already refused and warned about.
+    /// First refusal: the topic is retired now. `reported`: another topic with
+    /// the same `instId` was already warned about (an index's underlying is its own id).
     Retired { reported: bool },
     /// The topic was already retired, or its instrument has left the catalogue.
     Repeat,
@@ -99,21 +99,27 @@ impl Okx {
         }
         let (channel, id) = named_topic(message)?;
         let key = interest_key(&Topic::instrument(channel, id));
-        if self.refused_public_topics.contains_key(&key) || self.departed_instruments.contains(id) {
+        if self.refused_public_topics.contains_key(&key) {
             return Some(MissingTopic::Repeat);
         }
         // Bind the refusal to a real desired interest, never arbitrary wire input.
-        self.desired_socket_interests(cx.store, PUBLIC)
+        let desired = self
+            .desired_socket_interests(cx.store, PUBLIC)
             .iter()
-            .any(|interest| interest.key.as_ref() == key)
-            .then(|| {
-                let reported = self
-                    .refused_public_topics
-                    .values()
-                    .any(|refused| refused == id);
-                self.refused_public_topics.insert(key, id.to_owned());
-                MissingTopic::Retired { reported }
-            })
+            .any(|interest| interest.key.as_ref() == key);
+        if !desired {
+            // A catalogue removed it: OKX answers a subscribe sent before that.
+            return self
+                .departed_instruments
+                .contains(id)
+                .then_some(MissingTopic::Repeat);
+        }
+        let reported = self
+            .refused_public_topics
+            .values()
+            .any(|refused| refused == id);
+        self.refused_public_topics.insert(key, id.to_owned());
+        Some(MissingTopic::Retired { reported })
     }
 
     /// The feed and key `desired_socket_interests` streams `topic` under.
