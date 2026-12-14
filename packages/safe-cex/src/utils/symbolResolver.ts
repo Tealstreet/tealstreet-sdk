@@ -33,9 +33,27 @@ function aliasBase(base: string): string {
 
 const joinParts = (s: string) => s.replace(/[-_/ ]/g, '');
 
+/**
+ * Trims Unicode White_Space plus the BOM, the same set as Rust `trim_input`: JS `trim` keeps U+0085
+ * and Rust's `trim` keeps U+FEFF, so neither alone gives parity.
+ */
+const trimInput = (s: string) => s.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+
+/**
+ * OKX USD-margined listings (`HYPEUSD_UM`, `HYPE-USD_UM-SWAP`, `AAPLUSD_UM_XPERP310613`) without
+ * that tag, or `null` when the symbol has none.
+ */
+function withoutOkxUsdMarginTag(upperSymbol: string): number | null {
+  const at = upperSymbol.indexOf('_UM');
+  if (at < 0) return null;
+  let tail = upperSymbol.slice(at + 3);
+  if (tail.startsWith('_XPERP') && /^-*\d*$/.test(tail.slice(6))) tail = '';
+  return tail === '' || tail === '-SWAP' ? at : null;
+}
+
 /** Venue spelling noise no market symbol keeps: vendor scope, Kraken/Bitrue prefixes, perp tags, separators. */
 function stripDecorations(symbol: string): string {
-  let s = symbol.trim();
+  let s = trimInput(symbol);
   const pipe = s.indexOf('|');
   if (pipe >= 0) s = s.slice(pipe + 1);
   for (const prefix of ['PF_', 'PI_', 'pf_', 'pi_', 'E-']) {
@@ -45,6 +63,8 @@ function stripDecorations(symbol: string): string {
     }
   }
   const upperS = upper(s);
+  const okxTag = withoutOkxUsdMarginTag(upperS);
+  if (okxTag !== null) return joinParts(s.slice(0, okxTag));
   for (const [suffix, impliedQuote] of [
     ['-PERP-INTX', 'USDC'],
     ['-SWAP', ''],
@@ -76,7 +96,7 @@ const APPENDS_QUOTE = new Set<string>(['hyperliquid', 'lighter', 'lighter-robinh
  * spelling (`PF_XBTUSD` on Kraken → BTC/USD). Multipliers stay in the base (`1000PEPE`).
  */
 export function baseQuote(symbol: string, exchange?: ExchangeName): BaseQuote {
-  const trimmed = symbol.trim();
+  const trimmed = trimInput(symbol);
   if (exchange) {
     // Base-only venues (Hyperliquid, Lighter) append their quote; keep a written one.
     if (splitQuote(stripDecorations(trimmed)).quote === null || !APPENDS_QUOTE.has(exchange)) {
@@ -88,7 +108,7 @@ export function baseQuote(symbol: string, exchange?: ExchangeName): BaseQuote {
 
 /** A venue symbol's canonical (Binance) spelling, uppercased with aliases folded. */
 function canonicalOf(symbol: string, exchange: ExchangeName): string {
-  const bq = splitQuote(stripDecorations(toBinance(symbol.trim(), exchange)));
+  const bq = splitQuote(stripDecorations(toBinance(trimInput(symbol), exchange)));
   return bq.base + (bq.quote ?? '');
 }
 
@@ -104,14 +124,18 @@ function thousandBase(market: MarketFacts): string | null {
 }
 
 function marketBases(market: MarketFacts, exchange: ExchangeName): string[] {
-  const bases = [baseQuote(market.symbol, exchange).base];
+  const split = baseQuote(market.symbol, exchange);
   // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
   const quote = aliasBase(market.quote);
   const canonical = canonicalOf(market.symbol, exchange);
-  if (quote && canonical.length > quote.length && canonical.endsWith(quote)) {
-    const base = canonical.slice(0, canonical.length - quote.length);
-    if (!bases.includes(base)) bases.push(base);
-  }
+  const own =
+    quote && canonical.length > quote.length && canonical.endsWith(quote)
+      ? canonical.slice(0, canonical.length - quote.length)
+      : null;
+  const bases: string[] = [];
+  // A split on a different known quote misreads the base: Kraken's `UFD/USD` is not `U` + `FDUSD`.
+  if (own === null || split.quote === null || split.quote === quote) bases.push(split.base);
+  if (own !== null && !bases.includes(own)) bases.push(own);
   const thousand = thousandBase(market);
   return thousand ? [...bases, thousand] : bases;
 }
@@ -401,7 +425,7 @@ export function resolveMarket(
   markets: readonly MarketFacts[],
   defaultQuote?: string | null,
 ): Resolution | null {
-  const raw = input.trim();
+  const raw = trimInput(input);
   if (!raw) return null;
   const query = parseQuery(raw);
   const found = (step: MatchStep, candidates: number[]): Resolution | null => {

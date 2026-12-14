@@ -482,6 +482,26 @@
         "isSpot": true,
         "isInverse": false,
         "volume24h": 30000
+      },
+      {
+        "id": "UFD/USD",
+        "symbol": "UFD/USD",
+        "base": "UFD",
+        "quote": "USD",
+        "active": true,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": null
+      },
+      {
+        "id": "U/USD",
+        "symbol": "U/USD",
+        "base": "U",
+        "quote": "USD",
+        "active": false,
+        "isSpot": true,
+        "isInverse": false,
+        "volume24h": null
       }
     ],
     "kucoin": [
@@ -897,6 +917,42 @@
         "isSpot": true,
         "isInverse": false,
         "volume24h": 800000
+      }
+    ],
+    "signedZeroVolume": [
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": -0.0
+      },
+      {
+        "id": "BTCUSDC",
+        "symbol": "BTCUSDC",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "volume24h": 0.0
+      }
+    ],
+    "emptyQuote": [
+      {
+        "id": "BTC_PERP",
+        "symbol": "BTC_PERP",
+        "base": "BTC",
+        "quote": "",
+        "active": true,
+        "volume24h": null
+      },
+      {
+        "id": "BTCUSDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": null
       }
     ]
   },
@@ -1409,6 +1465,36 @@
       "symbol": "XDG/USD",
       "exchange": "krakenspot",
       "base": "DOGE",
+      "quote": "USD"
+    },
+    {
+      "symbol": "﻿BTCUSDT",
+      "exchange": null,
+      "base": "BTC",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "exchange": null,
+      "base": "ETH",
+      "quote": "USDT"
+    },
+    {
+      "symbol": "AAPLUSD_UM_XPERP310613",
+      "exchange": null,
+      "base": "AAPL",
+      "quote": "USD"
+    },
+    {
+      "symbol": "AAPL-USD_UM_XPERP-310613",
+      "exchange": null,
+      "base": "AAPL",
+      "quote": "USD"
+    },
+    {
+      "symbol": "HYPE-USD_UM-SWAP",
+      "exchange": null,
+      "base": "HYPE",
       "quote": "USD"
     }
   ],
@@ -2499,6 +2585,99 @@
       "symbol": "TUSDT",
       "step": "baseQuote",
       "_why": "an EXCHANGE: prefix names a pair: KRAKEN:TUSD is Kraken's T/USD"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "U",
+      "defaultQuote": "USD",
+      "symbol": "U/USD",
+      "step": "baseQuote",
+      "_why": "UFD/USD splits as U + FDUSD by symbol alone; its own quote USD names base UFD"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "KUCOIN:UUSDT",
+      "symbol": "U/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "krakenspot",
+      "markets": "krakenspot",
+      "input": "UFD",
+      "defaultQuote": "USD",
+      "symbol": "UFD/USD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "﻿BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "exact",
+      "_why": "A pasted BOM is trimmed in both languages (Rust trim keeps U+FEFF)"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BINANCE:BTCUSDT.P﻿",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binance",
+      "markets": "binance",
+      "input": "BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "exact",
+      "_why": "NEL is trimmed in both languages (JS trim keeps U+0085)"
+    },
+    {
+      "exchange": "binance",
+      "markets": "signedZeroVolume",
+      "input": "BTC",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote",
+      "_why": "-0 and 0 volume tie, so the earliest listed wins in both languages"
+    },
+    {
+      "exchange": "binance",
+      "markets": "emptyQuote",
+      "input": "BTC/USD",
+      "defaultQuote": "",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote",
+      "_why": "An empty default quote is no default"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "BTCUSD_UM",
+      "symbol": "BTCUSD-PERP",
+      "step": "canonical",
+      "_why": "OKX USD-margined tag"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "BTC-USD_UM-SWAP",
+      "symbol": "BTCUSD-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "cryptocom",
+      "markets": "cryptocom",
+      "input": "ETHUSD_UM_XPERP310613",
+      "symbol": "ETHUSD-PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "OKX:BTCUSD_UM",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
     }
   ]
 }

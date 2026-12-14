@@ -4,6 +4,8 @@
 //! success-first resolver from any written symbol to one of an account's markets.
 //! TS parity: `packages/safe-cex/src/utils/symbolResolver.ts`. Both run
 //! `tests/fixtures/symbol-resolution.json`; change the three together.
+use std::cmp::Ordering;
+
 use crate::ExchangeName;
 use crate::symbol_converter::{KNOWN_QUOTES, name, to_binance};
 
@@ -42,10 +44,35 @@ fn alias_base(base: &str) -> String {
     }
 }
 
+/// Trims Unicode White_Space plus the BOM, the same set as TS `trimInput`: Rust's
+/// `trim` keeps U+FEFF and JS `trim` keeps U+0085, so neither alone gives parity.
+fn trim_input(symbol: &str) -> &str {
+    symbol.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// OKX USD-margined listings (`HYPEUSD_UM`, `HYPE-USD_UM-SWAP`, `AAPLUSD_UM_XPERP310613`)
+/// without that tag, or `None` when the symbol has none.
+fn without_okx_usd_margin_tag(upper: &str) -> Option<usize> {
+    let at = upper.find("_UM")?;
+    let tail = &upper[at + 3..];
+    let tail = match tail.strip_prefix("_XPERP") {
+        Some(id)
+            if id
+                .trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit()) =>
+        {
+            ""
+        }
+        _ => tail,
+    };
+    (tail.is_empty() || tail == "-SWAP").then_some(at)
+}
+
 /// Venue spelling noise no market symbol keeps: vendor scope, Kraken/Bitrue prefixes,
 /// perp tags and separators. Case is kept only for the Hyperliquid `k` marker.
 fn strip_decorations(symbol: &str) -> String {
-    let mut s = symbol.trim();
+    let mut s = trim_input(symbol);
     if let Some(i) = s.find('|') {
         s = &s[i + 1..];
     }
@@ -57,6 +84,9 @@ fn strip_decorations(symbol: &str) -> String {
     }
     let upper = s.to_ascii_uppercase();
     let join = |part: &str| -> String { part.chars().filter(|c| !"-_/ ".contains(*c)).collect() };
+    if let Some(at) = without_okx_usd_margin_tag(&upper) {
+        return join(&s[..at]);
+    }
     for (suffix, implied_quote) in [
         ("-PERP-INTX", "USDC"),
         ("-SWAP", ""),
@@ -91,7 +121,7 @@ fn split_quote(joined: &str) -> BaseQuote {
 /// in that venue's spelling (`PF_XBTUSD` on Kraken → BTC/USD). Multipliers stay in
 /// the base (`1000PEPE`): they are different instruments, not aliases.
 pub fn base_quote(symbol: &str, exchange: Option<&ExchangeName>) -> BaseQuote {
-    let trimmed = symbol.trim();
+    let trimmed = trim_input(symbol);
     if let Some(exchange) = exchange {
         // Base-only venues (Hyperliquid, Lighter) append their quote; keep a written one.
         if split_quote(&strip_decorations(trimmed)).quote.is_none() || !appends_quote(exchange) {
@@ -110,7 +140,10 @@ fn appends_quote(exchange: &ExchangeName) -> bool {
 
 /// A venue symbol's canonical (Binance) spelling, uppercased with aliases folded.
 fn canonical_of(symbol: &str, exchange: &ExchangeName) -> String {
-    let bq = split_quote(&strip_decorations(&to_binance(symbol.trim(), exchange)));
+    let bq = split_quote(&strip_decorations(&to_binance(
+        trim_input(symbol),
+        exchange,
+    )));
     format!("{}{}", bq.base, bq.quote.unwrap_or_default())
 }
 
@@ -126,14 +159,19 @@ fn thousand_base(market: &MarketFacts<'_>) -> Option<String> {
 }
 
 fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
-    let mut bases = vec![base_quote(market.symbol, Some(exchange)).base];
+    let split = base_quote(market.symbol, Some(exchange));
     // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
     let quote = alias_base(market.quote);
     let canonical = canonical_of(market.symbol, exchange);
-    if let Some(base) = canonical
+    let own = canonical
         .strip_suffix(quote.as_str())
-        .filter(|base| !quote.is_empty() && !base.is_empty() && !bases.iter().any(|b| b == base))
-    {
+        .filter(|base| !quote.is_empty() && !base.is_empty());
+    let mut bases = Vec::new();
+    // A split on a different known quote misreads the base: Kraken's `UFD/USD` is not `U` + `FDUSD`.
+    if own.is_none() || split.quote.as_ref().is_none_or(|q| *q == quote) {
+        bases.push(split.base);
+    }
+    if let Some(base) = own.filter(|base| !bases.iter().any(|b| b == base)) {
         bases.push(base.to_owned());
     }
     bases.extend(thousand_base(market));
@@ -522,9 +560,10 @@ fn pick(
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
         };
+        // `partial_cmp` ties -0.0 with 0.0, like the TS subtraction; both are finite here.
         key(a)
             .cmp(&key(b))
-            .then(volume(a).total_cmp(&volume(b)))
+            .then(volume(a).partial_cmp(&volume(b)).unwrap_or(Ordering::Equal))
             .then(b.cmp(&a))
     })
 }
@@ -547,7 +586,7 @@ pub fn resolve_market(
     markets: &[MarketFacts<'_>],
     default_quote: Option<&str>,
 ) -> Option<Resolution> {
-    let raw = input.trim();
+    let raw = trim_input(input);
     if raw.is_empty() {
         return None;
     }
@@ -616,7 +655,9 @@ pub fn resolve_market(
                 .collect()
         };
         let defaulted = || {
+            // An empty default is no default, as in TS.
             default_quote
+                .filter(|d| !d.is_empty())
                 .map(|d| with_quote(&alias_base(d)))
                 .unwrap_or_default()
         };
