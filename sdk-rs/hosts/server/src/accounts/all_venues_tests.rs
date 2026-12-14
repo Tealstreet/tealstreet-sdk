@@ -91,6 +91,16 @@ fn derive_identity_is_its_session_key_under_its_owner_wallet() {
     );
     alias.account_name = "phone".into();
     assert_eq!(digest(&alias), id, "labels and address case");
+    // The identity holds the wallet, so its spelling cannot refuse a second join.
+    let (lower, mixed) = (
+        init(&address('1'), &address('a')),
+        init(&address('1'), &format!("0x{}", "A".repeat(40))),
+    );
+    assert_eq!(digest(&lower), digest(&mixed), "wallet case");
+    assert!(same_handover_settings(
+        &lower.fingerprint(),
+        &mixed.fingerprint()
+    ));
     assert_ne!(
         digest(&init(&address('3'), &address('2'))),
         id,

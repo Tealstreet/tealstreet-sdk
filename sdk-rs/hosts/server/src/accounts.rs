@@ -1690,6 +1690,7 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         let identity_fields: &[&str] = match init.exchange_name.as_str() {
             "hyperliquid" | "hyperliquidspot" => &["vault"],
             "grvt" => &["grvtTradingAccountId", "grvtSignerAddress"],
+            "derive" => &["applicationId"],
             "paradex" => &["paradexAddress", "subkeyAddress"],
             _ => &[],
         };

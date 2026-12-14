@@ -30,6 +30,14 @@ export const ownerWallet = (key: string | undefined): string => {
   }
 };
 
+/** The numeric subaccount ID, or undefined when blank; refuses what native construction refuses. */
+export const subaccountId = (text: string | undefined): number | undefined => {
+  const trimmed = text?.trim();
+  if (!trimmed) return undefined;
+  if (!/^\+?\d+$/.test(trimmed)) throw new Error('Derive subaccount must be its numeric ID');
+  return Number(trimmed);
+};
+
 /** Private calls carry fresh `X-Derive*` login headers signed by the session key. */
 export const createPrivateAPI = (options: ExchangeOptions, exchange: BaseExchange): AxiosInstance => {
   const xhr = createPublicAPI(options, exchange);

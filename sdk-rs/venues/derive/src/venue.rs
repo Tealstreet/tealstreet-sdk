@@ -196,11 +196,15 @@ const fn policy() -> Policy {
 }
 impl Derive {
     pub fn new(mut options: Options) -> Self {
-        // `validate` accepts the wallet with or without `0x`; signing and headers use one form.
-        if let Some(wallet) = &mut options.wallet
-            && let Ok(normalized) = safe_cex_crypto::ethereum::get_address(wallet)
+        // `validate` accepts addresses with or without `0x`; signing, headers and the
+        // startup key check use one form.
+        for address in [&mut options.wallet, &mut options.session_key]
+            .into_iter()
+            .flatten()
         {
-            *wallet = normalized;
+            if let Ok(normalized) = safe_cex_crypto::ethereum::get_address(address) {
+                *address = normalized;
+            }
         }
         Self {
             options,
