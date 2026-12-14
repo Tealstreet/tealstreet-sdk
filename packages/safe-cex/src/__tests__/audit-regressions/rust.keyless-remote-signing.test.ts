@@ -35,7 +35,11 @@ describe('Rust-only hosted account selection', () => {
   it('constructs only declared delegated providers, otherwise refuses before I/O', async () => {
     vi.spyOn(virtualClock, 'start').mockResolvedValue(undefined as never);
     for (const name of RUST_VENUES) {
-      const options = hosted({ passphrase: 'hosted-passphrase' });
+      // Derive is private only with its owner wallet (the Application ID).
+      const options = hosted({
+        passphrase: 'hosted-passphrase',
+        ...(name === 'derive' && { applicationId: '0x2222222222222222222222222222222222222222' }),
+      });
       // A family whose remote-signer adapter cannot sign yet (Derive, TEAL-492) is refused too.
       if (deriveRemoteSigningPolicy(name)?.enabled === true && !remoteSignerPending(name)) {
         const exchange = await createExchange(name, options);

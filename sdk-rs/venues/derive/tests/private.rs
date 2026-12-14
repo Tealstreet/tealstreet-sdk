@@ -30,15 +30,27 @@ struct Harness {
 
 impl Harness {
     fn new(subaccount_id: Option<u64>) -> Self {
+        Self::with(subaccount_id, None)
+    }
+    /// With a claimed session key address, which startup checks against the verified key.
+    fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
+        Self::build(subaccount_id, session_key, session_key.is_some())
+    }
+    /// `verify` runs address setup before start; without it the signing address stays unverified.
+    fn build(subaccount_id: Option<u64>, session_key: Option<&str>, verify: bool) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
             subaccount_id,
+            session_key: session_key.map(Into::into),
             ..Default::default()
         }));
         e.set_signer(Some(provider)).unwrap();
         e.set_identities(identities).unwrap();
+        if verify {
+            e.initialize_address_nonce(NOW - 1.).unwrap();
+        }
         e.start(NOW);
         let mut h = Self {
             e,
@@ -226,6 +238,33 @@ fn several_subaccounts_without_a_choice_refuse_startup() {
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
     );
+}
+
+#[test]
+fn a_session_key_address_must_name_the_signing_key() {
+    // The public disposable signing-vector key's address, the same without `0x`, then
+    // another address; an unverified signing address proves no mismatch.
+    for (claimed, verify, starts) in [
+        ("0xe239cdc5fbe977a8a141B72194D3CF8c41bC5BC6", true, true),
+        ("e239cdc5fbe977a8a141b72194d3cf8c41bc5bc6", true, true),
+        ("0x2222222222222222222222222222222222222222", true, false),
+        ("0x2222222222222222222222222222222222222222", false, true),
+    ] {
+        let mut h = Harness::build(Some(9), Some(claimed), verify);
+        h.seed_public();
+        let failed = h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })));
+        assert_eq!(!failed, starts, "{claimed} verified: {verify}");
+        assert_eq!(
+            h.requests
+                .iter()
+                .any(|r| r.url.ends_with("/private/get_subaccount")),
+            starts,
+            "{claimed} verified: {verify}"
+        );
+    }
 }
 
 #[test]

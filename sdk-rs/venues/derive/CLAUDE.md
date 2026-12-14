@@ -12,8 +12,10 @@ instrument is a perp.
 Book listeners are held by symbol. One registered before markets load subscribes when the
 socket opens, after the ticker frame; the instrument id is resolved from the store then.
 
-`key` is the owner wallet, not a credential. The registry's local signer setup must leave it
-in the options for the venue; only `secret` (the session key) goes to the provider.
+The owner wallet arrives as `applicationId`, which is NX's "main wallet address" field.
+`key` is the session key's address, which startup checks against the verified signing
+address. The registry's local signer setup must leave `key` in the options; only `secret`
+(the session key) goes to the provider.
 
 Order bodies are signed at dispatch: the nonce and expiry exist only once the engine
 releases the request, so tests and tapes compute them from the dispatch clock. The engine

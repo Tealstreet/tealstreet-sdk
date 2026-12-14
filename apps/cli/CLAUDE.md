@@ -257,6 +257,12 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `vars.json` — User variables (`set @x …`) — `Record<string, string>`
 - `aliases.json` — User aliases (`alias <n> "<cmd>"`) — `Record<string, string>`
 - `aliases-sync.json` — alias changes queued for the server plus its revision cursor (`src/alias-sync.ts`, shared logic in cli-core `aliasSync`). The SERVER orders changes (`supabase/cli_aliases.sql`); never add device timestamps. Only user changes through `FilePreprocessStore`'s overrides are queued — `applyRemoteAliases` and construction-time loading must not be, or every pull echoes back as a push.
+- `enforced-risk.json` — the last good read of the user's synced `trade.enforcedRiskMode` and planned stops
+  (`src/enforced-risk-settings.ts`, TEAL-471), from `GET /api/cli/enforced-risk` with the proxy token. A failed
+  read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
+  enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
+  once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
