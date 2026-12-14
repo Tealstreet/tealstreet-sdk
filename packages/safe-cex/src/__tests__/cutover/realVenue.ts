@@ -111,7 +111,8 @@ export const realVenue = (name: ExchangeName) => {
         : record.type === 'ws' && record.url!.endsWith('/ws/public'),
     );
 
-  const venue = venueOf(name === 'binancepm' ? 'binance' : name);
+  // Aliases share their family's harness entry: paper's public tape is Bybit's (see `fixture` above).
+  const venue = venueOf(name === 'binancepm' ? 'binance' : name === 'paper' ? 'bybit' : name);
   if (name === 'kraken' || name === 'krakenspot') venue.initializeReplay('rust');
   const options: ExchangeOptions = {
     key: '',
