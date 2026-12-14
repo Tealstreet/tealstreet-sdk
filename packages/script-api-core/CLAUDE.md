@@ -1497,8 +1497,14 @@ outward. Rules worth knowing:
   `__stop_loss` rows, sized and manual stops), so `autoStopPrice` drops them
   and walks the one whole stop. Walking a closer one at its own trigger let
   the search run outward and land past the max loss once the host moved it.
-  **An owned stop-limit makes the price `unknown`**: the walk prices one
-  market stop, while a host move changes only the trigger and keeps the limit.
+  **An owned stop-limit is its own reason, `stopLimit`** (TEAL-614): the walk
+  prices one market stop, while a host move changes only the trigger and keeps
+  the limit. It is not `unknown`, so hosts name the stop-limit and the one
+  action (cancel it) rather than "can't price until data loads", and
+  `autoStopOpening` does not size down for it. The walk still runs as if the
+  stop-limit were that market stop, and only a price found becomes
+  `stopLimit`: a trade no stop fits stays `pastMaxLoss`/`noFit`, because
+  telling it to cancel the stop-limit would leave it with no stop at all.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded

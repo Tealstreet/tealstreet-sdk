@@ -3724,9 +3724,11 @@ export type EnforcedRiskAutoStop =
        * `unknown`: the book cannot be modelled. `pastMaxLoss`: the trade without `candidateLegs` (the position and its
        * working entries) already has no stop within its max loss, so no new size can fit. `noFit`: the trade alone
        * has one, but not with `candidateLegs` added: the order is too big. `liquidation`: only a stop at or past
-       * liquidation would cover every entry.
+       * liquidation would cover every entry. `stopLimit`: the side holds a stop-limit the host cannot move, and a market
+       * stop in its place would fit; the trader cancels it and auto stop loss places that stop (TEAL-614). A side no
+       * stop fits reports `pastMaxLoss` or `noFit` whatever stop it holds.
        */
-      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation' | 'stopLimit';
     };
 
 /**
@@ -3810,11 +3812,11 @@ const searchAutoStop = (
     !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference));
   const owned = (order: Order) => order.id === options.stopOrderId || ownedStop(order);
   // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
-  // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
-  // the host replaces it with a market stop.
-  if (book.orders.some((order) => owned(order) && validPrice(order.extra?.conditionalOrderPrice))) {
-    return none('unknown');
-  }
+  // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). The search still
+  // runs as if it were that market stop, and a price found is reported as `stopLimit` rather than `unknown`, so every
+  // surface names the one action: cancel it (TEAL-614). A trade no stop fits keeps `noFit`: cancelling cannot help.
+  const holdsStopLimit = book.orders.some((order) => owned(order) && validPrice(order.extra?.conditionalOrderPrice));
+  const found = (result: EnforcedRiskAutoStop) => (holdsStopLimit ? none('stopLimit') : result);
   const kept = book.orders.filter((order) => !owned(order));
   const open = position.nativeSize > 0;
   const sideKey = isLong ? 'long' : 'short';
@@ -3861,16 +3863,18 @@ const searchAutoStop = (
   let price = searchStopTick(near, far, tick, isLong, fitsAt);
   if (price === null) return none(unknown ? 'unknown' : 'noFit');
   const liquidation = options.liquidationPrice;
-  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
+  if (!open || !validPrice(liquidation)) return found({ kind: 'price', price, clampedByLiquidation: false });
   const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
   // the nearest tick that stays the buffer short of liquidation, toward the market
   const bound = isLong
     ? roundUpToMultiple(liquidation * (1 + buffer), tick)
     : roundDownToMultiple(liquidation * (1 - buffer), tick);
-  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
+  if (isLong ? price >= bound : price <= bound) return found({ kind: 'price', price, clampedByLiquidation: false });
   if (isLong ? bound > near : bound < near) return none('liquidation');
   price = bound;
-  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
+  return fitsAt(price)
+    ? found({ kind: 'price', price, clampedByLiquidation: true })
+    : none(unknown ? 'unknown' : 'noFit');
 };
 
 export type EnforcedRiskAutoStopOpening =
@@ -3894,8 +3898,8 @@ const MAX_AUTO_STOP_CAP_PROBES = 32;
  * fits the whole order (`noFit`), the largest whole-lot size that does fit, every leg scaled by the same factor. This
  * is the gate's "every entry point caps" rule (2026-12-11) for an auto stop side, where the stop moves with the size:
  * the size-down is asked of `autoStopPrice` itself, never priced by the host. A fit is monotone in size (more size
- * needs a closer stop), so the search is a bisection over lots. `liquidation` and `unknown` are not sized down: the
- * first does not depend on the order's size, the second cannot be priced at any size.
+ * needs a closer stop), so the search is a bisection over lots. `liquidation`, `stopLimit` and `unknown` are not sized
+ * down: the first two do not depend on the order's size, the last cannot be priced at any size.
  */
 export const autoStopOpening = (
   book: EnforcedRiskBook,
@@ -3937,6 +3941,8 @@ export const autoStopOpening = (
     const mid = Math.ceil((lo + hi) / 2);
     const tried = scaled(mid);
     const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried) : undefined;
+    // a size fits once the stop-limit is cancelled, so that is the action, not a smaller order
+    if (result?.kind === 'none' && result.reason === 'stopLimit') return result;
     if (result?.kind === 'price') {
       lo = mid;
       best = result;

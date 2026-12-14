@@ -3268,7 +3268,8 @@
     "binding-all-leaves": "All leaves the {{color}} group",
     "binding-account-unavailable": "Not available: this window does not use an account",
     "binding-sync-unavailable": "Not available: TradingView instruments cannot sync with exchange markets",
-    "enforced-risk-chip-auto-stop": "Auto SL sets your stop."
+    "enforced-risk-chip-auto-stop": "Auto SL sets your stop.",
+    "enforced-risk-auto-stop-limit-cancel": "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss."
   },
   "module-draft-marker": "(draft)",
   "module-draft-uncommitted": "A connected app has uncommitted changes to this module. They are not live on any device until it commits them.",
