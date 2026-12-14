@@ -3,3 +3,11 @@
 Cancelling an unfilled single-lot AsterDEX bracket entry also cancels its linked TP/SL
 legs (TEAL-181), as on OKX; a partly filled entry keeps them. Link and failure rules:
 `sdk-rs/venues/asterdex/README.md` "Entry-cancel TP/SL cascade".
+
+`Options::builder_fee_exempt` (set only by the registry's `builderFeeExempt`, TEAL-571)
+omits V3 `builder`/`feeRate` before any fee-rate validation. Aster has no builder
+approval read to skip.
+
+A history read refused with -1000 "No agent found" fails as `AuthInvalid` with venue code -1000
+(`trading::read_refusal`), like the write path's table, so a background ingestion read cannot
+surface an unregistered API agent as an untyped error (TEALSTREET-NEXT-F8E).

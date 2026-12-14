@@ -177,6 +177,8 @@ fn hyro_merges_paginated_prelaunch_markets_and_deduplicates_by_symbol() {
         "the later row replaces the duplicate without changing insertion order"
     );
     assert!(h.engine.store().market("NEWUSDC").is_none());
+    // HyroTrader has no verified reduce-only MARKET contract, even on linear perps.
+    assert!(markets.iter().all(|m| !m.reduce_only_market));
     assert!(h.engine.store().loaded().markets && h.engine.store().loaded().tickers);
 }
 
@@ -361,6 +363,7 @@ fn inverse_uses_usd_instruments_native_sizes_and_inverse_topics() {
     load(&mut h, "inverse", &instruments, &tickers, true);
     let market = h.engine.store().market("BTCUSD").unwrap();
     assert_eq!(market.is_inverse, Some(true));
+    assert!(market.reduce_only_market);
     assert_eq!(market.precision.amount, 1.0);
     assert!(h.sent_on("/v5/public/inverse")[0].contains("tickers.BTCUSD"));
     h.command(Command::SubscribeOrderBook {
@@ -397,6 +400,7 @@ fn spot_skips_derivative_startup_and_maps_current_instrument_fields() {
     load(&mut h, "spot", SPOT, &tickers, false);
     let market = h.engine.store().market("BTCUSDT").unwrap();
     assert_eq!(market.is_spot, Some(true));
+    assert!(!market.reduce_only_market);
     assert_eq!(market.is_expiring, Some(false));
     assert_eq!(market.precision.amount, 0.000001);
     assert_eq!(

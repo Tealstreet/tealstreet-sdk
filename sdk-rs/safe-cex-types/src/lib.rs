@@ -1353,6 +1353,7 @@ pub use store_model::{
 pub mod extra_model;
 pub mod model_utils;
 pub mod symbol_converter;
+pub mod symbol_resolver;
 pub use extra_model::{
     PublicDataSource, PublicDataStore, READ_ONLY_ORDER_STATUSES, TIMEFRAME_TO_SECONDS, Writable,
     WritableStoreData,
@@ -1820,6 +1821,8 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         isolated_only: Option<bool>,
+        #[serde(default)]
+        reduce_only_market: bool,
         #[serde(
             default,
             deserialize_with = "crate::retained_json::deserialize_present_retained_info",

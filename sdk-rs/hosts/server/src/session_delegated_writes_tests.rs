@@ -469,6 +469,7 @@ async fn joined_without_runtime_opt_in(
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
         },
         out.clone(),
     );

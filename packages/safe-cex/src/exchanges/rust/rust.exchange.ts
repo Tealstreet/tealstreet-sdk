@@ -6,6 +6,7 @@ import type {
   EngineCapabilities,
   EngineConstruction,
   EngineEvent,
+  HostObserverDiagnostic,
   EngineHealth,
   EngineHelperCapabilities,
   EngineHost as EngineHostType,
@@ -128,7 +129,7 @@ import {
 } from '../bybit/bybit.types';
 import {
   decodeWorkerOrderIds,
-  isBitrueClientOrderShape,
+  bitrueClientOrderIdRule,
   isRegularClientOrderShape,
   isStandaloneStopClientOrderShape,
   mintTsClientOrderId,
@@ -274,7 +275,7 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
     isValid: (id) => id.length >= 1 && id.length <= 40 && id === id.toLowerCase(),
   },
   bitunix: patternClientOrderIdRule('Bitunix', /^\S+$/),
-  bitrue: patternClientOrderIdRule('Bitrue', /^.{1,31}$/, { isHonorableShape: isBitrueClientOrderShape }),
+  bitrue: bitrueClientOrderIdRule,
   grvt: {
     label: 'GRVT',
     requirement: 'be a canonical decimal integer between 1 and 9223372036854775807',
@@ -650,6 +651,9 @@ const SOURCE_CLOCK_STEP_MS = 25;
 const NUKE_ALGO_STOP_MS = 10_000;
 /** Past the engine's bound, a host that stopped advancing no longer holds the nuke. */
 const NUKE_ALGO_STOP_GRACE_MS = 1_000;
+// A host that failed before consuming its signer setup is rebuilt on a later call, after this backoff.
+const HOST_RETRY_BASE_MS = 1_000;
+const HOST_RETRY_MAX_MS = 30_000;
 /** Algo ops held while the engine host starts; past this they are refused. */
 const MAX_QUEUED_ALGO_OPS = 100;
 
@@ -854,6 +858,9 @@ export class RustEngineExchange extends BaseExchange {
     };
   }
   private hostInitialization?: Promise<void>;
+  /** Set while createHost awaits the engine module and the clock, before any signer setup is consumed. */
+  private hostLoading = false;
+  private hostRetry?: { attempts: number; notBefore: number; error: unknown };
   private startup?: Promise<void>;
   private stopTimeSync?: () => void;
   private startupState: 'idle' | 'pending' | 'ready' | 'failed' = 'idle';
@@ -1980,10 +1987,31 @@ export class RustEngineExchange extends BaseExchange {
   private ensureSigningHost = (): Promise<void> => {
     if (this.isDelegatedMirror) return Promise.reject(this.pageWriterUnavailable('signing'));
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    return (this.hostInitialization ??= this.createHost().catch((error: unknown) => {
-      this.signerSetup?.dispose();
-      throw error;
-    }));
+    if (this.hostInitialization) return this.hostInitialization;
+    const retry = this.hostRetry;
+    if (retry && performance.now() < retry.notBefore) return Promise.reject(retry.error);
+    const initialization: Promise<void> = this.createHost().then(
+      () => {
+        this.hostRetry = undefined;
+      },
+      (error: unknown) => {
+        // A failed clock or module wait consumed nothing: the next call builds the host again,
+        // rather than this account never signing until it re-registers.
+        if (this.hostLoading && !this.isDisposed && this.hostInitialization === initialization) {
+          this.hostLoading = false;
+          this.hostInitialization = undefined;
+          const attempts = (retry?.attempts ?? 0) + 1;
+          const delay = Math.min(HOST_RETRY_BASE_MS * 2 ** (attempts - 1), HOST_RETRY_MAX_MS);
+          this.hostRetry = { attempts, notBefore: performance.now() + delay, error };
+        } else {
+          this.hostLoading = false;
+          this.signerSetup?.dispose();
+        }
+        throw error;
+      },
+    );
+    this.hostInitialization = initialization;
+    return initialization;
   };
 
   private createHost = async () => {
@@ -2028,6 +2056,7 @@ export class RustEngineExchange extends BaseExchange {
       });
     }
     const transportFactory = engineTransport;
+    this.hostLoading = true;
     const wasm = await new Promise<WasmEngineModule>((resolve, reject) => {
       const disposed = () => {
         if (!this.isDisposed) return;
@@ -2049,6 +2078,7 @@ export class RustEngineExchange extends BaseExchange {
         reject(error);
       }
     });
+    this.hostLoading = false;
     if (this.isDisposed) throw new Error('Exchange disposed during startup');
     if (this.isDelegatedMirror) throw this.pageWriterUnavailable('startup');
     const { WasmEngine } = wasm;
@@ -2167,6 +2197,7 @@ export class RustEngineExchange extends BaseExchange {
         vault,
         hyperliquidBuilder,
         hyperliquidFastBook: options.hyperliquidFastBook === true,
+        builderFeeExempt: options.builderFeeExempt === true,
         enableSpotMarkets: Boolean(enableSpotMarkets),
         enableInverseMarkets: Boolean(options.enableInverseMarkets && !options.externalPublicData),
         enableOptionMarkets: Boolean(options.enableOptionMarkets),
@@ -2211,6 +2242,7 @@ export class RustEngineExchange extends BaseExchange {
           onFrame: this.receiveFrame,
           onLog: this.receiveLog,
           onEvent: this.receiveEvent,
+          onHostDiagnostic: this.receiveHostDiagnostic,
           onSocketChange: this.syncSocketHealthToStore,
           onDead: this.receiveEngineFailure,
           onCommandProgress: this.receiveCommandProgress,
@@ -3146,6 +3178,17 @@ export class RustEngineExchange extends BaseExchange {
       this.frameRecoveryPending = false;
     }
   }
+
+  /**
+   * A host-wide observer threw (TEALSTREET-NEXT-F87). Emitted as its own event, apart from this
+   * exchange's log/error path, which may be what failed, and never as a toast: the order outcome is
+   * unaffected. A worker bridges it as the `host-diagnostic` op.
+   */
+  private receiveHostDiagnostic = (diagnostic: HostObserverDiagnostic) => {
+    // With no listener (CLI, MCP) the host's own fallback reports it: a warning through onLog.
+    if (!this.emitter.hasListeners('host-diagnostic')) throw new Error('No host-diagnostic listener');
+    this.emitter.emit('host-diagnostic', diagnostic);
+  };
 
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };

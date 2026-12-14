@@ -19,6 +19,7 @@ import { setTwapLockManager } from './twap/twapLock';
 // A controllable ABI implementation, not a venue emulator. The real worker,
 // Rust adapter, EngineHost and binary frame decoder own every lifecycle below.
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

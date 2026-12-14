@@ -52,6 +52,7 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 // call rejects — emitting first — before ANY transport is touched.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

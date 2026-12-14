@@ -1109,6 +1109,11 @@ capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
 
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
+
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
 must not coerce resource IDs to 32 bits. WASM rejects malformed numeric IDs before
@@ -2487,10 +2492,12 @@ Is requiresCors true?
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
-  A custom callback's non-empty result is authoritative even when locally expired
-  (device clock skew); empty/throwing callbacks still cannot reuse a cache in the
-  refresh window. A caller pacing its route must explicitly return any token it
-  intends to keep handing on during backoff.
+  A custom callback's result that reads expired locally triggers one shared,
+  rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
+  true })`, never the local clock) and is handed on only if the measured offset
+  makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
+  a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
+  cache in the refresh window.
   Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
@@ -3043,3 +3050,20 @@ resumes held reads in place, while network/wake socket recovery keeps the hold.
 Worker startup also retains this held engine and finishes its startup pipeline
 after explicit reconnect succeeds, without reconstructing the account.
 Other startup failures retain their existing disposal and single-use behavior.
+
+## Venue account claims (`src/venueAccounts/`, TEAL-573)
+
+Affiliate attribution joins a fill to its trader through `venue_accounts`, which
+only a client running in the user's own session can write (`POST
+/api/historical-ingest/venue-account`, cookie or Bearer). Every client claims
+through ONE implementation, `createVenueAccountClaimer`: web (NX
+`claimVenueAccounts.ts`, mobile through its sync) and the CLI
+(`apps/cli/src/venue-claims.ts`) supply only how to send the request with their
+session and where their one telemetry line goes. `venueAccounts.ts` resolves the
+venue-side id (Hyperliquid wallet, `mainnet:`/`robinhood:` Lighter index); a
+Lighter account configured by L1 address names its index only through the
+engine's `getAccount`, which the claimer asks once per engine. Never infer a
+link server-side (from `l1_address` or anything else). A report never carries
+the venue account id: a wallet or account index is customer data. After the
+Copybara import, NX `venue-data` re-exports `venueAccounts.ts` under its revenue
+names and web's `claimVenueAccounts.ts` becomes a thin host over the claimer.

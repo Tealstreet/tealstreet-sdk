@@ -94,6 +94,15 @@ export const patternClientOrderIdRule = (
   ...overrides,
 });
 
+/**
+ * Bitrue documents IDs under 32 characters. A filtered nanoid can come out short, so two are joined and cut to a
+ * fixed 31 alphanumerics: every mint keeps `ts` and one length, which callers' own tags (NX auto stop) rely on.
+ */
+export const bitrueClientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
+  isHonorableShape: isBitrueClientOrderShape,
+  mint: () => `ts${uuid()}${uuid()}`.slice(0, 31),
+});
+
 export type PlacedOrderRef = {
   /** Venue order IDs exactly as `placeOrder` resolved them. */
   readonly orderIds: string[];

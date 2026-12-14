@@ -7,7 +7,13 @@ bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
 exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
 `<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
 from reconnect replay and reported once, as a warning; a repeat refusal of it
-(a reconnect race, the unsubscribe's own refusal) is not reported again.
+(a reconnect race) is not reported again. OKX answers the unsubscribe that a
+retirement or a departed instrument sends with `60035` (`Unsubscribe failed ...
+doesn't exist`); a `60035` naming a public topic no longer desired is dropped,
+since nothing was streaming, while one naming a desired topic stays an error
+(TEALSTREET-NEXT-F8K, TEAL-588). `index-tickers` streams each product's
+underlying (OKX's index id, e.g. `ZEC-USDT` for `ZEC-USDT-SWAP`, `BTC-USD` for
+inverse), and a market without product metadata streams no index.
 Retirement refreshes instruments at most once a minute; a retirement inside that
 window refreshes them when it ends rather than not at all. The newest complete
 catalogue read drops instruments OKX no longer lists, with their last ticker,

@@ -147,9 +147,14 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
 
 ## Private account (PR 3)
 
-Credentials: `key` is the owner wallet (a public address the venue reads) and
-`secret` is the session key, the only custody. Local signer setup takes `secret`
-and leaves `key` alone. `deriveSubaccountId` picks a subaccount.
+Credentials follow the NX wallet-venue form, as Hyperliquid's do:
+- `applicationId` is the owner wallet, a public address the venue reads.
+- `key` is the session key's address. Startup checks it against the signing key.
+- `secret` is the session key, the only custody.
+
+Local signer setup takes `secret` and leaves `key` alone. The account form's generic
+`subaccount` field, the numeric subaccount ID, picks a subaccount; a non-numeric value
+fails construction.
 
 - **Login.** Every private REST call carries `X-DeriveWallet`, `X-DeriveTimestamp`
   and `X-DeriveSignature` (EIP-191 over the millisecond stamp), signed fresh at
@@ -300,11 +305,10 @@ gaps COSIGNED waits on.
 - **Remote signer.** `Family::Derive` binds the address at setup. It forwards a login
   (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
   The venue checks that each signature recovers to the bound address over its own digest.
-- **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. Its
-  account identity is the opaque owner wallet, scoped to the Tealstreet user. What a second
-  session key for a live account should do (replace the signer, be refused, or be a separate
-  account) is undecided (TEAL-503); today it joins the existing resident, which keeps
-  signing with the key it was built with. This is an open gap, not the intended contract.
+- **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. The
+  account identity is the session key's address under the owner wallet and subaccount. A
+  DELEGATED init's session key address must be the sealed secret's own address. This settles
+  TEAL-503: a second session key for the same wallet is a separate account.
 - **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
   admission refuses a private Derive account with a `remoteSigner` callback
   (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).

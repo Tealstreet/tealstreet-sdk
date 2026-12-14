@@ -261,6 +261,14 @@ so together they run each mode exactly once. #3640 needed four runs to surface
 ~124 failures because the first failing target stopped the job;
 `affected-ci-workflow.test.mjs` pins this shape.
 
+The same runner caps every Rust test at 120 s (TEAL-544, `test-time-cap.mjs`):
+an over-cap test fails its command, and one still running at 120 s is killed with
+it. Every pre-merge CI `cargo test`, including the Redis job, goes through it in
+libtest's default output format; `test-time-cap.test.mjs` guards that. The two
+master-only image workflows are exempt: they rerun capped tests after merge, and
+NX's `unrolled-server-changes` reader pins the exchange workflow's exact bytes.
+The mechanism and the `*_RUNS`/`#[ignore]` remedy are in CONTRIBUTING.md.
+
 The native test row allows 45 minutes for its cold workspace build and separate
 crypto-provider feature checks. Its source-only cache avoids runner disk exhaustion;
 all three test commands remain required at the existing build concurrency.

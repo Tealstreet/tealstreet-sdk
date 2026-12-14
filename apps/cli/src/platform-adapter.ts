@@ -122,8 +122,9 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       captureBuffer.push(text);
     } else {
       // Under --json, stdout holds only the result document.
-      writeAbovePrompt(() =>
-        (isStdoutReservedForJson() ? originalConsoleError : originalConsoleLog)(terminalText(text)),
+      writeAbovePrompt(
+        () => (isStdoutReservedForJson() ? originalConsoleError : originalConsoleLog)(terminalText(text)),
+        { type: 'info', text: terminalText(text) },
       );
     }
   };
@@ -132,7 +133,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     if (captureBuffer !== null) {
       captureBuffer.push(text);
     } else {
-      writeAbovePrompt(() => originalConsoleError(terminalText(text)));
+      writeAbovePrompt(() => originalConsoleError(terminalText(text)), { type: 'error', text: terminalText(text) });
     }
   };
 
@@ -140,7 +141,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     if (captureBuffer !== null) {
       captureBuffer.push(text);
     } else {
-      writeAbovePrompt(() => originalConsoleWarn(terminalText(text)));
+      writeAbovePrompt(() => originalConsoleWarn(terminalText(text)), { type: 'warning', text: terminalText(text) });
     }
   };
 

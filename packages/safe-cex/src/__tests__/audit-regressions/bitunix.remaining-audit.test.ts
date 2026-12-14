@@ -23,6 +23,7 @@ type SubscriptionFrame = {
 };
 
 const market: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC/USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

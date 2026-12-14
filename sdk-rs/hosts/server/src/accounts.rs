@@ -1276,6 +1276,8 @@ pub struct Registry {
     notices: Notices,
     /// When each user last opened a socket, and was last logged as not returning.
     presence: Arc<Mutex<HashMap<String, Presence>>>,
+    /// Sessions whose verified proxy token is builder-fee exempt (TEAL-571).
+    builder_fee_exempt_sockets: Mutex<std::collections::HashSet<u64>>,
     /// The last forced-reset repair of each (user, account, topic) in this process.
     repairs: Mutex<HashMap<(String, String, String), std::time::Instant>>,
     /// AGT-37 box -> gateway lane; `None` emits nothing and arms no timer.
@@ -1411,6 +1413,49 @@ pub fn refuse_misplaced_site(init: &InitPayload) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A session whose verified proxy token carried `builderFeeExempt`: accounts it
+/// builds get the engine's one `builderFeeExempt` switch, until the session ends.
+pub(crate) struct BuilderFeeExemptSocket {
+    registry: Arc<Registry>,
+    socket: u64,
+}
+
+impl BuilderFeeExemptSocket {
+    pub(crate) fn mark(registry: &Arc<Registry>, socket: u64) -> Self {
+        registry
+            .builder_fee_exempt_sockets
+            .lock()
+            .unwrap()
+            .insert(socket);
+        Self {
+            registry: registry.clone(),
+            socket,
+        }
+    }
+}
+
+impl Drop for BuilderFeeExemptSocket {
+    fn drop(&mut self) {
+        self.registry
+            .builder_fee_exempt_sockets
+            .lock()
+            .unwrap()
+            .remove(&self.socket);
+    }
+}
+
+/// Built engine options with the exemption switch set. Init fields never reach
+/// it: `engine_options` copies an allowlist, and `InitPayload` has no such field.
+fn exempt_from_builder_fees(options: String) -> Result<String, String> {
+    let mut value: Value =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    value
+        .as_object_mut()
+        .ok_or("Invalid engine options")?
+        .insert("builderFeeExempt".into(), true.into());
+    Ok(value.to_string())
 }
 
 pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
@@ -1645,6 +1690,7 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         let identity_fields: &[&str] = match init.exchange_name.as_str() {
             "hyperliquid" | "hyperliquidspot" => &["vault"],
             "grvt" => &["grvtTradingAccountId", "grvtSignerAddress"],
+            "derive" => &["applicationId", "subaccount"],
             "paradex" => &["paradexAddress", "subkeyAddress"],
             _ => &[],
         };
@@ -1747,6 +1793,7 @@ impl Registry {
             venue_budget: Arc::default(),
             notices: Arc::default(),
             presence: Arc::default(),
+            builder_fee_exempt_sockets: Mutex::default(),
             repairs: Mutex::default(),
             host_notify: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1877,6 +1924,13 @@ impl Registry {
     /// Server-allocated, process-unique IDs for sockets, park holders and clients.
     pub fn next_id(&self) -> u64 {
         self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn builder_fee_exempt(&self, socket: u64) -> bool {
+        self.builder_fee_exempt_sockets
+            .lock()
+            .unwrap()
+            .contains(&socket)
     }
 
     pub fn router_lease_counts(&self) -> crate::router_lease::Counts {
@@ -2663,6 +2717,13 @@ impl Registry {
             };
             let signer = remote.as_ref().map(|remote| remote.provider.clone());
             (link, plan, options, remote, signer, None)
+        };
+        // Taken from the building session's verified token, so a shared account keeps
+        // the value it was built with until it is rebuilt.
+        let options = if !public_only && self.builder_fee_exempt(socket) {
+            exempt_from_builder_fees(options)?
+        } else {
+            options
         };
         let identities = if let Some(resident) = &delegated {
             resident.identities().clone()
@@ -4857,6 +4918,7 @@ pub mod testing {
                 is_perpetual: Some(true),
                 is_read_only: None,
                 isolated_only: None,
+                reduce_only_market: false,
                 taker_fee: None,
                 maker_fee: None,
             }]);
@@ -6817,6 +6879,40 @@ pub(crate) mod tests {
             crate::envelope::Inbound::Init(init) => *init,
             _ => panic!("not an init"),
         }
+    }
+
+    #[test]
+    fn a_client_init_cannot_claim_a_builder_fee_exemption() {
+        let plain = init_frame("");
+        let claimed = init_frame(r#","builderFeeExempt":true"#);
+        for public_only in [false, true] {
+            assert!(
+                engine_options(&claimed, public_only)
+                    .get("builderFeeExempt")
+                    .is_none()
+            );
+            let prepared = prepare(&claimed, public_only, None).unwrap();
+            assert!(!prepared.options.contains("builderFeeExempt"));
+        }
+        assert_eq!(build_fingerprint(&claimed), build_fingerprint(&plain));
+        assert!(!build_fingerprint(&claimed).contains("builderFeeExempt"));
+    }
+
+    #[tokio::test]
+    async fn only_a_live_exempt_session_marks_its_builds_exempt() {
+        let registry = registry();
+        let (a, b) = (registry.next_id(), registry.next_id());
+        let marked = BuilderFeeExemptSocket::mark(&registry, a);
+        assert!(registry.builder_fee_exempt(a));
+        assert!(!registry.builder_fee_exempt(b));
+        drop(marked);
+        assert!(!registry.builder_fee_exempt(a));
+        let options = exempt_from_builder_fees(r#"{"key":"k","testnet":true}"#.into()).unwrap();
+        let options: Value = serde_json::from_str(&options).unwrap();
+        assert_eq!(options["builderFeeExempt"], true);
+        assert_eq!(options["key"], "k");
+        assert_eq!(options["testnet"], true);
+        assert!(exempt_from_builder_fees("[]".into()).is_err());
     }
 
     #[test]

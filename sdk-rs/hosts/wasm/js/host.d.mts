@@ -69,7 +69,7 @@ export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail 
  * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
  */
 export interface CommandTimeoutEvidence {
-  /** The furthest stage the command's own managed requests reached. */
+  /** The furthest stage the command's own managed requests reached; `response` once an answer reached the engine. */
   stage: 'accepted' | 'sent' | 'response';
   /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
   ownedSent: boolean;
@@ -208,6 +208,20 @@ export interface VenueErrorDetail {
 /** Validate and clone indexed write outcomes; malformed arrays return undefined. */
 export function writePlanElementsOf(value: unknown): VenueErrorDetail['elements'];
 
+/**
+ * A host-wide observer (`onEvent`, the `onLog` fallback or a socket-failure log,
+ * `onDeactivate`, `onStartupFailed`) threw. The batch still completed. Closed parts only:
+ * never the error's message or a payload. `frame` is its first real stack frame reduced
+ * to the function name and the location's origin and path, or `no frame`.
+ */
+export interface HostObserverDiagnostic {
+  readonly code: 'host.observer_failed';
+  readonly handler: 'onEvent' | 'onLog' | 'onDeactivate' | 'onStartupFailed';
+  readonly eventCode: string | null;
+  readonly errorName: string;
+  readonly frame: string;
+}
+
 export interface EngineHandlers {
   /** Called once after a WASM trap makes this host terminal and releases its I/O. */
   onDead?(error: EngineDeadError): void;
@@ -234,6 +248,10 @@ export interface EngineHandlers {
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
+  /** The first host-wide observer failure, once per host. It is kept apart from the
+   * observers that may be broken: report it without them, and never as a user-facing
+   * error. Absent or throwing, it is an `onLog` warning; repeats reach only the console. */
+  onHostDiagnostic?(diagnostic: HostObserverDiagnostic): void;
   /** One Rust algo reply, as the worker posts it: `error`, `warning`, `log`,
    * `chaser:complete`, `twap:stateUpdate`, `exec-log`, `exec-result`, or `store`
    * (`{ activeChasers, activeTWAPs }` rows). */

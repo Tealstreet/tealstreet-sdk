@@ -9,6 +9,7 @@ import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -263,4 +264,29 @@ it.each([
     expect(plain?.startsWith(broker)).toBe(true);
     if (name === 'okx') expect(plain!.slice(27, 29)).not.toBe('LK');
   }
+});
+
+describe('Rust Bitrue minted IDs for auto stop loss (TEAL-547)', () => {
+  // NX tags an auto stop by rewriting a minted `ts` + 15–34 alphanumerics ID, keeping its length; Bitrue allows 31.
+  const stop = order({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 60_000, reduceOnly: true });
+
+  it('mints a fixed-length `ts` alphanumeric ID on reduce-only stops and ordinary orders alike', () => {
+    const { exchange } = setup('bitrue');
+    for (let i = 0; i < 500; i += 1) {
+      for (const shape of [stop, order()]) {
+        expect(exchange.mintClientOrderId(shape)).toMatch(/^ts[A-Za-z0-9]{29}$/);
+      }
+    }
+  });
+
+  it('sends a tagged stop ID verbatim and still refuses one over 31 characters before the engine', async () => {
+    const { exchange, command } = setup('bitrue');
+    const tagged = `tsasl${(exchange.mintClientOrderId(stop) as string).slice(5)}`;
+    const placed = { ...stop, clientOrderId: tagged };
+    await expect(exchange.placeOrder(placed)).resolves.toEqual(['native-order']);
+    expect(command).toHaveBeenCalledExactlyOnceWith({ op: 'placeOrders', orders: [placed] });
+    command.mockClear();
+    await expect(exchange.placeOrder({ ...stop, clientOrderId: `${tagged}x` })).rejects.toThrow(/clientOrderId must/);
+    expect(command).not.toHaveBeenCalled();
+  });
 });
