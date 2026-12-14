@@ -2170,7 +2170,12 @@ export class RustEngineExchange extends BaseExchange {
           apiKeyIndexPresent: Boolean(options.apiKeyIndex),
         },
         remoteSigning: this.delegatedIntent !== undefined || Boolean(options.remoteSigner || options.payloadSigner),
-        extra: { kucoinBroker: options.extra?.kucoinBroker, okxBrokerId: options.extra?.okxBrokerId },
+        extra: {
+          kucoinBroker: options.extra?.kucoinBroker,
+          okxBrokerId: options.extra?.okxBrokerId,
+          // TEAL-634: the payload `brokerId` only; minted IDs keep BLOFIN_BROKER_ID.
+          blofinBrokerId: options.extra?.blofinBrokerId,
+        },
         hyrotrader: {
           mode: options.extra?.hyrotraderMode,
           production: {

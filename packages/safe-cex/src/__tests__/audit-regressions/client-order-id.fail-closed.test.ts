@@ -456,6 +456,25 @@ describe('mintClientOrderId', () => {
     );
   });
 
+  // TEAL-634: a per-account BloFin BrokerID changes only the payload `brokerId`. Own-order
+  // recognition and Auto SL ownership tags read this prefix, so it stays the default.
+  it.each([undefined, 'SyntheticAffil02', 'bad-broker'])(
+    'blofin keeps the default broker prefix with a per-account BrokerID of %j',
+    (blofinBrokerId) => {
+      const store = new FrameStore();
+      store.apply(
+        nativeFixture(
+          { markets: [MARKET] },
+          store.markets.map((row) => row.symbol),
+        ),
+      );
+      const options = { key: 'key', secret: 'secret', passphrase: 'passphrase' };
+      const exchange = new RustEngineExchange('blofin', { ...options, extra: { blofinBrokerId } }, store);
+      adoptEngineCapabilities(exchange);
+      expect(exchange.mintClientOrderId(order())).toMatch(/^b3cdedc0a20880ba/);
+    },
+  );
+
   it.each(NOT_HONORING)('%s mints nothing', (name, Ctor) => {
     const { exchange, emitted } = setup(name, Ctor);
     expect(exchange.mintClientOrderId(order())).toBeUndefined();

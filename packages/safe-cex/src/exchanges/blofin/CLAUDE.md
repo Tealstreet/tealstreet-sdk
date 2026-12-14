@@ -609,6 +609,13 @@ an auth failure — they are real rejections but not credential problems.
   native callers set `Options.broker_attribution` for the same policy. It applies
   to normal, trigger and protective placements, including replacements.
 - Format: `clientOrderId = "${BROKER_ID}${uuid}".slice(0, 32)`
+- **Per-account BrokerID (TEAL-634):** `extra.blofinBrokerId` replaces the default in
+  the payload `brokerId` only, when it is 1-32 ASCII alphanumerics (else the default
+  is sent). The client-order-ID prefix stays `BROKER_ID` for every account, because
+  own-order recognition and ownership tags read it. The page passes it in the engine
+  JSON's `extra`; a hosted server takes it only from the verified proxy token's
+  `blofinBrokerId` claim, never from init fields (`sdk-rs/hosts/server/DESIGN.md`
+  Authentication). Never commit a real BrokerID besides the default.
 
 ## Tealstreet Proxy
 
