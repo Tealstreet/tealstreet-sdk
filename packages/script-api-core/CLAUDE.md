@@ -1501,7 +1501,10 @@ outward. Rules worth knowing:
   prices one market stop, while a host move changes only the trigger and keeps
   the limit. It is not `unknown`, so hosts name the stop-limit and the one
   action (cancel it) rather than "can't price until data loads", and
-  `autoStopOpening` does not size down for it.
+  `autoStopOpening` does not size down for it. The walk still runs as if the
+  stop-limit were that market stop, and only a price found becomes
+  `stopLimit`: a trade no stop fits stays `pastMaxLoss`/`noFit`, because
+  telling it to cancel the stop-limit would leave it with no stop at all.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded

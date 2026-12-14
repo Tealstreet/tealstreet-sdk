@@ -223,6 +223,39 @@ describe('autoStopPrice', () => {
     }
   });
 
+  // review of #4316: cancelling the stop-limit cannot help a trade already past its max loss, so it is not the action
+  it('reports a trade past its max loss as such, whatever stop-limit it holds', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      referencePrice: 58_800,
+      orders: [
+        {
+          ...stopOrder(Long, 58_500, 0, { id: 'whole', extra: { conditionalOrderPrice: 58_400 } }),
+          symbol: 'BTCUSDT',
+        },
+      ],
+    });
+    expect(autoStopPrice(book, Long, { stopOrderId: 'whole' })).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    const legs = [{ price: 58_800, nativeSize: 0.01, marketFilled: true }];
+    expect(autoStopOpening(book, Long, legs)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+  });
+
+  it('names the stop-limit for an order too big whole when a smaller one fits once it is cancelled', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      orders: [
+        {
+          ...stopOrder(Long, 59_500, 0, { id: 'whole', extra: { conditionalOrderPrice: 59_400 } }),
+          symbol: 'BTCUSDT',
+        },
+      ],
+    });
+    const legs = [{ price: 60_000, nativeSize: 10, marketFilled: true }];
+    expect(autoStopPrice(book, Long, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopOpening(book, Long, legs)).toEqual({ kind: 'none', reason: 'stopLimit' });
+  });
+
   it('is not the stop-limit reason for a market stop or a stop-limit on the other side', () => {
     const marketStop = enforcedRiskBook({
       positions: [openPosition(Long, 0.1, 60_000)],
