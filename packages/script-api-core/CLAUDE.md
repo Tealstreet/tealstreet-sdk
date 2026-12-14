@@ -1509,9 +1509,10 @@ outward. Rules worth knowing:
   `{kind: 'none', reason: 'liquidation'}` when that bound is already past the
   deepest entry; the host warns that the max loss cannot be expressed.
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
-  `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
-  cannot hold a replacement beside the old stop, everything else keeps a
-  sized reduce-only stop. Binance and AsterDEX are refused by name: one whole
+  `supportsInfinityStops` keeps a whole stop, everything else keeps a sized
+  reduce-only stop. A refusal for `reduceOrdersLockPositionSize` was removed
+  (TEAL-621): its one venue, Bitget, keeps a whole stop, and a test fails if a
+  venue with that flag ever falls to sized stops. Binance and AsterDEX are refused by name: one whole
   stop per side that cannot be moved in place. Add a venue to `NO_GAPLESS_REPLACE` only
   with the reason it cannot move a stop without a gap.
   `autoStopPlacesBeforeCancel` names the sized-stop venues whose amend is a

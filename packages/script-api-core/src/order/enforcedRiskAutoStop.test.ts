@@ -3,6 +3,7 @@ import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from '.
 
 import { describe, expect, it } from 'vitest';
 
+import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { autoStopOpening, autoStopPrice, decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
 import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
@@ -415,6 +416,15 @@ describe('autoStopPlacesBeforeCancel', () => {
 });
 
 describe('autoStopVenueSupport', () => {
+  // TEAL-621 removed a refusal for venues whose resting closes hold position size: the only one, Bitget, keeps a whole
+  // stop, so it was never reached. A venue with that flag and sized stops lands here to be decided, not passed.
+  it('keeps a whole stop on every venue whose resting closes hold the position size', () => {
+    const locking = Object.entries(exchangeMetadata).filter(([, metadata]) => metadata.reduceOrdersLockPositionSize);
+    expect(locking.length).toBeGreaterThan(0);
+    for (const [venue] of locking)
+      expect([venue, autoStopVenueSupport(venue)]).toEqual([venue, { supported: true, stop: 'whole' }]);
+  });
+
   it('keeps a whole-position stop where the venue reads one, and refuses where the stop cannot move without a gap', () => {
     expect(autoStopVenueSupport('bybit')).toEqual({ supported: true, stop: 'whole' });
     const binance = autoStopVenueSupport('binance');
