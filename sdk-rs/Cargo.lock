@@ -4101,7 +4101,6 @@ version = "0.1.0"
 dependencies = [
  "safe-cex-position-math",
  "safe-cex-scxf-native",
- "safe-cex-symbols",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4134,6 +4133,7 @@ dependencies = [
  "safe-cex-native",
  "safe-cex-remote-signer",
  "safe-cex-store-frames",
+ "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
  "safe-cex-venues",

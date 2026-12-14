@@ -6,9 +6,10 @@ canonical (`to_binance`, `from_binance`; canonical is the Binance spelling) and
 success-first `resolve_market`. Venues are named by their `ExchangeName` wire string;
 `safe-cex-types/tests/exchange_metadata.rs` checks every entry of `VENUES` is one.
 
-It has no dependencies and sits below the engine, so native hosts reach it through
-`safe_cex_engine::symbols` (which adds `resolve_account_market` over a session's
-`Market`/`Ticker` rows) and tealstreet-next's llt services path-depend on it directly.
+It has no dependencies. The native server host reaches it through
+`safe_cex_exchange_server::symbols`, which adds `resolve_account_market` over a session's
+`Market`/`Ticker` rows; the engine does not depend on it, so no venue wasm links it (the
+per-venue wasm budgets are tight). tealstreet-next's llt services path-depend on it directly.
 Its manifest therefore inherits nothing from `../Cargo.toml`: the llt images copy only
 this directory.
 

@@ -82,8 +82,6 @@ pub mod socket_lifecycle;
 pub mod startup;
 mod startup_causes;
 pub mod store;
-/// The shared symbol module, plus resolution against a session's own markets.
-pub mod symbols;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod time;

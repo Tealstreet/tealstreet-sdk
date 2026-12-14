@@ -1,11 +1,12 @@
-//! The shared symbol module (`safe-cex-symbols`, TEAL-569) for native hosts (TEAL-577).
+//! The shared symbol module (`safe-cex-symbols`, TEAL-569) for the native server host
+//! (TEAL-577); kept out of the engine so no venue wasm links it.
 //! A session resolves any written symbol (TradingView `BYBIT:BTCUSDT.P`, a venue or
 //! canonical spelling, a bare base) against its own `Store` markets.
 pub use safe_cex_symbols::*;
 
 use std::collections::HashMap;
 
-use crate::model::{Market, Ticker};
+use safe_cex_engine::model::{Market, Ticker};
 
 /// What the resolver reads from one market; `volume_24h` is its 24h quote volume.
 pub fn market_facts(market: &Market, volume_24h: Option<f64>) -> MarketFacts<'_> {
@@ -49,12 +50,36 @@ mod tests {
     use super::*;
 
     fn market(symbol: &str, base: &str, quote: &str) -> Market {
+        use safe_cex_engine::model::{Limits, MinMax, Precision};
         Market {
             id: symbol.into(),
+            symbol: symbol.into(),
+            pretty_symbol: None,
             base: base.into(),
             quote: quote.into(),
+            active: true,
+            precision: Precision {
+                amount: 0.001,
+                price: 0.1,
+            },
+            limits: Limits {
+                amount: MinMax {
+                    min: 0.001,
+                    max: 100.,
+                },
+                leverage: MinMax { min: 1., max: 100. },
+                price: None,
+            },
+            contract_size: Some(1.),
             is_expiring: Some(symbol.contains('-')),
-            ..crate::ingest::tests::market(symbol)
+            is_inverse: None,
+            is_spot: None,
+            is_perpetual: Some(!symbol.contains('-')),
+            is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
+            taker_fee: None,
+            maker_fee: None,
         }
     }
 
