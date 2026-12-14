@@ -453,6 +453,8 @@ const sidePosition = (book: EnforcedRiskBook, side: PositionSide): SidePosition 
   return { nativeSize: lots.reduce((total, lot) => total + lot.size, 0), lots };
 };
 
+const holdsPositionOn = (book: EnforcedRiskBook, side: PositionSide) => (sidePosition(book, side)?.nativeSize ?? 0) > 0;
+
 export interface EnforcedRiskExposure {
   readonly reducingSize: number;
   readonly openingSize: number;
@@ -3069,6 +3071,7 @@ const openingRefusalMessage = (
   restingAdvice?: EnforcedRiskMessage,
   blockerAdvice?: EnforcedRiskMessage,
   checkedAdvice?: string,
+  holdsPosition = false,
 ) => {
   const standard =
     decision.kind === 'cap'
@@ -3139,8 +3142,9 @@ const openingRefusalMessage = (
       `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why.message} Closing the position goes through.`,
     );
   }
-  // the branches above already name the close that goes through; here an over-risked trader needs telling (TEAL-629)
-  const reduceStillWorks = decision.kind === 'refuse' && decision.reason === 'overRisked';
+  // the branches above already name the close that goes through, and a side whose risk is all resting entries has
+  // nothing to reduce or close: only a plain refusal over a held position says so (TEAL-629)
+  const reduceStillWorks = holdsPosition && decision.kind === 'refuse' && decision.reason === 'overRisked';
   return riskMessage(
     { kind: 'openingRefused', params: { closing: 'none', why: why.messageInfo } },
     checked.message === WAITING_FILL_TEXT || checked.message === WAITING_ORDER_TEXT
@@ -3438,6 +3442,7 @@ export const enforceOpeningRisk = (
         : undefined,
       'blockerAdvice' in result ? result.blockerAdvice : undefined,
       'refusalAdvice' in result ? result.refusalAdvice : undefined,
+      holdsPositionOn(book, classifyExposure(candidate, book.positions, book.ctx.market).openingSide),
     ),
   });
   if (mode === 'refuse') return refused();

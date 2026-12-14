@@ -464,6 +464,14 @@ describe('R1 and R5: over-risked', () => {
       message:
         'Not sent. The trade already risks more than the max loss. Reducing or closing the position still works.',
     });
+    // with no position, the risk is all resting entries: there is nothing to reduce or close
+    const flat = enforcedRiskBook({ orders: [limitEntry(LONG, 60_000, 0.2, { id: 'entry', stopLoss: 59_000 })] });
+    const add = marketBuy(60_000, 0.001, { attachedStop: 59_500 });
+    expect(decide(flat, add)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+    expect(enforceOpeningRisk(flat, add, 'cap')).toMatchObject({
+      send: false,
+      message: 'Not sent. The trade already risks more than the max loss.',
+    });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
     expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
