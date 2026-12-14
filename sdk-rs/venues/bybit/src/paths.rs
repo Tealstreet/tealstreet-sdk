@@ -100,10 +100,17 @@ impl Variant {
         self == Self::Paper
     }
 
+    /// Whether this variant's catalogue keeps a linear instrument row.
     /// HyroTrader's simulator and Tealstreet's paper venue trade only USDT
-    /// perpetuals, though the catalogue they read lists every linear market.
-    pub fn usdt_perpetuals_only(self) -> bool {
-        self.is_hyro() || self.is_paper()
+    /// perpetuals, though the catalogue they read lists every linear market,
+    /// and the paper venue serves only markets already trading (no PreLaunch).
+    pub fn keeps_linear_row(self, quote_coin: &str, contract_type: &str, status: &str) -> bool {
+        if !(self.is_hyro() || self.is_paper()) {
+            return true;
+        }
+        quote_coin == "USDT"
+            && (contract_type.is_empty() || contract_type == "LinearPerpetual")
+            && (!self.is_paper() || status == "Trading")
     }
 }
 

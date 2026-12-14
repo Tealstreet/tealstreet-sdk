@@ -2612,9 +2612,7 @@ fn on_item_public(
                     safe_cex_engine::startup::skipped_row(cx);
                     return;
                 };
-                if (!variant.usdt_perpetuals_only()
-                    || (m.quote_coin == "USDT"
-                        && (m.contract_type.is_empty() || m.contract_type == "LinearPerpetual")))
+                if variant.keeps_linear_row(&m.quote_coin, &m.contract_type, &m.status)
                     && (category != Category::Option
                         || (m.status == "Trading" && derivative_from_wire(&m, category).is_some()))
                 {

@@ -249,9 +249,9 @@ impl BybitLinear {
             page.rejected = true;
             return;
         };
-        if self.variant.usdt_perpetuals_only()
-            && (row.quote_coin != "USDT"
-                || (!row.contract_type.is_empty() && row.contract_type != "LinearPerpetual"))
+        if !self
+            .variant
+            .keeps_linear_row(&row.quote_coin, &row.contract_type, &row.status)
         {
             return;
         }

@@ -5,7 +5,7 @@ mod support;
 use safe_cex_engine::{Command, Event, Venue, VenueAction};
 use safe_cex_venue_bybit::{Endpoints, Variant};
 use serde_json::{Value, json};
-use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
+use support::{Harness, INSTRUMENTS, Options, TICKERS};
 
 fn paper(testnet: bool, public_data_only: bool) -> Options {
     Options {
@@ -102,6 +102,17 @@ fn mixed_catalogue() -> String {
     body.to_string()
 }
 
+/// A pre-market perpetual: the paper venue serves only markets already trading.
+fn prelaunch_page() -> String {
+    let mut body: Value = serde_json::from_str(INSTRUMENTS).unwrap();
+    let mut row = body["result"]["list"][0].clone();
+    row["symbol"] = json!("NEWUSDT");
+    row["baseCoin"] = json!("NEW");
+    row["status"] = json!("PreLaunch");
+    body["result"]["list"] = json!([row]);
+    body.to_string()
+}
+
 fn market_symbols(h: &Harness) -> Vec<String> {
     let mut symbols: Vec<_> = h
         .engine
@@ -115,9 +126,9 @@ fn market_symbols(h: &Harness) -> Vec<String> {
 }
 
 #[test]
-fn paper_lists_only_usdt_perpetuals_at_start_and_on_refresh() {
+fn paper_lists_only_trading_usdt_perpetuals_at_start_and_on_refresh() {
     let mut h = Harness::started(paper(false, true));
-    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond("status=PreLaunch", 200, &prelaunch_page());
     h.respond("/v5/market/instruments-info", 200, &mixed_catalogue());
     h.respond("/v5/market/tickers", 200, TICKERS);
     let socket = h.socket("/v5/public/linear").expect("public socket");
@@ -129,7 +140,7 @@ fn paper_lists_only_usdt_perpetuals_at_start_and_on_refresh() {
         command: 30,
         action: VenueAction::RefreshMarkets,
     });
-    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond("status=PreLaunch", 200, &prelaunch_page());
     h.respond("/v5/market/instruments-info", 200, &mixed_catalogue());
     assert!(h.result(30).unwrap().is_ok());
     assert_eq!(market_symbols(&h), ["BTCUSDT", "ETHUSDT"]);
