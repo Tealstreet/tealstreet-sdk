@@ -83,9 +83,11 @@ and read whole only as a fallback (`FX:EURUSD`). A TradingView ticker (`AUSD` fo
 A/USD) matches before either. Last, it reads an uppercase `K`
 as the 1000 marker (`HYPERLIQUID:KPEPEUSDC.P`, `kpepe`), so a listed real K ticker wins.
 A market's base also comes from its own `quote` (`ETHBTC`, `AAVE/GBP`), so any default
-quote works; a bare base with no default takes a USD pair before a crypto-quoted one.
+quote works, and a symbol split on a different quote is not its base (`UFD/USD` is UFD,
+not `U` + `FDUSD`); a bare base with no default takes a USD pair before a crypto-quoted one.
 Kraken spot folds XBT/XDG on both sides (`AAVE/XBT` is `KRAKEN:AAVEBTC`). A ccxt id
-(`BTC/USDT:USDT`) drops its settle coin. Case folding is ASCII-only in both languages.
+(`BTC/USDT:USDT`) drops its settle coin, and OKX's `_UM` tags drop like perp tags. Case
+folding is ASCII-only, and both languages trim Unicode White_Space plus the BOM.
 
 ## `v()` / `vn()` helpers (`get-key.ts`)
 
