@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { resolveMarketSymbol } from './resolveMarketSymbol';
+import { resolveMarketSymbol, resolveSharedListSymbol } from './resolveMarketSymbol';
 
 const market = (symbol: string, base: string, quote: string, id = symbol) =>
   ({ id, symbol, base, quote, active: true }) as never;
@@ -72,6 +72,15 @@ describe('resolveMarketSymbol', () => {
     const listed = bybit([market('KASUSDT', 'KAS', 'USDT'), market('1000ASUSDT', '1000AS', 'USDT')]);
     // On the held market alone, the `k` (1000) fallback would read `kas` as 1000AS.
     expect(resolveMarketSymbol(listed, 'kas', (m) => m.symbol === '1000ASUSDT')).toBe('KASUSDT');
+  });
+
+  it('gives a shared list the market only when this account names it itself', () => {
+    const hyperliquid = venue('hyperliquid')([market('BTC-PERP', 'BTC', 'USDC', 'BTC')]);
+    expect(resolveSharedListSymbol(hyperliquid, 'btc')).toBe('BTC-PERP');
+    expect(resolveSharedListSymbol(hyperliquid, 'HYPERLIQUID:BTCUSDC.P')).toBe('BTC-PERP');
+    // Bybit's spelling, read by the stablecoin stand-in: it names a market on another account.
+    expect(resolveSharedListSymbol(hyperliquid, 'BTCUSDT')).toBe('BTCUSDT');
+    expect(resolveSharedListSymbol(bybit([]), 'btc')).toBe('BTC');
   });
 
   it('is undefined when nothing matches', () => {

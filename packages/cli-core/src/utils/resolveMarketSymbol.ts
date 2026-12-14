@@ -12,6 +12,15 @@ const isBareBase = (input: string) => {
   return /^[A-Za-z0-9]+$/.test(typed) && !/(PERP|SWAP)$/i.test(typed) && baseQuote(typed).quote === null;
 };
 
+const resolve = (exchange: Pick<ExchangeLike, 'name' | 'store'>, input: string) => {
+  const markets = exchange.store?.markets ?? [];
+  const volume = new Map((exchange.store?.tickers ?? []).map((ticker) => [ticker.symbol, ticker.quoteVolume]));
+  // safe-cex breaks ties between duplicate listings by 24h quote volume.
+  const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
+  const name = exchange.name as ExchangeName;
+  return { markets, facts, name, hit: resolveMarket(input, name, facts, DEFAULT_QUOTE) };
+};
+
 /**
  * The market a typed symbol names on this exchange, through safe-cex `resolveMarket` (TEAL-582):
  * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P` (a webhook's `{{ticker}}`), another
@@ -29,12 +38,7 @@ export function resolveMarketSymbol(
   input: string,
   preferred?: (market: Market) => boolean,
 ): string | undefined {
-  const markets = exchange.store?.markets ?? [];
-  const volume = new Map((exchange.store?.tickers ?? []).map((ticker) => [ticker.symbol, ticker.quoteVolume]));
-  // safe-cex breaks ties between duplicate listings by 24h quote volume.
-  const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
-  const name = exchange.name as ExchangeName;
-  const hit = resolveMarket(input, name, facts, DEFAULT_QUOTE);
+  const { markets, facts, name, hit } = resolve(exchange, input);
   if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input)) {
     const held = facts.filter((_, i) => preferred(markets[i]));
     const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
@@ -45,7 +49,7 @@ export function resolveMarketSymbol(
 }
 
 /**
- * For commands that run before the exchange has markets (`symbol`, `whitelist`, `fatfinger`): the
+ * For `symbol`, which runs before the exchange has markets: the
  * resolved market once markets are listed, `undefined` when they are and none matches, and the
  * typed text uppercased while there is nothing to resolve against.
  */
@@ -55,4 +59,22 @@ export function resolveSymbolIfListed(
 ): string | undefined {
   if (!exchange?.store?.markets?.length) return input.trim().toUpperCase();
   return resolveMarketSymbol(exchange, input);
+}
+
+/**
+ * For `whitelist` / `fatfinger`, whose lists every account reads: the focused account's market only
+ * when it names that market itself (its symbol or id, its own TradingView ticker, or a bare base),
+ * otherwise the text as typed, uppercased. Another venue's spelling or a stablecoin stand-in names a
+ * market on some other account: `BTCUSDT` typed on a Hyperliquid focus must not cap `BTC-PERP`.
+ */
+export function resolveSharedListSymbol(
+  exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined,
+  input: string,
+): string {
+  const typed = input.trim().toUpperCase();
+  if (!exchange?.store?.markets?.length) return typed;
+  const { markets, hit } = resolve(exchange, input);
+  if (!hit) return typed;
+  const named = hit.step === 'exact' || hit.step === 'tradingView' || (hit.step === 'baseQuote' && isBareBase(input));
+  return named ? markets[hit.index].symbol.toUpperCase() : typed;
 }

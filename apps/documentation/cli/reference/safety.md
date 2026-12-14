@@ -68,10 +68,12 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-Once markets are loaded, the symbol is read the way orders read it
-([Symbols](./commands.md#symbols)), so `fatfinger 0.5 btc` caps `BTCUSDT`, and
-a symbol the exchange does not list is refused. Before they load it is stored
-as typed, so name the full market then. Persisted to `~/.tealstreet/fatfingers.json`.
+Limits are shared by every account. A symbol the focused account names itself
+(its own symbol or id, its TradingView ticker, or a bare base such as `btc`) is
+stored as that market, so `fatfinger 0.5 btc` caps `BTCUSDT` on Bybit. Anything
+else, such as another venue's spelling, is stored exactly as typed:
+`fatfinger 0.01 BTCUSDT` typed while focused on Hyperliquid caps Bybit's
+`BTCUSDT`, never Hyperliquid's `BTC-PERP`. The CLI prints what it stored. Persisted to `~/.tealstreet/fatfingers.json`.
 Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
@@ -140,12 +142,11 @@ whitelist — the guard is only for the global variants.
 | `unwhitelist BTCUSDT` | Remove                        |
 | `unwhitelist all`     | Remove every entry            |
 
-Once markets are loaded, the symbol is read the way orders read it
-([Symbols](./commands.md#symbols)), so `whitelist btc` keeps `BTCUSDT` out of
-`close all`, and a symbol the exchange does not list is refused. Before they
-load it is stored as typed, so name the full market then. `unwhitelist` and
-`unfatfinger` remove an entry named exactly before the market the text
-resolves to. Persisted to
+The whitelist is shared by every account and reads symbols as fatfinger does:
+`whitelist btc` keeps the focused account's `BTCUSDT` out of `close all`, and
+another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is stored as
+typed. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
+market the text names on the focused account. Persisted to
 `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---

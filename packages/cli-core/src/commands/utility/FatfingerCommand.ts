@@ -1,6 +1,6 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
+import { resolveSharedListSymbol } from '../../utils/resolveMarketSymbol';
 
 /**
  * `fatfinger`                 — list all fatfinger limits
@@ -53,11 +53,8 @@ export class FatfingerCommand extends BaseCommand {
       return this.error('Invalid size');
     }
     const symbolArg = this.getArg(ctx, 2);
-    // Orders are checked by their resolved market symbol, so `fatfinger 0.5 btc` must store BTCUSDT.
-    const symbol = symbolArg ? resolveSymbolIfListed(ctx.exchange, symbolArg) : ctx.symbol.toUpperCase();
-    if (symbolArg && !symbol) {
-      return this.error(`Unknown symbol "${symbolArg.toUpperCase()}" on ${ctx.exchange?.name}.`);
-    }
+    // Orders are checked by their market symbol, so `fatfinger 0.5 btc` must store BTCUSDT.
+    const symbol = symbolArg ? resolveSharedListSymbol(ctx.exchange, symbolArg) : ctx.symbol.toUpperCase();
     if (!symbol) {
       this.printError(ctx, 'No symbol — pass one explicitly or focus a symbol first');
       return this.error('No symbol');
@@ -95,7 +92,7 @@ export class UnfatfingerCommand extends BaseCommand {
 
     // Limits are shared by every account, so an entry named exactly is removed before the one the
     // focused account resolves the text to; an older CLI also stored entries as typed.
-    const symbol = resolveSymbolIfListed(ctx.exchange, target) ?? target.toUpperCase();
+    const symbol = resolveSharedListSymbol(ctx.exchange, target);
     const store = ctx.preprocessStore;
     const removed = [target.toUpperCase(), symbol].find((s) => store.unsetFatfinger(s));
     if (!removed) {

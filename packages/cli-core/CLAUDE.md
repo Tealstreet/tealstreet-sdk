@@ -399,6 +399,12 @@ stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`. `unwhitelist` and
 `unfatfinger` remove an entry named exactly before the resolved one, because
 those lists are shared by every account.
 
+**`whitelist` / `fatfinger` take a market only when the focused account names
+it itself** (`resolveSharedListSymbol`: step `exact`/`tradingView`, or a bare
+base); another venue's spelling is stored as typed. Translating it put the
+guard on the wrong market: `fatfinger 0.01 BTCUSDT` on a Hyperliquid focus
+capped `BTC-PERP` and left Bybit's `BTCUSDT` uncapped.
+
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol
 resolver can't claim it. Tests in `BuyCommand.test.ts` (`e2e: buy

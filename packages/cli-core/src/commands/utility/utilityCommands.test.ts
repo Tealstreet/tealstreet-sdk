@@ -934,13 +934,15 @@ describe('whitelist and fatfinger read symbols the way orders do', () => {
     expect(store.getFatfingers()).toEqual({ BTCPERP: 0.5 });
   });
 
-  it('refuses a symbol the connected exchange does not list', async () => {
+  it('stores another account\'s spelling as typed, never as the focused account\'s market', async () => {
+    // The lists are shared by every account: BTC-PERP typed on a Bybit focus means Hyperliquid's.
     const store = new MemoryPreprocessStore();
-    const listed = await new WhitelistCommand().execute(onBybit(['whitelist', 'nope'], store));
-    const limited = await new FatfingerCommand().execute(onBybit(['fatfinger', '1', 'nope'], store));
-    expect([listed.success, limited.success]).toEqual([false, false]);
-    expect(store.getWhitelist()).toEqual([]);
-    expect(store.getFatfingers()).toEqual({});
+    store.setFatfinger('BTCUSDT', 0.5);
+    await new FatfingerCommand().execute(onBybit(['fatfinger', '10', 'BTC-PERP'], store));
+    await new WhitelistCommand().execute(onBybit(['whitelist', 'BTC-PERP'], store));
+    await new WhitelistCommand().execute(onBybit(['whitelist', 'nope'], store));
+    expect(store.getFatfingers()).toEqual({ BTCUSDT: 0.5, 'BTC-PERP': 10 });
+    expect(store.getWhitelist()).toEqual(['BTC-PERP', 'NOPE']);
   });
 
   it('removes the entry named exactly before the one the focused account resolves to', async () => {

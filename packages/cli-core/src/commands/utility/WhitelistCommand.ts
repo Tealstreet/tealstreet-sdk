@@ -1,11 +1,11 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
+import { resolveSharedListSymbol } from '../../utils/resolveMarketSymbol';
 
 /**
  * `whitelist`            — list whitelisted symbols
- * `whitelist <symbol>`   — add a symbol, resolved through safe-cex on the
- *                          focused exchange once its markets are loaded
+ * `whitelist <symbol>`   — add a symbol; one the focused account names
+ *                          itself is stored as that market
  *
  * `unwhitelist <symbol>` — remove a symbol
  * `unwhitelist all`      — clear the whitelist
@@ -42,9 +42,8 @@ export class WhitelistCommand extends BaseCommand {
       return this.success();
     }
 
-    // The checks compare the resolved market symbol, so `whitelist btc` must store BTCUSDT.
-    const symbol = resolveSymbolIfListed(ctx.exchange, target);
-    if (!symbol) return this.error(`Unknown symbol "${target.toUpperCase()}" on ${ctx.exchange?.name}.`);
+    // The checks compare the market symbol, so `whitelist btc` must store BTCUSDT.
+    const symbol = resolveSharedListSymbol(ctx.exchange, target);
     if (ctx.preprocessStore.isWhitelisted(symbol)) {
       this.printInfo(ctx, `${symbol} is already whitelisted`);
       return this.success();
@@ -85,7 +84,7 @@ export class UnwhitelistCommand extends BaseCommand {
 
     // The list is shared by every account, so an entry named exactly is removed before the one the
     // focused account resolves the text to; an older CLI also stored entries as typed.
-    const symbol = resolveSymbolIfListed(ctx.exchange, target) ?? target.toUpperCase();
+    const symbol = resolveSharedListSymbol(ctx.exchange, target);
     const store = ctx.preprocessStore;
     const removed = [target.toUpperCase(), symbol].find((s) => store.removeFromWhitelist(s));
     if (!removed) {
