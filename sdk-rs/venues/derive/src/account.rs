@@ -327,6 +327,22 @@ impl Derive {
         }
         self.account.started = true;
         cx.store.set_hedged(false);
+        // A mistyped session key address would otherwise surface as a login refusal. An
+        // unverified signing address (a host that started before setup settled) proves no mismatch.
+        if let Some(claimed) = self.options.session_key.as_deref() {
+            let own = cx
+                .address_nonce_identities()
+                .primary
+                .as_ref()
+                .and_then(|identity| identity.verified_signing_address().ok());
+            if own.is_some_and(|own| Some(own) != crate::sign::parse_address(claimed).ok()) {
+                cx.startup_failed(
+                    VenueError::new("Derive session key address does not match the session key")
+                        .kind(ErrorKind::InvalidInput),
+                );
+                return;
+            }
+        }
         match self.options.subaccount_id {
             Some(id) => self.account_subaccount(cx, id),
             None => {
