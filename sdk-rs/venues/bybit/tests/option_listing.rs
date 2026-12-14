@@ -66,6 +66,14 @@ fn option_listings(h: &Harness) -> usize {
 }
 
 fn ready(private: bool) -> Harness {
+    ready_with(
+        private,
+        &support::untimed(support::INSTRUMENTS),
+        &startup_listing(),
+    )
+}
+
+fn ready_with(private: bool, linear: &str, option: &str) -> Harness {
     let mut h = Harness::started(options(private));
     if private {
         h.respond(
@@ -82,20 +90,8 @@ fn ready(private: bool) -> Harness {
         Some("status=PreLaunch"),
         EMPTY,
     );
-    respond(
-        &mut h,
-        "instruments-info",
-        "option",
-        None,
-        &startup_listing(),
-    );
-    respond(
-        &mut h,
-        "instruments-info",
-        "linear",
-        None,
-        &support::untimed(support::INSTRUMENTS),
-    );
+    respond(&mut h, "instruments-info", "option", None, option);
+    respond(&mut h, "instruments-info", "linear", None, linear);
     assert!(h.engine.store().loaded().markets);
     respond(
         &mut h,
@@ -688,4 +684,110 @@ fn a_chain_quote_response_omits_inactive_retained_options() {
         serde_json::from_str(h.result(1).unwrap().as_ref().unwrap()).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["market"]["symbol"], LATER);
+}
+
+/// The fixture's second perp, made a dated future delivered five minutes in.
+const DATED: &str = "ETHUSDT-1JAN70";
+
+fn delivering_catalogue() -> String {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&support::untimed(support::INSTRUMENTS)).unwrap();
+    let row = &mut body["result"]["list"][1];
+    row["symbol"] = DATED.into();
+    row["contractType"] = "LinearFutures".into();
+    row["deliveryTime"] = "300000".into();
+    body.to_string()
+}
+
+#[test]
+fn an_option_expires_on_time_when_a_failed_listing_defers_the_refresh() {
+    let mut h = ready(false);
+    h.advance(SOON_EXPIRY - h.now - 10_000.);
+    h.command(Command::Venue {
+        command: 9,
+        action: VenueAction::RefreshMarkets,
+    });
+    h.advance(9_000.);
+    let full = h.take("category=option");
+    h.reply(full.id, 200, r#"{"retCode":10016,"retMsg":"server error"}"#);
+    assert!(h.result(9).unwrap().is_err());
+    h.requests.clear();
+    assert!(active(&h, SOON));
+    h.advance(1_000.);
+    assert!(
+        !active(&h, SOON),
+        "the expiry wake survives the listing retry"
+    );
+    assert_eq!(option_listings(&h), 0, "expiry alone sends no listing");
+    h.advance(59_000.);
+    assert_eq!(
+        option_listings(&h),
+        1,
+        "the retry is still a minute after failure"
+    );
+}
+
+#[test]
+fn refresh_markets_refuses_an_empty_listing_after_expiry_turned_the_last_option_inactive() {
+    let mut h = ready_with(
+        false,
+        &support::untimed(support::INSTRUMENTS),
+        &listing(&[(SOON, "600000")]),
+    );
+    h.advance(SOON_EXPIRY - h.now - 5_000.);
+    h.command(Command::Venue {
+        command: 9,
+        action: VenueAction::RefreshMarkets,
+    });
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        Some("status=PreLaunch"),
+        EMPTY,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        &support::untimed(support::INSTRUMENTS),
+    );
+    h.advance(5_000.);
+    assert!(!active(&h, SOON));
+    respond(&mut h, "instruments-info", "option", None, EMPTY);
+    assert!(h.result(9).unwrap().is_err(), "{:?}", h.result(9));
+}
+
+#[test]
+fn an_option_only_catalogue_keeps_listing_options() {
+    let linear = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[],"nextPageCursor":""}}"#;
+    let mut h = ready_with(false, linear, &startup_listing());
+    assert_eq!(symbols(&h), [SOON, LATER]);
+    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
+    );
+    assert_eq!(symbols(&h), [SOON, LATER, NEW]);
+}
+
+#[test]
+fn an_option_listing_leaves_a_delivered_future_for_its_usual_paths() {
+    // Removing a non-option row would close every shared-feed client on the option schedule.
+    let mut h = ready_with(false, &delivering_catalogue(), &startup_listing());
+    assert!(symbols(&h).iter().any(|symbol| symbol == DATED));
+    h.advance(SOON_EXPIRY + 120_000. - h.now);
+    respond(
+        &mut h,
+        "instruments-info",
+        "option",
+        None,
+        &listing(&[(LATER, "1798185600000"), (NEW, "1798185600000")]),
+    );
+    assert_eq!(symbols(&h).last().map(String::as_str), Some(NEW));
+    assert!(symbols(&h).iter().any(|symbol| symbol == DATED));
 }

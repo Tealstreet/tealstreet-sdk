@@ -5016,7 +5016,9 @@ at source `732f74d218b2ec72445eb17e7efccf5c4d061191` measures combined above the
 optimized web/Node modules: 19,743,061 bytes, SHA-256
 `0598dc54c6858bc59c737e689c30a89386f751db675ad4d182c37bff9b113e40`.
 Both jobs execute all 53 combined consumer tests successfully before the size failure;
-every family size job passes. Subsequent commits change tests only.
+every family size job passes. The branch's own later commits changed tests only, but
+later master merges and review fixes change Rust runtime code, so this measurement covers
+`732f74d2` alone; each later head is gated by its own CI size jobs.
 
 Cause: TEAL-425 option-catalogue append/expiry and refresh recovery on top of the
 current master composition. The cap is computed through `planWasmCaps` using the

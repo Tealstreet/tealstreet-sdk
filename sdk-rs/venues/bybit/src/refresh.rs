@@ -29,6 +29,9 @@ pub(crate) struct State {
     /// When an option listing was last requested, committed or not.
     options_tried_at: Option<f64>,
     option_timer: Option<TimerId>,
+    /// Turns the next listed option inactive at its expiry, with no listing request,
+    /// so a failed listing's one-minute retry never delays it.
+    expiry_timer: Option<TimerId>,
     walk_timer: Option<TimerId>,
 }
 /// What a walk lists: every enabled category (`refreshMarkets`), or only options,
@@ -228,6 +231,26 @@ impl BybitLinear {
             .filter_map(|market| self.derivatives.get(&market.symbol)?.expiry);
         let at = option_listing::next_refresh_at(now, now, expiries);
         self.arm_option_timer(cx, at - now);
+        self.arm_expiry_timer(cx);
+    }
+
+    fn arm_expiry_timer(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(timer) = self.market_refresh.expiry_timer.take() {
+            cx.clear_timer(timer);
+        }
+        let now = cx.protocol_now();
+        let next = self
+            .catalogs
+            .get(&Category::Option)
+            .into_iter()
+            .flatten()
+            .filter_map(|market| self.derivatives.get(&market.symbol)?.expiry)
+            .filter(|expiry| expiry.is_finite() && *expiry > now)
+            .fold(f64::INFINITY, f64::min);
+        if next.is_finite() {
+            // Expiries are venue time; the floor bounds re-arming if the host clock runs early.
+            self.market_refresh.expiry_timer = Some(cx.set_timer((next - now).max(1_000.)));
+        }
     }
 
     fn arm_option_timer(&mut self, cx: &mut Cx<'_, Pending>, delay_ms: f64) {
@@ -245,6 +268,17 @@ impl BybitLinear {
                 cx,
                 VenueError::new("Bybit market listing deadline elapsed").kind(ErrorKind::Network),
             );
+            return true;
+        }
+        if self.market_refresh.expiry_timer == Some(timer) {
+            self.market_refresh.expiry_timer = None;
+            let now = cx.protocol_now();
+            self.expire_options(cx, now);
+            let selected = self.category;
+            self.select_category(Category::Option);
+            self.publish_public_interests(cx);
+            self.select_category(selected);
+            self.arm_expiry_timer(cx);
             return true;
         }
         if self.market_refresh.option_timer != Some(timer) {
@@ -616,9 +650,12 @@ impl BybitLinear {
         }
         let listed = listed_options.is_some();
         let listed_options = listed_options.unwrap_or_default();
-        // An outage can answer an empty listing; it never expires every option.
-        let unlisted = listed && listed_options.is_empty() && current.iter().any(|m| m.active);
-        if markets.is_empty() || (options && listed_options.is_empty()) || unlisted {
+        // An option walk keeps the other rows it found, so only its own listing can be empty.
+        let empty = listed_options.is_empty() && (options || markets.is_empty());
+        // An outage can answer an empty listing; it never expires every option, even
+        // when the expiry timer already turned the last listed one inactive.
+        let unlisted = listed && listed_options.is_empty() && !current.is_empty();
+        if empty || unlisted {
             let error = VenueError::new("Bybit market refresh returned an empty catalogue")
                 .kind(ErrorKind::VenueUnavailable);
             if options {
@@ -696,7 +733,14 @@ impl BybitLinear {
         self.classification = classifications;
         self.derivatives = derivatives;
         self.order_caps = order_caps;
-        self.drop_delivered_markets(cx);
+        if options {
+            // A delivered future leaves on the interest syncs it always did; removing a
+            // non-option row here would close every shared-feed client on the option schedule.
+            let now = cx.protocol_now();
+            self.expire_options(cx, now);
+        } else {
+            self.drop_delivered_markets(cx);
+        }
         self.published_catalogs = self.catalogs.len();
         let selected = self.category;
         for category in self.categories() {
@@ -714,7 +758,11 @@ impl BybitLinear {
                 .filter(|symbol| self.owns_symbol(symbol))
                 .map(|symbol| format!("tickers.{symbol}"))
                 .collect::<Vec<_>>();
-            self.subscribe(cx, "subscribe", &topics);
+            if options {
+                self.publish_public_interests(cx);
+            } else {
+                self.subscribe(cx, "subscribe", &topics);
+            }
         }
         self.select_category(selected);
         if let Some(timer) = self.market_refresh.walk_timer.take() {

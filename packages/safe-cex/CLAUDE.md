@@ -794,7 +794,8 @@ options list and expire daily, so a change that only adds or drops option rows
 re-announces `ready`, and an account may list an option before its source does.
 Every re-announcement revalidates the last account identities before accepting
 updates, including an option that was absent from the provider's earlier catalogue.
-Book/candle requests for a symbol the source has not listed wait for it. Every
+Book/candle requests for a symbol the source has not listed, or for a retained
+expired option, wait for it; a listing also recomputes ticker demand. Every
 other row keeps its identity check. Heartbeats release dead
 ports; provider loss or incompatible data disposes the receiving account without
 a direct-feed fallback. Cached provider fields stay authoritative across later
