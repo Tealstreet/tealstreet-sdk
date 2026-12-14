@@ -1,0 +1,15 @@
+//! The one symbol module (TEAL-569): venue ↔ canonical conversion, base/quote
+//! extraction, the TradingView venue table and the success-first market resolver.
+//! Venues are named by their `ExchangeName` wire spelling (`"bybit"`,
+//! `"lighter-robinhood"`); an unknown name reads generically, never an error.
+//! No dependencies, so native hosts and the llt services link it directly.
+mod converter;
+mod resolver;
+
+pub use converter::{
+    KNOWN_QUOTES, VENUES, convert_symbol, from_binance, parse_binance_symbol, to_binance,
+};
+pub use resolver::{
+    BaseQuote, MarketFacts, MatchStep, Resolution, TradingViewUnmapped, TradingViewVenue,
+    base_quote, resolve_market, tradingview_symbol, tradingview_venue,
+};

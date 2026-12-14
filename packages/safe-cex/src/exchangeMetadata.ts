@@ -449,6 +449,44 @@ const HyrotraderMetadata: ExchangeMetadata = {
   latencyDomain: 'sim-tealstreet.hyro.site',
 };
 
+// Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by
+// llt/paper-exchange. The web app mints its demo key, so it never appears in
+// the add-account picker. Only what the paper service implements is offered.
+const PaperMetadata: ExchangeMetadata = {
+  ...BybitMetadata,
+  exchangeName: 'paper' as ExchangeName,
+  prettyName: 'Tealstreet Demo',
+  logo: '/static/images/tealstreet-logo-only.svg',
+  lightLogo: '/static/images/tealstreet-logo-only.svg',
+  darkLogo: '/static/images/tealstreet-logo-only.svg',
+  refLink: undefined,
+  refImage: '/static/images/tealstreet-logo-full.svg',
+  hiddenFromNewAccountPicker: true,
+  enabled: true,
+  enabledInDev: true,
+  enableInPreview: true,
+  supportedOnMobile: false,
+  supportsPublicOnly: false,
+  supportsOptionsToggle: false,
+  supportsInverseToggle: false,
+  supportsTestnet: false,
+  positionModes: [PositionMode.OneWay],
+  hidePositionModeSelector: true,
+  marginTypes: [MarginType.Cross],
+  hideMarginTypeSelector: true,
+  supportsTrailingStopLoss: false,
+  supportsPositionMargin: false,
+  supportsClosedPnLEndpoint: false,
+  // Algos are not verified against the paper venue yet (TEAL-592).
+  supportsChaser: false,
+  forbidCors: false,
+  enforceWsTunnel: false,
+  supportsTunnel: false,
+  privateProxyIps: [],
+  privateProxyRegions: {},
+  latencyDomain: 'paper-tyo.tealstreet.io',
+};
+
 const BybitSpotMetadata: ExchangeMetadata = {
   ...BybitMetadata,
   // Options trade on the `bybit` connection.
@@ -2309,6 +2347,7 @@ export const exchangeMetadata: {
   bybit: BybitMetadata,
   bybitdemo: BybitDemoMetadata,
   hyrotrader: HyrotraderMetadata,
+  paper: PaperMetadata,
   bybitspot: BybitSpotMetadata,
   bybitinverse: BybitInverseMetadata,
   binance: BinanceMetadata,

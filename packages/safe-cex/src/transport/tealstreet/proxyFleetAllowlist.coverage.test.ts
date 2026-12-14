@@ -5,11 +5,17 @@ import { describe, expect, it } from 'vitest';
 import { engineRestUrls, rustRestUrls } from './engineRestUrls.test-support';
 import { proxyFleetForwards } from './proxyFleetAllowlist';
 
+// Tealstreet's own paper service (TEAL-590) is not IP-whitelisted, so like HyroTrader it
+// declares no private proxy IPs and the fleet carries no route for it.
+const NOT_FLEET_ROUTED = new Set(['https://paper-tyo.tealstreet.io/']);
+
 describe('engine REST source coverage', () => {
   it('derives every fixed venue REST URL, including testnet/demo and auxiliary APIs', () => {
     const venues = resolve(__dirname, '../../../../../sdk-rs/venues');
     const missing = [...engineRestUrls(venues)].flatMap(([crate, urls]) =>
-      urls.filter((url) => !proxyFleetForwards(url)).map((url) => `${crate}: ${url}`),
+      urls
+        .filter((url) => !proxyFleetForwards(url) && !NOT_FLEET_ROUTED.has(url))
+        .map((url) => `${crate}: ${url}`),
     );
     expect(missing).toEqual([]);
   });

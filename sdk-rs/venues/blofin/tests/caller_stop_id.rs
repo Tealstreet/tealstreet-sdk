@@ -1,0 +1,200 @@
+//! TEAL-550: a caller's client order ID on one standalone stop-loss or take-profit goes
+//! out verbatim as its TP/SL `clientOrderId`, so Auto SL can recognise its own stops.
+//! Live 2026-12-13 (DOGE-USDT, long_short_mode): a sized SL and a `size` -1 TP on
+//! `order-tpsl` acked the caller's `clientOrderId`, and `orders-tpsl-pending` and the
+//! `orders-algo` channel returned it.
+mod support;
+
+use safe_cex_engine::model::{OrderType, PlaceOrderOpts};
+use safe_cex_engine::{Action, Command, Event, Method, Notice, Outcome};
+use support::*;
+
+const CALLER: &str = "tsaslwzgyVKEhc2gqpiwM76qwBGf7L8k";
+
+fn place(h: &mut Harness, raw: &str) {
+    let orders: Vec<PlaceOrderOpts> = serde_json::from_str(raw).unwrap();
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
+    );
+    h.collect();
+}
+
+fn writes(h: &Harness) -> usize {
+    h.requests
+        .iter()
+        .filter(|(method, _)| *method != Method::Get)
+        .count()
+}
+
+fn refused(h: &Harness) -> &safe_cex_engine::VenueError {
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. }))),
+        "{:?}",
+        h.actions
+    );
+    h.failures.last().expect("typed refusal")
+}
+
+#[test]
+fn a_sized_stop_or_whole_position_take_profit_sends_the_caller_id() {
+    for (kind, amount, size) in [
+        ("stop_market", "0.1", "0.1"),
+        ("take_profit_market", "0", "-1"),
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        h.requests.clear();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":{amount},"price":55000,"clientOrderId":"{CALLER}"}}]"#
+            ),
+        );
+        let r = h.take("order-tpsl");
+        let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+        assert_eq!(p["clientOrderId"], CALLER, "{kind}: {p}");
+        assert_eq!(p["size"], size, "{kind}: {p}");
+    }
+}
+
+#[test]
+fn a_stop_with_a_redundant_trigger_price_keeps_the_caller_id() {
+    let mut h = Harness::new();
+    h.seed();
+    place(
+        &mut h,
+        &format!(
+            r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":55000,"triggerPrice":55000,"clientOrderId":"{CALLER}"}}]"#
+        ),
+    );
+    let r = h.take("order-tpsl");
+    let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+    assert_eq!(p["clientOrderId"], CALLER, "{p}");
+}
+
+/// The full-position merge cancels the held leg and re-places both on one TP/SL
+/// order, whose single `clientOrderId` would then also tag the other leg.
+#[test]
+fn a_caller_id_is_refused_where_its_full_leg_would_merge_with_the_held_one() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","state":"live"}]}"#);
+    h.requests.clear();
+    place(
+        &mut h,
+        &format!(
+            r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000,"clientOrderId":"{CALLER}"}}]"#
+        ),
+    );
+    assert_eq!(writes(&h), 0, "{:?}", h.requests);
+    let error = refused(&h);
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("keeps only one caller client order ID"),
+        "{error:?}"
+    );
+    assert!(h.e.store().order("91__take_profit").is_some());
+}
+
+#[test]
+fn other_stop_shapes_still_refuse_a_caller_id_before_any_write() {
+    for shape in [
+        r#""type":"stop_market","side":"sell","amount":0.1,"price":55000,"triggerPrice":54000"#,
+        r#""type":"limit","side":"buy","amount":0.1,"price":60000,"stopLoss":55000"#,
+        r#""type":"limit","side":"buy","amount":0.1,"price":60000,"triggerPrice":61000"#,
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        h.requests.clear();
+        place(
+            &mut h,
+            &format!(r#"[{{"symbol":"BTCUSDT",{shape},"clientOrderId":"{CALLER}"}}]"#),
+        );
+        assert_eq!(writes(&h), 0, "{shape}: {:?}", h.requests);
+        assert_eq!(refused(&h).outcome, Some(Outcome::NotSent), "{shape}");
+    }
+}
+
+/// Rows trimmed from the live capture, renamed to the fixture market.
+#[test]
+fn a_stop_row_carries_its_client_order_id_from_rest_and_ws() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply(
+        "account/positions",
+        &format!("{{\"code\":\"0\",\"data\":[{POSITION}]}}"),
+    );
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"10032428965","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","positionId":"","sourceOrderId":"","side":"sell","tpTriggerPrice":null,"tpOrderPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","size":"0.1","state":"live","leverage":"10","reduceOnly":"true","actualSize":null,"clientOrderId":"tsaslwzgyVKEhc2gqpiwM76qwBGf7L8k","createTime":"1797166427662","brokerId":"b3cdedc0a20880ba","tpTriggerPriceType":null,"slTriggerPriceType":"last"}]}"#);
+    // A listed row asks for the next page by its cursor.
+    while h
+        .pending
+        .iter()
+        .any(|r| r.url.contains("orders-tpsl-pending"))
+    {
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    }
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    let stop =
+        h.e.store()
+            .order("10032428965__stop_loss")
+            .expect("REST stop row");
+    assert_eq!(stop.kind, OrderType::StopLoss);
+    assert_eq!(stop.client_order_id.as_deref(), Some(CALLER));
+
+    h.ws(r#"{"action":"update","arg":{"channel":"orders-algo"},"data":[{"instType":"SWAP","instId":"BTC-USDT","tpslId":"10032428966","algoId":"10032428966","clientOrderId":"tsaslr1xl8itMzUirLKQ1scpGKhJLyJs","positionId":"","sourceOrderId":"","size":null,"orderType":"conditional","side":"sell","positionSide":"net","marginMode":"cross","leverage":"10","state":"live","tpTriggerPrice":"65000","tpTriggerPriceType":"last","tpOrderPrice":"-1","slTriggerPrice":null,"slTriggerPriceType":null,"slOrderPrice":null,"triggerPrice":null,"triggerPriceType":"last","orderPrice":null,"actualSize":"","actualSide":"","reduceOnly":"true","cancelType":"not_canceled","amendResult":null,"createTime":"1797166427805","updateTime":"1797166427805","brokerId":"b3cdedc0a20880ba"}]}"#);
+    let take_profit =
+        h.e.store()
+            .order("10032428966__take_profit")
+            .expect("WS take-profit row");
+    assert_eq!(
+        take_profit.client_order_id.as_deref(),
+        Some("tsaslr1xl8itMzUirLKQ1scpGKhJLyJs")
+    );
+}
+
+/// The reverse merge: a plain full leg would cancel the caller's stop and re-place its
+/// leg under a minted ID, so the caller's ID would vanish. A broker-prefixed ID still merges.
+#[test]
+fn a_plain_full_leg_never_merges_away_a_held_caller_id() {
+    for (held_id, refused_expected) in [(CALLER, true), ("b3cdedc0a20880baabcdefabcdefabcd", false)]
+    {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","clientOrderId":"{held_id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","state":"live"}}]}}"#));
+        h.requests.clear();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+        );
+        if refused_expected {
+            assert_eq!(writes(&h), 0, "{:?}", h.requests);
+            let error = refused(&h);
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains("keeps only one caller client order ID"),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                h.pending.iter().any(|r| r.url.contains("cancel-tpsl")),
+                "{:?}",
+                h.requests
+            );
+        }
+    }
+}

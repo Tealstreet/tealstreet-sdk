@@ -2,8 +2,8 @@ import type { ExchangeName } from '../types';
 
 import { KNOWN_QUOTES, toBinance } from './symbolConverter';
 
-// Parity copy of sdk-rs/safe-cex-types/src/symbol_resolver.rs (TEAL-569). Both run
-// sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json; change the three together.
+// Parity copy of sdk-rs/symbols/src/resolver.rs (TEAL-569). Both run
+// sdk-rs/symbols/tests/fixtures/symbol-resolution.json; change the three together.
 // TS keeps a copy because these are synchronous hot-path helpers and several callers
 // (mobile, position-alerts, command bar) load no wasm engine.
 
@@ -201,6 +201,8 @@ const TRADINGVIEW_VENUES: Record<ExchangeName, TradingViewVenue | TradingViewUnm
   bybit: tv('BYBIT'),
   bybitdemo: tv('BYBIT'),
   hyrotrader: tv('BYBIT'),
+  // The built-in demo (TEAL-553) trades Bybit's live USDT perps under Bybit's own symbols.
+  paper: tv('BYBIT'),
   bybitinverse: tv('BYBIT', { inverse: true }),
   bybitspot: tv('BYBIT', { spot: true }),
   binance: tv('BINANCE'),

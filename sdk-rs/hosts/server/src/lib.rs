@@ -31,6 +31,8 @@ pub mod router_lease;
 pub mod session;
 mod signing_diagnostics;
 pub mod state;
+/// The shared symbol module, plus resolution against a session's own markets.
+pub mod symbols;
 pub mod telemetry;
 pub mod threads;
 pub mod twap_owner;

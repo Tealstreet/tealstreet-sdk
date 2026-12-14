@@ -131,6 +131,8 @@ import {
   decodeWorkerOrderIds,
   bitrueClientOrderIdRule,
   isRegularClientOrderShape,
+  isStandaloneStopClientOrderShape,
+  mintTsClientOrderId,
   patternClientOrderIdRule,
   withReplacementClientOrderId,
 } from '../clientOrderId';
@@ -180,12 +182,29 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
+const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
+/**
+ * OKX and BloFin merge a whole-position SL and TP into one order that keeps one ID, and refuse that
+ * merge when either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position
+ * stop takes no caller ID there and merges as before; sized stops carry one (TEAL-550).
+ */
+const isUnmergedStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isStandaloneStopClientOrderShape(opts) && !(isStopOrTakeProfit(opts.type) && opts.amount === 0);
 /** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
 export const isValidOkxBrokerCode = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
 const okxClientOrderIdRuleFor = (brokerCode: string) =>
   patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
-    mint: () => `${brokerCode}${uuid()}`.slice(0, 32),
+    // A stop's ID must not look like the engine's own broker-prefixed ones, which it may merge
+    // into another full leg; `tag` still carries attribution. `LK` at 27 marks bracket links,
+    // which the engine refuses as a caller ID, so no mint may carry it.
+    mint: (opts) =>
+      (isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${brokerCode}${uuid()}`.slice(0, 32)).replace(
+        /^(.{27})LK/,
+        '$1xK',
+      ),
+    // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
@@ -198,7 +217,10 @@ const UNSYNCED_FENCE_GRACE_MS = 30_000;
 const BALANCE_INFO_SYNC_MS = 2_000;
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
+const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
+  mint: () => mintTsClientOrderId(32),
+  isHonorableShape: isStandaloneStopClientOrderShape,
+});
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
   mint: () => `tealstreet-${uuid()}`,
 });
@@ -239,7 +261,11 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   }),
   txflow: txflowClientOrderIdRule,
   blofin: patternClientOrderIdRule('BloFin', /^[A-Za-z0-9]{1,32}$/, {
-    mint: () => `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
+    // As on OKX, a stop's ID stays distinct from the engine's mints; `brokerId` carries attribution.
+    mint: (opts) =>
+      isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
+    // TEAL-550: a sized standalone stop's ID goes out as its TP/SL `clientOrderId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
   }),
   bingx: {
     label: 'BingX',

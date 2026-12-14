@@ -40,6 +40,7 @@ const legacyWhitelist: Record<string, LegacyWhitelist> = {
   bybit: bybit,
   bybitdemo: bybit,
   hyrotrader: none,
+  paper: none,
   bybitspot: bybit,
   bybitinverse: bybit,
   binance: tokyo,

@@ -1493,3 +1493,56 @@ fn missing_position_data_revokes_completeness() {
     );
     assert!(!e.store().positions_complete());
 }
+
+/// TEAL-550: a standalone stop's `algoClOrdId` is its client order ID, on the REST
+/// pending read and the `orders-algo` channel alike. Rows trimmed from a live
+/// capture (2026-12-13, DOGE-USDT-SWAP, renamed to the fixture market).
+#[test]
+fn a_stop_row_carries_its_algo_client_id_from_rest_and_ws() {
+    let rest_row = r#"{"algoClOrdId":"tsaslvtfgojPg9jQ2npaYP8oRA8I3eIA","algoId":"4183027663486201857","clOrdId":"","closeFraction":"","instId":"BTC-USDT-SWAP","instType":"SWAP","ordId":"","ordType":"conditional","posSide":"net","reduceOnly":"true","side":"sell","slOrdPx":"-1","slTriggerPx":"36000","slTriggerPxType":"mark","state":"live","sz":"0.1","tag":"","tpOrdPx":"","tpTriggerPx":"","tpTriggerPxType":""}"#;
+    let (mut e, _, business, mut requests) = startup();
+    while let Some(a) = requests.pop() {
+        let Action::Http(r) = &a else {
+            continue;
+        };
+        let body = if r.url.contains("account-position-risk") {
+            envelope(r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#)
+        } else if r.url.contains("/positions?") {
+            envelope(POSITION)
+        } else if r.url.contains("orders-algo-pending") && r.url.contains("conditional") {
+            envelope(rest_row)
+        } else {
+            envelope("")
+        };
+        reply(&mut e, &a, &body, 5.0);
+        requests.extend(
+            prepared(&mut e, 5.0)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_))),
+        );
+    }
+    let stop = e
+        .store()
+        .order("4183027663486201857_sl")
+        .expect("REST stop row");
+    assert_eq!(stop.kind, safe_cex_engine::model::OrderType::StopLoss);
+    assert_eq!(
+        stop.client_order_id.as_deref(),
+        Some("tsaslvtfgojPg9jQ2npaYP8oRA8I3eIA")
+    );
+
+    let ws_row = r#"{"algoClOrdId":"tsaslATHU6Cdlf7sufaXzbvLI60k1Vj8","algoId":"4183026532534071297","clOrdId":"","closeFraction":"","instId":"BTC-USDT-SWAP","instType":"SWAP","ordId":"","ordType":"conditional","posSide":"net","reduceOnly":"true","side":"sell","slOrdPx":"-1","slTriggerPx":"35000","slTriggerPxType":"mark","state":"live","sz":"0.2","tag":"","tpOrdPx":"","tpTriggerPx":""}"#;
+    ws(
+        &mut e,
+        business,
+        &format!(r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{ws_row}]}}"#),
+    );
+    let stop = e
+        .store()
+        .order("4183026532534071297_sl")
+        .expect("WS stop row");
+    assert_eq!(
+        stop.client_order_id.as_deref(),
+        Some("tsaslATHU6Cdlf7sufaXzbvLI60k1Vj8")
+    );
+}

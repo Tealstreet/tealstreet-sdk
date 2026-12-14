@@ -780,6 +780,9 @@ impl BitgetFutures {
                         return Err("invalid Bitget bracket price".into());
                     }
                 }
+                // TEAL-550: a standalone SL/TP is one plan or strategy order carrying `clientOid`;
+                // a zero amount is its whole-position form, never a split.
+                let standalone_stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
                 if let Some(id) = &o.client_order_id
                     && (id.is_empty()
                         || id.len() > 32
@@ -787,17 +790,18 @@ impl BitgetFutures {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b".:/_-".contains(&b))
                         || !ids.insert(id)
-                        || is_algo(o.kind)
-                        || num::adjust(o.amount, market.precision.amount) <= 0.0
+                        || o.kind == OrderType::TrailingStopLoss
                         || o.take_profit.is_some()
                         || o.stop_loss.is_some()
-                        || (market.limits.amount.max > 0.0
-                            && (o.amount > market.limits.amount.max
-                                || num::adjust(o.amount, market.precision.amount)
-                                    > floor_lot(
-                                        market.limits.amount.max,
-                                        market.precision.amount,
-                                    ))))
+                        || (!standalone_stop
+                            && (num::adjust(o.amount, market.precision.amount) <= 0.0
+                                || (market.limits.amount.max > 0.0
+                                    && (o.amount > market.limits.amount.max
+                                        || num::adjust(o.amount, market.precision.amount)
+                                            > floor_lot(
+                                                market.limits.amount.max,
+                                                market.precision.amount,
+                                            ))))))
                 {
                     return Err(
                         "Bitget clientOrderId cannot be honored verbatim on one native order"
@@ -2511,7 +2515,7 @@ impl BitgetFutures {
     fn algo_payload(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Result<Payload, String> {
         let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
         let mut p = self.classic(cx, &o.symbol)?;
-        p.client_oid = Some(mint(cx)?);
+        p.client_oid = Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?);
         p.reduce_only = (!cx.store.hedged()).then_some("YES");
         p.trigger_price = o.price.map(|v| number(v, m.precision.price));
         p.trigger_type = Some(trigger(if o.kind == OrderType::TakeProfit {
@@ -2678,7 +2682,7 @@ impl BitgetFutures {
             tpsl_mode: Some(if size > 0.0 { "partial" } else { "full" }),
             qty: (size > 0.0).then(|| num::format(size)),
             reduce_only: Some("yes"),
-            client_oid: Some(mint(cx)?),
+            client_oid: Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?),
             // Without it an isolated position is not found: 31008.
             margin_mode: (cx.store.setting(&o.symbol).and_then(|s| s.margin_type)
                 == Some(MarginType::Isolated))

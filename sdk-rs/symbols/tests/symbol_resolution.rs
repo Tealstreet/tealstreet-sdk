@@ -1,9 +1,8 @@
 //! Runs the shared symbol-resolution fixture (TEAL-569). The TS parity copy runs the
 //! same file in `packages/safe-cex/src/utils/symbolResolver.test.ts`.
-use safe_cex_types::ExchangeName;
-use safe_cex_types::symbol_converter::{from_binance, to_binance};
-use safe_cex_types::symbol_resolver::{
-    MarketFacts, MatchStep, base_quote, resolve_market, tradingview_symbol,
+use safe_cex_symbols::{
+    MarketFacts, MatchStep, VENUES, base_quote, from_binance, resolve_market, to_binance,
+    tradingview_symbol,
 };
 use serde_json::Value;
 
@@ -11,8 +10,10 @@ fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/symbol-resolution.json")).unwrap()
 }
 
-fn exchange(row: &Value) -> ExchangeName {
-    serde_json::from_value(row["exchange"].clone()).unwrap()
+fn exchange(row: &Value) -> &str {
+    let venue = row["exchange"].as_str().unwrap();
+    assert!(VENUES.contains(&venue), "{row}");
+    venue
 }
 
 fn rows<'a>(fixture: &'a Value, key: &str) -> &'a Vec<Value> {
@@ -41,7 +42,7 @@ fn facts(m: &Value) -> MarketFacts<'_> {
 fn venue_to_canonical() {
     let fixture = fixture();
     for row in rows(&fixture, "venueToCanonical") {
-        let actual = to_binance(row["symbol"].as_str().unwrap(), &exchange(row));
+        let actual = to_binance(row["symbol"].as_str().unwrap(), exchange(row));
         assert_eq!(actual, row["canonical"].as_str().unwrap(), "{row}");
     }
 }
@@ -50,7 +51,7 @@ fn venue_to_canonical() {
 fn canonical_to_venue() {
     let fixture = fixture();
     for row in rows(&fixture, "canonicalToVenue") {
-        let actual = from_binance(row["canonical"].as_str().unwrap(), &exchange(row));
+        let actual = from_binance(row["canonical"].as_str().unwrap(), exchange(row));
         assert_eq!(actual, row["symbol"].as_str().unwrap(), "{row}");
     }
 }
@@ -60,7 +61,7 @@ fn base_and_quote() {
     let fixture = fixture();
     for row in rows(&fixture, "baseQuote") {
         let venue = (!row["exchange"].is_null()).then(|| exchange(row));
-        let actual = base_quote(row["symbol"].as_str().unwrap(), venue.as_ref());
+        let actual = base_quote(row["symbol"].as_str().unwrap(), venue);
         assert_eq!(actual.base, row["base"].as_str().unwrap(), "{row}");
         assert_eq!(actual.quote.as_deref(), row["quote"].as_str(), "{row}");
     }
@@ -70,7 +71,7 @@ fn base_and_quote() {
 fn tradingview_symbols() {
     let fixture = fixture();
     for row in rows(&fixture, "tradingViewSymbol") {
-        let actual = tradingview_symbol(&exchange(row), &facts(&row["market"]));
+        let actual = tradingview_symbol(exchange(row), &facts(&row["market"]));
         assert_eq!(actual.as_deref(), row["tv"].as_str(), "{row}");
     }
 }
@@ -83,7 +84,7 @@ fn resolve() {
         let markets: Vec<MarketFacts<'_>> = set.as_array().unwrap().iter().map(facts).collect();
         let actual = resolve_market(
             row["input"].as_str().unwrap(),
-            &exchange(row),
+            exchange(row),
             &markets,
             row["defaultQuote"].as_str(),
         );
