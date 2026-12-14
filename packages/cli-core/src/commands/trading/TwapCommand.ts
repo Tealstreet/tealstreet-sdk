@@ -7,6 +7,7 @@ import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import type { TwapTaskParams } from '../../types';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
+import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
 
@@ -429,8 +430,20 @@ export class TwapCommand extends TradingBaseCommand {
       if (blocked) return this.error(blocked);
     }
 
-    // Convert USD to contract size
-    const totalSize = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg);
+    // Convert USD to contract size, then let enforced risk mode gate the whole TWAP at start, capped to fit
+    // (Sam, 2026-12-13): its slices are not gated one by one
+    let totalSize: number;
+    try {
+      totalSize = gateCliAlgoStart(exchange, {
+        symbol,
+        side,
+        nativeSize: this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg),
+        reduceOnly,
+        kind: 'TWAP',
+      });
+    } catch (e) {
+      return this.error((e as Error).message);
+    }
 
     // Fatfinger — gate on per-slice size. Total / slices is the
     // amount each individual order will request. Skip on reduce-only.

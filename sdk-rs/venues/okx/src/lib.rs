@@ -1206,6 +1206,9 @@ impl Venue for Okx {
             return;
         };
         if message.event == "error" {
+            if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {
+                return;
+            }
             let missing = if channel == PUBLIC {
                 self.retire_missing_public_topic(cx, &message)
             } else {
