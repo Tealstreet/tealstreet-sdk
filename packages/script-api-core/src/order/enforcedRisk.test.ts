@@ -463,6 +463,14 @@ describe('R1 and R5: over-risked', () => {
       send: false,
       message: 'Not sent. This trade already risks more than your max loss. Reducing or closing it still works.',
     });
+    // with no position, the risk is all resting entries: there is nothing to reduce or close
+    const flat = enforcedRiskBook({ orders: [limitEntry(LONG, 60_000, 0.2, { id: 'entry', stopLoss: 59_000 })] });
+    const add = marketBuy(60_000, 0.001, { attachedStop: 59_500 });
+    expect(decide(flat, add)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+    expect(enforceOpeningRisk(flat, add, 'cap')).toMatchObject({
+      send: false,
+      message: 'Not sent. This trade already risks more than your max loss.',
+    });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
     expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
@@ -6404,7 +6412,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         );
         const flat = withReservations(enforcedRiskBook({ plannedStops: { long: 59_800 } }), legacy, ACCOUNT, SYMBOL);
         expect(readEnforcedRiskBudget(flat, LONG)?.entriesBeyondLastStop).toBe(1);
-        expect(decide(flat, marketBuy(60_000, 0.001))).toMatchObject({ reason: 'beyondLastStop' });
+        expect(decide(flat, marketBuy(60_000, 0.001, { attachedStop: 59_500 }))).toMatchObject({ reason: 'beyondLastStop' });
       });
 
       it('where the host cannot attach a stop to a resting order, only an at-once order rides; a resting one needs its own', () => {
