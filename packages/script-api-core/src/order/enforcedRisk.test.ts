@@ -458,6 +458,11 @@ describe('R1 and R5: over-risked', () => {
     expect(budget?.remaining).toBeLessThan(0);
     expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
     expect(decide(book, marketBuy(60_000, 0.001, { attachedStop: 59_990 }))).toMatchObject({ reason: 'overRisked' });
+    // the trader is told the way out (TEAL-629)
+    expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'refuse')).toMatchObject({
+      send: false,
+      message: 'Not sent. The trade already risks more than the max loss. Reducing or closing the position still works.',
+    });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
     expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
@@ -2161,7 +2166,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
       send: false,
       decision: { reason: 'restingNeedsStop' },
       messageInfo: expect.any(Object),
-      message: `${NO_ATTACH} A market order would not be sent either. Not even one lot fits within the max loss.`,
+      message: `${NO_ATTACH} A market order would not be sent either. Even the smallest size would take this trade past its max loss.`,
     });
     expect(decide(book, marketBuy(60_000, 0.01))).toMatchObject({ reason: 'exceedsMaxLoss' });
   });
@@ -9483,7 +9488,7 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'invalidFeeOrBuffer',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. ${way}`,
+          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings. ${way}`,
         });
         const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
         expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({

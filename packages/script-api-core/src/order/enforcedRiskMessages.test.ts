@@ -230,7 +230,7 @@ describe('enforced-risk message metadata', () => {
     const book = { ...workedExamples.linearAddMore(58_940), attachedStopOnResting: false };
     assertMessage(
       enforceOpeningRisk(book, limitBuy(59_900, 0.01), 'refuse'),
-      "Not sent. This venue can't attach a stop loss to a resting order of this type. A market order would not be sent either. Not even one lot fits within the max loss.",
+      "Not sent. This venue can't attach a stop loss to a resting order of this type. A market order would not be sent either. Even the smallest size would take this trade past its max loss.",
       {
         kind: 'openingRefused',
         params: {
