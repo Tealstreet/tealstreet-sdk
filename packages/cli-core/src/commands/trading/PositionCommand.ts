@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { PositionSide } from '@tealstreet/safe-cex/src/types';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
 import { formatBaseSize } from '../../utils/formatBaseSize';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import {
   calculatePositionAccountLeverage,
   calculateTotalNotional,
@@ -39,21 +40,13 @@ export class PositionCommand extends BaseCommand {
     // Get target symbol - use arg if provided, otherwise current symbol
     let targetSymbol = ctx.symbol;
     const symbolArg = this.getArg(ctx, symbolArgIndex);
-    if (symbolArg) {
-      // Try to match symbol (case-insensitive, partial match)
-      const upperArg = symbolArg.toUpperCase();
-      const matched = markets.find(
-        (m) =>
-          m.symbol.toUpperCase() === upperArg ||
-          m.symbol.toUpperCase().startsWith(upperArg) ||
-          m.symbol.toUpperCase().includes(upperArg + 'USDT') ||
-          m.symbol.toUpperCase().includes(upperArg + 'USD'),
-      );
-      if (matched) {
-        targetSymbol = matched.symbol;
-      } else {
-        targetSymbol = symbolArg.toUpperCase();
-      }
+    if (symbolArg && ctx.exchange) {
+      // A held market first, so `pos btc` finds the BTC position whichever BTC market it is on.
+      const held = new Set(positions.filter((p) => p.contracts !== 0).map((p) => p.symbol));
+      targetSymbol =
+        resolveMarketSymbol(ctx.exchange, symbolArg, (m) => held.has(m.symbol)) ??
+        resolveMarketSymbol(ctx.exchange, symbolArg) ??
+        symbolArg.toUpperCase();
     }
 
     // Find position for symbol

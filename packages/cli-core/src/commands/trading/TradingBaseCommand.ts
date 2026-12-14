@@ -5,7 +5,7 @@ import { PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
-import { resolveCompleteMarketSymbol, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import type { Market } from '@tealstreet/safe-cex/src/types';
@@ -60,11 +60,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     operands: Readonly<Record<string, number>> = {},
     symbolAfter = leadingSymbolIndex,
   ): void {
-    if (ctx.exchange === null) return;
+    const exchange = ctx.exchange;
+    if (exchange === null) return;
     const args = ctx.args._;
-    const catalog = ctx.exchange.store?.markets;
     if (args[leadingSymbolIndex] === '%all%') return;
-    if (this.validateSymbols(ctx.exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
+    if (this.validateSymbols(exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
     const operandSlots = new Set<number>();
     const keywordSlots = new Set<number>();
     for (let index = 1; index < args.length; index++) {
@@ -80,7 +80,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveCompleteMarketSymbol(catalog, symbol) !== undefined);
+      const listed = token.split(',').every((symbol) => resolveMarketSymbol(exchange, symbol) !== undefined);
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -354,10 +354,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
-   * Transform a symbol to the exchange's format
+   * The exchange's own symbol for typed input, or the input uppercased when no market matches, so
+   * the caller's `validateSymbol` reports it as unknown.
    */
   protected transformSymbol(exchange: ExchangeLike, symbol: string): string {
-    return resolveMarketSymbol(exchange.store?.markets, symbol);
+    return resolveMarketSymbol(exchange, symbol) ?? symbol.trim().toUpperCase();
   }
 
   /**
@@ -380,8 +381,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
     }
     const resolved = symbols.map((symbol) => {
       if (this.tokenLooksLikeNonSymbol(symbol)) return undefined;
-      const complete = resolveCompleteMarketSymbol(exchange.store?.markets, symbol);
-      return complete !== undefined && this.validateSymbol(exchange, complete) ? complete : undefined;
+      const market = resolveMarketSymbol(exchange, symbol);
+      return market !== undefined && this.validateSymbol(exchange, market) ? market : undefined;
     });
     if (!resolved.every((symbol): symbol is string => symbol !== undefined)) return [];
     this.assertUniqueSymbols(resolved);

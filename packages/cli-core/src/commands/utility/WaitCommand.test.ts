@@ -55,9 +55,9 @@ function makeExchange(opts: {
   orders?: Array<{ symbol: string; status: string }>;
 } = {}): ExchangeLike {
   return {
-    name: 'test',
+    name: 'binance',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: opts.tickers ?? [],
       orders: opts.orders ?? [],
       positions: opts.positions ?? [],

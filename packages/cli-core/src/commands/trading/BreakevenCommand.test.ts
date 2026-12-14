@@ -45,7 +45,7 @@ function makeExchange(
     name,
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 }, ...market },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 }, ...market },
       ],
       tickers: [{ symbol: 'BTCUSDT', last: 51_000, mark: 51_000 }],
       orders,

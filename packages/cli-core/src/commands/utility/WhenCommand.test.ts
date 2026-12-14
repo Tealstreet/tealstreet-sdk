@@ -8,7 +8,7 @@ const makeExchange = (last = 100): ExchangeLike =>
   ({
     name: 'bybit',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: [{ symbol: 'BTCUSDT', last, bid: last, ask: last, mark: last }],
       orders: [],
       positions: [],

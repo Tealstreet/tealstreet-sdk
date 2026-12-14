@@ -1,9 +1,14 @@
 import { PositionSide, type Ticker } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../types';
+import { resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 import { ID_SUFFIX_RE, peelParenBlock, whitespaceTokenize } from './parserUtils';
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext, PreprocessStore } from './types';
+
+/** A condition's typed symbol, read through safe-cex at check time; kept as typed when nothing matches. */
+const conditionSymbol = (exchange: ExchangeLike, typed: string | undefined, focusedSymbol: string) =>
+  typed ? (resolveMarketSymbol(exchange, typed) ?? typed.toUpperCase()) : focusedSymbol;
 
 /**
  * Evaluatable condition tokens shared by `wait` (poll until true) and
@@ -222,7 +227,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `${head}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol) => {
-        const symbol = explicitSymbol ?? focusedSymbol;
+        const symbol = conditionSymbol(exchange, symbolArg, focusedSymbol);
         const positions = exchange.store?.positions ?? [];
         return positions.some(
           (p) =>
@@ -282,7 +287,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
       return {
         describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
         check: (exchange, focusedSymbol, cctx) => {
-          const symbol = explicitSymbol ?? focusedSymbol;
+          const symbol = conditionSymbol(exchange, symbolArg, focusedSymbol);
           const ticker = (exchange.store?.tickers ?? []).find(
             (t: Ticker) => t.symbol === symbol,
           );
@@ -311,7 +316,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `pnl ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol, cctx) => {
-        const symbol = explicitSymbol ?? focusedSymbol;
+        const symbol = conditionSymbol(exchange, symbolArg, focusedSymbol);
         const positions = (exchange.store?.positions ?? []).filter(
           (p) => p.symbol === symbol && p.contracts !== 0,
         );
@@ -339,7 +344,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol, cctx) => {
-        const symbol = explicitSymbol ?? focusedSymbol;
+        const symbol = conditionSymbol(exchange, symbolArg, focusedSymbol);
         const ticker = (exchange.store?.tickers ?? []).find(
           (t: Ticker) => t.symbol === symbol,
         );
@@ -381,12 +386,12 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
         // that happens to look like a market can't accidentally
         // hijack the symbol-scope semantic. Matches the cancel
         // command's precedence.
-        const upper = arg.toUpperCase();
-        const markets = exchange.store?.markets ?? [];
-        const knownSymbol = markets.some((m) => m.symbol === upper);
+        // A bare number is an order id, never a venue's numeric market id (Lighter's `69`).
+        const knownSymbol = /^\d+$/.test(arg) ? undefined : resolveMarketSymbol(exchange, arg);
         if (knownSymbol) {
-          return orders.every((o) => o.symbol !== upper || !isLiveOrderStatus(o.status));
+          return orders.every((o) => o.symbol !== knownSymbol || !isLiveOrderStatus(o.status));
         }
+        const upper = arg.toUpperCase();
         // Otherwise treat arg as `<id>` or `<id1>,<id2>,…`. Each
         // piece is matched against order ids by exact equality or
         // trailing-suffix (so `wait fill abc` matches `order-xyz-abc`).

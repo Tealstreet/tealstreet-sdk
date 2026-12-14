@@ -5,7 +5,7 @@ import type { CLIPlatformAdapter, ExchangeLike } from '../../types';
 import { PositionCommand } from './PositionCommand';
 
 it('p shows an OKX DOGE position in base units', async () => {
-  const market = { symbol: 'DOGEUSDT', base: 'DOGE', precision: { amount: 0.01, price: 0.00001 }, contractSize: 1000 };
+  const market = { id: 'DOGEUSDT', symbol: 'DOGEUSDT', base: 'DOGE', precision: { amount: 0.01, price: 0.00001 }, contractSize: 1000 };
   const position = {
     symbol: 'DOGEUSDT',
     side: PositionSide.Long,

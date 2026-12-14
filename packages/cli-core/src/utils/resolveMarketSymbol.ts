@@ -1,57 +1,28 @@
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
+import { resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
+
+import type { ExchangeLike } from '../types';
+
+/** A bare base means its USDT pair, as the CLI has always read `btc`. */
+const DEFAULT_QUOTE = 'USDT';
 
 /**
- * Resolve user input to a real market symbol.
+ * The market a typed symbol names on this exchange, through safe-cex `resolveMarket` (TEAL-582):
+ * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P` (a webhook's `{{ticker}}`), another
+ * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
+ * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
- * Traders type `btc`, not `BTCUSDT`, and the `symbol` command has always
- * advertised that ("sym BTC", "switch ETH" are its own examples). Resolution
- * lived only in `TradingBaseCommand.transformSymbol`, so `symbol btc` set the
- * session symbol to the literal `BTC` and reported success — then the next
- * order failed with "Price data is not available yet for a symbol", which
- * reads as a market-data outage rather than a symbol that was never real.
- * Reported from Discord 2026-09-28.
- *
- * Returns the input uppercased when nothing matches, so a caller can still
- * distinguish "resolved" from "left alone" by comparing.
+ * `among` narrows the markets considered, so `pos eth` can read only the markets held.
  */
-export function resolveMarketSymbol(markets: Market[] | undefined, symbol: string): string {
-  const finalSymbol = symbol.trim().toUpperCase();
-  if (!finalSymbol) return finalSymbol;
-
-  const exact = markets?.find((market) => market.symbol.toUpperCase() === finalSymbol);
-  if (exact) return exact.symbol;
-
-  // The suffix decides the settlement currency, so `ETHUSD` resolves to the
-  // inverse contract rather than being rewritten to the USDT one.
-  let settle = 'USDT';
-  if (finalSymbol.endsWith('USD')) settle = 'USD';
-  if (finalSymbol.endsWith('USDC')) settle = 'USDC';
-
-  // Longest base first: otherwise `ETHFI` resolves via the `ETH` market.
-  const base = (markets ?? [])
-    .filter((market) => finalSymbol.startsWith(market.base))
-    .map((market) => market.base)
-    .sort((a, b) => b.length - a.length)[0];
-
-  if (!base) return finalSymbol;
-
-  const probable = markets?.find((market) => market.base === base && market.quote === settle);
-  return probable ? probable.symbol : finalSymbol;
-}
-
-/** Whether the exchange actually lists this symbol. */
-export function marketSymbolExists(markets: Market[] | undefined, symbol: string): boolean {
-  const target = symbol.trim().toUpperCase();
-  return (markets ?? []).some((market) => market.symbol.toUpperCase() === target);
-}
-
-/** Resolve only a complete canonical symbol, base, or base+quote alias. */
-export function resolveCompleteMarketSymbol(markets: Market[] | undefined, input: string): string | undefined {
-  const token = input.trim().toUpperCase();
-  const resolved = resolveMarketSymbol(markets, token);
-  const market = markets?.find((m) => m.symbol === resolved);
-  if (!market) return undefined;
-  return [market.symbol, market.base, `${market.base}${market.quote}`].some((alias) => alias.toUpperCase() === token)
-    ? resolved
-    : undefined;
+export function resolveMarketSymbol(
+  exchange: Pick<ExchangeLike, 'name' | 'store'>,
+  input: string,
+  among: (market: Market) => boolean = () => true,
+): string | undefined {
+  const markets = (exchange.store?.markets ?? []).filter(among);
+  const volume = new Map((exchange.store?.tickers ?? []).map((ticker) => [ticker.symbol, ticker.quoteVolume]));
+  // safe-cex breaks ties between duplicate listings by 24h quote volume.
+  const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
+  const hit = resolveMarket(input, exchange.name as ExchangeName, facts, DEFAULT_QUOTE);
+  return hit ? markets[hit.index].symbol : undefined;
 }

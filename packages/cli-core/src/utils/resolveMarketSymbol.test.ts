@@ -1,66 +1,63 @@
 import { describe, expect, it } from 'vitest';
 
-import { marketSymbolExists, resolveCompleteMarketSymbol, resolveMarketSymbol } from './resolveMarketSymbol';
+import { resolveMarketSymbol } from './resolveMarketSymbol';
 
-const market = (symbol: string, base: string, quote: string) => ({ symbol, base, quote }) as never;
+const market = (symbol: string, base: string, quote: string, id = symbol) =>
+  ({ id, symbol, base, quote, active: true }) as never;
+
+const venue =
+  (name: string) =>
+  (markets: unknown[], tickers: unknown[] = []) =>
+    ({ name, store: { markets, tickers } }) as never;
+const bybit = venue('bybit');
 
 const MARKETS = [
   market('BTCUSDT', 'BTC', 'USDT'),
-  market('BTCUSD', 'BTC', 'USD'),
   market('BTCPERP', 'BTC', 'USDC'),
   market('ETHUSDT', 'ETH', 'USDT'),
-  market('ETHUSD', 'ETH', 'USD'),
   market('ETHFIUSDT', 'ETHFI', 'USDT'),
+  market('SUSDT', 'S', 'USDT'),
+  market('STOPUSDT', 'STOP', 'USDT'),
 ];
 
 describe('resolveMarketSymbol', () => {
   it('resolves a bare ticker to the USDT market', () => {
-    expect(resolveMarketSymbol(MARKETS, 'btc')).toBe('BTCUSDT');
-    expect(resolveMarketSymbol(MARKETS, 'ETH')).toBe('ETHUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'btc')).toBe('BTCUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'ETH')).toBe('ETHUSDT');
   });
 
   it('keeps an exact symbol as the exchange spells it', () => {
-    expect(resolveMarketSymbol(MARKETS, 'btcusdt')).toBe('BTCUSDT');
-    expect(resolveMarketSymbol(MARKETS, 'ETHUSD')).toBe('ETHUSD');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'btcusdt')).toBe('BTCUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BTCUSDC')).toBe('BTCPERP');
   });
 
-  // Suffix picks the settlement currency, so an inverse contract is not
-  // silently rewritten to the linear one.
-  it('routes a USD suffix to the inverse market, USDC to the USDC one', () => {
-    expect(resolveMarketSymbol(MARKETS, 'BTCUSD')).toBe('BTCUSD');
-    expect(resolveMarketSymbol(MARKETS, 'BTCUSDC')).toBe('BTCPERP');
+  it('reads a TradingView ticker, as a webhook {{ticker}} sends it', () => {
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BYBIT:ETHUSDT.P')).toBe('ETHUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BINANCE:BTCUSDT.P')).toBe('BTCUSDT');
   });
 
-  // Longest base wins, or ETHFI resolves through the ETH market.
-  it('prefers the longest matching base', () => {
-    expect(resolveMarketSymbol(MARKETS, 'ETHFI')).toBe('ETHFIUSDT');
+  it('never takes a prefix (TEAL-582: SFPUSDT used to resolve to SUSDT)', () => {
+    expect(resolveMarketSymbol(bybit(MARKETS), 'SFPUSDT')).toBeUndefined();
+    expect(resolveMarketSymbol(bybit(MARKETS), 'ETHFI')).toBe('ETHFIUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BTCsurprise')).toBeUndefined();
   });
 
-  it('returns the input uppercased when nothing matches', () => {
-    expect(resolveMarketSymbol(MARKETS, 'nosuchthing')).toBe('NOSUCHTHING');
-    expect(resolveMarketSymbol(undefined, 'btc')).toBe('BTC');
-    expect(resolveMarketSymbol(MARKETS, '  ')).toBe('');
+  it('breaks a tie between duplicate listings by 24h volume', () => {
+    const duplicates = [market('BTC-USDT', 'BTC', 'USDT', 'a'), market('BTC_USDT', 'BTC', 'USDT', 'b')];
+    const tickers = [
+      { symbol: 'BTC-USDT', quoteVolume: 1 },
+      { symbol: 'BTC_USDT', quoteVolume: 9 },
+    ];
+    expect(resolveMarketSymbol(venue('binance')(duplicates, tickers), 'btc')).toBe('BTC_USDT');
   });
-});
 
-describe('marketSymbolExists', () => {
-  it('is case-insensitive and rejects an unlisted symbol', () => {
-    expect(marketSymbolExists(MARKETS, 'btcusdt')).toBe(true);
-    expect(marketSymbolExists(MARKETS, 'BTC')).toBe(false);
-    expect(marketSymbolExists(undefined, 'BTCUSDT')).toBe(false);
+  it('reads only the markets `among` admits', () => {
+    expect(resolveMarketSymbol(bybit(MARKETS), 'btc', (m) => m.symbol === 'BTCPERP')).toBe('BTCPERP');
   });
-});
 
-describe('resolveCompleteMarketSymbol', () => {
-  it.each([
-    ['btc', 'BTCUSDT'],
-    ['ETHUSD', 'ETHUSD'],
-    ['BTCUSDC', 'BTCPERP'],
-    ['ETHFI', 'ETHFIUSDT'],
-    ['BTCsurprise', undefined],
-    ['ETHFItypo', undefined],
-    ['unknown', undefined],
-  ])('resolves only the full symbol or alias %s', (input, expected) => {
-    expect(resolveCompleteMarketSymbol(MARKETS, input)).toBe(expected);
+  it('is undefined when nothing matches', () => {
+    expect(resolveMarketSymbol(bybit(MARKETS), 'nosuchthing')).toBeUndefined();
+    expect(resolveMarketSymbol(bybit([]), 'btc')).toBeUndefined();
+    expect(resolveMarketSymbol(bybit(MARKETS), '  ')).toBeUndefined();
   });
 });

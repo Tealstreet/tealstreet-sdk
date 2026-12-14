@@ -295,9 +295,9 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       // `stop` and the price after it are skipped for the same reason the
       // market and `best` paths skip them, and this path did not: without it
       // `buy 100$ at 0.051124 stop 0.049570` walks back to the literal token
-      // `stop`, and `resolveMarketSymbol` prefix-matches `STOP` against any
-      // base a venue happens to list — so the whole bracket routes to a market
-      // the user never named.
+      // `stop`, which the old prefix matcher read as any base a venue happens
+      // to list (and a venue may list a real STOP market) — so the whole
+      // bracket routed to a market the user never named.
       const atIndex = this.findArgIndex(args, 'at');
       for (let i = args.length - 1; i > atIndex + 1; i--) {
         if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'best' || args[i] === 'stop' || args[i] === 'tp')
