@@ -207,6 +207,10 @@ export class RustPublicFeedProvider {
           announced = next;
           announcedText = nextText;
           if (ready) send({ op: 'ready', markets: next });
+        }
+        if (catalogChanged) {
+          // A newly listed option may already be in a retained ticker demand or a waiting request.
+          this.updateTickerDemand();
           for (const request of [...waiting.values()]) subscribe(request);
         }
         seed();
@@ -279,7 +283,9 @@ export class RustPublicFeedProvider {
         waiting.delete(key);
         return;
       }
-      if (!this.source.store.marketsBySymbol[data.symbol]) {
+      const market = this.source.store.marketsBySymbol[data.symbol];
+      // A retained expired option keeps its frozen book, so it waits as if unlisted.
+      if (!market || (market.option && !market.active)) {
         waiting.set(key, data);
         return;
       }

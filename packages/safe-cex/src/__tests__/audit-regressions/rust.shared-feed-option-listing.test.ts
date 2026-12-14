@@ -20,6 +20,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
 const perp = {
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
+  active: true,
   contractSize: 1,
   isSpot: false,
   isPerpetual: true,
@@ -30,6 +31,7 @@ const option = (symbol: string, strike: number) =>
   ({
     id: symbol,
     symbol,
+    active: true,
     contractSize: 1,
     isSpot: false,
     isPerpetual: false,
@@ -59,6 +61,8 @@ const harness = (markets: Market[]) => {
   };
   let updated: (catalogChanged: boolean) => void = () => {};
   const listenOrderBookForFeed = vi.fn(() => () => {});
+  const setActiveTickerSymbols = vi.fn();
+  const snapshotOrderBook = vi.fn(() => undefined);
   const source = {
     name: 'bybit',
     options: { enableOptionMarkets: true },
@@ -69,13 +73,13 @@ const harness = (markets: Market[]) => {
     store,
     snapshotFrame: () => nativeStoreFrame({}),
     getActiveTickerSymbols: () => [],
-    setActiveTickerSymbols: vi.fn(),
+    setActiveTickerSymbols,
     observePublicFeed: (observer: { updated(changed: boolean): void }) => {
       updated = observer.updated;
       return () => {};
     },
     listenOrderBookForFeed,
-    snapshotOrderBook: () => undefined,
+    snapshotOrderBook,
   } as unknown as RustEngineExchange;
   const provider = new RustPublicFeedProvider(source);
   const channel = new MessageChannel();
@@ -85,6 +89,16 @@ const harness = (markets: Market[]) => {
     channel.port2.close();
   });
   provider.attach(channel.port1 as unknown as MessagePort);
+  // A second account on the same source, attached only when a test asks for it.
+  const attachAnother = () => {
+    const another = new MessageChannel();
+    cleanups.push(() => {
+      another.port1.close();
+      another.port2.close();
+    });
+    provider.attach(another.port1 as unknown as MessagePort);
+    return another.port2;
+  };
   const replies: Array<{ op: string; markets?: Array<{ symbol: string }>; message?: string }> = [];
   channel.port2.on('message', (reply) => replies.push(reply));
   const relist = (next: Market[]) => {
@@ -92,7 +106,15 @@ const harness = (markets: Market[]) => {
     store.marketsBySymbol = Object.fromEntries(next.map((market) => [market.symbol, market]));
     updated(true);
   };
-  return { account: channel.port2, replies, relist, listenOrderBookForFeed };
+  return {
+    account: channel.port2,
+    attachAnother,
+    replies,
+    relist,
+    listenOrderBookForFeed,
+    setActiveTickerSymbols,
+    snapshotOrderBook,
+  };
 };
 
 const hello = { op: 'hello', identity: rustPublicFeedIdentity('bybit', { enableOptionMarkets: true } as never) };
@@ -169,4 +191,35 @@ it.each([false, true])('revalidates a deferred option identity when its provider
     expect(failed).not.toHaveBeenCalled();
     expect(ingest).toHaveBeenCalled();
   }
+});
+
+it('gives no new subscriber the frozen book of an expired option, and keeps the request waiting', async () => {
+  const listed = option('BTC-25DEC26-100000-C-USDT', 100000);
+  const { account, attachAnother, relist, listenOrderBookForFeed, snapshotOrderBook } = harness([perp, listed]);
+  account.postMessage(hello);
+  account.postMessage({ op: 'book', symbol: listed.symbol, subscribe: true });
+  await settle();
+  expect(listenOrderBookForFeed).toHaveBeenCalledOnce();
+  relist([perp, { ...listed, active: false } as Market]);
+  const late = attachAnother();
+  late.postMessage(hello);
+  late.postMessage({ op: 'book', symbol: listed.symbol, subscribe: true });
+  await settle();
+  expect(listenOrderBookForFeed).toHaveBeenCalledOnce();
+  expect(snapshotOrderBook).toHaveBeenCalledOnce();
+  relist([perp, listed]);
+  await settle();
+  expect(listenOrderBookForFeed).toHaveBeenCalledTimes(2);
+});
+
+it('streams an option ticker requested before its listing once the source lists it', async () => {
+  const { account, relist, setActiveTickerSymbols } = harness([perp]);
+  const fresh = option('BTC-25DEC26-110000-C-USDT', 110000);
+  account.postMessage(hello);
+  account.postMessage({ op: 'tickerSymbols', symbols: [fresh.symbol] });
+  await settle();
+  expect(setActiveTickerSymbols).toHaveBeenLastCalledWith([]);
+  relist([perp, fresh]);
+  await settle();
+  expect(setActiveTickerSymbols).toHaveBeenLastCalledWith([fresh.symbol]);
 });
