@@ -59,6 +59,15 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'eth', held)).toBe('ETHUSDT');
   });
 
+  it('never lets a held dated or inverse contract answer a perp tag or a TradingView ticker', () => {
+    const inverse = venue('bybitinverse')([market('BTCUSD', 'BTC', 'USD'), market('BTCUSDH26', 'BTC', 'USD')]);
+    const quarterly = (m: { symbol: string }) => m.symbol === 'BTCUSDH26';
+    for (const typed of ['BINANCE:BTCUSDT.P', 'BTC-PERP', 'BTCPERP', 'BTC-SWAP', 'BTCUSDT']) {
+      expect(resolveMarketSymbol(inverse, typed, quarterly), typed).toBe('BTCUSD');
+    }
+    expect(resolveMarketSymbol(inverse, 'btc', quarterly)).toBe('BTCUSDH26');
+  });
+
   it('is undefined when nothing matches', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'nosuchthing')).toBeUndefined();
     expect(resolveMarketSymbol(bybit([]), 'btc')).toBeUndefined();

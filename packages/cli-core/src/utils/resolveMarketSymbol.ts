@@ -6,14 +6,21 @@ import type { ExchangeLike } from '../types';
 /** A bare base means its USDT pair, as the CLI has always read `btc`. */
 const DEFAULT_QUOTE = 'USDT';
 
+/** `btc`, `kpepe`: letters and digits naming no quote and no perp tag (`BTCPERP`, `BTC-SWAP` name one). */
+const isBareBase = (input: string) => {
+  const typed = input.trim();
+  return /^[A-Za-z0-9]+$/.test(typed) && !/(PERP|SWAP)$/i.test(typed) && baseQuote(typed).quote === null;
+};
+
 /**
  * The market a typed symbol names on this exchange, through safe-cex `resolveMarket` (TEAL-582):
  * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P` (a webhook's `{{ticker}}`), another
  * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
  * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
- * `preferred` (the markets held, for `pos btc`) decides only for a bare base: a written quote, symbol
- * or id is never traded for a held market on another quote (`BTCUSDT` is not a held `BTCPERP`).
+ * `preferred` (the markets held, for `pos btc`) decides only for a bare base: a written quote, perp
+ * tag, TradingView ticker, symbol or id is never traded for a held market on another quote or
+ * expiry (`BTCUSDT` is not a held `BTCPERP`, `BTC-PERP` is not a held quarterly).
  */
 export function resolveMarketSymbol(
   exchange: Pick<ExchangeLike, 'name' | 'store'>,
@@ -26,7 +33,7 @@ export function resolveMarketSymbol(
   const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
   const name = exchange.name as ExchangeName;
   const hit = resolveMarket(input, name, facts, DEFAULT_QUOTE);
-  if (hit && preferred && hit.step === 'baseQuote' && baseQuote(input).quote === null) {
+  if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input)) {
     const held = facts.filter((_, i) => preferred(markets[i]));
     const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
     if (heldHit) return held[heldHit.index].symbol;
