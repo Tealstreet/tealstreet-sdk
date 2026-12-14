@@ -943,6 +943,18 @@ describe('whitelist and fatfinger read symbols the way orders do', () => {
     expect(store.getFatfingers()).toEqual({});
   });
 
+  it('removes the entry named exactly before the one the focused account resolves to', async () => {
+    const store = new MemoryPreprocessStore();
+    store.addToWhitelist('BTCUSDT');
+    store.addToWhitelist('BTC-PERP');
+    store.setFatfinger('BTCUSDT', 1);
+    store.setFatfinger('BTC-PERP', 2);
+    await new UnwhitelistCommand().execute(onBybit(['unwhitelist', 'BTC-PERP'], store));
+    await new UnfatfingerCommand().execute(onBybit(['unfatfinger', 'BTC-PERP'], store));
+    expect(store.getWhitelist()).toEqual(['BTCUSDT']);
+    expect(store.getFatfingers()).toEqual({ BTCUSDT: 1 });
+  });
+
   it('removes by the resolved market, or by an entry stored as typed before symbols resolved', async () => {
     const store = new MemoryPreprocessStore();
     store.addToWhitelist('BTCUSDT');

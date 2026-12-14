@@ -1,5 +1,5 @@
 import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
-import { resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
+import { baseQuote, resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
 
 import type { ExchangeLike } from '../types';
 
@@ -12,18 +12,25 @@ const DEFAULT_QUOTE = 'USDT';
  * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
  * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
- * `among` narrows the markets considered, so `pos eth` can read only the markets held.
+ * `preferred` (the markets held, for `pos btc`) decides only for a bare base: a written quote, symbol
+ * or id is never traded for a held market on another quote (`BTCUSDT` is not a held `BTCPERP`).
  */
 export function resolveMarketSymbol(
   exchange: Pick<ExchangeLike, 'name' | 'store'>,
   input: string,
-  among: (market: Market) => boolean = () => true,
+  preferred?: (market: Market) => boolean,
 ): string | undefined {
-  const markets = (exchange.store?.markets ?? []).filter(among);
+  const markets = exchange.store?.markets ?? [];
   const volume = new Map((exchange.store?.tickers ?? []).map((ticker) => [ticker.symbol, ticker.quoteVolume]));
   // safe-cex breaks ties between duplicate listings by 24h quote volume.
   const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
-  const hit = resolveMarket(input, exchange.name as ExchangeName, facts, DEFAULT_QUOTE);
+  const name = exchange.name as ExchangeName;
+  const hit = resolveMarket(input, name, facts, DEFAULT_QUOTE);
+  if (hit && preferred && hit.step === 'baseQuote' && baseQuote(input).quote === null) {
+    const held = facts.filter((_, i) => preferred(markets[i]));
+    const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
+    if (heldHit) return held[heldHit.index].symbol;
+  }
   return hit ? markets[hit.index].symbol : undefined;
 }
 

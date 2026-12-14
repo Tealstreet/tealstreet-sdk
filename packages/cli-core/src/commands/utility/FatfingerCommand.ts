@@ -93,10 +93,11 @@ export class UnfatfingerCommand extends BaseCommand {
       return this.success();
     }
 
-    // An entry stored as typed, before the CLI resolved symbols here, is removed as typed.
+    // Limits are shared by every account, so an entry named exactly is removed before the one the
+    // focused account resolves the text to; an older CLI also stored entries as typed.
     const symbol = resolveSymbolIfListed(ctx.exchange, target) ?? target.toUpperCase();
     const store = ctx.preprocessStore;
-    const removed = [symbol, target.toUpperCase()].find((s) => store.unsetFatfinger(s));
+    const removed = [target.toUpperCase(), symbol].find((s) => store.unsetFatfinger(s));
     if (!removed) {
       this.printWarning(ctx, `${symbol} has no fatfinger limit`);
       return this.success();

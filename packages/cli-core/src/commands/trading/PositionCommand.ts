@@ -41,12 +41,9 @@ export class PositionCommand extends BaseCommand {
     let targetSymbol = ctx.symbol;
     const symbolArg = this.getArg(ctx, symbolArgIndex);
     if (symbolArg && ctx.exchange) {
-      // A held market first, so `pos btc` finds the BTC position whichever BTC market it is on.
+      // A bare base prefers a held market, so `pos btc` finds the BTC position whichever BTC market it is on.
       const held = new Set(positions.filter((p) => p.contracts !== 0).map((p) => p.symbol));
-      targetSymbol =
-        resolveMarketSymbol(ctx.exchange, symbolArg, (m) => held.has(m.symbol)) ??
-        resolveMarketSymbol(ctx.exchange, symbolArg) ??
-        symbolArg.toUpperCase();
+      targetSymbol = resolveMarketSymbol(ctx.exchange, symbolArg, (m) => held.has(m.symbol)) ?? symbolArg.toUpperCase();
     }
 
     // Find position for symbol

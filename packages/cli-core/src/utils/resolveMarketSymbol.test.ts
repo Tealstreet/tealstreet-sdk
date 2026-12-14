@@ -51,8 +51,12 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(venue('binance')(duplicates, tickers), 'btc')).toBe('BTC_USDT');
   });
 
-  it('reads only the markets `among` admits', () => {
-    expect(resolveMarketSymbol(bybit(MARKETS), 'btc', (m) => m.symbol === 'BTCPERP')).toBe('BTCPERP');
+  it('lets a preferred (held) market decide only for a bare base', () => {
+    const held = (m: { symbol: string }) => m.symbol === 'BTCPERP';
+    expect(resolveMarketSymbol(bybit(MARKETS), 'btc', held)).toBe('BTCPERP');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BTCUSDT', held)).toBe('BTCUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BYBIT:BTCUSDT.P', held)).toBe('BTCUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'eth', held)).toBe('ETHUSDT');
   });
 
   it('is undefined when nothing matches', () => {

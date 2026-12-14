@@ -505,8 +505,9 @@ Source: `PositionsCommand.ts`.
 ### `position` &nbsp; _(aliases `p`, `pos`)_
 
 Card-style display for a single position (size, entry → mark, uPnL, liq,
-leverage). `pos btc` reads the symbol as described in [Symbols](#symbols),
-preferring a market you hold a position on. `show` modifier is a no-op.
+leverage). `pos btc` reads the symbol as described in [Symbols](#symbols); a
+bare base prefers a market you hold a position on, while a written quote
+(`pos BTCUSDT`) means that market only. `show` modifier is a no-op.
 Source: `PositionCommand.ts`.
 
 ---

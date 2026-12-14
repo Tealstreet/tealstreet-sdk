@@ -87,6 +87,11 @@ wait <condition> [timeout=<dur>] [for=<dur>]
 | `wait fill <id>` / `<id1>,<id2>`           | Wait for a specific order to fill                                                  |
 | `wait @stop > 0`                           | LHS can be a user var (resolves via tracker/live/static)                           |
 
+A named symbol is read as described in [Symbols](./commands.md#symbols)
+(`wait position btc`). For `position`, `long`, `short` and `pnl` a bare base
+prefers a market you hold a position on; a written quote (`BTCUSDT`) means that
+market only. A bare number after `fill` is always an order id.
+
 ### Comparators
 
 `>` `<` `>=` `<=` `==` `!=`. The exact-compare forms are rarely useful

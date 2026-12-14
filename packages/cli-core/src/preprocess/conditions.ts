@@ -8,23 +8,21 @@ import type { PreprocessContext, PreprocessStore } from './types';
 
 /**
  * A condition's typed symbol, read through safe-cex when checked (the exchange is re-resolved at
- * fire time) and kept as typed when nothing matches. `held` reads open positions' markets first, as
- * `pos` does. Checks poll every 100 ms, so the answer is kept until the exchange or its markets change.
+ * fire time); `undefined` when nothing matches. With `held`, a bare base prefers an open position's
+ * market, as `pos` does. Checks poll every 100 ms, so the answer is kept until the exchange, its
+ * markets or (with `held`) its positions change.
  */
 const conditionSymbol = (typed: string | undefined, held = false) => {
-  let memo: { exchange: ExchangeLike; markets: unknown; positions: unknown; symbol: string } | undefined;
-  return (exchange: ExchangeLike, focusedSymbol: string): string => {
-    if (!typed) return focusedSymbol;
+  let memo: { exchange: ExchangeLike; markets: unknown; positions: unknown; symbol: string | undefined } | undefined;
+  return (exchange: ExchangeLike): string | undefined => {
+    if (!typed) return undefined;
     const { markets, positions } = exchange.store ?? {};
     const key = { exchange, markets, positions: held ? positions : undefined };
     if (memo && memo.exchange === key.exchange && memo.markets === key.markets && memo.positions === key.positions) {
       return memo.symbol;
     }
     const open = new Set((positions ?? []).filter((p) => p.contracts !== 0).map((p) => p.symbol));
-    const symbol =
-      (held ? resolveMarketSymbol(exchange, typed, (m) => open.has(m.symbol)) : undefined) ??
-      resolveMarketSymbol(exchange, typed) ??
-      typed.toUpperCase();
+    const symbol = resolveMarketSymbol(exchange, typed, held ? (m) => open.has(m.symbol) : undefined);
     memo = { ...key, symbol };
     return symbol;
   };
@@ -248,7 +246,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `${head}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol) => {
-        const symbol = heldSymbolOf(exchange, focusedSymbol);
+        const symbol = symbolArg ? (heldSymbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const positions = exchange.store?.positions ?? [];
         return positions.some(
           (p) =>
@@ -310,7 +308,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
       return {
         describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
         check: (exchange, focusedSymbol, cctx) => {
-          const symbol = symbolOf(exchange, focusedSymbol);
+          const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
           const ticker = (exchange.store?.tickers ?? []).find(
             (t: Ticker) => t.symbol === symbol,
           );
@@ -339,7 +337,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `pnl ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol, cctx) => {
-        const symbol = heldSymbolOf(exchange, focusedSymbol);
+        const symbol = symbolArg ? (heldSymbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const positions = (exchange.store?.positions ?? []).filter(
           (p) => p.symbol === symbol && p.contracts !== 0,
         );
@@ -368,7 +366,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     return {
       describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
       check: (exchange, focusedSymbol, cctx) => {
-        const symbol = symbolOf(exchange, focusedSymbol);
+        const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const ticker = (exchange.store?.tickers ?? []).find(
           (t: Ticker) => t.symbol === symbol,
         );
@@ -398,6 +396,8 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
 
   if (head === 'fill') {
     const arg = args[1];
+    // A bare number is an order id, never a venue's numeric market id (Lighter's `69`).
+    const fillSymbolOf = conditionSymbol(arg && !/^\d+$/.test(arg) ? arg : undefined);
     return {
       describe: `fill${arg ? ` ${arg}` : ''}`,
       check: (exchange, focusedSymbol) => {
@@ -410,8 +410,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
         // that happens to look like a market can't accidentally
         // hijack the symbol-scope semantic. Matches the cancel
         // command's precedence.
-        // A bare number is an order id, never a venue's numeric market id (Lighter's `69`).
-        const knownSymbol = /^\d+$/.test(arg) ? undefined : resolveMarketSymbol(exchange, arg);
+        const knownSymbol = fillSymbolOf(exchange);
         if (knownSymbol) {
           return orders.every((o) => o.symbol !== knownSymbol || !isLiveOrderStatus(o.status));
         }

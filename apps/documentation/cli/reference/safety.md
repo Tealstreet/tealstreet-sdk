@@ -68,9 +68,10 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-The symbol is read the way orders read it ([Symbols](./commands.md#symbols)),
-so `fatfinger 0.5 btc` caps `BTCUSDT`; once markets are loaded, a symbol the
-exchange does not list is refused. Persisted to `~/.tealstreet/fatfingers.json`.
+Once markets are loaded, the symbol is read the way orders read it
+([Symbols](./commands.md#symbols)), so `fatfinger 0.5 btc` caps `BTCUSDT`, and
+a symbol the exchange does not list is refused. Before they load it is stored
+as typed, so name the full market then. Persisted to `~/.tealstreet/fatfingers.json`.
 Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
@@ -139,9 +140,12 @@ whitelist — the guard is only for the global variants.
 | `unwhitelist BTCUSDT` | Remove                        |
 | `unwhitelist all`     | Remove every entry            |
 
-The symbol is read the way orders read it ([Symbols](./commands.md#symbols)),
-so `whitelist btc` keeps `BTCUSDT` out of `close all`; once markets are loaded,
-a symbol the exchange does not list is refused. Persisted to
+Once markets are loaded, the symbol is read the way orders read it
+([Symbols](./commands.md#symbols)), so `whitelist btc` keeps `BTCUSDT` out of
+`close all`, and a symbol the exchange does not list is refused. Before they
+load it is stored as typed, so name the full market then. `unwhitelist` and
+`unfatfinger` remove an entry named exactly before the market the text
+resolves to. Persisted to
 `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---

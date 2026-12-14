@@ -238,6 +238,33 @@ describe('WaitCommand — position / long / short', () => {
     expect(r.success).toBe(true);
   });
 
+  it('a written quote never takes a held market on another quote (TEAL-582)', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'BTCPERP', contracts: 1 })] });
+    ex.name = 'bybit';
+    ex.store!.markets = [
+      { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
+      { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    const promise = cmd.execute(ctx(['wait', 'position', 'BTCUSDT', 'timeout=300ms'], ex));
+    await vi.advanceTimersByTimeAsync(400);
+    expect((await promise).success).toBe(false);
+  });
+
+  it('resolves again when the market list changes', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'ETHUSDT', contracts: 1 })] });
+    const promise = cmd.execute(ctx(['wait', 'position', 'eth'], ex));
+    await vi.advanceTimersByTimeAsync(300);
+    let done = false;
+    promise.then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    ex.store!.markets = [...ex.store!.markets!, { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT' }] as never;
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await promise).success).toBe(true);
+  });
+
   it('zero-contract positions don\'t satisfy', async () => {
     const ex = makeExchange({
       positions: [pos({ contracts: 0 })],

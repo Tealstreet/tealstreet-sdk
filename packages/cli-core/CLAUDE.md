@@ -381,10 +381,19 @@ exchange with no `qty` ("orderQty is required" from Bybit).
 already parses as a size (`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a
 signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
 upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
-numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`
-and the prompt shorthand apply the same refusal. Conditions memoise their
-resolution per exchange and market list, because `wait` checks every 100 ms
-and an unknown symbol costs about 2 ms to refuse.
+numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`,
+the prompt shorthand and `wait fill` apply the same refusal. Conditions memoise
+their resolution per exchange and market list, because `wait` checks every
+100 ms and an unknown symbol costs about 2 ms to refuse.
+
+**A held market decides only for a bare base.** `resolveMarketSymbol`'s
+`preferred` (held markets, for `pos` and the `position`/`pnl` conditions) is
+consulted only when the resolver answered by base + quote and no quote was
+written. Filtering the list to held markets first let the resolver's
+stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`, so
+`wait long BTCUSDT` released on the wrong position. `unwhitelist` and
+`unfatfinger` remove an entry named exactly before the resolved one, because
+those lists are shared by every account.
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol
