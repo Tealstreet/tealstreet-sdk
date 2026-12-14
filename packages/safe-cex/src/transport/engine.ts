@@ -150,6 +150,7 @@ const secondaryReadHeaders: Partial<Record<ExchangeName, string>> = {
   bybitspot: 'X-BAPI-API-KEY',
   bybitdemo: 'X-BAPI-API-KEY',
   hyrotrader: 'X-BAPI-API-KEY',
+  paper: 'X-BAPI-API-KEY',
   okx: 'OK-ACCESS-KEY',
   okxeu: 'OK-ACCESS-KEY',
   okxdemo: 'OK-ACCESS-KEY',

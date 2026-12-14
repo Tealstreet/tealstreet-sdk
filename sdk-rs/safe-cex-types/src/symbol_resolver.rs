@@ -269,7 +269,7 @@ const USDT: Option<&[&str]> = Some(&["USDT"]);
 pub fn tradingview_venue(exchange: &ExchangeName) -> Result<TradingViewVenue, TradingViewUnmapped> {
     use TradingViewUnmapped::*;
     Ok(match name(exchange) {
-        "bybit" | "bybitdemo" | "hyrotrader" => tv("BYBIT"),
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => tv("BYBIT"),
         "bybitinverse" => tv_inverse("BYBIT"),
         "bybitspot" => tv_spot("BYBIT"),
         "binance" | "binancepm" => tv("BINANCE"),

@@ -744,6 +744,8 @@ pub enum ExchangeName {
     Bybitspot,
     #[serde(rename = "hyrotrader")]
     Hyrotrader,
+    #[serde(rename = "paper")]
+    Paper,
     #[serde(rename = "coinbase")]
     Coinbase,
     #[serde(rename = "coinbasespot")]
@@ -2306,6 +2308,8 @@ mod strict_codecs {
         Bybitspot,
         #[serde(rename = "hyrotrader")]
         Hyrotrader,
+        #[serde(rename = "paper")]
+        Paper,
         #[serde(rename = "coinbase")]
         Coinbase,
         #[serde(rename = "coinbasespot")]
@@ -3259,6 +3263,11 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Hyrotrader)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Paper)
                         .unwrap()
                         .as_str()
                         .unwrap()

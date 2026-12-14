@@ -78,6 +78,9 @@ pub enum Variant {
     Spot,
     Demo,
     Hyrotrader,
+    /// Tealstreet's own paper venue (TEAL-553): signed REST and the private
+    /// stream go to `llt/paper-exchange`; public streams stay on Bybit mainnet.
+    Paper,
 }
 
 impl Variant {
@@ -92,6 +95,23 @@ impl Variant {
     pub fn is_hyro(self) -> bool {
         self == Self::Hyrotrader
     }
+
+    pub fn is_paper(self) -> bool {
+        self == Self::Paper
+    }
+
+    /// Whether this variant's catalogue keeps a linear instrument row.
+    /// HyroTrader's simulator and Tealstreet's paper venue trade only USDT
+    /// perpetuals, though the catalogue they read lists every linear market,
+    /// and the paper venue serves only markets already trading (no PreLaunch).
+    pub fn keeps_linear_row(self, quote_coin: &str, contract_type: &str, status: &str) -> bool {
+        if !(self.is_hyro() || self.is_paper()) {
+            return true;
+        }
+        quote_coin == "USDT"
+            && (contract_type.is_empty() || contract_type == "LinearPerpetual")
+            && (!self.is_paper() || status == "Trading")
+    }
 }
 
 /// Hyro uses its own configured origins, never a fallback to Bybit.
@@ -101,6 +121,12 @@ pub struct Endpoints {
     pub public_ws: String,
     pub private_ws: String,
 }
+
+/// The paper service's origin is compiled in, so a demo key can only ever be
+/// sent there and a real key never is.
+pub const PAPER_REST: &str = "https://paper-tyo.tealstreet.io";
+pub const PAPER_PRIVATE_WS: &str = "wss://paper-tyo.tealstreet.io/v5/private";
+pub const PAPER_PUBLIC_WS: &str = "wss://stream.bybit.com/v5/public/linear";
 
 pub struct Paths {
     pub rest: String,
@@ -119,6 +145,17 @@ impl Paths {
                 rest: endpoints.map_or_else(String::new, |e| e.rest.trim_end_matches('/').into()),
                 public_ws: endpoints.map_or_else(String::new, |e| e.public_ws.clone()),
                 private_ws: endpoints.map_or_else(String::new, |e| e.private_ws.clone()),
+                category: "linear",
+                book_depth: 1000,
+                batch_orders: false,
+            };
+        }
+        if options.variant.is_paper() {
+            // The paper service implements single create/cancel, not the batch routes.
+            return Self {
+                rest: PAPER_REST.into(),
+                public_ws: PAPER_PUBLIC_WS.into(),
+                private_ws: PAPER_PRIVATE_WS.into(),
                 category: "linear",
                 book_depth: 1000,
                 batch_orders: false,

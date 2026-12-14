@@ -3,7 +3,7 @@ use crate::ExchangeName;
 use std::cell::RefCell;
 use std::collections::HashMap;
 /// Every venue, in `name` order; the resolver reads TradingView prefixes against it.
-pub const ALL_EXCHANGES: [ExchangeName; 49] = [
+pub const ALL_EXCHANGES: [ExchangeName; 50] = [
     ExchangeName::Apexomni,
     ExchangeName::Asterdex,
     ExchangeName::Backpack,
@@ -25,6 +25,7 @@ pub const ALL_EXCHANGES: [ExchangeName; 49] = [
     ExchangeName::Bybitinverse,
     ExchangeName::Bybitspot,
     ExchangeName::Hyrotrader,
+    ExchangeName::Paper,
     ExchangeName::Coinbase,
     ExchangeName::Coinbasespot,
     ExchangeName::Cryptocom,
@@ -77,6 +78,7 @@ pub(crate) fn name(exchange: &ExchangeName) -> &'static str {
         ExchangeName::Bybitinverse => "bybitinverse",
         ExchangeName::Bybitspot => "bybitspot",
         ExchangeName::Hyrotrader => "hyrotrader",
+        ExchangeName::Paper => "paper",
         ExchangeName::Coinbase => "coinbase",
         ExchangeName::Coinbasespot => "coinbasespot",
         ExchangeName::Cryptocom => "cryptocom",
@@ -148,7 +150,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             .map(|i| &symbol[..i])
             .unwrap_or(symbol)
             .into(),
-        "bybit" | "bybitdemo" | "hyrotrader" => {
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => {
             let clean = symbol
                 .find('-')
                 .filter(|i| *i > 0)
@@ -272,7 +274,7 @@ fn kraken_spot_asset(code: &str) -> &str {
 pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
     let (base, quote) = parse_binance_symbol(symbol);
     match name(exchange) {
-        "bybit" | "bybitdemo" | "hyrotrader" => symbol
+        "bybit" | "bybitdemo" | "hyrotrader" | "paper" => symbol
             .strip_suffix("USDC")
             .map(|s| format!("{s}PERP"))
             .unwrap_or_else(|| symbol.into()),

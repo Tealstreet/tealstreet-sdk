@@ -27,7 +27,7 @@ import { finishCryptocomRequest, prepareCryptocomRequest } from './cryptocomHost
 import { finishOkxRequest, isOkxPublicSigningRequest, isOkxUnsignedSigningRequest, prepareOkxRequest } from '../okx/okx.signing';
 
 const BINANCE = new Set<ExchangeName>(['binance', 'binancepm', 'binanceinverse', 'binancespot', 'binanceoptions']);
-const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader']);
+const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader', 'paper']);
 const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
 const BITGET = new Set<ExchangeName>(['bitget', 'bitgetusdc', 'bitgetinverse']);
 
@@ -333,7 +333,7 @@ export const signHostedHttp = async (
       'Content-Type': 'application/json; charset=utf-8',
     } : {
       // Bybit's broker attribution; Hyro's CORS allowlist refuses it (TEAL-22).
-      ...(name === 'hyrotrader' ? {} : { 'X-Referer': BROKER_ID }),
+      ...(name === 'hyrotrader' || name === 'paper' ? {} : { 'X-Referer': BROKER_ID }),
       'X-BAPI-RECV-WINDOW': options.extra?.recvWindow ?? RECV_WINDOW,
       'Content-Type': 'application/json; charset=utf-8',
       ...siteHeaders,
