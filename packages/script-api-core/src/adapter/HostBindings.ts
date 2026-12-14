@@ -202,7 +202,8 @@ export interface HostBindings {
    * await and right before the send. Every entry point caps (Sam, 2026-12-11): an opening order too big for
    * the max loss is sized down to the largest size that fits, and the host throws only when that is zero or
    * below the market minimum. Undefined when the mode does not govern the orders; reduce-only and closing
-   * orders pass unchanged. A host without the mode omits it (the CLI and mobile keep no risk settings).
+   * orders pass unchanged. A host without the mode omits it (mobile keeps no risk settings); the standalone CLI binds
+   * its own gate (TEAL-471).
    */
   admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
   /** Select synchronously. Undefined (including mode OFF) retains the existing admission path. */

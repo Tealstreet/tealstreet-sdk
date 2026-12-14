@@ -12,9 +12,11 @@ leg Full. See `sdk-rs/venues/bybit/README.md` (Attached stops are order-scoped).
 
 ## Callers
 
-Enforced-risk host (NX): `ATTACHED_STOP_ON_RESTING` in `apps/web/src/order/enforcedRiskGate.ts`
-lists, per venue and resting kind (limit or trigger), where the gate may send its named stop
-attached to a resting entry (the book's `attachedStopOnResting`). A venue is listed only when it is
+Enforced-risk hosts: `attachesStopOnResting(exchangeName, conditional)` in
+`packages/script-api-core/src/order/enforcedRiskPlannedStopVenues.ts` (TEAL-465) says, per venue
+and resting kind (limit or trigger), where the gate may send its named stop attached to a resting
+entry (the book's `attachedStopOnResting`). It replaces NX's local `ATTACHED_STOP_ON_RESTING` in
+`apps/web/src/order/enforcedRiskGate.ts`, with the same entries. A venue is listed only when it is
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
 Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
 mexc, lighter. Bybit and bybitinverse join only once this change ships in all three engines that send
@@ -85,6 +87,30 @@ position and no orders.
 
 Not run on the other admitted venues: partial fills need a book thin enough to fill part of one
 order, and the Bybit/BloFin keys need the Tealstreet proxy (its CLI token had expired).
+
+## A real full-position stop while flat (TEAL-465, design Q8)
+
+`placesRealStopWhileFlat(exchangeName)` in the same module says where a stop placed while the side
+is flat may go to the venue as a real order instead of being held as a planned stop. The bar: the
+stop still shows in a fresh venue order read taken while the side is proven flat; an id returned by
+the place call is not enough. No venue has met it, so the function is false everywhere and a stop
+placed while flat stays planned, attached to every opening order on that side.
+
+Probes, mainnet 2026-12-12 with team test keys (NX `apps/web/src/order/CLAUDE.md`, "Real
+full-position stops while flat"). Every symbol a stop was sent on was checked flat first. No
+opening order was sent, and no probe left a working order.
+
+| Venue | Live result | Status |
+| --- | --- | --- |
+| Bitget | stop POST refused HTTP 400 `31008` (no position for TP/SL); orders and positions stayed empty | refused |
+| Bitunix | position TP/SL with position id `0` refused `30004` (`Position does not exist`) | refused |
+| Hyperliquid | a zero-size reduce-only stop returned a client id, but fresh `frontendOpenOrders` and `openOrders` were empty and `orderStatus` answered `unknownOid` | unproven |
+| Lighter | the SDK refused a zero-amount stop before sending (`Invalid Lighter order amount`) | unproven: no SDK path, not a venue refusal |
+| Bybit, BloFin, KuCoin, MEXC | the authenticated position read was refused by the account's IP allowlist; no stop was sent | unproven |
+
+The shared audit proxy token expired on Dec 8 (TEAL-549); the IP-blocked venues need it, or an
+allowlisted host, to be measured. A venue becomes true only with the evidence above beside its
+entry.
 
 ## Stop capabilities per venue (for TEAL-517 auto stop loss)
 

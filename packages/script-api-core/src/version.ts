@@ -49,7 +49,11 @@
  * 2.2.0 — Acknowledged host policies dispatch closes immediately and report
  *         per-order parts on partial program batches. Only openings await
  *         their own acknowledgement; absent policies retain native batches.
- * 2.2.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
+ * 2.3.0 — `exchange.amendEntryStop(entryOrderId, stopPrice)` moves the stop
+ *         loss attached to a resting entry by amending that stop's own row
+ *         through `updateOrder`'s path (TEAL-541). An entry with no attached
+ *         stop is refused; adding one is not supported.
+ * 2.3.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
  *         ExchangeName union for the Tealstreet Demo account (TEAL-553).
  */
-export const CORE_API_VERSION = '2.2.1';
+export const CORE_API_VERSION = '2.3.1';

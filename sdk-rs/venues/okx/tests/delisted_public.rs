@@ -853,3 +853,75 @@ fn a_superseded_catalogue_never_relists_what_a_newer_one_omits() {
     );
     assert!(has_topic(&replay, "subscribe", "mark-price", RVN));
 }
+
+/// OKX's answer to unsubscribing a topic it does not know, as TEALSTREET-NEXT-F8K
+/// recorded it (TEAL-588): code 60035, no `arg`.
+fn unsubscribe_refusal(channel: &str, inst_id: &str) -> String {
+    format!(
+        r#"{{"event":"error","code":"60035","msg":"Unsubscribe failed, wrong URL or channel:{channel},instId:{inst_id} doesn't exist. Please use the correct URL, channel and parameters referring to API document.","connId":"a4d3ae55"}}"#
+    )
+}
+
+#[test]
+fn a_retired_index_topic_unsubscribe_refusal_is_not_reported() {
+    let (mut e, public, _) = subscribed();
+    ws(
+        &mut e,
+        public,
+        &native_refusal("index-tickers").replace(RVN, "RVN-USDT"),
+    );
+    let out = prepared(&mut e, 4.0);
+    assert!(
+        has_topic(&out, "unsubscribe", "index-tickers", "RVN-USDT"),
+        "{out:?}"
+    );
+    assert_eq!(rejections(&out).len(), 1, "{out:?}");
+    // The unsubscribe the retirement sent is refused in turn: nothing was live.
+    for refusal in [
+        unsubscribe_refusal("index-tickers", "RVN-USDT"),
+        r#"{"event":"error","code":"60035","msg":"Unsubscribe failed","arg":{"channel":"index-tickers","instId":"RVN-USDT"}}"#.into(),
+    ] {
+        ws(&mut e, public, &refusal);
+        let out = prepared(&mut e, 5.0);
+        assert!(rejections(&out).is_empty(), "{refusal}: {out:?}");
+        assert!(out.iter().all(|a| !matches!(a, Action::WsSend { .. })), "{out:?}");
+    }
+    let replay = reconnect(&mut e, public);
+    assert!(!has_topic(
+        &replay,
+        "subscribe",
+        "index-tickers",
+        "RVN-USDT"
+    ));
+    assert!(has_topic(&replay, "subscribe", "tickers", RVN));
+}
+
+#[test]
+fn a_departed_instrument_unsubscribe_refusal_is_not_reported() {
+    let (mut e, public, _) = subscribed();
+    ws(&mut e, public, &native_refusal("open-interest"));
+    let mut out = prepared(&mut e, 4.0);
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(MARKET), 5.0);
+    let settled = prepared(&mut e, 5.0);
+    let out = release_paced(&mut e, 5.0, settled);
+    assert!(
+        has_topic(&out, "unsubscribe", "index-tickers", "RVN-USDT"),
+        "{out:?}"
+    );
+    for (channel, id) in [("index-tickers", "RVN-USDT"), ("tickers", RVN)] {
+        ws(&mut e, public, &unsubscribe_refusal(channel, id));
+        assert!(rejections(&prepared(&mut e, 6.0)).is_empty(), "{channel}");
+    }
+}
+
+#[test]
+fn an_unsubscribe_refusal_of_a_live_topic_stays_an_error() {
+    let (mut e, public, _) = subscribed();
+    for (channel, id) in [("index-tickers", "BTC-USDT"), ("tickers", "BTC-USDT-SWAP")] {
+        ws(&mut e, public, &unsubscribe_refusal(channel, id));
+        let reported = rejections(&prepared(&mut e, 4.0));
+        assert_eq!(reported.len(), 1, "{channel} {id}: {reported:?}");
+        assert_eq!(reported[0].0, Level::Error, "{channel} {id}");
+    }
+}

@@ -30,7 +30,7 @@ caller IDs before any engine command.
 | Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts…`               | header               | `info.clientOid`                                          |
 | KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`               | header               | `info.clientOid` † (WS)                                   |
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
-| Bitrue                       | `.{1,31}`                | `ts…`               | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
+| Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | WEEX                         | `[.A-Z:/a-z0-9_-]{1,36}` | `ts…`               | none                 | `info.clientOrderId` †                                    |
 | Coinbase (+spot)             | `\S+`                    | `tealstreet-…`      | none                 | `parentId`, `info.client_order_id`                        |
 | ApeX Omni                    | `\S+`                    | `ts…`               | body `brokerId`      | `info.clientOrderId` / `info.clientId`                    |
